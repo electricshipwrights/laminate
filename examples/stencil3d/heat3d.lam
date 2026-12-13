@@ -1,0 +1,27 @@
+# 3D Periodic Heat Diffusion Layup Schedule in Laminate (.lam)
+# State per cell: (u, lap) where u is temperature and lap is the 7-point 3D discrete Laplacian.
+# Inputs: (cells: [N](f32, f32), dims: (i32, (i32, i32)), dt_alpha: f32)
+
+# === Zero-SSA Routing Plies ([plumb]) ===
+: ._ . _ ;
+: ,, , , ;
+
+# === Compute & Stencil Plies ([comp]) ===
+: add_nb [ ^ . ] \ shift3d ~ [ [ + ] zip ] \ ;
+
+# Stage 1: Compute 6-neighbor 3D discrete Laplacian via zero-copy shift3d pulls
+@s1_laplacian
+  _ [ [ ._ ] map ^ ] \ ,
+  [ [ -6.0 * ] map ] \
+  1 0 0 ,, add_nb
+  -1 0 0 ,, add_nb
+  0 1 0 ,, add_nb
+  0 -1 0 ,, add_nb
+  0 0 1 ,, add_nb
+  0 0 -1 ,, add_nb
+  ._ ~ [ , ] zip ;
+
+# Stage 2: Explicit Euler temperature update u' = u + dt_alpha * lap
+@s2_euler_step
+  [ _ ] \
+  [ [ . ^ ] \ * ~ [ + ] \ , ] ' map ;

@@ -1,0 +1,80 @@
+# Domain-agnostic 2D/3D computational geometry, special functions & Pegasus root-finding in Laminate (.lam)
+
+# === Zero-SSA Routing Plies ([plumb]: sigils + digits only) ===
+: ~^ [ ^ ] \ ~ ;
+: \~ [ ~ ] \ ;
+: ~\~ ~ \~ ;
+: \~~ \~ ~ ;
+: ~\ \ ~ ;
+: \^ [ ^ ] \ ;
+: \^\ \^ \ ;
+: ^2 ~^ ~^ ;
+: ._ . _ ;
+: .~_ . ~ _ ;
+: ~. ~ . ;
+: ~, ~ , ;
+: \. [ . ] \ ;
+: \, [ , ] \ ;
+: .\\ [ . ] \ \ ;
+: .\~ . \~ ;
+: ,^. , ^ . ;
+: ,, , , ;
+: .. . . ;
+: ..\ [ .. ] \ ;
+: ~1 \. . \~ ;
+: ~2 \ , ;
+: ~\~\ [ ~\~ ] \ ;
+
+# === Compute & Combinator Plies ([comp]: >= 1 ASCII letter) ===
+: muld [ * ] \ ;
+: sq ^ * ;
+: sum_sq2 sq ~ sq + ;
+: max ^2 > ~\~ select ;
+: pos? 0.0 > ;
+: rev-sub ~ - ;
+: nonzero ^ 0.0 = 1.0 0.0 select + ;
+
+: pair_map \. ^ \~ i [ i ] ~2 ;
+: pair_with ' pair_map ;
+: pair_zip [ ~1 ] \ ^ ~\~\ i [ i ] ~2 ;
+: curry_map ' map ;
+
+# 2D complex phasors & SO(2) rotations
+: cis ^ cos ~ sin , ;
+: c_add [ + ] pair_zip ;
+: c_scale [ * ] pair_with ;
+: c_mul ^2 ~1 * muld - ~\~ ~1 ~\~ * muld + , ;
+: cross2 \. . ~ \~ * muld - ;
+: rot_cw ,^. ~1 * muld + [ . ~ cross2 ] ~\ , ;
+
+# 3D vector algebra for bilinear surface quadrature
+: v3_add ~1 c_add [ + ] ~2 ;
+: v3_scale \. ^ \~ c_scale muld , ;
+: v3_det_yz [ .~_ ] \ .~_ ~1 ~\~ * muld - ;
+: v3_cross_step ^2 v3_det_yz ~\~ [ .. \~ ~, , ] \ .. \~ ~, , ;
+: v3_fma2 [ \. v3_scale v3_add ] pair_with ;
+: v3_sum_diff . ^2 v3_add ~\~ ~ -1.0 v3_scale v3_add , ;
+
+# Smooth spherical-Bessel ratio 3*j1(u)/u = 3*(sin(u) - u*cos(u))/u^3 with Maclaurin crossover at u^2 < 0.04
+: bessel_j1_ratio * 0.5 * ^ -1.0 * ~ ^ sq ^ 0.04 < ~ ^ -1.0 15120.0 / * 1.0 280.0 / + ~^ * -0.1 + * 1.0 + \~ [ ^ ^ cis . ~\~ * - 3.0 * ~ ^ sq * [ ~^ ] \ 1.0 ~ select / ] ~\ select ~, ;
+
+# Sutherland-Hodgman / Green's theorem clipped 2D polygon area below horizontal line y' <= h
+: reduce_minmax ^ 0 at [ ~1 ,^. > ~. select [ ,^. < ~. select ] \ , ] reduce ;
+: x_intercept ,^. .~_ [ .~_ ] ~\ - nonzero [ ^ . cross2 ] \ / ;
+: clamp_pt [ ^ .~_ pos? ] \ \~ ~ select ;
+: clipped_poly_area ~ cis ~, [ . [ rot_cw . ] \ - , ] ' map ^ 1 rotate [ x_intercept 0.0 , \. ^ [ clamp_pt ] ~\ [ clamp_pt ] \ cross2 ] zip 0.0 [ + ] reduce 0.5 * ^ pos? ~ 0.0 select ;
+
+# 12-step Pegasus bracketed secant root-finder written as a fold over `12 iota`
+: pegasus_next [ . . 1 - ~ \~ \^ ~ \^ ~ ~1 [ [ ^ \~ - ] \ ] \ ,^. * pos? ~. ^ \~ rev-sub nonzero / 0.5 ~ select * + ] ~\ ;
+: pegasus_finish [ .~_ ~ ^ .~_ \~ ,^. * pos? [ ^ . + nonzero ~ .~_ ~ / ] \ [ ~ [ \. * , ] \ ] ~\ \~ select ] \^\ \~ ~ ,, ;
+: pegasus_step [ _ ] \ pegasus_next ;
+: pegasus_loop [ [ 12 ,, ] \ ] \ ' [ 12 iota ~ ] \ reduce .~_ ._ ._ ;
+: eval_area_err ^ [ ~ . [ ~ \. clipped_poly_area ] \ - ] \ ~, ;
+: eval_keep_ctx ~ \^ ~ [ eval_area_err ] \ ;
+: solve_clip_level [ , [ . cis [ rot_cw .~_ ^ , ] ' map reduce_minmax ] \^\ ] \ , \. eval_keep_ctx [ ~ ] \ eval_keep_ctx [ pegasus_step eval_area_err pegasus_finish ] pegasus_loop ;
+
+# === Entrypoints ===
+@g1_poly_area ^ 1 rotate [ cross2 ] zip 0.0 [ + ] reduce 0.5 * ;
+@g2_rotate_pts cis [ c_mul ] ' map ;
+@g3_quad_gauss9 , [ [ [ .. \, . ~, , [ v3_sum_diff ] pair_map . ~1 , \, , [ v3_sum_diff [ 0.25 v3_scale ] pair_map ] pair_map ] ~\ ] .\\ [ [ [ .. ~\~ ] \ ^ [ .~_ ] pair_map ~\~ ~ v3_fma2 ^ .~_ [ ~, ~ v3_fma2 ] \ \. v3_cross_step v3_cross_step v3_det_yz sum_sq2 ~ sq + 1e-30 + sqrt \~~ * , ] curry_map ] \ [ ^ 0.0 [ .~_ + ] reduce 1e-20 max ] \ ~, [ ~1 / [ ..\ - 0.0 ^2 < ~\~ select ] ~2 ,, ] curry_map ] curry_map ;
+@g4_clip_level_root solve_clip_level ;
