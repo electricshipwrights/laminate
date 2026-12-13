@@ -44,7 +44,10 @@
 
 ### 3. Algebraic Source-to-Source Reverse-Mode AD (`lam grad`)
 - **Differentiation by stack duality:** With no mutable variable aliasing or lexical environments, reverse-mode automatic differentiation acts as a word-by-word involution across linear and static-stencil compositions:
-  $$(f\;g)^\dagger = g^\dagger\;f^\dagger,\quad \hat{}^\dagger = +,\quad +^\dagger = \hat{},\quad \_^\dagger = 0,\quad \sim^\dagger = \sim,\quad ,^\dagger = .,\quad ([Q]\;\backslash)^\dagger = [Q^\dagger]\;\backslash,\quad \mathrm{shift3d}(d)^\dagger = \mathrm{shift3d}(-d)$$
+
+  ```math
+  (f\;g)^\dagger = g^\dagger\;f^\dagger,\quad \hat{\vphantom{a}\;}^\dagger = +,\quad {+}^\dagger = \hat{\vphantom{a}\;},\quad {\_}^\dagger = 0,\quad {\sim}^\dagger = {\sim},\quad {,}^\dagger = {.},\quad ([Q]\;\backslash)^\dagger = [Q^\dagger]\;\backslash,\quad \mathrm{shift3d}(d)^\dagger = \mathrm{shift3d}(-d)
+  ```
 - **Pure `.lam -> .lam` synthesis:** `lam grad` defunctionalizes higher-order quotations (`'`, `\`, `i`) and emits pure `.lam` VJP words using unboxed register-tuple tapes, which lower straight through `SymVal` SROA to zero-atomic Metal GPU adjoint shaders. Passing `-write` appends generated words to the end of the `.lam` file without reformatting existing definitions or stripping comments.
 - **Every program is differentiable.** `lam grad` has no rejected primitives: the language contains no construct that reverse-mode AD cannot handle (`lam primitives` shows the `GRAD` column, `lam grad -h` the summary, and `TestGradSupportTableMatchesBehavior` checks the table against the implementation).
 
