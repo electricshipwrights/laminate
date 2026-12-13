@@ -297,6 +297,59 @@ func TestTwoTierStaticLedgerDynamicOpCostsAndCLI(t *testing.T) {
 	if out, err := exec.Command(binPath, "check", "-all", "-corpus", heatCorpus, "-problems", heatProbs).CombinedOutput(); err != nil {
 		t.Fatalf("lam check heat3d.lam failed: %v\n%s", err, string(out))
 	}
+
+	// Verify CLI `import "..." ;` resolution, dead-word tree-shaking, and `lam grad -write` preservation.
+	modStdDir := filepath.Join(tmpDir, "stdlib")
+	modAppDir := filepath.Join(tmpDir, "mod_app")
+	if err := os.MkdirAll(modStdDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(modAppDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modStdDir, "math.lam"), []byte(`
+: ~^ [ ^ ] \ ~ ;
+: sq ^ * ;
+: lerp [ ~^ - ] \ * + ;
+: unused_heavy sin cos exp / ;
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	modAppPath := filepath.Join(modAppDir, "app.lam")
+	modAppProbs := filepath.Join(modAppDir, "problems.json")
+	if err := os.WriteFile(modAppPath, []byte(`# App using stdlib
+import "../stdlib/math.lam" ;
+: quad_blend [ sq ] \ lerp ;
+@p_blend quad_blend ;
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modAppProbs, []byte(`[{"id":"p_blend","tests":[{"in":[2.0,10.0,0.25],"out":26.5}]}]`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(binPath, "check", "-all", "-corpus", modAppPath, "-problems", modAppProbs).CombinedOutput(); err != nil {
+		t.Fatalf("lam check on imported corpus failed: %v\n%s", err, string(out))
+	}
+	modStats, err := exec.Command(binPath, "stats", "-corpus", modAppPath, "-problems", modAppProbs).CombinedOutput()
+	if err != nil {
+		t.Fatalf("lam stats on imported corpus failed: %v\n%s", err, string(modStats))
+	}
+	if strings.Contains(string(modStats), "unused_heavy") || !strings.Contains(string(modStats), "Imports:") {
+		t.Fatalf("expected unused_heavy to be tree-shaken and Imports header shown in stats:\n%s", string(modStats))
+	}
+	if out, err := exec.Command(binPath, "grad", "-corpus", modAppPath, "-word", "quad_blend", "-in", "f32; f32; f32", "-write").CombinedOutput(); err != nil {
+		t.Fatalf("lam grad -write on imported corpus failed: %v\n%s", err, string(out))
+	}
+	modAppAfter, err := os.ReadFile(modAppPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(modAppAfter), `import "../stdlib/math.lam" ;`) || !strings.Contains(string(modAppAfter), ": quad_blend_vjp ") {
+		t.Fatalf("unexpected app.lam after grad -write:\n%s", string(modAppAfter))
+	}
+	if out, err := exec.Command(binPath, "check", "-all", "-corpus", modAppPath, "-problems", modAppProbs).CombinedOutput(); err != nil {
+		t.Fatalf("lam check after grad -write on imported corpus failed: %v\n%s", err, string(out))
+	}
 }
 
 func TestMetalBackendExecutionAndSemantics(t *testing.T) {

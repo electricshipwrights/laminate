@@ -26,6 +26,7 @@
 | `'` | `a [Q] -- [a Q]` | Curry: capture value `a` onto quotation `Q` | `0` SSA ops (compile-time quotation capture) |
 
 - **Compiler-enforced two-tier naming (`[plumb]` vs. `[comp]`):** Words built solely from routing sigils (`[plumb]`) **must** use sigils + digits only (`~^`, `._`, `..`, `~1`), visually separating zero-SSA register wiring from compute-bearing words (`[comp]`, e.g. `lerp`, `cis`, `c_mul`), which **must** contain at least one ASCII letter. Numbered `[plumb]` helpers (such as `~1` or `~2`) are corpus-local wiring definitions rather than global stdlib names, so token count (`lam stats` / `wc -w`) rather than line count is the primary measure of corpus size.
+- **Zero-overhead module imports (`import "../stdlib/vec3.lam" ;`):** Top-level `import "<path>" ;` directives resolve relative `.lam` library files with diamond deduplication, import-cycle rejection, full module validation, and dead-word tree-shaking so unreferenced stdlib words never inflate a corpus's compiled kernels or `L_static` ledger.
 
 ### 2. Target-Aware Pull-Array SOAC Fusion (`C99` + `Apple Metal`) & Kernel Buffer ABI
 - **28 Compute & SOAC primitives:** Arithmetic (`+ - * / %`), transcendentals (`sin cos exp sqrt`), comparisons/logic/branchless MUX (`= < > not and or select`), structured control (`i branch`), Second-Order Array Combinators (`map zip reduce scan`), and zero-copy views and index generation (`rotate shift3d slice at length iota`).

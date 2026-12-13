@@ -1,6 +1,8 @@
 package ast
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -140,6 +142,11 @@ func TestParseCorpusRejections(t *testing.T) {
 		{"plumb_with_letter", `: over [ ^ ] \ ~ ;`, "pure-plumbing word"},
 		{"comp_without_letter", `: ^2 ^ * ;`, "compute word"},
 		{"unexpected_top", `123`, "unexpected top-level token"},
+		{"reserved_import_name", `: import 1 + ;`, "reserved keyword"},
+		{"import_without_dir", `import "lib.lam" ; @p 1 ;`, "without a base directory"},
+		{"import_missing_quote", `import lib.lam ;`, "expected quoted string path"},
+		{"import_empty_path", `import "" ;`, "cannot be empty"},
+		{"import_missing_semi", `import "lib.lam" @p 1 ;`, "expected ';'"},
 	}
 
 	for _, tc := range cases {
@@ -180,5 +187,113 @@ func TestLedgerAndWordStats(t *testing.T) {
 	}
 	if stats[1].Name != "scale_sin" || stats[1].IsPlumbing || stats[1].Tag != "[comp]" || stats[1].Uses != 1 {
 		t.Fatalf("unexpected stat[1]: %+v", stats[1])
+	}
+}
+
+func TestModuleImportsDiamondAndTreeShaking(t *testing.T) {
+	initTestPrimitives()
+	dir := t.TempDir()
+	stdDir := filepath.Join(dir, "stdlib")
+	appDir := filepath.Join(dir, "app")
+	if err := os.MkdirAll(stdDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(appDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(p, content string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Base module imported via two paths (diamond: app -> {vec, trig} -> core), plus unused words.
+	write(filepath.Join(stdDir, "core.lam"), `
+: ~^ [ ^ ] \ ~ ;
+: .~_ . ~ _ ;
+: sq ^ * ;
+: unused_core 99.0 + ;
+`)
+	write(filepath.Join(stdDir, "vec.lam"), `
+import "core.lam" ;
+: hypot_sq ~^ _ sq ~ sq + ;
+: unused_vec .~_ unused_core ;
+`)
+	write(filepath.Join(stdDir, "trig.lam"), `
+import "./core.lam" ;
+: sin_sq sin sq ;
+`)
+	mainPath := filepath.Join(appDir, "main.lam")
+	write(mainPath, `
+import "../stdlib/vec.lam" ;
+import "../stdlib/trig.lam" ;
+: local_fn sin_sq + ;
+@entry hypot_sq 0.5 local_fn ;
+`)
+
+	c, err := LoadCorpusFile(mainPath)
+	if err != nil {
+		t.Fatalf("LoadCorpusFile(diamond): %v", err)
+	}
+	dm := c.DictMap()
+	for _, want := range []string{"~^", "sq", "hypot_sq", "sin_sq", "local_fn"} {
+		if _, ok := dm[want]; !ok {
+			t.Fatalf("expected reachable word %q in Dict, got %v", want, c.Dict)
+		}
+	}
+	for _, pruned := range []string{".~_", "unused_core", "unused_vec"} {
+		if _, ok := dm[pruned]; ok {
+			t.Fatalf("expected unused imported word %q to be tree-shaken", pruned)
+		}
+	}
+	if dm["local_fn"].ImportedFrom != "" || dm["sq"].ImportedFrom == "" {
+		t.Fatalf("unexpected ImportedFrom tags: local_fn=%q sq=%q", dm["local_fn"].ImportedFrom, dm["sq"].ImportedFrom)
+	}
+
+	// ExtraRoots retains an otherwise-unreferenced imported word and its transitive deps.
+	cExtra, err := LoadCorpusFileWithRoots(mainPath, "unused_vec")
+	if err != nil {
+		t.Fatalf("LoadCorpusFileWithRoots: %v", err)
+	}
+	dmExtra := cExtra.DictMap()
+	for _, want := range []string{"unused_vec", "unused_core", ".~_"} {
+		if _, ok := dmExtra[want]; !ok {
+			t.Fatalf("expected extra-root dependency %q to be retained", want)
+		}
+	}
+
+	// Cyclic imports must be rejected cleanly.
+	cycA := filepath.Join(dir, "cyc_a.lam")
+	cycB := filepath.Join(dir, "cyc_b.lam")
+	write(cycA, `import "cyc_b.lam" ; : fa 1.0 + ;`)
+	write(cycB, `import "cyc_a.lam" ; : fb 2.0 + ;`)
+	if _, err := LoadCorpusFile(cycA); err == nil || !strings.Contains(err.Error(), "cyclic import") {
+		t.Fatalf("expected cyclic import error, got %v", err)
+	}
+
+	// Duplicate word across distinct modules or between local and imported must be rejected.
+	dupMod := filepath.Join(dir, "dup_mod.lam")
+	write(dupMod, `: sq ^ * ;`)
+	dupApp := filepath.Join(dir, "dup_app.lam")
+	write(dupApp, `import "stdlib/core.lam" ; import "dup_mod.lam" ; @p 2.0 sq ;`)
+	if _, err := LoadCorpusFile(dupApp); err == nil || !strings.Contains(err.Error(), "duplicate imported word") {
+		t.Fatalf("expected duplicate imported word error, got %v", err)
+	}
+
+	dupLocal := filepath.Join(dir, "dup_local.lam")
+	write(dupLocal, `import "stdlib/core.lam" ; : sq ^ * ; @p 2.0 sq ;`)
+	if _, err := LoadCorpusFile(dupLocal); err == nil || !strings.Contains(err.Error(), "already imported") {
+		t.Fatalf("expected local-vs-imported duplicate word error, got %v", err)
+	}
+
+	// Syntax/naming errors inside an unused word of an imported module must still be caught!
+	badStd := filepath.Join(dir, "bad_std.lam")
+	write(badStd, `: good ^ * ; : over [ ^ ] \ ~ ;`)
+	useBad := filepath.Join(dir, "use_bad.lam")
+	write(useBad, `import "bad_std.lam" ; @p 2.0 good ;`)
+	if _, err := LoadCorpusFile(useBad); err == nil || !strings.Contains(err.Error(), "pure-plumbing word") {
+		t.Fatalf("expected validation error inside imported module, got %v", err)
 	}
 }

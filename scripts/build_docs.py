@@ -49,6 +49,10 @@ def hl_lam(code: str) -> str:
             elif p == ";":
                 buf.append(f'<span class="hl-kw">{esc}</span>')
                 expect_def_name = False
+            elif p == "import":
+                buf.append(f'<span class="hl-kw">{esc}</span>')
+            elif p.startswith('"') and p.endswith('"'):
+                buf.append(f'<span class="hl-num">{esc}</span>')
             elif expect_def_name:
                 buf.append(f'<span class="hl-def">{esc}</span>')
                 expect_def_name = False

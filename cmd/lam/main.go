@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/electricshipwrights/laminate/pkg/ast"
@@ -58,11 +59,17 @@ Commands:
 
 func loadCorpus(path string) (*ast.Corpus, error) {
 	lam.InitLamPrimitives()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+	return ast.LoadCorpusFile(path)
+}
+
+func countImportedWords(c *ast.Corpus) int {
+	n := 0
+	for _, w := range c.Dict {
+		if w.ImportedFrom != "" {
+			n++
+		}
 	}
-	return ast.ParseCorpus(string(data))
+	return n
 }
 
 // appendWordsToCorpusFile validates and appends newly generated dictionary words to the end of `path`
@@ -97,7 +104,7 @@ func appendWordsToCorpusFile(path string, orig *ast.Corpus, newWords []ast.WordD
 		}
 	}
 	updated := sb.String()
-	if _, err := ast.ParseCorpus(updated); err != nil {
+	if _, err := ast.ParseCorpusWithDir(updated, filepath.Dir(path)); err != nil {
 		return err
 	}
 	return os.WriteFile(path, []byte(updated), 0644)
@@ -168,6 +175,12 @@ func cmdStats(args []string) error {
 	led := c.ComputeLedger()
 	expLed := exp.ComputeLedger()
 	fmt.Printf("=== Laminate Static Cost Ledger ===\n")
+	if len(c.Imports) > 0 {
+		impWords := countImportedWords(c)
+		localWords := len(c.Dict) - impWords
+		fmt.Printf("  Imports:                 %2d  (%d local words + %d reachable imported words)\n",
+			len(c.Imports), localWords, impWords)
+	}
 	fmt.Printf("  Dictionary:          %8.2f  (%d words: %d [plumb], %d [comp])\n",
 		led.LDict(), len(c.Dict), led.PlumbWords, led.CompWords)
 	fmt.Printf("  Entrypoints:         %8.2f  (%d problems, +1.00 framing each)\n",
@@ -317,7 +330,8 @@ func cmdGrad(args []string) error {
 	if *target == "" || *inSpec == "" {
 		return fmt.Errorf("usage: lam grad -corpus <file.lam> -word <word|@entry> -in \"shape1; shape2\"")
 	}
-	c, err := loadCorpus(*corpusPath)
+	lam.InitLamPrimitives()
+	c, err := ast.LoadCorpusFileWithRoots(*corpusPath, strings.TrimPrefix(*target, "@"))
 	if err != nil {
 		return err
 	}

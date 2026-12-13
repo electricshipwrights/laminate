@@ -2,6 +2,8 @@ package ast
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -121,13 +123,16 @@ func FormatSeq(ns []Node) string {
 }
 
 // WordDef is a dictionary entry `: Name Body... ;`.
+// ImportedFrom is empty for words defined in the root corpus and set to the canonical
+// module file path for words brought in via `import "..." ;`.
 type WordDef struct {
-	Name string
-	Body []Node
+	Name         string
+	Body         []Node
+	ImportedFrom string
 }
 
 func (w WordDef) Clone() WordDef {
-	return WordDef{Name: w.Name, Body: CloneNodes(w.Body)}
+	return WordDef{Name: w.Name, Body: CloneNodes(w.Body), ImportedFrom: w.ImportedFrom}
 }
 
 // Solution is a problem entrypoint `@ProblemID Body... ;`.
@@ -140,14 +145,16 @@ func (s Solution) Clone() Solution {
 	return Solution{ProblemID: s.ProblemID, Body: CloneNodes(s.Body)}
 }
 
-// Corpus holds the acyclic dictionary and all entrypoint definitions.
+// Corpus holds optional top-level import paths, the acyclic dictionary, and all entrypoint definitions.
 type Corpus struct {
+	Imports   []string
 	Dict      []WordDef
 	Solutions []Solution
 }
 
 func (c *Corpus) Clone() *Corpus {
 	out := &Corpus{
+		Imports:   append([]string(nil), c.Imports...),
 		Dict:      make([]WordDef, len(c.Dict)),
 		Solutions: make([]Solution, len(c.Solutions)),
 	}
@@ -341,19 +348,45 @@ func parseItems(toks []string, pos int, stopTok string) ([]Node, int, error) {
 	return out, pos, nil
 }
 
-// ParseCorpus parses a `.lam` corpus file containing `: word body... ;` definitions
-// and `@problem_id body... ;` entrypoints, validating acyclic DAG and sigil naming rules.
-func ParseCorpus(src string) (*Corpus, error) {
+type rawCorpusDecls struct {
+	Imports   []string
+	Dict      []WordDef
+	Solutions []Solution
+}
+
+func parseCorpusDecls(src string) (*rawCorpusDecls, error) {
 	toks, err := Tokenize(src)
 	if err != nil {
 		return nil, err
 	}
-	c := &Corpus{}
+	raw := &rawCorpusDecls{}
 	seenWords := make(map[string]bool)
 	seenProbs := make(map[string]bool)
 	pos := 0
 	for pos < len(toks) {
 		tok := toks[pos]
+		if tok == "import" {
+			if pos+1 >= len(toks) {
+				return nil, fmt.Errorf("expected quoted string path after 'import'")
+			}
+			pathTok := toks[pos+1]
+			if !strings.HasPrefix(pathTok, "\"") {
+				return nil, fmt.Errorf("expected quoted string path after 'import', got %q", pathTok)
+			}
+			impPath, err := strconv.Unquote(pathTok)
+			if err != nil {
+				return nil, fmt.Errorf("invalid import path %s: %w", pathTok, err)
+			}
+			if strings.TrimSpace(impPath) == "" {
+				return nil, fmt.Errorf("import path cannot be empty")
+			}
+			if pos+2 >= len(toks) || toks[pos+2] != ";" {
+				return nil, fmt.Errorf("expected ';' after import %s", pathTok)
+			}
+			raw.Imports = append(raw.Imports, impPath)
+			pos += 3
+			continue
+		}
 		if tok == ":" {
 			if pos+1 >= len(toks) {
 				return nil, fmt.Errorf("expected word name after ':'")
@@ -361,6 +394,9 @@ func ParseCorpus(src string) (*Corpus, error) {
 			name := toks[pos+1]
 			if name == ":" || name == ";" || name == "[" || name == "]" || strings.HasPrefix(name, "@") || strings.HasPrefix(name, "\"") {
 				return nil, fmt.Errorf("invalid word name %q", name)
+			}
+			if name == "import" {
+				return nil, fmt.Errorf("cannot redefine reserved keyword %q", name)
 			}
 			if IsAmbiguousLeadingDot(name) {
 				digits := name[1:]
@@ -383,7 +419,7 @@ func ParseCorpus(src string) (*Corpus, error) {
 				return nil, fmt.Errorf("in definition %q: %w", name, err)
 			}
 			seenWords[name] = true
-			c.Dict = append(c.Dict, WordDef{Name: name, Body: body})
+			raw.Dict = append(raw.Dict, WordDef{Name: name, Body: body})
 			pos = next
 			continue
 		}
@@ -397,16 +433,283 @@ func ParseCorpus(src string) (*Corpus, error) {
 				return nil, fmt.Errorf("in solution @%s: %w", probID, err)
 			}
 			seenProbs[probID] = true
-			c.Solutions = append(c.Solutions, Solution{ProblemID: probID, Body: body})
+			raw.Solutions = append(raw.Solutions, Solution{ProblemID: probID, Body: body})
 			pos = next
 			continue
 		}
-		return nil, fmt.Errorf("unexpected top-level token %q (expected ': name ... ;' or '@problem_id ... ;')", tok)
+		return nil, fmt.Errorf("unexpected top-level token %q (expected 'import \"...\" ;', ': name ... ;', or '@problem_id ... ;')", tok)
 	}
+	return raw, nil
+}
+
+func canonicalModulePath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+// ParseCorpus parses an in-memory `.lam` corpus string containing `: word body... ;` definitions
+// and `@problem_id body... ;` entrypoints, validating acyclic DAG and sigil naming rules.
+// For corpora containing `import "..." ;` directives, use LoadCorpusFile or ParseCorpusWithDir.
+func ParseCorpus(src string) (*Corpus, error) {
+	raw, err := parseCorpusDecls(src)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw.Imports) > 0 {
+		return nil, fmt.Errorf("cannot resolve import %q without a base directory (use LoadCorpusFile or ParseCorpusWithDir)", raw.Imports[0])
+	}
+	c := &Corpus{Dict: raw.Dict, Solutions: raw.Solutions}
 	if err := c.ValidateAndSortDAG(); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// LoadCorpusFile reads and parses a `.lam` corpus from disk, recursively resolving `import "..." ;`
+// directives relative to each importing file's directory with diamond deduplication, cycle detection,
+// and dead-word pruning of unused imported definitions.
+func LoadCorpusFile(path string) (*Corpus, error) {
+	return LoadCorpusFileWithRoots(path)
+}
+
+// LoadCorpusFileWithRoots behaves like LoadCorpusFile while additionally retaining any imported words
+// named in extraRoots (and their transitive dependencies) during dead-word tree-shaking.
+func LoadCorpusFileWithRoots(path string, extraRoots ...string) (*Corpus, error) {
+	canon, err := canonicalModulePath(path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(canon)
+	if err != nil {
+		return nil, err
+	}
+	return parseCorpusWithDir(string(data), filepath.Dir(canon), canon, extraRoots)
+}
+
+// ParseCorpusWithDir parses `src` while resolving relative `import "..." ;` directives against `baseDir`.
+func ParseCorpusWithDir(src string, baseDir string, extraRoots ...string) (*Corpus, error) {
+	absDir, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	if resolved, err := filepath.EvalSymlinks(absDir); err == nil {
+		absDir = resolved
+	}
+	return parseCorpusWithDir(src, filepath.Clean(absDir), "", extraRoots)
+}
+
+func parseCorpusWithDir(src, baseDir, selfCanon string, extraRoots []string) (*Corpus, error) {
+	rootRaw, err := parseCorpusDecls(src)
+	if err != nil {
+		return nil, err
+	}
+	if len(rootRaw.Imports) == 0 {
+		c := &Corpus{Dict: rootRaw.Dict, Solutions: rootRaw.Solutions}
+		if err := c.ValidateAndSortDAG(); err != nil {
+			return nil, err
+		}
+		return c, nil
+	}
+
+	visiting := make(map[string]bool)
+	if selfCanon != "" {
+		visiting[selfCanon] = true
+	}
+	loaded := make(map[string]bool)
+	localWords := make(map[string][]WordDef)
+	transDeps := make(map[string][]string)
+
+	var loadModule func(modPath string) (string, error)
+	loadModule = func(modPath string) (string, error) {
+		canon, err := canonicalModulePath(modPath)
+		if err != nil {
+			return "", err
+		}
+		if visiting[canon] {
+			return "", fmt.Errorf("cyclic import involving %q", modPath)
+		}
+		if loaded[canon] {
+			return canon, nil
+		}
+		visiting[canon] = true
+		data, err := os.ReadFile(canon)
+		if err != nil {
+			visiting[canon] = false
+			return "", fmt.Errorf("import %q: %w", modPath, err)
+		}
+		modRaw, err := parseCorpusDecls(string(data))
+		if err != nil {
+			visiting[canon] = false
+			return "", fmt.Errorf("in %s: %w", modPath, err)
+		}
+
+		seenDep := make(map[string]bool)
+		var deps []string
+		modDir := filepath.Dir(canon)
+		for _, imp := range modRaw.Imports {
+			depTarget := imp
+			if !filepath.IsAbs(depTarget) {
+				depTarget = filepath.Join(modDir, imp)
+			}
+			depCanon, err := loadModule(depTarget)
+			if err != nil {
+				visiting[canon] = false
+				return "", err
+			}
+			for _, td := range transDeps[depCanon] {
+				if !seenDep[td] {
+					seenDep[td] = true
+					deps = append(deps, td)
+				}
+			}
+			if !seenDep[depCanon] {
+				seenDep[depCanon] = true
+				deps = append(deps, depCanon)
+			}
+		}
+
+		modImported := make(map[string]WordDef)
+		var modDict []WordDef
+		for _, d := range deps {
+			for _, w := range localWords[d] {
+				if prev, dup := modImported[w.Name]; dup {
+					visiting[canon] = false
+					return "", fmt.Errorf("in %s: duplicate imported word %q (defined in both %s and %s)",
+						modPath, w.Name, prev.ImportedFrom, w.ImportedFrom)
+				}
+				modImported[w.Name] = w
+				modDict = append(modDict, w.Clone())
+			}
+		}
+		taggedLocal := make([]WordDef, len(modRaw.Dict))
+		for i, w := range modRaw.Dict {
+			if prev, dup := modImported[w.Name]; dup {
+				visiting[canon] = false
+				return "", fmt.Errorf("in %s: duplicate word definition %q (already imported from %s)",
+					modPath, w.Name, prev.ImportedFrom)
+			}
+			tw := w.Clone()
+			tw.ImportedFrom = canon
+			taggedLocal[i] = tw
+			modDict = append(modDict, tw)
+		}
+		modCheck := &Corpus{Dict: modDict, Solutions: modRaw.Solutions}
+		if err := modCheck.ValidateAndSortDAG(); err != nil {
+			visiting[canon] = false
+			return "", fmt.Errorf("in %s: %w", modPath, err)
+		}
+
+		localWords[canon] = taggedLocal
+		transDeps[canon] = deps
+		visiting[canon] = false
+		loaded[canon] = true
+		return canon, nil
+	}
+
+	seenRootDep := make(map[string]bool)
+	var rootDeps []string
+	for _, imp := range rootRaw.Imports {
+		depTarget := imp
+		if !filepath.IsAbs(depTarget) {
+			depTarget = filepath.Join(baseDir, imp)
+		}
+		depCanon, err := loadModule(depTarget)
+		if err != nil {
+			return nil, err
+		}
+		for _, td := range transDeps[depCanon] {
+			if !seenRootDep[td] {
+				seenRootDep[td] = true
+				rootDeps = append(rootDeps, td)
+			}
+		}
+		if !seenRootDep[depCanon] {
+			seenRootDep[depCanon] = true
+			rootDeps = append(rootDeps, depCanon)
+		}
+	}
+
+	importedMap := make(map[string]WordDef)
+	var allDict []WordDef
+	for _, d := range rootDeps {
+		for _, w := range localWords[d] {
+			if prev, dup := importedMap[w.Name]; dup {
+				return nil, fmt.Errorf("duplicate imported word %q (defined in both %s and %s)",
+					w.Name, prev.ImportedFrom, w.ImportedFrom)
+			}
+			importedMap[w.Name] = w
+			allDict = append(allDict, w.Clone())
+		}
+	}
+	for _, w := range rootRaw.Dict {
+		if prev, dup := importedMap[w.Name]; dup {
+			return nil, fmt.Errorf("duplicate word definition %q (already imported from %s)",
+				w.Name, prev.ImportedFrom)
+		}
+		allDict = append(allDict, w.Clone())
+	}
+
+	full := &Corpus{
+		Imports:   append([]string(nil), rootRaw.Imports...),
+		Dict:      allDict,
+		Solutions: rootRaw.Solutions,
+	}
+	if err := full.ValidateAndSortDAG(); err != nil {
+		return nil, err
+	}
+
+	// Tree-shake imported words that are not transitively reachable from root local definitions,
+	// root @entrypoints, or explicit extraRoots.
+	fullMap := full.DictMap()
+	keep := make(map[string]bool)
+	var queue []string
+	enqueue := func(sym string) {
+		if !keep[sym] {
+			if _, ok := fullMap[sym]; ok {
+				keep[sym] = true
+				queue = append(queue, sym)
+			}
+		}
+	}
+	for _, w := range rootRaw.Dict {
+		enqueue(w.Name)
+	}
+	for _, s := range rootRaw.Solutions {
+		syms := make(map[string]bool)
+		CollectSyms(s.Body, syms)
+		for sym := range syms {
+			enqueue(sym)
+		}
+	}
+	for _, r := range extraRoots {
+		if r != "" {
+			enqueue(r)
+		}
+	}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		syms := make(map[string]bool)
+		CollectSyms(fullMap[curr].Body, syms)
+		for sym := range syms {
+			enqueue(sym)
+		}
+	}
+
+	pruned := make([]WordDef, 0, len(keep))
+	for _, w := range full.Dict {
+		if w.ImportedFrom == "" || keep[w.Name] {
+			pruned = append(pruned, w)
+		}
+	}
+	full.Dict = pruned
+	return full, nil
 }
 
 // CollectSyms gathers all symbol references recursively inside a node slice.
@@ -451,6 +754,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 	dictMap := make(map[string]WordDef, len(c.Dict))
 	origOrder := make(map[string]int, len(c.Dict))
 	for i, w := range c.Dict {
+		if w.Name == "import" {
+			return fmt.Errorf("cannot redefine reserved keyword %q", w.Name)
+		}
 		if IsAmbiguousLeadingDot(w.Name) {
 			digits := w.Name[1:]
 			return fmt.Errorf("ambiguous leading-dot token %q: write \"0.%s\" for float literal, or \"..\" / \"._%s\" for tuple plumbing", w.Name, digits, digits)
