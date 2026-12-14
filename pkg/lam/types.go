@@ -3,6 +3,7 @@ package lam
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -377,11 +378,11 @@ func resolveTypeExprRec(shapeMap map[string]ast.ShapeDecl, ty ast.TypeExpr, dims
 				return resolveTypeExprRec(shapeMap, norm, dims, symSubst, anonCounter, allowSymbolic)
 			}
 		}
-		elSh, err := resolveTypeExprRec(shapeMap, *ty.Elem, dims, symSubst, anonCounter, allowSymbolic)
+		conc, sym, err := evalDimSpec(ty.Dim, dims, symSubst, anonCounter, allowSymbolic)
 		if err != nil {
 			return Shape{}, err
 		}
-		conc, sym, err := evalDimSpec(ty.Dim, dims, symSubst, anonCounter, allowSymbolic)
+		elSh, err := resolveTypeExprRec(shapeMap, *ty.Elem, dims, symSubst, anonCounter, allowSymbolic)
 		if err != nil {
 			return Shape{}, err
 		}
@@ -449,14 +450,16 @@ func SpecializeKernelDims(c *ast.Corpus, kd ast.KernelDecl, dimsFlag string) (in
 	var orderedKeys []string
 	seenKey := map[string]bool{}
 	anonCount := 0
-	var scan func(t ast.TypeExpr)
-	scan = func(t ast.TypeExpr) {
+	var scan func(t ast.TypeExpr, allowAnon bool)
+	scan = func(t ast.TypeExpr, allowAnon bool) {
 		switch t.Kind {
 		case ast.TypeArray:
 			if t.Dim.IsEmpty {
-				k := fmt.Sprintf("_anon_%d", anonCount)
-				anonCount++
-				orderedKeys = append(orderedKeys, k)
+				if allowAnon {
+					k := fmt.Sprintf("_anon_%d", anonCount)
+					anonCount++
+					orderedKeys = append(orderedKeys, k)
+				}
 			} else {
 				for _, atom := range t.Dim.Atoms {
 					if _, err := strconv.Atoi(atom); err != nil && !seenKey[atom] {
@@ -466,7 +469,7 @@ func SpecializeKernelDims(c *ast.Corpus, kd ast.KernelDecl, dimsFlag string) (in
 				}
 			}
 			if t.Elem != nil {
-				scan(*t.Elem)
+				scan(*t.Elem, allowAnon)
 			}
 		case ast.TypeNamed:
 			for _, arg := range t.TypeArgs {
@@ -479,12 +482,26 @@ func SpecializeKernelDims(c *ast.Corpus, kd ast.KernelDecl, dimsFlag string) (in
 			}
 		case ast.TypeTuple:
 			for _, el := range t.Tuple {
-				scan(el)
+				scan(el, allowAnon)
 			}
 		}
 	}
 	for _, p := range kd.Params {
-		scan(p.Type)
+		scan(p.Type, true)
+	}
+	scan(kd.ReturnType, false)
+
+	if len(named) > 0 {
+		var unknown []string
+		for k := range named {
+			if !seenKey[k] {
+				unknown = append(unknown, k)
+			}
+		}
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			return nil, Shape{}, fmt.Errorf("kernel %s does not declare symbolic dimension %q in -dims", kd.Selector, unknown[0])
+		}
 	}
 
 	dims := map[string]int{}
@@ -591,11 +608,16 @@ func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, ra
 							return err
 						}
 					}
-				} else if pr, hasPair := obj["pair"].([]any); hasPair && len(pr) == 2 && len(t.Tuple) == 2 {
-					if err := bindFromRaw(t.Tuple[0], pr[0]); err != nil {
+				} else if _, hasPair := obj["pair"]; hasPair && len(t.Tuple) >= 2 {
+					rawItems, err := unpackRightNestedJSONPairs(raw, len(t.Tuple))
+					if err != nil {
 						return err
 					}
-					return bindFromRaw(t.Tuple[1], pr[1])
+					for i := range t.Tuple {
+						if err := bindFromRaw(t.Tuple[i], rawItems[i]); err != nil {
+							return err
+						}
+					}
 				}
 			}
 		}

@@ -428,13 +428,12 @@ type anfEnvVal struct {
 }
 
 type anfLowerer struct {
-	corpus      *ast.Corpus
-	shapes      map[string]ast.ShapeDecl
-	consts      map[string]ast.ConstDecl
-	modMethods  map[string]ast.MethodDecl
-	nextVar     int
-	depth       int
-	activeCalls map[string]bool
+	corpus     *ast.Corpus
+	shapes     map[string]ast.ShapeDecl
+	consts     map[string]ast.ConstDecl
+	modMethods map[string]ast.MethodDecl
+	nextVar    int
+	depth      int
 }
 
 func newANFLowerer(c *ast.Corpus) *anfLowerer {
@@ -442,11 +441,10 @@ func newANFLowerer(c *ast.Corpus) *anfLowerer {
 		c = &ast.Corpus{Module: "Main"}
 	}
 	return &anfLowerer{
-		corpus:      c,
-		shapes:      c.ShapeMap(),
-		consts:      c.ConstMap(),
-		modMethods:  c.ModuleMethodMap(),
-		activeCalls: map[string]bool{},
+		corpus:     c,
+		shapes:     c.ShapeMap(),
+		consts:     c.ConstMap(),
+		modMethods: c.ModuleMethodMap(),
 	}
 }
 
@@ -868,11 +866,6 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		if !ok {
 			return anfEnvVal{}, fmt.Errorf("grad: unknown module method %q", mk)
 		}
-		if l.activeCalls[mk] {
-			return anfEnvVal{}, fmt.Errorf("grad: cyclic method call involving %q", mk)
-		}
-		l.activeCalls[mk] = true
-		defer delete(l.activeCalls, mk)
 		mEnv := make(map[string]anfEnvVal, len(md.Params))
 		for i, p := range md.Params {
 			mEnv[p] = args[i]
@@ -951,12 +944,6 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 	// 4. User `Type >> selector` instance plies — inlined directly!
 	recvType := recv.shape.ReceiverTypeName()
 	if md, ok := l.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
-		mk := md.Key()
-		if l.activeCalls[mk] {
-			return anfEnvVal{}, fmt.Errorf("grad: cyclic method call involving %q", mk)
-		}
-		l.activeCalls[mk] = true
-		defer delete(l.activeCalls, mk)
 		mEnv := make(map[string]anfEnvVal, len(md.Params))
 		for i, p := range md.Params {
 			mEnv[p] = args[i]
@@ -3110,10 +3097,16 @@ func collectExprDimWitnesses(varShapes map[string]Shape, env map[string]ast.Expr
 func registerShapeWitness(g *astGen, s Shape, expr ast.Expr, out map[string]ast.Expr) {
 	switch s.Kind {
 	case KindArray:
+		wExpr := expr
 		if s.ArrayLen == 0 && s.DimSym != "" {
 			if _, exists := out[s.DimSym]; !exists {
-				out[s.DimSym] = g.bind("w", expr)
+				wExpr = g.bind("w", expr)
+				out[s.DimSym] = wExpr
 			}
+		}
+		if hasUnwitnessedSymDim(*s.Elem, out) {
+			wArr := g.bind("wa", wExpr)
+			registerShapeWitness(g, *s.Elem, astKw(wArr, []string{"at:"}, []ast.Expr{astInt(0)}), out)
 		}
 	case KindPair:
 		if hasUnwitnessedSymDim(*s.Left, out) || hasUnwitnessedSymDim(*s.Right, out) {
@@ -3336,12 +3329,12 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 	bindAnon = func(t ast.TypeExpr) ast.TypeExpr {
 		switch t.Kind {
 		case ast.TypeArray:
-			el := bindAnon(*t.Elem)
 			dim := t.Dim.Clone()
 			if dim.IsEmpty {
 				dim = ast.DimSpec{Atoms: []string{fmt.Sprintf("N_%d", anonIdx)}}
 				anonIdx++
 			}
+			el := bindAnon(*t.Elem)
 			return ast.TypeExpr{Kind: ast.TypeArray, Elem: &el, Dim: dim}
 		case ast.TypeTuple:
 			elems := make([]ast.TypeExpr, len(t.Tuple))

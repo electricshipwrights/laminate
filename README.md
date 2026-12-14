@@ -97,7 +97,7 @@ go build -buildvcs=false -o lam ./cmd/lam
 ./lam grad -corpus examples/geometry/geometry.lam -word rotatePoints:by: -split
 
 # 5. Compile a typed kernel (via -dims, zero problems.json required!) or a multi-stage GPU layup schedule
-./lam compile -corpus examples/geometry/geometry.lam -entry "quadGauss9:gauss:zFree:" -dims P=64 -out /tmp/quad_metal
+./lam compile -corpus examples/geometry/geometry.lam -entry "quadGauss9:gauss:zFree:" -dims N=64 -out /tmp/quad_metal
 ./lam pipeline -corpus examples/stencil3d/heat3d.lam -problems examples/stencil3d/problems.json \
   -schedule "laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=4" -dims N=32768 -out /tmp/heat3d
 

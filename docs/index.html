@@ -1461,7 +1461,7 @@
 <span class="hl-entry">$ ./lam grad -corpus examples/geometry/geometry.lam -word rotatePoints:by: -split</span>
 
 <span class="hl-cmt"># 5. Compile a typed kernel (via -dims, zero problems.json needed!) or a multi-stage GPU layup schedule</span>
-<span class="hl-entry">$ ./lam compile -corpus examples/geometry/geometry.lam -entry &quot;quadGauss9:gauss:zFree:&quot; -dims P=64 -out /tmp/quad</span>
+<span class="hl-entry">$ ./lam compile -corpus examples/geometry/geometry.lam -entry &quot;quadGauss9:gauss:zFree:&quot; -dims N=64 -out /tmp/quad</span>
 <span class="hl-entry">$ ./lam pipeline -corpus examples/stencil3d/heat3d.lam -problems examples/stencil3d/problems.json \</span>
     -schedule &quot;laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=4&quot; -dims N=32768 -out /tmp/heat3d</pre>
     </div>

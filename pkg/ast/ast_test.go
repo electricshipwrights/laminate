@@ -444,3 +444,35 @@ x: a y: b [ Foo x: a y: b ]
 		t.Fatalf("expected companion constructor overlap error, got %v", err)
 	}
 }
+
+func TestInferBodyEdgesClearsStaleLocalTypesOnReassignmentAndShadowing(t *testing.T) {
+	// PR #2 Comment #4: reassigning a local variable from shape A to an untyped parameter/tuple/shadowed block temp
+	// must clear the stale `localTypes` entry rather than rejecting `x r` as `shape A does not understand "r"`.
+	src := `
+shape A { Float p. Float q }
+shape B { Float r }
+
+foo: b [
+    | x y z blk |
+    x := A p: 1.0 q: 2.0.
+    x := b.
+    y := A p: 3.0 q: 4.0.
+    { y. z } := { b. 1.0 }.
+    blk := [ | x | x := b. x r ].
+    (x r) + (y r) + (blk value)
+]
+
+UnitA := A p: 1.0 q: 0.0.
+
+kernel entry: B b -> f32 [
+    (Main foo: b) + UnitA p
+]
+`
+	c, err := ParseCorpus(src)
+	if err != nil {
+		t.Fatalf("ParseCorpus failed on local reassignment / block temp shadowing: %v", err)
+	}
+	if c.Consts[0].Value.SendKind != SendShapeCtor {
+		t.Fatalf("expected post-DAG Consts[0] to retain SendShapeCtor, got %v", c.Consts[0].Value.SendKind)
+	}
+}

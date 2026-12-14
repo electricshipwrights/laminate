@@ -1326,6 +1326,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 		if err := validateBodyScope(Body{Result: c.Consts[i].Value}, false, nil, nil); err != nil {
 			return fmt.Errorf("in constant %s: %w", c.Consts[i].Name, err)
 		}
+		constMap[c.Consts[i].Name] = c.Consts[i]
 	}
 	for i := range c.Methods {
 		md := &c.Methods[i]
@@ -1385,8 +1386,15 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				if err != nil {
 					return "", err
 				}
-				if a.Var != "" && rt != "" {
-					localTypes[a.Var] = rt
+				if a.Var != "" {
+					if rt != "" {
+						localTypes[a.Var] = rt
+					} else {
+						delete(localTypes, a.Var)
+					}
+				}
+				for _, p := range a.TuplePat {
+					delete(localTypes, p)
 				}
 			}
 			return infer(bb.Result)
@@ -1424,6 +1432,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					}
 					for _, bp := range e.BlockPars {
 						delete(localTypes, bp)
+					}
+					for _, t := range e.BlockBody.Temps {
+						delete(localTypes, t)
 					}
 					_, err := walkB(*e.BlockBody)
 					localTypes = saved

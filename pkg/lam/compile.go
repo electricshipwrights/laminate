@@ -148,12 +148,14 @@ type compiler struct {
 	shapes      map[string]ast.ShapeDecl
 	consts      map[string]ast.ConstDecl
 	constCache  map[string]SymVal
+	constLines  []string
+	nextConstID int
+	inConst     bool
 	modMethods  map[string]ast.MethodDecl
 	lines       []string
 	indent      int
 	nextID      int
 	depth       int
-	activeCalls map[string]bool
 }
 
 func newCompiler(c *ast.Corpus, target Target) *compiler {
@@ -161,18 +163,21 @@ func newCompiler(c *ast.Corpus, target Target) *compiler {
 		c = &ast.Corpus{Module: "Main"}
 	}
 	return &compiler{
-		target:      target,
-		corpus:      c,
-		shapes:      c.ShapeMap(),
-		consts:      c.ConstMap(),
-		constCache:  map[string]SymVal{},
-		modMethods:  c.ModuleMethodMap(),
-		indent:      1,
-		activeCalls: map[string]bool{},
+		target:     target,
+		corpus:     c,
+		shapes:     c.ShapeMap(),
+		consts:     c.ConstMap(),
+		constCache: map[string]SymVal{},
+		modMethods: c.ModuleMethodMap(),
+		indent:     1,
 	}
 }
 
 func (c *compiler) fresh(prefix string) string {
+	if c.inConst {
+		c.nextConstID++
+		return fmt.Sprintf("cst_%s_%d", prefix, c.nextConstID)
+	}
 	c.nextID++
 	return fmt.Sprintf("%s_%d", prefix, c.nextID)
 }
@@ -723,6 +728,18 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 	if !ok {
 		return SymVal{}, fmt.Errorf("compile: unknown constant %q", name)
 	}
+	if !c.inConst {
+		savedLines, savedIndent := c.lines, c.indent
+		c.lines = c.constLines
+		c.indent = 1
+		c.inConst = true
+		defer func() {
+			c.constLines = c.lines
+			c.lines = savedLines
+			c.indent = savedIndent
+			c.inConst = false
+		}()
+	}
 	sv, err := c.evalExpr(cd.Value, &symEnv{vars: map[string]SymVal{}})
 	if err != nil {
 		return SymVal{}, err
@@ -852,60 +869,67 @@ func checkSymMatchesSlotType(shapeName, slotName string, ty ast.TypeExpr, v SymV
 	if v.Kind == KindQuot {
 		return fmt.Errorf("shape %s slot %q cannot hold a block closure", shapeName, slotName)
 	}
+	return checkShapeMatchesSlotType(shapeName, slotName, ty, v.Shape, dimBindings)
+}
+
+func checkShapeMatchesSlotType(shapeName, slotName string, ty ast.TypeExpr, sh Shape, dimBindings map[string]int) error {
 	switch ty.Kind {
 	case ast.TypeBuiltin:
 		switch ty.Name {
 		case "Float", "f32":
-			if v.Kind != KindFloat {
-				return fmt.Errorf("shape %s slot %q expects Float (f32), got %s", shapeName, slotName, v.Shape.String())
+			if sh.Kind != KindFloat {
+				return fmt.Errorf("shape %s slot %q expects Float (f32), got %s", shapeName, slotName, sh.String())
 			}
 		case "f64":
 			return fmt.Errorf("f64 precision lands in Phase 1 Step 2")
 		case "i32":
-			if v.Kind != KindInt {
-				return fmt.Errorf("shape %s slot %q expects i32, got %s", shapeName, slotName, v.Shape.String())
+			if sh.Kind != KindInt {
+				return fmt.Errorf("shape %s slot %q expects i32, got %s", shapeName, slotName, sh.String())
 			}
 		case "bool":
-			if v.Kind != KindBool {
-				return fmt.Errorf("shape %s slot %q expects bool, got %s", shapeName, slotName, v.Shape.String())
+			if sh.Kind != KindBool {
+				return fmt.Errorf("shape %s slot %q expects bool, got %s", shapeName, slotName, sh.String())
 			}
 		case "ZeroCot":
-			if v.Kind != KindZeroCot {
-				return fmt.Errorf("shape %s slot %q expects ZeroCot, got %s", shapeName, slotName, v.Shape.String())
+			if sh.Kind != KindZeroCot {
+				return fmt.Errorf("shape %s slot %q expects ZeroCot, got %s", shapeName, slotName, sh.String())
 			}
 		}
 	case ast.TypeNamed:
-		if v.Kind != KindShape || v.Shape.ShapeName != ty.Name {
-			return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ty.Name, v.Shape.String())
+		if sh.Kind != KindShape || sh.ShapeName != ty.Name {
+			return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ty.Name, sh.String())
 		}
 	case ast.TypeTuple:
-		cur := v
+		cur := sh
 		for i := 0; i < len(ty.Tuple)-1; i++ {
-			if cur.Kind != KindPair {
-				return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ast.FormatTypeExpr(ty), v.Shape.String())
+			if cur.Kind != KindPair || cur.Left == nil || cur.Right == nil {
+				return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ast.FormatTypeExpr(ty), sh.String())
 			}
-			if err := checkSymMatchesSlotType(shapeName, slotName, ty.Tuple[i], *cur.Left, dimBindings); err != nil {
+			if err := checkShapeMatchesSlotType(shapeName, slotName, ty.Tuple[i], *cur.Left, dimBindings); err != nil {
 				return err
 			}
 			cur = *cur.Right
 		}
-		return checkSymMatchesSlotType(shapeName, slotName, ty.Tuple[len(ty.Tuple)-1], cur, dimBindings)
+		return checkShapeMatchesSlotType(shapeName, slotName, ty.Tuple[len(ty.Tuple)-1], cur, dimBindings)
 	case ast.TypeArray:
-		if v.Kind != KindArray {
-			return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ast.FormatTypeExpr(ty), v.Shape.String())
+		if sh.Kind != KindArray {
+			return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ast.FormatTypeExpr(ty), sh.String())
 		}
 		if len(ty.Dim.Atoms) == 1 {
 			atom := ty.Dim.Atoms[0]
 			if litN, err := strconv.Atoi(atom); err == nil {
-				if v.Shape.ArrayLen != litN {
-					return fmt.Errorf("shape %s slot %q expects length %d, got %d", shapeName, slotName, litN, v.Shape.ArrayLen)
+				if sh.ArrayLen != litN {
+					return fmt.Errorf("shape %s slot %q expects length %d, got %d", shapeName, slotName, litN, sh.ArrayLen)
 				}
 			} else if dimBindings != nil {
-				if prev, exists := dimBindings[atom]; exists && prev != v.Shape.ArrayLen {
-					return fmt.Errorf("shape %s dimension %s mismatch: %d vs %d", shapeName, atom, prev, v.Shape.ArrayLen)
+				if prev, exists := dimBindings[atom]; exists && prev != sh.ArrayLen {
+					return fmt.Errorf("shape %s dimension %s mismatch: %d vs %d", shapeName, atom, prev, sh.ArrayLen)
 				}
-				dimBindings[atom] = v.Shape.ArrayLen
+				dimBindings[atom] = sh.ArrayLen
 			}
+		}
+		if ty.Elem != nil && sh.Elem != nil {
+			return checkShapeMatchesSlotType(shapeName, slotName, *ty.Elem, *sh.Elem, dimBindings)
 		}
 	}
 	return nil
@@ -975,11 +999,6 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 		if !ok {
 			return SymVal{}, fmt.Errorf("compile: unknown module method %q", mk)
 		}
-		if c.activeCalls[mk] {
-			return SymVal{}, fmt.Errorf("compile: cyclic method call involving %q", mk)
-		}
-		c.activeCalls[mk] = true
-		defer delete(c.activeCalls, mk)
 		mEnv := &symEnv{vars: make(map[string]SymVal, len(md.Params))}
 		for i, p := range md.Params {
 			mEnv.vars[p] = args[i]
@@ -1010,12 +1029,6 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 	// 3. User `Type >> selector` instance methods via §3.1 trait lookup chain
 	recvType := recv.Shape.ReceiverTypeName()
 	if md, ok := c.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
-		mk := md.Key()
-		if c.activeCalls[mk] {
-			return SymVal{}, fmt.Errorf("compile: cyclic method call involving %q", mk)
-		}
-		c.activeCalls[mk] = true
-		defer delete(c.activeCalls, mk)
 		mEnv := &symEnv{
 			vars:    make(map[string]SymVal, len(md.Params)),
 			hasSelf: true,
@@ -1407,6 +1420,8 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	c.indent++
 	tVal, err := c.execBlock(tQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
+		c.indent--
+		c.lines = savedLines
 		return SymVal{}, err
 	}
 	tLines := c.lines
@@ -1414,6 +1429,8 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	c.lines = nil
 	fVal, err := c.execBlock(fQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
+		c.indent--
+		c.lines = savedLines
 		return SymVal{}, err
 	}
 	fLines := c.lines
@@ -1894,6 +1911,9 @@ func compileBodyInternal(
 				return nil, err
 			}
 		}
+		for _, line := range comp.constLines {
+			sb.WriteString(line + "\n")
+		}
 		for _, line := range comp.lines {
 			sb.WriteString(line + "\n")
 		}
@@ -1924,6 +1944,9 @@ func compileBodyInternal(
 			if err := comp.writeToBuf("out_buf", "0", res); err != nil {
 				return nil, err
 			}
+		}
+		for _, line := range comp.constLines {
+			sb.WriteString(line + "\n")
 		}
 		for _, line := range comp.lines {
 			sb.WriteString(line + "\n")

@@ -297,7 +297,6 @@ type VM struct {
 	OpHalfUnits int64 // exact dynamic weighted op accumulator in half-units (2 = 1.0, 3 = 1.5, 8 = 4.0)
 	MaxSteps    int
 	depth       int
-	activeCalls map[string]bool
 }
 
 func (vm *VM) DynamicOpCost() float64 {
@@ -313,9 +312,8 @@ func NewVM(c *ast.Corpus) *VM {
 		Shapes:      c.ShapeMap(),
 		Consts:      c.ConstMap(),
 		ConstCache:  map[string]Value{},
-		ModMethods:  c.ModuleMethodMap(),
-		MaxSteps:    DefaultMaxSteps,
-		activeCalls: map[string]bool{},
+		ModMethods: c.ModuleMethodMap(),
+		MaxSteps:   DefaultMaxSteps,
 	}
 }
 
@@ -675,11 +673,6 @@ func (vm *VM) evalSend(e ast.Expr, env *vmEnv) (Value, error) {
 		if !ok {
 			return Value{}, fmt.Errorf("unknown module method %q", mk)
 		}
-		if vm.activeCalls[mk] {
-			return Value{}, fmt.Errorf("cyclic method call involving %q", mk)
-		}
-		vm.activeCalls[mk] = true
-		defer delete(vm.activeCalls, mk)
 		mEnv := &vmEnv{vars: make(map[string]Value, len(md.Params))}
 		for i, p := range md.Params {
 			mEnv.vars[p] = args[i]
@@ -710,12 +703,6 @@ func (vm *VM) evalSend(e ast.Expr, env *vmEnv) (Value, error) {
 	// 3. User `Type >> selector` instance methods via §3.1 trait lookup chain
 	recvType := recv.Shape.ReceiverTypeName()
 	if md, ok := vm.Corpus.LookupInstanceMethod(recvType, e.Selector); ok {
-		mk := md.Key()
-		if vm.activeCalls[mk] {
-			return Value{}, fmt.Errorf("cyclic method call involving %q", mk)
-		}
-		vm.activeCalls[mk] = true
-		defer delete(vm.activeCalls, mk)
 		mEnv := &vmEnv{
 			vars:    make(map[string]Value, len(md.Params)),
 			hasSelf: true,
@@ -957,9 +944,9 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: expects two 0-parameter blocks")
 			}
 			vm.OpHalfUnits += 2 // +1.0 structured branch overhead
-			chosen := fQ
+			chosen, unchosen := fQ, tQ
 			if recv.Bool {
-				chosen = tQ
+				chosen, unchosen = tQ, fQ
 			}
 			res, err := vm.evalBlock(chosen, nil, "ifTrue:ifFalse:")
 			if err != nil {
@@ -967,6 +954,22 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			if res.Kind == KindQuot {
 				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: cannot return a block closure")
+			}
+			otherShape, err := vm.inferUnchosenBranchShape(unchosen)
+			if err != nil {
+				return true, Value{}, err
+			}
+			if (res.Kind == KindFloat || res.Kind == KindInt) &&
+				(otherShape.Kind == KindFloat || otherShape.Kind == KindInt) &&
+				res.Kind != otherShape.Kind {
+				if res.Kind == KindInt {
+					res = FloatVal(float32(res.I32))
+				}
+				return true, res, nil
+			}
+			if !res.Shape.Equal(otherShape) {
+				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s",
+					res.Shape.String(), otherShape.String())
 			}
 			return true, res, nil
 		}
@@ -1137,4 +1140,61 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 	_ = recvAST
 	_ = argASTs
 	return false, Value{}, nil
+}
+
+func (vm *VM) inferUnchosenBranchShape(q Value) (Shape, error) {
+	sc := newCompiler(vm.Corpus, TargetC)
+	symQ := valToScratchSym(sc, q)
+	out, err := sc.execBlock(symQ, nil, "ifTrue:ifFalse:")
+	if err != nil {
+		return Shape{}, err
+	}
+	if out.Kind == KindQuot {
+		return Shape{}, fmt.Errorf("ifTrue:ifFalse: cannot return a block closure")
+	}
+	return out.Shape, nil
+}
+
+func valToScratchSym(sc *compiler, v Value) SymVal {
+	switch v.Kind {
+	case KindZeroCot:
+		return SymVal{Kind: KindZeroCot, Shape: v.Shape}
+	case KindFloat:
+		return SymVal{Kind: KindFloat, Shape: v.Shape, Expr: "in_f32"}
+	case KindInt:
+		return SymVal{Kind: KindInt, Shape: v.Shape, Expr: strconv.FormatInt(int64(v.I32), 10)}
+	case KindBool:
+		return SymVal{Kind: KindBool, Shape: v.Shape, Expr: "in_bool"}
+	case KindPair:
+		l := valToScratchSym(sc, *v.Left)
+		r := valToScratchSym(sc, *v.Right)
+		return SymVal{Kind: KindPair, Shape: v.Shape, Left: &l, Right: &r}
+	case KindShape:
+		fields := make([]SymVal, len(v.Fields))
+		for i := range v.Fields {
+			fields[i] = valToScratchSym(sc, v.Fields[i])
+		}
+		return SymVal{Kind: KindShape, Shape: v.Shape, Fields: fields}
+	case KindArray:
+		return sc.readFromImmutableBuf("in_buf", "0", v.Shape)
+	case KindQuot:
+		capt := make(map[string]SymVal, len(v.QuotCapt))
+		for k, cv := range v.QuotCapt {
+			capt[k] = valToScratchSym(sc, cv)
+		}
+		sq := SymVal{
+			Kind:        KindQuot,
+			Shape:       Shape{Kind: KindQuot},
+			QuotParams:  append([]string(nil), v.QuotParams...),
+			QuotBody:    v.QuotBody,
+			QuotCapt:    capt,
+			QuotHasSelf: v.QuotHasSelf,
+		}
+		if v.QuotHasSelf && v.QuotSelf != nil {
+			sv := valToScratchSym(sc, *v.QuotSelf)
+			sq.QuotSelf = &sv
+		}
+		return sq
+	}
+	return SymVal{}
 }

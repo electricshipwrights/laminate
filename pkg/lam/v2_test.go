@@ -462,3 +462,242 @@ kernel mSqrtNeg: f32 x -> f32 [ x sqrt ]
 		t.Fatalf("Metal negative sqrt clamp mismatch: got %v, err %v", gotSqrtNeg, err)
 	}
 }
+
+func TestPR2ReviewRegressions(t *testing.T) {
+	InitLamPrimitives()
+	// 1. PR #2 Comment #1: Computed top-level constants first evaluated inside a collect: probe or ifTrue:ifFalse: arm.
+	cConst, err := ast.ParseCorpus(`
+TwoPi := 2.0 * 3.25.
+Half := TwoPi / 4.0.
+BranchC := 1.5 + 2.5.
+
+kernel probeConst: f32[] xs -> f32[N] [
+    // Rebind N via explicit signature? Use symbolic N:
+    xs collect: [ :x | x * 3.0 + TwoPi + Half ]
+]
+`)
+	if err == nil {
+		t.Fatalf("expected unbound N on probeConst: signature without N in input")
+	}
+	cConst, err = ast.ParseCorpus(`
+TwoPi := 2.0 * 3.25.
+Half := TwoPi / 4.0.
+BranchC := 1.5 + 2.5.
+
+kernel probeConst: f32[N] xs -> f32[N] [
+    xs collect: [ :x | x * 3.0 + TwoPi + Half ]
+]
+
+kernel branchConst: f32 x -> f32 [
+    (x > 0.0) ifTrue: [ x + BranchC ] ifFalse: [ BranchC * 2.0 ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cConst): %v", err)
+	}
+	probsConst := []LamProblem{
+		{
+			ID: "probeConst:",
+			Tests: []LamTestCase{
+				{In: []any{[]any{1.0, 2.0}}, Out: []any{11.125, 14.125}},
+			},
+		},
+		{
+			ID: "branchConst:",
+			Tests: []LamTestCase{
+				{In: []any{3.0}, Out: 7.0},
+				{In: []any{-1.0}, Out: 8.0},
+			},
+		},
+	}
+	backendMode := "vm"
+	if HasCCompiler() {
+		backendMode = "both"
+	}
+	if _, err := VerifyLamCorpus(cConst, probsConst, false, backendMode); err != nil {
+		t.Fatalf("Comment #1 computed constants failed across %s: %v", backendMode, err)
+	}
+
+	// 2. PR #2 Comment #2: User combinator called inside its own block argument (no false cyclic call in VM, C, or grad).
+	cComb, err := ast.ParseCorpus(`
+Array >> sumBy: blk [
+    (self collect: blk) inject: 0.0 into: [ :a :b | a + b ]
+]
+
+kernel outerSum: f32[N] xs with: f32[M] ys -> f32 [
+    xs sumBy: [ :x | ys sumBy: [ :y | x * y ] ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cComb): %v", err)
+	}
+	probsComb := []LamProblem{
+		{
+			ID: "outerSum:with:",
+			Tests: []LamTestCase{
+				{In: []any{[]any{1.0, 2.0}, []any{3.0, 4.0, 5.0}}, Out: 36.0},
+			},
+		},
+	}
+	if _, err := VerifyLamCorpus(cComb, probsComb, false, backendMode); err != nil {
+		t.Fatalf("Comment #2 nested user combinator failed across %s: %v", backendMode, err)
+	}
+	if _, err := DifferentiateTarget(cComb, "outerSum:with:", GradOptions{Split: true}); err != nil {
+		t.Fatalf("Comment #2 DifferentiateTarget failed on nested user combinator: %v", err)
+	}
+
+	// 3. PR #2 Comment #3: Nested unindexed arrays `f32[][]` preserve outer (2) then inner (3) dimension order.
+	c2D, err := ast.ParseCorpus(`
+kernel sumGrid: f32[][] grid -> f32 [
+    (grid collect: [ :row |
+        (row at: 2) + (row inject: 0.0 into: [ :a :b | a + b ])
+    ]) inject: 0.0 into: [ :a :b | a + b ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(c2D): %v", err)
+	}
+	kd2D := c2D.KernelMap()["sumGrid:"]
+	inShapes2D, _, err := SpecializeKernelDims(c2D, kd2D, "2,3")
+	if err != nil {
+		t.Fatalf("SpecializeKernelDims(2,3): %v", err)
+	}
+	if inShapes2D[0].ArrayLen != 2 || inShapes2D[0].Elem == nil || inShapes2D[0].Elem.ArrayLen != 3 {
+		t.Fatalf("Comment #3 SpecializeKernelDims swapped nested f32[][]: got %s, want f32[2][3]", inShapes2D[0].String())
+	}
+	probs2D := []LamProblem{
+		{
+			ID: "sumGrid:",
+			Tests: []LamTestCase{
+				{
+					In:  []any{[]any{[]any{1.0, 2.0, 3.0}, []any{4.0, 5.0, 6.0}}},
+					Out: 30.0, // (3 + 6) + (6 + 15)
+				},
+			},
+		},
+	}
+	if _, err := VerifyLamCorpus(c2D, probs2D, false, backendMode); err != nil {
+		t.Fatalf("Comment #3 nested f32[][] execution failed: %v", err)
+	}
+	grad2D, err := DifferentiateTarget(c2D, "sumGrid:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Comment #3 DifferentiateTarget(sumGrid:): %v", err)
+	}
+	gradText := grad2D.FormatDecls(true)
+	if !strings.Contains(gradText, "f32[N_0][N_1]") {
+		t.Fatalf("Comment #3 expected outer-to-inner f32[N_0][N_1] in grad output, got:\n%s", gradText)
+	}
+
+	// 4. PR #2 Comment #5: Right-nested `{"pair": ...}` JSON binding on >= 3-element tuples with symbolic dims.
+	cTri, err := ast.ParseCorpus(`
+kernel tri: { f32[N]. i32. i32 } t -> f32 [
+    | xs a b |
+    { xs. a. b } := t.
+    (xs inject: 0.0 into: [ :acc :x | acc + x ]) + a + b
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cTri): %v", err)
+	}
+	probsTri := []LamProblem{
+		{
+			ID: "tri:",
+			Tests: []LamTestCase{
+				{
+					In: []any{
+						map[string]any{
+							"pair": []any{
+								[]any{1.0, 2.0},
+								map[string]any{
+									"pair": []any{
+										map[string]any{"int": 3.0},
+										map[string]any{"int": 4.0},
+									},
+								},
+							},
+						},
+					},
+					Out: 10.0,
+				},
+			},
+		},
+	}
+	if _, err := VerifyLamCorpus(cTri, probsTri, false, backendMode); err != nil {
+		t.Fatalf("Comment #5 >=3-tuple right-nested pair JSON failed: %v", err)
+	}
+
+	// 5. PR #2 Comment #6: `ifTrue:ifFalse:` with mixed `i32` and `f32` arms promotes cleanly on VM (matching C99)
+	// without executing the unchosen arm (preserving W_dyn and guarded safety), while rejecting incompatible arm shapes.
+	cMixBr, err := ast.ParseCorpus(`
+kernel mixedBranch: f32[N] xs -> f32[N] [
+    xs collect: [ :x | (x > 0.0) ifTrue: [ 1 ] ifFalse: [ x * 2.5 ] ]
+]
+
+kernel safeGuardedBranch: f32 x -> f32 [
+    (x = 0.0) ifTrue: [ 0 ] ifFalse: [ 1.0 / x ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cMixBr): %v", err)
+	}
+	probsMixBr := []LamProblem{
+		{
+			ID: "mixedBranch:",
+			Tests: []LamTestCase{
+				{In: []any{[]any{1.0, -2.0}}, Out: []any{1.0, -5.0}},
+			},
+		},
+		{
+			ID: "safeGuardedBranch:",
+			Tests: []LamTestCase{
+				{In: []any{0.0}, Out: 0.0},
+				{In: []any{2.0}, Out: 0.5},
+			},
+		},
+	}
+	if _, err := VerifyLamCorpus(cMixBr, probsMixBr, false, backendMode); err != nil {
+		t.Fatalf("Comment #6 mixed i32/f32 ifTrue:ifFalse: failed: %v", err)
+	}
+	cBadBr, err := ast.ParseCorpus(`
+kernel badBranch: bool b -> bool [
+    b ifTrue: [ true ] ifFalse: [ 1.0 ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cBadBr): %v", err)
+	}
+	if _, err := NewVM(cBadBr).EvalKernel(cBadBr.KernelMap()["badBranch:"], []Value{BoolVal(true)}); err == nil {
+		t.Fatalf("Comment #6 expected VM to reject mismatched bool vs f32 arms even when true arm is taken")
+	}
+
+	// 6. PR #2 Comment #7: `checkSymMatchesSlotType` validates array element types on compiled backends too.
+	cBadSlot, err := ast.ParseCorpus(`
+shape Mesh[C] { f32[C] vals. f32 w }
+
+kernel badMesh: f32[N] xs -> f32 [
+    | m |
+    m := Mesh vals: (xs collect: [ :x | 3 ]) w: 2.0.
+    m w
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cBadSlot): %v", err)
+	}
+	_, err = CompileKernel(cBadSlot, cBadSlot.KernelMap()["badMesh:"], []Shape{ArrayShape(4, ScalarShape(KindFloat))}, ScalarShape(KindFloat), TargetC)
+	if err == nil || !strings.Contains(err.Error(), "expects Float (f32), got i32") {
+		t.Fatalf("Comment #7 expected CompileKernel to reject i32[N] for f32[C] slot, got %v", err)
+	}
+
+	// 7. PR #2 Comment #8: `SpecializeKernelDims` rejects unknown dimension names in `-dims`.
+	cGeom, err := ast.LoadCorpusFile("../../examples/geometry/geometry.lam")
+	if err != nil {
+		t.Fatalf("LoadCorpusFile(geometry.lam): %v", err)
+	}
+	kdQuad := cGeom.KernelMap()["quadGauss9:gauss:zFree:"]
+	if _, _, err := SpecializeKernelDims(cGeom, kdQuad, "P=64"); err == nil || !strings.Contains(err.Error(), `"P"`) {
+		t.Fatalf("Comment #8 expected SpecializeKernelDims to reject unknown dimension P=64, got %v", err)
+	}
+	if _, _, err := SpecializeKernelDims(cGeom, kdQuad, "N=64"); err != nil {
+		t.Fatalf("Comment #8 expected SpecializeKernelDims(N=64) to succeed, got %v", err)
+	}
+}
