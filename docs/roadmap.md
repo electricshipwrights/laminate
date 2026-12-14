@@ -42,7 +42,7 @@ Before adding v2 precision, `.lay`, or solver AD passes, Laminate replaces its c
 
 - **Declarative top-level headers (`module`, `import [as]`, `shape`, module methods, `Type >>` instance methods, and `kernel ... -> R`):**
   - `shape Panel { Vec3 p0. Vec3 p1. Vec3 p2. Vec3 p3 }` (plus parameterized `.lay` buffer-bundle `shape`s like `AMRMesh[C, F]` and `VOFState[C]`) declares an unboxed compile-time `SymVal` product type with statically typed slots, uniform precision across polymorphic `Float` leaves per instance, and fixed ABI layout (`0` SSA ops to construct via `Panel p0: ...` or read via `self p0`), while `{ a. b }` packs anonymous right-nested tuples.
-  - **`>>` and `self` are strictly for instance methods on values (`Type >> selector [ ... ]`):** Single-receiver static dispatch over an acyclic DAG enables shape-specific operator overloading (`Complex >> *`, `Vec3 >> +`), while stateless/factory helpers are receiverless module-level methods in a named module (`module Complex`, defaulting to the PascalCase file stem; `zero [ Complex re: 0.0 im: 0.0 ]` is invoked everywhere—both inside `complex.lam` and in importers—as `Complex zero`), eliminating `class >>` and standalone `namespace` declarations.
+  - **`>>` and `self` are strictly for instance methods on values (`Type >> selector [ ... ]`):** Single-receiver static dispatch over an acyclic DAG enables shape-specific operator overloading (`Complex >> *`, `Vec3 >> +`), while stateless/factory helpers are receiverless module-level methods in a named module (`module Complex`, defaulting to the PascalCase file stem, with a same-directory `foo.lam` + `foo.lay` pair forming two stratified halves of a single module `Foo`; `zero [ Complex re: 0.0 im: 0.0 ]` is invoked everywhere as `Complex zero`), eliminating `class >>` and standalone `namespace` declarations.
   - `kernel kw1: Type1 p1 kw2: Type2 p2 -> ReturnType [ ... ]` defines exported GPU/C99/Swift entrypoints with **required prefix parameter types and an explicit `-> ReturnType`** (including C/Java-style postfix array dimensions `T[]`, `T[N]`, and `f64[N*N]`—specialized via `-dims` in Steps 1–4 `.lam` and passed as runtime `int32_t` dimension parameters in Step 5+ `.lay`, with zero `problems.json` compile/AD dependency) whose keyword selectors map 1-for-1 onto labeled Swift APIs (**C8**).
 - **Math-safe binary sub-tiers inside Unary > Binary > Keyword:** **Unary** (`theta cos`, `panel f64`, `9 iota`) **> Binary** (`* / %` > `+ -` > `= ~= < > <= >=` > `& |`) **> Keyword** (`small select: maclaurin else: exact`).
 - **Native Smalltalk eager MUX vs. lazy branch:** Value-argument `cond select: t else: f` lowers to an eager branchless hardware MUX (carrying per-value `fault_bits` tainting in §6.1), whereas block-argument `cond ifTrue: [ ... ] ifFalse: [ ... ]` lowers to structured control flow (`branch`).
@@ -241,8 +241,7 @@ KochinMode >> pairWithPanel: panel [
 ```
 
 ```smalltalk
-"kochin.lay — parallel 2D tree reduction across all M * P threads"
-module Kochin
+"kochin.lay — .lay half of module Kochin; parallel 2D tree reduction across all M * P threads"
 import 'kochin.lam'
 
 kernel kochinRwWeights: f64[M] weights modes: KochinMode[M] modes panels: Panel[P] panels -> f64 [
@@ -262,7 +261,7 @@ Running `lam grad -corpus kochin.lay -word kernel.kochinRwWeights:modes:panels:`
 ### M2: Free-Surface Rankine BEM (`rankine.lay`)
 
 ```smalltalk
-module Rankine
+"rankine.lay + rankine.lam form the two halves of module Rankine"
 import 'rankine.lam'
 
 solvePhiPanels: panels bc: bc [
@@ -284,7 +283,7 @@ kernel rankineEquilibriumPanels: Panel[N] panels initAttitude: Attitude att0 -> 
 ### V1: Mixed-Precision Defect-Correction VOF Time Polish (`vof.lay`)
 
 ```smalltalk
-module Vof
+"vof.lay + vof.lam form the two halves of module Vof"
 import 'vof.lam'
 
 Buffer >> mgVcycleF32: mesh [
