@@ -514,20 +514,21 @@
 <header class="hero">
   <div class="container">
     <div class="eyebrow">Part I &middot; Value Smalltalk Language, Symbolic Pull-Array Compiler &amp; Agent Co-Design Pipeline</div>
-    <h1>Laminate: A 34-Primitive Value Smalltalk Array Language That Compiles to Zero-Overhead C99 &amp; Apple Metal</h1>
+    <h1>Laminate: A 36-Primitive Value Smalltalk Array Language That Compiles to Zero-Overhead C99 &amp; Apple Metal</h1>
     <p class="lead">
       <strong>Laminate</strong> (<code style="color:#7dd3fc;">.lam</code>, CLI <code style="color:#7dd3fc;">./lam</code>) brings
       Smalltalk&rsquo;s readable unary, binary, and keyword message sends to pure functional GPU array programming: nominal
-      <code style="color:#7dd3fc;">shape</code> structs, unboxed <code style="color:#7dd3fc;">{ a. b }</code> tuples, lexical blocks
+      <code style="color:#7dd3fc;">shape</code> structs, recursive <code style="color:#7dd3fc;">f64</code>/<code style="color:#7dd3fc;">f32</code> split-precision casts,
+      unboxed <code style="color:#7dd3fc;">{ a. b }</code> tuples, lexical blocks
       (<code style="color:#7dd3fc;">[ :x | ... ]</code>), and helper <em>plies</em> execute <strong>100% at compile time on an abstract
       symbolic interpreter (<code style="color:#7dd3fc;">SymVal</code>)</strong>&mdash;lowering domain-rich code into flat scalar SSA
       registers, ANF source-to-source reverse-mode adjoints (<code style="color:#6ee7b7;">./lam grad</code>), and fused GPU compute pipelines.
     </p>
     <div class="stat-grid">
       <div class="stat-card">
-        <div class="val">34 Primitives</div>
-        <div class="lbl">Value Smalltalk + Parallel SOACs</div>
-        <div class="sub">Math-safe precedence, nominal <code style="color:#7dd3fc;">shape</code>s, single-receiver traits &amp; zero-copy stencil views</div>
+        <div class="val">36 Primitives</div>
+        <div class="lbl">Value Smalltalk + Split Precision</div>
+        <div class="sub">Math-safe precedence, nominal <code style="color:#7dd3fc;">shape</code>s, recursive <code style="color:#7dd3fc;">f64</code>/<code style="color:#7dd3fc;">f32</code> casts &amp; Metal <code style="color:#7dd3fc;">df64</code></div>
       </div>
       <div class="stat-card">
         <div class="val emerald">0 Heap / 0 Box</div>
@@ -551,7 +552,7 @@
 <nav class="toc">
   <div class="container">
     <a href="#why-laminate">1. Why Value Smalltalk?</a>
-    <a href="#primitives-shapes">2. Shapes &amp; 34 Primitives</a>
+    <a href="#primitives-shapes">2. Shapes &amp; 36 Primitives</a>
     <a href="#compiler-pipeline">3. SymVal &amp; Layup Compiler</a>
     <a href="#reverse-ad">4. Reverse-Mode AD</a>
     <a href="#agent-wdyn">5. Agent Loop &amp; W<sub>dyn</sub></a>
@@ -594,7 +595,7 @@
   <!-- SECTION 2: SHAPES, PRECEDENCE & THE 34 PRIMITIVES                     -->
   <!-- ===================================================================== -->
   <section id="primitives-shapes">
-    <h2>2. Value Shapes, Math-Safe Precedence &amp; the 34 Primitives</h2>
+    <h2>2. Value Shapes, Split Precision &amp; the 36 Primitives</h2>
     <p>
       A Laminate module (<code class="inline">.lam</code>) declares an acyclic DAG of nominal value <code class="inline">shape</code>s,
       compile-time constants, single-receiver instance plies (<code class="inline">Type &gt;&gt; selector [ ... ]</code>), module-level plies
@@ -685,7 +686,7 @@
 <span class="hl-word">origin</span> <span class="hl-brk">[</span> <span class="hl-def">Vec3</span> <span class="hl-word">x:</span> <span class="hl-num">0.0</span> <span class="hl-word">y:</span> <span class="hl-num">0.0</span> <span class="hl-word">z:</span> <span class="hl-num">0.0</span> <span class="hl-brk">]</span></pre>
     </div>
 
-    <h3>B. The 34 Value Smalltalk <code class="inline">.lam</code> Primitives</h3>
+    <h3>B. The 36 Value Smalltalk <code class="inline">.lam</code> Primitives</h3>
     <div class="table-wrap">
       <table>
         <thead>
@@ -699,12 +700,17 @@
           <tr>
             <td><strong>Scalar Arithmetic (6)</strong></td>
             <td><code class="inline">+  -  *  /  %  negated</code></td>
-            <td><code class="inline">i32 &times; i32 &rarr; i32</code> (Euclidean <code class="inline">/</code> and <code class="inline">%</code> for cyclic grid indices); promotes to <code class="inline">f32</code> if either operand is float. Constant-folds integer index expressions at compile time.</td>
+            <td><code class="inline">i32 &times; i32 &rarr; i32</code> (Euclidean <code class="inline">/</code> and <code class="inline">%</code>); <code class="inline">f32</code> or <code class="inline">f64</code> float ops (implicit mixing of runtime <code class="inline">f32</code> + <code class="inline">f64</code> is rejected without an explicit cast; 64-bit float literals specialize polymorphically).</td>
           </tr>
           <tr>
             <td><strong>Transcendentals / SFU (4)</strong></td>
             <td><code class="inline">sin  cos  exp  sqrt</code></td>
-            <td>Unary 32-bit float intrinsics (<code class="inline">x sin</code>, <code class="inline">x sqrt</code>; <code class="inline">sqrt</code> clamps tiny negative round-off in <code class="inline">[-1e-6, 0]</code> to <code class="inline">0</code> and traps below <code class="inline">-1e-6</code> on VM &amp; C99); weighted at <code class="inline">4.0</code> ops in <code class="inline">W<sub>dyn</sub></code>.</td>
+            <td>Unary float intrinsics (<code class="inline">4.0</code> <code class="inline">W<sub>dyn</sub></code> in <code class="inline">f32</code>; 96-bit Cody&ndash;Waite + Heron <code class="inline">df64</code> on Metal/<code class="inline">c-emu</code> weighted at <code class="inline">28.0</code> <code class="inline">W<sub>dyn</sub></code> in <code class="inline">f64</code>; <code class="inline">sqrt</code> clamps <code class="inline">[-1e-6, 0]</code> to <code class="inline">0</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>Precision Casts (2)</strong></td>
+            <td><code class="inline">f32  f64</code></td>
+            <td><code class="inline">Shape</code>- and <code class="inline">Tuple</code>-recursive unary precision casts (<code class="inline">panel f64</code> widens every nested <code class="inline">Float</code> leaf while leaving <code class="inline">i32</code>/<code class="inline">bool</code> unchanged; <code class="inline">0.0</code> <code class="inline">W<sub>dyn</sub></code>, <code class="inline">(f64)&dagger; = f32</code> and <code class="inline">(f32)&dagger; = f64</code>).</td>
           </tr>
           <tr>
             <td><strong>Comparisons, Logic &amp; MUX (10)</strong></td>
@@ -765,7 +771,7 @@
   <!-- Stage 1: .lam Source -->
   <rect x="16" y="34" width="238" height="264" rx="13" fill="url(#archDark)" stroke="#0284c7" stroke-width="1.6"/>
   <text x="135" y="64" text-anchor="middle" font-size="11" font-weight="700" fill="#38bdf8" letter-spacing="0.06em">1 &middot; VALUE SMALLTALK (.LAM)</text>
-  <text x="135" y="88" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700" fill="#f8fafc">34 Primitives + Shapes</text>
+  <text x="135" y="88" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700" fill="#f8fafc">36 Primitives + Shapes</text>
   <line x1="34" y1="104" x2="236" y2="104" stroke="#1e3a5f" stroke-width="1"/>
   <text x="32" y="128" font-size="11.5" fill="#e2e8f0" font-weight="600">&bull; Pure Value Shapes (0 SSA ops)</text>
   <text x="42" y="146" font-family="JetBrains Mono, monospace" font-size="10.4" fill="#7dd3fc">shape Complex { Float re... }</text>
@@ -819,18 +825,18 @@
   <!-- Stage 4a: Apple Metal GPU -->
   <rect x="888" y="34" width="216" height="122" rx="11" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
   <text x="902" y="57" font-size="11" font-weight="700" fill="#047857" letter-spacing="0.05em">4A &middot; APPLE METAL GPU</text>
-  <text x="902" y="79" font-size="12" font-weight="700" fill="#064e3b">Fused .metal &amp; Pipelines</text>
-  <text x="902" y="99" font-size="10.7" fill="#065f46">&bull; Standalone -dims N=1024</text>
+  <text x="902" y="79" font-size="12" font-weight="700" fill="#064e3b">Fused .metal (f32 + df64)</text>
+  <text x="902" y="99" font-size="10.7" fill="#065f46">&bull; MTLMathModeSafe + precise fma</text>
   <text x="902" y="117" font-size="10.7" fill="#065f46">&bull; Zero-atomic GPU reverse AD</text>
-  <text x="902" y="135" font-size="10.7" font-weight="700" fill="#047857">&bull; Device-resident layup loops</text>
+  <text x="902" y="135" font-size="10.7" font-weight="700" fill="#047857">&bull; IEEE binary64 f64 buffer ABI</text>
 
   <!-- Stage 4b: Vectorized C99 -->
   <rect x="888" y="176" width="216" height="122" rx="11" fill="#f0fdf4" stroke="#34d399" stroke-width="1.5"/>
-  <text x="902" y="199" font-size="11" font-weight="700" fill="#047857" letter-spacing="0.05em">4B &middot; VECTORIZED C99 CPU</text>
-  <text x="902" y="221" font-size="12" font-weight="700" fill="#064e3b">clang -O3 (IEEE parity)</text>
-  <text x="902" y="241" font-size="10.7" fill="#065f46">&bull; lam_&lt;words&gt;_&lt;arity&gt; ABI</text>
+  <text x="902" y="199" font-size="11" font-weight="700" fill="#047857" letter-spacing="0.05em">4B &middot; 64-BIT C99 &amp; C-EMU</text>
+  <text x="902" y="221" font-size="12" font-weight="700" fill="#064e3b">clang -O3 -ffp-contract=off</text>
+  <text x="902" y="241" font-size="10.7" fill="#065f46">&bull; 64-bit double* oracle + c-emu</text>
   <text x="902" y="259" font-size="10.7" fill="#065f46">&bull; Zero heap / zero call stack</text>
-  <text x="902" y="277" font-size="10.7" font-weight="700" fill="#047857">&bull; ~1e-6 parity vs Metal GPU</text>
+  <text x="902" y="277" font-size="10.7" font-weight="700" fill="#047857">&bull; G2 1e-6 parity vs Metal GPU</text>
 </svg>
       <div class="diagram-caption">
         <strong>Standalone Typed Kernels, Dual Native Targets:</strong> Typed <code class="inline">kernel</code> signatures compile directly via
@@ -876,10 +882,10 @@
     </div>
 
     <div class="callout">
-      <strong><code class="inline">float32</code> Kernel Buffer ABI &amp; Non-Trapping Apple Metal Semantics:</strong>
+      <strong>Split-Precision Buffer ABI (<code class="inline">double</code> Oracle vs. Metal <code class="inline">f32</code>/<code class="inline">df64</code>) &amp; Safe Math:</strong>
       <ul style="margin:0.45rem 0 0; padding-left:1.2rem;">
-        <li style="margin-bottom:0.35rem;"><strong><code class="inline">float32</code> Buffer Marshaling (<code class="inline">&plusmn;2<sup>24</sup></code> Integer Boundary Precision):</strong> Compiled C99 and Apple Metal entrypoints marshal flattened input and output buffers (<code class="inline">in_buf</code>, <code class="inline">out_buf</code>) as IEEE-754 <code class="inline">float32</code>. Inside a kernel, <code class="inline">i32</code> arithmetic and loop/stencil index expressions execute in full 32-bit signed integers, while integers crossing kernel buffer boundaries are exact up to <strong><code class="inline">&plusmn;2<sup>24</sup></code> (<code class="inline">&plusmn;16,777,216</code>)</strong>.</li>
-        <li><strong>VM/C99 Traps vs. GPU-Safe Metal Clamping:</strong> Because GPU compute shaders cannot abort mid-dispatch, <code class="inline">TargetMetal</code> uses total/clamped fallbacks where the VM and <code class="inline">TargetC</code> trap: integer <code class="inline">/</code> or <code class="inline">%</code> by zero returns <code class="inline">0</code>; float <code class="inline">/ 0.0</code> yields IEEE <code class="inline">&plusmn;Inf</code>/<code class="inline">NaN</code>; <code class="inline">x sqrt</code> clamps all <code class="inline">x &lt; 0</code> to <code class="inline">0</code> (whereas VM/C99 clamp only <code class="inline">[-1e-6, 0]</code> and trap below <code class="inline">-1e-6</code>); out-of-bounds <code class="inline">at:</code> clamps indices to <code class="inline">[0, len - 1]</code>.</li>
+        <li style="margin-bottom:0.35rem;"><strong>64-Bit C99 Oracle &amp; Split-Precision Metal/<code class="inline">c-emu</code>:</strong> <code class="inline">TargetC</code> evaluates both <code class="inline">f32</code> and <code class="inline">f64</code> in 64-bit IEEE <code class="inline">double*</code> buffers (<code class="inline">clang -O3 -ffp-contract=off</code>, <code class="inline">VM vs C</code> at <code class="inline">1e-13</code>). <code class="inline">TargetMetal</code> (<code class="inline">MTLMathModeSafe</code> + <code class="inline">metal::precise::fma</code>) and <code class="inline">-backend c-emu</code> evaluate <code class="inline">f32</code> in 4-byte <code class="inline">float</code> and <code class="inline">f64</code> in unboxed 2-limb <code class="inline">df64 (hi, lo)</code> (~48&ndash;49 mantissa bits), marshaling <code class="inline">f64</code> across buffers as standard 8-byte IEEE-754 <code class="inline">double</code> (<code class="inline">[1e-28, 1e35]</code> compile-time float literal guard).</li>
+        <li><strong>VM/C99 Traps vs. GPU-Safe Metal Clamping:</strong> Because GPU compute shaders cannot abort mid-dispatch, <code class="inline">TargetMetal</code> uses total/clamped fallbacks where the VM, <code class="inline">TargetC</code>, and <code class="inline">TargetCEmu</code> trap: integer <code class="inline">/</code> or <code class="inline">%</code> by zero returns <code class="inline">0</code>; float <code class="inline">/ 0.0</code> yields IEEE <code class="inline">&plusmn;Inf</code>/<code class="inline">NaN</code>; <code class="inline">x sqrt</code> clamps all <code class="inline">x &lt; 0</code> to <code class="inline">0</code> (whereas CPU backends clamp only <code class="inline">[-1e-6, 0]</code> and trap below <code class="inline">-1e-6</code>); out-of-bounds <code class="inline">at:</code> clamps indices to <code class="inline">[0, len - 1]</code>.</li>
       </ul>
     </div>
   </section>
@@ -1018,6 +1024,7 @@
             <td><strong>Differentiated</strong></td>
             <td><code class="inline">+</code> <code class="inline">-</code> <code class="inline">*</code> <code class="inline">/</code> <code class="inline">negated</code> &middot;
                 <code class="inline">sin</code> <code class="inline">cos</code> <code class="inline">exp</code> <code class="inline">sqrt</code> &middot;
+                <code class="inline">f32</code> <code class="inline">f64</code> &middot;
                 <code class="inline">select:else:</code> <code class="inline">ifTrue:ifFalse:</code> &middot;
                 <code class="inline">value</code> <code class="inline">value:</code> <code class="inline">value:value:</code> &middot;
                 <code class="inline">collect:</code> <code class="inline">with:collect:</code> <code class="inline">inject:into:</code> <code class="inline">scan:into:</code> &middot;
@@ -1134,7 +1141,7 @@
   <text x="592" y="114" font-size="12.5" font-weight="700" fill="#0f172a">./lam stats -problems</text>
   <text x="592" y="135" font-size="10.8" fill="#334155">&bull; <tspan font-family="JetBrains Mono, monospace" font-weight="700">L_static:</tspan> name-length invariant</text>
   <text x="592" y="153" font-size="10.8" fill="#334155">&bull; <tspan font-family="JetBrains Mono, monospace" font-weight="700">W_dyn:</tspan> VM dynamic ops/elem</text>
-  <text x="602" y="169" font-family="JetBrains Mono, monospace" font-size="10.1" fill="#0369a1">ALU=1.0, at:=1.5, SFU=4.0</text>
+  <text x="602" y="169" font-family="JetBrains Mono, monospace" font-size="10.1" fill="#0369a1">f32=1/4, df64=6/28, at:=1.5</text>
   <text x="592" y="187" font-size="10.6" fill="#475569">Exposes unhoisted work instantly</text>
 
   <!-- Feedback arc 3 -> 1 -->
@@ -1161,8 +1168,9 @@
         Static cost <code class="inline">L<sub>static</sub> = L<sub>compute</sub> + L<sub>plumbing</sub></code> prices every variable reference, slot read, and keyword argument at
         a flat <code class="inline">0.05</code> regardless of identifier length&mdash;so descriptive Smalltalk names carry <strong>zero verbosity penalty</strong>.
         Dynamic cost <code class="inline">W<sub>dyn</sub></code> counts exact VM-executed hardware operations per primary element
-        (<code class="inline">ALU = 1.0</code>, <code class="inline">at: = 1.5</code>,
-        <code class="inline">SFU [/ % sqrt exp sin cos] = 4.0</code>).
+        (<code class="inline">f32</code>: <code class="inline">ALU = 1.0</code>, <code class="inline">SFU = 4.0</code>;
+        <code class="inline">f64</code>/<code class="inline">df64</code>: <code class="inline">ALU = 6.0</code>, <code class="inline">SFU = 28.0</code>;
+        <code class="inline">at: = 1.5</code>).
       </div>
     </div>
 
@@ -1177,9 +1185,9 @@
         </thead>
         <tbody>
           <tr>
-            <td><strong>1. Multi-Backend Scope, Shape &amp; Parity Gate</strong></td>
-            <td><code class="inline">./lam check -all -backend both|all</code></td>
-            <td>Verifies lexical scopes, definite assignment, acyclic <code class="inline">shape</code>/call DAGs, and C99/Metal static layouts; runs VM + compiled <code class="inline">clang -O3</code> C99 (<code class="inline">both</code>) and live Apple Metal shaders (<code class="inline">-backend all</code>, <code class="inline">fastMathEnabled = NO</code>).</td>
+            <td><strong>1. Multi-Backend Scope, Shape &amp; G2/G3 Parity Gate</strong></td>
+            <td><code class="inline">./lam check -all -backend both|c-emu|all</code></td>
+            <td>Verifies lexical scopes, definite assignment, acyclic <code class="inline">shape</code>/call DAGs, and static layouts; checks 64-bit VM vs <code class="inline">clang -O3 -ffp-contract=off</code> C99 (<code class="inline">1e-13</code>) and <code class="inline">c-emu</code> / live Apple Metal (<code class="inline">MTLMathModeSafe</code>) against default G2 <code class="inline">tol = 1e-6</code> (requiring <code class="inline">g3_budget</code> when <code class="inline">tol &gt; 1e-6</code>).</td>
           </tr>
           <tr class="highlight-row">
             <td><strong>2. Static + Dynamic Op Profile</strong></td>
@@ -1447,10 +1455,10 @@
 <span class="hl-entry">$ go test ./...</span>
 <span class="hl-entry">$ go build -buildvcs=false -o lam ./cmd/lam</span>
 
-<span class="hl-cmt"># 1. Inspect the 34 Value Smalltalk .lam primitives and their GRAD column</span>
+<span class="hl-cmt"># 1. Inspect the 36 Value Smalltalk .lam primitives and their GRAD column</span>
 <span class="hl-entry">$ ./lam primitives</span>
 
-<span class="hl-cmt"># 2. Validate lexical scopes, acyclic DAGs, static GPU layouts, and multi-backend parity (-backend both or -backend all)</span>
+<span class="hl-cmt"># 2. Validate lexical scopes, acyclic DAGs, static GPU layouts, and G2 1e-6 parity (-backend both, c-emu, or all)</span>
 <span class="hl-entry">$ ./lam check -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json -all -backend both</span>
 
 <span class="hl-cmt"># 3. Profile identifier-length-invariant static cost (L_static) and dynamic hardware ops/item (W_dyn)</span>

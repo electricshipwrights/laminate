@@ -49,8 +49,8 @@ func printUsage() {
 	fmt.Println(`lam — Laminate Value Smalltalk Pull-Array & Reverse-Mode AD Compiler (C99 SIMD + Apple Metal MSL)
 
 Commands:
-  primitives   List the 34 Value Smalltalk .lam primitives and their reverse-mode AD status
-  check        Verify acyclic DAG, shape/kernel types, and run tests (-backend vm|c|metal|both|all)
+  primitives   List the 36 Value Smalltalk .lam primitives and their reverse-mode AD status
+  check        Verify acyclic DAG, shape/kernel types, and run tests (-backend vm|c|c-emu|metal|both|all)
   stats        Report identifier-length-invariant static ledger (L_compute + L_plumbing) and dynamic op cost (W_dyn)
   compile      Compile a typed kernel entrypoint (-dims N=1024) to standalone C99 (-O3) and Apple Metal
   pipeline     Compile a multi-stage layup schedule (e.g. "stageA:=1,stageB:=4") into C99 & Metal runners
@@ -90,7 +90,7 @@ func cmdCheck(args []string) error {
 	corpusPath := fs.String("corpus", "corpus.lam", "path to .lam corpus")
 	probsPath := fs.String("problems", "problems.json", "path to problems .json")
 	requireAll := fs.Bool("all", false, "require all problems solved")
-	backend := fs.String("backend", "vm", "execution backend: vm, c (clang -O3), metal (Apple Metal GPU), both (VM + C), or all (VM + C + Metal)")
+	backend := fs.String("backend", "vm", "execution backend: vm (64-bit), c (64-bit oracle), c-emu (CPU f32/df64), metal (Apple Metal GPU), both (VM + C), or all (VM + C + c-emu + Metal)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -120,11 +120,15 @@ func cmdCheck(args []string) error {
 	}
 	passed := 0
 	for _, r := range results {
+		g3Tag := ""
+		if r.IsG3 {
+			g3Tag = fmt.Sprintf(" [G3 tol=%g, budget=%s]", r.Tol, r.G3Budget)
+		}
 		if r.Error == "" {
 			passed++
-			fmt.Printf("  PASS  %-30s %d/%d tests  (L_static=%.2f) [%s]\n", r.ProblemID, r.Passed, r.Total, r.LStatic, *backend)
+			fmt.Printf("  PASS  %-30s %d/%d tests  (L_static=%.2f) [%s]%s\n", r.ProblemID, r.Passed, r.Total, r.LStatic, *backend, g3Tag)
 		} else {
-			fmt.Printf("  FAIL  %-30s %d/%d tests  -- %s\n", r.ProblemID, r.Passed, r.Total, r.Error)
+			fmt.Printf("  FAIL  %-30s %d/%d tests  -- %s%s\n", r.ProblemID, r.Passed, r.Total, r.Error, g3Tag)
 		}
 	}
 	led := c.ComputeLedger()

@@ -22,13 +22,15 @@ var GradSupport = map[string]GradSupportInfo{
 	"+":                   {GradYes, ""},
 	"-":                   {GradYes, ""},
 	"*":                   {GradYes, ""},
-	"/":                   {GradYes, "f32 division; i32 / i32 carries no gradient"},
+	"/":                   {GradYes, "f32/f64 division; i32 / i32 carries no gradient"},
 	"%":                   {GradZero, "integer result"},
-	"negated":             {GradYes, "f32 negation; i32 negated carries no gradient"},
+	"negated":             {GradYes, "f32/f64 negation; i32 negated carries no gradient"},
 	"sin":                 {GradYes, ""},
 	"cos":                 {GradYes, ""},
 	"exp":                 {GradYes, ""},
 	"sqrt":                {GradYes, "gradient is defined as 0 where sqrt(x) is 0"},
+	"f32":                 {GradYes, "shape-/tuple-recursive cast to f32; adjoint is f64 (or ZeroCot on i32)"},
+	"f64":                 {GradYes, "shape-/tuple-recursive cast to f64; adjoint is f32 (or ZeroCot on i32)"},
 	"=":                   {GradZero, "bool result"},
 	"~=":                  {GradZero, "bool result"},
 	"<":                   {GradZero, "bool result"},
@@ -57,7 +59,7 @@ var GradSupport = map[string]GradSupportInfo{
 
 // GradSupportSummary is the short help text printed by `lam grad -h`.
 const GradSupportSummary = `Every Value Smalltalk .lam primitive is differentiable (run 'lam primitives' for the per-primitive GRAD column):
-  yes      + - * / negated   sin cos exp sqrt
+  yes      + - * / negated   sin cos exp sqrt   f32 f64
            select:else: ifTrue:ifFalse:   value value: value:value:
            at: rotate: sliceFrom:dropLast: shift3d:by:
            collect: with:collect: inject:into: scan:into:
