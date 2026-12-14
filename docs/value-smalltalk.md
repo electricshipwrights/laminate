@@ -11,8 +11,8 @@ Laminate replaces its v1 concatenative stack surface with **Value Smalltalk**: c
 So that Phase 1 Step 1 has an exact, self-contained implementation target, Value Smalltalk lands across Phase 1 as follows:
 
 - **Phase 1 Step 1 (Frontend, Self-Contained `Kernel` ABI, & ANF `lam grad` over `f32`/`i32`/`bool`):**
-  - Full Value Smalltalk lexer, parser, pretty-printer, `import '...'`, `shape Name { ... }`, `namespace Name`, top-level constants, `Type >> selector` / `Shape class >> selector` plies, and typed `Kernel >>` entrypoints (`Kernel >> rotatePoints: []Complex pts by: f32 phi [ ... ]`).
-  - Self-contained compilation and AD: `lam compile` and `lam grad` type-check and emit C99 / Metal / VJP code directly from `.lam` source with **no dependency on `problems.json`** (`[]T` and `[N]T` `Kernel >>` array lengths pass as runtime `int` kernel parameters; JSON fixture files are used solely by `lam check` unit tests and `lam stats` dynamic op profiling).
+  - Full Value Smalltalk lexer, parser, pretty-printer, `import '...'`, `shape Name { ... }`, `namespace Name`, top-level constants, `Type >> selector` / `Shape class >> selector` plies, and typed `Kernel >>` entrypoints (`Kernel >> rotatePoints: Complex[] pts by: f32 phi [ ... ]`).
+  - Self-contained compilation and AD: `lam compile` and `lam grad` type-check and emit C99 / Metal / VJP code directly from `.lam` source with **no dependency on `problems.json`** (`T[]` and `T[N]` `Kernel >>` array lengths pass as runtime `int` kernel parameters; JSON fixture files are used solely by `lam check` unit tests and `lam stats` dynamic op profiling).
   - All `.lam` primitives in §4.1 (except `f64`/`f32` precision casts), including `.lam` `shift3d:by:` and `lam pipeline -schedule` over `Kernel >>` entrypoints so `examples/stencil3d` runs unmodified between Step 1 and Step 5.
   - ANF `lam grad` with generated nominal cotangent and tape `shape`s, `ZeroCot` zero-byte inactive markers (§5), shell-safe `-word` CLI targets, idempotent `-write` regeneration, and identifier-length-invariant `L_static` (§6, re-baselined from v1).
   - Explicit detection of v1 concatenative source (`: name ... ;`, `@entry`, `#` line comments), emitting a clear `"v1 concatenative syntax detected; Laminate v2 expects Value Smalltalk"` diagnostic rather than a generic parse failure.
@@ -20,7 +20,7 @@ So that Phase 1 Step 1 has an exact, self-contained implementation target, Value
   - **Step 2:** `f64` / `f32` unary casts, `[1e-28, 1e35]` float literal exponent guard, 64-bit C/VM oracle, `c-emu`, and Metal `df64`.
   - **Step 3:** 64-bit partial evaluation (`Known` / `KnownFault`), constant-table hoisting to Metal `constant` / C99 `static const`, budgeted fold unrolling, and `0_adj` pruning.
   - **Step 4:** Value-carried `fault_bits` ABI and `lam check -grad`.
-  - **Step 5 & Phases 2–3:** `.lay` runtime `[N]T` `Buffer` language (§4.2), moving `shift3d:by:halo:` to `.lay`, retiring `lam pipeline -schedule`, and migrating `laminate-physics`.
+  - **Step 5 & Phases 2–3:** `.lay` runtime `T[N]` `Buffer` language (§4.2), moving `shift3d:by:halo:` to `.lay`, retiring `lam pipeline -schedule`, and migrating `laminate-physics`.
   - **Step 6:** `lam compile -target swift` generating `@frozen public struct` `shape`s, labeled Swift methods, and command-buffer batching.
 
 ---
@@ -79,15 +79,15 @@ A `.lam` or `.lay` file contains five declarative top-level forms:
    }
 
    shape VOFState {
-       [C]f32 u.
-       [C]f32 v.
-       [C]f32 w.
-       [C]f64 p.
-       [C]f32 alpha
+       f32[C] u.
+       f32[C] v.
+       f32[C] w.
+       f64[C] p.
+       f32[C] alpha
    }
    ```
    - Every slot specifies an explicit `SlotTypeExpr` and lowercase slot name (`SlotDecl := SlotTypeExpr LowerIdent`, separated by `.` with an optional trailing `.`), fixing buffer and struct layouts **100% statically at the `shape` declaration**.
-   - **`.lam` value `shape`s vs. `.lay` container `shape`s:** A `.lam` `shape` may hold scalars (`Float`, `f32`, `f64`, `i32`, `bool`, `ZeroCot`), `Tuple`s, literal-sized arrays `[9]f32`, and earlier `.lam` `shape`s (`0` SSA ops to construct or project; valid as buffer elements `[P]Panel`). A `.lay` container `shape` (such as `AMRMesh` or `VOFState`) may also hold runtime-sized `[C]T` `Buffer` slots; it represents a compile-time bundle of device/host buffer handles (valid as a `Kernel >>` parameter/result or `.lay` state, never nested inside `[N]...` array elements).
+   - **`.lam` value `shape`s vs. `.lay` container `shape`s:** A `.lam` `shape` may hold scalars (`Float`, `f32`, `f64`, `i32`, `bool`, `ZeroCot`), `Tuple`s, literal-sized arrays (`f32[9]`, `Float[9]`), and earlier `.lam` `shape`s (`0` SSA ops to construct or project; valid as buffer elements `Panel[P]`). A `.lay` container `shape` (such as `AMRMesh` or `VOFState`) may also hold runtime-sized `T[C]` `Buffer` slots; it represents a compile-time bundle of device/host buffer handles (valid as a `Kernel >>` parameter/result or `.lay` state, never nested inside `T[N]` array elements).
    - Slot names must be unique within the `shape` and **cannot** shadow reserved words or built-in unary selectors (`asTuple`, `length`, `value`, `not`, `negated`, `sin`, `cos`, `exp`, `sqrt`, `iota`).
    - Synthesizes: class-side keyword constructor (`Complex re: r im: i`), instance-side unary slot readers (`z re`, `z im`), and—for `.lam` value `shape`s with $k \ge 2$ slots—`Complex fromTuple: aTuple` and `z asTuple`.
 3. **Explicit stateless helper namespaces (`namespace`):**
@@ -105,7 +105,7 @@ A `.lam` or `.lay` file contains five declarative top-level forms:
    - **Class-side `shape` & `namespace` plies (`<Shape> class >> selector [ ... ]` or `<Namespace> >> selector [ ... ]`):** Zero-runtime-slot static methods invoked on the global name (`Complex zero`, `Geometry gaussPoint: i`). Referencing `self` is a compile error.
    - **Exported entrypoints (`Kernel >> selector [ ... ]`):**
      ```smalltalk
-     Kernel >> rotatePoints: []Complex pts by: f32 phi [
+     Kernel >> rotatePoints: Complex[] pts by: f32 phi [
          | rot |
          rot := phi cis.
          pts collect: [ :p | rot * p ]
@@ -123,20 +123,22 @@ TopDecl      := 'import' StringLit '.'?
               | UpperIdent ':=' Expr '.'
               | MethodDecl
 SlotDecl     := SlotTypeExpr LowerIdent
-SlotTypeExpr := 'Float' | TypeExpr                  "`Float` leaves stay f32/f64-polymorphic inside shapes"
+SlotTypeExpr := ('Float' | BaseType) ('[' DimSpec ']')*   "`Float` and `Float[9]` stay f32/f64-polymorphic inside shapes"
 KernelHeader := 'Kernel' '>>' (LowerIdent | (Keyword TypeExpr LowerIdent)+)
-TypeExpr     := 'f32' | 'f64' | 'i32' | 'bool' | 'ZeroCot'
-              | UpperIdent ('f32' | 'f64')?         "bare shape specializes `Float` leaves to f32; `Panel f64` to f64"
-              | '{' TypeExpr ('.' TypeExpr)+ '}'    "anonymous right-nested Tuple"
-              | '[' DimSpec ']' TypeExpr            "array/buffer: [9]f32, []Complex, [N]f64, [N*N]f64"
+TypeExpr     := BaseType ('[' DimSpec ']')*               "C/Java postfix arrays: f32[9], Complex[], f64[N], f64[N*N]"
+BaseType     := 'f32' | 'f64' | 'i32' | 'bool' | 'ZeroCot'
+              | UpperIdent ('f32' | 'f64')?               "bare shape specializes `Float` leaves to f32; `Panel f64` to f64"
+              | '{' TypeExpr ('.' TypeExpr)+ '}'          "anonymous right-nested Tuple"
+              | '(' TypeExpr ')'                          "grouping, e.g. `(Panel f64)[P]`"
 DimSpec      := /* empty */ | DimAtom ('*' DimAtom)*
 DimAtom      := IntLit | Ident
 ```
 
-- **Polymorphic `Float` specialization at `Kernel >>` boundaries:** Inside a `Kernel >>` `TypeExpr`, writing bare `Complex` or `Panel` specializes any polymorphic `Float` leaves of that `shape` to `f32` (`8` bytes for `Complex`, `48` bytes for `Panel`), while writing `Complex f64` or `Panel f64` (Step 2+) specializes all `Float` leaves to `f64` (`16` bytes / `96` bytes), leaving `i32`, `bool`, and concrete `f32`/`f64` slots unchanged.
+- **`LL(1)` disambiguation before `[ Body ]`:** In `Kernel >> kw: TypeExpr LowerIdent [ ... ]`, postfix `[DimSpec]` brackets attach to `TypeExpr` *before* the parameter name `LowerIdent`, whereas the `[` opening the method body always appears *after* `LowerIdent`.
+- **Polymorphic `Float` specialization at `Kernel >>` boundaries:** Inside a `Kernel >>` `TypeExpr`, writing bare `Complex` or `Panel[P]` specializes any polymorphic `Float` leaves of that `shape` to `f32` (`8` bytes for `Complex`, `48` bytes per `Panel`), while writing `Complex f64` or `(Panel f64)[P]` (Step 2+) specializes all `Float` leaves to `f64` (`16` bytes / `96` bytes), leaving `i32`, `bool`, and concrete `f32`/`f64` slots unchanged.
 - **Self-contained array dimensions (`DimSpec` — no `problems.json` dependency):**
-  - Literal `[9]f32` fixes compile-time length `9`.
-  - Unindexed `[]Complex` introduces a fresh anonymous runtime dimension for that parameter (`> 0`), while named `[N]f64` / `[N*N]f64` unifies dimensions across parameters: every symbolic `Ident` (`N`, `M`, `C`) appearing in a product (`[N*N]f64`, `[N*M]Complex`) binds linearly from its 1D `[N]...` parameter (or exact integer square root when `[N*N]...` is the sole occurrence of `N`), and generated C99/Metal/Swift entrypoints receive runtime `int` dimension arguments and verify all dimension equations before kernel execution.
+  - Literal `f32[9]` fixes compile-time length `9`.
+  - Unindexed `Complex[]` introduces a fresh anonymous runtime dimension for that parameter (`> 0`), while named `f64[N]` / `f64[N*N]` unifies dimensions across parameters: every symbolic `Ident` (`N`, `M`, `C`) appearing in a product (`f64[N*N]`, `Complex[N*M]`) binds linearly from its 1D `T[N]` parameter (or exact integer square root when `T[N*N]` is the sole occurrence of `N`), and generated C99/Metal/Swift entrypoints receive runtime `int` dimension arguments and verify all dimension equations before kernel execution.
 
 ---
 
@@ -198,7 +200,7 @@ User methods **cannot** invent new binary operator tokens; binary overloads on u
 1. **Single-Receiver Static Acyclic Dispatch (`0.5 * v` Rule):**
    - Dispatch resolves **solely on the static receiver type** over a strictly acyclic call DAG (`ValidateAndSortDAG`); recursion is a compile error.
    - User methods **cannot** redefine built-in primitives on built-in types (`Float >> +`, `Array >> collect:` are rejected).
-   - **Trait lookup order:** For scalar receivers (`Float` or `Int`), lookup checks concrete type (`Float` or `Int`) $\rightarrow$ `Number` $\rightarrow$ `Value`. For `Tuple`, `Array`, `.lay` `Buffer`, `ZeroCot`, or a `shape`, lookup checks that type $\rightarrow$ `Value` (arrays dispatch on `Array`/`Buffer` generically, never element-specialized `[Complex] >> ...`).
+   - **Trait lookup order:** For scalar receivers (`Float` or `Int`), lookup checks concrete type (`Float` or `Int`) $\rightarrow$ `Number` $\rightarrow$ `Value`. For `Tuple`, `Array`, `.lay` `Buffer`, `ZeroCot`, or a `shape`, lookup checks that type $\rightarrow$ `Value` (arrays dispatch on `Array`/`Buffer` generically, never element-specialized `Complex[] >> ...`).
    - **Mixed scalar–`shape` binary ops:** Because dispatch is receiver-only, `0.5 * v` dispatches to primitive `Float >> *`, which rejects a `shape` argument with a targeted diagnostic: *"`Float >> *` expects `Float` or `Int`, got `Vec3`; write scalar-shape scaling on the shape (e.g. `v scale: 0.5`)"*.
 2. **Scope-Local `:=` & Immutable Block Capture:** Assigning to an outer scope's variable inside `[ :x | ... ]` is a compile error directing the author to `inject:into:`. Straight-line rebinding in the same scope (`x := x + 1.0`) lowers to fresh SSA `x_1`.
 3. **Compile-Time-Only Blocks (`[ :x | ... ]`):** Blocks (`KindQuot`) may be passed directly to SOACs and `ifTrue:ifFalse:`, bound to local `| temps |`, passed to helper plies, and invoked via `value` / `value:` / `value:value:` (both SOACs and `ifTrue:ifFalse:` accept block variables as well as literal `[ ... ]` blocks). Blocks **cannot** be placed in `Tuple`s, `shape`s, or `Array`s/`Buffer`s, returned from `select:else:` or `ifTrue:ifFalse:`, or appear in `Kernel >>` signatures.
@@ -222,21 +224,21 @@ User methods **cannot** invent new binary operator tokens; binary overloads on u
 | **Views & Indexing** | `n iota` · `arr length` · `arr at: idx` · `arr rotate: k` · `arr sliceFrom: s dropLast: d` · `arr shift3d: dims by: delta` | `0`-copy pull-array index rewrites (`n`, `s`, `d` integer literals; 0-based `at:`). `iota`, `length`: **zero**; `at:`, `rotate:`, `sliceFrom:dropLast:`, `shift3d:by:`: **yes**. *(`shift3d:` moves to `.lay` in Step 5.)* |
 | **Array SOACs** | `arr collect: [ :x \| ... ]`<br>`a with: b collect: [ :x :y \| ... ]`<br>`arr inject: init into: [ :acc :x \| ... ]`<br>`arr scan: init into: [ :acc :x \| ... ]` | `map`, `zip`, `reduce` (parallel sum-like, parallel selection/max/min-like, or sequential `scan`-replayed general fold), and `scan`. **yes**. |
 
-### 4.2 `.lay` Runtime `[N]` Buffer & Solver Stage Primitives *(Step 5 & Phases 2–3 — 13 Messages)*
+### 4.2 `.lay` Runtime `T[N]` Buffer & Solver Stage Primitives *(Step 5 & Phases 2–3 — 13 Messages)*
 
-`.lay` shares Value Smalltalk's grammar, `shape`s, `{ ... }` zero-copy buffer zip-tuples, and host-scalar `.lam` ply sends, adding 13 stage primitives (all **yes** under `lam grad`; runtime `n iota` in `.lay` produces a lazy index range `[N]i32` with `0` DRAM allocation for `n iota collect: [ :i | ... ]`):
+`.lay` shares Value Smalltalk's grammar, `shape`s, `{ ... }` zero-copy buffer zip-tuples, and host-scalar `.lam` ply sends, adding 13 stage primitives (all **yes** under `lam grad`; runtime `n iota` in `.lay` produces a lazy index range `i32[N]` with `0` DRAM allocation for `n iota collect: [ :i | ... ]`):
 
 | Message Signature | Types & Block Contract | Semantics & Reverse-Mode AD (`GRAD`: **yes**) |
 |---|---|---|
-| `buf collect: [ :a \| ... ]` | `[N]A` (or `n iota` / `{ buf1. view2 }`), `[:a \| A -> B] -> [N]B` | 1 fused `N`-thread dispatch; VJP runs `collect:` of ply VJP (`0` atomics). |
-| `bufA with: bufB collect: [ :a :b \| ... ]` | `[N]A`, `[N]B`, `[:a :b \| A, B -> C] -> [N]C` | 1 fused `N`-thread zip dispatch; VJP runs `collect:` splitting `{ dA. dB }`. |
-| `bufA with: bufB collect2d: [ :a :b \| ... ]` | `[N]A`, `[M]B`, `[:a :b \| A, B -> C] -> [N*M]C` | 1 fused `N * M` 2D dispatch; VJP runs two `reduce2dWith:init:into:` passes. |
-| `buf shift3d: dims by: delta halo: mode` | `[N]A`, `{i32. i32. i32}`, `{i32. i32. i32}`, `#periodic\|#zero -> [N]A` | `0`-copy 3D view; adjoint is `shift3d: dims by: delta negated halo: mode`. |
-| `buf inject: init into: [ :acc :a \| ... ]` | `[N]A`, `Acc`, `[:acc :a \| Acc, A -> Acc] -> Acc` | **Verified associative 2-pass GPU tree reduction** (see rule below); VJP broadcasts `dAcc` (sum) or one-hot scatters to winning index (selection). |
-| `modes reduce2dWith: panels init: z into: [ :m :p \| ... ]` | `[M]A`, `[P]B`, `Acc` (float-only leaves), `[:m :p \| A, B -> Acc] -> [M]Acc` | **Additive 2D tree reduction** (`z + sum_p block(m, p)` via leafwise float `+` on `Acc`); VJP transposes `(M, P) -> (P, M)`. |
-| `dest scatterAddFrom: src using: [ :a \| ... ]` | `[N]C`, `[M]A`, `[:a \| A -> {i32. C} \| [K]{i32. C}] -> [N]C` | Deterministic sort + segmented leafwise `+` reduction (CSR hoist when static); dual to `.lam` `at:`. |
-| `mat luSolve: rhs` | `[N*N]f64`, `[N]f64 -> [N]f64` | Deterministic dense $Ax = b$; VJP solves $A^T\lambda = \bar{x}$ reusing $LU$ factors. |
-| `b pcgFrom: x0 tol: t maxIters: m operator: [ :x \| ... ] precond: [ :r \| ... ]` | `[N]T`, `[N]T`, `f64`, `i32`, `[:x \| [N]T->[N]T]`, `[:r \| [N]T->[N]T] -> [N]T` | Matrix-free SPD PCG (`FAULT_NOCONVERGE` on miss); VJP solves $A\lambda = \bar{x}$ (`0` steps taped). |
+| `buf collect: [ :a \| ... ]` | `A[N]` (or `n iota` / `{ buf1. view2 }`), `[:a \| A -> B] -> B[N]` | 1 fused `N`-thread dispatch; VJP runs `collect:` of ply VJP (`0` atomics). |
+| `bufA with: bufB collect: [ :a :b \| ... ]` | `A[N]`, `B[N]`, `[:a :b \| A, B -> C] -> C[N]` | 1 fused `N`-thread zip dispatch; VJP runs `collect:` splitting `{ dA. dB }`. |
+| `bufA with: bufB collect2d: [ :a :b \| ... ]` | `A[N]`, `B[M]`, `[:a :b \| A, B -> C] -> C[N*M]` | 1 fused `N * M` 2D dispatch; VJP runs two `reduce2dWith:init:into:` passes. |
+| `buf shift3d: dims by: delta halo: mode` | `A[N]`, `{i32. i32. i32}`, `{i32. i32. i32}`, `#periodic\|#zero -> A[N]` | `0`-copy 3D view; adjoint is `shift3d: dims by: delta negated halo: mode`. |
+| `buf inject: init into: [ :acc :a \| ... ]` | `A[N]`, `Acc`, `[:acc :a \| Acc, A -> Acc] -> Acc` | **Verified associative 2-pass GPU tree reduction** (see rule below); VJP broadcasts `dAcc` (sum) or one-hot scatters to winning index (selection). |
+| `modes reduce2dWith: panels init: z into: [ :m :p \| ... ]` | `A[M]`, `B[P]`, `Acc` (float-only leaves), `[:m :p \| A, B -> Acc] -> Acc[M]` | **Additive 2D tree reduction** (`z + sum_p block(m, p)` via leafwise float `+` on `Acc`); VJP transposes `(M, P) -> (P, M)`. |
+| `dest scatterAddFrom: src using: [ :a \| ... ]` | `C[N]`, `A[M]`, `[:a \| A -> {i32. C} \| {i32. C}[K]] -> C[N]` | Deterministic sort + segmented leafwise `+` reduction (CSR hoist when static); dual to `.lam` `at:`. |
+| `mat luSolve: rhs` | `f64[N*N]`, `f64[N] -> f64[N]` | Deterministic dense $Ax = b$; VJP solves $A^T\lambda = \bar{x}$ reusing $LU$ factors. |
+| `b pcgFrom: x0 tol: t maxIters: m operator: [ :x \| ... ] precond: [ :r \| ... ]` | `T[N]`, `T[N]`, `f64`, `i32`, `[:x \| T[N]->T[N]]`, `[:r \| T[N]->T[N]] -> T[N]` | Matrix-free SPD PCG (`FAULT_NOCONVERGE` on miss); VJP solves $A\lambda = \bar{x}$ (`0` steps taped). |
 | `b bicgstabFrom: x0 tol: t maxIters: m operator: [ :x \| ... ] precond: [ :r \| ... ]` | Same signature as `pcgFrom:...` for nonsymmetric $A$ | Nonsymmetric BiCGSTAB; VJP synthesizes linear transpose `precondT:` and solves $A^T\lambda = \bar{x}$. |
 | `x0 convergeTol: t maxIters: m step: [ :x \| ... ]` | `X`, `f64`, `i32`, `[:x \| X -> { X. f64 }] -> X` | Runs until `relRes <= t`; VJP uses Implicit Function Theorem $(I - J_x^T)\lambda = \bar{x}^*$. |
 | `s0 evolveSteps: n checkpoints: k step: [ :s \| ... ]` | `S`, `i32`, `i32`, `[:s \| S -> S] -> S` | Ping-pong evolution; VJP uses fixed `k`-snapshot Revolve ring (`O(1)` memory). |
@@ -254,7 +256,7 @@ User methods **cannot** invent new binary operator tokens; binary overloads on u
 
 - **Shell-safe `-word` CLI target syntax (zero spaces, `>>`, or shell globs):**
   - `Kernel` entrypoints (no `-in` flag needed): `lam grad -corpus kochin.lay -word Kernel.kochinRwWeights:modes:panels:`.
-  - Helper plies (requiring `-in` to specify polymorphic input shapes): `<Receiver>.<selector>` (`Float.cis`), `<Shape>.class.<selector>` (`Complex.class.zero`), and alphanumeric operator aliases for binary methods (`+`$\rightarrow$`add:`, `-`$\rightarrow$`sub:`, `*`$\rightarrow$`mul:`, `/`$\rightarrow$`div:`, `%`$\rightarrow$`mod:`, `=`$\rightarrow$`eq:`, `~=`$\rightarrow$`ne:`, `<`$\rightarrow$`lt:`, `>`$\rightarrow$`gt:`, `<=`$\rightarrow$`le:`, `>=`$\rightarrow$`ge:`, `&`$\rightarrow$`and:`, `|`$\rightarrow$`or:`, e.g. `Complex.mul:`).
+  - Helper plies (requiring `-in` to specify polymorphic input shapes, e.g. `-in "Complex[4]; f32"`): `<Receiver>.<selector>` (`Float.cis`), `<Shape>.class.<selector>` (`Complex.class.zero`), and alphanumeric operator aliases for binary methods (`+`$\rightarrow$`add:`, `-`$\rightarrow$`sub:`, `*`$\rightarrow$`mul:`, `/`$\rightarrow$`div:`, `%`$\rightarrow$`mod:`, `=`$\rightarrow$`eq:`, `~=`$\rightarrow$`ne:`, `<`$\rightarrow$`lt:`, `>`$\rightarrow$`gt:`, `<=`$\rightarrow$`le:`, `>=`$\rightarrow$`ge:`, `&`$\rightarrow$`and:`, `|`$\rightarrow$`or:`, e.g. `Complex.mul:`).
   - **Higher-order plies:** Helper plies that take block parameters (invoking a parameter via `value...` or passing it to a SOAC / `ifTrue:ifFalse:`) are compile-time combinators differentiated after inlining at first-order call sites and **cannot** be standalone `-word` targets.
 - **Collision-Free Nominal Cotangent `shape` & `ZeroCot` Slots:**
   For any first-order method `Recv >> selector` of parameter count `k` (`Recv` written `<Shape>Class` for `class >>` methods), `lam grad` synthesizes:
@@ -264,10 +266,10 @@ User methods **cannot** invent new binary operator tokens; binary overloads on u
       ...
   }
   ```
-  - **Collision-free stem `<Recv>_<selectorWords>_<k>`:** Joins `Recv`, each keyword/unary/alias word separated by `_`, and the explicit parameter arity `<k>` (unary `Float >> scale` $\rightarrow$ `Float_scale_0Grad`, keyword `Float >> scale:` $\rightarrow$ `Float_scale_1Grad`, `Complex >> normSq` $\rightarrow$ `Complex_normSq_0Grad` vs. `ComplexNorm >> sq` $\rightarrow$ `ComplexNorm_sq_0Grad`; overridable via `-name`). Any unindexed `[]T` parameter on `Kernel >>` binds a fresh symbolic dimension `[N_i]T` shared across the generated `vjp:`, `Tape`, and `Grad` signatures so input and cotangent buffer lengths stay unified.
+  - **Collision-free stem `<Recv>_<selectorWords>_<k>`:** Joins `Recv`, each keyword/unary/alias word separated by `_`, and the explicit parameter arity `<k>` (unary `Float >> scale` $\rightarrow$ `Float_scale_0Grad`, keyword `Float >> scale:` $\rightarrow$ `Float_scale_1Grad`, `Complex >> normSq` $\rightarrow$ `Complex_normSq_0Grad` vs. `ComplexNorm >> sq` $\rightarrow$ `ComplexNorm_sq_0Grad`; overridable via `-name`). Any unindexed `T[]` parameter on `Kernel >>` binds a fresh symbolic dimension `T[N_i]` shared across the generated `vjp:`, `Tape`, and `Grad` signatures so input and cotangent buffer lengths stay unified.
   - **Fixed slot list & `ZeroCot` for non-differentiable / opted-out buffers:**
     - Slots always list `dSelf` first (for instance methods; omitted for `Kernel >>`, `Namespace >>`, and `class >>`), followed by `d<PascalParam>` for every parameter in declaration order.
-    - By default (no `-active` flag), every float-bearing parameter is active (regardless of whether the body references it, so editing a method body never alters its `Grad` `shape`), while non-differentiable parameters (`i32`, `bool`, `[N]i32`, `[N]bool`, or `shape`s with no float leaves)—plus any parameter explicitly masked out via `-active 1,0,...`—receive slot type **`ZeroCot`** (`0` registers, `0` buffer bytes allocated, empty `@frozen public struct ZeroCot {}` in Swift).
+    - By default (no `-active` flag), every float-bearing parameter is active (regardless of whether the body references it, so editing a method body never alters its `Grad` `shape`), while non-differentiable parameters (`i32`, `bool`, `i32[N]`, `bool[N]`, or `shape`s with no float leaves)—plus any parameter explicitly masked out via `-active 1,0,...`—receive slot type **`ZeroCot`** (`0` registers, `0` buffer bytes allocated, empty `@frozen public struct ZeroCot {}` in Swift).
   - Under `-keep-primal`, the combined VJP returns `{ primalOut. gradShape }`.
 - **Combined VJP Selectors:**
   - Unary `Recv >> msg` $\rightarrow$ `Recv >> msgVjp: dOut` *(on `Kernel >>`: `Kernel >> msgVjp: OutType dOut`)*
@@ -277,11 +279,11 @@ User methods **cannot** invent new binary operator tokens; binary overloads on u
   Synthesizes `shape <Recv>_<selectorWords>_<k>Tape { ... }` (using `ZeroCot empty` when no primal values need saving):
   - **Forward** (appends `Fwd` to the first selector word while keeping all remaining keywords, returning `{ primalOut. tape }`):
     - Unary `Float >> cis` $\rightarrow$ `Float >> cisFwd`
-    - Keyword `Kernel >> solve: [N*N]f64 a rhs: [N]f64 b` $\rightarrow$ `Kernel >> solveFwd: [N*N]f64 a rhs: [N]f64 b`
+    - Keyword `Kernel >> solve: f64[N*N] a rhs: f64[N] b` $\rightarrow$ `Kernel >> solveFwd: f64[N*N] a rhs: f64[N] b`
     - Binary `Complex >> * other` $\rightarrow$ `Complex >> mulFwd: other`
   - **Backward** (returns `<Recv>_<selectorWords>_<k>Grad`):
     - For **helper plies** (`Recv != Kernel`): `<Recv>_<selectorWords>_<k>Tape >> bwd: dOut`.
-    - For **`Kernel >>` entrypoints**: `Kernel >> <selectorWords>_<k>_bwd: <TapeShape> tape dOut: <OutType> dOut` (e.g. `solve:rhs:` $\rightarrow$ `Kernel >> solve_rhs_2_bwd: Kernel_solve_rhs_2Tape tape dOut: [N]f64 dOut` vs. `solve:tol:` $\rightarrow$ `Kernel >> solve_tol_2_bwd:...`), preventing prefix collisions while keeping both halves exported `Kernel >>` entrypoints.
+    - For **`Kernel >>` entrypoints**: `Kernel >> <selectorWords>_<k>_bwd: <TapeShape> tape dOut: <OutType> dOut` (e.g. `solve:rhs:` $\rightarrow$ `Kernel >> solve_rhs_2_bwd: Kernel_solve_rhs_2Tape tape dOut: f64[N] dOut` vs. `solve:tol:` $\rightarrow$ `Kernel >> solve_tol_2_bwd:...`), preventing prefix collisions while keeping both halves exported `Kernel >>` entrypoints.
 - **Idempotent `lam grad -write`:** Re-running `lam grad -write` on a corpus that already contains the target's generated `...Grad` / `...Tape` `shape`s and VJP/Fwd/Bwd methods **replaces those generated declarations in place** rather than appending duplicate definitions.
 
 ---
