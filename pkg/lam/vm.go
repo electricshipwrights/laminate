@@ -1219,12 +1219,31 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			if err != nil {
 				return true, Value{}, err
 			}
-			uShape, ok := unifySelectShapes(res.Shape, otherShape)
+			var uShape Shape
+			var ok bool
+			if (IsFloatKind(res.Kind) && otherShape.Kind == KindInt) || (res.Kind == KindInt && IsFloatKind(otherShape.Kind)) {
+				_, fk, _, _, rErr := resolveBinaryNumericKind(res.Kind, otherShape.Kind, "ifTrue:ifFalse:")
+				if rErr == nil {
+					uShape = DefaultConcreteShape(ScalarShape(fk))
+					ok = true
+				}
+			} else {
+				uShape, ok = UnifyShapes(res.Shape, otherShape)
+				if ok {
+					uShape = DefaultConcreteShape(uShape)
+				}
+			}
 			if !ok {
 				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s",
 					res.Shape.String(), otherShape.String())
 			}
-			coerced, err := coerceValueForSelect(res, DefaultConcreteShape(uShape))
+			if res.Kind == KindInt && IsFloatKind(uShape.Kind) {
+				if uShape.Kind == KindFloat64 {
+					return true, Float64Val(float64(res.I32)), nil
+				}
+				return true, FloatVal64(float64(res.I32)), nil
+			}
+			coerced, err := CoerceValueToShape(res, uShape)
 			return true, coerced, err
 		}
 	}
@@ -1371,7 +1390,8 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 					return true, Value{}, err
 				}
 			}
-			return true, acc, nil
+			acc, err := CoerceValueToShape(acc, DefaultConcreteShape(accShape))
+			return true, acc, err
 
 		case "scan:into:":
 			acc, op := args[0], args[1]
@@ -1396,6 +1416,14 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 					return true, Value{}, err
 				}
 				out = append(out, acc)
+			}
+			finalElemShape := DefaultConcreteShape(accShape)
+			for i := range out {
+				var cErr error
+				out[i], cErr = CoerceValueToShape(out[i], finalElemShape)
+				if cErr != nil {
+					return true, Value{}, cErr
+				}
 			}
 			av, err := ArrayVal(out)
 			return true, av, err

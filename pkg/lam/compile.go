@@ -1675,6 +1675,117 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 		recvType, recv.Shape.String(), e.Selector)
 }
 
+func evalConstPolyFloat64(v SymVal) (float64, bool) {
+	if v.Kind == KindInt {
+		iv, ok := parseConstI32Expr(v.Expr)
+		return float64(iv), ok
+	}
+	if v.Kind != KindFloatLit {
+		return 0, false
+	}
+	if v.PolyOp == "" {
+		return v.ConstF64, true
+	}
+	switch v.PolyOp {
+	case "+", "-", "*", "/":
+		if v.PolyA == nil || v.PolyB == nil {
+			return 0, false
+		}
+		a, okA := evalConstPolyFloat64(*v.PolyA)
+		b, okB := evalConstPolyFloat64(*v.PolyB)
+		if !okA || !okB {
+			return 0, false
+		}
+		switch v.PolyOp {
+		case "+":
+			return a + b, true
+		case "-":
+			return a - b, true
+		case "*":
+			return a * b, true
+		case "/":
+			if b == 0.0 {
+				return 0, false
+			}
+			return a / b, true
+		}
+	case "negated", "sin", "cos", "exp", "sqrt":
+		if v.PolyA == nil {
+			return 0, false
+		}
+		a, okA := evalConstPolyFloat64(*v.PolyA)
+		if !okA {
+			return 0, false
+		}
+		switch v.PolyOp {
+		case "negated":
+			return -a, true
+		case "sin":
+			return math.Sin(a), true
+		case "cos":
+			return math.Cos(a), true
+		case "exp":
+			return math.Exp(a), true
+		case "sqrt":
+			if a < -1e-6 {
+				return 0, false
+			}
+			if a < 0.0 {
+				return 0.0, true
+			}
+			return math.Sqrt(a), true
+		}
+	}
+	return 0, false
+}
+
+func (c *compiler) tryEvalPolyFloatLitCmp(sel string, a, b SymVal, depth int) (SymVal, bool) {
+	if depth > 6 {
+		return SymVal{}, false
+	}
+	if av, okA := evalConstPolyFloat64(a); okA {
+		if bv, okB := evalConstPolyFloat64(b); okB {
+			var cmp bool
+			switch sel {
+			case "=":
+				cmp = av == bv
+			case "~=":
+				cmp = av != bv
+			case "<":
+				cmp = av < bv
+			case ">":
+				cmp = av > bv
+			case "<=":
+				cmp = av <= bv
+			case ">=":
+				cmp = av >= bv
+			default:
+				return SymVal{}, false
+			}
+			bStr := "false"
+			if cmp {
+				bStr = "true"
+			}
+			return c.letScalar(KindBool, bStr), true
+		}
+	}
+	if a.PolyOp == "select" && a.PolyA != nil && a.PolyB != nil && a.PolyCond != "" {
+		if tCmp, okT := c.tryEvalPolyFloatLitCmp(sel, *a.PolyA, b, depth+1); okT {
+			if fCmp, okF := c.tryEvalPolyFloatLitCmp(sel, *a.PolyB, b, depth+1); okF {
+				return c.letScalar(KindBool, fmt.Sprintf("((%s) ? (%s) : (%s))", a.PolyCond, tCmp.Expr, fCmp.Expr)), true
+			}
+		}
+	}
+	if b.PolyOp == "select" && b.PolyA != nil && b.PolyB != nil && b.PolyCond != "" {
+		if tCmp, okT := c.tryEvalPolyFloatLitCmp(sel, a, *b.PolyA, depth+1); okT {
+			if fCmp, okF := c.tryEvalPolyFloatLitCmp(sel, a, *b.PolyB, depth+1); okF {
+				return c.letScalar(KindBool, fmt.Sprintf("((%s) ? (%s) : (%s))", b.PolyCond, tCmp.Expr, fCmp.Expr)), true
+			}
+		}
+	}
+	return SymVal{}, false
+}
+
 func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (bool, SymVal, error) {
 	if (sel == "f32" || sel == "f64") && len(args) == 0 {
 		res, err := c.castSymFloatPrec(recv, sel == "f64", true)
@@ -1799,29 +1910,10 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				return true, c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", recv.Expr, op, b.Expr)), nil
 			}
 			if fk == KindFloatLit {
-				if recv.PolyOp == "" && b.PolyOp == "" {
-					var cmp bool
-					switch sel {
-					case "=":
-						cmp = recv.ConstF64 == b.ConstF64
-					case "~=":
-						cmp = recv.ConstF64 != b.ConstF64
-					case "<":
-						cmp = recv.ConstF64 < b.ConstF64
-					case ">":
-						cmp = recv.ConstF64 > b.ConstF64
-					case "<=":
-						cmp = recv.ConstF64 <= b.ConstF64
-					case ">=":
-						cmp = recv.ConstF64 >= b.ConstF64
-					}
-					bStr := "false"
-					if cmp {
-						bStr = "true"
-					}
-					return true, c.letScalar(KindBool, bStr), nil
+				if cmpSym, ok := c.tryEvalPolyFloatLitCmp(sel, recv, b, 0); ok {
+					return true, cmpSym, nil
 				}
-				fk = KindFloat
+				fk = KindFloat64
 			}
 			as := c.specializeFloatSym(recv, fk)
 			bs := c.specializeFloatSym(b, fk)
