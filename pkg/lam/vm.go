@@ -1577,7 +1577,12 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			n := len(recv.Elems)
 			if nx <= 0 || ny <= 0 || nz <= 0 || nx > n || ny > n/nx || nx*ny*nz != n {
-				return true, Value{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nx, ny, nz, n)
+				if len(argASTs) >= 1 && argASTs[0].Kind == ast.ExprTuple && len(argASTs[0].Tuple) == 3 &&
+					argASTs[0].Tuple[0].Kind == ast.ExprInt && argASTs[0].Tuple[1].Kind == ast.ExprInt && argASTs[0].Tuple[2].Kind == ast.ExprInt {
+					return true, Value{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nx, ny, nz, n)
+				}
+				fmDims |= FaultOOB
+				nx, ny, nz = n, 1, 1
 			}
 			emod := func(a, m int) int {
 				r := a % m

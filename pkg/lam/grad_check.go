@@ -990,7 +990,7 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 					}
 					break
 				}
-				vjpOracleTol := math.Max(OracleVMvsCTol, tol)
+				vjpOracleTol := math.Min(OracleVMvsCTol, tol)
 				if !ValuesApproxEqual(vmGradVal, cGradVal, vjpOracleTol, vjpOracleTol) {
 					res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit VJP mismatch > %g): vm=%s, c=%s",
 						tIdx+1, vjpOracleTol, vmGradVal.String(), cGradVal.String())
