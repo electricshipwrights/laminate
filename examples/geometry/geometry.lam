@@ -1,80 +1,232 @@
-# Domain-agnostic 2D/3D computational geometry, special functions & Pegasus root-finding in Laminate (.lam)
+"Domain-agnostic 2D/3D computational geometry, special functions & Pegasus root-finding in Laminate Value Smalltalk (.lam)"
 
-# === Zero-SSA Routing Plies ([plumb]: sigils + digits only) ===
-: ~^ [ ^ ] \ ~ ;
-: \~ [ ~ ] \ ;
-: ~\~ ~ \~ ;
-: \~~ \~ ~ ;
-: ~\ \ ~ ;
-: \^ [ ^ ] \ ;
-: \^\ \^ \ ;
-: ^2 ~^ ~^ ;
-: ._ . _ ;
-: .~_ . ~ _ ;
-: ~. ~ . ;
-: ~, ~ , ;
-: \. [ . ] \ ;
-: \, [ , ] \ ;
-: .\\ [ . ] \ \ ;
-: .\~ . \~ ;
-: ,^. , ^ . ;
-: ,, , , ;
-: .. . . ;
-: ..\ [ .. ] \ ;
-: ~1 \. . \~ ;
-: ~2 \ , ;
-: ~\~\ [ ~\~ ] \ ;
+module Geometry
 
-# === Compute & Combinator Plies ([comp]: >= 1 ASCII letter) ===
-: muld [ * ] \ ;
-: sq ^ * ;
-: sum_sq2 sq ~ sq + ;
-: max ^2 > ~\~ select ;
-: pos? 0.0 > ;
-: rev-sub ~ - ;
-: nonzero ^ 0.0 = 1.0 0.0 select + ;
+shape Complex {
+    Float re.
+    Float im
+}
 
-: pair_map \. ^ \~ i [ i ] ~2 ;
-: pair_with ' pair_map ;
-: pair_zip [ ~1 ] \ ^ ~\~\ i [ i ] ~2 ;
-: curry_map ' map ;
+shape Vec3 {
+    Float x.
+    Float y.
+    Float z
+}
 
-# 2D complex phasors & SO(2) rotations
-: cis ^ cos ~ sin , ;
-: c_add [ + ] pair_zip ;
-: c_scale [ * ] pair_with ;
-: c_mul ^2 ~1 * muld - ~\~ ~1 ~\~ * muld + , ;
-: cross2 \. . ~ \~ * muld - ;
-: rot_cw ,^. ~1 * muld + [ . ~ cross2 ] ~\ , ;
+shape Panel {
+    Vec3 p0.
+    Vec3 p1.
+    Vec3 p2.
+    Vec3 p3
+}
 
-# 3D vector algebra for bilinear surface quadrature
-: v3_add ~1 c_add [ + ] ~2 ;
-: v3_scale \. ^ \~ c_scale muld , ;
-: v3_det_yz [ .~_ ] \ .~_ ~1 ~\~ * muld - ;
-: v3_cross_step ^2 v3_det_yz ~\~ [ .. \~ ~, , ] \ .. \~ ~, , ;
-: v3_fma2 [ \. v3_scale v3_add ] pair_with ;
-: v3_sum_diff . ^2 v3_add ~\~ ~ -1.0 v3_scale v3_add , ;
+shape GaussPt {
+    Float xi.
+    Float eta.
+    Float weight
+}
 
-# Smooth spherical-Bessel ratio 3*j1(u)/u = 3*(sin(u) - u*cos(u))/u^3 with Maclaurin crossover at u^2 < 0.04
-: bessel_j1_ratio * 0.5 * ^ -1.0 * ~ ^ sq ^ 0.04 < ~ ^ -1.0 15120.0 / * 1.0 280.0 / + ~^ * -0.1 + * 1.0 + \~ [ ^ ^ cis . ~\~ * - 3.0 * ~ ^ sq * [ ~^ ] \ 1.0 ~ select / ] ~\ select ~, ;
+shape QuadSample {
+    Float x.
+    Float y.
+    Float z.
+    Float weight
+}
 
-# Sutherland-Hodgman / Green's theorem clipped 2D polygon area below horizontal line y' <= h
-: reduce_minmax ^ 0 at [ ~1 ,^. > ~. select [ ,^. < ~. select ] \ , ] reduce ;
-: x_intercept ,^. .~_ [ .~_ ] ~\ - nonzero [ ^ . cross2 ] \ / ;
-: clamp_pt [ ^ .~_ pos? ] \ \~ ~ select ;
-: clipped_poly_area ~ cis ~, [ . [ rot_cw . ] \ - , ] ' map ^ 1 rotate [ x_intercept 0.0 , \. ^ [ clamp_pt ] ~\ [ clamp_pt ] \ cross2 ] zip 0.0 [ + ] reduce 0.5 * ^ pos? ~ 0.0 select ;
+shape PegasusBracket {
+    Float a.
+    Float fa.
+    Float b.
+    Float fb.
+    i32 steps
+}
 
-# 12-step Pegasus bracketed secant root-finder written as a fold over `12 iota`
-: pegasus_next [ . . 1 - ~ \~ \^ ~ \^ ~ ~1 [ [ ^ \~ - ] \ ] \ ,^. * pos? ~. ^ \~ rev-sub nonzero / 0.5 ~ select * + ] ~\ ;
-: pegasus_finish [ .~_ ~ ^ .~_ \~ ,^. * pos? [ ^ . + nonzero ~ .~_ ~ / ] \ [ ~ [ \. * , ] \ ] ~\ \~ select ] \^\ \~ ~ ,, ;
-: pegasus_step [ _ ] \ pegasus_next ;
-: pegasus_loop [ [ 12 ,, ] \ ] \ ' [ 12 iota ~ ] \ reduce .~_ ._ ._ ;
-: eval_area_err ^ [ ~ . [ ~ \. clipped_poly_area ] \ - ] \ ~, ;
-: eval_keep_ctx ~ \^ ~ [ eval_area_err ] \ ;
-: solve_clip_level [ , [ . cis [ rot_cw .~_ ^ , ] ' map reduce_minmax ] \^\ ] \ , \. eval_keep_ctx [ ~ ] \ eval_keep_ctx [ pegasus_step eval_area_err pegasus_finish ] pegasus_loop ;
+Number >> sq [
+    self * self
+]
 
-# === Entrypoints ===
-@g1_poly_area ^ 1 rotate [ cross2 ] zip 0.0 [ + ] reduce 0.5 * ;
-@g2_rotate_pts cis [ c_mul ] ' map ;
-@g3_quad_gauss9 , [ [ [ .. \, . ~, , [ v3_sum_diff ] pair_map . ~1 , \, , [ v3_sum_diff [ 0.25 v3_scale ] pair_map ] pair_map ] ~\ ] .\\ [ [ [ .. ~\~ ] \ ^ [ .~_ ] pair_map ~\~ ~ v3_fma2 ^ .~_ [ ~, ~ v3_fma2 ] \ \. v3_cross_step v3_cross_step v3_det_yz sum_sq2 ~ sq + 1e-30 + sqrt \~~ * , ] curry_map ] \ [ ^ 0.0 [ .~_ + ] reduce 1e-20 max ] \ ~, [ ~1 / [ ..\ - 0.0 ^2 < ~\~ select ] ~2 ,, ] curry_map ] curry_map ;
-@g4_clip_level_root solve_clip_level ;
+Float >> max: other [
+    (self > other) select: self else: other
+]
+
+Float >> min: other [
+    (self < other) select: self else: other
+]
+
+Float >> nonZero [
+    (self = 0.0) select: 1.0 else: self
+]
+
+"2D complex phasors & SO(2) rotations"
+Float >> cis [
+    Complex re: self cos im: self sin
+]
+
+Complex >> + other [
+    Complex re: self re + other re im: self im + other im
+]
+
+Complex >> * other [
+    Complex
+        re: self re * other re - (self im * other im)
+        im: self re * other im + (self im * other re)
+]
+
+Complex >> cross: other [
+    self re * other im - (self im * other re)
+]
+
+Complex >> rotateCwBy: cs [
+    Complex
+        re: self re * cs re + (self im * cs im)
+        im: cs re * self im - (cs im * self re)
+]
+
+"3D vector algebra for bilinear surface quadrature"
+Vec3 >> + other [
+    Vec3 x: self x + other x y: self y + other y z: self z + other z
+]
+
+Vec3 >> - other [
+    Vec3 x: self x - other x y: self y - other y z: self z - other z
+]
+
+Vec3 >> scale: s [
+    Vec3 x: self x * s y: self y * s z: self z * s
+]
+
+Vec3 >> cross: other [
+    Vec3
+        x: self y * other z - (self z * other y)
+        y: self z * other x - (self x * other z)
+        z: self x * other y - (self y * other x)
+]
+
+Vec3 >> normSq [
+    self x sq + self y sq + self z sq
+]
+
+"Smooth spherical-Bessel ratio 3*j1(u)/u = 3*(sin(u) - u*cos(u))/u^3 with Maclaurin crossover at u^2 < 0.04"
+besselJ1RatioK: k dz: dz [
+    | u u2 small mac cs num u3 exact ratio |
+    u := k * dz * 0.5.
+    u2 := u sq.
+    small := u2 < 0.04.
+    mac := 1.0 + (u2 * (-0.1 + (u2 * (1.0 / 280.0 + (u2 * (-1.0 / 15120.0)))))).
+    cs := u cis.
+    num := (cs im - (u * cs re)) * 3.0.
+    u3 := u * u2.
+    exact := num / (small select: 1.0 else: u3).
+    ratio := small select: mac else: exact.
+    { ratio. u negated }
+]
+
+"Sutherland-Hodgman / Green's theorem clipped 2D polygon area below horizontal line y' <= h"
+clippedAreaOf: rotPoly below: h [
+    | shifted nextEdges rawArea |
+    shifted := rotPoly collect: [ :p | Complex re: p re im: p im - h ].
+    nextEdges := shifted rotate: 1.
+    rawArea := (shifted with: nextEdges collect: [ :a :b |
+        | xInt intercept aClamped bClamped |
+        xInt := (a cross: b) / (b im - a im) nonZero.
+        intercept := Complex re: xInt im: 0.0.
+        aClamped := (a im > 0.0) select: intercept else: a.
+        bClamped := (b im > 0.0) select: intercept else: b.
+        aClamped cross: bClamped
+    ]) inject: 0.0 into: [ :acc :term | acc + term ].
+    (rawArea * 0.5) max: 0.0
+]
+
+clippedPolyArea: poly angle: angle level: h [
+    | cs rotPoly |
+    cs := angle cis.
+    rotPoly := poly collect: [ :p | p rotateCwBy: cs ].
+    Geometry clippedAreaOf: rotPoly below: h
+]
+
+"12-step Pegasus bracketed secant root-finder over `12 iota`"
+PegasusBracket >> nextCandidate [
+    | w |
+    w := (self fa * self fb > 0.0)
+        select: 0.5
+        else: self fa / (self fa - self fb) nonZero.
+    self a + ((self b - self a) * w)
+]
+
+PegasusBracket >> updateAt: xNew residual: fNew [
+    | sameSign damp nextA nextFa |
+    sameSign := self fb * fNew > 0.0.
+    damp := self fb / (self fb + fNew) nonZero.
+    nextA := sameSign select: self a else: self b.
+    nextFa := sameSign select: self fa * damp else: self fb.
+    PegasusBracket a: nextA fa: nextFa b: xNew fb: fNew steps: self steps - 1
+]
+
+"=== Exported Kernels ==="
+
+kernel polyArea: Complex[N] pts -> f32 [
+    | nextPts terms |
+    nextPts := pts rotate: 1.
+    terms := pts with: nextPts collect: [ :a :b | a cross: b ].
+    (terms inject: 0.0 into: [ :acc :t | acc + t ]) * 0.5
+]
+
+kernel rotatePoints: Complex[N] pts by: f32 phi -> Complex[N] [
+    | rot |
+    rot := phi cis.
+    pts collect: [ :p | rot * p ]
+]
+
+kernel quadGauss9: Panel[N] panels gauss: GaussPt[9] gauss zFree: f32 zFree -> QuadSample[N][9] [
+    panels collect: [ :panel |
+        | s03 d03 s12 d12 c00 c10 c01 c11 rawSamples totalArea |
+        s03 := panel p0 + panel p3.
+        d03 := panel p3 - panel p0.
+        s12 := panel p1 + panel p2.
+        d12 := panel p2 - panel p1.
+        c00 := (s12 + s03) scale: 0.25.
+        c10 := (s12 - s03) scale: 0.25.
+        c01 := (d12 + d03) scale: 0.25.
+        c11 := (d12 - d03) scale: 0.25.
+        rawSamples := gauss collect: [ :gp |
+            | tEta tXi pos jac da |
+            tEta := c01 + (c11 scale: gp xi).
+            tXi := c10 + (c11 scale: gp eta).
+            pos := c00 + (c10 scale: gp xi) + (tEta scale: gp eta).
+            jac := ((tXi cross: tEta) normSq + 1e-30) sqrt.
+            da := gp weight * jac.
+            QuadSample x: pos x y: pos y z: pos z weight: da
+        ].
+        totalArea := (rawSamples inject: 0.0 into: [ :sum :s | sum + s weight ]) max: 1e-20.
+        rawSamples collect: [ :s |
+            QuadSample
+                x: s x
+                y: s y
+                z: ((s z - zFree) min: 0.0)
+                weight: s weight / totalArea
+        ]
+    ]
+]
+
+kernel clipLevelRoot: Complex[N] poly angle: f32 angle targetArea: f32 targetArea -> f32 [
+    | cs rotPoly y0 minMax yMin yMax fa0 fb0 initBracket finalBracket |
+    cs := angle cis.
+    rotPoly := poly collect: [ :p | p rotateCwBy: cs ].
+    y0 := (rotPoly at: 0) im.
+    minMax := rotPoly inject: { y0. y0 } into: [ :bounds :p |
+        | lo hi |
+        { lo. hi } := bounds.
+        { lo min: p im. hi max: p im }
+    ].
+    { yMin. yMax } := minMax.
+    fa0 := (Geometry clippedAreaOf: rotPoly below: yMin) - targetArea.
+    fb0 := (Geometry clippedAreaOf: rotPoly below: yMax) - targetArea.
+    initBracket := PegasusBracket a: yMin fa: fa0 b: yMax fb: fb0 steps: 12.
+    finalBracket := 12 iota inject: initBracket into: [ :br :step |
+        | xNew fNew |
+        xNew := br nextCandidate.
+        fNew := (Geometry clippedAreaOf: rotPoly below: xNew) - targetArea.
+        br updateAt: xNew residual: fNew
+    ].
+    finalBracket b
+]

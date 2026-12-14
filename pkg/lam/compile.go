@@ -18,12 +18,21 @@ const (
 )
 
 // FlatCount returns the number of flat float32 ABI slots occupied by a Shape.
+// Note: `KindZeroCot` occupies 0 slots!
 func FlatCount(s Shape) int {
 	switch s.Kind {
+	case KindZeroCot:
+		return 0
 	case KindFloat, KindInt, KindBool:
 		return 1
 	case KindPair:
 		return FlatCount(*s.Left) + FlatCount(*s.Right)
+	case KindShape:
+		sum := 0
+		for _, sl := range s.SlotShapes {
+			sum += FlatCount(sl)
+		}
+		return sum
 	case KindArray:
 		return s.ArrayLen * FlatCount(*s.Elem)
 	default:
@@ -32,13 +41,10 @@ func FlatCount(s Shape) int {
 }
 
 // FlattenValue serializes any Laminate data Value into flat float32 ABI slots.
-//
-// Kernel Buffer ABI Note: All kernel inputs and outputs (including KindInt and KindBool)
-// cross the host/kernel buffer boundary (`in_buf` / `out_buf`) as IEEE-754 float32 slots.
-// Inside compiled kernels, KindInt executes in 32-bit signed `int` registers, but integer
-// values marshaled across the kernel boundary lose precision above 2^24 (16,777,216).
 func FlattenValue(v Value, dst *[]float32) {
 	switch v.Kind {
+	case KindZeroCot:
+		// 0 slots
 	case KindFloat:
 		*dst = append(*dst, v.F32)
 	case KindInt:
@@ -52,6 +58,10 @@ func FlattenValue(v Value, dst *[]float32) {
 	case KindPair:
 		FlattenValue(*v.Left, dst)
 		FlattenValue(*v.Right, dst)
+	case KindShape:
+		for _, fv := range v.Fields {
+			FlattenValue(fv, dst)
+		}
 	case KindArray:
 		for _, el := range v.Elems {
 			FlattenValue(el, dst)
@@ -62,6 +72,8 @@ func FlattenValue(v Value, dst *[]float32) {
 // UnflattenValue reconstructs a Laminate data Value of the given Shape from flat float32 ABI slots.
 func UnflattenValue(s Shape, src []float32, offset *int) Value {
 	switch s.Kind {
+	case KindZeroCot:
+		return ZeroCotVal()
 	case KindFloat:
 		v := src[*offset]
 		*offset++
@@ -79,6 +91,13 @@ func UnflattenValue(s Shape, src []float32, offset *int) Value {
 		r := UnflattenValue(*s.Right, src, offset)
 		pv, _ := PairVal(l, r)
 		return pv
+	case KindShape:
+		fields := make([]Value, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fields[i] = UnflattenValue(sl, src, offset)
+		}
+		sv, _ := ShapeVal(s, fields)
+		return sv
 	case KindArray:
 		elems := make([]Value, s.ArrayLen)
 		for i := 0; i < s.ArrayLen; i++ {
@@ -90,37 +109,67 @@ func UnflattenValue(s Shape, src []float32, offset *int) Value {
 	return FloatVal(0)
 }
 
-// SymVal is a compile-time symbolic value on the compiler's abstract stack.
-// Notice that `pair`, `unpair`, `dup`, `swap`, `dip`, `curry`, `rotate`, and `slice` manipulate
-// SymVal structures purely at compile time with ZERO runtime overhead.
+// SymVal is a compile-time symbolic value during SROA + pull-array lowering.
+// Tuples, nominal `shape`s, `ZeroCot`, lexical bindings, `rotate:`, `sliceFrom:dropLast:`, and `shift3d:by:`
+// manipulate SymVal structures purely at compile time with zero runtime overhead.
 type SymVal struct {
-	Kind  Kind
-	Shape Shape
-	Expr  string // C/MSL SSA scalar expression for KindFloat, KindInt, KindBool
-	Left  *SymVal
-	Right *SymVal
-	// KindQuot:
-	Bound []SymVal
-	Nodes []ast.Node
-	// KindArray:
-	Arr *SymArray
+	Kind   Kind
+	Shape  Shape
+	Expr   string   // C/MSL SSA scalar expression for KindFloat, KindInt, KindBool
+	Left   *SymVal  // KindPair
+	Right  *SymVal  // KindPair
+	Fields []SymVal // KindShape
+	Arr    *SymArray
+
+	// KindQuot (compile-time lexical block closure):
+	QuotParams  []string
+	QuotBody    ast.Body
+	QuotCapt    map[string]SymVal
+	QuotHasSelf bool
+	QuotSelf    *SymVal
 }
 
 type SymArray struct {
 	Len        int
 	ElemShape  Shape
-	IsComputed bool // true if produced by map/zip and not yet materialized
+	IsComputed bool // true if produced by collect:/with:collect: and not yet materialized
 	ElemAt     func(c *compiler, idxExpr string) (SymVal, error)
-	matBufName string // set once materialized in scope
+}
+
+type symEnv struct {
+	vars    map[string]SymVal
+	hasSelf bool
+	self    SymVal
 }
 
 type compiler struct {
-	target Target
-	dict   map[string][]ast.Node
-	lines  []string
-	indent int
-	nextID int
-	depth  int
+	target      Target
+	corpus      *ast.Corpus
+	shapes      map[string]ast.ShapeDecl
+	consts      map[string]ast.ConstDecl
+	constCache  map[string]SymVal
+	modMethods  map[string]ast.MethodDecl
+	lines       []string
+	indent      int
+	nextID      int
+	depth       int
+	activeCalls map[string]bool
+}
+
+func newCompiler(c *ast.Corpus, target Target) *compiler {
+	if c == nil {
+		c = &ast.Corpus{Module: "Main"}
+	}
+	return &compiler{
+		target:      target,
+		corpus:      c,
+		shapes:      c.ShapeMap(),
+		consts:      c.ConstMap(),
+		constCache:  map[string]SymVal{},
+		modMethods:  c.ModuleMethodMap(),
+		indent:      1,
+		activeCalls: map[string]bool{},
+	}
 }
 
 func (c *compiler) fresh(prefix string) string {
@@ -162,11 +211,10 @@ func fmtF32Literal(f float32) string {
 	return s + "f"
 }
 
-// readFromImmutableBuf creates lazy leaf expressions against a read-only buffer (such as `in_buf`)
-// without emitting eager `letScalar` loads for unused tuple components—critical for zero-copy
-// multi-component stencil pulls like D3Q19 `shift3d` where each neighbor shift extracts 1 of 20 fields!
 func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape) SymVal {
 	switch s.Kind {
+	case KindZeroCot:
+		return SymVal{Kind: KindZeroCot, Shape: s}
 	case KindFloat:
 		return SymVal{Kind: KindFloat, Shape: s, Expr: fmt.Sprintf("%s[%s]", bufExpr, baseExpr)}
 	case KindInt:
@@ -175,9 +223,24 @@ func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape
 		return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(%s[%s] != 0.0f)", bufExpr, baseExpr)}
 	case KindPair:
 		l := c.readFromImmutableBuf(bufExpr, baseExpr, *s.Left)
-		rOff := fmt.Sprintf("(%s + %d)", baseExpr, FlatCount(*s.Left))
+		rOff := baseExpr
+		if lFlat := FlatCount(*s.Left); lFlat > 0 {
+			rOff = fmt.Sprintf("(%s + %d)", baseExpr, lFlat)
+		}
 		r := c.readFromImmutableBuf(bufExpr, rOff, *s.Right)
 		return SymVal{Kind: KindPair, Shape: s, Left: &l, Right: &r}
+	case KindShape:
+		fields := make([]SymVal, len(s.SlotShapes))
+		curOff := 0
+		for i, sl := range s.SlotShapes {
+			offExpr := baseExpr
+			if curOff > 0 {
+				offExpr = fmt.Sprintf("(%s + %d)", baseExpr, curOff)
+			}
+			fields[i] = c.readFromImmutableBuf(bufExpr, offExpr, sl)
+			curOff += FlatCount(sl)
+		}
+		return SymVal{Kind: KindShape, Shape: s, Fields: fields}
 	case KindArray:
 		stride := FlatCount(*s.Elem)
 		elemShape := *s.Elem
@@ -187,6 +250,9 @@ func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape
 			ElemShape:  elemShape,
 			IsComputed: false,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				if stride == 0 {
+					return cc.readFromImmutableBuf(bufExpr, baseExpr, elemShape), nil
+				}
 				baseVar := cc.letScalar(KindInt, fmt.Sprintf("(%s + (%s) * %d)", baseExpr, idxExpr, stride))
 				return cc.readFromImmutableBuf(bufExpr, baseVar.Expr, elemShape), nil
 			},
@@ -198,6 +264,8 @@ func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape
 
 func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal {
 	switch s.Kind {
+	case KindZeroCot:
+		return SymVal{Kind: KindZeroCot, Shape: s}
 	case KindFloat:
 		return c.letScalar(KindFloat, fmt.Sprintf("%s[%s]", bufExpr, baseExpr))
 	case KindInt:
@@ -206,9 +274,24 @@ func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal 
 		return c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != 0.0f)", bufExpr, baseExpr))
 	case KindPair:
 		l := c.readFromBuf(bufExpr, baseExpr, *s.Left)
-		rOff := fmt.Sprintf("(%s + %d)", baseExpr, FlatCount(*s.Left))
+		rOff := baseExpr
+		if lFlat := FlatCount(*s.Left); lFlat > 0 {
+			rOff = fmt.Sprintf("(%s + %d)", baseExpr, lFlat)
+		}
 		r := c.readFromBuf(bufExpr, rOff, *s.Right)
 		return SymVal{Kind: KindPair, Shape: s, Left: &l, Right: &r}
+	case KindShape:
+		fields := make([]SymVal, len(s.SlotShapes))
+		curOff := 0
+		for i, sl := range s.SlotShapes {
+			offExpr := baseExpr
+			if curOff > 0 {
+				offExpr = fmt.Sprintf("(%s + %d)", baseExpr, curOff)
+			}
+			fields[i] = c.readFromBuf(bufExpr, offExpr, sl)
+			curOff += FlatCount(sl)
+		}
+		return SymVal{Kind: KindShape, Shape: s, Fields: fields}
 	case KindArray:
 		stride := FlatCount(*s.Elem)
 		elemShape := *s.Elem
@@ -218,6 +301,9 @@ func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal 
 			ElemShape:  elemShape,
 			IsComputed: false,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				if stride == 0 {
+					return cc.readFromBuf(bufExpr, baseExpr, elemShape), nil
+				}
 				off := fmt.Sprintf("(%s + (%s) * %d)", baseExpr, idxExpr, stride)
 				return cc.readFromBuf(bufExpr, off, elemShape), nil
 			},
@@ -229,6 +315,8 @@ func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal 
 
 func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 	switch v.Kind {
+	case KindZeroCot:
+		// 0 slots
 	case KindFloat:
 		c.emit("%s[%s] = %s;", bufExpr, baseExpr, v.Expr)
 	case KindInt:
@@ -239,10 +327,28 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 		if err := c.writeToBuf(bufExpr, baseExpr, *v.Left); err != nil {
 			return err
 		}
-		rOff := fmt.Sprintf("(%s + %d)", baseExpr, FlatCount(v.Left.Shape))
+		rOff := baseExpr
+		if lFlat := FlatCount(v.Left.Shape); lFlat > 0 {
+			rOff = fmt.Sprintf("(%s + %d)", baseExpr, lFlat)
+		}
 		return c.writeToBuf(bufExpr, rOff, *v.Right)
+	case KindShape:
+		curOff := 0
+		for _, fv := range v.Fields {
+			offExpr := baseExpr
+			if curOff > 0 {
+				offExpr = fmt.Sprintf("(%s + %d)", baseExpr, curOff)
+			}
+			if err := c.writeToBuf(bufExpr, offExpr, fv); err != nil {
+				return err
+			}
+			curOff += FlatCount(fv.Shape)
+		}
 	case KindArray:
 		stride := FlatCount(v.Arr.ElemShape)
+		if stride == 0 {
+			return nil
+		}
 		idx := c.fresh("wi")
 		c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, v.Arr.Len, idx)
 		c.indent++
@@ -260,8 +366,6 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 	return nil
 }
 
-// materializeArray ensures a computed (map/zip) array is evaluated once into a local register/stack
-// float buffer when consumed inside a kernel, preventing duplicate evaluation on slice/rotate/at/reduce.
 func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 	if v.Kind != KindArray || !v.Arr.IsComputed {
 		return v, nil
@@ -269,6 +373,9 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 	n := v.Arr.Len
 	elemShape := v.Arr.ElemShape
 	stride := FlatCount(elemShape)
+	if stride == 0 {
+		return v, nil
+	}
 	if c.target == TargetMetal && n*stride > 64 {
 		return v, nil
 	}
@@ -302,12 +409,11 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 	return SymVal{Kind: KindArray, Shape: v.Shape, Arr: matArr}, nil
 }
 
-// materializeData recursively materializes any computed arrays inside pairs before capturing or branching.
 func (c *compiler) materializeData(v SymVal) (SymVal, error) {
-	if v.Kind == KindArray {
+	switch v.Kind {
+	case KindArray:
 		return c.materializeArray(v)
-	}
-	if v.Kind == KindPair {
+	case KindPair:
 		l, err := c.materializeData(*v.Left)
 		if err != nil {
 			return SymVal{}, err
@@ -317,6 +423,16 @@ func (c *compiler) materializeData(v SymVal) (SymVal, error) {
 			return SymVal{}, err
 		}
 		return SymVal{Kind: KindPair, Shape: v.Shape, Left: &l, Right: &r}, nil
+	case KindShape:
+		fields := make([]SymVal, len(v.Fields))
+		for i := range v.Fields {
+			mf, err := c.materializeData(v.Fields[i])
+			if err != nil {
+				return SymVal{}, err
+			}
+			fields[i] = mf
+		}
+		return SymVal{Kind: KindShape, Shape: v.Shape, Fields: fields}, nil
 	}
 	return v, nil
 }
@@ -328,11 +444,17 @@ func flattenScalars(v SymVal, out *[]SymVal) {
 	case KindPair:
 		flattenScalars(*v.Left, out)
 		flattenScalars(*v.Right, out)
+	case KindShape:
+		for _, fv := range v.Fields {
+			flattenScalars(fv, out)
+		}
 	}
 }
 
 func unflattenScalars(s Shape, vars []string, kinds []Kind, idx *int) SymVal {
 	switch s.Kind {
+	case KindZeroCot:
+		return SymVal{Kind: KindZeroCot, Shape: s}
 	case KindFloat, KindInt, KindBool:
 		v := SymVal{Kind: kinds[*idx], Shape: s, Expr: vars[*idx]}
 		*idx++
@@ -341,22 +463,14 @@ func unflattenScalars(s Shape, vars []string, kinds []Kind, idx *int) SymVal {
 		l := unflattenScalars(*s.Left, vars, kinds, idx)
 		r := unflattenScalars(*s.Right, vars, kinds, idx)
 		return SymVal{Kind: KindPair, Shape: s, Left: &l, Right: &r}
+	case KindShape:
+		fields := make([]SymVal, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fields[i] = unflattenScalars(sl, vars, kinds, idx)
+		}
+		return SymVal{Kind: KindShape, Shape: s, Fields: fields}
 	}
 	return SymVal{}
-}
-
-type symStack struct {
-	items []SymVal
-}
-
-func (s *symStack) push(v SymVal) { s.items = append(s.items, v) }
-func (s *symStack) pop(op string) (SymVal, error) {
-	if len(s.items) == 0 {
-		return SymVal{}, fmt.Errorf("compile %s: stack underflow", op)
-	}
-	v := s.items[len(s.items)-1]
-	s.items = s.items[:len(s.items)-1]
-	return v, nil
 }
 
 func (c *compiler) asF32Expr(v SymVal) string {
@@ -367,16 +481,22 @@ func (c *compiler) asF32Expr(v SymVal) string {
 }
 
 func (c *compiler) symSelect(condExpr string, tVal, fVal SymVal) (SymVal, error) {
+	if tVal.Kind == KindQuot || fVal.Kind == KindQuot {
+		return SymVal{}, fmt.Errorf("compile select:else: cannot select over block closures")
+	}
 	if (tVal.Kind == KindFloat || tVal.Kind == KindInt) && (fVal.Kind == KindFloat || fVal.Kind == KindInt) {
 		if tVal.Kind == KindInt && fVal.Kind == KindInt {
 			return c.letScalar(KindInt, fmt.Sprintf("((%s) ? (%s) : (%s))", condExpr, tVal.Expr, fVal.Expr)), nil
 		}
 		return c.letScalar(KindFloat, fmt.Sprintf("((%s) ? %s : %s)", condExpr, c.asF32Expr(tVal), c.asF32Expr(fVal))), nil
 	}
-	if !tVal.Shape.Equal(fVal.Shape) {
-		return SymVal{}, fmt.Errorf("compile select: mismatched shapes %s vs %s", tVal.Shape.String(), fVal.Shape.String())
+	if !tVal.Shape.Equal(fVal.Shape) || tVal.Kind == KindArray || shapeHasArray(tVal.Shape) {
+		return SymVal{}, fmt.Errorf("compile select:else: mismatched or non-register types %s vs %s",
+			tVal.Shape.String(), fVal.Shape.String())
 	}
 	switch tVal.Kind {
+	case KindZeroCot:
+		return tVal, nil
 	case KindBool:
 		return c.letScalar(KindBool, fmt.Sprintf("((%s) ? (%s) : (%s))", condExpr, tVal.Expr, fVal.Expr)), nil
 	case KindPair:
@@ -389,985 +509,1209 @@ func (c *compiler) symSelect(condExpr string, tVal, fVal SymVal) (SymVal, error)
 			return SymVal{}, err
 		}
 		return SymVal{Kind: KindPair, Shape: tVal.Shape, Left: &l, Right: &r}, nil
+	case KindShape:
+		fields := make([]SymVal, len(tVal.Fields))
+		for i := range tVal.Fields {
+			sf, err := c.symSelect(condExpr, tVal.Fields[i], fVal.Fields[i])
+			if err != nil {
+				return SymVal{}, err
+			}
+			fields[i] = sf
+		}
+		return SymVal{Kind: KindShape, Shape: tVal.Shape, Fields: fields}, nil
 	default:
-		return SymVal{}, fmt.Errorf("compile select: unsupported shape %s", tVal.Shape.String())
+		return SymVal{}, fmt.Errorf("compile select:else: unsupported shape %s", tVal.Shape.String())
 	}
 }
 
-func (c *compiler) execQuot(st *symStack, q SymVal) error {
-	for _, b := range q.Bound {
-		st.push(b)
+func symTuple(elems []SymVal) (SymVal, error) {
+	if len(elems) < 2 {
+		return SymVal{}, fmt.Errorf("tuple requires at least 2 elements")
 	}
-	return c.evalSeq(st, q.Nodes)
+	cur := elems[len(elems)-1]
+	if cur.Kind == KindQuot {
+		return SymVal{}, fmt.Errorf("cannot pack a block closure into a tuple")
+	}
+	for i := len(elems) - 2; i >= 0; i-- {
+		if elems[i].Kind == KindQuot {
+			return SymVal{}, fmt.Errorf("cannot pack a block closure into a tuple")
+		}
+		l, r := elems[i], cur
+		cur = SymVal{
+			Kind:  KindPair,
+			Shape: PairShape(l.Shape, r.Shape),
+			Left:  &l,
+			Right: &r,
+		}
+	}
+	return cur, nil
 }
 
-func (c *compiler) evalSeq(st *symStack, nodes []ast.Node) error {
+func countVarReadsInExpr(name string, e ast.Expr) int {
+	switch e.Kind {
+	case ast.ExprIdent:
+		if !e.IsConst && e.Sym == name {
+			return 1
+		}
+	case ast.ExprTuple:
+		n := 0
+		for _, el := range e.Tuple {
+			n += countVarReadsInExpr(name, el)
+		}
+		return n
+	case ast.ExprBlock:
+		for _, bp := range e.BlockPars {
+			if bp == name {
+				return 0
+			}
+		}
+		if e.BlockBody != nil {
+			for _, t := range e.BlockBody.Temps {
+				if t == name {
+					return 0
+				}
+			}
+			// Any reference inside a closure may execute across array elements, so count >= 2 to trigger materialization if needed.
+			inner := countVarReadsInRemaining(name, e.BlockBody.Assigns, e.BlockBody.Result)
+			if inner > 0 {
+				return 2
+			}
+		}
+	case ast.ExprSend:
+		n := 0
+		if e.SendKind == ast.SendValue && e.Receiver != nil {
+			n += countVarReadsInExpr(name, *e.Receiver)
+		}
+		for _, arg := range e.Args {
+			n += countVarReadsInExpr(name, arg)
+		}
+		return n
+	}
+	return 0
+}
+
+func countVarReadsInRemaining(name string, assigns []ast.AssignStmt, res ast.Expr) int {
+	total := 0
+	for _, a := range assigns {
+		total += countVarReadsInExpr(name, a.Value)
+		// If `name` is rebound later in the same scope, subsequent reads see the new binding!
+		if a.Var == name {
+			return total
+		}
+		for _, p := range a.TuplePat {
+			if p == name {
+				return total
+			}
+		}
+	}
+	return total + countVarReadsInExpr(name, res)
+}
+
+func collectFreeVarsInBody(b ast.Body, params []string, out map[string]bool) {
+	bound := map[string]bool{}
+	for _, p := range params {
+		bound[p] = true
+	}
+	for _, t := range b.Temps {
+		bound[t] = true
+	}
+	var walk func(e ast.Expr)
+	walk = func(e ast.Expr) {
+		switch e.Kind {
+		case ast.ExprIdent:
+			if !e.IsConst && !bound[e.Sym] {
+				out[e.Sym] = true
+			}
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				walk(el)
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil {
+				sub := map[string]bool{}
+				collectFreeVarsInBody(*e.BlockBody, e.BlockPars, sub)
+				for k := range sub {
+					if !bound[k] {
+						out[k] = true
+					}
+				}
+			}
+		case ast.ExprSend:
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				walk(*e.Receiver)
+			}
+			for _, arg := range e.Args {
+				walk(arg)
+			}
+		}
+	}
+	for _, a := range b.Assigns {
+		walk(a.Value)
+	}
+	walk(b.Result)
+}
+
+func (c *compiler) evalBody(body ast.Body, env *symEnv) (SymVal, error) {
 	if c.depth > 256 {
-		return fmt.Errorf("compile depth exceeded (possible cycle)")
+		return SymVal{}, fmt.Errorf("compile depth exceeded (possible cycle)")
 	}
 	c.depth++
 	defer func() { c.depth-- }()
 
-	for _, n := range nodes {
-		if n.IsQuot {
-			st.push(SymVal{Kind: KindQuot, Nodes: n.Items})
-			continue
+	localVars := make(map[string]SymVal, len(env.vars)+len(body.Temps))
+	for k, v := range env.vars {
+		localVars[k] = v
+	}
+	localEnv := &symEnv{
+		vars:    localVars,
+		hasSelf: env.hasSelf,
+		self:    env.self,
+	}
+
+	for idx, asgn := range body.Assigns {
+		val, err := c.evalExpr(asgn.Value, localEnv)
+		if err != nil {
+			return SymVal{}, err
 		}
-		switch n.Atom {
-		case ast.AtomInt:
-			st.push(SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.FormatInt(n.Int, 10)})
-		case ast.AtomFloat:
-			st.push(SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: fmtF32Literal(float32(n.Float))})
-		case ast.AtomBool:
-			bStr := "false"
-			if n.Bool {
-				bStr = "true"
+		if len(asgn.TuplePat) > 0 {
+			if val.Kind == KindShape {
+				return SymVal{}, fmt.Errorf("cannot destructure nominal shape %s with '{ ... } :='; use slot readers or 'asTuple'",
+					val.Shape.ShapeName)
 			}
-			st.push(SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: bStr})
-		case ast.AtomSym:
-			if err := c.evalWord(st, n.Sym); err != nil {
+			cur := val
+			for i := 0; i < len(asgn.TuplePat)-1; i++ {
+				if cur.Kind != KindPair {
+					return SymVal{}, fmt.Errorf("tuple destructuring '{ %s } :=' expected Tuple, got %s",
+						strings.Join(asgn.TuplePat, ". "), val.Shape.String())
+				}
+				item := *cur.Left
+				if item.Kind != KindQuot && countVarReadsInRemaining(asgn.TuplePat[i], body.Assigns[idx+1:], body.Result) > 1 {
+					item, err = c.materializeData(item)
+					if err != nil {
+						return SymVal{}, err
+					}
+				}
+				localEnv.vars[asgn.TuplePat[i]] = item
+				cur = *cur.Right
+			}
+			lastVar := asgn.TuplePat[len(asgn.TuplePat)-1]
+			if cur.Kind != KindQuot && countVarReadsInRemaining(lastVar, body.Assigns[idx+1:], body.Result) > 1 {
+				cur, err = c.materializeData(cur)
+				if err != nil {
+					return SymVal{}, err
+				}
+			}
+			localEnv.vars[lastVar] = cur
+		} else {
+			if val.Kind != KindQuot && countVarReadsInRemaining(asgn.Var, body.Assigns[idx+1:], body.Result) > 1 {
+				val, err = c.materializeData(val)
+				if err != nil {
+					return SymVal{}, err
+				}
+			}
+			localEnv.vars[asgn.Var] = val
+		}
+	}
+	return c.evalExpr(body.Result, localEnv)
+}
+
+func (c *compiler) evalConst(name string) (SymVal, error) {
+	if sv, ok := c.constCache[name]; ok {
+		return sv, nil
+	}
+	cd, ok := c.consts[name]
+	if !ok {
+		return SymVal{}, fmt.Errorf("compile: unknown constant %q", name)
+	}
+	sv, err := c.evalExpr(cd.Value, &symEnv{vars: map[string]SymVal{}})
+	if err != nil {
+		return SymVal{}, err
+	}
+	if sv.Kind != KindQuot {
+		sv, err = c.materializeData(sv)
+		if err != nil {
+			return SymVal{}, err
+		}
+	}
+	c.constCache[name] = sv
+	return sv, nil
+}
+
+func (c *compiler) evalExpr(e ast.Expr, env *symEnv) (SymVal, error) {
+	switch e.Kind {
+	case ast.ExprInt:
+		return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.FormatInt(e.IntVal, 10)}, nil
+	case ast.ExprFloat:
+		return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: fmtF32Literal(float32(e.FloatVal))}, nil
+	case ast.ExprBool:
+		bStr := "false"
+		if e.BoolVal {
+			bStr = "true"
+		}
+		return SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: bStr}, nil
+	case ast.ExprZeroCot:
+		return SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, nil
+	case ast.ExprSelf:
+		if !env.hasSelf {
+			return SymVal{}, fmt.Errorf("compile: 'self' outside instance method")
+		}
+		return env.self, nil
+	case ast.ExprIdent:
+		if e.IsConst {
+			return c.evalConst(e.Sym)
+		}
+		sv, ok := env.vars[e.Sym]
+		if !ok {
+			return SymVal{}, fmt.Errorf("compile: unbound variable %q", e.Sym)
+		}
+		return sv, nil
+	case ast.ExprTuple:
+		elems := make([]SymVal, len(e.Tuple))
+		for i, el := range e.Tuple {
+			sv, err := c.evalExpr(el, env)
+			if err != nil {
+				return SymVal{}, err
+			}
+			elems[i] = sv
+		}
+		return symTuple(elems)
+	case ast.ExprBlock:
+		free := map[string]bool{}
+		collectFreeVarsInBody(*e.BlockBody, e.BlockPars, free)
+		capt := make(map[string]SymVal, len(free))
+		for k := range free {
+			if v, ok := env.vars[k]; ok {
+				if v.Kind != KindQuot {
+					mv, err := c.materializeData(v)
+					if err != nil {
+						return SymVal{}, err
+					}
+					v = mv
+				}
+				capt[k] = v
+			}
+		}
+		q := SymVal{
+			Kind:        KindQuot,
+			Shape:       Shape{Kind: KindQuot},
+			QuotParams:  append([]string(nil), e.BlockPars...),
+			QuotBody:    *e.BlockBody,
+			QuotCapt:    capt,
+			QuotHasSelf: env.hasSelf,
+		}
+		if env.hasSelf {
+			sv := env.self
+			if sv.Kind != KindQuot {
+				msv, err := c.materializeData(sv)
+				if err != nil {
+					return SymVal{}, err
+				}
+				sv = msv
+			}
+			q.QuotSelf = &sv
+		}
+		return q, nil
+	case ast.ExprSend:
+		return c.evalSend(e, env)
+	}
+	return SymVal{}, fmt.Errorf("unsupported expression in compiler")
+}
+
+func (c *compiler) constructShapeSym(shapeName string, args []SymVal) (SymVal, error) {
+	sd, ok := c.shapes[shapeName]
+	if !ok {
+		return SymVal{}, fmt.Errorf("compile: unknown shape %q", shapeName)
+	}
+	if len(args) != len(sd.Slots) {
+		return SymVal{}, fmt.Errorf("shape %s expects %d slots, got %d", shapeName, len(sd.Slots), len(args))
+	}
+	slotNames := make([]string, len(sd.Slots))
+	slotShapes := make([]Shape, len(sd.Slots))
+	dimBindings := map[string]int{}
+	for i, sl := range sd.Slots {
+		av := args[i]
+		if err := checkSymMatchesSlotType(shapeName, sl.Name, sl.Type, av, dimBindings); err != nil {
+			return SymVal{}, err
+		}
+		slotNames[i] = sl.Name
+		slotShapes[i] = av.Shape
+	}
+	var typeArgs []string
+	for _, dp := range sd.DimParams {
+		if n, ok := dimBindings[dp]; ok {
+			typeArgs = append(typeArgs, strconv.Itoa(n))
+		}
+	}
+	sh := NominalShape(shapeName, typeArgs, slotNames, slotShapes)
+	cp := make([]SymVal, len(args))
+	copy(cp, args)
+	return SymVal{Kind: KindShape, Shape: sh, Fields: cp}, nil
+}
+
+func checkSymMatchesSlotType(shapeName, slotName string, ty ast.TypeExpr, v SymVal, dimBindings map[string]int) error {
+	if v.Kind == KindQuot {
+		return fmt.Errorf("shape %s slot %q cannot hold a block closure", shapeName, slotName)
+	}
+	switch ty.Kind {
+	case ast.TypeBuiltin:
+		switch ty.Name {
+		case "Float", "f32":
+			if v.Kind != KindFloat {
+				return fmt.Errorf("shape %s slot %q expects Float (f32), got %s", shapeName, slotName, v.Shape.String())
+			}
+		case "f64":
+			return fmt.Errorf("f64 precision lands in Phase 1 Step 2")
+		case "i32":
+			if v.Kind != KindInt {
+				return fmt.Errorf("shape %s slot %q expects i32, got %s", shapeName, slotName, v.Shape.String())
+			}
+		case "bool":
+			if v.Kind != KindBool {
+				return fmt.Errorf("shape %s slot %q expects bool, got %s", shapeName, slotName, v.Shape.String())
+			}
+		case "ZeroCot":
+			if v.Kind != KindZeroCot {
+				return fmt.Errorf("shape %s slot %q expects ZeroCot, got %s", shapeName, slotName, v.Shape.String())
+			}
+		}
+	case ast.TypeNamed:
+		if v.Kind != KindShape || v.Shape.ShapeName != ty.Name {
+			return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ty.Name, v.Shape.String())
+		}
+	case ast.TypeTuple:
+		cur := v
+		for i := 0; i < len(ty.Tuple)-1; i++ {
+			if cur.Kind != KindPair {
+				return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ast.FormatTypeExpr(ty), v.Shape.String())
+			}
+			if err := checkSymMatchesSlotType(shapeName, slotName, ty.Tuple[i], *cur.Left, dimBindings); err != nil {
 				return err
 			}
-		default:
-			return fmt.Errorf("unsupported literal in Laminate compiler")
+			cur = *cur.Right
+		}
+		return checkSymMatchesSlotType(shapeName, slotName, ty.Tuple[len(ty.Tuple)-1], cur, dimBindings)
+	case ast.TypeArray:
+		if v.Kind != KindArray {
+			return fmt.Errorf("shape %s slot %q expects %s, got %s", shapeName, slotName, ast.FormatTypeExpr(ty), v.Shape.String())
+		}
+		if len(ty.Dim.Atoms) == 1 {
+			atom := ty.Dim.Atoms[0]
+			if litN, err := strconv.Atoi(atom); err == nil {
+				if v.Shape.ArrayLen != litN {
+					return fmt.Errorf("shape %s slot %q expects length %d, got %d", shapeName, slotName, litN, v.Shape.ArrayLen)
+				}
+			} else if dimBindings != nil {
+				if prev, exists := dimBindings[atom]; exists && prev != v.Shape.ArrayLen {
+					return fmt.Errorf("shape %s dimension %s mismatch: %d vs %d", shapeName, atom, prev, v.Shape.ArrayLen)
+				}
+				dimBindings[atom] = v.Shape.ArrayLen
+			}
 		}
 	}
 	return nil
 }
 
-func (c *compiler) evalWord(st *symStack, name string) error {
-	if body, ok := c.dict[name]; ok {
-		return c.evalSeq(st, body)
+func (c *compiler) execBlock(q SymVal, args []SymVal, caller string) (SymVal, error) {
+	if q.Kind != KindQuot {
+		return SymVal{}, fmt.Errorf("compile %s: expected block `[ ... ]`, got %s", caller, q.Shape.String())
 	}
-	switch name {
-	case "^":
-		v, err := st.pop(name)
+	if len(args) != len(q.QuotParams) {
+		return SymVal{}, fmt.Errorf("compile %s: block expects %d parameters (%v), got %d",
+			caller, len(q.QuotParams), q.QuotParams, len(args))
+	}
+	bVars := make(map[string]SymVal, len(q.QuotCapt)+len(args))
+	for k, v := range q.QuotCapt {
+		bVars[k] = v
+	}
+	for i, p := range q.QuotParams {
+		bVars[p] = args[i]
+	}
+	bEnv := &symEnv{
+		vars:    bVars,
+		hasSelf: q.QuotHasSelf,
+	}
+	if q.QuotHasSelf && q.QuotSelf != nil {
+		bEnv.self = *q.QuotSelf
+	}
+	return c.evalBody(q.QuotBody, bEnv)
+}
+
+func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
+	args := make([]SymVal, len(e.Args))
+	for i, argExpr := range e.Args {
+		av, err := c.evalExpr(argExpr, env)
 		if err != nil {
-			return err
+			return SymVal{}, err
 		}
-		// Materialize computed arrays before duplicating so they are not computed twice.
-		if v.Kind != KindQuot {
-			v, err = c.materializeData(v)
-			if err != nil {
-				return err
+		args[i] = av
+	}
+
+	switch e.SendKind {
+	case ast.SendShapeCtor:
+		return c.constructShapeSym(e.TargetShape, args)
+
+	case ast.SendShapeFromTuple:
+		sd, ok := c.shapes[e.TargetShape]
+		if !ok {
+			return SymVal{}, fmt.Errorf("compile: unknown shape %q", e.TargetShape)
+		}
+		k := len(sd.Slots)
+		fields := make([]SymVal, k)
+		cur := args[0]
+		for i := 0; i < k-1; i++ {
+			if cur.Kind != KindPair {
+				return SymVal{}, fmt.Errorf("%s fromTuple: expected %d-element Tuple, got %s",
+					sd.Name, k, args[0].Shape.String())
 			}
+			fields[i] = *cur.Left
+			cur = *cur.Right
 		}
-		st.push(v)
-		st.push(v)
-		return nil
-	case "_":
-		_, err := st.pop(name)
-		return err
-	case "~":
-		b, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		a, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		st.push(b)
-		st.push(a)
-		return nil
-	case `\`:
-		q, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		if q.Kind != KindQuot {
-			return fmt.Errorf("%s: expected quotation", name)
-		}
-		x, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		if err := c.execQuot(st, q); err != nil {
-			return err
-		}
-		st.push(x)
-		return nil
+		fields[k-1] = cur
+		return c.constructShapeSym(e.TargetShape, fields)
 
-	case ",":
-		b, err := st.pop(name)
-		if err != nil {
-			return err
+	case ast.SendModuleMethod:
+		mk := e.TargetModule + "." + e.Selector
+		md, ok := c.modMethods[mk]
+		if !ok {
+			return SymVal{}, fmt.Errorf("compile: unknown module method %q", mk)
 		}
-		a, err := st.pop(name)
-		if err != nil {
-			return err
+		if c.activeCalls[mk] {
+			return SymVal{}, fmt.Errorf("compile: cyclic method call involving %q", mk)
 		}
-		if a.Kind == KindQuot || b.Kind == KindQuot {
-			return fmt.Errorf("%s: cannot pack quotation", name)
+		c.activeCalls[mk] = true
+		defer delete(c.activeCalls, mk)
+		mEnv := &symEnv{vars: make(map[string]SymVal, len(md.Params))}
+		for i, p := range md.Params {
+			mEnv.vars[p] = args[i]
 		}
-		la, rb := a, b
-		st.push(SymVal{Kind: KindPair, Shape: PairShape(a.Shape, b.Shape), Left: &la, Right: &rb})
-		return nil
-	case ".":
-		p, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		if p.Kind != KindPair {
-			return fmt.Errorf("%s: expected pair, got %s", name, p.Shape.String())
-		}
-		st.push(*p.Left)
-		st.push(*p.Right)
-		return nil
+		return c.evalBody(md.Body, mEnv)
+	}
 
-	case "i":
-		q, err := st.pop("i")
-		if err != nil {
-			return err
-		}
-		if q.Kind != KindQuot {
-			return fmt.Errorf("i: expected quotation")
-		}
-		return c.execQuot(st, q)
-	case "'":
-		q, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		if q.Kind != KindQuot {
-			return fmt.Errorf("%s: expected quotation", name)
-		}
-		x, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		if x.Kind == KindQuot {
-			return fmt.Errorf("%s: cannot capture quotation", name)
-		}
-		x, err = c.materializeData(x)
-		if err != nil {
-			return err
-		}
-		bound := make([]SymVal, 0, len(q.Bound)+1)
-		bound = append(bound, x)
-		bound = append(bound, q.Bound...)
-		st.push(SymVal{Kind: KindQuot, Bound: bound, Nodes: q.Nodes})
-		return nil
+	recv, err := c.evalExpr(*e.Receiver, env)
+	if err != nil {
+		return SymVal{}, err
+	}
 
-	case "+", "-", "*":
-		b, err := st.pop(name)
-		if err != nil {
-			return err
+	// 1. Synthesized shape slot readers & `asTuple` (0 SSA ops!)
+	if recv.Kind == KindShape {
+		if idx := recv.Shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
+			return recv.Fields[idx], nil
 		}
-		a, err := st.pop(name)
-		if err != nil {
-			return err
+		if e.Selector == "asTuple" && len(args) == 0 && len(recv.Fields) >= 2 {
+			return symTuple(recv.Fields)
 		}
-		if a.Kind == KindInt && b.Kind == KindInt {
-			if av, err1 := strconv.Atoi(a.Expr); err1 == nil {
-				if bv, err2 := strconv.Atoi(b.Expr); err2 == nil {
-					var rv int
-					switch name {
-					case "+":
-						rv = av + bv
-					case "-":
-						rv = av - bv
-					case "*":
-						rv = av * bv
+	}
+
+	// 2. Built-in primitives
+	if handled, res, primErr := c.tryCompilePrimitive(recv, e.Selector, args); handled {
+		return res, primErr
+	}
+
+	// 3. User `Type >> selector` instance methods via §3.1 trait lookup chain
+	recvType := recv.Shape.ReceiverTypeName()
+	if md, ok := c.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
+		mk := md.Key()
+		if c.activeCalls[mk] {
+			return SymVal{}, fmt.Errorf("compile: cyclic method call involving %q", mk)
+		}
+		c.activeCalls[mk] = true
+		defer delete(c.activeCalls, mk)
+		mEnv := &symEnv{
+			vars:    make(map[string]SymVal, len(md.Params)),
+			hasSelf: true,
+			self:    recv,
+		}
+		for i, p := range md.Params {
+			mEnv.vars[p] = args[i]
+		}
+		return c.evalBody(md.Body, mEnv)
+	}
+
+	return SymVal{}, fmt.Errorf("compile: receiver %s (%s) does not understand %q",
+		recvType, recv.Shape.String(), e.Selector)
+}
+
+func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (bool, SymVal, error) {
+	if (sel == "f32" || sel == "f64") && len(args) == 0 {
+		return true, SymVal{}, fmt.Errorf("precision cast %q is not yet supported in Phase 1 Step 1 (lands in Step 2)", sel)
+	}
+
+	if recv.Kind == KindQuot {
+		switch sel {
+		case "value", "value:", "value:value:":
+			res, err := c.execBlock(recv, args, sel)
+			return true, res, err
+		}
+	}
+
+	if recv.Kind == KindFloat || recv.Kind == KindInt {
+		switch sel {
+		case "+", "-", "*":
+			b := args[0]
+			if b.Kind != KindFloat && b.Kind != KindInt {
+				return true, SymVal{}, fmt.Errorf("%s >> %s expects Float or Int, got %s; write scalar-shape operations on the shape (e.g. 'v scale: s')",
+					recv.Shape.ReceiverTypeName(), sel, b.Shape.String())
+			}
+			if recv.Kind == KindInt && b.Kind == KindInt {
+				if av, err1 := strconv.Atoi(recv.Expr); err1 == nil {
+					if bv, err2 := strconv.Atoi(b.Expr); err2 == nil {
+						var rv int
+						switch sel {
+						case "+":
+							rv = av + bv
+						case "-":
+							rv = av - bv
+						case "*":
+							rv = av * bv
+						}
+						return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.Itoa(rv)}, nil
 					}
-					st.push(SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.Itoa(rv)})
-					return nil
 				}
+				return true, c.letScalar(KindInt, fmt.Sprintf("((%s) %s (%s))", recv.Expr, sel, b.Expr)), nil
 			}
-			st.push(c.letScalar(KindInt, fmt.Sprintf("((%s) %s (%s))", a.Expr, name, b.Expr)))
-			return nil
-		}
-		st.push(c.letScalar(KindFloat, fmt.Sprintf("(%s %s %s)", c.asF32Expr(a), name, c.asF32Expr(b))))
-		return nil
-	case "/":
-		b, err := st.pop("/")
-		if err != nil {
-			return err
-		}
-		a, err := st.pop("/")
-		if err != nil {
-			return err
-		}
-		if (a.Kind != KindFloat && a.Kind != KindInt) || (b.Kind != KindFloat && b.Kind != KindInt) {
-			return fmt.Errorf("/: expected numeric operands, got %s and %s", a.Shape.String(), b.Shape.String())
-		}
-		if a.Kind == KindInt && b.Kind == KindInt {
-			st.push(c.letScalar(KindInt, fmt.Sprintf("euclid_div(%s, %s)", a.Expr, b.Expr)))
-			return nil
-		}
-		if c.target == TargetC {
-			st.push(c.letScalar(KindFloat, fmt.Sprintf("lam_fdiv(%s, %s)", c.asF32Expr(a), c.asF32Expr(b))))
-			return nil
-		}
-		st.push(c.letScalar(KindFloat, fmt.Sprintf("(%s / %s)", c.asF32Expr(a), c.asF32Expr(b))))
-		return nil
-	case "%":
-		b, err := st.pop("%")
-		if err != nil {
-			return err
-		}
-		a, err := st.pop("%")
-		if err != nil {
-			return err
-		}
-		if a.Kind != KindInt || b.Kind != KindInt {
-			return fmt.Errorf("%%: expected i32 operands, got %s and %s", a.Shape.String(), b.Shape.String())
-		}
-		st.push(c.letScalar(KindInt, fmt.Sprintf("euclid_mod(%s, %s)", a.Expr, b.Expr)))
-		return nil
+			return true, c.letScalar(KindFloat, fmt.Sprintf("(%s %s %s)", c.asF32Expr(recv), sel, c.asF32Expr(b))), nil
 
-	case "sin", "cos", "exp":
-		x, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		if x.Kind != KindFloat && x.Kind != KindInt {
-			return fmt.Errorf("%s: expected numeric operand, got %s", name, x.Shape.String())
-		}
-		fn := name + "f"
-		if c.target == TargetMetal {
-			fn = name
-		}
-		st.push(c.letScalar(KindFloat, fmt.Sprintf("%s(%s)", fn, c.asF32Expr(x))))
-		return nil
-	case "sqrt":
-		x, err := st.pop("sqrt")
-		if err != nil {
-			return err
-		}
-		if x.Kind != KindFloat && x.Kind != KindInt {
-			return fmt.Errorf("sqrt: expected numeric operand, got %s", x.Shape.String())
-		}
-		if c.target == TargetC {
-			st.push(c.letScalar(KindFloat, fmt.Sprintf("lam_sqrt(%s)", c.asF32Expr(x))))
-			return nil
-		}
-		st.push(c.letScalar(KindFloat, fmt.Sprintf("sqrt(max(0.0f, %s))", c.asF32Expr(x))))
-		return nil
-
-	case "=", "<", ">":
-		b, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		a, err := st.pop(name)
-		if err != nil {
-			return err
-		}
-		op := name
-		if op == "=" {
-			op = "=="
-		}
-		if a.Kind == KindBool && b.Kind == KindBool {
-			st.push(c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", a.Expr, op, b.Expr)))
-			return nil
-		}
-		if a.Kind == KindInt && b.Kind == KindInt {
-			st.push(c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", a.Expr, op, b.Expr)))
-			return nil
-		}
-		st.push(c.letScalar(KindBool, fmt.Sprintf("(%s %s %s)", c.asF32Expr(a), op, c.asF32Expr(b))))
-		return nil
-
-	case "select":
-		fVal, err := st.pop("select")
-		if err != nil {
-			return err
-		}
-		tVal, err := st.pop("select")
-		if err != nil {
-			return err
-		}
-		cond, err := st.pop("select")
-		if err != nil {
-			return err
-		}
-		res, err := c.symSelect(cond.Expr, tVal, fVal)
-		if err != nil {
-			return err
-		}
-		st.push(res)
-		return nil
-
-	case "not":
-		b, err := st.pop("not")
-		if err != nil {
-			return err
-		}
-		st.push(c.letScalar(KindBool, fmt.Sprintf("(!(%s))", b.Expr)))
-		return nil
-	case "and":
-		b, err := st.pop("and")
-		if err != nil {
-			return err
-		}
-		a, err := st.pop("and")
-		if err != nil {
-			return err
-		}
-		st.push(c.letScalar(KindBool, fmt.Sprintf("((%s) && (%s))", a.Expr, b.Expr)))
-		return nil
-	case "or":
-		b, err := st.pop("or")
-		if err != nil {
-			return err
-		}
-		a, err := st.pop("or")
-		if err != nil {
-			return err
-		}
-		st.push(c.letScalar(KindBool, fmt.Sprintf("((%s) || (%s))", a.Expr, b.Expr)))
-		return nil
-
-	case "branch":
-		fQ, err := st.pop("branch")
-		if err != nil {
-			return err
-		}
-		tQ, err := st.pop("branch")
-		if err != nil {
-			return err
-		}
-		cond, err := st.pop("branch")
-		if err != nil {
-			return err
-		}
-		// Materialize existing stack items before splitting into two arms.
-		for i := range st.items {
-			if st.items[i].Kind != KindQuot {
-				st.items[i], err = c.materializeData(st.items[i])
-				if err != nil {
-					return err
-				}
+		case "/":
+			b := args[0]
+			if b.Kind != KindFloat && b.Kind != KindInt {
+				return true, SymVal{}, fmt.Errorf("%s >> / expects Float or Int, got %s", recv.Shape.ReceiverTypeName(), b.Shape.String())
 			}
-		}
-		tSt := &symStack{items: append([]SymVal(nil), st.items...)}
-		fSt := &symStack{items: append([]SymVal(nil), st.items...)}
+			if recv.Kind == KindInt && b.Kind == KindInt {
+				return true, c.letScalar(KindInt, fmt.Sprintf("euclid_div(%s, %s)", recv.Expr, b.Expr)), nil
+			}
+			if c.target == TargetC {
+				return true, c.letScalar(KindFloat, fmt.Sprintf("lam_fdiv(%s, %s)", c.asF32Expr(recv), c.asF32Expr(b))), nil
+			}
+			return true, c.letScalar(KindFloat, fmt.Sprintf("(%s / %s)", c.asF32Expr(recv), c.asF32Expr(b))), nil
 
-		savedLines := c.lines
-		c.lines = nil
-		c.indent++
-		if err := c.execQuot(tSt, tQ); err != nil {
-			return err
-		}
-		tLines := c.lines
+		case "%":
+			b := args[0]
+			if recv.Kind != KindInt || b.Kind != KindInt {
+				return true, SymVal{}, fmt.Errorf("%%: expected i32 operands, got %s and %s", recv.Shape.String(), b.Shape.String())
+			}
+			return true, c.letScalar(KindInt, fmt.Sprintf("euclid_mod(%s, %s)", recv.Expr, b.Expr)), nil
 
-		c.lines = nil
-		if err := c.execQuot(fSt, fQ); err != nil {
-			return err
-		}
-		fLines := c.lines
-		c.indent--
-		c.lines = savedLines
+		case "negated":
+			if recv.Kind == KindInt {
+				if av, err := strconv.Atoi(recv.Expr); err == nil {
+					return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.Itoa(-av)}, nil
+				}
+				return true, c.letScalar(KindInt, fmt.Sprintf("(-(%s))", recv.Expr)), nil
+			}
+			return true, c.letScalar(KindFloat, fmt.Sprintf("(-(%s))", recv.Expr)), nil
 
-		if len(tSt.items) != len(fSt.items) {
-			return fmt.Errorf("branch: stack height mismatch %d vs %d", len(tSt.items), len(fSt.items))
+		case "sin", "cos", "exp":
+			fn := sel + "f"
+			if c.target == TargetMetal {
+				fn = sel
+			}
+			return true, c.letScalar(KindFloat, fmt.Sprintf("%s(%s)", fn, c.asF32Expr(recv))), nil
+
+		case "sqrt":
+			if c.target == TargetC {
+				return true, c.letScalar(KindFloat, fmt.Sprintf("lam_sqrt(%s)", c.asF32Expr(recv))), nil
+			}
+			return true, c.letScalar(KindFloat, fmt.Sprintf("sqrt(max(0.0f, %s))", c.asF32Expr(recv))), nil
+
+		case "=", "~=", "<", ">", "<=", ">=":
+			b := args[0]
+			if b.Kind != KindFloat && b.Kind != KindInt {
+				return true, SymVal{}, fmt.Errorf("%s: expected numeric right-hand operand, got %s", sel, b.Shape.String())
+			}
+			op := sel
+			switch op {
+			case "=":
+				op = "=="
+			case "~=":
+				op = "!="
+			}
+			if recv.Kind == KindInt && b.Kind == KindInt {
+				return true, c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", recv.Expr, op, b.Expr)), nil
+			}
+			return true, c.letScalar(KindBool, fmt.Sprintf("(%s %s %s)", c.asF32Expr(recv), op, c.asF32Expr(b))), nil
+
+		case "iota":
+			n, err := strconv.Atoi(recv.Expr)
+			if recv.Kind != KindInt || err != nil || n < 1 {
+				return true, SymVal{}, fmt.Errorf("iota: length must be a positive compile-time integer constant")
+			}
+			idxArr := &SymArray{
+				Len:        n,
+				ElemShape:  ScalarShape(KindInt),
+				IsComputed: false,
+				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+					return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmt.Sprintf("(%s)", idxExpr)}, nil
+				},
+			}
+			return true, SymVal{Kind: KindArray, Shape: ArrayShape(n, ScalarShape(KindInt)), Arr: idxArr}, nil
 		}
-		// Merge resulting stack items recursively, creating phi variables only for modified scalars
-		// and passing untouched arrays (including arrays nested inside pairs) straight through.
-		var outItems []SymVal
-		var tAssigns, fAssigns []string
-		var mergeSym func(tv, fv SymVal) (SymVal, error)
-		mergeSym = func(tv, fv SymVal) (SymVal, error) {
-			if tv.Kind == KindQuot || fv.Kind == KindQuot {
-				return SymVal{}, fmt.Errorf("branch: quotation cannot cross branch boundary")
+	}
+
+	if recv.Kind == KindBool {
+		switch sel {
+		case "=", "~=":
+			b := args[0]
+			if b.Kind != KindBool {
+				return true, SymVal{}, fmt.Errorf("%s on Bool expects Bool, got %s", sel, b.Shape.String())
 			}
-			if (tv.Kind == KindFloat || tv.Kind == KindInt) && (fv.Kind == KindFloat || fv.Kind == KindInt) && tv.Kind != fv.Kind {
-				pv := c.fresh("phi")
-				c.emit("float %s;", pv)
-				tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, c.asF32Expr(tv)))
-				fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, c.asF32Expr(fv)))
-				return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: pv}, nil
+			op := "=="
+			if sel == "~=" {
+				op = "!="
 			}
-			if !tv.Shape.Equal(fv.Shape) {
-				return SymVal{}, fmt.Errorf("branch: shape mismatch %s vs %s", tv.Shape.String(), fv.Shape.String())
+			return true, c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", recv.Expr, op, b.Expr)), nil
+		case "not":
+			return true, c.letScalar(KindBool, fmt.Sprintf("(!(%s))", recv.Expr)), nil
+		case "&":
+			if args[0].Kind != KindBool {
+				return true, SymVal{}, fmt.Errorf("& expects Bool, got %s", args[0].Shape.String())
 			}
-			switch tv.Kind {
-			case KindArray:
-				if tv.Arr == fv.Arr {
-					return tv, nil
-				}
-				// Each arm fills a shared buffer with its own array; the result reads from that buffer.
-				stride := FlatCount(tv.Arr.ElemShape)
-				buf := c.fresh("phiarr")
-				c.emit("float %s[%d];", buf, tv.Arr.Len*stride)
-				fill := func(v SymVal) ([]string, error) {
-					saved, savedIndent := c.lines, c.indent
-					c.lines, c.indent = nil, 0
-					err := c.writeToBuf(buf, "0", v)
-					lines := c.lines
-					c.lines, c.indent = saved, savedIndent
-					return lines, err
-				}
-				tl, err := fill(tv)
-				if err != nil {
-					return SymVal{}, err
-				}
-				fl, err := fill(fv)
-				if err != nil {
-					return SymVal{}, err
-				}
-				tAssigns = append(tAssigns, tl...)
-				fAssigns = append(fAssigns, fl...)
-				return c.readFromBuf(buf, "0", tv.Shape), nil
-			case KindPair:
-				l, err := mergeSym(*tv.Left, *fv.Left)
-				if err != nil {
-					return SymVal{}, err
-				}
-				r, err := mergeSym(*tv.Right, *fv.Right)
-				if err != nil {
-					return SymVal{}, err
-				}
-				return SymVal{Kind: KindPair, Shape: PairShape(l.Shape, r.Shape), Left: &l, Right: &r}, nil
-			default:
-				if tv.Kind == fv.Kind && tv.Expr == fv.Expr {
-					return tv, nil
-				}
-				pv := c.fresh("phi")
-				c.emit("%s %s;", c.cType(tv.Kind), pv)
-				tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, tv.Expr))
-				fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, fv.Expr))
-				return SymVal{Kind: tv.Kind, Shape: tv.Shape, Expr: pv}, nil
+			return true, c.letScalar(KindBool, fmt.Sprintf("((%s) && (%s))", recv.Expr, args[0].Expr)), nil
+		case "|":
+			if args[0].Kind != KindBool {
+				return true, SymVal{}, fmt.Errorf("| expects Bool, got %s", args[0].Shape.String())
 			}
+			return true, c.letScalar(KindBool, fmt.Sprintf("((%s) || (%s))", recv.Expr, args[0].Expr)), nil
+		case "select:else:":
+			res, err := c.symSelect(recv.Expr, args[0], args[1])
+			return true, res, err
+		case "ifTrue:ifFalse:":
+			res, err := c.compileBranch(recv, args[0], args[1])
+			return true, res, err
 		}
-		for i := range tSt.items {
-			mv, err := mergeSym(tSt.items[i], fSt.items[i])
+	}
+
+	if recv.Kind == KindArray {
+		switch sel {
+		case "length":
+			return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.Itoa(recv.Arr.Len)}, nil
+
+		case "at:":
+			idxV := args[0]
+			if idxV.Kind != KindInt {
+				return true, SymVal{}, fmt.Errorf("at: expected i32 index, got %s", idxV.Shape.String())
+			}
+			var checkedIdx SymVal
+			if c.target == TargetC {
+				checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_check_at(%s, %d)", idxV.Expr, recv.Arr.Len))
+			} else {
+				checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxV.Expr, recv.Arr.Len))
+			}
+			el, err := recv.Arr.ElemAt(c, checkedIdx.Expr)
+			return true, el, err
+
+		case "rotate:":
+			kV := args[0]
+			if kV.Kind != KindInt {
+				return true, SymVal{}, fmt.Errorf("rotate: expected i32 offset, got %s", kV.Shape.String())
+			}
+			arrV, err := c.materializeArray(recv)
 			if err != nil {
-				return err
+				return true, SymVal{}, err
 			}
-			outItems = append(outItems, mv)
+			src := arrV.Arr
+			n := src.Len
+			rot := &SymArray{
+				Len:        n,
+				ElemShape:  src.ElemShape,
+				IsComputed: false,
+				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+					rIdx := fmt.Sprintf("euclid_mod((%s) + (%s), %d)", idxExpr, kV.Expr, n)
+					return src.ElemAt(cc, rIdx)
+				},
+			}
+			return true, SymVal{Kind: KindArray, Shape: arrV.Shape, Arr: rot}, nil
+
+		case "sliceFrom:dropLast:":
+			startV, dropEndV := args[0], args[1]
+			start, err1 := strconv.Atoi(startV.Expr)
+			dropEnd, err2 := strconv.Atoi(dropEndV.Expr)
+			if startV.Kind != KindInt || dropEndV.Kind != KindInt || err1 != nil || err2 != nil {
+				return true, SymVal{}, fmt.Errorf("sliceFrom:dropLast: bounds must be compile-time integer constants")
+			}
+			arrV, err := c.materializeArray(recv)
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			src := arrV.Arr
+			newLen := src.Len - start - dropEnd
+			if start < 0 || dropEnd < 0 || newLen <= 0 {
+				return true, SymVal{}, fmt.Errorf("sliceFrom:dropLast: invalid bounds start=%d drop=%d for len=%d", start, dropEnd, src.Len)
+			}
+			sl := &SymArray{
+				Len:        newLen,
+				ElemShape:  src.ElemShape,
+				IsComputed: false,
+				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+					sIdx := fmt.Sprintf("((%s) + %d)", idxExpr, start)
+					return src.ElemAt(cc, sIdx)
+				},
+			}
+			return true, SymVal{Kind: KindArray, Shape: ArrayShape(newLen, src.ElemShape), Arr: sl}, nil
+
+		case "shift3d:by:":
+			unpackSymI3 := func(v SymVal, label string) (string, string, string, error) {
+				if v.Kind == KindPair && v.Left.Kind == KindInt && v.Right.Kind == KindPair &&
+					v.Right.Left.Kind == KindInt && v.Right.Right.Kind == KindInt {
+					return v.Left.Expr, v.Right.Left.Expr, v.Right.Right.Expr, nil
+				}
+				return "", "", "", fmt.Errorf("shift3d:by: %s must be { i32. i32. i32 }, got %s", label, v.Shape.String())
+			}
+			nxE, nyE, nzE, err := unpackSymI3(args[0], "dims")
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			dxE, dyE, dzE, err := unpackSymI3(args[1], "delta")
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			nxC, errX := strconv.Atoi(nxE)
+			nyC, errY := strconv.Atoi(nyE)
+			nzC, errZ := strconv.Atoi(nzE)
+			if errX == nil && errY == nil && errZ == nil {
+				if nxC <= 0 || nyC <= 0 || nzC <= 0 || nxC*nyC*nzC != recv.Arr.Len {
+					return true, SymVal{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nxC, nyC, nzC, recv.Arr.Len)
+				}
+			}
+			arrV, err := c.materializeArray(recv)
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			src := arrV.Arr
+			sh3 := &SymArray{
+				Len:        src.Len,
+				ElemShape:  src.ElemShape,
+				IsComputed: false,
+				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+					idxVar := cc.letScalar(KindInt, idxExpr)
+					izExpr := fmt.Sprintf("((%s) %% (%s))", idxVar.Expr, nzE)
+					iyExpr := fmt.Sprintf("(((%s) / (%s)) %% (%s))", idxVar.Expr, nzE, nyE)
+					ixExpr := fmt.Sprintf("((%s) / ((%s) * (%s)))", idxVar.Expr, nyE, nzE)
+
+					szExpr := izExpr
+					if dzE != "0" {
+						szExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", izExpr, dzE, nzE)
+					}
+					syExpr := iyExpr
+					if dyE != "0" {
+						syExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", iyExpr, dyE, nyE)
+					}
+					sxExpr := ixExpr
+					if dxE != "0" {
+						sxExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", ixExpr, dxE, nxE)
+					}
+					sIdx := cc.letScalar(KindInt, fmt.Sprintf("(((%s) * (%s) + (%s)) * (%s) + (%s))", sxExpr, nyE, syExpr, nzE, szExpr))
+					return src.ElemAt(cc, sIdx.Expr)
+				},
+			}
+			return true, SymVal{Kind: KindArray, Shape: arrV.Shape, Arr: sh3}, nil
+
+		case "collect:":
+			q := args[0]
+			srcArr := recv.Arr
+			savedLines := c.lines
+			savedID := c.nextID
+			probeEl, err := srcArr.ElemAt(c, "0")
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			probeOut, err := c.execBlock(q, []SymVal{probeEl}, "collect:")
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			if probeOut.Kind == KindQuot {
+				return true, SymVal{}, fmt.Errorf("collect: block cannot return a block closure")
+			}
+			outElemShape := probeOut.Shape
+			c.lines = savedLines
+			c.nextID = savedID
+
+			mapped := &SymArray{
+				Len:        srcArr.Len,
+				ElemShape:  outElemShape,
+				IsComputed: true,
+				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+					el, err := srcArr.ElemAt(cc, idxExpr)
+					if err != nil {
+						return SymVal{}, err
+					}
+					return cc.execBlock(q, []SymVal{el}, "collect:")
+				},
+			}
+			return true, SymVal{Kind: KindArray, Shape: ArrayShape(srcArr.Len, outElemShape), Arr: mapped}, nil
+
+		case "with:collect:":
+			bV, q := args[0], args[1]
+			if bV.Kind != KindArray || recv.Arr.Len != bV.Arr.Len {
+				return true, SymVal{}, fmt.Errorf("with:collect: expected two equal-length arrays")
+			}
+			srcA, srcB := recv.Arr, bV.Arr
+			savedLines := c.lines
+			savedID := c.nextID
+			pA, err := srcA.ElemAt(c, "0")
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			pB, err := srcB.ElemAt(c, "0")
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			probeOut, err := c.execBlock(q, []SymVal{pA, pB}, "with:collect:")
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			if probeOut.Kind == KindQuot {
+				return true, SymVal{}, fmt.Errorf("with:collect: block cannot return a block closure")
+			}
+			outElemShape := probeOut.Shape
+			c.lines = savedLines
+			c.nextID = savedID
+
+			zipped := &SymArray{
+				Len:        srcA.Len,
+				ElemShape:  outElemShape,
+				IsComputed: true,
+				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+					ea, err := srcA.ElemAt(cc, idxExpr)
+					if err != nil {
+						return SymVal{}, err
+					}
+					eb, err := srcB.ElemAt(cc, idxExpr)
+					if err != nil {
+						return SymVal{}, err
+					}
+					return cc.execBlock(q, []SymVal{ea, eb}, "with:collect:")
+				},
+			}
+			return true, SymVal{Kind: KindArray, Shape: ArrayShape(srcA.Len, outElemShape), Arr: zipped}, nil
+
+		case "inject:into:":
+			res, err := c.compileReduce(recv, args[0], args[1])
+			return true, res, err
+
+		case "scan:into:":
+			res, err := c.compileScan(recv, args[0], args[1])
+			return true, res, err
 		}
-		c.emit("if (%s) {", cond.Expr)
-		c.lines = append(c.lines, tLines...)
+	}
+
+	return false, SymVal{}, nil
+}
+
+func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
+	if tQ.Kind != KindQuot || fQ.Kind != KindQuot || len(tQ.QuotParams) != 0 || len(fQ.QuotParams) != 0 {
+		return SymVal{}, fmt.Errorf("compile ifTrue:ifFalse: expects two 0-parameter blocks")
+	}
+
+	savedLines := c.lines
+	c.lines = nil
+	c.indent++
+	tVal, err := c.execBlock(tQ, nil, "ifTrue:ifFalse:")
+	if err != nil {
+		return SymVal{}, err
+	}
+	tLines := c.lines
+
+	c.lines = nil
+	fVal, err := c.execBlock(fQ, nil, "ifTrue:ifFalse:")
+	if err != nil {
+		return SymVal{}, err
+	}
+	fLines := c.lines
+	c.indent--
+	c.lines = savedLines
+
+	var tAssigns, fAssigns []string
+	var mergeSym func(tv, fv SymVal) (SymVal, error)
+	mergeSym = func(tv, fv SymVal) (SymVal, error) {
+		if tv.Kind == KindQuot || fv.Kind == KindQuot {
+			return SymVal{}, fmt.Errorf("ifTrue:ifFalse: block closure cannot cross branch boundary")
+		}
+		if (tv.Kind == KindFloat || tv.Kind == KindInt) && (fv.Kind == KindFloat || fv.Kind == KindInt) && tv.Kind != fv.Kind {
+			pv := c.fresh("phi")
+			c.emit("float %s;", pv)
+			tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, c.asF32Expr(tv)))
+			fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, c.asF32Expr(fv)))
+			return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: pv}, nil
+		}
+		if !tv.Shape.Equal(fv.Shape) {
+			return SymVal{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s", tv.Shape.String(), fv.Shape.String())
+		}
+		switch tv.Kind {
+		case KindZeroCot:
+			return tv, nil
+		case KindArray:
+			if tv.Arr == fv.Arr {
+				return tv, nil
+			}
+			stride := FlatCount(tv.Arr.ElemShape)
+			if stride == 0 {
+				return tv, nil
+			}
+			buf := c.fresh("phiarr")
+			c.emit("float %s[%d];", buf, tv.Arr.Len*stride)
+			fill := func(v SymVal) ([]string, error) {
+				saved, savedIndent := c.lines, c.indent
+				c.lines, c.indent = nil, 0
+				err := c.writeToBuf(buf, "0", v)
+				lines := c.lines
+				c.lines, c.indent = saved, savedIndent
+				return lines, err
+			}
+			tl, err := fill(tv)
+			if err != nil {
+				return SymVal{}, err
+			}
+			fl, err := fill(fv)
+			if err != nil {
+				return SymVal{}, err
+			}
+			tAssigns = append(tAssigns, tl...)
+			fAssigns = append(fAssigns, fl...)
+			return c.readFromBuf(buf, "0", tv.Shape), nil
+		case KindPair:
+			l, err := mergeSym(*tv.Left, *fv.Left)
+			if err != nil {
+				return SymVal{}, err
+			}
+			r, err := mergeSym(*tv.Right, *fv.Right)
+			if err != nil {
+				return SymVal{}, err
+			}
+			return SymVal{Kind: KindPair, Shape: PairShape(l.Shape, r.Shape), Left: &l, Right: &r}, nil
+		case KindShape:
+			fields := make([]SymVal, len(tv.Fields))
+			for i := range tv.Fields {
+				mf, err := mergeSym(tv.Fields[i], fv.Fields[i])
+				if err != nil {
+					return SymVal{}, err
+				}
+				fields[i] = mf
+			}
+			return SymVal{Kind: KindShape, Shape: tv.Shape, Fields: fields}, nil
+		default:
+			if tv.Kind == fv.Kind && tv.Expr == fv.Expr {
+				return tv, nil
+			}
+			pv := c.fresh("phi")
+			c.emit("%s %s;", c.cType(tv.Kind), pv)
+			tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, tv.Expr))
+			fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, fv.Expr))
+			return SymVal{Kind: tv.Kind, Shape: tv.Shape, Expr: pv}, nil
+		}
+	}
+
+	out, err := mergeSym(tVal, fVal)
+	if err != nil {
+		return SymVal{}, err
+	}
+	c.emit("if (%s) {", cond.Expr)
+	c.lines = append(c.lines, tLines...)
+	c.indent++
+	for _, asgn := range tAssigns {
+		c.emit("%s", asgn)
+	}
+	c.indent--
+	c.emit("} else {")
+	c.lines = append(c.lines, fLines...)
+	c.indent++
+	for _, asgn := range fAssigns {
+		c.emit("%s", asgn)
+	}
+	c.indent--
+	c.emit("}")
+	return out, nil
+}
+
+func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
+	if arrV.Kind != KindArray || acc.Kind == KindQuot {
+		return SymVal{}, fmt.Errorf("inject:into: invalid operands")
+	}
+	if shapeHasArray(acc.Shape) {
+		stride := FlatCount(acc.Shape)
+		if stride == 0 {
+			return acc, nil
+		}
+		accBuf := c.fresh("accbuf")
+		c.emit("float %s[%d];", accBuf, stride)
+		if err := c.writeToBuf(accBuf, "0", acc); err != nil {
+			return SymVal{}, err
+		}
+		loopIdx := c.fresh("ri")
+		c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
 		c.indent++
-		for _, asgn := range tAssigns {
-			c.emit("%s", asgn)
+		accSym := c.readFromBuf(accBuf, "0", acc.Shape)
+		el, err := arrV.Arr.ElemAt(c, loopIdx)
+		if err != nil {
+			return SymVal{}, err
 		}
-		c.indent--
-		c.emit("} else {")
-		c.lines = append(c.lines, fLines...)
-		c.indent++
-		for _, asgn := range fAssigns {
-			c.emit("%s", asgn)
+		nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
+		if err != nil {
+			return SymVal{}, err
 		}
+		if !nextVal.Shape.Equal(acc.Shape) {
+			return SymVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
+				acc.Shape.String(), nextVal.Shape.String())
+		}
+		nextBuf := c.fresh("accnext")
+		c.emit("float %s[%d];", nextBuf, stride)
+		if err := c.writeToBuf(nextBuf, "0", nextVal); err != nil {
+			return SymVal{}, err
+		}
+		cpIdx := c.fresh("ci")
+		c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s]; }",
+			cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, nextBuf, cpIdx)
 		c.indent--
 		c.emit("}")
-		st.items = outItems
-		return nil
+		return c.readFromBuf(accBuf, "0", acc.Shape), nil
+	}
 
-	case "map":
-		q, err := st.pop("map")
-		if err != nil {
-			return err
-		}
-		arrV, err := st.pop("map")
-		if err != nil {
-			return err
-		}
-		if arrV.Kind != KindArray {
-			return fmt.Errorf("map: expected array")
-		}
-		srcArr := arrV.Arr
-		// Probe element shape on dummy index without committing emitted lines yet, to infer output ElemShape!
-		savedLines := c.lines
-		savedID := c.nextID
-		probeEl, err := srcArr.ElemAt(c, "0")
-		if err != nil {
-			return err
-		}
-		pSt := &symStack{items: []SymVal{probeEl}}
-		if err := c.execQuot(pSt, q); err != nil {
-			return err
-		}
-		if len(pSt.items) != 1 || pSt.items[0].Kind == KindQuot {
-			return fmt.Errorf("map: quotation must map (elem -- elem')")
-		}
-		outElemShape := pSt.items[0].Shape
-		c.lines = savedLines
-		c.nextID = savedID
+	var initLeaves []SymVal
+	flattenScalars(acc, &initLeaves)
+	accVars := make([]string, len(initLeaves))
+	accKinds := make([]Kind, len(initLeaves))
+	for i, lf := range initLeaves {
+		av := c.fresh("acc")
+		c.emit("%s %s = %s;", c.cType(lf.Kind), av, lf.Expr)
+		accVars[i] = av
+		accKinds[i] = lf.Kind
+	}
+	idx0 := 0
+	accSym := unflattenScalars(acc.Shape, accVars, accKinds, &idx0)
 
-		mapped := &SymArray{
-			Len:        srcArr.Len,
-			ElemShape:  outElemShape,
-			IsComputed: true,
+	loopIdx := c.fresh("ri")
+	c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
+	c.indent++
+	el, err := arrV.Arr.ElemAt(c, loopIdx)
+	if err != nil {
+		return SymVal{}, err
+	}
+	nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
+	if err != nil {
+		return SymVal{}, err
+	}
+	if !nextVal.Shape.Equal(acc.Shape) {
+		return SymVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
+			acc.Shape.String(), nextVal.Shape.String())
+	}
+	var nextLeaves []SymVal
+	flattenScalars(nextVal, &nextLeaves)
+	nextTemps := make([]string, len(accVars))
+	for i := range accVars {
+		tmp := c.fresh("next")
+		c.emit("const %s %s = %s;", c.cType(accKinds[i]), tmp, nextLeaves[i].Expr)
+		nextTemps[i] = tmp
+	}
+	for i, av := range accVars {
+		c.emit("%s = %s;", av, nextTemps[i])
+	}
+	c.indent--
+	c.emit("}")
+	return accSym, nil
+}
+
+func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
+	if arrV.Kind != KindArray || acc.Kind == KindQuot {
+		return SymVal{}, fmt.Errorf("scan:into: invalid operands")
+	}
+	n := arrV.Arr.Len
+	accShape := acc.Shape
+	stride := FlatCount(accShape)
+	if stride == 0 {
+		scanArr := &SymArray{
+			Len:       n,
+			ElemShape: accShape,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-				el, err := srcArr.ElemAt(cc, idxExpr)
-				if err != nil {
-					return SymVal{}, err
-				}
-				sub := &symStack{items: []SymVal{el}}
-				if err := cc.execQuot(sub, q); err != nil {
-					return SymVal{}, err
-				}
-				return sub.items[0], nil
+				return acc, nil
 			},
 		}
-		st.push(SymVal{Kind: KindArray, Shape: ArrayShape(srcArr.Len, outElemShape), Arr: mapped})
-		return nil
-
-	case "zip":
-		q, err := st.pop("zip")
-		if err != nil {
-			return err
+		return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), Arr: scanArr}, nil
+	}
+	outBuf := c.fresh("scanout")
+	c.emit("float %s[%d];", outBuf, n*stride)
+	viaBuf := shapeHasArray(accShape)
+	var accBuf string
+	var accVars []string
+	var accKinds []Kind
+	var accSym SymVal
+	if viaBuf {
+		accBuf = c.fresh("scanacc")
+		c.emit("float %s[%d];", accBuf, stride)
+		if err := c.writeToBuf(accBuf, "0", acc); err != nil {
+			return SymVal{}, err
 		}
-		bV, err := st.pop("zip")
-		if err != nil {
-			return err
-		}
-		aV, err := st.pop("zip")
-		if err != nil {
-			return err
-		}
-		if aV.Kind != KindArray || bV.Kind != KindArray || aV.Arr.Len != bV.Arr.Len {
-			return fmt.Errorf("zip: expected two equal-length arrays")
-		}
-		srcA, srcB := aV.Arr, bV.Arr
-		savedLines := c.lines
-		savedID := c.nextID
-		pA, err := srcA.ElemAt(c, "0")
-		if err != nil {
-			return err
-		}
-		pB, err := srcB.ElemAt(c, "0")
-		if err != nil {
-			return err
-		}
-		pSt := &symStack{items: []SymVal{pA, pB}}
-		if err := c.execQuot(pSt, q); err != nil {
-			return err
-		}
-		if len(pSt.items) != 1 || pSt.items[0].Kind == KindQuot {
-			return fmt.Errorf("zip: quotation must map (a b -- c)")
-		}
-		outElemShape := pSt.items[0].Shape
-		c.lines = savedLines
-		c.nextID = savedID
-
-		zipped := &SymArray{
-			Len:        srcA.Len,
-			ElemShape:  outElemShape,
-			IsComputed: true,
-			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-				ea, err := srcA.ElemAt(cc, idxExpr)
-				if err != nil {
-					return SymVal{}, err
-				}
-				eb, err := srcB.ElemAt(cc, idxExpr)
-				if err != nil {
-					return SymVal{}, err
-				}
-				sub := &symStack{items: []SymVal{ea, eb}}
-				if err := cc.execQuot(sub, q); err != nil {
-					return SymVal{}, err
-				}
-				return sub.items[0], nil
-			},
-		}
-		st.push(SymVal{Kind: KindArray, Shape: ArrayShape(srcA.Len, outElemShape), Arr: zipped})
-		return nil
-
-	case "reduce":
-		op, err := st.pop("reduce")
-		if err != nil {
-			return err
-		}
-		acc, err := st.pop("reduce")
-		if err != nil {
-			return err
-		}
-		arrV, err := st.pop("reduce")
-		if err != nil {
-			return err
-		}
-		if arrV.Kind != KindArray || acc.Kind == KindQuot {
-			return fmt.Errorf("reduce: invalid operands")
-		}
-		if shapeHasArray(acc.Shape) {
-			stride := FlatCount(acc.Shape)
-			accBuf := c.fresh("accbuf")
-			c.emit("float %s[%d];", accBuf, stride)
-			if err := c.writeToBuf(accBuf, "0", acc); err != nil {
-				return err
-			}
-			loopIdx := c.fresh("ri")
-			c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
-			c.indent++
-			accSym := c.readFromBuf(accBuf, "0", acc.Shape)
-			el, err := arrV.Arr.ElemAt(c, loopIdx)
-			if err != nil {
-				return err
-			}
-			sub := &symStack{items: []SymVal{accSym, el}}
-			if err := c.execQuot(sub, op); err != nil {
-				return err
-			}
-			if len(sub.items) != 1 || !sub.items[0].Shape.Equal(acc.Shape) {
-				return fmt.Errorf("reduce: step must preserve accumulator shape %s", acc.Shape.String())
-			}
-			nextBuf := c.fresh("accnext")
-			c.emit("float %s[%d];", nextBuf, stride)
-			if err := c.writeToBuf(nextBuf, "0", sub.items[0]); err != nil {
-				return err
-			}
-			cpIdx := c.fresh("ci")
-			c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s]; }",
-				cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, nextBuf, cpIdx)
-			c.indent--
-			c.emit("}")
-			st.push(c.readFromBuf(accBuf, "0", acc.Shape))
-			return nil
-		}
+	} else {
 		var initLeaves []SymVal
 		flattenScalars(acc, &initLeaves)
-		accVars := make([]string, len(initLeaves))
-		accKinds := make([]Kind, len(initLeaves))
+		accVars = make([]string, len(initLeaves))
+		accKinds = make([]Kind, len(initLeaves))
 		for i, lf := range initLeaves {
-			av := c.fresh("acc")
+			av := c.fresh("sacc")
 			c.emit("%s %s = %s;", c.cType(lf.Kind), av, lf.Expr)
 			accVars[i] = av
 			accKinds[i] = lf.Kind
 		}
 		idx0 := 0
-		accSym := unflattenScalars(acc.Shape, accVars, accKinds, &idx0)
+		accSym = unflattenScalars(accShape, accVars, accKinds, &idx0)
+	}
 
-		loopIdx := c.fresh("ri")
-		c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
-		c.indent++
-		el, err := arrV.Arr.ElemAt(c, loopIdx)
-		if err != nil {
-			return err
+	loopIdx := c.fresh("si")
+	c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, n, loopIdx)
+	c.indent++
+	if viaBuf {
+		accSym = c.readFromBuf(accBuf, "0", accShape)
+	}
+	el, err := arrV.Arr.ElemAt(c, loopIdx)
+	if err != nil {
+		return SymVal{}, err
+	}
+	nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "scan:into:")
+	if err != nil {
+		return SymVal{}, err
+	}
+	if !nextVal.Shape.Equal(accShape) {
+		return SymVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
+			accShape.String(), nextVal.Shape.String())
+	}
+	if viaBuf {
+		if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), nextVal); err != nil {
+			return SymVal{}, err
 		}
-		sub := &symStack{items: []SymVal{accSym, el}}
-		if err := c.execQuot(sub, op); err != nil {
-			return err
-		}
-		if len(sub.items) != 1 || !sub.items[0].Shape.Equal(acc.Shape) {
-			return fmt.Errorf("reduce: step must preserve accumulator shape %s", acc.Shape.String())
-		}
+		cpIdx := c.fresh("ci")
+		c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s * %d + %s]; }",
+			cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, outBuf, loopIdx, stride, cpIdx)
+	} else {
 		var nextLeaves []SymVal
-		flattenScalars(sub.items[0], &nextLeaves)
+		flattenScalars(nextVal, &nextLeaves)
 		nextTemps := make([]string, len(accVars))
 		for i := range accVars {
-			tmp := c.fresh("next")
+			tmp := c.fresh("snext")
 			c.emit("const %s %s = %s;", c.cType(accKinds[i]), tmp, nextLeaves[i].Expr)
 			nextTemps[i] = tmp
 		}
 		for i, av := range accVars {
 			c.emit("%s = %s;", av, nextTemps[i])
 		}
-		c.indent--
-		c.emit("}")
-		st.push(accSym)
-		return nil
-
-	case "rotate":
-		kV, err := st.pop("rotate")
-		if err != nil {
-			return err
+		if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), accSym); err != nil {
+			return SymVal{}, err
 		}
-		arrV, err := st.pop("rotate")
-		if err != nil {
-			return err
-		}
-		if arrV.Kind != KindArray || kV.Kind != KindInt {
-			return fmt.Errorf("rotate: expected (array int)")
-		}
-		arrV, err = c.materializeArray(arrV)
-		if err != nil {
-			return err
-		}
-		src := arrV.Arr
-		n := src.Len
-		rot := &SymArray{
-			Len:        n,
-			ElemShape:  src.ElemShape,
-			IsComputed: false,
-			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-				rIdx := fmt.Sprintf("euclid_mod((%s) + (%s), %d)", idxExpr, kV.Expr, n)
-				return src.ElemAt(cc, rIdx)
-			},
-		}
-		st.push(SymVal{Kind: KindArray, Shape: arrV.Shape, Arr: rot})
-		return nil
-
-	case "shift3d":
-		dV, err := st.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		dimV, err := st.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		arrV, err := st.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		if arrV.Kind != KindArray {
-			return fmt.Errorf("shift3d: expected array")
-		}
-		unpackSymI3 := func(v SymVal, label string) (string, string, string, error) {
-			if v.Kind != KindPair || v.Left.Kind != KindInt || v.Right.Kind != KindPair ||
-				v.Right.Left.Kind != KindInt || v.Right.Right.Kind != KindInt {
-				return "", "", "", fmt.Errorf("shift3d: %s must be (i32, (i32, i32)), got %s", label, v.Shape.String())
-			}
-			return v.Left.Expr, v.Right.Left.Expr, v.Right.Right.Expr, nil
-		}
-		nxE, nyE, nzE, err := unpackSymI3(dimV, "dims")
-		if err != nil {
-			return err
-		}
-		dxE, dyE, dzE, err := unpackSymI3(dV, "delta")
-		if err != nil {
-			return err
-		}
-		// Validate compile-time dimensions when known
-		nxC, errX := strconv.Atoi(nxE)
-		nyC, errY := strconv.Atoi(nyE)
-		nzC, errZ := strconv.Atoi(nzE)
-		if errX == nil && errY == nil && errZ == nil {
-			if nxC <= 0 || nyC <= 0 || nzC <= 0 || nxC*nyC*nzC != arrV.Arr.Len {
-				return fmt.Errorf("shift3d: dims (%d, %d, %d) != array length %d", nxC, nyC, nzC, arrV.Arr.Len)
-			}
-		}
-		arrV, err = c.materializeArray(arrV)
-		if err != nil {
-			return err
-		}
-		src := arrV.Arr
-		sh3 := &SymArray{
-			Len:        src.Len,
-			ElemShape:  src.ElemShape,
-			IsComputed: false,
-			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-				idxVar := cc.letScalar(KindInt, idxExpr)
-				izExpr := fmt.Sprintf("((%s) %% (%s))", idxVar.Expr, nzE)
-				iyExpr := fmt.Sprintf("(((%s) / (%s)) %% (%s))", idxVar.Expr, nzE, nyE)
-				ixExpr := fmt.Sprintf("((%s) / ((%s) * (%s)))", idxVar.Expr, nyE, nzE)
-
-				szExpr := izExpr
-				if dzE != "0" {
-					szExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", izExpr, dzE, nzE)
-				}
-				syExpr := iyExpr
-				if dyE != "0" {
-					syExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", iyExpr, dyE, nyE)
-				}
-				sxExpr := ixExpr
-				if dxE != "0" {
-					sxExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", ixExpr, dxE, nxE)
-				}
-				sIdx := cc.letScalar(KindInt, fmt.Sprintf("(((%s) * (%s) + (%s)) * (%s) + (%s))", sxExpr, nyE, syExpr, nzE, szExpr))
-				return src.ElemAt(cc, sIdx.Expr)
-			},
-		}
-		st.push(SymVal{Kind: KindArray, Shape: arrV.Shape, Arr: sh3})
-		return nil
-
-	case "slice":
-		dropEndV, err := st.pop("slice")
-		if err != nil {
-			return err
-		}
-		startV, err := st.pop("slice")
-		if err != nil {
-			return err
-		}
-		arrV, err := st.pop("slice")
-		if err != nil {
-			return err
-		}
-		start, err1 := strconv.Atoi(startV.Expr)
-		dropEnd, err2 := strconv.Atoi(dropEndV.Expr)
-		if err1 != nil || err2 != nil {
-			return fmt.Errorf("slice: start and drop_end must be compile-time integer constants for static GPU shapes")
-		}
-		arrV, err = c.materializeArray(arrV)
-		if err != nil {
-			return err
-		}
-		src := arrV.Arr
-		newLen := src.Len - start - dropEnd
-		if start < 0 || dropEnd < 0 || newLen <= 0 {
-			return fmt.Errorf("slice: invalid bounds start=%d drop_end=%d for len=%d", start, dropEnd, src.Len)
-		}
-		sl := &SymArray{
-			Len:        newLen,
-			ElemShape:  src.ElemShape,
-			IsComputed: false,
-			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-				sIdx := fmt.Sprintf("((%s) + %d)", idxExpr, start)
-				return src.ElemAt(cc, sIdx)
-			},
-		}
-		st.push(SymVal{Kind: KindArray, Shape: ArrayShape(newLen, src.ElemShape), Arr: sl})
-		return nil
-
-	case "at":
-		idxV, err := st.pop("at")
-		if err != nil {
-			return err
-		}
-		arrV, err := st.pop("at")
-		if err != nil {
-			return err
-		}
-		if arrV.Kind != KindArray || idxV.Kind != KindInt {
-			return fmt.Errorf("at: expected (array int)")
-		}
-		var checkedIdx SymVal
-		if c.target == TargetC {
-			checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_check_at(%s, %d)", idxV.Expr, arrV.Arr.Len))
-		} else {
-			checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxV.Expr, arrV.Arr.Len))
-		}
-		el, err := arrV.Arr.ElemAt(c, checkedIdx.Expr)
-		if err != nil {
-			return err
-		}
-		st.push(el)
-		return nil
-
-	case "iota":
-		nV, err := st.pop("iota")
-		if err != nil {
-			return err
-		}
-		n, err := strconv.Atoi(nV.Expr)
-		if nV.Kind != KindInt || err != nil || n < 1 {
-			return fmt.Errorf("iota: length must be a positive compile-time integer constant")
-		}
-		idxArr := &SymArray{
-			Len:        n,
-			ElemShape:  ScalarShape(KindInt),
-			IsComputed: false,
-			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-				return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmt.Sprintf("(%s)", idxExpr)}, nil
-			},
-		}
-		st.push(SymVal{Kind: KindArray, Shape: ArrayShape(n, ScalarShape(KindInt)), Arr: idxArr})
-		return nil
-
-	case "scan":
-		op, err := st.pop("scan")
-		if err != nil {
-			return err
-		}
-		acc, err := st.pop("scan")
-		if err != nil {
-			return err
-		}
-		arrV, err := st.pop("scan")
-		if err != nil {
-			return err
-		}
-		if arrV.Kind != KindArray || acc.Kind == KindQuot {
-			return fmt.Errorf("scan: invalid operands")
-		}
-		// Every step's result is stored in outBuf. A scalar/tuple accumulator runs in typed
-		// locals (as in reduce), so an i32 accumulator stays exact; one holding arrays runs in accBuf.
-		n := arrV.Arr.Len
-		accShape := acc.Shape
-		stride := FlatCount(accShape)
-		outBuf := c.fresh("scanout")
-		c.emit("float %s[%d];", outBuf, n*stride)
-		viaBuf := shapeHasArray(accShape)
-		var accBuf string
-		var accVars []string
-		var accKinds []Kind
-		var accSym SymVal
-		if viaBuf {
-			accBuf = c.fresh("scanacc")
-			c.emit("float %s[%d];", accBuf, stride)
-			if err := c.writeToBuf(accBuf, "0", acc); err != nil {
-				return err
-			}
-		} else {
-			var initLeaves []SymVal
-			flattenScalars(acc, &initLeaves)
-			accVars = make([]string, len(initLeaves))
-			accKinds = make([]Kind, len(initLeaves))
-			for i, lf := range initLeaves {
-				av := c.fresh("sacc")
-				c.emit("%s %s = %s;", c.cType(lf.Kind), av, lf.Expr)
-				accVars[i] = av
-				accKinds[i] = lf.Kind
-			}
-			idx0 := 0
-			accSym = unflattenScalars(accShape, accVars, accKinds, &idx0)
-		}
-		loopIdx := c.fresh("si")
-		c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, n, loopIdx)
-		c.indent++
-		if viaBuf {
-			accSym = c.readFromBuf(accBuf, "0", accShape)
-		}
-		el, err := arrV.Arr.ElemAt(c, loopIdx)
-		if err != nil {
-			return err
-		}
-		sub := &symStack{items: []SymVal{accSym, el}}
-		if err := c.execQuot(sub, op); err != nil {
-			return err
-		}
-		if len(sub.items) != 1 || !sub.items[0].Shape.Equal(accShape) {
-			return fmt.Errorf("scan: step must preserve accumulator shape %s", accShape.String())
-		}
-		if viaBuf {
-			if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), sub.items[0]); err != nil {
-				return err
-			}
-			cpIdx := c.fresh("ci")
-			c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s * %d + %s]; }",
-				cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, outBuf, loopIdx, stride, cpIdx)
-		} else {
-			var nextLeaves []SymVal
-			flattenScalars(sub.items[0], &nextLeaves)
-			nextTemps := make([]string, len(accVars))
-			for i := range accVars {
-				tmp := c.fresh("snext")
-				c.emit("const %s %s = %s;", c.cType(accKinds[i]), tmp, nextLeaves[i].Expr)
-				nextTemps[i] = tmp
-			}
-			for i, av := range accVars {
-				c.emit("%s = %s;", av, nextTemps[i])
-			}
-			if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), accSym); err != nil {
-				return err
-			}
-		}
-		c.indent--
-		c.emit("}")
-		scanArr := &SymArray{
-			Len:       n,
-			ElemShape: accShape,
-			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-				return cc.readFromBuf(outBuf, fmt.Sprintf("((%s) * %d)", idxExpr, stride), accShape), nil
-			},
-		}
-		st.push(SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), Arr: scanArr})
-		return nil
-
-	case "length":
-		arrV, err := st.pop("length")
-		if err != nil {
-			return err
-		}
-		if arrV.Kind != KindArray {
-			return fmt.Errorf("length: expected array")
-		}
-		st.push(SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.Itoa(arrV.Arr.Len)})
-		return nil
-
-	default:
-		return fmt.Errorf("compile: unknown word %q", name)
 	}
+	c.indent--
+	c.emit("}")
+
+	scanArr := &SymArray{
+		Len:       n,
+		ElemShape: accShape,
+		ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+			return cc.readFromBuf(outBuf, fmt.Sprintf("((%s) * %d)", idxExpr, stride), accShape), nil
+		},
+	}
+	return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), Arr: scanArr}, nil
 }
 
 // CompiledKernel holds generated C99 or Metal MSL source and ABI metadata for an entrypoint.
 type CompiledKernel struct {
 	Target      Target
+	FnName      string
 	Source      string
 	InShapes    []Shape
 	OutShape    Shape
@@ -1432,45 +1776,90 @@ inline int lam_clamp_at(int idx, int len) {
 }
 `
 
-// CompileEntry compiles a Laminate sequence (or milestone solution) specialized for `inShapes`
-// into zero-allocation C99 or Apple Metal Shading Language (MSL).
-func CompileEntry(corpus *ast.Corpus, body []ast.Node, inShapes []Shape, target Target) (*CompiledKernel, error) {
-	return CompileEntryNamed(corpus, body, inShapes, target, "lam_kernel", true)
+// CompileKernel compiles a typed `KernelDecl` specialized for `inShapes` and `expectedOut` into C99 or Metal MSL,
+// using the §1.2 mangled symbol `lam_<mangledWords>_<arity>`.
+func CompileKernel(corpus *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, expectedOut Shape, target Target) (*CompiledKernel, error) {
+	return CompileKernelNamed(corpus, kd, inShapes, expectedOut, target, ast.KernelSymbolName(kd.Selector), true)
 }
 
-// CompileEntryNamed compiles a Laminate sequence into C99 or Metal MSL under a custom function name
-// `fnName`, optionally omitting header/helper preambles so multiple stages can be linked into one library.
-func CompileEntryNamed(corpus *ast.Corpus, body []ast.Node, inShapes []Shape, target Target, fnName string, includePreamble bool) (*CompiledKernel, error) {
+// CompileKernelNamed compiles `kd` under a custom C/Metal function symbol `fnName`.
+func CompileKernelNamed(corpus *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, expectedOut Shape, target Target, fnName string, includePreamble bool) (*CompiledKernel, error) {
+	if len(inShapes) != len(kd.Params) {
+		return nil, fmt.Errorf("kernel %s expects %d input shapes, got %d", kd.Selector, len(kd.Params), len(inShapes))
+	}
+	paramNames := make([]string, len(kd.Params))
+	for i, p := range kd.Params {
+		paramNames[i] = p.Name
+	}
+	return compileBodyInternal(corpus, kd.Body, false, Shape{}, paramNames, inShapes, &expectedOut, kd.Selector, target, fnName, includePreamble)
+}
+
+// CompileMethod compiles a standalone `MethodDecl` (with concrete `inShapes`) into C99 or Metal MSL.
+func CompileMethod(corpus *ast.Corpus, md ast.MethodDecl, inShapes []Shape, target Target) (*CompiledKernel, error) {
+	fnName := ast.KernelSymbolName(md.Selector)
+	if md.IsInstance {
+		if len(inShapes) != 1+len(md.Params) {
+			return nil, fmt.Errorf("%s expects 1 + %d input shapes, got %d", md.Key(), len(md.Params), len(inShapes))
+		}
+		return compileBodyInternal(corpus, md.Body, true, inShapes[0], md.Params, inShapes[1:], nil, md.Key(), target, fnName, true)
+	}
+	return compileBodyInternal(corpus, md.Body, false, Shape{}, md.Params, inShapes, nil, md.Key(), target, fnName, true)
+}
+
+// CompileBodyWithParams compiles an arbitrary `ast.Body` with named parameters into C99 or Metal MSL.
+func CompileBodyWithParams(corpus *ast.Corpus, body ast.Body, paramNames []string, inShapes []Shape, target Target) (*CompiledKernel, error) {
+	return compileBodyInternal(corpus, body, false, Shape{}, paramNames, inShapes, nil, "lam_kernel", target, "lam_kernel", true)
+}
+
+func compileBodyInternal(
+	corpus *ast.Corpus,
+	body ast.Body,
+	hasSelf bool,
+	selfShape Shape,
+	paramNames []string,
+	paramShapes []Shape,
+	expectedOut *Shape,
+	label string,
+	target Target,
+	fnName string,
+	includePreamble bool,
+) (*CompiledKernel, error) {
 	if fnName == "" {
 		fnName = "lam_kernel"
 	}
-	dict := make(map[string][]ast.Node)
-	if corpus != nil {
-		for _, w := range corpus.Dict {
-			dict[w.Name] = w.Body
-		}
+	if len(paramNames) != len(paramShapes) {
+		return nil, fmt.Errorf("%s: expected %d input shapes, got %d", label, len(paramNames), len(paramShapes))
 	}
-	comp := &compiler{
-		target: target,
-		dict:   dict,
-		indent: 1,
-	}
+	comp := newCompiler(corpus, target)
 
-	st := &symStack{}
+	env := &symEnv{vars: make(map[string]SymVal, len(paramNames))}
+	var allInShapes []Shape
 	inOffset := 0
-	for _, sh := range inShapes {
-		sym := comp.readFromImmutableBuf("in_buf", strconv.Itoa(inOffset), sh)
-		st.push(sym)
+	if hasSelf {
+		env.hasSelf = true
+		env.self = comp.readFromImmutableBuf("in_buf", strconv.Itoa(inOffset), selfShape)
+		inOffset += FlatCount(selfShape)
+		allInShapes = append(allInShapes, selfShape)
+	}
+	for i, pName := range paramNames {
+		sh := paramShapes[i]
+		env.vars[pName] = comp.readFromImmutableBuf("in_buf", strconv.Itoa(inOffset), sh)
 		inOffset += FlatCount(sh)
+		allInShapes = append(allInShapes, sh)
 	}
 
-	if err := comp.evalSeq(st, body); err != nil {
+	res, err := comp.evalBody(body, env)
+	if err != nil {
 		return nil, err
 	}
-	if len(st.items) != 1 || st.items[0].Kind == KindQuot {
-		return nil, fmt.Errorf("compiled entrypoint must leave exactly 1 data value on stack (left %d)", len(st.items))
+	if res.Kind == KindQuot {
+		return nil, fmt.Errorf("%s: compiled entrypoint cannot return a block closure", label)
 	}
-	res := st.items[0]
+	if expectedOut != nil && !res.Shape.Equal(*expectedOut) {
+		return nil, fmt.Errorf("kernel %s declared return type %s, but body produced %s",
+			label, expectedOut.String(), res.Shape.String())
+	}
+
 	outShape := res.Shape
 	outFloats := FlatCount(outShape)
 	gridThreads := 1
@@ -1490,13 +1879,14 @@ func CompileEntryNamed(corpus *ast.Corpus, body []ast.Node, inShapes []Shape, ta
 			gridThreads = res.Arr.Len
 			elemStride := FlatCount(res.Arr.ElemShape)
 			fmt.Fprintf(&sb, "    if (gid >= %du) return;\n", gridThreads)
-			// Emit input setup + parallel element evaluation for thread `gid`!
 			el, err := res.Arr.ElemAt(comp, "((int)gid)")
 			if err != nil {
 				return nil, err
 			}
-			if err := comp.writeToBuf("out_buf", fmt.Sprintf("(((int)gid) * %d)", elemStride), el); err != nil {
-				return nil, err
+			if elemStride > 0 {
+				if err := comp.writeToBuf("out_buf", fmt.Sprintf("(((int)gid) * %d)", elemStride), el); err != nil {
+					return nil, err
+				}
 			}
 		} else {
 			sb.WriteString("    if (gid >= 1u) return;\n")
@@ -1523,8 +1913,10 @@ func CompileEntryNamed(corpus *ast.Corpus, body []ast.Node, inShapes []Shape, ta
 			if err != nil {
 				return nil, err
 			}
-			if err := comp.writeToBuf("out_buf", fmt.Sprintf("(gid * %d)", elemStride), el); err != nil {
-				return nil, err
+			if elemStride > 0 {
+				if err := comp.writeToBuf("out_buf", fmt.Sprintf("(gid * %d)", elemStride), el); err != nil {
+					return nil, err
+				}
 			}
 			comp.indent--
 			comp.emit("}")
@@ -1541,8 +1933,9 @@ func CompileEntryNamed(corpus *ast.Corpus, body []ast.Node, inShapes []Shape, ta
 
 	return &CompiledKernel{
 		Target:      target,
+		FnName:      fnName,
 		Source:      sb.String(),
-		InShapes:    inShapes,
+		InShapes:    allInShapes,
 		OutShape:    outShape,
 		InFloats:    inOffset,
 		OutFloats:   outFloats,

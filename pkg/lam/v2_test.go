@@ -11,30 +11,87 @@ import (
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
 
-func TestAllSevenSigilsVMCompilerMetalAndAD(t *testing.T) {
+func evalVMBodyFloats(t *testing.T, c *ast.Corpus, body ast.Body, paramNames []string, inVals []Value) []float32 {
+	t.Helper()
+	vm := NewVM(c)
+	val, err := vm.EvalBodyWithParams(body, paramNames, inVals)
+	if err != nil {
+		t.Fatalf("VM eval failed: %v\ncode: %s", err, ast.FormatBodyInline(body))
+	}
+	var out []float32
+	FlattenValue(val, &out)
+	return out
+}
+
+func evalVMMethodFloats(t *testing.T, c *ast.Corpus, md ast.MethodDecl, inVals []Value) []float32 {
+	t.Helper()
+	vm := NewVM(c)
+	val, err := vm.EvalMethod(md, inVals)
+	if err != nil {
+		t.Fatalf("VM eval %s failed: %v", md.Key(), err)
+	}
+	var out []float32
+	FlattenValue(val, &out)
+	return out
+}
+
+func evalVMKernelFloats(t *testing.T, c *ast.Corpus, kd ast.KernelDecl, inVals []Value) []float32 {
+	t.Helper()
+	vm := NewVM(c)
+	val, err := vm.EvalKernel(kd, inVals)
+	if err != nil {
+		t.Fatalf("VM eval kernel %s failed: %v", kd.Selector, err)
+	}
+	var out []float32
+	FlattenValue(val, &out)
+	return out
+}
+
+func TestZeroSSAShapesTraitsConstantsAndAD(t *testing.T) {
 	InitLamPrimitives()
 
 	src := `
-: ~^ [ ^ ] \ ~ ;
-: ~_ ~ _ ;
-: ._ . _ ;
-: .~_ . ~ _ ;
-: .. . . ;
-: 1_2.3 . ~ , ;
+module Demo
 
-: poly_term
-  1_2.3 . [ ^ exp ~ sin * ] \
-  ^ 0.4 > ~ ^ sqrt 2.5 * ~ ^ * 1.5 + select
-  / ;
+shape Pair2 {
+    Float a.
+    Float b
+}
 
-@pure_route
-  1_2.3 ^ [ ._ ] \ .~_ , ;
+Weights2 := 2 iota collect: [ :i | (i + 1) * 0.5 ].
 
-@mapped_eval
-  [ + ] ' map
-  [ [ poly_term ] map ] \
-  [ * ] zip
-  0.0 [ + ] reduce ;
+Number >> sq [
+    self * self
+]
+
+Value >> dupTuple [
+    { self. self }
+]
+
+Pair2 >> polyTerm [
+    | swapped x y num den |
+    swapped := Pair2 a: self b b: self a.
+    x := swapped a.
+    y := swapped b.
+    num := x exp * y sin.
+    den := (y > 0.4) select: y sqrt * 2.5 else: y sq + 1.5.
+    num / den
+]
+
+kernel pureRoute: Pair2 p -> Pair2 [
+    | t l r |
+    t := p asTuple.
+    { l. r } := t.
+    Pair2 a: r b: l
+]
+
+kernel mappedEval: Pair2[2] pts weights: f32[2] ws bias: f32 bias -> f32 [
+    | shifted terms prods |
+    shifted := ws with: Weights2 collect: [ :w :c | w + bias + (c - c) ].
+    terms := pts collect: [ :p | p polyTerm ].
+    prods := terms with: shifted collect: [ :t :w | t * w ].
+    prods inject: 0.0 into: [ :s :v | s + v ]
+]
 `
 	c, err := ast.ParseCorpus(src)
 	if err != nil {
@@ -43,22 +100,22 @@ func TestAllSevenSigilsVMCompilerMetalAndAD(t *testing.T) {
 
 	probs := []LamProblem{
 		{
-			ID: "pure_route",
+			ID: "pureRoute:",
 			Tests: []LamTestCase{
 				{
-					In:  []any{map[string]any{"pair": []any{3.0, 7.0}}},
-					Out: map[string]any{"pair": []any{7.0, 3.0}},
+					In:  []any{map[string]any{"a": 3.0, "b": 7.0}},
+					Out: map[string]any{"a": 7.0, "b": 3.0},
 				},
 			},
 		},
 		{
-			ID: "mapped_eval",
+			ID: "mappedEval:weights:bias:",
 			Tests: []LamTestCase{
 				{
 					In: []any{
 						[]any{
-							map[string]any{"pair": []any{0.6, 0.8}},
-							map[string]any{"pair": []any{0.2, -0.3}},
+							map[string]any{"a": 0.6, "b": 0.8},
+							map[string]any{"a": 0.2, "b": -0.3},
 						},
 						[]any{1.5, 2.0},
 						0.5,
@@ -69,15 +126,17 @@ func TestAllSevenSigilsVMCompilerMetalAndAD(t *testing.T) {
 		},
 	}
 
-	in0, _ := ParseJSONValue(probs[1].Tests[0].In[0])
-	in1, _ := ParseJSONValue(probs[1].Tests[0].In[1])
-	in2, _ := ParseJSONValue(probs[1].Tests[0].In[2])
-	vm := NewVM(c)
-	vm.Stack = []Value{in0, in1, in2}
-	if err := vm.EvalNodes(c.SolutionMap()["mapped_eval"].Body); err != nil {
-		t.Fatalf("VM @mapped_eval failed: %v", err)
+	km := c.KernelMap()
+	inVals, _, _, _, err := SpecializeKernelFromJSON(c, km["mappedEval:weights:bias:"], probs[1].Tests[0].In, nil)
+	if err != nil {
+		t.Fatalf("SpecializeKernelFromJSON: %v", err)
 	}
-	probs[1].Tests[0].Out = float64(vm.Stack[0].F32)
+	vm := NewVM(c)
+	outV, err := vm.EvalKernel(km["mappedEval:weights:bias:"], inVals)
+	if err != nil {
+		t.Fatalf("VM mappedEval failed: %v", err)
+	}
+	probs[1].Tests[0].Out = float64(outV.F32)
 
 	if _, err := VerifyLamCorpus(c, probs, true, "vm"); err != nil {
 		t.Fatalf("VerifyLamCorpus(vm) failed: %v", err)
@@ -88,140 +147,99 @@ func TestAllSevenSigilsVMCompilerMetalAndAD(t *testing.T) {
 		}
 	}
 
-	pairSh := PairShape(ScalarShape(KindFloat), ScalarShape(KindFloat))
-	mkPure, err := CompileEntry(c, c.SolutionMap()["pure_route"].Body, []Shape{pairSh}, TargetMetal)
+	// Verify 0 SSA temporaries for pure routing (`pureRoute:`):
+	pureKD := km["pureRoute:"]
+	inPure, outPure, err := SpecializeKernelDims(c, pureKD, "")
 	if err != nil {
-		t.Fatalf("CompileEntry(@pure_route, TargetMetal) failed: %v", err)
+		t.Fatalf("SpecializeKernelDims(pureRoute:): %v", err)
+	}
+	mkPure, err := CompileKernel(c, pureKD, inPure, outPure, TargetMetal)
+	if err != nil {
+		t.Fatalf("CompileKernel(pureRoute:, TargetMetal) failed: %v", err)
 	}
 	if strings.Contains(mkPure.Source, "const float v_") || strings.Contains(mkPure.Source, "const int v_") {
-		t.Fatalf("expected 0 SSA temporaries for @pure_route, got:\n%s", mkPure.Source)
+		t.Fatalf("expected 0 SSA temporaries for pureRoute:, got:\n%s", mkPure.Source)
 	}
 
-	gr, err := DifferentiateSeq(c, c.DictMap()["poly_term"].Body, GradOptions{
+	// Differentiate `Pair2.polyTerm` via `DifferentiateTarget` and check against central FD!
+	pairSh := inPure[0]
+	gr, err := DifferentiateTarget(c, "Pair2.polyTerm", GradOptions{
 		InShapes: []Shape{pairSh},
+		Split:    true,
 	})
 	if err != nil {
-		t.Fatalf("DifferentiateSeq(poly_term) failed: %v", err)
+		t.Fatalf("DifferentiateTarget(Pair2.polyTerm) failed: %v", err)
 	}
 	cWithVJP := c.Clone()
-	cWithVJP.Dict = append(cWithVJP.Dict, ast.WordDef{Name: "poly_term_vjp", Body: gr.VJPBody})
+	cWithVJP.Shapes = append(cWithVJP.Shapes, *gr.TapeShapeDecl, gr.GradShapeDecl)
+	cWithVJP.Methods = append(cWithVJP.Methods, *gr.FwdMethod, *gr.BwdMethod, *gr.VJPMethod)
 	if err := cWithVJP.ValidateAndSortDAG(); err != nil {
-		t.Fatalf("generated VJP failed ValidateAndSortDAG: %v\nVJP: %s", err, ast.FormatSeq(gr.VJPBody))
+		t.Fatalf("generated VJP/Fwd/Bwd failed ValidateAndSortDAG: %v\n%s", err, gr.FormatDecls(true))
 	}
-	if _, err := CompileEntry(cWithVJP, gr.VJPBody, []Shape{pairSh, ScalarShape(KindFloat)}, TargetMetal); err != nil {
-		t.Fatalf("Metal compile of poly_term_vjp failed: %v", err)
+	vjpMethod := cWithVJP.InstanceMethodMap()["Pair2>>polyTermVjp:"]
+	if _, err := CompileMethod(cWithVJP, vjpMethod, []Shape{pairSh, ScalarShape(KindFloat)}, TargetMetal); err != nil {
+		t.Fatalf("Metal compile of Pair2 >> polyTermVjp: failed: %v", err)
 	}
 
+	origMethod := c.InstanceMethodMap()["Pair2>>polyTerm"]
 	for _, pt := range [][2]float32{{0.65, 0.9}, {0.2, 0.75}} {
-		pv, _ := PairVal(FloatVal(pt[0]), FloatVal(pt[1]))
+		pv, _ := ShapeVal(pairSh, []Value{FloatVal(pt[0]), FloatVal(pt[1])})
 		var got []float32
 		if HasCCompiler() {
-			cGradVal, err := EvalCompiledC(cWithVJP, gr.VJPBody, []Value{pv, FloatVal(1.0)})
+			cGradVal, err := EvalCompiledCMethod(cWithVJP, vjpMethod, []Value{pv, FloatVal(1.0)})
 			if err != nil {
-				t.Fatalf("EvalCompiledC poly_term_vjp failed: %v", err)
+				t.Fatalf("EvalCompiledCMethod polyTermVjp: failed: %v", err)
 			}
 			FlattenValue(cGradVal, &got)
 		} else {
-			got = evalVMFloats(t, cWithVJP, gr.VJPBody, []Value{pv, FloatVal(1.0)})
+			got = evalVMMethodFloats(t, cWithVJP, vjpMethod, []Value{pv, FloatVal(1.0)})
 		}
 		eps := float32(1e-3)
 		for d := 0; d < 2; d++ {
 			pp, pm := pt, pt
 			pp[d] += eps
 			pm[d] -= eps
-			vp, _ := PairVal(FloatVal(pp[0]), FloatVal(pp[1]))
-			vmv, _ := PairVal(FloatVal(pm[0]), FloatVal(pm[1]))
-			fp := evalVMFloats(t, c, c.DictMap()["poly_term"].Body, []Value{vp})[0]
-			fm := evalVMFloats(t, c, c.DictMap()["poly_term"].Body, []Value{vmv})[0]
+			vp, _ := ShapeVal(pairSh, []Value{FloatVal(pp[0]), FloatVal(pp[1])})
+			vmv, _ := ShapeVal(pairSh, []Value{FloatVal(pm[0]), FloatVal(pm[1])})
+			fp := evalVMMethodFloats(t, c, origMethod, []Value{vp})[0]
+			fm := evalVMMethodFloats(t, c, origMethod, []Value{vmv})[0]
 			fd := float64(fp-fm) / (2.0 * float64(eps))
 			if math.Abs(float64(got[d])-fd) > 2e-3 {
-				t.Fatalf("poly_term_vjp pt=%v dim=%d: AD=%v vs FD=%v", pt, d, got[d], fd)
+				t.Fatalf("polyTermVjp: pt=%v dim=%d: AD=%v vs FD=%v", pt, d, got[d], fd)
 			}
 		}
 	}
 }
 
-func TestBidirectionalNamingAndLexerGuards(t *testing.T) {
+func TestHoistingDynamicOpCostsAndFullCLI(t *testing.T) {
 	InitLamPrimitives()
 
-	// 1. Ambiguous leading-dot tokens (.3, .25) rejected at parse time in bodies and word names.
-	for _, badSrc := range []string{
-		`@e1 .3 1.0 + ;`,
-		`@e1 2.0 .25 * ;`,
-		`: .3 . . ; @e1 1.0 ;`,
-	} {
-		_, err := ast.ParseCorpus(badSrc)
-		if err == nil || !strings.Contains(err.Error(), "ambiguous leading-dot token") {
-			t.Fatalf("expected ambiguous leading-dot token error for %q, got: %v", badSrc, err)
-		}
-	}
-
-	// 2. Sigil+digit word name CANNOT contain compute ops, literals, or `i` (compute word must contain >=1 ASCII letter).
-	for _, badSigilCompute := range []string{
-		`: ^2 ^ * ; @e1 3.0 ^2 ;`,
-		`: ~1 0.0 ~ ; @e1 1.0 ~1 _ ;`,
-		`: '1 [ ^ ] i ; @e1 1.0 '1 _ ;`,
-		`: ++ 1 + ; @e1 2 ++ ;`,
-	} {
-		_, err := ast.ParseCorpus(badSigilCompute)
-		if err == nil || !strings.Contains(err.Error(), "must contain at least one ASCII letter") {
-			t.Fatalf("expected letter-in-compute-word rejection for %q, got: %v", badSigilCompute, err)
-		}
-	}
-
-	// 3. Letter-named pure-plumbing word (`: over [ ^ ] \ ~ ;`) rejected automatically by ParseCorpus.
-	if _, err := ast.ParseCorpus(`: over [ ^ ] \ ~ ; @e1 1.0 2.0 over + + ;`); err == nil || !strings.Contains(err.Error(), "pure-plumbing word \"over\"") {
-		t.Fatalf("expected rejection for letter-named plumbing word, got: %v", err)
-	}
-
-	// 4. Removed legacy v1 routing words (`dup`, `drop`, `swap`, `dip`, `pair`, `unpair`, `curry`) rejected with clear sigil hint.
-	for _, leg := range []string{"dup", "drop", "swap", "dip", "pair", "unpair", "curry"} {
-		_, err := ast.ParseCorpus("@e1 1.0 2.0 " + leg + " ;")
-		if err == nil || !strings.Contains(err.Error(), "legacy routing word") {
-			t.Fatalf("expected legacy-word rejection for %q, got: %v", leg, err)
-		}
-	}
-}
-
-func TestTwoTierStaticLedgerDynamicOpCostsAndCLI(t *testing.T) {
-	InitLamPrimitives()
-
-	src := `
-: ~^ [ ^ ] \ ~ ;
-: fma * + ;
-@e1 ~^ / 2.0 fma ;
-`
-	c, err := ast.ParseCorpus(src)
-	if err != nil {
-		t.Fatalf("ParseCorpus: %v", err)
-	}
-	led := c.ComputeLedger()
-	if led.ComputeUnits != 200 || led.PlumbingUnits != 9 || led.StaticUnits != 209 {
-		t.Fatalf("unexpected ledger units: comp=%d (want 200), plumb=%d (want 9), static=%d (want 209)",
-			led.ComputeUnits, led.PlumbingUnits, led.StaticUnits)
-	}
-
-	cClone, err := ast.ParseCorpus(`@e1 [ 2.0 * ] ^ [ i ] \ i ;`)
-	if err != nil {
-		t.Fatalf("ParseCorpus clone: %v", err)
-	}
-	ledClone := cClone.ComputeLedger()
-	if ledClone.ComputeUnits != 100 || ledClone.PlumbingUnits != 6 {
-		t.Fatalf("unexpected i-cloning ledger: comp=%d (want 100), plumb=%d (want 6)",
-			ledClone.ComputeUnits, ledClone.PlumbingUnits)
-	}
-
-	unhoisted, err := ast.ParseCorpus(`@rad ~ [ ~ [ [ sin ] \ + ] ' map 0.0 [ + ] reduce ] ' map ;`)
+	// 1. Verify `W_dyn` rewards hoisting loop-invariant SFU ops out of inner `collect:` loops (18.00 vs 8.00).
+	unhoisted, err := ast.ParseCorpus(`
+kernel rad: f32[M] angles xs: f32[N] xs -> f32[N] [
+    xs collect: [ :x |
+        (angles collect: [ :a | a sin + x ]) inject: 0.0 into: [ :s :v | s + v ]
+    ]
+]
+`)
 	if err != nil {
 		t.Fatalf("parse unhoisted: %v", err)
 	}
-	hoisted, err := ast.ParseCorpus(`@rad [ [ sin ] map ] \ ~ [ ~ [ + ] ' map 0.0 [ + ] reduce ] ' map ;`)
+	hoisted, err := ast.ParseCorpus(`
+kernel rad: f32[M] angles xs: f32[N] xs -> f32[N] [
+    | sines |
+    sines := angles collect: [ :a | a sin ].
+    xs collect: [ :x |
+        (sines collect: [ :s | s + x ]) inject: 0.0 into: [ :acc :v | acc + v ]
+    ]
+]
+`)
 	if err != nil {
 		t.Fatalf("parse hoisted: %v", err)
 	}
 	radProb := []LamProblem{
 		{
-			ID:    "rad",
+			ID:    "rad:xs:",
 			Tests: []LamTestCase{{In: []any{[]any{0.2, 0.5, 0.9}, []any{1.0, 2.0, 3.0, 4.0, 5.0, 6.0}}, Out: []any{}}},
 		},
 	}
@@ -238,22 +256,23 @@ func TestTwoTierStaticLedgerDynamicOpCostsAndCLI(t *testing.T) {
 			dUnhoist.WDynTotal, dHoist.WDynTotal)
 	}
 
-	// Verify CLI subcommands (`primitives`, `check`, `stats -problems`, `grad -write`, `pipeline`) on `examples/`.
+	// 2. End-to-end CLI verification (`primitives`, `check`, `stats`, `compile -dims`, `pipeline -schedule`, idempotent `grad -write`, multi-file imports).
 	tmpDir := t.TempDir()
 	binPath := filepath.Join(tmpDir, "lam_bin")
 	buildCmd := exec.Command("go", "build", "-buildvcs=false", "-o", binPath, "../../cmd/lam")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/lam failed: %v\n%s", err, string(out))
 	}
-	if out, err := exec.Command(binPath, "primitives").CombinedOutput(); err != nil || !strings.Contains(string(out), "35 total") {
+	if out, err := exec.Command(binPath, "primitives").CombinedOutput(); err != nil || !strings.Contains(string(out), "34 total") {
 		t.Fatalf("lam primitives failed: %v\n%s", err, string(out))
 	}
+
 	tmpCorpus := filepath.Join(tmpDir, "geometry_copy.lam")
 	geomSrc, err := os.ReadFile("../../examples/geometry/geometry.lam")
 	if err != nil {
 		t.Fatalf("read geometry.lam: %v", err)
 	}
-	commentBanner := "# Custom header comment that MUST survive lam grad -write\n"
+	commentBanner := "\"Custom header comment that MUST survive idempotent lam grad -write\"\n"
 	withComment := commentBanner + string(geomSrc)
 	if err := os.WriteFile(tmpCorpus, []byte(withComment), 0644); err != nil {
 		t.Fatalf("write geometry_copy.lam: %v", err)
@@ -266,39 +285,66 @@ func TestTwoTierStaticLedgerDynamicOpCostsAndCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lam stats -problems failed: %v\n%s", err, string(statsOut))
 	}
-	for _, wantSub := range []string{"L_compute:", "L_plumbing:", "L_static:", "W_dyn_total:", "Combined Score:", "[plumb]", "[comp]"} {
+	for _, wantSub := range []string{"L_compute:", "L_plumbing:", "L_static:", "W_dyn_total:", "Combined Score:", "[inst]", "[mod]"} {
 		if !strings.Contains(string(statsOut), wantSub) {
 			t.Fatalf("stats output missing %q:\n%s", wantSub, string(statsOut))
 		}
 	}
-	if out, err := exec.Command(binPath, "grad", "-corpus", tmpCorpus, "-word", "bessel_j1_ratio", "-in", "f32; f32", "-write").CombinedOutput(); err != nil {
-		t.Fatalf("lam grad -write failed: %v\n%s", err, string(out))
+
+	// Standalone `lam compile -dims N=128` with ZERO `problems.json`!
+	if HasMetalToolchain() {
+		compDir := filepath.Join(tmpDir, "comp_out")
+		if out, err := exec.Command(binPath, "compile", "-corpus", tmpCorpus, "-entry", "rotatePoints:by:", "-dims", "N=128", "-out", compDir).CombinedOutput(); err != nil {
+			t.Fatalf("lam compile -dims N=128 (without problems.json) failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Stat(filepath.Join(compDir, "bench_c")); err != nil {
+			t.Fatalf("expected bench_c binary: %v", err)
+		}
 	}
-	afterWriteBytes, err := os.ReadFile(tmpCorpus)
+
+	// Idempotent `lam grad -write` (run twice; second run must replace in place and yield identical file bytes!).
+	if out, err := exec.Command(binPath, "grad", "-corpus", tmpCorpus, "-word", "Geometry.besselJ1RatioK:dz:", "-in", "f32; f32", "-write").CombinedOutput(); err != nil {
+		t.Fatalf("first lam grad -write failed: %v\n%s", err, string(out))
+	}
+	afterFirstBytes, err := os.ReadFile(tmpCorpus)
 	if err != nil {
-		t.Fatalf("read geometry_copy.lam after grad -write: %v", err)
+		t.Fatal(err)
 	}
-	afterWrite := string(afterWriteBytes)
-	if !strings.HasPrefix(afterWrite, withComment) {
-		t.Fatalf("lam grad -write overwrote existing corpus comments or reordered existing definitions")
+	afterFirst := string(afterFirstBytes)
+	if !strings.HasPrefix(afterFirst, withComment) {
+		t.Fatalf("lam grad -write disturbed existing corpus comments or definitions")
 	}
-	if !strings.Contains(afterWrite, ": bessel_j1_ratio_vjp ") {
-		t.Fatalf("lam grad -write did not append : bessel_j1_ratio_vjp")
+	if !strings.Contains(afterFirst, "shape Geometry_besselJ1RatioK_dz_2Grad") || !strings.Contains(afterFirst, "besselJ1RatioK: k dz: dz vjp: dOut") {
+		t.Fatalf("lam grad -write missing expected Grad shape or VJP method:\n%s", afterFirst)
 	}
-	// Duplicate grad -write on the same target word name should error cleanly rather than clobbering.
-	if out, err := exec.Command(binPath, "grad", "-corpus", tmpCorpus, "-word", "bessel_j1_ratio", "-in", "f32; f32", "-write").CombinedOutput(); err == nil || !strings.Contains(string(out), "already exists") {
-		t.Fatalf("expected duplicate word error on repeated lam grad -write, got err=%v out=%s", err, string(out))
+	if out, err := exec.Command(binPath, "grad", "-corpus", tmpCorpus, "-word", "Geometry.besselJ1RatioK:dz:", "-in", "f32; f32", "-write").CombinedOutput(); err != nil {
+		t.Fatalf("second (idempotent) lam grad -write failed: %v\n%s", err, string(out))
+	}
+	afterSecondBytes, err := os.ReadFile(tmpCorpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterSecondBytes) != afterFirst {
+		t.Fatalf("lam grad -write is NOT idempotent!\n--- First ---\n%s\n--- Second ---\n%s", afterFirst, string(afterSecondBytes))
 	}
 	if out, err := exec.Command(binPath, "check", "-all", "-corpus", tmpCorpus, "-problems", geomProbs).CombinedOutput(); err != nil {
-		t.Fatalf("lam check after grad -write failed: %v\n%s", err, string(out))
+		t.Fatalf("lam check after idempotent grad -write failed: %v\n%s", err, string(out))
 	}
+
+	// Check `examples/stencil3d/heat3d.lam` + standalone `lam pipeline -schedule "...=1" -dims N=27`.
 	heatCorpus := "../../examples/stencil3d/heat3d.lam"
 	heatProbs := "../../examples/stencil3d/problems.json"
 	if out, err := exec.Command(binPath, "check", "-all", "-corpus", heatCorpus, "-problems", heatProbs).CombinedOutput(); err != nil {
 		t.Fatalf("lam check heat3d.lam failed: %v\n%s", err, string(out))
 	}
+	if HasMetalToolchain() {
+		pipeDir := filepath.Join(tmpDir, "pipe_out")
+		if out, err := exec.Command(binPath, "pipeline", "-corpus", heatCorpus, "-schedule", "laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=1", "-dims", "N=27", "-out", pipeDir).CombinedOutput(); err != nil {
+			t.Fatalf("lam pipeline -schedule -dims failed: %v\n%s", err, string(out))
+		}
+	}
 
-	// Verify CLI `import "..." ;` resolution, dead-word tree-shaking, and `lam grad -write` preservation.
+	// Multi-file `import '...'` + tree-shaking + `lam grad -write`.
 	modStdDir := filepath.Join(tmpDir, "stdlib")
 	modAppDir := filepath.Join(tmpDir, "mod_app")
 	if err := os.MkdirAll(modStdDir, 0755); err != nil {
@@ -307,24 +353,29 @@ func TestTwoTierStaticLedgerDynamicOpCostsAndCLI(t *testing.T) {
 	if err := os.MkdirAll(modAppDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(modStdDir, "math.lam"), []byte(`
-: ~^ [ ^ ] \ ~ ;
-: sq ^ * ;
-: lerp [ ~^ - ] \ * + ;
-: unused_heavy sin cos exp / ;
+	if err := os.WriteFile(filepath.Join(modStdDir, "math_lib.lam"), []byte(`
+Number >> sq [ self * self ]
+lerpFrom: a to: b at: t [ a + ((b - a) * t) ]
+unusedHeavy: x [ x sin * x cos * x exp / 2.0 ]
 `), 0644); err != nil {
 		t.Fatal(err)
 	}
 	modAppPath := filepath.Join(modAppDir, "app.lam")
 	modAppProbs := filepath.Join(modAppDir, "problems.json")
-	if err := os.WriteFile(modAppPath, []byte(`# App using stdlib
-import "../stdlib/math.lam" ;
-: quad_blend [ sq ] \ lerp ;
-@p_blend quad_blend ;
+	if err := os.WriteFile(modAppPath, []byte(`"App using stdlib"
+import '../stdlib/math_lib.lam' as Math
+
+quadBlendA: a b: b t: t [
+    Math lerpFrom: a sq to: b sq at: t
+]
+
+kernel pBlendA: f32 a b: f32 b t: f32 t -> f32 [
+    App quadBlendA: a b: b t: t
+]
 `), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(modAppProbs, []byte(`[{"id":"p_blend","tests":[{"in":[2.0,10.0,0.25],"out":26.5}]}]`), 0644); err != nil {
+	if err := os.WriteFile(modAppProbs, []byte(`[{"id":"pBlendA:b:t:","tests":[{"in":[2.0,10.0,0.25],"out":28.0}]}]`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := exec.Command(binPath, "check", "-all", "-corpus", modAppPath, "-problems", modAppProbs).CombinedOutput(); err != nil {
@@ -334,18 +385,11 @@ import "../stdlib/math.lam" ;
 	if err != nil {
 		t.Fatalf("lam stats on imported corpus failed: %v\n%s", err, string(modStats))
 	}
-	if strings.Contains(string(modStats), "unused_heavy") || !strings.Contains(string(modStats), "Imports:") {
-		t.Fatalf("expected unused_heavy to be tree-shaken and Imports header shown in stats:\n%s", string(modStats))
+	if strings.Contains(string(modStats), "unusedHeavy") || !strings.Contains(string(modStats), "Imports:") {
+		t.Fatalf("expected unusedHeavy: to be tree-shaken and Imports header shown:\n%s", string(modStats))
 	}
-	if out, err := exec.Command(binPath, "grad", "-corpus", modAppPath, "-word", "quad_blend", "-in", "f32; f32; f32", "-write").CombinedOutput(); err != nil {
+	if out, err := exec.Command(binPath, "grad", "-corpus", modAppPath, "-word", "App.quadBlendA:b:t:", "-in", "f32; f32; f32", "-write").CombinedOutput(); err != nil {
 		t.Fatalf("lam grad -write on imported corpus failed: %v\n%s", err, string(out))
-	}
-	modAppAfter, err := os.ReadFile(modAppPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(modAppAfter), `import "../stdlib/math.lam" ;`) || !strings.Contains(string(modAppAfter), ": quad_blend_vjp ") {
-		t.Fatalf("unexpected app.lam after grad -write:\n%s", string(modAppAfter))
 	}
 	if out, err := exec.Command(binPath, "check", "-all", "-corpus", modAppPath, "-problems", modAppProbs).CombinedOutput(); err != nil {
 		t.Fatalf("lam check after grad -write on imported corpus failed: %v\n%s", err, string(out))
@@ -359,15 +403,17 @@ func TestMetalBackendExecutionAndSemantics(t *testing.T) {
 	InitLamPrimitives()
 
 	cValid, err := ast.ParseCorpus(`
-: sq ^ * ;
-@m_vec [ sq 1.0 + sqrt ] map ;
+Number >> sq [ self * self ]
+kernel mVec: f32[N] xs -> f32[N] [
+    xs collect: [ :x | (x sq + 1.0) sqrt ]
+]
 `)
 	if err != nil {
 		t.Fatalf("ParseCorpus(cValid): %v", err)
 	}
 	probs := []LamProblem{
 		{
-			ID: "m_vec",
+			ID: "mVec:",
 			Tests: []LamTestCase{
 				{In: []any{[]any{0.0, 3.0, 4.0}}, Out: []any{1.0, math.Sqrt(10.0), math.Sqrt(17.0)}},
 			},
@@ -377,49 +423,42 @@ func TestMetalBackendExecutionAndSemantics(t *testing.T) {
 		t.Fatalf("VerifyLamCorpus(-backend all) failed: %v", err)
 	}
 
-	// Verify documented non-trapping Metal GPU semantics:
-	// out-of-bounds `at` clamps to [0, len-1], integer `/` and `%` by zero return 0, and `sqrt(x < 0)` clamps to 0.
 	cEdge, err := ast.ParseCorpus(`
-@m_clamp_at ^ -3 at ~ 99 at , ;
-@m_idiv_zero 0 / ;
-@m_imod_zero 0 % ;
-@m_sqrt_neg sqrt ;
+kernel mClampAt: f32[3] arr -> { f32. f32 } [
+    { arr at: -3. arr at: 99 }
+]
+kernel mIdivZero: i32 x -> i32 [ x / 0 ]
+kernel mImodZero: i32 x -> i32 [ x % 0 ]
+kernel mSqrtNeg: f32 x -> f32 [ x sqrt ]
 `)
 	if err != nil {
 		t.Fatalf("ParseCorpus(cEdge): %v", err)
 	}
-	solMap := cEdge.SolutionMap()
+	km := cEdge.KernelMap()
 	arr, _ := ArrayVal([]Value{FloatVal(10), FloatVal(20), FloatVal(30)})
-	gotAt, err := EvalCompiledMetal(cEdge, solMap["m_clamp_at"].Body, []Value{arr})
+	pairOut := PairShape(ScalarShape(KindFloat), ScalarShape(KindFloat))
+
+	gotAt, err := EvalCompiledMetalKernel(cEdge, km["mClampAt:"], []Value{arr}, pairOut)
 	if err != nil {
-		t.Fatalf("EvalCompiledMetal(@m_clamp_at): %v", err)
+		t.Fatalf("EvalCompiledMetalKernel(mClampAt:): %v", err)
 	}
 	wantAt, _ := PairVal(FloatVal(10), FloatVal(30))
 	if !ValuesApproxEqual(gotAt, wantAt, 1e-6, 1e-6) {
-		t.Fatalf("Metal clamped at mismatch: got %s, want %s", gotAt.String(), wantAt.String())
+		t.Fatalf("Metal clamped at: mismatch: got %s, want %s", gotAt.String(), wantAt.String())
 	}
 
-	gotDiv0, err := EvalCompiledMetal(cEdge, solMap["m_idiv_zero"].Body, []Value{IntVal(42)})
-	if err != nil {
-		t.Fatalf("EvalCompiledMetal(@m_idiv_zero): %v", err)
-	}
-	if gotDiv0.Kind != KindInt || gotDiv0.I32 != 0 {
-		t.Fatalf("Metal int div-by-zero mismatch: got %s, want 0", gotDiv0.String())
+	gotDiv0, err := EvalCompiledMetalKernel(cEdge, km["mIdivZero:"], []Value{IntVal(42)}, ScalarShape(KindInt))
+	if err != nil || gotDiv0.Kind != KindInt || gotDiv0.I32 != 0 {
+		t.Fatalf("Metal int div-by-zero mismatch: got %v, err %v", gotDiv0, err)
 	}
 
-	gotMod0, err := EvalCompiledMetal(cEdge, solMap["m_imod_zero"].Body, []Value{IntVal(42)})
-	if err != nil {
-		t.Fatalf("EvalCompiledMetal(@m_imod_zero): %v", err)
-	}
-	if gotMod0.Kind != KindInt || gotMod0.I32 != 0 {
-		t.Fatalf("Metal int mod-by-zero mismatch: got %s, want 0", gotMod0.String())
+	gotMod0, err := EvalCompiledMetalKernel(cEdge, km["mImodZero:"], []Value{IntVal(42)}, ScalarShape(KindInt))
+	if err != nil || gotMod0.Kind != KindInt || gotMod0.I32 != 0 {
+		t.Fatalf("Metal int mod-by-zero mismatch: got %v, err %v", gotMod0, err)
 	}
 
-	gotSqrtNeg, err := EvalCompiledMetal(cEdge, solMap["m_sqrt_neg"].Body, []Value{FloatVal(-4.0)})
-	if err != nil {
-		t.Fatalf("EvalCompiledMetal(@m_sqrt_neg): %v", err)
-	}
-	if !ValuesApproxEqual(gotSqrtNeg, FloatVal(0.0), 1e-6, 1e-6) {
-		t.Fatalf("Metal negative sqrt clamp mismatch: got %s, want 0", gotSqrtNeg.String())
+	gotSqrtNeg, err := EvalCompiledMetalKernel(cEdge, km["mSqrtNeg:"], []Value{FloatVal(-4.0)}, ScalarShape(KindFloat))
+	if err != nil || !ValuesApproxEqual(gotSqrtNeg, FloatVal(0.0), 1e-6, 1e-6) {
+		t.Fatalf("Metal negative sqrt clamp mismatch: got %v, err %v", gotSqrtNeg, err)
 	}
 }

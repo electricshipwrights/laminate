@@ -123,8 +123,7 @@ func HasMetalToolchain() bool {
 	return cachedHasMetal
 }
 
-// HasMetalDevice reports whether a live Apple Metal GPU device is accessible at runtime on this host
-// (false on non-macOS hosts, headless VMs without Metal, or sandboxes that block IOKit/Metal device creation).
+// HasMetalDevice reports whether a live Apple Metal GPU device is accessible at runtime on this host.
 func HasMetalDevice() bool {
 	if !HasMetalToolchain() {
 		return false
@@ -225,13 +224,7 @@ func LoadLamProblems(path string) ([]LamProblem, error) {
 	return probs, nil
 }
 
-// ParseJSONValue decodes a typed Laminate Value from decoded JSON:
-//   - float64 -> FloatVal(float32)
-//   - bool -> BoolVal
-//   - {"int": N} -> IntVal(int32)
-//   - {"pair": [a, b]} -> PairVal(a, b)
-//   - {"tuple": [a, b, c, ...]} -> right-nested PairVal(a, PairVal(b, ...))
-//   - [e0, e1, ...] -> ArrayVal([e0, e1, ...])
+// ParseJSONValue decodes an untyped Laminate Value from raw JSON (used by unit tests without a target Shape).
 func ParseJSONValue(raw any) (Value, error) {
 	switch v := raw.(type) {
 	case float64:
@@ -298,14 +291,7 @@ func ParseJSONValue(raw any) (Value, error) {
 	}
 }
 
-// VerifyLamCorpus verifies solved milestones using the selected backend:
-//   - "vm":    runs the reference VM and checks static C99 & Metal MSL compilability
-//   - "c":     compiles to C99 (-O3) and executes native code, plus static Metal MSL check
-//   - "metal": compiles to Apple Metal MSL and executes on the Metal GPU
-//   - "both":  runs both the reference VM and compiled C99 (-O3), checks each against expected outputs,
-//     and compares VM vs. compiled C outputs directly
-//   - "all":   runs the reference VM, compiled C99 (-O3), and Apple Metal GPU, checking all three
-//     against expected outputs and comparing compiled C and Metal outputs directly against the VM
+// VerifyLamCorpus verifies `kernel` entrypoints against `probs` using the selected backend (`vm`, `c`, `metal`, `both`, or `all`).
 func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend string) ([]LamResult, error) {
 	switch backend {
 	case "vm", "c", "metal", "both", "all":
@@ -316,17 +302,8 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 	if err := c.ValidateAndSortDAG(); err != nil {
 		return nil, err
 	}
-	probMap := make(map[string]LamProblem, len(probs))
-	for _, p := range probs {
-		probMap[p.ID] = p
-	}
-	solMap := c.SolutionMap()
+	kernMap := c.KernelMap()
 	led := c.ComputeLedger()
-	for _, s := range c.Solutions {
-		if _, ok := probMap[s.ProblemID]; !ok {
-			return nil, fmt.Errorf("corpus contains unknown problem @%s", s.ProblemID)
-		}
-	}
 
 	var results []LamResult
 	var firstErr error
@@ -335,10 +312,10 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 	runMetal := backend == "metal" || backend == "all"
 
 	for _, p := range probs {
-		sol, hasSol := solMap[p.ID]
-		if !hasSol {
+		kd, hasKern := kernMap[p.ID]
+		if !hasKern {
 			if requireAll {
-				msg := fmt.Sprintf("missing solution for @%s", p.ID)
+				msg := fmt.Sprintf("missing kernel %s", p.ID)
 				results = append(results, LamResult{ProblemID: p.ID, Total: len(p.Tests), Error: msg})
 				if firstErr == nil {
 					firstErr = fmt.Errorf("%s", msg)
@@ -354,76 +331,61 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 		}
 
 		for tIdx, tc := range p.Tests {
-			inVals := make([]Value, len(tc.In))
-			inShapes := make([]Shape, len(tc.In))
-			for i, rawIn := range tc.In {
-				iv, err := ParseJSONValue(rawIn)
-				if err != nil {
-					return nil, fmt.Errorf("@%s test #%d input %d: %w", p.ID, tIdx+1, i, err)
-				}
-				inVals[i] = iv
-				inShapes[i] = iv.Shape
-			}
-			wantVal, err := ParseJSONValue(tc.Out)
+			inVals, inShapes, wantVal, outShape, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
 			if err != nil {
-				return nil, fmt.Errorf("@%s test #%d output: %w", p.ID, tIdx+1, err)
+				return nil, fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
 			}
 
 			var vmVal, cVal, metalVal Value
 			if runVM {
 				vm := NewVM(c)
-				vm.Stack = append(vm.Stack, inVals...)
-				err = vm.EvalNodes(sol.Body)
-				if err == nil {
-					if len(vm.Stack) != 1 {
-						err = fmt.Errorf("expected 1 output item on stack, got %d", len(vm.Stack))
-					} else {
-						vmVal = vm.Stack[0]
-					}
+				vmVal, err = vm.EvalKernel(kd, inVals)
+				if err == nil && !vmVal.Shape.Equal(outShape) {
+					err = fmt.Errorf("kernel %s declared return type %s, but VM produced %s",
+						kd.Selector, outShape.String(), vmVal.Shape.String())
 				}
 				if err != nil {
 					res.Error = fmt.Sprintf("test #%d (vm): %v", tIdx+1, err)
 					if firstErr == nil {
-						firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
 					break
 				}
 			}
 
 			if runC {
-				cVal, err = EvalCompiledC(c, sol.Body, inVals)
+				cVal, err = EvalCompiledCKernel(c, kd, inVals, outShape)
 				if err != nil {
 					res.Error = fmt.Sprintf("test #%d (c): %v", tIdx+1, err)
 					if firstErr == nil {
-						firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
 					break
 				}
 			} else {
-				if _, cErr := CompileEntry(c, sol.Body, inShapes, TargetC); cErr != nil {
+				if _, cErr := CompileKernel(c, kd, inShapes, outShape, TargetC); cErr != nil {
 					res.Error = fmt.Sprintf("test #%d: VM ran but C compiler rejected shape: %v", tIdx+1, cErr)
 					if firstErr == nil {
-						firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
 					break
 				}
 			}
 
 			if runMetal {
-				metalVal, err = EvalCompiledMetal(c, sol.Body, inVals)
+				metalVal, err = EvalCompiledMetalKernel(c, kd, inVals, outShape)
 				if err != nil {
 					res.Error = fmt.Sprintf("test #%d (metal): %v", tIdx+1, err)
 					if firstErr == nil {
-						firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
 					break
 				}
 			} else {
-				// Verify static compilability to Metal MSL across non-Metal backends.
-				if _, mErr := CompileEntry(c, sol.Body, inShapes, TargetMetal); mErr != nil {
+				if _, mErr := CompileKernel(c, kd, inShapes, outShape, TargetMetal); mErr != nil {
 					res.Error = fmt.Sprintf("test #%d: Metal compiler rejected shape: %v", tIdx+1, mErr)
 					if firstErr == nil {
-						firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
 					break
 				}
@@ -433,7 +395,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				res.Error = fmt.Sprintf("test #%d (vm): expected %s, got %s",
 					tIdx+1, wantVal.String(), vmVal.String())
 				if firstErr == nil {
-					firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
 				break
 			}
@@ -441,7 +403,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				res.Error = fmt.Sprintf("test #%d (c): expected %s, got %s",
 					tIdx+1, wantVal.String(), cVal.String())
 				if firstErr == nil {
-					firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
 				break
 			}
@@ -449,7 +411,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				res.Error = fmt.Sprintf("test #%d (metal): expected %s, got %s",
 					tIdx+1, wantVal.String(), metalVal.String())
 				if firstErr == nil {
-					firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
 				break
 			}
@@ -457,7 +419,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				res.Error = fmt.Sprintf("test #%d (vm vs c mismatch): vm=%s, c=%s",
 					tIdx+1, vmVal.String(), cVal.String())
 				if firstErr == nil {
-					firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
 				break
 			}
@@ -465,7 +427,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				res.Error = fmt.Sprintf("test #%d (vm vs metal mismatch): vm=%s, metal=%s",
 					tIdx+1, vmVal.String(), metalVal.String())
 				if firstErr == nil {
-					firstErr = fmt.Errorf("@%s %s", p.ID, res.Error)
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
 				break
 			}
@@ -485,6 +447,9 @@ func writeFloat32File(path string, data []float32) error {
 }
 
 func readFloat32File(path string, count int) ([]float32, error) {
+	if count == 0 {
+		return nil, nil
+	}
 	buf, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -499,19 +464,11 @@ func readFloat32File(path string, count int) ([]float32, error) {
 	return out, nil
 }
 
-// EvalCompiledC compiles an entrypoint to IEEE-compliant C99 (-O3), runs it on `inVals`, and returns the result Value.
-func EvalCompiledC(c *ast.Corpus, body []ast.Node, inVals []Value) (Value, error) {
-	inShapes := make([]Shape, len(inVals))
+func runCompiledCKernel(ck *CompiledKernel, inVals []Value) (Value, error) {
 	var inFlat []float32
-	for i, v := range inVals {
-		inShapes[i] = v.Shape
+	for _, v := range inVals {
 		FlattenValue(v, &inFlat)
 	}
-	ck, err := CompileEntry(c, body, inShapes, TargetC)
-	if err != nil {
-		return Value{}, err
-	}
-
 	tmpDir, err := os.MkdirTemp("", "lam_c_*")
 	if err != nil {
 		return Value{}, err
@@ -532,16 +489,16 @@ int main(int argc, char** argv) {
     float* out_buf = (float*)calloc(%d, sizeof(float));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
-    fread(in_buf, sizeof(float), %d, fi);
+    if (%d > 0) fread(in_buf, sizeof(float), %d, fi);
     fclose(fi);
-    lam_kernel(in_buf, out_buf);
+    %s(in_buf, out_buf);
     FILE* fo = fopen(argv[2], "wb");
     if (!fo) return 2;
-    fwrite(out_buf, sizeof(float), %d, fo);
+    if (%d > 0) fwrite(out_buf, sizeof(float), %d, fo);
     fclose(fo);
     return 0;
 }
-`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), ck.InFloats, ck.OutFloats)
+`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), ck.InFloats, ck.InFloats, ck.FnName, ck.OutFloats, ck.OutFloats)
 
 	cPath := filepath.Join(tmpDir, "kern.c")
 	binPath := filepath.Join(tmpDir, "kern")
@@ -567,20 +524,11 @@ int main(int argc, char** argv) {
 	return UnflattenValue(ck.OutShape, outFlat, &off), nil
 }
 
-// EvalCompiledMetal compiles an entrypoint to Apple Metal MSL (with fastMathEnabled = NO for IEEE parity),
-// executes a single GPU dispatch on the default Metal device, and returns the unflattened output Value.
-func EvalCompiledMetal(c *ast.Corpus, body []ast.Node, inVals []Value) (Value, error) {
-	inShapes := make([]Shape, len(inVals))
+func runCompiledMetalKernel(mKern *CompiledKernel, inVals []Value) (Value, error) {
 	var inFlat []float32
-	for i, v := range inVals {
-		inShapes[i] = v.Shape
+	for _, v := range inVals {
 		FlattenValue(v, &inFlat)
 	}
-	mKern, err := CompileEntry(c, body, inShapes, TargetMetal)
-	if err != nil {
-		return Value{}, err
-	}
-
 	tmpDir, err := os.MkdirTemp("", "lam_mtl_*")
 	if err != nil {
 		return Value{}, err
@@ -613,7 +561,7 @@ int main(int argc, char** argv) {
         opts.fastMathEnabled = NO;
         id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalSrc] options:opts error:&err];
         if (!lib) { fprintf(stderr, "Metal compile error: %%s\n", [[err localizedDescription] UTF8String]); return 2; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"lam_kernel"];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"%s"];
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) { fprintf(stderr, "Metal pipeline error: %%s\n", [[err localizedDescription] UTF8String]); return 3; }
         id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -658,7 +606,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 }
-`, escapedMSL, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats), mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.OutFloats, mKern.OutFloats)
+`, escapedMSL, mKern.FnName, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats), mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.OutFloats, mKern.OutFloats)
 
 	mPath := filepath.Join(tmpDir, "run.m")
 	binPath := filepath.Join(tmpDir, "run_metal")
@@ -684,9 +632,60 @@ int main(int argc, char** argv) {
 	return UnflattenValue(mKern.OutShape, outFlat, &off), nil
 }
 
-// BuildMetalBenchmarkBinary compiles an entrypoint into a standalone Objective-C + Metal GPU benchmark executable
-// alongside a C -O3 CPU benchmark executable in `outDir` so both CPU and Apple Silicon GPU throughput can be measured cleanly.
-func BuildBenchmarkBinaries(c *ast.Corpus, body []ast.Node, inVals []Value, outDir string) (*CompiledKernel, *CompiledKernel, error) {
+// EvalCompiledCKernel compiles `kd` to C99 (-O3), runs it on `inVals`, and returns the unflattened output Value.
+func EvalCompiledCKernel(c *ast.Corpus, kd ast.KernelDecl, inVals []Value, expectedOut Shape) (Value, error) {
+	inShapes := make([]Shape, len(inVals))
+	for i, v := range inVals {
+		inShapes[i] = v.Shape
+	}
+	ck, err := CompileKernel(c, kd, inShapes, expectedOut, TargetC)
+	if err != nil {
+		return Value{}, err
+	}
+	return runCompiledCKernel(ck, inVals)
+}
+
+// EvalCompiledCMethod compiles `md` to C99 (-O3) and executes it on `inVals`.
+func EvalCompiledCMethod(c *ast.Corpus, md ast.MethodDecl, inVals []Value) (Value, error) {
+	inShapes := make([]Shape, len(inVals))
+	for i, v := range inVals {
+		inShapes[i] = v.Shape
+	}
+	ck, err := CompileMethod(c, md, inShapes, TargetC)
+	if err != nil {
+		return Value{}, err
+	}
+	return runCompiledCKernel(ck, inVals)
+}
+
+// EvalCompiledCBody compiles a standalone `ast.Body` with named parameters to C99 (-O3) and executes it on `inVals`.
+func EvalCompiledCBody(c *ast.Corpus, body ast.Body, paramNames []string, inVals []Value) (Value, error) {
+	inShapes := make([]Shape, len(inVals))
+	for i, v := range inVals {
+		inShapes[i] = v.Shape
+	}
+	ck, err := CompileBodyWithParams(c, body, paramNames, inShapes, TargetC)
+	if err != nil {
+		return Value{}, err
+	}
+	return runCompiledCKernel(ck, inVals)
+}
+
+// EvalCompiledMetalKernel compiles `kd` to Apple Metal MSL (fastMathEnabled = NO), runs on GPU, and returns the output Value.
+func EvalCompiledMetalKernel(c *ast.Corpus, kd ast.KernelDecl, inVals []Value, expectedOut Shape) (Value, error) {
+	inShapes := make([]Shape, len(inVals))
+	for i, v := range inVals {
+		inShapes[i] = v.Shape
+	}
+	mk, err := CompileKernel(c, kd, inShapes, expectedOut, TargetMetal)
+	if err != nil {
+		return Value{}, err
+	}
+	return runCompiledMetalKernel(mk, inVals)
+}
+
+// BuildBenchmarkBinaries compiles a `KernelDecl` specialized for `inShapes`/`outShape` into standalone C99 and Metal benchmark runners.
+func BuildBenchmarkBinaries(c *ast.Corpus, kd ast.KernelDecl, inVals []Value, outShape Shape, outDir string) (*CompiledKernel, *CompiledKernel, error) {
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return nil, nil, err
 	}
@@ -699,37 +698,33 @@ func BuildBenchmarkBinaries(c *ast.Corpus, body []ast.Node, inVals []Value, outD
 	if err := writeFloat32File(filepath.Join(outDir, "input.bin"), inFlat); err != nil {
 		return nil, nil, err
 	}
-	return BuildBenchmarkBinariesFromShapes(c, body, inShapes, outDir)
+	return BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, outDir)
 }
 
-func ResizeArrayShapes(s Shape, oldLen, newLen int) Shape {
-	switch s.Kind {
-	case KindArray:
-		el := ResizeArrayShapes(*s.Elem, oldLen, newLen)
-		n := s.ArrayLen
-		if n == oldLen {
-			n = newLen
-		}
-		return ArrayShape(n, el)
-	case KindPair:
-		return PairShape(ResizeArrayShapes(*s.Left, oldLen, newLen), ResizeArrayShapes(*s.Right, oldLen, newLen))
-	default:
-		return s
-	}
-}
-
-func BuildBenchmarkBinariesFromShapes(c *ast.Corpus, body []ast.Node, inShapes []Shape, outDir string) (*CompiledKernel, *CompiledKernel, error) {
+func BuildBenchmarkBinariesFromShapes(c *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, outShape Shape, outDir string) (*CompiledKernel, *CompiledKernel, error) {
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return nil, nil, err
 	}
 
-	cKern, err := CompileEntry(c, body, inShapes, TargetC)
+	cKern, err := CompileKernel(c, kd, inShapes, outShape, TargetC)
 	if err != nil {
 		return nil, nil, err
 	}
-	mKern, err := CompileEntry(c, body, inShapes, TargetMetal)
+	mKern, err := CompileKernel(c, kd, inShapes, outShape, TargetMetal)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// Ensure `input.bin` exists even when compiled directly via `-dims N=1024` with zero `problems.json`!
+	inBinPath := filepath.Join(outDir, "input.bin")
+	if _, statErr := os.Stat(inBinPath); os.IsNotExist(statErr) {
+		synth := make([]float32, maxInt(1, cKern.InFloats))
+		for i := range synth {
+			synth[i] = float32((i%17)+1) * 0.125
+		}
+		if err := writeFloat32File(inBinPath, synth); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	if err := os.WriteFile(filepath.Join(outDir, "kernel.c"), []byte(cKern.Source), 0644); err != nil {
@@ -750,14 +745,13 @@ int main(int argc, char** argv) {
     float* out_buf = (float*)calloc(%d, sizeof(float));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
-    fread(in_buf, sizeof(float), %d, fi);
+    if (%d > 0) fread(in_buf, sizeof(float), %d, fi);
     fclose(fi);
-    // warmup
-    lam_kernel(in_buf, out_buf);
+    %s(in_buf, out_buf);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int it = 0; it < iters; it++) {
-        lam_kernel(in_buf, out_buf);
+        %s(in_buf, out_buf);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
@@ -765,11 +759,12 @@ int main(int argc, char** argv) {
            iters, elapsed_ms, elapsed_ms / iters, ((double)iters * %d) / (elapsed_ms / 1000.0));
     FILE* fo = fopen(argv[2], "wb");
     if (!fo) return 2;
-    fwrite(out_buf, sizeof(float), %d, fo);
+    if (%d > 0) fwrite(out_buf, sizeof(float), %d, fo);
     fclose(fo);
     return 0;
 }
-`, maxInt(1, cKern.InFloats), maxInt(1, cKern.OutFloats), cKern.InFloats, cKern.GridThreads, cKern.GridThreads, cKern.OutFloats)
+`, maxInt(1, cKern.InFloats), maxInt(1, cKern.OutFloats), cKern.InFloats, cKern.InFloats,
+		cKern.FnName, cKern.FnName, cKern.GridThreads, cKern.GridThreads, cKern.OutFloats, cKern.OutFloats)
 
 	cBenchPath := filepath.Join(outDir, "bench_c.c")
 	if err := os.WriteFile(cBenchPath, []byte(cBenchSrc), 0644); err != nil {
@@ -806,7 +801,7 @@ int main(int argc, char** argv) {
         opts.fastMathEnabled = YES;
         id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalSrc] options:opts error:&err];
         if (!lib) { fprintf(stderr, "Metal compile error: %%s\n", [[err localizedDescription] UTF8String]); return 2; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"lam_kernel"];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"%s"];
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) { fprintf(stderr, "Pipeline error: %%s\n", [[err localizedDescription] UTF8String]); return 3; }
         id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -818,7 +813,7 @@ int main(int argc, char** argv) {
 
         FILE* fi = fopen(argv[1], "rb");
         if (!fi) return 4;
-        fread([bIn contents], sizeof(float), %d, fi);
+        if (%d > 0) fread([bIn contents], sizeof(float), %d, fi);
         fclose(fi);
 
         NSUInteger nThreads = %d;
@@ -826,7 +821,6 @@ int main(int argc, char** argv) {
         if (tgSize > nThreads) tgSize = nThreads;
         if (tgSize == 0) tgSize = 1;
 
-        // Warmup dispatch
         {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -839,7 +833,6 @@ int main(int argc, char** argv) {
             [cb waitUntilCompleted];
         }
 
-        // Timed batch dispatches encoded into command buffer(s)
         double t0 = CACurrentMediaTime();
         double gpuTimeSec = 0.0;
         id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -865,13 +858,13 @@ int main(int argc, char** argv) {
 
         FILE* fo = fopen(argv[2], "wb");
         if (!fo) return 5;
-        fwrite([bOut contents], sizeof(float), %d, fo);
+        if (%d > 0) fwrite([bOut contents], sizeof(float), %d, fo);
         fclose(fo);
         return 0;
     }
 }
-`, escapedMSL, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats), mKern.InFloats,
-		mKern.GridThreads, mKern.GridThreads, mKern.GridThreads, mKern.OutFloats)
+`, escapedMSL, mKern.FnName, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats),
+		mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.GridThreads, mKern.GridThreads, mKern.OutFloats, mKern.OutFloats)
 
 	mBenchPath := filepath.Join(outDir, "bench_metal.m")
 	if err := os.WriteFile(mBenchPath, []byte(mBenchSrc), 0644); err != nil {
@@ -885,10 +878,7 @@ int main(int argc, char** argv) {
 		return nil, nil, fmt.Errorf("compile bench_metal failed: %v\n%s", err, string(out))
 	}
 
-	// 3. Multi-Step Ping-Pong Time-Stepping Runners (`sim_c` & `sim_metal`) when `OutShape == InShapes[0]`!
-	// Keeps static context (`in_buf[stateFloats .. InFloats-1]`) resident in both ping-pong buffers and
-	// steps `bStateA <-> bStateB` entirely on GPU across `T` time steps with ZERO CPU round-trips,
-	// reporting wall time, GPU time, ms/step, and MLUPS (Million Lattice Updates Per Second).
+	// 3. Multi-Step Ping-Pong Runners (`sim_c` & `sim_metal`) when `OutShape == InShapes[0]`
 	if len(inShapes) >= 1 && mKern.OutShape.Equal(inShapes[0]) {
 		stateFloats := FlatCount(inShapes[0])
 		totalFloats := maxInt(1, mKern.InFloats)
@@ -915,7 +905,7 @@ int main(int argc, char** argv) {
     float* src = buf_a;
     float* dst = buf_b;
     for (int t = 0; t < steps; t++) {
-        lam_kernel(src, dst);
+        %s(src, dst);
         float* tmp = src; src = dst; dst = tmp;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -930,7 +920,7 @@ int main(int argc, char** argv) {
     return 0;
 }
 `, totalFloats, totalFloats, cKern.InFloats, staticFloats, stateFloats, stateFloats, staticFloats,
-			cKern.GridThreads, cKern.GridThreads, stateFloats)
+			cKern.FnName, cKern.GridThreads, cKern.GridThreads, stateFloats)
 
 		cSimPath := filepath.Join(outDir, "sim_c.c")
 		if err := os.WriteFile(cSimPath, []byte(cSimSrc), 0644); err != nil {
@@ -963,7 +953,7 @@ int main(int argc, char** argv) {
         opts.fastMathEnabled = YES;
         id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalSrc] options:opts error:&err];
         if (!lib) { fprintf(stderr, "Metal compile error: %%s\n", [[err localizedDescription] UTF8String]); return 2; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"lam_kernel"];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"%s"];
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) { fprintf(stderr, "Pipeline error: %%s\n", [[err localizedDescription] UTF8String]); return 3; }
         id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -985,7 +975,6 @@ int main(int argc, char** argv) {
         if (tgSize > nThreads) tgSize = nThreads;
         if (tgSize == 0) tgSize = 1;
 
-        // Warmup dispatch (reads bA without modifying bA; writes bB[0..stateFloats-1] without touching bB static tail!)
         {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1036,8 +1025,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 }
-`, escapedMSL, totalFloats, mKern.InFloats, staticFloats, stateFloats, stateFloats, staticFloats,
-			mKern.GridThreads, mKern.GridThreads, mKern.GridThreads, stateFloats)
+`, escapedMSL, mKern.FnName, totalFloats, mKern.InFloats, staticFloats, stateFloats, stateFloats, staticFloats,
+			maxInt(1, mKern.GridThreads), mKern.GridThreads, mKern.GridThreads, stateFloats)
 
 		mSimPath := filepath.Join(outDir, "sim_metal.m")
 		if err := os.WriteFile(mSimPath, []byte(mSimSrc), 0644); err != nil {
@@ -1055,6 +1044,28 @@ int main(int argc, char** argv) {
 	return cKern, mKern, nil
 }
 
+func ResizeArrayShapes(s Shape, oldLen, newLen int) Shape {
+	switch s.Kind {
+	case KindArray:
+		el := ResizeArrayShapes(*s.Elem, oldLen, newLen)
+		n := s.ArrayLen
+		if n == oldLen {
+			n = newLen
+		}
+		return ArrayShape(n, el)
+	case KindPair:
+		return PairShape(ResizeArrayShapes(*s.Left, oldLen, newLen), ResizeArrayShapes(*s.Right, oldLen, newLen))
+	case KindShape:
+		slots := make([]Shape, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			slots[i] = ResizeArrayShapes(sl, oldLen, newLen)
+		}
+		return NominalShape(s.ShapeName, s.TypeArgs, s.SlotNames, slots)
+	default:
+		return s
+	}
+}
+
 func maxInt(a, b int) int {
 	if a > b {
 		return a
@@ -1062,8 +1073,8 @@ func maxInt(a, b int) int {
 	return b
 }
 
-// PipelineStage describes one stage entrypoint and repeat count inside a multi-kernel physical time step
-// (e.g. "if1_vof_mules:2,if2_mom_sa_predict:1,if3_prgh_poisson:12,if4_vel_correct:1").
+// PipelineStage describes one `kernel` selector and repeat count inside a multi-stage schedule
+// (`lam pipeline -schedule "stageA:=1,stageB:=4"`, using `=` before the repeat count so keyword colons never collide).
 type PipelineStage struct {
 	EntryID string
 	Repeats int
@@ -1077,16 +1088,19 @@ func ParsePipelineSchedule(spec string) ([]PipelineStage, error) {
 		if s == "" {
 			continue
 		}
-		s = strings.TrimPrefix(s, "@")
-		colon := strings.SplitN(s, ":", 2)
-		name := strings.TrimSpace(colon[0])
 		rep := 1
-		if len(colon) == 2 {
-			n, err := strconv.Atoi(strings.TrimSpace(colon[1]))
-			if err != nil || n < 1 {
-				return nil, fmt.Errorf("invalid repeat count in stage %q", raw)
+		name := s
+		if eqIdx := strings.LastIndexByte(s, '='); eqIdx >= 0 {
+			name = strings.TrimSpace(s[:eqIdx])
+			n, err := strconv.Atoi(strings.TrimSpace(s[eqIdx+1:]))
+			if name == "" || err != nil || n < 1 {
+				return nil, fmt.Errorf("invalid repeat count in stage %q (expected 'selector=count', e.g. 'stageA:=2')", raw)
 			}
 			rep = n
+		} else if colonIdx := strings.LastIndexByte(s, ':'); colonIdx >= 0 && colonIdx+1 < len(s) {
+			if _, numAfterColon := strconv.Atoi(strings.TrimSpace(s[colonIdx+1:])); numAfterColon == nil {
+				return nil, fmt.Errorf("invalid stage %q in -schedule: use '=' before repeat count so keyword colons do not collide (e.g. 'stageA:=2')", raw)
+			}
 		}
 		stages = append(stages, PipelineStage{EntryID: name, Repeats: rep})
 	}
@@ -1106,8 +1120,7 @@ type CompiledPipeline struct {
 	UniqueKernels     int
 }
 
-// BuildPipelineBinariesFromShapes compiles a multi-stage PDE time-stepping schedule from a single .lam corpus
-// into standalone C99 (-O3) and GPU-resident Apple Metal ping-pong runners (`pipe_c` and `pipe_metal`).
+// BuildPipelineBinariesFromShapes compiles a multi-stage PDE schedule from a `.lam` corpus into `pipe_c` and `pipe_metal`.
 func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inShapes []Shape, outDir string) (*CompiledPipeline, error) {
 	if len(inShapes) < 1 {
 		return nil, fmt.Errorf("pipeline requires at least 1 state input shape")
@@ -1115,7 +1128,7 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return nil, err
 	}
-	solMap := c.SolutionMap()
+	kernMap := c.KernelMap()
 
 	uniqueIdx := make(map[string]int)
 	var uniqueEntries []string
@@ -1123,8 +1136,8 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 	for _, st := range stages {
 		idx, ok := uniqueIdx[st.EntryID]
 		if !ok {
-			if _, exists := solMap[st.EntryID]; !exists {
-				return nil, fmt.Errorf("stage entrypoint @%s not found in corpus", st.EntryID)
+			if _, exists := kernMap[st.EntryID]; !exists {
+				return nil, fmt.Errorf("stage kernel %q not found in corpus", st.EntryID)
 			}
 			idx = len(uniqueEntries)
 			uniqueIdx[st.EntryID] = idx
@@ -1141,28 +1154,24 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 	stateFloats := FlatCount(stateShape)
 
 	for uIdx, entryID := range uniqueEntries {
-		sol := solMap[entryID]
+		kd := kernMap[entryID]
 		fnName := fmt.Sprintf("lam_stage_%d", uIdx)
 		incPre := (uIdx == 0)
-		ck, err := CompileEntryNamed(c, sol.Body, inShapes, TargetC, fnName, incPre)
+		ck, err := CompileKernelNamed(c, kd, inShapes, stateShape, TargetC, fnName, incPre)
 		if err != nil {
-			return nil, fmt.Errorf("C compile @%s: %w", entryID, err)
+			return nil, fmt.Errorf("C compile %s: %w", entryID, err)
 		}
-		mk, err := CompileEntryNamed(c, sol.Body, inShapes, TargetMetal, fnName, incPre)
+		mk, err := CompileKernelNamed(c, kd, inShapes, stateShape, TargetMetal, fnName, incPre)
 		if err != nil {
-			return nil, fmt.Errorf("Metal compile @%s: %w", entryID, err)
-		}
-		if !mk.OutShape.Equal(stateShape) {
-			return nil, fmt.Errorf("stage @%s output shape %s must match state shape %s",
-				entryID, mk.OutShape.String(), stateShape.String())
+			return nil, fmt.Errorf("Metal compile %s: %w", entryID, err)
 		}
 		if uIdx == 0 {
 			gridThreads = mk.GridThreads
 			inFloats = mk.InFloats
 		}
-		cBuilder.WriteString(fmt.Sprintf("\n// --- Stage %d: @%s ---\n", uIdx, entryID))
+		cBuilder.WriteString(fmt.Sprintf("\n// --- Stage %d: %s ---\n", uIdx, entryID))
 		cBuilder.WriteString(ck.Source)
-		mBuilder.WriteString(fmt.Sprintf("\n// --- Stage %d: @%s ---\n", uIdx, entryID))
+		mBuilder.WriteString(fmt.Sprintf("\n// --- Stage %d: %s ---\n", uIdx, entryID))
 		mBuilder.WriteString(mk.Source)
 	}
 
@@ -1191,7 +1200,6 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 		schedParts = append(schedParts, strconv.Itoa(idx))
 	}
 
-	// 1. Build pipe_c
 	cPipeSrc := cFullSrc + fmt.Sprintf(`
 #include <stdio.h>
 #include <stdlib.h>
@@ -1253,7 +1261,6 @@ int main(int argc, char** argv) {
 		return nil, fmt.Errorf("compile pipe_c failed: %v\n%s", err, string(out))
 	}
 
-	// 2. Build pipe_metal
 	escapedMSL := strings.ReplaceAll(mFullSrc, "\\", "\\\\")
 	escapedMSL = strings.ReplaceAll(escapedMSL, "\"", "\\\"")
 	escapedMSL = strings.ReplaceAll(escapedMSL, "\n", "\\n\"\n\"")
@@ -1312,7 +1319,6 @@ int main(int argc, char** argv) {
             memcpy(((float*)[bB contents]) + %d, ((const float*)[bA contents]) + %d, (size_t)%d * sizeof(float));
         }
 
-        // Warm up every unique stage PSO reading read-only bA into scratch bB[0..stateFloats-1] (leaving bA pristine!)
         {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             for (int u = 0; u < %d; u++) {
@@ -1372,7 +1378,7 @@ int main(int argc, char** argv) {
     }
 }
 `, escapedMSL, dispPerStep, strings.Join(schedParts, ", "),
-		strings.Join(fnNamesQuoted, ", "), nUnique, nUnique, gridThreads, nUnique,
+		strings.Join(fnNamesQuoted, ", "), nUnique, nUnique, maxInt(1, gridThreads), nUnique,
 		totalFloats, inFloats, staticFloats, stateFloats, stateFloats, staticFloats,
 		nUnique, chunkSteps, dispPerStep,
 		gridThreads, dispPerStep, dispPerStep, gridThreads, stateFloats)
@@ -1400,7 +1406,7 @@ int main(int argc, char** argv) {
 	}, nil
 }
 
-// PrimaryItemCount computes N_primary for dynamic op normalization:
+// PrimaryItemCount computes N_primary for dynamic op normalization (`W_dyn`):
 // max(1, outShape.ArrayLen) when output is KindArray, else max input KindArray length or 1.
 func PrimaryItemCount(inShapes []Shape, outShape Shape) int {
 	if outShape.Kind == KindArray && outShape.ArrayLen > 0 {
@@ -1417,6 +1423,10 @@ func PrimaryItemCount(inShapes []Shape, outShape Shape) int {
 		case KindPair:
 			walk(*s.Left)
 			walk(*s.Right)
+		case KindShape:
+			for _, sl := range s.SlotShapes {
+				walk(sl)
+			}
 		}
 	}
 	for _, sh := range inShapes {
@@ -1425,23 +1435,23 @@ func PrimaryItemCount(inShapes []Shape, outShape Shape) int {
 	return maxLen
 }
 
-// EntryDynamicStat records hardware-aligned dynamic weighted op cost W_dyn(@e) for an entrypoint.
+// EntryDynamicStat records hardware-aligned dynamic weighted op cost W_dyn for a kernel entrypoint.
 type EntryDynamicStat struct {
 	ProblemID      string
 	TestsEvaluated int
 	MeanRawOps     float64
 	MeanPrimaryN   float64
-	WDyn           float64 // weighted ops / primary item, averaged across problem tests
+	WDyn           float64
 }
 
-// CorpusDynamicReport aggregates per-entrypoint W_dyn(@e) and W_dyn_total across a problem suite.
+// CorpusDynamicReport aggregates per-kernel W_dyn and W_dyn_total across a problem suite.
 type CorpusDynamicReport struct {
 	Entries   []EntryDynamicStat
 	ByProblem map[string]EntryDynamicStat
 	WDynTotal float64
 }
 
-// ComputeDynamicCosts evaluates each solved entrypoint across all tests in probs using VM dynamic op accounting.
+// ComputeDynamicCosts evaluates each solved kernel across all tests in `probs` using VM dynamic op accounting.
 func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicReport, error) {
 	if c == nil {
 		return nil, fmt.Errorf("nil corpus")
@@ -1450,36 +1460,26 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 	if err := c.ValidateAndSortDAG(); err != nil {
 		return nil, err
 	}
-	solMap := c.SolutionMap()
+	kernMap := c.KernelMap()
 	rep := &CorpusDynamicReport{
 		ByProblem: make(map[string]EntryDynamicStat, len(probs)),
 	}
 	for _, p := range probs {
-		sol, hasSol := solMap[p.ID]
-		if !hasSol || len(p.Tests) == 0 {
+		kd, hasKern := kernMap[p.ID]
+		if !hasKern || len(p.Tests) == 0 {
 			continue
 		}
 		var sumWDyn, sumRaw, sumN float64
 		for tIdx, tc := range p.Tests {
-			inVals := make([]Value, len(tc.In))
-			inShapes := make([]Shape, len(tc.In))
-			for i, rawIn := range tc.In {
-				iv, err := ParseJSONValue(rawIn)
-				if err != nil {
-					return nil, fmt.Errorf("@%s test #%d input %d: %w", p.ID, tIdx+1, i, err)
-				}
-				inVals[i] = iv
-				inShapes[i] = iv.Shape
+			inVals, inShapes, _, _, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
+			if err != nil {
+				return nil, fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
 			}
 			vm := NewVM(c)
-			vm.Stack = append(vm.Stack, inVals...)
-			if err := vm.EvalNodes(sol.Body); err != nil {
-				return nil, fmt.Errorf("@%s test #%d: %w", p.ID, tIdx+1, err)
+			outVal, err := vm.EvalKernel(kd, inVals)
+			if err != nil {
+				return nil, fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
 			}
-			if len(vm.Stack) != 1 {
-				return nil, fmt.Errorf("@%s test #%d: expected 1 output item, got %d", p.ID, tIdx+1, len(vm.Stack))
-			}
-			outVal := vm.Stack[0]
 			nPrim := PrimaryItemCount(inShapes, outVal.Shape)
 			rawOps := vm.DynamicOpCost()
 			sumRaw += rawOps

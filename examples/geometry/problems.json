@@ -1,6 +1,6 @@
 [
   {
-    "id": "g1_poly_area",
+    "id": "polyArea:",
     "tests": [
       {
         "in": [
@@ -73,7 +73,7 @@
     ]
   },
   {
-    "id": "g2_rotate_pts",
+    "id": "rotatePoints:by:",
     "tests": [
       {
         "in": [
@@ -123,7 +123,7 @@
     ]
   },
   {
-    "id": "g3_quad_gauss9",
+    "id": "quadGauss9:gauss:zFree:",
     "tests": [
       {
         "in": [
@@ -440,7 +440,7 @@
     ]
   },
   {
-    "id": "g4_clip_level_root",
+    "id": "clipLevelRoot:angle:targetArea:",
     "tests": [
       {
         "in": [

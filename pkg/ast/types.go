@@ -1,0 +1,1015 @@
+package ast
+
+import (
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// PrimitiveInfo documents a base Value Smalltalk primitive for CLI inspection and validation.
+type PrimitiveInfo struct {
+	Name     string
+	Category string
+	Effect   string
+	Desc     string
+}
+
+var (
+	BasePrimitives []PrimitiveInfo
+	primitiveSet   = map[string]bool{}
+)
+
+// SetActivePrimitives configures the primitive message vocabulary recognized by the validator.
+func SetActivePrimitives(prims []PrimitiveInfo) {
+	BasePrimitives = prims
+	m := make(map[string]bool, len(prims))
+	for _, p := range prims {
+		m[p.Name] = true
+	}
+	primitiveSet = m
+}
+
+func IsPrimitive(selector string) bool {
+	return primitiveSet[selector]
+}
+
+// BuiltinCapitalizedNames are the 9 built-in receiver/type names in the global capitalized table (§1.2).
+var BuiltinCapitalizedNames = map[string]bool{
+	"Value":   true,
+	"Number":  true,
+	"Float":   true,
+	"Int":     true,
+	"Bool":    true,
+	"ZeroCot": true,
+	"Tuple":   true,
+	"Array":   true,
+	"Buffer":  true,
+}
+
+// IsReservedVarName reports whether `name` cannot be bound as a local, parameter, or shape slot (§1.1).
+func IsReservedVarName(name string) bool {
+	switch name {
+	case "self", "true", "false", "ZeroCot", "f32", "f64", "i32", "bool":
+		return true
+	}
+	return false
+}
+
+// ForbiddenSlotSelectors are built-in unary selectors that shape slot names cannot shadow (§1.2).
+var ForbiddenSlotSelectors = map[string]bool{
+	"asTuple": true,
+	"length":  true,
+	"value":   true,
+	"not":     true,
+	"negated": true,
+	"sin":     true,
+	"cos":     true,
+	"exp":     true,
+	"sqrt":    true,
+	"iota":    true,
+}
+
+var reservedGradShapeRE = regexp.MustCompile(`_[0-9]+(Grad|Tape)$`)
+
+// IsReservedGradShapeName reports whether a shape name ends in `_[0-9]+(Grad|Tape)` (§1.1, §5).
+func IsReservedGradShapeName(name string) bool {
+	return reservedGradShapeRE.MatchString(name)
+}
+
+// Fixed13BinaryOps is the complete set of legal binary operator selectors (§2.2).
+var Fixed13BinaryOps = map[string]int{
+	"*":  3,
+	"/":  3,
+	"%":  3,
+	"+":  4,
+	"-":  4,
+	"=":  5,
+	"~=": 5,
+	"<":  5,
+	">":  5,
+	"<=": 5,
+	">=": 5,
+	"&":  6,
+	"|":  6,
+}
+
+var binaryOpToAlias = map[string]string{
+	"+":  "add:",
+	"-":  "sub:",
+	"*":  "mul:",
+	"/":  "div:",
+	"%":  "mod:",
+	"=":  "eq:",
+	"~=": "ne:",
+	"<":  "lt:",
+	">":  "gt:",
+	"<=": "le:",
+	">=": "ge:",
+	"&":  "and:",
+	"|":  "or:",
+}
+
+var aliasToBinaryOp = map[string]string{
+	"add:": "+",
+	"sub:": "-",
+	"mul:": "*",
+	"div:": "/",
+	"mod:": "%",
+	"eq:":  "=",
+	"ne:":  "~=",
+	"lt:":  "<",
+	"gt:":  ">",
+	"le:":  "<=",
+	"ge:":  ">=",
+	"and:": "&",
+	"or:":  "|",
+}
+
+// BinaryOpAlias returns the alphanumeric keyword alias for a binary operator (e.g. "*" -> "mul:").
+func BinaryOpAlias(op string) (string, bool) {
+	a, ok := binaryOpToAlias[op]
+	return a, ok
+}
+
+// AliasToBinaryOp maps an alphanumeric operator alias back to its binary symbol (e.g. "mul:" -> "*").
+func AliasToBinaryOp(alias string) (string, bool) {
+	op, ok := aliasToBinaryOp[alias]
+	return op, ok
+}
+
+// IsBuiltinMethodOnReceiver reports whether defining `recv >> sel` would shadow a built-in primitive (§3).
+func IsBuiltinMethodOnReceiver(recv, sel string) bool {
+	switch recv {
+	case "Float":
+		switch sel {
+		case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt",
+			"=", "~=", "<", ">", "<=", ">=", "f32", "f64":
+			return true
+		}
+	case "Int":
+		switch sel {
+		case "+", "-", "*", "/", "%", "negated", "sin", "cos", "exp", "sqrt",
+			"=", "~=", "<", ">", "<=", ">=", "iota", "f32", "f64":
+			return true
+		}
+	case "Number":
+		switch sel {
+		case "+", "-", "*", "/", "%", "negated", "sin", "cos", "exp", "sqrt",
+			"=", "~=", "<", ">", "<=", ">=", "f32", "f64":
+			return true
+		}
+	case "Bool":
+		switch sel {
+		case "=", "~=", "not", "&", "|", "select:else:", "ifTrue:ifFalse:":
+			return true
+		}
+	case "Array":
+		switch sel {
+		case "length", "at:", "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "shift3d:by:halo:",
+			"collect:", "with:collect:", "inject:into:", "scan:into:":
+			return true
+		}
+	case "Tuple":
+		switch sel {
+		case "f32", "f64":
+			return true
+		}
+	case "Value":
+		switch sel {
+		case "=", "~=", "f32", "f64", "value", "value:", "value:value:":
+			return true
+		}
+	}
+	return false
+}
+
+// PascalCaseStem converts a file path stem into its default `<ModuleName>` (§1.2):
+// e.g. `complex.lam` -> `Complex`, `heat_3d.lam` -> `Heat3d`, `""` -> `Main`.
+func PascalCaseStem(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return "Main"
+	}
+	base := filepath.Base(path)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if stem == "" {
+		return "Main"
+	}
+	var sb strings.Builder
+	capNext := true
+	for i := 0; i < len(stem); i++ {
+		c := stem[i]
+		if isASCIIAlpha(c) {
+			if capNext && isASCIILower(c) {
+				sb.WriteByte(c - 'a' + 'A')
+			} else {
+				sb.WriteByte(c)
+			}
+			capNext = false
+		} else if isASCIIDigit(c) {
+			if sb.Len() == 0 {
+				sb.WriteByte('M')
+			}
+			sb.WriteByte(c)
+			capNext = false
+		} else {
+			capNext = true
+		}
+	}
+	if sb.Len() == 0 {
+		return "Main"
+	}
+	res := sb.String()
+	if !isASCIIUpper(res[0]) {
+		res = "M" + res
+	}
+	return res
+}
+
+// SelectorWordsAndArity decomposes a Smalltalk selector into its constituent words and parameter arity:
+//   - "run" -> (["run"], 0)
+//   - "run:" -> (["run"], 1)
+//   - "rotatePoints:by:" -> (["rotatePoints", "by"], 2)
+//   - "*" -> (["mul"], 1)
+func SelectorWordsAndArity(selector string) ([]string, int) {
+	if alias, isBin := BinaryOpAlias(selector); isBin {
+		w := strings.TrimSuffix(alias, ":")
+		return []string{w}, 1
+	}
+	if !strings.Contains(selector, ":") {
+		return []string{selector}, 0
+	}
+	parts := strings.Split(strings.TrimSuffix(selector, ":"), ":")
+	return parts, len(parts)
+}
+
+// KernelSymbolName computes the injective C99 & Metal function symbol `lam_<mangledWords>_<arity>` (§1.2):
+// literal `_` inside selector words is escaped as `__`, words are joined with `_`, and `_<arity>` is appended.
+func KernelSymbolName(selector string) string {
+	words, arity := SelectorWordsAndArity(selector)
+	mangled := make([]string, len(words))
+	for i, w := range words {
+		mangled[i] = strings.ReplaceAll(w, "_", "__")
+	}
+	return fmt.Sprintf("lam_%s_%d", strings.Join(mangled, "_"), arity)
+}
+
+// DimSpec represents an array dimension specification (`/* empty */` for `T[]`, or `DimAtom ('*' DimAtom)*`).
+type DimSpec struct {
+	IsEmpty bool     // true for unindexed `T[]`
+	Atoms   []string // e.g. ["9"], ["N"], ["N", "N"] for `N*N`
+}
+
+func (d DimSpec) Clone() DimSpec {
+	return DimSpec{
+		IsEmpty: d.IsEmpty,
+		Atoms:   append([]string(nil), d.Atoms...),
+	}
+}
+
+func FormatDimSpec(d DimSpec) string {
+	if d.IsEmpty || len(d.Atoms) == 0 {
+		return ""
+	}
+	return strings.Join(d.Atoms, "*")
+}
+
+// TypeKind classifies static `TypeExpr` and `SlotTypeExpr` AST nodes.
+type TypeKind int
+
+const (
+	TypeBuiltin TypeKind = iota // f32, f64, i32, bool, ZeroCot, Float (slot-only)
+	TypeNamed                   // UpperIdent ('[' DimSpec (',' DimSpec)* ']')? ('f32' | 'f64')?
+	TypeTuple                   // '{' TypeExpr ('.' TypeExpr)+ '}'
+	TypeArray                   // Elem '[' DimSpec ']'
+)
+
+// TypeExpr represents a Value Smalltalk type annotation (§1.3).
+type TypeExpr struct {
+	Kind     TypeKind
+	Name     string     // TypeBuiltin or TypeNamed
+	TypeArgs []DimSpec  // TypeNamed optional dimension arguments `[C, F]`
+	Prec     string     // TypeNamed optional precision override ("", "f32", "f64")
+	Tuple    []TypeExpr // TypeTuple (>= 2 elements)
+	Elem     *TypeExpr  // TypeArray element type
+	Dim      DimSpec    // TypeArray dimension
+}
+
+func (t TypeExpr) Clone() TypeExpr {
+	out := TypeExpr{
+		Kind: t.Kind,
+		Name: t.Name,
+		Prec: t.Prec,
+		Dim:  t.Dim.Clone(),
+	}
+	if len(t.TypeArgs) > 0 {
+		out.TypeArgs = make([]DimSpec, len(t.TypeArgs))
+		for i := range t.TypeArgs {
+			out.TypeArgs[i] = t.TypeArgs[i].Clone()
+		}
+	}
+	if len(t.Tuple) > 0 {
+		out.Tuple = make([]TypeExpr, len(t.Tuple))
+		for i := range t.Tuple {
+			out.Tuple[i] = t.Tuple[i].Clone()
+		}
+	}
+	if t.Elem != nil {
+		el := t.Elem.Clone()
+		out.Elem = &el
+	}
+	return out
+}
+
+// FormatTypeExpr formats a TypeExpr back into canonical Value Smalltalk postfix syntax.
+func FormatTypeExpr(t TypeExpr) string {
+	switch t.Kind {
+	case TypeBuiltin:
+		return t.Name
+	case TypeNamed:
+		s := t.Name
+		if len(t.TypeArgs) > 0 {
+			parts := make([]string, len(t.TypeArgs))
+			for i, a := range t.TypeArgs {
+				parts[i] = FormatDimSpec(a)
+			}
+			s += "[" + strings.Join(parts, ", ") + "]"
+		}
+		if t.Prec != "" {
+			s += " " + t.Prec
+		}
+		return s
+	case TypeTuple:
+		parts := make([]string, len(t.Tuple))
+		for i, el := range t.Tuple {
+			parts[i] = FormatTypeExpr(el)
+		}
+		return "{ " + strings.Join(parts, ". ") + " }"
+	case TypeArray:
+		// Unroll nested array chain `Array(D1, Array(D2, Base))` -> `Base[D1][D2]`.
+		var dims []DimSpec
+		curr := &t
+		for curr.Kind == TypeArray {
+			dims = append(dims, curr.Dim)
+			curr = curr.Elem
+		}
+		baseStr := FormatTypeExpr(*curr)
+		if curr.Kind == TypeNamed && curr.Prec != "" {
+			baseStr = "(" + baseStr + ")"
+		}
+		var sb strings.Builder
+		sb.WriteString(baseStr)
+		for _, d := range dims {
+			sb.WriteByte('[')
+			sb.WriteString(FormatDimSpec(d))
+			sb.WriteByte(']')
+		}
+		return sb.String()
+	}
+	return "?"
+}
+
+// ImportDecl represents `import 'path' [as Alias]`.
+type ImportDecl struct {
+	Path  string
+	Alias string
+}
+
+// SlotDecl represents `<SlotTypeExpr> <slotName>` inside a `shape` block.
+type SlotDecl struct {
+	Type TypeExpr
+	Name string
+}
+
+func (s SlotDecl) Clone() SlotDecl {
+	return SlotDecl{Type: s.Type.Clone(), Name: s.Name}
+}
+
+// ShapeDecl represents `shape Name[Dims?] { Type slot. ... }`.
+type ShapeDecl struct {
+	Name         string
+	Module       string
+	DimParams    []string
+	Slots        []SlotDecl
+	ImportedFrom string
+	StartByte    int
+	EndByte      int
+}
+
+func (s ShapeDecl) Clone() ShapeDecl {
+	slots := make([]SlotDecl, len(s.Slots))
+	for i := range s.Slots {
+		slots[i] = s.Slots[i].Clone()
+	}
+	return ShapeDecl{
+		Name:         s.Name,
+		Module:       s.Module,
+		DimParams:    append([]string(nil), s.DimParams...),
+		Slots:        slots,
+		ImportedFrom: s.ImportedFrom,
+		StartByte:    s.StartByte,
+		EndByte:      s.EndByte,
+	}
+}
+
+// ConstructorSelector returns the synthesized keyword constructor selector (e.g. "re:im:").
+func (s ShapeDecl) ConstructorSelector() string {
+	var sb strings.Builder
+	for _, sl := range s.Slots {
+		sb.WriteString(sl.Name)
+		sb.WriteByte(':')
+	}
+	return sb.String()
+}
+
+// ConstDecl represents a top-level compile-time constant `Name := expr.`.
+type ConstDecl struct {
+	Name         string
+	Module       string
+	Value        Expr
+	ImportedFrom string
+	StartByte    int
+	EndByte      int
+}
+
+func (c ConstDecl) Clone() ConstDecl {
+	return ConstDecl{
+		Name:         c.Name,
+		Module:       c.Module,
+		Value:        c.Value.Clone(),
+		ImportedFrom: c.ImportedFrom,
+		StartByte:    c.StartByte,
+		EndByte:      c.EndByte,
+	}
+}
+
+// MethodDecl represents either a `Receiver >> selector [ body ]` instance ply (`IsInstance == true`)
+// or a receiverless module-level helper ply `selector [ body ]` (`IsInstance == false`).
+type MethodDecl struct {
+	IsInstance   bool
+	Module       string
+	Receiver     string // non-empty iff IsInstance
+	Selector     string // e.g. "cis", "*", "fromPolarR:theta:"
+	IsBinary     bool
+	Keywords     []string
+	Params       []string
+	Body         Body
+	ImportedFrom string
+	StartByte    int
+	EndByte      int
+}
+
+// Key returns a unique canonical dictionary key for this method across the import closure:
+// `Receiver>>Selector` for instance plies, `Module.Selector` for module plies.
+func (m MethodDecl) Key() string {
+	if m.IsInstance {
+		return m.Receiver + ">>" + m.Selector
+	}
+	return m.Module + "." + m.Selector
+}
+
+func (m MethodDecl) Clone() MethodDecl {
+	return MethodDecl{
+		IsInstance:   m.IsInstance,
+		Module:       m.Module,
+		Receiver:     m.Receiver,
+		Selector:     m.Selector,
+		IsBinary:     m.IsBinary,
+		Keywords:     append([]string(nil), m.Keywords...),
+		Params:       append([]string(nil), m.Params...),
+		Body:         m.Body.Clone(),
+		ImportedFrom: m.ImportedFrom,
+		StartByte:    m.StartByte,
+		EndByte:      m.EndByte,
+	}
+}
+
+// KernelParam is a typed parameter `TypeExpr LowerIdent` in a `kernel` header.
+type KernelParam struct {
+	Type TypeExpr
+	Name string
+}
+
+func (p KernelParam) Clone() KernelParam {
+	return KernelParam{Type: p.Type.Clone(), Name: p.Name}
+}
+
+// KernelDecl represents `kernel selector -> ReturnType [ body ]`.
+type KernelDecl struct {
+	Module     string
+	Selector   string
+	Keywords   []string
+	Params     []KernelParam
+	ReturnType TypeExpr
+	Body       Body
+	StartByte  int
+	EndByte    int
+}
+
+func (k KernelDecl) Clone() KernelDecl {
+	params := make([]KernelParam, len(k.Params))
+	for i := range k.Params {
+		params[i] = k.Params[i].Clone()
+	}
+	return KernelDecl{
+		Module:     k.Module,
+		Selector:   k.Selector,
+		Keywords:   append([]string(nil), k.Keywords...),
+		Params:     params,
+		ReturnType: k.ReturnType.Clone(),
+		Body:       k.Body.Clone(),
+		StartByte:  k.StartByte,
+		EndByte:    k.EndByte,
+	}
+}
+
+// AssignStmt represents `(LowerIdent | TuplePat) := Expr`.
+type AssignStmt struct {
+	Var      string   // single variable binding
+	TuplePat []string // tuple destructuring `{ a. b. ... } :=` (len >= 2)
+	Value    Expr
+}
+
+func (a AssignStmt) Clone() AssignStmt {
+	return AssignStmt{
+		Var:      a.Var,
+		TuplePat: append([]string(nil), a.TuplePat...),
+		Value:    a.Value.Clone(),
+	}
+}
+
+// Body represents `Temps? (Assign '.')* Expr '.'?`.
+type Body struct {
+	Temps   []string
+	Assigns []AssignStmt
+	Result  Expr
+}
+
+func (b Body) Clone() Body {
+	asgns := make([]AssignStmt, len(b.Assigns))
+	for i := range b.Assigns {
+		asgns[i] = b.Assigns[i].Clone()
+	}
+	return Body{
+		Temps:   append([]string(nil), b.Temps...),
+		Assigns: asgns,
+		Result:  b.Result.Clone(),
+	}
+}
+
+// ExprKind classifies Value Smalltalk expression nodes.
+type ExprKind int
+
+const (
+	ExprInt ExprKind = iota
+	ExprFloat
+	ExprBool
+	ExprZeroCot
+	ExprSymbol // #periodic, #zero
+	ExprSelf
+	ExprIdent // local/param, top-level Const, or static qualifier receiver
+	ExprTuple // { e1. e2. ... }
+	ExprBlock // [ :x :y | body ]
+	ExprSend  // receiver selector args...
+)
+
+// StaticSendKind tags compile-time-qualified sends resolved during module loading.
+type StaticSendKind int
+
+const (
+	SendValue          StaticSendKind = iota // runtime value receiver (instance method, primitive, or slot read)
+	SendShapeCtor                            // `ShapeName kw1: ...` keyword constructor
+	SendShapeFromTuple                       // `ShapeName fromTuple: t`
+	SendModuleMethod                         // `ModuleOrAlias selector ...`
+)
+
+// Expr represents an expression in Value Smalltalk.
+type Expr struct {
+	Kind      ExprKind
+	IntVal    int64
+	FloatVal  float64
+	BoolVal   bool
+	Sym       string // ExprSymbol or ExprIdent name
+	IsConst   bool   // true when ExprIdent resolves to a top-level ConstDecl
+	Tuple     []Expr // ExprTuple (len >= 2)
+	BlockPars []string
+	BlockBody *Body
+
+	// ExprSend fields:
+	Receiver     *Expr
+	Selector     string
+	IsBinary     bool
+	Keywords     []string
+	Args         []Expr
+	SendKind     StaticSendKind
+	TargetShape  string // non-empty for SendShapeCtor / SendShapeFromTuple
+	TargetModule string // canonical `<ModuleName>` for SendModuleMethod
+}
+
+func (e Expr) Clone() Expr {
+	out := e
+	if len(e.Tuple) > 0 {
+		out.Tuple = make([]Expr, len(e.Tuple))
+		for i := range e.Tuple {
+			out.Tuple[i] = e.Tuple[i].Clone()
+		}
+	}
+	if len(e.BlockPars) > 0 {
+		out.BlockPars = append([]string(nil), e.BlockPars...)
+	}
+	if e.BlockBody != nil {
+		b := e.BlockBody.Clone()
+		out.BlockBody = &b
+	}
+	if e.Receiver != nil {
+		r := e.Receiver.Clone()
+		out.Receiver = &r
+	}
+	if len(e.Keywords) > 0 {
+		out.Keywords = append([]string(nil), e.Keywords...)
+	}
+	if len(e.Args) > 0 {
+		out.Args = make([]Expr, len(e.Args))
+		for i := range e.Args {
+			out.Args[i] = e.Args[i].Clone()
+		}
+	}
+	return out
+}
+
+// Corpus holds a parsed, import-resolved, and DAG-sorted Value Smalltalk program.
+type Corpus struct {
+	Module    string
+	IsLay     bool
+	Imports   []ImportDecl
+	Shapes    []ShapeDecl
+	Consts    []ConstDecl
+	Methods   []MethodDecl
+	Kernels   []KernelDecl
+	AliasMap  map[string]string // root file's qualifier -> canonical `<ModuleName>`
+}
+
+func (c *Corpus) Clone() *Corpus {
+	out := &Corpus{
+		Module:   c.Module,
+		IsLay:    c.IsLay,
+		Imports:  append([]ImportDecl(nil), c.Imports...),
+		Shapes:   make([]ShapeDecl, len(c.Shapes)),
+		Consts:   make([]ConstDecl, len(c.Consts)),
+		Methods:  make([]MethodDecl, len(c.Methods)),
+		Kernels:  make([]KernelDecl, len(c.Kernels)),
+		AliasMap: make(map[string]string, len(c.AliasMap)),
+	}
+	for k, v := range c.AliasMap {
+		out.AliasMap[k] = v
+	}
+	for i := range c.Shapes {
+		out.Shapes[i] = c.Shapes[i].Clone()
+	}
+	for i := range c.Consts {
+		out.Consts[i] = c.Consts[i].Clone()
+	}
+	for i := range c.Methods {
+		out.Methods[i] = c.Methods[i].Clone()
+	}
+	for i := range c.Kernels {
+		out.Kernels[i] = c.Kernels[i].Clone()
+	}
+	return out
+}
+
+func (c *Corpus) ShapeMap() map[string]ShapeDecl {
+	m := make(map[string]ShapeDecl, len(c.Shapes))
+	for _, s := range c.Shapes {
+		m[s.Name] = s
+	}
+	return m
+}
+
+func (c *Corpus) ConstMap() map[string]ConstDecl {
+	m := make(map[string]ConstDecl, len(c.Consts))
+	for _, k := range c.Consts {
+		m[k.Name] = k
+	}
+	return m
+}
+
+func (c *Corpus) KernelMap() map[string]KernelDecl {
+	m := make(map[string]KernelDecl, len(c.Kernels))
+	for _, k := range c.Kernels {
+		m[k.Selector] = k
+	}
+	return m
+}
+
+func (c *Corpus) InstanceMethodMap() map[string]MethodDecl {
+	m := make(map[string]MethodDecl)
+	for _, md := range c.Methods {
+		if md.IsInstance {
+			m[md.Receiver+">>"+md.Selector] = md
+		}
+	}
+	return m
+}
+
+func (c *Corpus) ModuleMethodMap() map[string]MethodDecl {
+	m := make(map[string]MethodDecl)
+	for _, md := range c.Methods {
+		if !md.IsInstance {
+			m[md.Module+"."+md.Selector] = md
+		}
+	}
+	return m
+}
+
+// LookupInstanceMethod searches the §3.1 trait chain for `(concreteType, selector)`:
+//   - Float -> Number -> Value
+//   - Int -> Number -> Value
+//   - Bool / ZeroCot / Tuple / Array / Buffer / <Shape> -> Value
+func (c *Corpus) LookupInstanceMethod(concreteType, selector string) (MethodDecl, bool) {
+	im := c.InstanceMethodMap()
+	if md, ok := im[concreteType+">>"+selector]; ok {
+		return md, true
+	}
+	if concreteType == "Float" || concreteType == "Int" {
+		if md, ok := im["Number>>"+selector]; ok {
+			return md, true
+		}
+	}
+	if concreteType != "Value" {
+		if md, ok := im["Value>>"+selector]; ok {
+			return md, true
+		}
+	}
+	return MethodDecl{}, false
+}
+
+// exprPrecTier returns the §2.2 precedence tier (1 = primary .. 7 = keyword).
+func exprPrecTier(e Expr) int {
+	if e.Kind != ExprSend {
+		return 1
+	}
+	if e.IsBinary {
+		if t, ok := Fixed13BinaryOps[e.Selector]; ok {
+			return t
+		}
+		return 4
+	}
+	if len(e.Args) == 0 {
+		return 2
+	}
+	return 7
+}
+
+func FormatFloatLit(f float64) string {
+	s := strconv.FormatFloat(f, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eE") {
+		s += ".0"
+	}
+	return s
+}
+
+// FormatExpr formats an Expr with minimal precedence-preserving parentheses.
+func FormatExpr(e Expr) string {
+	switch e.Kind {
+	case ExprInt:
+		return strconv.FormatInt(e.IntVal, 10)
+	case ExprFloat:
+		return FormatFloatLit(e.FloatVal)
+	case ExprBool:
+		if e.BoolVal {
+			return "true"
+		}
+		return "false"
+	case ExprZeroCot:
+		return "ZeroCot"
+	case ExprSymbol:
+		return "#" + e.Sym
+	case ExprSelf:
+		return "self"
+	case ExprIdent:
+		return e.Sym
+	case ExprTuple:
+		parts := make([]string, len(e.Tuple))
+		for i, el := range e.Tuple {
+			parts[i] = FormatExpr(el)
+		}
+		return "{ " + strings.Join(parts, ". ") + " }"
+	case ExprBlock:
+		var sb strings.Builder
+		sb.WriteString("[ ")
+		if len(e.BlockPars) > 0 {
+			for _, p := range e.BlockPars {
+				sb.WriteByte(':')
+				sb.WriteString(p)
+				sb.WriteByte(' ')
+			}
+			sb.WriteString("| ")
+		}
+		if e.BlockBody != nil {
+			sb.WriteString(FormatBodyInline(*e.BlockBody))
+		}
+		sb.WriteString(" ]")
+		return sb.String()
+	case ExprSend:
+		tier := exprPrecTier(e)
+		recvStr := FormatExpr(*e.Receiver)
+		recvTier := exprPrecTier(*e.Receiver)
+		if e.IsBinary {
+			if tier == 5 {
+				// Non-associative comparisons
+				if recvTier >= 5 {
+					recvStr = "(" + recvStr + ")"
+				}
+			} else if recvTier > tier {
+				recvStr = "(" + recvStr + ")"
+			}
+			argStr := FormatExpr(e.Args[0])
+			argTier := exprPrecTier(e.Args[0])
+			if argTier >= tier {
+				argStr = "(" + argStr + ")"
+			}
+			return recvStr + " " + e.Selector + " " + argStr
+		}
+		if len(e.Args) == 0 {
+			if recvTier > 2 {
+				recvStr = "(" + recvStr + ")"
+			}
+			return recvStr + " " + e.Selector
+		}
+		// Keyword send (tier 7)
+		if recvTier >= 7 {
+			recvStr = "(" + recvStr + ")"
+		}
+		var sb strings.Builder
+		sb.WriteString(recvStr)
+		for i, kw := range e.Keywords {
+			sb.WriteByte(' ')
+			sb.WriteString(kw)
+			sb.WriteByte(' ')
+			argStr := FormatExpr(e.Args[i])
+			if exprPrecTier(e.Args[i]) >= 7 {
+				argStr = "(" + argStr + ")"
+			}
+			sb.WriteString(argStr)
+		}
+		return sb.String()
+	}
+	return "?"
+}
+
+// FormatBodyInline formats a Body on a single line (used for compact blocks and stats summaries).
+func FormatBodyInline(b Body) string {
+	var parts []string
+	if len(b.Temps) > 0 {
+		parts = append(parts, "| "+strings.Join(b.Temps, " ")+" |")
+	}
+	for _, a := range b.Assigns {
+		parts = append(parts, formatAssign(a)+".")
+	}
+	parts = append(parts, FormatExpr(b.Result))
+	return strings.Join(parts, " ")
+}
+
+// FormatBodyIndented formats a multi-statement Body with clean 4-space indentation.
+func FormatBodyIndented(b Body, indent string) string {
+	if len(b.Temps) == 0 && len(b.Assigns) == 0 {
+		return indent + FormatExpr(b.Result)
+	}
+	var lines []string
+	if len(b.Temps) > 0 {
+		lines = append(lines, indent+"| "+strings.Join(b.Temps, " ")+" |")
+	}
+	for _, a := range b.Assigns {
+		lines = append(lines, indent+formatAssign(a)+".")
+	}
+	lines = append(lines, indent+FormatExpr(b.Result))
+	return strings.Join(lines, "\n")
+}
+
+func formatAssign(a AssignStmt) string {
+	if len(a.TuplePat) > 0 {
+		return "{ " + strings.Join(a.TuplePat, ". ") + " } := " + FormatExpr(a.Value)
+	}
+	return a.Var + " := " + FormatExpr(a.Value)
+}
+
+func FormatShapeDecl(s ShapeDecl) string {
+	var sb strings.Builder
+	sb.WriteString("shape ")
+	sb.WriteString(s.Name)
+	if len(s.DimParams) > 0 {
+		sb.WriteByte('[')
+		sb.WriteString(strings.Join(s.DimParams, ", "))
+		sb.WriteByte(']')
+	}
+	sb.WriteString(" {\n")
+	for i, sl := range s.Slots {
+		sb.WriteString("    ")
+		sb.WriteString(FormatTypeExpr(sl.Type))
+		sb.WriteByte(' ')
+		sb.WriteString(sl.Name)
+		if i+1 < len(s.Slots) {
+			sb.WriteByte('.')
+		}
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("}")
+	return sb.String()
+}
+
+func FormatConstDecl(c ConstDecl) string {
+	return fmt.Sprintf("%s := %s.", c.Name, FormatExpr(c.Value))
+}
+
+func FormatMethodDecl(m MethodDecl) string {
+	var sb strings.Builder
+	if m.IsInstance {
+		sb.WriteString(m.Receiver)
+		sb.WriteString(" >> ")
+	}
+	if m.IsBinary {
+		sb.WriteString(m.Selector)
+		sb.WriteByte(' ')
+		sb.WriteString(m.Params[0])
+	} else if len(m.Keywords) == 0 {
+		sb.WriteString(m.Selector)
+	} else {
+		for i, kw := range m.Keywords {
+			if i > 0 {
+				sb.WriteByte(' ')
+			}
+			sb.WriteString(kw)
+			sb.WriteByte(' ')
+			sb.WriteString(m.Params[i])
+		}
+	}
+	sb.WriteString(" [\n")
+	sb.WriteString(FormatBodyIndented(m.Body, "    "))
+	sb.WriteString("\n]")
+	return sb.String()
+}
+
+func FormatKernelDecl(k KernelDecl) string {
+	var sb strings.Builder
+	sb.WriteString("kernel ")
+	if len(k.Keywords) == 0 {
+		sb.WriteString(k.Selector)
+	} else {
+		for i, kw := range k.Keywords {
+			if i > 0 {
+				sb.WriteByte(' ')
+			}
+			sb.WriteString(kw)
+			sb.WriteByte(' ')
+			sb.WriteString(FormatTypeExpr(k.Params[i].Type))
+			sb.WriteByte(' ')
+			sb.WriteString(k.Params[i].Name)
+		}
+	}
+	sb.WriteString(" -> ")
+	sb.WriteString(FormatTypeExpr(k.ReturnType))
+	sb.WriteString(" [\n")
+	sb.WriteString(FormatBodyIndented(k.Body, "    "))
+	sb.WriteString("\n]")
+	return sb.String()
+}
+
+// FormatCorpus formats a single-module Corpus back into canonical Value Smalltalk source.
+func FormatCorpus(c *Corpus) string {
+	var blocks []string
+	if c.Module != "" && c.Module != "Main" {
+		blocks = append(blocks, "module "+c.Module)
+	}
+	for _, imp := range c.Imports {
+		line := fmt.Sprintf("import '%s'", imp.Path)
+		if imp.Alias != "" {
+			line += " as " + imp.Alias
+		}
+		blocks = append(blocks, line)
+	}
+	for _, s := range c.Shapes {
+		if s.ImportedFrom == "" {
+			blocks = append(blocks, FormatShapeDecl(s))
+		}
+	}
+	for _, cd := range c.Consts {
+		if cd.ImportedFrom == "" {
+			blocks = append(blocks, FormatConstDecl(cd))
+		}
+	}
+	for _, m := range c.Methods {
+		if m.ImportedFrom == "" {
+			blocks = append(blocks, FormatMethodDecl(m))
+		}
+	}
+	for _, k := range c.Kernels {
+		blocks = append(blocks, FormatKernelDecl(k))
+	}
+	if len(blocks) == 0 {
+		return ""
+	}
+	return strings.Join(blocks, "\n\n") + "\n"
+}
