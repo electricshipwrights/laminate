@@ -1,0 +1,582 @@
+package lam
+
+import (
+	"errors"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/electricshipwrights/laminate/pkg/ast"
+)
+
+func TestPartialEval64BitConstantFoldingAndZeroWDyn(t *testing.T) {
+	InitLamPrimitives()
+
+	c, err := ast.ParseCorpus(`
+shape Pair64 {
+    Float a.
+    Float b
+}
+
+UnitScale := ((2.0 f64) sqrt) * ((0.5 f64) cos) + ((1.0 f64) / (3.0 f64)).
+ConstPair := (Pair64 a: (0.25 cos) b: (0.25 sin)) f64.
+
+kernel scale64: f64 x -> f64 [
+    | localK |
+    localK := UnitScale + (ConstPair a) - (ConstPair b).
+    x * localK
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus: %v", err)
+	}
+	kd := c.KernelMap()["scale64:"]
+	wantK := math.Sqrt(2.0)*math.Cos(0.5) + (1.0 / 3.0) + math.Cos(0.25) - math.Sin(0.25)
+
+	vm := NewVM(c)
+	gotVM, err := vm.EvalKernel(kd, []Value{Float64Val(2.5)})
+	if err != nil {
+		t.Fatalf("VM EvalKernel: %v", err)
+	}
+	if math.Abs(gotVM.AsF64()-2.5*wantK) > 1e-14 {
+		t.Fatalf("VM scale64 = %.17g, want %.17g", gotVM.AsF64(), 2.5*wantK)
+	}
+	// All Known f64 SFU/ALU ops fold at compile time -> 0 W_dyn; only runtime `x * localK` (6.0 W_dyn) executes!
+	if vm.DynamicOpCost() != 6.0 {
+		t.Fatalf("scale64 W_dyn = %v, want 6.0 (compile-time folded ops must charge 0 W_dyn)", vm.DynamicOpCost())
+	}
+
+	// Verify Metal & c-emu emit pre-split `df64_make(hi, lo)` with zero runtime `df64_sqrt`/`df64_cos`/`df64_div` calls.
+	mKern, err := CompileKernel(c, kd, []Shape{ScalarShape(KindFloat64)}, ScalarShape(KindFloat64), TargetMetal)
+	if err != nil {
+		t.Fatalf("CompileKernel(Metal): %v", err)
+	}
+	// Strip runtime preamble before checking kernel body calls:
+	fnIdx := strings.Index(mKern.Source, "kernel void lam_scale64_1")
+	if fnIdx < 0 {
+		t.Fatalf("missing kernel void lam_scale64_1 in Metal source")
+	}
+	fnSrc := mKern.Source[fnIdx:]
+	for _, forbidden := range []string{"df64_sqrt(", "df64_cos(", "df64_sin(", "df64_div("} {
+		if strings.Contains(fnSrc, forbidden) {
+			t.Fatalf("expected compile-time 64-bit folding to eliminate %s in Metal kernel body:\n%s", forbidden, fnSrc)
+		}
+	}
+	if !strings.Contains(fnSrc, "df64_make(") {
+		t.Fatalf("expected exact 2-limb df64_make(hi, lo) constant in Metal kernel body:\n%s", fnSrc)
+	}
+
+	probs := []LamProblem{
+		{
+			ID: "scale64:",
+			Tests: []LamTestCase{
+				{In: []any{2.5}, Out: 2.5 * wantK},
+				{In: []any{-1.25}, Out: -1.25 * wantK},
+			},
+		},
+	}
+	for _, mode := range []string{"c", "c-emu"} {
+		if !HasCCompiler() {
+			break
+		}
+		if _, err := VerifyLamCorpus(c, probs, false, mode); err != nil {
+			t.Fatalf("VerifyLamCorpus(%s): %v", mode, err)
+		}
+	}
+	if HasMetalDevice() {
+		if _, err := VerifyLamCorpus(c, probs, false, "metal"); err != nil {
+			t.Fatalf("VerifyLamCorpus(metal): %v", err)
+		}
+	}
+}
+
+func TestKnownFaultPropagationAndBranchSpecialization(t *testing.T) {
+	InitLamPrimitives()
+
+	// 1. Valid kernels where `KnownFault` arms/temporaries/fields are discarded by `Known(bool)` specialization or liveness.
+	cSafe, err := ast.ParseCorpus(`
+Tbl3 := (3 iota) collect: [ :i | (i = 0) select: 0.0 else: (1.0 / i) ].
+
+kernel discardedFaults: f32 x -> f32 [
+    | dead unusedL keepR a b c d |
+    dead := 1.0 / 0.0.
+    { unusedL. keepR } := { (-4.0) sqrt. x + 1.0 }.
+    a := true select: keepR else: (1.0 / 0.0).
+    b := false select: (Tbl3 at: 99) else: (Tbl3 at: 2).
+    c := true ifTrue: [ a + b ] ifFalse: [ 1000.0 exp ].
+    d := (0 = 0) select: c else: ((7 % 0) f32).
+    d
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSafe): %v", err)
+	}
+	kdSafe := cSafe.KernelMap()["discardedFaults:"]
+	vm := NewVM(cSafe)
+	got, err := vm.EvalKernel(kdSafe, []Value{FloatVal(3.0)})
+	if err != nil {
+		t.Fatalf("expected discarded KnownFaults to succeed on VM, got: %v", err)
+	}
+	// keepR = 4.0, b = 0.5 -> 4.5; dynamic ops: ONLY `x + 1.0` (1.0) + `a + b` (1.0) = 2.0 W_dyn!
+	if math.Abs(got.AsF64()-4.5) > 1e-6 {
+		t.Fatalf("discardedFaults: got %v, want 4.5", got.AsF64())
+	}
+	if vm.DynamicOpCost() != 2.0 {
+		t.Fatalf("discardedFaults W_dyn = %v, want 2.0 (all Known selects/branches/tables fold to 0 W_dyn)", vm.DynamicOpCost())
+	}
+	if HasCCompiler() {
+		probs := []LamProblem{{ID: "discardedFaults:", Tests: []LamTestCase{{In: []any{3.0}, Out: 4.5}}}}
+		if _, err := VerifyLamCorpus(cSafe, probs, false, "both"); err != nil {
+			t.Fatalf("VerifyLamCorpus(both) on discardedFaults: %v", err)
+		}
+	}
+	if _, err := DifferentiateTarget(cSafe, "discardedFaults:", GradOptions{}); err != nil {
+		t.Fatalf("DifferentiateTarget(discardedFaults:) failed: %v", err)
+	}
+
+	// 2. Live `KnownFault` cases must fail compilation deterministically with the exact `FaultMask` across VM, codegen, and grad.
+	faultCases := []struct {
+		name     string
+		src      string
+		inShapes []Shape
+		inVals   []Value
+		wantBit  FaultMask
+	}{
+		{
+			name:     "unconditional_float_div_zero",
+			src:      `kernel bad: f32 x -> f32 [ x + (1.0 / 0.0) ]`,
+			inShapes: []Shape{ScalarShape(KindFloat)},
+			inVals:   []Value{FloatVal(1.0)},
+			wantBit:  FaultDivZero,
+		},
+		{
+			name:     "selected_false_arm_int_mod_zero",
+			src:      `kernel bad: i32 x -> i32 [ false select: x else: (7 % 0) ]`,
+			inShapes: []Shape{ScalarShape(KindInt)},
+			inVals:   []Value{IntVal(1)},
+			wantBit:  FaultDivZero,
+		},
+		{
+			name:     "dynamic_select_keeps_known_fault_live",
+			src:      `kernel bad: bool cond x: f32 x -> f32 [ cond select: x else: ((-9.0) sqrt) ]`,
+			inShapes: []Shape{ScalarShape(KindBool), ScalarShape(KindFloat)},
+			inVals:   []Value{BoolVal(true), FloatVal(2.0)},
+			wantBit:  FaultDomain,
+		},
+		{
+			name:     "faulted_select_condition_propagates_taint",
+			src:      `kernel bad: f32 x -> f32 [ ((1.0 / 0.0) > 0.5) select: x else: 0.0 ]`,
+			inShapes: []Shape{ScalarShape(KindFloat)},
+			inVals:   []Value{FloatVal(2.0)},
+			wantBit:  FaultDivZero,
+		},
+		{
+			name:     "known_array_oob_at",
+			src:      `Tbl := (4 iota) collect: [ :i | i * 2.0 ]. kernel bad: f32 x -> f32 [ x + (Tbl at: 4) ]`,
+			inShapes: []Shape{ScalarShape(KindFloat)},
+			inVals:   []Value{FloatVal(1.0)},
+			wantBit:  FaultOOB,
+		},
+		{
+			name:     "known_exp_overflow_nonfinite",
+			src:      `kernel bad: f64 x -> f64 [ x + ((1000.0 f64) exp) ]`,
+			inShapes: []Shape{ScalarShape(KindFloat64)},
+			inVals:   []Value{Float64Val(1.0)},
+			wantBit:  FaultNonFinite,
+		},
+	}
+
+	for _, tc := range faultCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cf, err := ast.ParseCorpus(tc.src)
+			if err != nil {
+				t.Fatalf("ParseCorpus: %v", err)
+			}
+			var kd ast.KernelDecl
+			for _, k := range cf.Kernels {
+				kd = k
+			}
+			checkErr := func(where string, gotErr error) {
+				t.Helper()
+				if gotErr == nil {
+					t.Fatalf("%s: expected CompileTimeFaultError(%s), got nil", where, tc.wantBit)
+				}
+				var fe *CompileTimeFaultError
+				if !errors.As(gotErr, &fe) || fe.Fault&tc.wantBit == 0 {
+					t.Fatalf("%s: expected CompileTimeFaultError with %s, got %T (%v)", where, tc.wantBit, gotErr, gotErr)
+				}
+			}
+			_, vmErr := NewVM(cf).EvalKernel(kd, tc.inVals)
+			checkErr("VM", vmErr)
+			_, cErr := CompileKernel(cf, kd, tc.inShapes, ScalarShape(tc.inVals[len(tc.inVals)-1].Shape.Kind), TargetC)
+			checkErr("CompileKernel(C)", cErr)
+			_, mErr := CompileKernel(cf, kd, tc.inShapes, ScalarShape(tc.inVals[len(tc.inVals)-1].Shape.Kind), TargetMetal)
+			checkErr("CompileKernel(Metal)", mErr)
+			_, gErr := DifferentiateTarget(cf, kd.Selector, GradOptions{})
+			checkErr("DifferentiateTarget", gErr)
+		})
+	}
+}
+
+func TestHoistedConstantTablesInMetalAndC99(t *testing.T) {
+	InitLamPrimitives()
+
+	// Build a 64-entry f64 square-root LUT at compile time using 8 Newton iterations per entry,
+	// plus an i32 bounce-back table (`Opp4`), and index both dynamically at runtime!
+	c, err := ast.ParseCorpus(`
+Opp4 := (4 iota) collect: [ :i | 3 - i ].
+
+SqrtLUT64 := (64 iota) collect: [ :i |
+    | target |
+    target := ((i + 1) f64) * (0.25 f64).
+    (8 iota) inject: (1.0 f64) into: [ :g :step |
+        (g + (target / g)) * (0.5 f64)
+    ]
+].
+
+kernel lookupBounce: f64[4] dists dir: i32 q lutIdx: i32 k -> f64 [
+    | opp |
+    opp := Opp4 at: q.
+    (dists at: opp) * (SqrtLUT64 at: k)
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus: %v", err)
+	}
+	kd := c.KernelMap()["lookupBounce:dir:lutIdx:"]
+	inShapes := []Shape{
+		ArrayShape(4, ScalarShape(KindFloat64)),
+		ScalarShape(KindInt),
+		ScalarShape(KindInt),
+	}
+
+	mKern, err := CompileKernel(c, kd, inShapes, ScalarShape(KindFloat64), TargetMetal)
+	if err != nil {
+		t.Fatalf("CompileKernel(Metal): %v", err)
+	}
+	if !strings.Contains(mKern.Source, "constant int lam_ktbl_") || !strings.Contains(mKern.Source, "constant df64 lam_ktbl_") {
+		t.Fatalf("expected file-scope Metal `constant int` and `constant df64` hoisted tables, got:\n%s", mKern.Source)
+	}
+	fnIdx := strings.Index(mKern.Source, "kernel void lam_lookupBounce_dir_lutIdx_3")
+	if fnIdx < 0 {
+		t.Fatalf("missing kernel function in Metal source")
+	}
+	if strings.Contains(mKern.Source[fnIdx:], "for (") {
+		t.Fatalf("expected zero per-thread table initialization loops inside Metal kernel body:\n%s", mKern.Source[fnIdx:])
+	}
+
+	cKern, err := CompileKernel(c, kd, inShapes, ScalarShape(KindFloat64), TargetC)
+	if err != nil {
+		t.Fatalf("CompileKernel(C): %v", err)
+	}
+	if !strings.Contains(cKern.Source, "static const int lam_ktbl_") || !strings.Contains(cKern.Source, "static const double lam_ktbl_") {
+		t.Fatalf("expected file-scope C99 `static const` hoisted tables, got:\n%s", cKern.Source)
+	}
+
+	// Verify VM charges 0 W_dyn for building Opp4 and the 64x8 Newton LUT (only 3 runtime `at:` + 1 `f64` `*` = 4.5 + 6.0 = 10.5 W_dyn)!
+	dists, _ := ArrayVal([]Value{Float64Val(10.0), Float64Val(20.0), Float64Val(30.0), Float64Val(40.0)})
+	vm := NewVM(c)
+	got, err := vm.EvalKernel(kd, []Value{dists, IntVal(1), IntVal(35)}) // opp = 2 -> 30.0; target = 36 * 0.25 = 9.0 -> sqrt = 3.0 -> 90.0
+	if err != nil {
+		t.Fatalf("VM EvalKernel: %v", err)
+	}
+	if math.Abs(got.AsF64()-90.0) > 1e-13 {
+		t.Fatalf("VM lookupBounce = %.16g, want 90.0", got.AsF64())
+	}
+	if vm.DynamicOpCost() != 10.5 {
+		t.Fatalf("lookupBounce W_dyn = %v, want 10.5 (3 at: = 4.5 + 1 f64 * = 6.0; table build = 0)", vm.DynamicOpCost())
+	}
+
+	probs := []LamProblem{
+		{
+			ID: "lookupBounce:dir:lutIdx:",
+			Tests: []LamTestCase{
+				{
+					In:  []any{[]any{10.0, 20.0, 30.0, 40.0}, map[string]any{"int": 1.0}, map[string]any{"int": 35.0}},
+					Out: 90.0,
+				},
+			},
+		},
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpus(c, probs, false, "c"); err != nil {
+			t.Fatalf("VerifyLamCorpus(c): %v", err)
+		}
+		if _, err := VerifyLamCorpus(c, probs, false, "c-emu"); err != nil {
+			t.Fatalf("VerifyLamCorpus(c-emu): %v", err)
+		}
+	}
+	if HasMetalDevice() {
+		if _, err := VerifyLamCorpus(c, probs, false, "metal"); err != nil {
+			t.Fatalf("VerifyLamCorpus(metal): %v", err)
+		}
+	}
+}
+
+func TestBudgetedLiteralFoldUnrolling(t *testing.T) {
+	InitLamPrimitives()
+
+	c, err := ast.ParseCorpus(`
+Offsets3 := (3 iota) collect: [ :i | i - 1 ].
+Weights3 := (3 iota) collect: [ :i | (i = 1) select: 0.5 else: 0.25 ].
+
+"1. Within budget (trip = 3 <= 32, ops <= 512): unrolls and specializes off = 0!"
+kernel stencilUnrolled: f32[8] u idx: i32 k -> f32 [
+    (3 iota) inject: 0.0 into: [ :acc :i |
+        | off w |
+        off := Offsets3 at: i.
+        w := Weights3 at: i.
+        (off = 0) select: (acc + (w * (u at: k)))
+                  else: (acc + (w * (u at: ((k + off) % 8))))
+    ]
+]
+
+"2. Exceeds trip product budget (40 > 32): stays a compact for loop!"
+kernel overTripBudget: f32 x -> f32 [
+    (40 iota) inject: x into: [ :acc :i | acc * 0.99 + 0.01 ]
+]
+
+"3. Nested 9 x 9 = 81 > 32: keeps outer 9-loop compact while unrolling inner 9-loop!"
+kernel nested9x9: f32 x -> f32 [
+    (9 iota) inject: 0.0 into: [ :outerAcc :i |
+        (9 iota) inject: outerAcc into: [ :innerAcc :j |
+            innerAcc + (x * ((i + 1) * (j + 1)))
+        ]
+    ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus: %v", err)
+	}
+	km := c.KernelMap()
+
+	// 1. `stencilUnrolled:idx:` must have ZERO `for` loops in Metal!
+	mStencil, err := CompileKernel(c, km["stencilUnrolled:idx:"], []Shape{ArrayShape(8, ScalarShape(KindFloat)), ScalarShape(KindInt)}, ScalarShape(KindFloat), TargetMetal)
+	if err != nil {
+		t.Fatalf("CompileKernel(stencilUnrolled): %v", err)
+	}
+	if strings.Contains(mStencil.Source, "for (") {
+		t.Fatalf("expected 3-point literal fold to unroll completely without `for` loop:\n%s", mStencil.Source)
+	}
+
+	// 2. `overTripBudget:` (40 > 32) must keep its `for` loop!
+	mOver, err := CompileKernel(c, km["overTripBudget:"], []Shape{ScalarShape(KindFloat)}, ScalarShape(KindFloat), TargetMetal)
+	if err != nil {
+		t.Fatalf("CompileKernel(overTripBudget): %v", err)
+	}
+	if strings.Count(mOver.Source, "for (int ") != 1 {
+		t.Fatalf("expected 40-trip fold (> 32) to preserve 1 compact `for` loop, got:\n%s", mOver.Source)
+	}
+
+	// 3. `nested9x9:` (9 * 9 = 81 > 32) must keep outer `for` loop (1 `for` loop, NOT 2 and NOT 0) while unrolling inner 9-loop!
+	mNest, err := CompileKernel(c, km["nested9x9:"], []Shape{ScalarShape(KindFloat)}, ScalarShape(KindFloat), TargetMetal)
+	if err != nil {
+		t.Fatalf("CompileKernel(nested9x9): %v", err)
+	}
+	if gotLoops := strings.Count(mNest.Source, "for (int "); gotLoops != 1 {
+		t.Fatalf("expected nested 9x9 fold to keep 1 outer `for` loop and unroll inner 9-loop, got %d loops:\n%s", gotLoops, mNest.Source)
+	}
+
+	// Verify numerical parity across backends (`sum_{i=1..9} sum_{j=1..9} i*j = 45 * 45 = 2025`):
+	probs := []LamProblem{
+		{
+			ID: "stencilUnrolled:idx:",
+			Tests: []LamTestCase{
+				{
+					In:  []any{[]any{1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0}, map[string]any{"int": 0.0}},
+					Out: 0.25*128.0 + 0.5*1.0 + 0.25*2.0, // 33.0 (Euclidean (-1) % 8 = 7 -> 128.0)
+				},
+			},
+		},
+		{
+			ID: "nested9x9:",
+			Tests: []LamTestCase{
+				{In: []any{2.0}, Out: 4050.0},
+			},
+		},
+	}
+	mode := "vm"
+	if HasCCompiler() {
+		mode = "both"
+	}
+	if HasMetalDevice() {
+		mode = "all"
+	}
+	if _, err := VerifyLamCorpus(c, probs, false, mode); err != nil {
+		t.Fatalf("VerifyLamCorpus(%s): %v", mode, err)
+	}
+}
+
+func TestGradStructuralZeroPruningAndGuardedSelectAdjoint(t *testing.T) {
+	InitLamPrimitives()
+
+	// 1. Structural `0_adj` pruning on unused composite fields (`Complex re: (x * x) im: (y sin)` -> `.re`):
+	cPrune, err := ast.ParseCorpus(`
+shape Complex {
+    Float re.
+    Float im
+}
+
+kernel onlyReal: f32 x unusedY: f32 y -> f32 [
+    | z |
+    z := Complex re: (x * x) im: (y sin).
+    z re
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cPrune): %v", err)
+	}
+	gPrune, err := DifferentiateTarget(cPrune, "onlyReal:unusedY:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(onlyReal:unusedY:): %v", err)
+	}
+	bwdSrc := ast.FormatKernelDecl(*gPrune.BwdKernel)
+	if strings.Contains(bwdSrc, "cos") || strings.Contains(bwdSrc, "+ 0.0") || strings.Contains(bwdSrc, "0.0 +") {
+		t.Fatalf("expected 0_adj pruning to eliminate dead `y sin` backward `cos` and `+ 0.0` in BwdKernel:\n%s", bwdSrc)
+	}
+	if len(gPrune.TapeShapeDecl.Slots) != 1 {
+		t.Fatalf("expected backward 0_adj reachability to tape only `x` (1 slot), got %d slots:\n%s",
+			len(gPrune.TapeShapeDecl.Slots), ast.FormatShapeDecl(*gPrune.TapeShapeDecl))
+	}
+
+	// 2. Guarded `select:else:` reverse-mode adjoint skipping at `d = 0.0` (`(d = 0.0) select: 0.0 else: ((n sin) / d)`):
+	// In `-split` backward mode AND forward-safe combined `vjp:`, evaluating at `d = 0.0` must NOT divide by zero,
+	// must NOT produce NaN on Metal, and must skip the unselected arm's backward SFU/division ops!
+	cGuard, err := ast.ParseCorpus(`
+Float >> nonZero [
+    (self = 0.0) select: 1.0 else: self
+]
+
+kernel guardedSinc: f64 n by: f64 d -> f64 [
+    (d = (0.0 f64)) select: (0.0 f64) else: ((n sin) / d)
+]
+
+kernel safeSincVjpTarget: f64 n by: f64 d -> f64 [
+    | safeD |
+    safeD := (d = (0.0 f64)) select: (1.0 f64) else: d.
+    (d = (0.0 f64)) select: (0.0 f64) else: ((n sin) / safeD)
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cGuard): %v", err)
+	}
+
+	// Differentiate `guardedSinc:by:` with `-split` and run `guardedSinc_by_2_bwd:` directly at `d = 0.0` (`cond = true`)!
+	gSplit, err := DifferentiateTarget(cGuard, "guardedSinc:by:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(guardedSinc:by:): %v", err)
+	}
+	augSplit := cGuard.Clone()
+	if gSplit.TapeShapeDecl != nil {
+		augSplit.Shapes = append(augSplit.Shapes, *gSplit.TapeShapeDecl)
+	}
+	augSplit.Shapes = append(augSplit.Shapes, gSplit.GradShapeDecl)
+	augSplit.Kernels = append(augSplit.Kernels, *gSplit.BwdKernel)
+	if err := augSplit.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG(augSplit): %v\n%s", err, gSplit.FormatDecls(true))
+	}
+	bwdKD := augSplit.KernelMap()[gSplit.BwdKernel.Selector]
+
+	// Construct Tape value at the exact singularity `d = 0.0`, `n = 1.2`, `cond = true`:
+	var tapeType ast.TypeExpr
+	tapeType = bwdKD.Params[0].Type
+	ac := 0
+	tapeSh, err := ResolveTypeExpr(augSplit, tapeType, nil, &ac, false)
+	if err != nil {
+		t.Fatalf("ResolveTypeExpr(tape): %v", err)
+	}
+	tapeFields := make([]Value, len(tapeSh.SlotShapes))
+	for i, sl := range tapeSh.SlotShapes {
+		switch sl.Kind {
+		case KindBool:
+			tapeFields[i] = BoolVal(true) // `d = 0.0` was true!
+		case KindFloat64:
+			// Populate `n = 1.2` for the first float slot and `d = 0.0` for any divisor slot!
+			// Wait: even better, set ALL saved float slots to `0.0` so ANY unguarded division `/ bVal` traps/NaNs!
+			tapeFields[i] = Float64Val(0.0)
+		default:
+			tapeFields[i] = FloatVal(0.0)
+		}
+	}
+	tapeVal, err := ShapeVal(tapeSh, tapeFields)
+	if err != nil {
+		t.Fatalf("ShapeVal(tape): %v", err)
+	}
+
+	vmBwd := NewVM(augSplit)
+	gotGrad0, err := vmBwd.EvalKernel(bwdKD, []Value{tapeVal, Float64Val(1.0)})
+	if err != nil {
+		t.Fatalf("VM guarded BwdKernel trapped at d = 0.0: %v\n%s", err, ast.FormatKernelDecl(bwdKD))
+	}
+	if gotGrad0.Fields[0].AsF64() != 0.0 || gotGrad0.Fields[1].AsF64() != 0.0 {
+		t.Fatalf("VM guarded BwdKernel at d = 0.0 returned %s, want {0, 0}", gotGrad0.String())
+	}
+	// Verify the unselected arm's `cos` (28.0 W_dyn) and `/` (28.0 W_dyn) were SKIPPED at runtime!
+	if vmBwd.DynamicOpCost() >= 28.0 {
+		t.Fatalf("expected unselected arm's f64 SFU/div (>= 28 W_dyn) to be skipped, got W_dyn = %v", vmBwd.DynamicOpCost())
+	}
+
+	acOut := 0
+	gradOutSh, err := ResolveTypeExpr(augSplit, bwdKD.ReturnType, nil, &acOut, false)
+	if err != nil {
+		t.Fatalf("ResolveTypeExpr(gradOut): %v", err)
+	}
+	if HasCCompiler() {
+		cGot, err := EvalCompiledCKernel(augSplit, bwdKD, []Value{tapeVal, Float64Val(1.0)}, gradOutSh)
+		if err != nil {
+			t.Fatalf("C99 guarded BwdKernel trapped at d = 0.0: %v", err)
+		}
+		if !ValuesApproxEqual(cGot, gotGrad0, 1e-12, 1e-12) {
+			t.Fatalf("C99 guarded BwdKernel = %s, want %s", cGot.String(), gotGrad0.String())
+		}
+		ceGot, err := EvalCompiledCEmuKernel(augSplit, bwdKD, []Value{tapeVal, Float64Val(1.0)}, gradOutSh)
+		if err != nil {
+			t.Fatalf("c-emu guarded BwdKernel trapped at d = 0.0: %v", err)
+		}
+		if !ValuesApproxEqual(ceGot, gotGrad0, 1e-12, 1e-12) {
+			t.Fatalf("c-emu guarded BwdKernel = %s, want %s", ceGot.String(), gotGrad0.String())
+		}
+	}
+	if HasMetalDevice() {
+		mGot, err := EvalCompiledMetalKernel(augSplit, bwdKD, []Value{tapeVal, Float64Val(1.0)}, gradOutSh)
+		if err != nil {
+			t.Fatalf("Metal guarded BwdKernel failed at d = 0.0: %v", err)
+		}
+		if !ValuesApproxEqual(mGot, gotGrad0, 1e-12, 1e-12) {
+			t.Fatalf("Metal guarded BwdKernel produced NaN or mismatch at d = 0.0: got %s, want %s", mGot.String(), gotGrad0.String())
+		}
+	}
+
+	// Also verify combined `vjp:` on `safeSincVjpTarget:by:` at BOTH `d = 0.0` (returns {0, 0}) and `d = 2.0, n = 0.7` across all backends!
+	gComb, err := DifferentiateTarget(cGuard, "safeSincVjpTarget:by:", GradOptions{})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(safeSincVjpTarget:by:): %v", err)
+	}
+	augComb := cGuard.Clone()
+	augComb.Shapes = append(augComb.Shapes, gComb.GradShapeDecl)
+	augComb.Kernels = append(augComb.Kernels, *gComb.VJPKernel)
+	if err := augComb.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG(augComb): %v", err)
+	}
+	wantDN := math.Cos(0.7) / 2.0
+	wantDD := -math.Sin(0.7) / 4.0
+	vjpProbs := []LamProblem{
+		{
+			ID: gComb.VJPKernel.Selector,
+			Tests: []LamTestCase{
+				{In: []any{1.2, 0.0, 1.0}, Out: map[string]any{"dN": 0.0, "dD": 0.0}},
+				{In: []any{0.7, 2.0, 1.0}, Out: map[string]any{"dN": wantDN, "dD": wantDD}},
+			},
+		},
+	}
+	mode := "vm"
+	if HasCCompiler() {
+		mode = "both"
+	}
+	if HasMetalDevice() {
+		mode = "all"
+	}
+	if _, err := VerifyLamCorpus(augComb, vjpProbs, false, mode); err != nil {
+		t.Fatalf("VerifyLamCorpus(%s) on safeSincVjpTarget:vjp:: %v", mode, err)
+	}
+}

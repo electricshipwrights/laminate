@@ -2,6 +2,7 @@ package lam
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -746,6 +747,20 @@ func coerceSymbolicShapeFloatLits(actual, symExpected Shape) Shape {
 }
 
 func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, selfActive bool, paramNames []string, paramShapes []Shape, paramActive []bool, expectedOut *Shape) (*anfFunc, error) {
+	peSelf := selfShape
+	if hasSelf {
+		peSelf = DefaultConcreteShape(selfShape)
+	}
+	peParams := make([]Shape, len(paramShapes))
+	for i := range paramShapes {
+		peParams[i] = DefaultConcreteShape(paramShapes[i])
+	}
+	peRes, err := PartialEvalBody(l.corpus, body, hasSelf, peSelf, paramNames, peParams, PEOptions{HoistInlineConstArrays: false})
+	if err != nil {
+		return nil, err
+	}
+	body = peRes.Body
+
 	fn := &anfFunc{
 		VarShapes: map[string]Shape{},
 		ConstInts: map[string]int{},
@@ -1824,6 +1839,16 @@ func unpackTapeTupleExpr(g *astGen, packed ast.Expr, shapes []Shape) []ast.Expr 
 	return out
 }
 
+func formatADFloatLitExpr(fk Kind, val float64) ast.Expr {
+	if fk == KindFloat64 {
+		return astUnary(astFloat(val), "f64")
+	}
+	if val != 0 && (math.Abs(val) < 1e-28 || math.Abs(val) > 1e35) {
+		return astUnary(astFloat(val), "f32")
+	}
+	return astFloat(val)
+}
+
 // emitPrimalOnly emits straight-line Value Smalltalk AST for an `*anfFunc` without taping.
 func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 	env := make(map[string]ast.Expr, len(fn.Params)+len(fn.Stmts))
@@ -1836,11 +1861,7 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 		case opLitInt:
 			expr = astInt(int(st.IntVal))
 		case opLitFloat:
-			if st.DstShape.Kind == KindFloat64 {
-				expr = astUnary(astFloat(st.FloatVal), "f64")
-			} else {
-				expr = astFloat(st.FloatVal)
-			}
+			expr = formatADFloatLitExpr(st.DstShape.Kind, st.FloatVal)
 		case opLitBool:
 			expr = astBool(st.BoolVal)
 		case opLitZeroCot:
@@ -2013,9 +2034,177 @@ func computeActivity(fn *anfFunc) map[string]bool {
 	return act
 }
 
+type revLiveTree struct {
+	live   bool
+	left   *revLiveTree
+	right  *revLiveTree
+	fields []*revLiveTree
+}
+
+func makeFullRevLiveTree(sh Shape) *revLiveTree {
+	if !shapeHasFloat(sh) || sh.Kind == KindZeroCot {
+		return nil
+	}
+	switch sh.Kind {
+	case KindPair:
+		return &revLiveTree{
+			left:  makeFullRevLiveTree(*sh.Left),
+			right: makeFullRevLiveTree(*sh.Right),
+		}
+	case KindShape:
+		fields := make([]*revLiveTree, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			fields[i] = makeFullRevLiveTree(sl)
+		}
+		return &revLiveTree{fields: fields}
+	default:
+		return &revLiveTree{live: true}
+	}
+}
+
+func revTreeHasLive(t *revLiveTree) bool {
+	if t == nil {
+		return false
+	}
+	if t.live {
+		return true
+	}
+	if revTreeHasLive(t.left) || revTreeHasLive(t.right) {
+		return true
+	}
+	for _, f := range t.fields {
+		if revTreeHasLive(f) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeRevLiveTrees(a, b *revLiveTree) *revLiveTree {
+	if !revTreeHasLive(b) {
+		return a
+	}
+	if !revTreeHasLive(a) {
+		return b
+	}
+	if a.live || b.live {
+		return &revLiveTree{live: true}
+	}
+	if a.left != nil || a.right != nil || b.left != nil || b.right != nil {
+		return &revLiveTree{
+			left:  mergeRevLiveTrees(a.left, b.left),
+			right: mergeRevLiveTrees(a.right, b.right),
+		}
+	}
+	if len(a.fields) > 0 || len(b.fields) > 0 {
+		n := len(a.fields)
+		if len(b.fields) > n {
+			n = len(b.fields)
+		}
+		out := make([]*revLiveTree, n)
+		for i := 0; i < n; i++ {
+			var af, bf *revLiveTree
+			if i < len(a.fields) {
+				af = a.fields[i]
+			}
+			if i < len(b.fields) {
+				bf = b.fields[i]
+			}
+			out[i] = mergeRevLiveTrees(af, bf)
+		}
+		return &revLiveTree{fields: out}
+	}
+	return &revLiveTree{live: true}
+}
+
+// computeEffectiveActivity intersects forward differentiability with backward `0_adj` cotangent reachability
+// so dead tuple/shape fields (`{ a. b }` -> `PairLeft`) and unused active subexpressions save 0 tape slots and emit 0 backward ops.
+func computeEffectiveActivity(fn *anfFunc) map[string]bool {
+	fwd := computeActivity(fn)
+	rev := map[string]*revLiveTree{}
+	if fwd[fn.Result] {
+		rev[fn.Result] = makeFullRevLiveTree(CotShape(fn.OutShape))
+	}
+	markFull := func(v string) {
+		if fwd[v] {
+			rev[v] = mergeRevLiveTrees(rev[v], makeFullRevLiveTree(CotShape(fn.VarShapes[v])))
+		}
+	}
+	for i := len(fn.Stmts) - 1; i >= 0; i-- {
+		st := fn.Stmts[i]
+		dt := rev[st.Dst]
+		if !revTreeHasLive(dt) {
+			continue
+		}
+		switch st.Op {
+		case opPairMake:
+			a, b := st.Args[0], st.Args[1]
+			if dt.live {
+				markFull(a)
+				markFull(b)
+			} else {
+				if fwd[a] {
+					rev[a] = mergeRevLiveTrees(rev[a], dt.left)
+				}
+				if fwd[b] {
+					rev[b] = mergeRevLiveTrees(rev[b], dt.right)
+				}
+			}
+		case opPairLeft:
+			p := st.Args[0]
+			if fwd[p] {
+				rev[p] = mergeRevLiveTrees(rev[p], &revLiveTree{left: dt})
+			}
+		case opPairRight:
+			p := st.Args[0]
+			if fwd[p] {
+				rev[p] = mergeRevLiveTrees(rev[p], &revLiveTree{right: dt})
+			}
+		case opShapeMake:
+			if dt.live {
+				for _, fVar := range st.Args {
+					markFull(fVar)
+				}
+			} else {
+				for idx, fVar := range st.Args {
+					if fwd[fVar] && idx < len(dt.fields) {
+						rev[fVar] = mergeRevLiveTrees(rev[fVar], dt.fields[idx])
+					}
+				}
+			}
+		case opShapeGet:
+			sVar := st.Args[0]
+			if fwd[sVar] {
+				sSh := CotShape(fn.VarShapes[sVar])
+				if sSh.Kind == KindShape && st.SlotIdx < len(sSh.SlotShapes) {
+					fields := make([]*revLiveTree, len(sSh.SlotShapes))
+					fields[st.SlotIdx] = dt
+					rev[sVar] = mergeRevLiveTrees(rev[sVar], &revLiveTree{fields: fields})
+				} else {
+					markFull(sVar)
+				}
+			}
+		default:
+			for _, a := range st.Args {
+				markFull(a)
+			}
+			for _, c := range st.Captures {
+				markFull(c)
+			}
+		}
+	}
+	eff := map[string]bool{}
+	for v := range fwd {
+		if revTreeHasLive(rev[v]) {
+			eff[v] = true
+		}
+	}
+	return eff
+}
+
 // diffANFFunc compiles an `*anfFunc` into its exact forward + tape and reverse cotangent AST emitters.
 func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
-	act := computeActivity(fn)
+	act := computeEffectiveActivity(fn)
 
 	// Pre-plan per-statement AD handlers and collect the exact tape slot shapes!
 	type stmtPlan struct {
@@ -2084,7 +2273,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			switch st.StrOp {
 			case "*":
 				if aAct && bAct {
-					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a], fn.VarShapes[b])
+					if a == b {
+						plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a])
+					} else {
+						plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a], fn.VarShapes[b])
+					}
 				} else if aAct {
 					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[b])
 				} else {
@@ -2377,11 +2570,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			case opLitInt:
 				dstExpr = astInt(int(st.IntVal))
 			case opLitFloat:
-				if st.DstShape.Kind == KindFloat64 {
-					dstExpr = astUnary(astFloat(st.FloatVal), "f64")
-				} else {
-					dstExpr = astFloat(st.FloatVal)
-				}
+				dstExpr = formatADFloatLitExpr(st.DstShape.Kind, st.FloatVal)
 			case opLitBool:
 				dstExpr = astBool(st.BoolVal)
 			case opLitZeroCot:
@@ -2424,8 +2613,12 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					switch st.StrOp {
 					case "*":
 						if act[a] && act[b] {
-							tapeOut[pl.tapeStart] = env[a]
-							tapeOut[pl.tapeStart+1] = env[b]
+							if a == b {
+								tapeOut[pl.tapeStart] = env[a]
+							} else {
+								tapeOut[pl.tapeStart] = env[a]
+								tapeOut[pl.tapeStart+1] = env[b]
+							}
 						} else if act[a] {
 							tapeOut[pl.tapeStart] = env[b]
 						} else {
@@ -2735,10 +2928,19 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			registerShapeWitness(g, ts, tapeExprs[idx], dimWitness)
 		}
 
-		cots := map[string]ast.Expr{}
-		hasCot := map[string]bool{}
-		addCot := func(vName string, delta ast.Expr) {
-			if !act[vName] {
+		cots := map[string]*cotNode{}
+		addCotNodeVar := func(vName string, delta *cotNode) {
+			if !act[vName] || cotNodeIsZero(delta) {
+				return
+			}
+			sh := CotShape(fn.VarShapes[vName])
+			if sh.Kind == KindZeroCot {
+				return
+			}
+			cots[vName] = combineCotNodes(g, sh, cots[vName], delta, dimWitness)
+		}
+		addCotGuarded := func(vName string, delta ast.Expr, guard *cotGuard) {
+			if !act[vName] || delta.Kind == ast.ExprZeroCot {
 				return
 			}
 			sh := CotShape(fn.VarShapes[vName])
@@ -2746,62 +2948,47 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				return
 			}
 			dBound := g.bind("d", delta)
-			if !hasCot[vName] {
-				cots[vName] = dBound
-				hasCot[vName] = true
-				return
-			}
-			cots[vName] = g.bind("d", buildAddCotExpr(g, sh, cots[vName], dBound))
+			addCotNodeVar(vName, &cotNode{hasExpr: true, expr: dBound, guard: guard})
 		}
 
-		if act[fn.Result] && CotShape(fn.OutShape).Kind != KindZeroCot {
-			addCot(fn.Result, dOutExpr)
+		if act[fn.Result] && CotShape(fn.OutShape).Kind != KindZeroCot && dOutExpr.Kind != ast.ExprZeroCot {
+			addCotGuarded(fn.Result, dOutExpr, nil)
 		}
 
-		// Reverse sweep over statements!
+		// Reverse sweep over statements with structural-zero (`0_adj`) elision & guarded `select:else:` arm skipping (§4.3 item 4, §6.1)!
 		for i := len(fn.Stmts) - 1; i >= 0; i-- {
 			st := fn.Stmts[i]
 			pl := plans[i]
 
-			// Note: even if `!hasCot[st.Dst]`, if `st.Dst` has no cotangent, zero gradient flows into its inputs!
-			if !hasCot[st.Dst] {
+			dn := cots[st.Dst]
+			if cotNodeIsZero(dn) {
 				continue
 			}
-			dv := cots[st.Dst]
+			dstCotSh := CotShape(st.DstShape)
 
 			switch st.Op {
 			case opPairMake:
 				a, b := st.Args[0], st.Args[1]
-				dl, dr := g.unpackPair(dv)
-				addCot(a, dl)
-				addCot(b, dr)
+				dl, dr := splitCotPair(g, dn, dstCotSh)
+				addCotNodeVar(a, dl)
+				addCotNodeVar(b, dr)
 
 			case opPairLeft:
 				p := st.Args[0]
 				if act[p] {
-					pSh := fn.VarShapes[p]
-					zR, err := buildZeroExpr(g, CotShape(*pSh.Right), dimWitness)
-					if err != nil {
-						return nil, err
-					}
-					addCot(p, astTuple2(dv, zR))
+					addCotNodeVar(p, &cotNode{left: dn, right: &cotNode{isZero: true}})
 				}
 
 			case opPairRight:
 				p := st.Args[0]
 				if act[p] {
-					pSh := fn.VarShapes[p]
-					zL, err := buildZeroExpr(g, CotShape(*pSh.Left), dimWitness)
-					if err != nil {
-						return nil, err
-					}
-					addCot(p, astTuple2(zL, dv))
+					addCotNodeVar(p, &cotNode{left: &cotNode{isZero: true}, right: dn})
 				}
 
 			case opShapeMake:
 				for idx, fVar := range st.Args {
 					if act[fVar] && shapeHasFloat(fn.VarShapes[fVar]) {
-						addCot(fVar, astUnary(dv, st.DstShape.SlotNames[idx]))
+						addCotNodeVar(fVar, extractCotShapeField(g, dn, dstCotSh, idx))
 					}
 				}
 
@@ -2809,19 +2996,36 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				sVar := st.Args[0]
 				if act[sVar] {
 					sSh := CotShape(fn.VarShapes[sVar])
-					fields := make([]ast.Expr, len(sSh.SlotShapes))
-					for idx, sl := range sSh.SlotShapes {
+					fields := make([]*cotNode, len(sSh.SlotShapes))
+					for idx := range sSh.SlotShapes {
 						if idx == st.SlotIdx {
-							fields[idx] = dv
+							fields[idx] = dn
 						} else {
-							fz, err := buildZeroExpr(g, sl, dimWitness)
-							if err != nil {
-								return nil, err
-							}
-							fields[idx] = fz
+							fields[idx] = &cotNode{isZero: true}
 						}
 					}
-					addCot(sVar, astShapeCtor(sSh, fields))
+					addCotNodeVar(sVar, &cotNode{fields: fields})
+				}
+
+			case opSelect:
+				tVar, fVar := st.Args[1], st.Args[2]
+				condVal := g.bind("sc", tapeExprs[pl.tapeStart])
+				if act[tVar] {
+					tGuard := &cotGuard{expr: condVal, base: condVal.Sym, neg: false}
+					tm, err := maskCotNodeBySelect(g, condVal, true, dn, dstCotSh, tGuard, dimWitness)
+					if err != nil {
+						return nil, err
+					}
+					addCotNodeVar(tVar, tm)
+				}
+				if act[fVar] {
+					notCond := g.bind("nc", astUnary(condVal, "not"))
+					fGuard := &cotGuard{expr: notCond, base: condVal.Sym, neg: true}
+					fm, err := maskCotNodeBySelect(g, condVal, false, dn, dstCotSh, fGuard, dimWitness)
+					if err != nil {
+						return nil, err
+					}
+					addCotNodeVar(fVar, fm)
 				}
 
 			case opUnary:
@@ -2829,30 +3033,47 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				if !act[x] {
 					continue
 				}
+				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
 				switch st.StrOp {
 				case "f32", "f64":
-					addCot(x, buildCastCotExpr(g, dv, CotShape(st.DstShape), CotShape(fn.VarShapes[x])))
+					addCotGuarded(x, buildCastCotExpr(g, dv, dstCotSh, CotShape(fn.VarShapes[x])), stmtGuard)
 				case "negated":
-					addCot(x, astUnary(dv, "negated"))
-				case "sin":
-					xVal := tapeExprs[pl.tapeStart]
-					addCot(x, astBin(dv, "*", astUnary(xVal, "cos")))
-				case "cos":
-					xVal := tapeExprs[pl.tapeStart]
-					addCot(x, astUnary(astBin(dv, "*", astUnary(xVal, "sin")), "negated"))
-				case "exp":
-					yVal := tapeExprs[pl.tapeStart]
-					addCot(x, astBin(dv, "*", yVal))
-				case "sqrt":
-					yVal := tapeExprs[pl.tapeStart]
-					safeDen := astKw(astBin(yVal, ">", astFloat(0.0)), []string{"select:", "else:"}, []ast.Expr{
-						astBin(astFloat(2.0), "*", yVal),
-						astFloat(1.0),
+					addCotGuarded(x, astUnary(dv, "negated"), stmtGuard)
+				default:
+					err := runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+						switch st.StrOp {
+						case "sin":
+							xVal := tapeExprs[pl.tapeStart]
+							emitAdd(x, astBin(dv, "*", astUnary(xVal, "cos")))
+						case "cos":
+							xVal := tapeExprs[pl.tapeStart]
+							emitAdd(x, astUnary(astBin(dv, "*", astUnary(xVal, "sin")), "negated"))
+						case "exp":
+							yVal := tapeExprs[pl.tapeStart]
+							emitAdd(x, astBin(dv, "*", yVal))
+						case "sqrt":
+							yVal := tapeExprs[pl.tapeStart]
+							zLit := formatADFloatLitExpr(dstCotSh.Kind, 0.0)
+							oneLit := formatADFloatLitExpr(dstCotSh.Kind, 1.0)
+							twoLit := formatADFloatLitExpr(dstCotSh.Kind, 2.0)
+							safeDen := astKw(astBin(yVal, ">", zLit), []string{"select:", "else:"}, []ast.Expr{
+								astBin(twoLit, "*", yVal),
+								oneLit,
+							})
+							emitAdd(x, astKw(astBin(yVal, ">", zLit), []string{"select:", "else:"}, []ast.Expr{
+								astBin(dv, "/", safeDen),
+								zLit,
+							}))
+						}
+						return nil
 					})
-					addCot(x, astKw(astBin(yVal, ">", astFloat(0.0)), []string{"select:", "else:"}, []ast.Expr{
-						astBin(dv, "/", safeDen),
-						astFloat(0.0),
-					}))
+					if err != nil {
+						return nil, err
+					}
 				}
 
 			case opBinary:
@@ -2860,264 +3081,269 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				if !IsFloatKind(st.DstShape.Kind) {
 					continue
 				}
+				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
 				switch st.StrOp {
 				case "+":
-					addCot(a, dv)
-					addCot(b, dv)
+					addCotGuarded(a, dv, stmtGuard)
+					addCotGuarded(b, dv, stmtGuard)
 				case "-":
-					addCot(a, dv)
-					addCot(b, astUnary(dv, "negated"))
-				case "*":
-					if act[a] && act[b] {
-						aVal := tapeExprs[pl.tapeStart]
-						bVal := tapeExprs[pl.tapeStart+1]
-						addCot(a, astBin(dv, "*", bVal))
-						addCot(b, astBin(dv, "*", aVal))
-					} else if act[a] {
-						bVal := tapeExprs[pl.tapeStart]
-						addCot(a, astBin(dv, "*", bVal))
-					} else if act[b] {
-						aVal := tapeExprs[pl.tapeStart]
-						addCot(b, astBin(dv, "*", aVal))
-					}
-				case "/":
-					if act[b] {
-						aVal := tapeExprs[pl.tapeStart]
-						bVal := tapeExprs[pl.tapeStart+1]
-						if act[a] {
-							addCot(a, astBin(dv, "/", bVal))
+					addCotGuarded(a, dv, stmtGuard)
+					addCotGuarded(b, astUnary(dv, "negated"), stmtGuard)
+				default:
+					err := runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+						switch st.StrOp {
+						case "*":
+							if act[a] && act[b] {
+								if a == b {
+									aVal := tapeExprs[pl.tapeStart]
+									prod := eg.bind("sqd", astBin(dv, "*", aVal))
+									emitAdd(a, astBin(prod, "+", prod))
+								} else {
+									aVal := tapeExprs[pl.tapeStart]
+									bVal := tapeExprs[pl.tapeStart+1]
+									emitAdd(a, astBin(dv, "*", bVal))
+									emitAdd(b, astBin(dv, "*", aVal))
+								}
+							} else if act[a] {
+								bVal := tapeExprs[pl.tapeStart]
+								emitAdd(a, astBin(dv, "*", bVal))
+							} else if act[b] {
+								aVal := tapeExprs[pl.tapeStart]
+								emitAdd(b, astBin(dv, "*", aVal))
+							}
+						case "/":
+							if act[b] {
+								aVal := tapeExprs[pl.tapeStart]
+								bVal := tapeExprs[pl.tapeStart+1]
+								if act[a] {
+									emitAdd(a, astBin(dv, "/", bVal))
+								}
+								emitAdd(b, astUnary(astBin(astBin(dv, "*", aVal), "/", astBin(bVal, "*", bVal)), "negated"))
+							} else if act[a] {
+								bVal := tapeExprs[pl.tapeStart]
+								emitAdd(a, astBin(dv, "/", bVal))
+							}
 						}
-						addCot(b, astUnary(astBin(astBin(dv, "*", aVal), "/", astBin(bVal, "*", bVal)), "negated"))
-					} else if act[a] {
-						bVal := tapeExprs[pl.tapeStart]
-						addCot(a, astBin(dv, "/", bVal))
-					}
-				}
-
-			case opSelect:
-				tVar, fVar := st.Args[1], st.Args[2]
-				condVal := tapeExprs[pl.tapeStart]
-				cotSh := CotShape(st.DstShape)
-				zCot, err := buildZeroExpr(g, cotSh, dimWitness)
-				if err != nil {
-					return nil, err
-				}
-				zBound := g.bind("zs", zCot)
-				if act[tVar] {
-					addCot(tVar, astCondMux(condVal, dv, zBound, cotSh))
-				}
-				if act[fVar] {
-					addCot(fVar, astCondMux(condVal, zBound, dv, cotSh))
-				}
-
-			case opViewAt:
-				arrVar, idxVar := st.Args[0], st.Args[1]
-				if !act[arrVar] {
-					continue
-				}
-				arrSh := fn.VarShapes[arrVar]
-				var idxExpr ast.Expr
-				if cIdx, isConst := fn.ConstInts[idxVar]; isConst {
-					idxExpr = astInt(cIdx)
-				} else {
-					idxExpr = tapeExprs[pl.tapeStart]
-				}
-				indices, err := buildIndicesExpr(g, arrSh, dimWitness)
-				if err != nil {
-					return nil, err
-				}
-				elCotSh := CotShape(*arrSh.Elem)
-				zEl, err := buildZeroExpr(g, elCotSh, dimWitness)
-				if err != nil {
-					return nil, err
-				}
-				zElBound := g.bind("za", zEl)
-				pi := g.freshParam("i")
-				oneHot := astKw(indices, []string{"collect:"}, []ast.Expr{
-					astBlock([]string{pi}, ast.Body{
-						Result: astCondMux(astBin(astIdent(pi), "=", idxExpr), dv, zElBound, elCotSh),
-					}),
-				})
-				addCot(arrVar, oneHot)
-
-			case opViewRotate:
-				arrVar, kVar := st.Args[0], st.Args[1]
-				if !act[arrVar] {
-					continue
-				}
-				var negK ast.Expr
-				if ck, isConst := fn.ConstInts[kVar]; isConst {
-					negK = astInt(-ck)
-				} else {
-					negK = astUnary(tapeExprs[pl.tapeStart], "negated")
-				}
-				addCot(arrVar, astKw(dv, []string{"rotate:"}, []ast.Expr{negK}))
-
-			case opViewSlice:
-				arrVar := st.Args[0]
-				if !act[arrVar] {
-					continue
-				}
-				arrSh := fn.VarShapes[arrVar]
-				indices, err := buildIndicesExpr(g, arrSh, dimWitness)
-				if err != nil {
-					return nil, err
-				}
-				var nExpr ast.Expr
-				if arrSh.ArrayLen > 0 {
-					nExpr = astInt(arrSh.ArrayLen)
-				} else {
-					nExpr = astUnary(indices, "length")
-				}
-				elCotSh := CotShape(*arrSh.Elem)
-				zEl, err := buildZeroExpr(g, elCotSh, dimWitness)
-				if err != nil {
-					return nil, err
-				}
-				zElBound := g.bind("zsl", zEl)
-				pi := g.freshParam("i")
-				inRange := astBin(
-					astBin(astIdent(pi), ">=", astInt(st.Start)),
-					"&",
-					astBin(astIdent(pi), "<", astBin(nExpr, "-", astInt(st.DropLast))),
-				)
-				// Use lazy `ifTrue:ifFalse:` so `dv at: (i - Start)` is NEVER evaluated out of bounds!
-				padded := astKw(indices, []string{"collect:"}, []ast.Expr{
-					astBlock([]string{pi}, ast.Body{
-						Result: astKw(inRange, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
-							astBlock(nil, ast.Body{Result: astKw(dv, []string{"at:"}, []ast.Expr{astBin(astIdent(pi), "-", astInt(st.Start))})}),
-							astBlock(nil, ast.Body{Result: zElBound}),
-						}),
-					}),
-				})
-				addCot(arrVar, padded)
-
-			case opViewShift3D:
-				arrVar := st.Args[0]
-				if !act[arrVar] {
-					continue
-				}
-				dimsExpr := tapeExprs[pl.tapeStart]
-				deltaExpr := tapeExprs[pl.tapeStart+1]
-				dx, rest := g.unpackPair(deltaExpr)
-				dy, dz := g.unpackPair(rest)
-				negDelta := ast.Expr{Kind: ast.ExprTuple, Tuple: []ast.Expr{
-					astUnary(dx, "negated"),
-					astUnary(dy, "negated"),
-					astUnary(dz, "negated"),
-				}}
-				addCot(arrVar, astKw(dv, []string{"shift3d:", "by:"}, []ast.Expr{dimsExpr, negDelta}))
-
-			case opBranch:
-				if len(st.Captures) == 0 {
-					continue
-				}
-				condExpr := tapeExprs[pl.tapeStart]
-				tTapePacked, fTapePacked := g.unpackPair(tapeExprs[pl.tapeStart+1])
-
-				var activeCapIdx []int
-				var activeCapCotShapes []Shape
-				for ci, cVar := range st.Captures {
-					if act[cVar] && CotShape(fn.VarShapes[cVar]).Kind != KindZeroCot {
-						activeCapIdx = append(activeCapIdx, ci)
-						activeCapCotShapes = append(activeCapCotShapes, CotShape(fn.VarShapes[cVar]))
-					}
-				}
-				if len(activeCapIdx) == 0 {
-					continue
-				}
-
-				tg := g.subGen()
-				tTapes := unpackTapeTupleExpr(tg, tTapePacked, pl.subAD1.TapeShapes)
-				tGrads, err := pl.subAD1.emitBwd(tg, tTapes, dv, dimWitness)
-				if err != nil {
-					return nil, err
-				}
-				tActive := make([]ast.Expr, len(activeCapIdx))
-				for k, ci := range activeCapIdx {
-					tActive[k] = tGrads[ci]
-				}
-
-				fg := g.subGen()
-				fTapes := unpackTapeTupleExpr(fg, fTapePacked, pl.subAD2.TapeShapes)
-				fGrads, err := pl.subAD2.emitBwd(fg, fTapes, dv, dimWitness)
-				if err != nil {
-					return nil, err
-				}
-				fActive := make([]ast.Expr, len(activeCapIdx))
-				for k, ci := range activeCapIdx {
-					fActive[k] = fGrads[ci]
-				}
-
-				brCot := g.bind("brc", astKw(condExpr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
-					astBlock(nil, tg.finish(packTapeTupleExpr(tActive))),
-					astBlock(nil, fg.finish(packTapeTupleExpr(fActive))),
-				}))
-				unpacked := unpackTapeTupleExpr(g, brCot, activeCapCotShapes)
-				for k, ci := range activeCapIdx {
-					addCot(st.Captures[ci], unpacked[k])
-				}
-
-			case opMap:
-				arrVar := st.Args[0]
-				if err := emitMapOrZipBwd(g, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, addCot, false); err != nil {
-					return nil, err
-				}
-				_ = arrVar
-
-			case opZip:
-				if err := emitMapOrZipBwd(g, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, addCot, true); err != nil {
-					return nil, err
-				}
-
-			case opReduce:
-				switch pl.redKind {
-				case 1: // Additive parallel reduction: `dInit += dv`, per-element `Delta_vjp(elem, caps, dv)`!
-					arrVar, initVar := st.Args[0], st.Args[1]
-					addCot(initVar, dv)
-					fakeMapStmt := anfStmt{
-						Dst:      st.Dst,
-						DstShape: ArrayShape(fn.VarShapes[arrVar].ArrayLen, st.DstShape),
-						Op:       opMap,
-						Args:     []string{arrVar},
-						Captures: st.Captures,
-					}
-					if fn.VarShapes[arrVar].ArrayLen == 0 {
-						fakeMapStmt.DstShape = SymbolicArrayShape(fn.VarShapes[arrVar].DimSym, st.DstShape)
-					}
-					// Broadcast `dv` across `N` elements to reuse `emitMapOrZipBwd`!
-					indices, err := buildIndicesExpr(g, fn.VarShapes[arrVar], dimWitness)
+						return nil
+					})
 					if err != nil {
 						return nil, err
 					}
-					pi := g.freshParam("bi")
-					dvArr := g.bind("dva", astKw(indices, []string{"collect:"}, []ast.Expr{
-						astBlock([]string{pi}, ast.Body{Result: dv}),
-					}))
-					if err := emitMapOrZipBwd(g, fn, fakeMapStmt, pl.addAD, tapeExprs, pl.tapeStart, dvArr, dimWitness, act, addCot, false); err != nil {
-						return nil, err
-					}
-
-				case 2: // Selection parallel reduction
-					tSlice := tapeExprs[pl.tapeStart : pl.tapeStart+pl.tapeCount]
-					dArr, dInit, dCaps, err := pl.selPlan.emitBwd(g, tSlice, dv, dimWitness)
-					if err != nil {
-						return nil, err
-					}
-					addCot(st.Args[0], dArr)
-					addCot(st.Args[1], dInit)
-					for ci, cVar := range st.Captures {
-						addCot(cVar, dCaps[ci])
-					}
-
-				default: // General sequential fold via reverse `scan:into:`
-					if err := emitScanOrGeneralReduceBwd(g, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, addCot, true); err != nil {
-						return nil, err
-					}
 				}
 
-			case opScan:
-				if err := emitScanOrGeneralReduceBwd(g, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, addCot, false); err != nil {
+			default:
+				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
+				err = runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+					switch st.Op {
+					case opViewAt:
+						arrVar, idxVar := st.Args[0], st.Args[1]
+						if !act[arrVar] {
+							return nil
+						}
+						arrSh := fn.VarShapes[arrVar]
+						var idxExpr ast.Expr
+						if cIdx, isConst := fn.ConstInts[idxVar]; isConst {
+							idxExpr = astInt(cIdx)
+						} else {
+							idxExpr = tapeExprs[pl.tapeStart]
+						}
+						indices, err := buildIndicesExpr(eg, arrSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						elCotSh := CotShape(*arrSh.Elem)
+						zEl, err := buildZeroExpr(eg, elCotSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						zElBound := eg.bind("za", zEl)
+						pi := eg.freshParam("i")
+						oneHot := astKw(indices, []string{"collect:"}, []ast.Expr{
+							astBlock([]string{pi}, ast.Body{
+								Result: astCondMux(astBin(astIdent(pi), "=", idxExpr), dv, zElBound, elCotSh),
+							}),
+						})
+						emitAdd(arrVar, oneHot)
+
+					case opViewRotate:
+						arrVar, kVar := st.Args[0], st.Args[1]
+						if !act[arrVar] {
+							return nil
+						}
+						var negK ast.Expr
+						if ck, isConst := fn.ConstInts[kVar]; isConst {
+							negK = astInt(-ck)
+						} else {
+							negK = astUnary(tapeExprs[pl.tapeStart], "negated")
+						}
+						emitAdd(arrVar, astKw(dv, []string{"rotate:"}, []ast.Expr{negK}))
+
+					case opViewSlice:
+						arrVar := st.Args[0]
+						if !act[arrVar] {
+							return nil
+						}
+						arrSh := fn.VarShapes[arrVar]
+						indices, err := buildIndicesExpr(eg, arrSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						var nExpr ast.Expr
+						if arrSh.ArrayLen > 0 {
+							nExpr = astInt(arrSh.ArrayLen)
+						} else {
+							nExpr = astUnary(indices, "length")
+						}
+						elCotSh := CotShape(*arrSh.Elem)
+						zEl, err := buildZeroExpr(eg, elCotSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						zElBound := eg.bind("zsl", zEl)
+						pi := eg.freshParam("i")
+						inRange := astBin(
+							astBin(astIdent(pi), ">=", astInt(st.Start)),
+							"&",
+							astBin(astIdent(pi), "<", astBin(nExpr, "-", astInt(st.DropLast))),
+						)
+						padded := astKw(indices, []string{"collect:"}, []ast.Expr{
+							astBlock([]string{pi}, ast.Body{
+								Result: astKw(inRange, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+									astBlock(nil, ast.Body{Result: astKw(dv, []string{"at:"}, []ast.Expr{astBin(astIdent(pi), "-", astInt(st.Start))})}),
+									astBlock(nil, ast.Body{Result: zElBound}),
+								}),
+							}),
+						})
+						emitAdd(arrVar, padded)
+
+					case opViewShift3D:
+						arrVar := st.Args[0]
+						if !act[arrVar] {
+							return nil
+						}
+						dimsExpr := tapeExprs[pl.tapeStart]
+						deltaExpr := tapeExprs[pl.tapeStart+1]
+						dx, rest := eg.unpackPair(deltaExpr)
+						dy, dz := eg.unpackPair(rest)
+						negDelta := ast.Expr{Kind: ast.ExprTuple, Tuple: []ast.Expr{
+							astUnary(dx, "negated"),
+							astUnary(dy, "negated"),
+							astUnary(dz, "negated"),
+						}}
+						emitAdd(arrVar, astKw(dv, []string{"shift3d:", "by:"}, []ast.Expr{dimsExpr, negDelta}))
+
+					case opBranch:
+						if len(st.Captures) == 0 {
+							return nil
+						}
+						condExpr := tapeExprs[pl.tapeStart]
+						tTapePacked, fTapePacked := eg.unpackPair(tapeExprs[pl.tapeStart+1])
+
+						var activeCapIdx []int
+						var activeCapCotShapes []Shape
+						for ci, cVar := range st.Captures {
+							if act[cVar] && CotShape(fn.VarShapes[cVar]).Kind != KindZeroCot {
+								activeCapIdx = append(activeCapIdx, ci)
+								activeCapCotShapes = append(activeCapCotShapes, CotShape(fn.VarShapes[cVar]))
+							}
+						}
+						if len(activeCapIdx) == 0 {
+							return nil
+						}
+
+						tg := eg.subGen()
+						tTapes := unpackTapeTupleExpr(tg, tTapePacked, pl.subAD1.TapeShapes)
+						tGrads, err := pl.subAD1.emitBwd(tg, tTapes, dv, dimWitness)
+						if err != nil {
+							return err
+						}
+						tActive := make([]ast.Expr, len(activeCapIdx))
+						for k, ci := range activeCapIdx {
+							tActive[k] = tGrads[ci]
+						}
+
+						fg := eg.subGen()
+						fTapes := unpackTapeTupleExpr(fg, fTapePacked, pl.subAD2.TapeShapes)
+						fGrads, err := pl.subAD2.emitBwd(fg, fTapes, dv, dimWitness)
+						if err != nil {
+							return err
+						}
+						fActive := make([]ast.Expr, len(activeCapIdx))
+						for k, ci := range activeCapIdx {
+							fActive[k] = fGrads[ci]
+						}
+
+						brCot := eg.bind("brc", astKw(condExpr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+							astBlock(nil, tg.finish(packTapeTupleExpr(tActive))),
+							astBlock(nil, fg.finish(packTapeTupleExpr(fActive))),
+						}))
+						unpacked := unpackTapeTupleExpr(eg, brCot, activeCapCotShapes)
+						for k, ci := range activeCapIdx {
+							emitAdd(st.Captures[ci], unpacked[k])
+						}
+
+					case opMap:
+						return emitMapOrZipBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, false)
+
+					case opZip:
+						return emitMapOrZipBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, true)
+
+					case opReduce:
+						switch pl.redKind {
+						case 1:
+							arrVar, initVar := st.Args[0], st.Args[1]
+							emitAdd(initVar, dv)
+							fakeMapStmt := anfStmt{
+								Dst:      st.Dst,
+								DstShape: ArrayShape(fn.VarShapes[arrVar].ArrayLen, st.DstShape),
+								Op:       opMap,
+								Args:     []string{arrVar},
+								Captures: st.Captures,
+							}
+							if fn.VarShapes[arrVar].ArrayLen == 0 {
+								fakeMapStmt.DstShape = SymbolicArrayShape(fn.VarShapes[arrVar].DimSym, st.DstShape)
+							}
+							indices, err := buildIndicesExpr(eg, fn.VarShapes[arrVar], dimWitness)
+							if err != nil {
+								return err
+							}
+							pi := eg.freshParam("bi")
+							dvArr := eg.bind("dva", astKw(indices, []string{"collect:"}, []ast.Expr{
+								astBlock([]string{pi}, ast.Body{Result: dv}),
+							}))
+							return emitMapOrZipBwd(eg, fn, fakeMapStmt, pl.addAD, tapeExprs, pl.tapeStart, dvArr, dimWitness, act, emitAdd, false)
+
+						case 2:
+							tSlice := tapeExprs[pl.tapeStart : pl.tapeStart+pl.tapeCount]
+							dArr, dInit, dCaps, err := pl.selPlan.emitBwd(eg, tSlice, dv, dimWitness)
+							if err != nil {
+								return err
+							}
+							emitAdd(st.Args[0], dArr)
+							emitAdd(st.Args[1], dInit)
+							for ci, cVar := range st.Captures {
+								emitAdd(cVar, dCaps[ci])
+							}
+							return nil
+
+						default:
+							return emitScanOrGeneralReduceBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, true)
+						}
+
+					case opScan:
+						return emitScanOrGeneralReduceBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, false)
+					}
+					return nil
+				})
+				if err != nil {
 					return nil, err
 				}
 			}
@@ -3131,8 +3357,13 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				out[pi] = astZeroCot()
 				continue
 			}
-			if hasCot[p.Name] {
-				out[pi] = cots[p.Name]
+			pn := cots[p.Name]
+			if !cotNodeIsZero(pn) {
+				pe, err := materializeCotNode(g, pn, cotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				out[pi] = pe
 			} else {
 				z, err := buildZeroExpr(g, cotSh, dimWitness)
 				if err != nil {
@@ -3145,6 +3376,348 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 	}
 
 	return ad, nil
+}
+
+type cotGuard struct {
+	expr ast.Expr
+	base string
+	neg  bool
+}
+
+type cotNode struct {
+	isZero  bool
+	left    *cotNode
+	right   *cotNode
+	fields  []*cotNode
+	hasExpr bool
+	expr    ast.Expr
+	guard   *cotGuard
+}
+
+func cotNodeIsZero(n *cotNode) bool {
+	if n == nil || n.isZero {
+		return true
+	}
+	if n.left != nil || n.right != nil {
+		return cotNodeIsZero(n.left) && cotNodeIsZero(n.right)
+	}
+	if len(n.fields) > 0 {
+		for _, f := range n.fields {
+			if !cotNodeIsZero(f) {
+				return false
+			}
+		}
+		return true
+	}
+	return !n.hasExpr
+}
+
+func orCotGuards(g *astGen, g1, g2 *cotGuard) *cotGuard {
+	if g1 == nil || g2 == nil {
+		return nil
+	}
+	if g1.base != "" && g1.base == g2.base {
+		if g1.neg == g2.neg {
+			return g1
+		}
+		// Complementary guards `c | (c not)` cover all execution paths -> unconditional!
+		return nil
+	}
+	if g1.expr.Kind == ast.ExprIdent && g2.expr.Kind == ast.ExprIdent && g1.expr.Sym == g2.expr.Sym {
+		return g1
+	}
+	orVar := g.bind("gd", astBin(g1.expr, "|", g2.expr))
+	return &cotGuard{expr: orVar, base: orVar.Sym}
+}
+
+func andCotGuards(g *astGen, gOuter, gInner *cotGuard) (*cotGuard, bool) {
+	if gOuter == nil {
+		return gInner, true
+	}
+	if gInner == nil {
+		return gOuter, true
+	}
+	if gOuter.base != "" && gOuter.base == gInner.base {
+		if gOuter.neg == gInner.neg {
+			return gOuter, true
+		}
+		// Contradictory guards `c & (c not)` -> structurally unreachable (`0_adj`)!
+		return nil, false
+	}
+	if gOuter.expr.Kind == ast.ExprIdent && gInner.expr.Kind == ast.ExprIdent && gOuter.expr.Sym == gInner.expr.Sym {
+		return gOuter, true
+	}
+	andVar := g.bind("gd", astBin(gOuter.expr, "&", gInner.expr))
+	return &cotGuard{expr: andVar, base: andVar.Sym}, true
+}
+
+func cotNodeEffectiveGuard(g *astGen, n *cotNode) (*cotGuard, bool) {
+	if cotNodeIsZero(n) {
+		return nil, true
+	}
+	if n.left != nil || n.right != nil {
+		gl, zl := cotNodeEffectiveGuard(g, n.left)
+		gr, zr := cotNodeEffectiveGuard(g, n.right)
+		if zl {
+			return gr, zr
+		}
+		if zr {
+			return gl, zl
+		}
+		return orCotGuards(g, gl, gr), false
+	}
+	if len(n.fields) > 0 {
+		var acc *cotGuard
+		hasLive := false
+		for _, f := range n.fields {
+			gf, zf := cotNodeEffectiveGuard(g, f)
+			if zf {
+				continue
+			}
+			if !hasLive {
+				acc = gf
+				hasLive = true
+			} else {
+				acc = orCotGuards(g, acc, gf)
+			}
+		}
+		return acc, !hasLive
+	}
+	return n.guard, false
+}
+
+func splitCotPair(g *astGen, n *cotNode, sh Shape) (*cotNode, *cotNode) {
+	if cotNodeIsZero(n) {
+		return &cotNode{isZero: true}, &cotNode{isZero: true}
+	}
+	if n.left != nil && n.right != nil {
+		return n.left, n.right
+	}
+	dl, dr := g.unpackPair(n.expr)
+	_ = sh
+	return &cotNode{hasExpr: true, expr: dl, guard: n.guard}, &cotNode{hasExpr: true, expr: dr, guard: n.guard}
+}
+
+func extractCotShapeField(g *astGen, n *cotNode, sh Shape, idx int) *cotNode {
+	if cotNodeIsZero(n) || idx < 0 || idx >= len(sh.SlotShapes) || !shapeHasFloat(sh.SlotShapes[idx]) {
+		return &cotNode{isZero: true}
+	}
+	if len(n.fields) == len(sh.SlotShapes) {
+		return n.fields[idx]
+	}
+	fldExpr := g.bind("ds", astUnary(n.expr, sh.SlotNames[idx]))
+	return &cotNode{hasExpr: true, expr: fldExpr, guard: n.guard}
+}
+
+func materializeCotNode(g *astGen, n *cotNode, sh Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
+	if !shapeHasFloat(sh) || sh.Kind == KindZeroCot {
+		return buildZeroExpr(g, sh, dimWitness)
+	}
+	if cotNodeIsZero(n) {
+		z, err := buildZeroExpr(g, sh, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		return g.bind("zc", z), nil
+	}
+	if n.hasExpr {
+		return n.expr, nil
+	}
+	switch sh.Kind {
+	case KindPair:
+		le, err := materializeCotNode(g, n.left, *sh.Left, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		re, err := materializeCotNode(g, n.right, *sh.Right, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		return g.bind("pc", astTuple2(le, re)), nil
+	case KindShape:
+		fields := make([]ast.Expr, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			if !shapeHasFloat(sl) {
+				fz, err := buildZeroExpr(g, sl, dimWitness)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				fields[i] = fz
+				continue
+			}
+			var fn *cotNode
+			if i < len(n.fields) {
+				fn = n.fields[i]
+			}
+			fe, err := materializeCotNode(g, fn, sl, dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			fields[i] = fe
+		}
+		return g.bind("sc", astShapeCtor(sh, fields)), nil
+	}
+	z, err := buildZeroExpr(g, sh, dimWitness)
+	if err != nil {
+		return ast.Expr{}, err
+	}
+	return g.bind("zc", z), nil
+}
+
+func combineCotNodes(g *astGen, sh Shape, prev, delta *cotNode, dimWitness map[string]ast.Expr) *cotNode {
+	if cotNodeIsZero(delta) {
+		return prev
+	}
+	if cotNodeIsZero(prev) {
+		return delta
+	}
+	if sh.Kind == KindPair && (prev.left != nil || delta.left != nil) {
+		pl, pr := splitCotPair(g, prev, sh)
+		dl, dr := splitCotPair(g, delta, sh)
+		return &cotNode{
+			left:  combineCotNodes(g, *sh.Left, pl, dl, dimWitness),
+			right: combineCotNodes(g, *sh.Right, pr, dr, dimWitness),
+		}
+	}
+	if sh.Kind == KindShape && (len(prev.fields) > 0 || len(delta.fields) > 0) {
+		fields := make([]*cotNode, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			if !shapeHasFloat(sl) {
+				fields[i] = &cotNode{isZero: true}
+				continue
+			}
+			pf := extractCotShapeField(g, prev, sh, i)
+			df := extractCotShapeField(g, delta, sh, i)
+			fields[i] = combineCotNodes(g, sl, pf, df, dimWitness)
+		}
+		return &cotNode{fields: fields}
+	}
+	e1, err1 := materializeCotNode(g, prev, sh, dimWitness)
+	e2, err2 := materializeCotNode(g, delta, sh, dimWitness)
+	if err1 != nil || err2 != nil {
+		return prev
+	}
+	sumExpr := g.bind("d", buildAddCotExpr(g, sh, e1, e2))
+	g1, _ := cotNodeEffectiveGuard(g, prev)
+	g2, _ := cotNodeEffectiveGuard(g, delta)
+	return &cotNode{hasExpr: true, expr: sumExpr, guard: orCotGuards(g, g1, g2)}
+}
+
+func maskCotNodeBySelect(
+	g *astGen,
+	condExpr ast.Expr,
+	takeTrue bool,
+	n *cotNode,
+	sh Shape,
+	branchGuard *cotGuard,
+	dimWitness map[string]ast.Expr,
+) (*cotNode, error) {
+	if cotNodeIsZero(n) || !shapeHasFloat(sh) || sh.Kind == KindZeroCot {
+		return &cotNode{isZero: true}, nil
+	}
+	if sh.Kind == KindPair && n.left != nil && n.right != nil {
+		lm, err := maskCotNodeBySelect(g, condExpr, takeTrue, n.left, *sh.Left, branchGuard, dimWitness)
+		if err != nil {
+			return nil, err
+		}
+		rm, err := maskCotNodeBySelect(g, condExpr, takeTrue, n.right, *sh.Right, branchGuard, dimWitness)
+		if err != nil {
+			return nil, err
+		}
+		return &cotNode{left: lm, right: rm}, nil
+	}
+	if sh.Kind == KindShape && len(n.fields) == len(sh.SlotShapes) {
+		fields := make([]*cotNode, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			if !shapeHasFloat(sl) || cotNodeIsZero(n.fields[i]) {
+				fields[i] = &cotNode{isZero: true}
+				continue
+			}
+			fm, err := maskCotNodeBySelect(g, condExpr, takeTrue, n.fields[i], sl, branchGuard, dimWitness)
+			if err != nil {
+				return nil, err
+			}
+			fields[i] = fm
+		}
+		return &cotNode{fields: fields}, nil
+	}
+	inGuard, _ := cotNodeEffectiveGuard(g, n)
+	mergedGuard, satisfiable := andCotGuards(g, inGuard, branchGuard)
+	if !satisfiable {
+		return &cotNode{isZero: true}, nil
+	}
+	valExpr, err := materializeCotNode(g, n, sh, dimWitness)
+	if err != nil {
+		return nil, err
+	}
+	zCot, err := buildZeroExpr(g, sh, dimWitness)
+	if err != nil {
+		return nil, err
+	}
+	zBound := g.bind("zs", zCot)
+	var mux ast.Expr
+	if takeTrue {
+		mux = astCondMux(condExpr, valExpr, zBound, sh)
+	} else {
+		mux = astCondMux(condExpr, zBound, valExpr, sh)
+	}
+	return &cotNode{hasExpr: true, expr: g.bind("ds", mux), guard: mergedGuard}, nil
+}
+
+func runGuardedStmtBwd(
+	g *astGen,
+	stmtGuard *cotGuard,
+	dimWitness map[string]ast.Expr,
+	fn *anfFunc,
+	act map[string]bool,
+	addCotGuarded func(string, ast.Expr, *cotGuard),
+	bodyFn func(eg *astGen, emitAdd func(string, ast.Expr)) error,
+) error {
+	if stmtGuard == nil {
+		return bodyFn(g, func(vn string, d ast.Expr) {
+			addCotGuarded(vn, d, nil)
+		})
+	}
+	tg := g.subGen()
+	var targets []string
+	var targetShapes []Shape
+	var deltas []ast.Expr
+	err := bodyFn(tg, func(vn string, d ast.Expr) {
+		if !act[vn] || d.Kind == ast.ExprZeroCot {
+			return
+		}
+		sh := CotShape(fn.VarShapes[vn])
+		if sh.Kind == KindZeroCot {
+			return
+		}
+		targets = append(targets, vn)
+		targetShapes = append(targetShapes, sh)
+		deltas = append(deltas, tg.bind("gd", d))
+	})
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	fg := g.subGen()
+	zeros := make([]ast.Expr, len(targets))
+	for i, sh := range targetShapes {
+		z, err := buildZeroExpr(fg, sh, dimWitness)
+		if err != nil {
+			return err
+		}
+		zeros[i] = fg.bind("gz", z)
+	}
+	gated := g.bind("gs", astKw(stmtGuard.expr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+		astBlock(nil, tg.finish(packTapeTupleExpr(deltas))),
+		astBlock(nil, fg.finish(packTapeTupleExpr(zeros))),
+	}))
+	unpacked := unpackTapeTupleExpr(g, gated, targetShapes)
+	for i, vn := range targets {
+		addCotGuarded(vn, unpacked[i], stmtGuard)
+	}
+	return nil
 }
 
 func emitMapOrZipBwd(

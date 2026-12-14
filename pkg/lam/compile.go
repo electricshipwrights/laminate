@@ -346,10 +346,14 @@ const (
 
 type compiler struct {
 	target            Target
+	fnName            string
 	corpus            *ast.Corpus
 	shapes            map[string]ast.ShapeDecl
 	consts            map[string]ast.ConstDecl
+	knownConsts       map[string]Value
 	constCache        map[string]SymVal
+	fileConstDecls    []string
+	nextTableID       int
 	constLines        []string
 	nextConstID       int
 	inConst           bool
@@ -359,6 +363,7 @@ type compiler struct {
 	nextID            int
 	depth             int
 	usesDF64          bool
+	hasHoistedDF64    bool
 	metalScratchWords int
 	heapScopes        [][]string
 	nextPolyID        int
@@ -1612,6 +1617,14 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 	if sv, ok := c.constCache[name]; ok {
 		return sv, nil
 	}
+	if kv, ok := c.knownConsts[name]; ok && kv.Kind == KindArray {
+		sv, err := c.hoistKnownConstArray(kv)
+		if err != nil {
+			return SymVal{}, err
+		}
+		c.constCache[name] = sv
+		return sv, nil
+	}
 	cd, ok := c.consts[name]
 	if !ok {
 		return SymVal{}, fmt.Errorf("compile: unknown constant %q", name)
@@ -1649,6 +1662,213 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 	}
 	savedHeap[0] = append(savedHeap[0], c.heapScopes[0]...)
 	return sv, nil
+}
+
+func countHoistedLeafCols(s Shape) int {
+	switch s.Kind {
+	case KindZeroCot:
+		return 0
+	case KindInt, KindBool, KindFloat, KindFloatLit, KindFloat64:
+		return 1
+	case KindPair:
+		return countHoistedLeafCols(*s.Left) + countHoistedLeafCols(*s.Right)
+	case KindShape:
+		sum := 0
+		for _, sl := range s.SlotShapes {
+			sum += countHoistedLeafCols(sl)
+		}
+		return sum
+	case KindArray:
+		return countHoistedLeafCols(*s.Elem)
+	}
+	return 0
+}
+
+func collectHoistedColKinds(s Shape, out *[]Kind) {
+	switch s.Kind {
+	case KindInt, KindBool, KindFloat, KindFloat64:
+		*out = append(*out, s.Kind)
+	case KindFloatLit:
+		*out = append(*out, KindFloat)
+	case KindPair:
+		collectHoistedColKinds(*s.Left, out)
+		collectHoistedColKinds(*s.Right, out)
+	case KindShape:
+		for _, sl := range s.SlotShapes {
+			collectHoistedColKinds(sl, out)
+		}
+	case KindArray:
+		collectHoistedColKinds(*s.Elem, out)
+	}
+}
+
+func (c *compiler) formatHoistedScalarLit(v Value, k Kind) string {
+	switch k {
+	case KindInt:
+		if v.I32 == math.MinInt32 {
+			return "(-2147483647 - 1)"
+		}
+		return strconv.FormatInt(int64(v.I32), 10)
+	case KindBool:
+		if v.Bool {
+			return "true"
+		}
+		return "false"
+	case KindFloat64:
+		if c.target == TargetC {
+			return fmtF64Literal(v.AsF64())
+		}
+		c.usesDF64 = true
+		c.hasHoistedDF64 = true
+		hi, lo := SplitF64ToDF64(v.AsF64())
+		return fmt.Sprintf("{ %s, %s }", fmtF32Literal(hi), fmtF32Literal(lo))
+	default:
+		if c.target == TargetC {
+			return fmtF64Literal(v.AsF64())
+		}
+		return fmtF32Literal(float32(v.AsF64()))
+	}
+}
+
+func (c *compiler) hoistedColDeclType(k Kind) string {
+	qual := "static const"
+	if c.target == TargetMetal {
+		qual = "constant"
+	}
+	switch k {
+	case KindInt:
+		return qual + " int"
+	case KindBool:
+		return qual + " bool"
+	case KindFloat64:
+		if c.target == TargetC {
+			return qual + " double"
+		}
+		return qual + " df64"
+	default:
+		if c.target == TargetC {
+			return qual + " double"
+		}
+		return qual + " float"
+	}
+}
+
+// hoistKnownConstArray hoists a compile-time `Known` array constant into file-scope Metal `constant`
+// address space (`static const` in C99 and `c-emu`) with zero per-thread stack RAM or initialization loops (§4.3 item 3).
+func (c *compiler) hoistKnownConstArray(kv Value) (SymVal, error) {
+	arrSh := DefaultConcreteShape(kv.Shape)
+	elemSh := *arrSh.Elem
+	n := len(kv.Elems)
+
+	var colKinds []Kind
+	collectHoistedColKinds(elemSh, &colKinds)
+	numCols := len(colKinds)
+	colLits := make([][]string, numCols)
+
+	var appendElem func(val Value, s Shape, colIdx *int)
+	appendElem = func(val Value, s Shape, colIdx *int) {
+		switch s.Kind {
+		case KindZeroCot:
+			return
+		case KindInt, KindBool, KindFloat, KindFloatLit, KindFloat64:
+			ci := *colIdx
+			colLits[ci] = append(colLits[ci], c.formatHoistedScalarLit(val, colKinds[ci]))
+			*colIdx++
+		case KindPair:
+			appendElem(*val.Left, *s.Left, colIdx)
+			appendElem(*val.Right, *s.Right, colIdx)
+		case KindShape:
+			for i, sl := range s.SlotShapes {
+				appendElem(val.Fields[i], sl, colIdx)
+			}
+		case KindArray:
+			startCol := *colIdx
+			subCols := countHoistedLeafCols(*s.Elem)
+			for j := 0; j < len(val.Elems); j++ {
+				ci := startCol
+				appendElem(val.Elems[j], *s.Elem, &ci)
+			}
+			*colIdx = startCol + subCols
+		}
+	}
+
+	for row := 0; row < n; row++ {
+		ci := 0
+		appendElem(kv.Elems[row], elemSh, &ci)
+	}
+
+	c.nextTableID++
+	tblID := c.nextTableID
+	fnTag := c.fnName
+	if fnTag == "" {
+		fnTag = "lam_kernel"
+	}
+	tblSyms := make([]string, numCols)
+	for ci := 0; ci < numCols; ci++ {
+		sym := fmt.Sprintf("lam_ktbl_%s_%d_c%d", fnTag, tblID, ci)
+		tblSyms[ci] = sym
+		decl := fmt.Sprintf("%s %s[%d] = { %s };",
+			c.hoistedColDeclType(colKinds[ci]), sym, len(colLits[ci]), strings.Join(colLits[ci], ", "))
+		c.fileConstDecls = append(c.fileConstDecls, decl)
+	}
+
+	var readHoisted func(cc *compiler, s Shape, idxExpr string, colIdx *int) SymVal
+	readHoisted = func(cc *compiler, s Shape, idxExpr string, colIdx *int) SymVal {
+		switch s.Kind {
+		case KindZeroCot:
+			return SymVal{Kind: KindZeroCot, Shape: s}
+		case KindInt, KindBool, KindFloat, KindFloat64:
+			ci := *colIdx
+			*colIdx++
+			if colKinds[ci] == KindFloat64 && cc.target != TargetC {
+				cc.usesDF64 = true
+			}
+			return SymVal{
+				Kind:  colKinds[ci],
+				Shape: ScalarShape(colKinds[ci]),
+				Expr:  fmt.Sprintf("%s[%s]", tblSyms[ci], idxExpr),
+			}
+		case KindPair:
+			l := readHoisted(cc, *s.Left, idxExpr, colIdx)
+			r := readHoisted(cc, *s.Right, idxExpr, colIdx)
+			return SymVal{Kind: KindPair, Shape: s, Left: &l, Right: &r}
+		case KindShape:
+			fields := make([]SymVal, len(s.SlotShapes))
+			for i, sl := range s.SlotShapes {
+				fields[i] = readHoisted(cc, sl, idxExpr, colIdx)
+			}
+			return SymVal{Kind: KindShape, Shape: s, Fields: fields}
+		case KindArray:
+			startCol := *colIdx
+			subCols := countHoistedLeafCols(*s.Elem)
+			*colIdx = startCol + subCols
+			subLen := s.ArrayLen
+			subElem := *s.Elem
+			subArr := &SymArray{
+				Len:        subLen,
+				ElemShape:  subElem,
+				IsComputed: false,
+				ElemAt: func(cc2 *compiler, innerIdx string) (SymVal, error) {
+					ci := startCol
+					flatIdx := fmt.Sprintf("((%s) * %d + (%s))", idxExpr, subLen, innerIdx)
+					return readHoisted(cc2, subElem, flatIdx, &ci), nil
+				},
+			}
+			return SymVal{Kind: KindArray, Shape: s, Arr: subArr}
+		}
+		return SymVal{}
+	}
+
+	arr := &SymArray{
+		Len:        n,
+		ElemShape:  elemSh,
+		IsComputed: false,
+		ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+			ci := 0
+			return readHoisted(cc, elemSh, idxExpr, &ci), nil
+		},
+	}
+	return SymVal{Kind: KindArray, Shape: arrSh, Arr: arr}, nil
 }
 
 func (c *compiler) evalExpr(e ast.Expr, env *symEnv) (SymVal, error) {
@@ -3181,7 +3401,24 @@ func compileBodyInternal(
 	if len(paramNames) != len(paramShapes) {
 		return nil, fmt.Errorf("%s: expected %d input shapes, got %d", label, len(paramNames), len(paramShapes))
 	}
+	peSelfShape := selfShape
+	if hasSelf {
+		peSelfShape = DefaultConcreteShape(selfShape)
+	}
+	peParamShapes := make([]Shape, len(paramShapes))
+	for i := range paramShapes {
+		peParamShapes[i] = DefaultConcreteShape(paramShapes[i])
+	}
+	peRes, err := PartialEvalBody(corpus, body, hasSelf, peSelfShape, paramNames, peParamShapes, PEOptions{HoistInlineConstArrays: true})
+	if err != nil {
+		return nil, err
+	}
+	corpus = peRes.Corpus
+	body = peRes.Body
+
 	comp := newCompiler(corpus, target)
+	comp.fnName = fnName
+	comp.knownConsts = peRes.KnownConsts
 
 	env := &symEnv{vars: make(map[string]SymVal, len(paramNames))}
 	var allInShapes []Shape
@@ -3317,6 +3554,9 @@ func compileBodyInternal(
 		fnBody.WriteString("}\n")
 	}
 
+	if comp.hasHoistedDF64 {
+		comp.usesDF64 = true
+	}
 	var sb strings.Builder
 	if includePreamble {
 		if target == TargetMetal {
@@ -3335,6 +3575,12 @@ func compileBodyInternal(
 		} else {
 			sb.WriteString("#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n")
 			sb.WriteString(cOracleRuntimeHelpers)
+		}
+	}
+	if len(comp.fileConstDecls) > 0 {
+		sb.WriteString("\n")
+		for _, decl := range comp.fileConstDecls {
+			sb.WriteString(decl + "\n")
 		}
 	}
 	sb.WriteString(fnBody.String())

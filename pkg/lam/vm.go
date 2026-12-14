@@ -658,11 +658,23 @@ func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 	if len(args) != len(kd.Params) {
 		return Value{}, fmt.Errorf("kernel %s expects %d arguments, got %d", kd.Selector, len(kd.Params), len(args))
 	}
+	paramNames := make([]string, len(kd.Params))
+	paramShapes := make([]Shape, len(kd.Params))
 	env := &vmEnv{vars: make(map[string]Value, len(args))}
 	for i, p := range kd.Params {
+		paramNames[i] = p.Name
+		paramShapes[i] = args[i].Shape
 		env.vars[p.Name] = args[i]
 	}
-	res, err := vm.EvalBody(kd.Body, env)
+	bodyToRun := kd.Body
+	peRes, err := PartialEvalBody(vm.Corpus, kd.Body, false, Shape{}, paramNames, paramShapes, PEOptions{HoistInlineConstArrays: true})
+	if err != nil {
+		return Value{}, err
+	}
+	vm.absorbPEResult(peRes)
+	bodyToRun = peRes.Body
+
+	res, err := vm.EvalBody(bodyToRun, env)
 	if err != nil {
 		return Value{}, err
 	}
@@ -683,20 +695,38 @@ func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 func (vm *VM) EvalMethod(md ast.MethodDecl, inputs []Value) (Value, error) {
 	env := &vmEnv{vars: map[string]Value{}}
 	idx := 0
+	var selfShape Shape
 	if md.IsInstance {
 		if len(inputs) != 1+len(md.Params) {
 			return Value{}, fmt.Errorf("%s expects self + %d args, got %d values", md.Key(), len(md.Params), len(inputs))
 		}
 		env.hasSelf = true
 		env.self = inputs[0]
+		selfShape = inputs[0].Shape
 		idx = 1
 	} else if len(inputs) != len(md.Params) {
 		return Value{}, fmt.Errorf("%s expects %d args, got %d", md.Key(), len(md.Params), len(inputs))
 	}
+	hasQuotInput := md.IsInstance && inputs[0].Kind == KindQuot
+	paramShapes := make([]Shape, len(md.Params))
 	for i, p := range md.Params {
-		env.vars[p] = inputs[idx+i]
+		v := inputs[idx+i]
+		if v.Kind == KindQuot {
+			hasQuotInput = true
+		}
+		paramShapes[i] = v.Shape
+		env.vars[p] = v
 	}
-	return vm.EvalBody(md.Body, env)
+	bodyToRun := md.Body
+	if !hasQuotInput {
+		peRes, err := PartialEvalBody(vm.Corpus, md.Body, md.IsInstance, selfShape, md.Params, paramShapes, PEOptions{HoistInlineConstArrays: true})
+		if err != nil {
+			return Value{}, err
+		}
+		vm.absorbPEResult(peRes)
+		bodyToRun = peRes.Body
+	}
+	return vm.EvalBody(bodyToRun, env)
 }
 
 // EvalBodyWithParams evaluates a standalone `ast.Body` binding `paramNames[i] = inputs[i]`.
@@ -705,10 +735,40 @@ func (vm *VM) EvalBodyWithParams(body ast.Body, paramNames []string, inputs []Va
 		return Value{}, fmt.Errorf("expected %d inputs, got %d", len(paramNames), len(inputs))
 	}
 	env := &vmEnv{vars: make(map[string]Value, len(inputs))}
+	hasQuotInput := false
+	paramShapes := make([]Shape, len(inputs))
 	for i, p := range paramNames {
+		if inputs[i].Kind == KindQuot {
+			hasQuotInput = true
+		}
+		paramShapes[i] = inputs[i].Shape
 		env.vars[p] = inputs[i]
 	}
-	return vm.EvalBody(body, env)
+	bodyToRun := body
+	if !hasQuotInput {
+		peRes, err := PartialEvalBody(vm.Corpus, body, false, Shape{}, paramNames, paramShapes, PEOptions{HoistInlineConstArrays: true})
+		if err != nil {
+			return Value{}, err
+		}
+		vm.absorbPEResult(peRes)
+		bodyToRun = peRes.Body
+	}
+	return vm.EvalBody(bodyToRun, env)
+}
+
+func (vm *VM) absorbPEResult(peRes *PEResult) {
+	if peRes == nil {
+		return
+	}
+	vm.Corpus = peRes.Corpus
+	for k, v := range peRes.KnownConsts {
+		vm.ConstCache[k] = v
+	}
+	for _, cd := range peRes.Corpus.Consts {
+		if _, ok := vm.Consts[cd.Name]; !ok {
+			vm.Consts[cd.Name] = cd
+		}
+	}
 }
 
 func (vm *VM) EvalBody(body ast.Body, env *vmEnv) (Value, error) {
@@ -1496,6 +1556,7 @@ func (vm *VM) compileBranchArmShape(q Value, concreteInts bool) (Shape, error) {
 	sc.heapScopes = [][]string{nil}
 	sc.polyScopes = []map[polySpecKey]SymVal{{}}
 	sc.nextPolyID = 0
+	sc.knownConsts = vm.ConstCache
 	symQ := valToScratchSymInts(sc, q, concreteInts)
 	out, err := sc.execBlock(symQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
