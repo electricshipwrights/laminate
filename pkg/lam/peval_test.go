@@ -580,3 +580,156 @@ kernel safeSincVjpTarget: f64 n by: f64 d -> f64 [
 		t.Fatalf("VerifyLamCorpus(%s) on safeSincVjpTarget:vjp:: %v", mode, err)
 	}
 }
+
+func TestPR4ReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	mode := "vm"
+	if HasCCompiler() {
+		mode = "both"
+	}
+
+	// 1. PR #4 Finding #1: constants or Known folds containing residual loops (`> 4096 iota`) never leak unbound `pe_*` temps.
+	cResidual, err := ast.ParseCorpus(`
+Stats := (5000 iota) inject: { 0.0. 0.0 } into: [ :acc :j |
+    | a b |
+    { a. b } := acc.
+    { a + (j * 0.001). b + 1.0 }
+].
+
+kernel dk: f32 x -> f32 [
+    | tb sA sB |
+    tb := (4 iota) collect: [ :i |
+        | t |
+        t := (5000 iota) inject: 0.0 into: [ :a :j | a + (j * i * 0.001) ].
+        t * 0.001
+    ].
+    { sA. sB } := Stats.
+    x + (tb at: 2) + (sA * 0.001) + (sB * 0.001)
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cResidual): %v", err)
+	}
+	// sum_{j=0}^{4999} j = 5000*4999/2 = 12,497,500 -> *0.001 = 12497.5; for i=2: t=24995.0 -> *0.001 = 24.995; sA*0.001 = 12.4975; sB*0.001 = 5.0
+	wantDK := 1.5 + 24.995 + 12.4975 + 5.0
+	probsResidual := []LamProblem{{
+		ID:  "dk:",
+		Tol: 1e-3,
+		G3Budget: "5000-step f32 sequential accumulation rounding vs 64-bit C99",
+		Tests: []LamTestCase{{In: []any{1.5}, Out: wantDK}},
+	}}
+	if _, err := VerifyLamCorpus(cResidual, probsResidual, false, mode); err != nil {
+		t.Fatalf("Finding #1 residual loop inside Known fold/const failed: %v", err)
+	}
+
+	// 2. PR #4 Finding #2: `lam grad` factors out-of-range folded constants into in-range literals without routing `f64` through `f32`.
+	srcOutRange := `
+module OutRangeAD
+
+kernel tiny: f32 x -> f32 [
+    x * (1.0e-20 * 1.0e-20)
+]
+
+kernel huge64: f64 x -> f64 [
+    x * ((1.0e30 f64) * (1.0e30 f64))
+]
+`
+	cOutRange, err := ast.ParseCorpus(srcOutRange)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cOutRange): %v", err)
+	}
+	grTiny, err := DifferentiateTarget(cOutRange, "kernel.tiny:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(tiny:): %v", err)
+	}
+	grHuge, err := DifferentiateTarget(cOutRange, "kernel.huge64:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(huge64:): %v", err)
+	}
+	hugeDecls := grHuge.FormatDecls(true)
+	if strings.Contains(hugeDecls, " f32") {
+		t.Fatalf("Finding #2 huge64 AD declarations must never route f64 constant through f32:\n%s", hugeDecls)
+	}
+	cOutAug, err := ast.ParseCorpus(srcOutRange + "\n" + grTiny.FormatDecls(true) + "\n" + hugeDecls)
+	if err != nil {
+		t.Fatalf("Finding #2 generated AD source failed ParseCorpus: %v\ntiny:\n%s\nhuge:\n%s", err, grTiny.FormatDecls(true), hugeDecls)
+	}
+	vmTiny, err := NewVM(cOutAug).EvalKernel(cOutAug.KernelMap()["tiny:vjp:"], []Value{FloatVal(2.0), FloatVal(1.0)})
+	if err != nil || math.Abs(vmTiny.Fields[0].AsF64()-1.0e-40) > 1e-46 {
+		t.Fatalf("Finding #2 tiny:vjp: got %v (err=%v), want 1e-40", vmTiny, err)
+	}
+	vmHuge, err := NewVM(cOutAug).EvalKernel(cOutAug.KernelMap()["huge64:vjp:"], []Value{Float64Val(2.0), Float64Val(1.0)})
+	if err != nil || math.IsInf(vmHuge.Fields[0].AsF64(), 0) || math.Abs(vmHuge.Fields[0].AsF64()-1.0e60)/1.0e60 > 1e-14 {
+		t.Fatalf("Finding #2 huge64:vjp: got %v (err=%v), want 1e60", vmHuge, err)
+	}
+	if HasCCompiler() {
+		cHugeVal, err := EvalCompiledCKernel(cOutAug, cOutAug.KernelMap()["huge64:vjp:"], []Value{Float64Val(2.0), Float64Val(1.0)}, grHuge.GradShape)
+		if err != nil || math.Abs(cHugeVal.Fields[0].AsF64()-1.0e60)/1.0e60 > 1e-14 {
+			t.Fatalf("Finding #2 C huge64:vjp: got %v (err=%v), want 1e60", cHugeVal, err)
+		}
+	}
+
+	// 3. PR #4 Finding #3: `lam grad` preserves compact `collect:` / `rotate:` expressions instead of O(N^2) select chains.
+	srcLut := `
+module CompactLutAD
+
+Tbl64 := (64 iota) collect: [ :i | (i * 0.125) sin ].
+
+kernel lut3: f32 x idx: i32 q -> f32 [
+    | w |
+    w := (3000 iota) collect: [ :i | (i * 0.001) cos ].
+    x * (w at: q) + (x * ((Tbl64 rotate: 1) at: (q % 64)))
+]
+`
+	cLut, err := ast.ParseCorpus(srcLut)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cLut): %v", err)
+	}
+	grLut, err := DifferentiateTarget(cLut, "kernel.lut3:idx:", GradOptions{})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(lut3:idx:): %v", err)
+	}
+	lutDecls := grLut.FormatDecls(false)
+	if len(lutDecls) > 1500 || strings.Contains(lutDecls, "select:") {
+		t.Fatalf("Finding #3 expected compact lut3 VJP (< 1500 B, 0 select chain), got %d bytes:\n%s", len(lutDecls), lutDecls)
+	}
+	cLutAug, err := ast.ParseCorpus(srcLut + "\n" + lutDecls)
+	if err != nil {
+		t.Fatalf("Finding #3 ParseCorpus(cLutAug): %v", err)
+	}
+	wantDLutX := math.Cos(10.0*0.001) + math.Sin(11.0*0.125)
+	probsLut := []LamProblem{{
+		ID: "lut3:idx:vjp:",
+		Tests: []LamTestCase{{
+			In:  []any{3.0, map[string]any{"int": 10.0}, 1.0},
+			Out: map[string]any{"dX": wantDLutX, "dQ": nil},
+		}},
+	}}
+	if _, err := VerifyLamCorpus(cLutAug, probsLut, false, mode); err != nil {
+		t.Fatalf("Finding #3 lut3:idx:vjp: parity failed: %v", err)
+	}
+
+	// 4. PR #4 Finding #4: huge all-constant nested folds (`4000 x 2000`) fall back to residual loops in milliseconds.
+	cHeavy, err := ast.ParseCorpus(`
+kernel heavy: f32 x -> f32 [
+    | t |
+    t := (4000 iota) inject: 0.0 into: [ :a :i |
+        (2000 iota) inject: a into: [ :b :j | b + (i * j * 0.000001) ]
+    ].
+    x + t
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cHeavy): %v", err)
+	}
+	kdHeavy := cHeavy.KernelMap()["heavy:"]
+	for _, tgt := range []Target{TargetC, TargetCEmu, TargetMetal} {
+		ck, err := CompileKernel(cHeavy, kdHeavy, []Shape{ScalarShape(KindFloat)}, ScalarShape(KindFloat), tgt)
+		if err != nil {
+			t.Fatalf("Finding #4 CompileKernel(%v) failed on heavy:: %v", tgt, err)
+		}
+		if !strings.Contains(ck.Source, "4000") || !strings.Contains(ck.Source, "2000") {
+			t.Fatalf("Finding #4 expected residual 4000x2000 for-loops in compiled output:\n%s", ck.Source)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package lam
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -61,6 +62,15 @@ const (
 	MaxUnrollExpandedOps = 512
 	// maxKnownArrayMaterialize bounds compile-time constant table materialization so huge `N iota` checks step limits cleanly.
 	maxKnownArrayMaterialize = 4096
+	// maxPEKnownSOACFoldSteps bounds compile-time interpretation of a single all-Known SOAC/constant before falling back to a residual runtime loop.
+	maxPEKnownSOACFoldSteps = 65536
+	// maxPETotalFoldSteps bounds cumulative compile-time Known-fold steps across a whole PartialEvalBody pass.
+	maxPETotalFoldSteps = 131072
+)
+
+var (
+	errPEFoldBudgetExceeded = errors.New("pe compile-time fold budget exceeded")
+	errPEFoldNotPure        = errors.New("pe compile-time fold produced residual runtime ops")
 )
 
 // PEOptions configures compile-time partial evaluation (`PartialEvalBody`).
@@ -88,10 +98,12 @@ const (
 )
 
 type pePullView struct {
-	kind  pePullKind
-	elems []peVal
+	kind   pePullKind
+	src    *peVal
+	srcB   *peVal
+	elems  []peVal
 	elemsB []peVal
-	q     peVal
+	q      peVal
 }
 
 type peVal struct {
@@ -127,8 +139,9 @@ type peVal struct {
 	pull       *pePullView
 
 	// Runtime AST expression for dynamic scalars, dynamic arrays, or whole unmodified composite parameters:
-	hasExpr bool
-	expr    ast.Expr
+	hasExpr  bool
+	expr     ast.Expr
+	lazyExpr func(b *peBuilder) (ast.Expr, error)
 }
 
 type peEnv struct {
@@ -138,10 +151,11 @@ type peEnv struct {
 }
 
 type peBuilder struct {
-	nextID  *int
-	usedIDs map[string]bool
-	temps   []string
-	assigns []ast.AssignStmt
+	nextID   *int
+	usedIDs  map[string]bool
+	temps    []string
+	assigns  []ast.AssignStmt
+	finished bool
 }
 
 func newPEBuilder(nextID *int, used map[string]bool) *peBuilder {
@@ -177,6 +191,7 @@ func (b *peBuilder) bind(prefix string, e ast.Expr) ast.Expr {
 }
 
 func (b *peBuilder) finish(res ast.Expr) ast.Body {
+	b.finished = true
 	return ast.Body{
 		Temps:   b.temps,
 		Assigns: b.assigns,
@@ -200,6 +215,9 @@ type partialEvaluator struct {
 	nextConstID      int
 	steps            int
 	maxSteps         int
+	foldStepLimit    int
+	foldStepsUsed    int
+	disableKnownFold bool
 	depth            int
 	tripProduct      int
 }
@@ -406,6 +424,120 @@ func isDeeplyKnown(v peVal) bool {
 	return false
 }
 
+func isDeeplyKnownOrFault(v peVal) bool {
+	if v.isQuot || v.pull != nil {
+		return false
+	}
+	if v.fault != FaultNone {
+		return true
+	}
+	switch v.shape.Kind {
+	case KindInt, KindBool, KindFloat, KindFloat64, KindFloatLit, KindZeroCot:
+		return v.isKnown
+	case KindPair:
+		return v.left != nil && v.right != nil && isDeeplyKnownOrFault(*v.left) && isDeeplyKnownOrFault(*v.right)
+	case KindShape:
+		if len(v.fields) != len(v.shape.SlotShapes) {
+			return false
+		}
+		for _, fv := range v.fields {
+			if !isDeeplyKnownOrFault(fv) {
+				return false
+			}
+		}
+		return true
+	case KindArray:
+		if len(v.knownElems) == 0 {
+			return false
+		}
+		for _, el := range v.knownElems {
+			if !isDeeplyKnownOrFault(el) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (pe *partialEvaluator) runPureKnownAttempt(fn func(foldB *peBuilder) (peVal, error)) (peVal, bool, error) {
+	if pe.disableKnownFold || pe.foldStepsUsed >= maxPETotalFoldSteps {
+		return peVal{}, false, nil
+	}
+	remTotal := maxPETotalFoldSteps - pe.foldStepsUsed
+	budget := maxPEKnownSOACFoldSteps
+	if remTotal < budget {
+		budget = remTotal
+	}
+	savedSteps := pe.steps
+	savedNextVarID := pe.nextVarID
+	savedFoldLimit := pe.foldStepLimit
+	newLimit := savedSteps + budget
+	if savedFoldLimit > 0 && savedFoldLimit < newLimit {
+		newLimit = savedFoldLimit
+	}
+	pe.foldStepLimit = newLimit
+	foldB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+	val, err := fn(foldB)
+	pe.foldStepLimit = savedFoldLimit
+	used := pe.steps - savedSteps
+	if used > 0 && savedFoldLimit == 0 {
+		pe.foldStepsUsed += used
+	}
+	if err != nil {
+		if errors.Is(err, errPEFoldBudgetExceeded) || errors.Is(err, errPEFoldNotPure) {
+			pe.steps = savedSteps + 1
+			pe.nextVarID = savedNextVarID
+			return peVal{}, false, nil
+		}
+		return peVal{}, false, err
+	}
+	if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(val) {
+		pe.steps = savedSteps + 1
+		pe.nextVarID = savedNextVarID
+		return peVal{}, false, nil
+	}
+	if savedFoldLimit == 0 {
+		pe.steps = savedSteps + 1
+	}
+	return val, true, nil
+}
+
+func makeLazyArrayExpr(defB *peBuilder, buildFn func(targetB *peBuilder) (ast.Expr, error)) func(*peBuilder) (ast.Expr, error) {
+	var shared *ast.Expr
+	var perBuilder map[*peBuilder]ast.Expr
+	return func(callB *peBuilder) (ast.Expr, error) {
+		if shared != nil {
+			return *shared, nil
+		}
+		if perBuilder != nil {
+			if e, ok := perBuilder[callB]; ok {
+				return e, nil
+			}
+		}
+		targetB := callB
+		useShared := false
+		if defB != nil && !defB.finished {
+			targetB = defB
+			useShared = true
+		}
+		raw, err := buildFn(targetB)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		bound := targetB.bind("arr", raw)
+		if useShared {
+			shared = &bound
+		} else {
+			if perBuilder == nil {
+				perBuilder = map[*peBuilder]ast.Expr{}
+			}
+			perBuilder[callB] = bound
+		}
+		return bound, nil
+	}
+}
+
 func peValToRuntimeValue(v peVal) (Value, error) {
 	sh := DefaultConcreteShape(v.shape)
 	switch v.shape.Kind {
@@ -553,6 +685,9 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 	switch pv.kind {
 	case pePullMap:
 		srcVal := peVal{shape: ArrayShape(len(pv.elems), pv.elems[0].shape), knownElems: pv.elems}
+		if pv.src != nil {
+			srcVal = *pv.src
+		}
 		srcExpr, err := pe.valToExpr(b, srcVal, false)
 		if err != nil {
 			return peVal{}, err
@@ -578,7 +713,13 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 
 	case pePullZip:
 		srcA := peVal{shape: ArrayShape(len(pv.elems), pv.elems[0].shape), knownElems: pv.elems}
+		if pv.src != nil {
+			srcA = *pv.src
+		}
 		srcB := peVal{shape: ArrayShape(len(pv.elemsB), pv.elemsB[0].shape), knownElems: pv.elemsB}
+		if pv.srcB != nil {
+			srcB = *pv.srcB
+		}
 		exprA, err := pe.valToExpr(b, srcA, false)
 		if err != nil {
 			return peVal{}, err
@@ -611,6 +752,46 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 	return v, nil
 }
 
+func buildInRangeFloatExpr(fk Kind, val float64, explicitF32Cast bool) ast.Expr {
+	wrap := func(f float64) ast.Expr {
+		lit := ast.Expr{Kind: ast.ExprFloat, FloatVal: f}
+		if fk == KindFloat64 {
+			return astUnary(lit, "f64")
+		}
+		if fk == KindFloat && explicitF32Cast {
+			return astUnary(lit, "f32")
+		}
+		return lit
+	}
+	if val == 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+		return wrap(0.0)
+	}
+	absV := math.Abs(val)
+	if absV >= 1e-28 && absV <= 1e35 {
+		return wrap(val)
+	}
+	rem := val
+	var factors []float64
+	if absV > 1e35 {
+		stepUp := math.Ldexp(1.0, 100) // ~1.2676506002282294e+30 in [1e-28, 1e35]
+		for math.Abs(rem) > 1e35 {
+			rem = math.Ldexp(rem, -100)
+			factors = append(factors, stepUp)
+		}
+	} else {
+		stepDown := math.Ldexp(1.0, -90) // ~8.077935669463161e-28 in [1e-28, 1e35]
+		for rem != 0 && math.Abs(rem) < 1e-28 {
+			rem = math.Ldexp(rem, 90)
+			factors = append(factors, stepDown)
+		}
+	}
+	cur := wrap(rem)
+	for _, fac := range factors {
+		cur = astBin(cur, "*", wrap(fac))
+	}
+	return cur
+}
+
 func peFloatExpr(fk Kind, val float64) ast.Expr {
 	lit := ast.Expr{Kind: ast.ExprFloat, FloatVal: val}
 	switch fk {
@@ -619,8 +800,6 @@ func peFloatExpr(fk Kind, val float64) ast.Expr {
 	case KindFloat:
 		return astUnary(lit, "f32")
 	default:
-		// Polymorphic FloatLit: if outside bare literal range [1e-28, 1e35], keep raw ExprFloat in-memory;
-		// `grad.go` wraps concrete `f32`/`f64` literals when formatting `.lam` source text.
 		return lit
 	}
 }
@@ -694,6 +873,9 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 		return v.expr, nil
 	case KindFloat, KindFloat64, KindFloatLit:
 		if v.isKnown {
+			if !pe.opts.HoistInlineConstArrays {
+				return buildInRangeFloatExpr(v.shape.Kind, v.f64, true), nil
+			}
 			return peFloatExpr(v.shape.Kind, v.f64), nil
 		}
 		return v.expr, nil
@@ -784,6 +966,11 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 			if v.hasExpr {
 				return v.expr, nil
 			}
+			if v.lazyExpr != nil {
+				if le, err := v.lazyExpr(b); err == nil {
+					return le, nil
+				}
+			}
 			// Reconstruct small constant/mixed register array via `(N iota) collect:` if needed in grad source mode:
 			return pe.buildSelectChainArrayExpr(b, v, allowLazyFault)
 		}
@@ -847,25 +1034,56 @@ func (pe *partialEvaluator) evalConst(name string) (peVal, error) {
 	if !ok {
 		return peVal{}, fmt.Errorf("unknown constant %q", name)
 	}
-	constB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-	v, err := pe.evalExpr(constB, cd.Value, &peEnv{vars: map[string]peVal{}})
+	if cd.Value.Kind == ast.ExprBlock {
+		constB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+		v, err := pe.evalExpr(constB, cd.Value, &peEnv{vars: map[string]peVal{}})
+		if err != nil {
+			return peVal{}, err
+		}
+		pe.constCache[name] = v
+		return v, nil
+	}
+	v, okFold, err := pe.runPureKnownAttempt(func(foldB *peBuilder) (peVal, error) {
+		return pe.evalExpr(foldB, cd.Value, &peEnv{vars: map[string]peVal{}})
+	})
 	if err != nil {
 		return peVal{}, err
 	}
-	if v.shape.Kind == KindArray {
-		v.constSym = name
-		if !v.hasExpr {
+	if okFold {
+		if v.shape.Kind == KindArray {
+			v.constSym = name
 			v.hasExpr = true
 			v.expr = ast.Expr{Kind: ast.ExprIdent, Sym: name, IsConst: true}
-		}
-		if isDeeplyKnown(v) {
-			if rv, rErr := peValToRuntimeValue(v); rErr == nil {
-				pe.knownConsts[name] = rv
+			if isDeeplyKnown(v) {
+				if rv, rErr := peValToRuntimeValue(v); rErr == nil {
+					pe.knownConsts[name] = rv
+				}
 			}
 		}
+		pe.constCache[name] = v
+		return v, nil
 	}
-	pe.constCache[name] = v
-	return v, nil
+	// Constant exceeds compile-time fold budget or leaves residual runtime ops (e.g. `(5000 iota) inject: ...`):
+	// infer its concrete shape in one symbolic pass (`disableKnownFold = true`) and preserve `ExprIdent{IsConst: true}`.
+	savedDis := pe.disableKnownFold
+	savedSteps := pe.steps
+	pe.disableKnownFold = true
+	probeB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+	pv, err := pe.evalExpr(probeB, cd.Value, &peEnv{vars: map[string]peVal{}})
+	pe.disableKnownFold = savedDis
+	pe.steps = savedSteps + 1
+	if err != nil {
+		return peVal{}, err
+	}
+	if err := checkNoLiveFault(pv); err != nil {
+		return peVal{}, err
+	}
+	dynConst := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: name, IsConst: true}, DefaultConcreteShape(pv.shape))
+	if dynConst.shape.Kind == KindArray {
+		dynConst.constSym = name
+	}
+	pe.constCache[name] = dynConst
+	return dynConst, nil
 }
 
 func (pe *partialEvaluator) evalBody(b *peBuilder, body ast.Body, env *peEnv) (peVal, error) {
@@ -936,6 +1154,9 @@ func peBindIfMultiRead(b *peBuilder, v peVal, name string, rem []ast.AssignStmt,
 
 func (pe *partialEvaluator) evalExpr(b *peBuilder, e ast.Expr, env *peEnv) (peVal, error) {
 	pe.steps++
+	if pe.foldStepLimit > 0 && pe.steps > pe.foldStepLimit {
+		return peVal{}, errPEFoldBudgetExceeded
+	}
 	if pe.steps > pe.maxSteps {
 		return peVal{}, fmt.Errorf("step limit (%d) exceeded", pe.maxSteps)
 	}
@@ -2266,7 +2487,22 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				out[i] = recv.knownElems[j]
 			}
-			return peVal{shape: recv.shape, knownElems: out}, true, nil
+			origRecv, origK := recv, k
+			return peVal{
+				shape:      recv.shape,
+				knownElems: out,
+				lazyExpr: makeLazyArrayExpr(b, func(tb *peBuilder) (ast.Expr, error) {
+					re, err := pe.valToExpr(tb, origRecv, false)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					ke, err := pe.valToExpr(tb, origK, false)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return astKw(re, []string{"rotate:"}, []ast.Expr{ke}), nil
+				}),
+			}, true, nil
 		}
 		re, err := pe.valToExpr(b, recv, false)
 		if err != nil {
@@ -2318,7 +2554,18 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		}
 		if len(recv.knownElems) > 0 {
 			sliced := append([]peVal(nil), recv.knownElems[start:len(recv.knownElems)-dropEnd]...)
-			return peVal{shape: newSh, knownElems: sliced}, true, nil
+			origRecv := recv
+			return peVal{
+				shape:      newSh,
+				knownElems: sliced,
+				lazyExpr: makeLazyArrayExpr(b, func(tb *peBuilder) (ast.Expr, error) {
+					re, err := pe.valToExpr(tb, origRecv, false)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return astKw(re, []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(start), astInt(dropEnd)}), nil
+				}),
+			}, true, nil
 		}
 		re, err := pe.valToExpr(b, recv, false)
 		if err != nil {
@@ -2399,7 +2646,26 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					}
 				}
 			}
-			return peVal{shape: recv.shape, knownElems: out}, true, nil
+			origRecv, origDims, origDelta := recv, dims, delta
+			return peVal{
+				shape:      recv.shape,
+				knownElems: out,
+				lazyExpr: makeLazyArrayExpr(b, func(tb *peBuilder) (ast.Expr, error) {
+					re, err := pe.valToExpr(tb, origRecv, false)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					de, err := pe.valToExpr(tb, origDims, false)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					dle, err := pe.valToExpr(tb, origDelta, false)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return astKw(re, []string{"shift3d:", "by:"}, []ast.Expr{de, dle}), nil
+				}),
+			}, true, nil
 		}
 		re, err := pe.valToExpr(b, recv, false)
 		if err != nil {
@@ -2420,52 +2686,114 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		if !q.isQuot || len(q.quotParams) != 1 {
 			return peVal{}, true, fmt.Errorf("collect: expects a 1-parameter block")
 		}
+		emitResidualCollect := func(tb *peBuilder, rVal peVal) (peVal, error) {
+			re, err := pe.valToExpr(tb, rVal, false)
+			if err != nil {
+				return peVal{}, err
+			}
+			pName := tb.freshName("el")
+			subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+			pVal := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pName}, *rVal.shape.Elem)
+			savedTrip := pe.tripProduct
+			pe.tripProduct = 1
+			bodyOut, err := pe.execQuot(subB, q, []peVal{pVal}, "collect:")
+			pe.tripProduct = savedTrip
+			if err != nil {
+				return peVal{}, err
+			}
+			if bodyOut.isQuot {
+				return peVal{}, fmt.Errorf("collect: block cannot return a block closure")
+			}
+			if err := checkNoLiveFault(bodyOut); err != nil {
+				return peVal{}, err
+			}
+			outEl := DefaultConcreteShape(bodyOut.shape)
+			bodyOut, err = pe.coerceValToShape(subB, bodyOut, outEl)
+			if err != nil {
+				return peVal{}, err
+			}
+			outExpr, err := pe.valToExpr(subB, bodyOut, false)
+			if err != nil {
+				return peVal{}, err
+			}
+			var outSh Shape
+			if rVal.shape.ArrayLen > 0 {
+				outSh = ArrayShape(rVal.shape.ArrayLen, outEl)
+			} else {
+				outSh = SymbolicArrayShape(rVal.shape.DimSym, outEl)
+			}
+			return peVal{
+				shape:   outSh,
+				hasExpr: true,
+				expr:    astKw(re, []string{"collect:"}, []ast.Expr{astBlock([]string{pName}, subB.finish(outExpr))}),
+			}, nil
+		}
+
 		// 1. Pure compile-time constant table evaluation (`Gauss9 := 9 iota collect: ...`, 64-entry LUTs):
 		if len(recv.knownElems) > 0 && isDeeplyKnown(recv) && isQuotAllCapturesKnown(q) {
-			n := len(recv.knownElems)
-			outElems := make([]peVal, n)
-			var uElem Shape
-			for i := 0; i < n; i++ {
-				subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-				ev, err := pe.execQuot(subB, q, []peVal{recv.knownElems[i]}, "collect:")
-				if err != nil {
-					return peVal{}, true, err
-				}
-				if ev.isQuot {
-					return peVal{}, true, fmt.Errorf("collect: block cannot return a block closure")
-				}
-				if i == 0 {
-					uElem = ev.shape
-				} else {
-					var ok bool
-					uElem, ok = UnifyShapes(uElem, ev.shape)
-					if !ok {
-						return peVal{}, true, fmt.Errorf("heterogeneous array element at %d: expected %s, got %s",
-							i, outElems[0].shape.String(), ev.shape.String())
+			folded, okFold, err := pe.runPureKnownAttempt(func(foldB *peBuilder) (peVal, error) {
+				n := len(recv.knownElems)
+				outElems := make([]peVal, n)
+				var uElem Shape
+				for i := 0; i < n; i++ {
+					ev, err := pe.execQuot(foldB, q, []peVal{recv.knownElems[i]}, "collect:")
+					if err != nil {
+						return peVal{}, err
 					}
+					if ev.isQuot {
+						return peVal{}, fmt.Errorf("collect: block cannot return a block closure")
+					}
+					if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(ev) {
+						return peVal{}, errPEFoldNotPure
+					}
+					if i == 0 {
+						uElem = ev.shape
+					} else {
+						var ok bool
+						uElem, ok = UnifyShapes(uElem, ev.shape)
+						if !ok {
+							return peVal{}, fmt.Errorf("heterogeneous array element at %d: expected %s, got %s",
+								i, outElems[0].shape.String(), ev.shape.String())
+						}
+					}
+					outElems[i] = ev
 				}
-				outElems[i] = ev
-			}
-			uElem = DefaultConcreteShape(uElem)
-			for i := range outElems {
-				cv, err := pe.coerceValToShape(b, outElems[i], uElem)
-				if err != nil {
-					return peVal{}, true, err
+				uElem = DefaultConcreteShape(uElem)
+				for i := range outElems {
+					cv, err := pe.coerceValToShape(foldB, outElems[i], uElem)
+					if err != nil {
+						return peVal{}, err
+					}
+					outElems[i] = cv
 				}
-				outElems[i] = cv
+				return peVal{shape: ArrayShape(n, uElem), knownElems: outElems}, nil
+			})
+			if err != nil {
+				return peVal{}, true, err
 			}
-			return peVal{shape: ArrayShape(n, uElem), knownElems: outElems}, true, nil
+			if okFold {
+				origRecv := recv
+				folded.lazyExpr = makeLazyArrayExpr(b, func(tb *peBuilder) (ast.Expr, error) {
+					rv, err := emitResidualCollect(tb, origRecv)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return rv.expr, nil
+				})
+				return folded, true, nil
+			}
 		}
 
 		// 2. Single-use pull view over a small `Known` array (`(9 iota collect: blk) inject: ...`):
-		if len(recv.knownElems) > 0 && len(recv.knownElems) <= MaxUnrollTripProduct {
+		if !pe.disableKnownFold && len(recv.knownElems) > 0 && len(recv.knownElems) <= MaxUnrollTripProduct {
 			// Probe element shape on a symbolic element parameter:
 			probeB := newPEBuilder(&pe.nextVarID, pe.usedNames)
 			pSym := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: "pe_probe"}, *recv.shape.Elem)
-			savedSteps, savedTrip := pe.steps, pe.tripProduct
+			savedSteps, savedTrip, savedDis := pe.steps, pe.tripProduct, pe.disableKnownFold
 			pe.tripProduct = 1
+			pe.disableKnownFold = true
 			probeOut, err := pe.execQuot(probeB, q, []peVal{pSym}, "collect:")
-			pe.steps, pe.tripProduct = savedSteps, savedTrip
+			pe.steps, pe.tripProduct, pe.disableKnownFold = savedSteps, savedTrip, savedDis
 			if err != nil {
 				return peVal{}, true, err
 			}
@@ -2473,53 +2801,19 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				return peVal{}, true, fmt.Errorf("collect: block cannot return a block closure")
 			}
 			outEl := DefaultConcreteShape(probeOut.shape)
+			srcCopy := recv
 			return peVal{
 				shape: ArrayShape(len(recv.knownElems), outEl),
-				pull:  &pePullView{kind: pePullMap, elems: recv.knownElems, q: q},
+				pull:  &pePullView{kind: pePullMap, src: &srcCopy, elems: recv.knownElems, q: q},
 			}, true, nil
 		}
 
 		// 3. Dynamic runtime `collect:`: partially evaluate block body once with a fresh dynamic parameter.
-		re, err := pe.valToExpr(b, recv, false)
+		rv, err := emitResidualCollect(b, recv)
 		if err != nil {
 			return peVal{}, true, err
 		}
-		pName := b.freshName("el")
-		subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-		pVal := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pName}, *recv.shape.Elem)
-		savedTrip := pe.tripProduct
-		pe.tripProduct = 1
-		bodyOut, err := pe.execQuot(subB, q, []peVal{pVal}, "collect:")
-		pe.tripProduct = savedTrip
-		if err != nil {
-			return peVal{}, true, err
-		}
-		if bodyOut.isQuot {
-			return peVal{}, true, fmt.Errorf("collect: block cannot return a block closure")
-		}
-		if err := checkNoLiveFault(bodyOut); err != nil {
-			return peVal{}, true, err
-		}
-		outEl := DefaultConcreteShape(bodyOut.shape)
-		bodyOut, err = pe.coerceValToShape(subB, bodyOut, outEl)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		outExpr, err := pe.valToExpr(subB, bodyOut, false)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		var outSh Shape
-		if recv.shape.ArrayLen > 0 {
-			outSh = ArrayShape(recv.shape.ArrayLen, outEl)
-		} else {
-			outSh = SymbolicArrayShape(recv.shape.DimSym, outEl)
-		}
-		return peVal{
-			shape:   outSh,
-			hasExpr: true,
-			expr:    astKw(re, []string{"collect:"}, []ast.Expr{astBlock([]string{pName}, subB.finish(outExpr))}),
-		}, true, nil
+		return rv, true, nil
 
 	case "with:collect:":
 		other, q := args[0], args[1]
@@ -2532,91 +2826,117 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		if !q.isQuot || len(q.quotParams) != 2 {
 			return peVal{}, true, fmt.Errorf("with:collect: expects a 2-parameter block")
 		}
-		if len(recv.knownElems) > 0 && len(other.knownElems) == len(recv.knownElems) &&
-			isDeeplyKnown(recv) && isDeeplyKnown(other) && isQuotAllCapturesKnown(q) {
-			n := len(recv.knownElems)
-			outElems := make([]peVal, n)
-			var uElem Shape
-			for i := 0; i < n; i++ {
-				subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-				ev, err := pe.execQuot(subB, q, []peVal{recv.knownElems[i], other.knownElems[i]}, "with:collect:")
-				if err != nil {
-					return peVal{}, true, err
-				}
-				if ev.isQuot {
-					return peVal{}, true, fmt.Errorf("with:collect: block cannot return a block closure")
-				}
-				if i == 0 {
-					uElem = ev.shape
-				} else {
-					var ok bool
-					uElem, ok = UnifyShapes(uElem, ev.shape)
-					if !ok {
-						return peVal{}, true, fmt.Errorf("heterogeneous array element at %d: expected %s, got %s",
-							i, outElems[0].shape.String(), ev.shape.String())
-					}
-				}
-				outElems[i] = ev
+		emitResidualZip := func(tb *peBuilder, rA, rB peVal) (peVal, error) {
+			reA, err := pe.valToExpr(tb, rA, false)
+			if err != nil {
+				return peVal{}, err
 			}
-			uElem = DefaultConcreteShape(uElem)
-			for i := range outElems {
-				cv, err := pe.coerceValToShape(b, outElems[i], uElem)
-				if err != nil {
-					return peVal{}, true, err
-				}
-				outElems[i] = cv
+			reB, err := pe.valToExpr(tb, rB, false)
+			if err != nil {
+				return peVal{}, err
 			}
-			return peVal{shape: ArrayShape(n, uElem), knownElems: outElems}, true, nil
+			pa, pb := tb.freshName("za"), tb.freshName("zb")
+			subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+			va := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pa}, *rA.shape.Elem)
+			vb := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pb}, *rB.shape.Elem)
+			savedTrip := pe.tripProduct
+			pe.tripProduct = 1
+			bodyOut, err := pe.execQuot(subB, q, []peVal{va, vb}, "with:collect:")
+			pe.tripProduct = savedTrip
+			if err != nil {
+				return peVal{}, err
+			}
+			if bodyOut.isQuot {
+				return peVal{}, fmt.Errorf("with:collect: block cannot return a block closure")
+			}
+			if err := checkNoLiveFault(bodyOut); err != nil {
+				return peVal{}, err
+			}
+			outEl := DefaultConcreteShape(bodyOut.shape)
+			bodyOut, err = pe.coerceValToShape(subB, bodyOut, outEl)
+			if err != nil {
+				return peVal{}, err
+			}
+			outExpr, err := pe.valToExpr(subB, bodyOut, false)
+			if err != nil {
+				return peVal{}, err
+			}
+			var outSh Shape
+			if rA.shape.ArrayLen > 0 {
+				outSh = ArrayShape(rA.shape.ArrayLen, outEl)
+			} else {
+				outSh = SymbolicArrayShape(rA.shape.DimSym, outEl)
+			}
+			return peVal{
+				shape:   outSh,
+				hasExpr: true,
+				expr: astKw(reA, []string{"with:", "collect:"}, []ast.Expr{
+					reB,
+					astBlock([]string{pa, pb}, subB.finish(outExpr)),
+				}),
+			}, nil
 		}
 
-		reA, err := pe.valToExpr(b, recv, false)
+		if len(recv.knownElems) > 0 && len(other.knownElems) == len(recv.knownElems) &&
+			isDeeplyKnown(recv) && isDeeplyKnown(other) && isQuotAllCapturesKnown(q) {
+			folded, okFold, err := pe.runPureKnownAttempt(func(foldB *peBuilder) (peVal, error) {
+				n := len(recv.knownElems)
+				outElems := make([]peVal, n)
+				var uElem Shape
+				for i := 0; i < n; i++ {
+					ev, err := pe.execQuot(foldB, q, []peVal{recv.knownElems[i], other.knownElems[i]}, "with:collect:")
+					if err != nil {
+						return peVal{}, err
+					}
+					if ev.isQuot {
+						return peVal{}, fmt.Errorf("with:collect: block cannot return a block closure")
+					}
+					if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(ev) {
+						return peVal{}, errPEFoldNotPure
+					}
+					if i == 0 {
+						uElem = ev.shape
+					} else {
+						var ok bool
+						uElem, ok = UnifyShapes(uElem, ev.shape)
+						if !ok {
+							return peVal{}, fmt.Errorf("heterogeneous array element at %d: expected %s, got %s",
+								i, outElems[0].shape.String(), ev.shape.String())
+						}
+					}
+					outElems[i] = ev
+				}
+				uElem = DefaultConcreteShape(uElem)
+				for i := range outElems {
+					cv, err := pe.coerceValToShape(foldB, outElems[i], uElem)
+					if err != nil {
+						return peVal{}, err
+					}
+					outElems[i] = cv
+				}
+				return peVal{shape: ArrayShape(n, uElem), knownElems: outElems}, nil
+			})
+			if err != nil {
+				return peVal{}, true, err
+			}
+			if okFold {
+				origA, origB := recv, other
+				folded.lazyExpr = makeLazyArrayExpr(b, func(tb *peBuilder) (ast.Expr, error) {
+					rv, err := emitResidualZip(tb, origA, origB)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return rv.expr, nil
+				})
+				return folded, true, nil
+			}
+		}
+
+		rv, err := emitResidualZip(b, recv, other)
 		if err != nil {
 			return peVal{}, true, err
 		}
-		reB, err := pe.valToExpr(b, other, false)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		pa, pb := b.freshName("za"), b.freshName("zb")
-		subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-		va := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pa}, *recv.shape.Elem)
-		vb := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pb}, *other.shape.Elem)
-		savedTrip := pe.tripProduct
-		pe.tripProduct = 1
-		bodyOut, err := pe.execQuot(subB, q, []peVal{va, vb}, "with:collect:")
-		pe.tripProduct = savedTrip
-		if err != nil {
-			return peVal{}, true, err
-		}
-		if bodyOut.isQuot {
-			return peVal{}, true, fmt.Errorf("with:collect: block cannot return a block closure")
-		}
-		if err := checkNoLiveFault(bodyOut); err != nil {
-			return peVal{}, true, err
-		}
-		outEl := DefaultConcreteShape(bodyOut.shape)
-		bodyOut, err = pe.coerceValToShape(subB, bodyOut, outEl)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		outExpr, err := pe.valToExpr(subB, bodyOut, false)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		var outSh Shape
-		if recv.shape.ArrayLen > 0 {
-			outSh = ArrayShape(recv.shape.ArrayLen, outEl)
-		} else {
-			outSh = SymbolicArrayShape(recv.shape.DimSym, outEl)
-		}
-		return peVal{
-			shape:   outSh,
-			hasExpr: true,
-			expr: astKw(reA, []string{"with:", "collect:"}, []ast.Expr{
-				reB,
-				astBlock([]string{pa, pb}, subB.finish(outExpr)),
-			}),
-		}, true, nil
+		return rv, true, nil
 
 	case "inject:into:":
 		initVal, q := args[0], args[1]
@@ -2629,74 +2949,86 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 
 		// 1. Pure compile-time `Known` fold (e.g. compile-time Newton root-finder building a 64-entry LUT):
 		if len(recv.knownElems) > 0 && isDeeplyKnown(recv) && isDeeplyKnown(initVal) && isQuotAllCapturesKnown(q) {
-			acc := initVal
-			accShape := initVal.shape
-			for i, el := range recv.knownElems {
-				subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-				next, err := pe.execQuot(subB, q, []peVal{acc, el}, "inject:into:")
-				if err != nil {
-					return peVal{}, true, err
-				}
-				u, ok := UnifyShapes(accShape, next.shape)
-				if !ok || (i > 0 && !u.Equal(accShape)) {
-					return peVal{}, true, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-						accShape.String(), next.shape.String())
-				}
-				accShape = DefaultConcreteShape(u)
-				acc, err = pe.coerceValToShape(b, next, accShape)
-				if err != nil {
-					return peVal{}, true, err
-				}
-			}
-			return acc, true, nil
-		}
-
-		// 2. Budgeted literal-fold unrolling (`<= 32` cumulative trip product, `<= 512` expanded AST ops, §4.3 item 4):
-		if ctLen, hasCT := recv.compileTimeLen(); hasCT && ctLen <= MaxUnrollTripProduct {
-			stepOps, innerTrip := pe.estimateBodyOpsAndInnerTrip(q.quotBody, 0)
-			extraPullOps := 0
-			if recv.pull != nil {
-				pOps, pTrip := pe.estimateBodyOpsAndInnerTrip(recv.pull.q.quotBody, 0)
-				extraPullOps = pOps
-				if pTrip > innerTrip {
-					innerTrip = pTrip
-				}
-			}
-			cumTrip := pe.tripProduct * ctLen * innerTrip
-			expandedOps := ctLen * (stepOps + extraPullOps)
-			if cumTrip <= MaxUnrollTripProduct && expandedOps <= MaxUnrollExpandedOps {
-				savedTrip := pe.tripProduct
-				pe.tripProduct = savedTrip * ctLen
-				acc := peBindDynamicLeaves(b, initVal)
+			folded, okFold, err := pe.runPureKnownAttempt(func(foldB *peBuilder) (peVal, error) {
+				acc := initVal
 				accShape := initVal.shape
-				for i := 0; i < ctLen; i++ {
-					el, err := pe.pullElemAt(b, recv, i)
+				for i, el := range recv.knownElems {
+					next, err := pe.execQuot(foldB, q, []peVal{acc, el}, "inject:into:")
 					if err != nil {
-						pe.tripProduct = savedTrip
-						return peVal{}, true, err
-					}
-					el = peBindDynamicLeaves(b, el)
-					next, err := pe.execQuot(b, q, []peVal{acc, el}, "inject:into:")
-					if err != nil {
-						pe.tripProduct = savedTrip
-						return peVal{}, true, err
+						return peVal{}, err
 					}
 					u, ok := UnifyShapes(accShape, next.shape)
 					if !ok || (i > 0 && !u.Equal(accShape)) {
-						pe.tripProduct = savedTrip
-						return peVal{}, true, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
+						return peVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 							accShape.String(), next.shape.String())
 					}
-					accShape = DefaultConcreteShape(u)
-					next, err = pe.coerceValToShape(b, next, accShape)
-					if err != nil {
-						pe.tripProduct = savedTrip
-						return peVal{}, true, err
+					if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(next) {
+						return peVal{}, errPEFoldNotPure
 					}
-					acc = peBindDynamicLeaves(b, next)
+					accShape = DefaultConcreteShape(u)
+					acc, err = pe.coerceValToShape(foldB, next, accShape)
+					if err != nil {
+						return peVal{}, err
+					}
 				}
-				pe.tripProduct = savedTrip
-				return acc, true, nil
+				return acc, nil
+			})
+			if err != nil {
+				return peVal{}, true, err
+			}
+			if okFold {
+				return folded, true, nil
+			}
+		}
+
+		// 2. Budgeted literal-fold unrolling (`<= 32` cumulative trip product, `<= 512` expanded AST ops, §4.3 item 4):
+		if !pe.disableKnownFold {
+			if ctLen, hasCT := recv.compileTimeLen(); hasCT && ctLen <= MaxUnrollTripProduct {
+				stepOps, innerTrip := pe.estimateBodyOpsAndInnerTrip(q.quotBody, 0)
+				extraPullOps := 0
+				if recv.pull != nil {
+					pOps, pTrip := pe.estimateBodyOpsAndInnerTrip(recv.pull.q.quotBody, 0)
+					extraPullOps = pOps
+					if pTrip > innerTrip {
+						innerTrip = pTrip
+					}
+				}
+				cumTrip := pe.tripProduct * ctLen * innerTrip
+				expandedOps := ctLen * (stepOps + extraPullOps)
+				if cumTrip <= MaxUnrollTripProduct && expandedOps <= MaxUnrollExpandedOps {
+					savedTrip := pe.tripProduct
+					pe.tripProduct = savedTrip * ctLen
+					acc := peBindDynamicLeaves(b, initVal)
+					accShape := initVal.shape
+					for i := 0; i < ctLen; i++ {
+						el, err := pe.pullElemAt(b, recv, i)
+						if err != nil {
+							pe.tripProduct = savedTrip
+							return peVal{}, true, err
+						}
+						el = peBindDynamicLeaves(b, el)
+						next, err := pe.execQuot(b, q, []peVal{acc, el}, "inject:into:")
+						if err != nil {
+							pe.tripProduct = savedTrip
+							return peVal{}, true, err
+						}
+						u, ok := UnifyShapes(accShape, next.shape)
+						if !ok || (i > 0 && !u.Equal(accShape)) {
+							pe.tripProduct = savedTrip
+							return peVal{}, true, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
+								accShape.String(), next.shape.String())
+						}
+						accShape = DefaultConcreteShape(u)
+						next, err = pe.coerceValToShape(b, next, accShape)
+						if err != nil {
+							pe.tripProduct = savedTrip
+							return peVal{}, true, err
+						}
+						acc = peBindDynamicLeaves(b, next)
+					}
+					pe.tripProduct = savedTrip
+					return acc, true, nil
+				}
 			}
 		}
 
@@ -2712,10 +3044,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			probeB := newPEBuilder(&pe.nextVarID, pe.usedNames)
 			pAcc := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pAccName}, accShape)
 			pEl := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pElName}, *recv.shape.Elem)
-			savedSteps, savedTrip := pe.steps, pe.tripProduct
+			savedSteps, savedTrip, savedDis := pe.steps, pe.tripProduct, pe.disableKnownFold
 			pe.tripProduct = 1
+			pe.disableKnownFold = true
 			probeNext, err := pe.execQuot(probeB, q, []peVal{pAcc, pEl}, "inject:into:")
-			pe.steps, pe.tripProduct = savedSteps, savedTrip
+			pe.steps, pe.tripProduct, pe.disableKnownFold = savedSteps, savedTrip, savedDis
 			if err != nil {
 				return peVal{}, true, err
 			}
@@ -2776,112 +3109,139 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		if !q.isQuot || len(q.quotParams) != 2 {
 			return peVal{}, true, fmt.Errorf("scan:into: expects a 2-parameter block")
 		}
-		if len(recv.knownElems) > 0 && isDeeplyKnown(recv) && isDeeplyKnown(initVal) && isQuotAllCapturesKnown(q) {
-			acc := initVal
-			accShape := initVal.shape
-			outElems := make([]peVal, len(recv.knownElems))
-			for i, el := range recv.knownElems {
-				subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-				next, err := pe.execQuot(subB, q, []peVal{acc, el}, "scan:into:")
-				if err != nil {
-					return peVal{}, true, err
-				}
-				u, ok := UnifyShapes(accShape, next.shape)
-				if !ok || (i > 0 && !u.Equal(accShape)) {
-					return peVal{}, true, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-						accShape.String(), next.shape.String())
-				}
-				accShape = DefaultConcreteShape(u)
-				acc, err = pe.coerceValToShape(b, next, accShape)
-				if err != nil {
-					return peVal{}, true, err
-				}
-				outElems[i] = acc
+		emitResidualScan := func(tb *peBuilder, rVal, iVal peVal) (peVal, error) {
+			re, err := pe.valToExpr(tb, rVal, false)
+			if err != nil {
+				return peVal{}, err
 			}
-			for i := range outElems {
-				cv, err := pe.coerceValToShape(b, outElems[i], accShape)
+			pAccName, pElName := tb.freshName("sacc"), tb.freshName("sel")
+			accShape := iVal.shape
+			if shapeHasFloatLit(accShape) {
+				probeB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+				pAcc := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pAccName}, accShape)
+				pEl := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pElName}, *rVal.shape.Elem)
+				savedSteps, savedTrip, savedDis := pe.steps, pe.tripProduct, pe.disableKnownFold
+				pe.tripProduct = 1
+				pe.disableKnownFold = true
+				probeNext, err := pe.execQuot(probeB, q, []peVal{pAcc, pEl}, "scan:into:")
+				pe.steps, pe.tripProduct, pe.disableKnownFold = savedSteps, savedTrip, savedDis
 				if err != nil {
-					return peVal{}, true, err
+					return peVal{}, err
 				}
-				outElems[i] = cv
+				u, ok := UnifyShapes(accShape, probeNext.shape)
+				if !ok {
+					return peVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
+						accShape.String(), probeNext.shape.String())
+				}
+				accShape = u
 			}
-			return peVal{shape: ArrayShape(len(outElems), accShape), knownElems: outElems}, true, nil
+			accShape = DefaultConcreteShape(accShape)
+			initCoerced, err := pe.coerceValToShape(tb, iVal, accShape)
+			if err != nil {
+				return peVal{}, err
+			}
+			ie, err := pe.valToExpr(tb, initCoerced, false)
+			if err != nil {
+				return peVal{}, err
+			}
+
+			subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+			vAcc := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pAccName}, accShape)
+			vEl := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pElName}, *rVal.shape.Elem)
+			savedTrip := pe.tripProduct
+			pe.tripProduct = 1
+			stepOut, err := pe.execQuot(subB, q, []peVal{vAcc, vEl}, "scan:into:")
+			pe.tripProduct = savedTrip
+			if err != nil {
+				return peVal{}, err
+			}
+			u, ok := UnifyShapes(accShape, stepOut.shape)
+			if !ok || !u.Equal(accShape) {
+				return peVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
+					accShape.String(), stepOut.shape.String())
+			}
+			if err := checkNoLiveFault(stepOut); err != nil {
+				return peVal{}, err
+			}
+			stepOut, err = pe.coerceValToShape(subB, stepOut, accShape)
+			if err != nil {
+				return peVal{}, err
+			}
+			se, err := pe.valToExpr(subB, stepOut, false)
+			if err != nil {
+				return peVal{}, err
+			}
+			var outSh Shape
+			if rVal.shape.ArrayLen > 0 {
+				outSh = ArrayShape(rVal.shape.ArrayLen, accShape)
+			} else {
+				outSh = SymbolicArrayShape(rVal.shape.DimSym, accShape)
+			}
+			return peVal{
+				shape:   outSh,
+				hasExpr: true,
+				expr: astKw(re, []string{"scan:", "into:"}, []ast.Expr{
+					ie,
+					astBlock([]string{pAccName, pElName}, subB.finish(se)),
+				}),
+			}, nil
 		}
 
-		re, err := pe.valToExpr(b, recv, false)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		pAccName, pElName := b.freshName("sacc"), b.freshName("sel")
-		accShape := initVal.shape
-		if shapeHasFloatLit(accShape) {
-			probeB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-			pAcc := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pAccName}, accShape)
-			pEl := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pElName}, *recv.shape.Elem)
-			savedSteps, savedTrip := pe.steps, pe.tripProduct
-			pe.tripProduct = 1
-			probeNext, err := pe.execQuot(probeB, q, []peVal{pAcc, pEl}, "scan:into:")
-			pe.steps, pe.tripProduct = savedSteps, savedTrip
+		if len(recv.knownElems) > 0 && isDeeplyKnown(recv) && isDeeplyKnown(initVal) && isQuotAllCapturesKnown(q) {
+			folded, okFold, err := pe.runPureKnownAttempt(func(foldB *peBuilder) (peVal, error) {
+				acc := initVal
+				accShape := initVal.shape
+				outElems := make([]peVal, len(recv.knownElems))
+				for i, el := range recv.knownElems {
+					next, err := pe.execQuot(foldB, q, []peVal{acc, el}, "scan:into:")
+					if err != nil {
+						return peVal{}, err
+					}
+					u, ok := UnifyShapes(accShape, next.shape)
+					if !ok || (i > 0 && !u.Equal(accShape)) {
+						return peVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
+							accShape.String(), next.shape.String())
+					}
+					if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(next) {
+						return peVal{}, errPEFoldNotPure
+					}
+					accShape = DefaultConcreteShape(u)
+					acc, err = pe.coerceValToShape(foldB, next, accShape)
+					if err != nil {
+						return peVal{}, err
+					}
+					outElems[i] = acc
+				}
+				for i := range outElems {
+					cv, err := pe.coerceValToShape(foldB, outElems[i], accShape)
+					if err != nil {
+						return peVal{}, err
+					}
+					outElems[i] = cv
+				}
+				return peVal{shape: ArrayShape(len(outElems), accShape), knownElems: outElems}, nil
+			})
 			if err != nil {
 				return peVal{}, true, err
 			}
-			u, ok := UnifyShapes(accShape, probeNext.shape)
-			if !ok {
-				return peVal{}, true, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-					accShape.String(), probeNext.shape.String())
+			if okFold {
+				origRecv, origInit := recv, initVal
+				folded.lazyExpr = makeLazyArrayExpr(b, func(tb *peBuilder) (ast.Expr, error) {
+					rv, err := emitResidualScan(tb, origRecv, origInit)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return rv.expr, nil
+				})
+				return folded, true, nil
 			}
-			accShape = u
-		}
-		accShape = DefaultConcreteShape(accShape)
-		initCoerced, err := pe.coerceValToShape(b, initVal, accShape)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		ie, err := pe.valToExpr(b, initCoerced, false)
-		if err != nil {
-			return peVal{}, true, err
 		}
 
-		subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-		vAcc := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pAccName}, accShape)
-		vEl := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pElName}, *recv.shape.Elem)
-		savedTrip := pe.tripProduct
-		pe.tripProduct = 1
-		stepOut, err := pe.execQuot(subB, q, []peVal{vAcc, vEl}, "scan:into:")
-		pe.tripProduct = savedTrip
+		rv, err := emitResidualScan(b, recv, initVal)
 		if err != nil {
 			return peVal{}, true, err
 		}
-		u, ok := UnifyShapes(accShape, stepOut.shape)
-		if !ok || !u.Equal(accShape) {
-			return peVal{}, true, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-				accShape.String(), stepOut.shape.String())
-		}
-		if err := checkNoLiveFault(stepOut); err != nil {
-			return peVal{}, true, err
-		}
-		stepOut, err = pe.coerceValToShape(subB, stepOut, accShape)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		se, err := pe.valToExpr(subB, stepOut, false)
-		if err != nil {
-			return peVal{}, true, err
-		}
-		var outSh Shape
-		if recv.shape.ArrayLen > 0 {
-			outSh = ArrayShape(recv.shape.ArrayLen, accShape)
-		} else {
-			outSh = SymbolicArrayShape(recv.shape.DimSym, accShape)
-		}
-		return peVal{
-			shape:   outSh,
-			hasExpr: true,
-			expr: astKw(re, []string{"scan:", "into:"}, []ast.Expr{
-				ie,
-				astBlock([]string{pAccName, pElName}, subB.finish(se)),
-			}),
-		}, true, nil
+		return rv, true, nil
 	}
 
 	return peVal{}, false, nil
