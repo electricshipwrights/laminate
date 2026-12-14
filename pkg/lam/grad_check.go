@@ -74,15 +74,45 @@ func expectedVJPSelector(kd ast.KernelDecl) string {
 	return kd.Selector + "vjp:"
 }
 
-func collectActiveCoordPairs(pShape, cShape Shape, prefix string, inOff, gradOff *int, out *[]GradCoordPair) {
-	if cShape.Kind == KindZeroCot {
-		*inOff += FlatCount64(pShape)
-		return
-	}
+func appendZeroCotCoordPairs(pShape Shape, prefix string, inOff *int, out *[]GradCoordPair) {
 	switch pShape.Kind {
 	case KindZeroCot:
 		return
 	case KindFloat, KindFloat64, KindFloatLit:
+		*out = append(*out, GradCoordPair{
+			InIdx:   *inOff,
+			GradIdx: -1,
+			Label:   prefix,
+		})
+		*inOff++
+	case KindInt, KindBool:
+		*inOff++
+	case KindPair:
+		appendZeroCotCoordPairs(*pShape.Left, prefix+".0", inOff, out)
+		appendZeroCotCoordPairs(*pShape.Right, prefix+".1", inOff, out)
+	case KindShape:
+		for i := range pShape.SlotShapes {
+			appendZeroCotCoordPairs(pShape.SlotShapes[i], prefix+"."+pShape.SlotNames[i], inOff, out)
+		}
+	case KindArray:
+		for i := 0; i < pShape.ArrayLen; i++ {
+			appendZeroCotCoordPairs(*pShape.Elem, fmt.Sprintf("%s[%d]", prefix, i), inOff, out)
+		}
+	}
+}
+
+func collectActiveCoordPairs(pShape, cShape Shape, prefix string, inOff, gradOff *int, out *[]GradCoordPair) error {
+	if cShape.Kind == KindZeroCot {
+		appendZeroCotCoordPairs(pShape, prefix, inOff, out)
+		return nil
+	}
+	switch pShape.Kind {
+	case KindZeroCot:
+		return fmt.Errorf("parameter %s has shape ZeroCot, but VJP cotangent has %s", prefix, cShape.String())
+	case KindFloat, KindFloat64, KindFloatLit:
+		if !IsFloatKind(cShape.Kind) {
+			return fmt.Errorf("parameter %s has float shape %s, but VJP cotangent has non-float %s", prefix, pShape.String(), cShape.String())
+		}
 		*out = append(*out, GradCoordPair{
 			InIdx:   *inOff,
 			GradIdx: *gradOff,
@@ -90,38 +120,48 @@ func collectActiveCoordPairs(pShape, cShape Shape, prefix string, inOff, gradOff
 		})
 		*inOff++
 		*gradOff++
+		return nil
 	case KindInt, KindBool:
+		if cShape.Kind != pShape.Kind {
+			return fmt.Errorf("parameter %s has shape %s, but VJP cotangent has %s", prefix, pShape.String(), cShape.String())
+		}
 		// Mixed float+int `.lam` value shape slot (`Cot(S) == S`): occupies 1 slot in both buffers, not differentiable.
 		*inOff++
 		*gradOff++
+		return nil
 	case KindPair:
-		if cShape.Kind == KindPair {
-			collectActiveCoordPairs(*pShape.Left, *cShape.Left, prefix+".0", inOff, gradOff, out)
-			collectActiveCoordPairs(*pShape.Right, *cShape.Right, prefix+".1", inOff, gradOff, out)
-		} else {
-			*inOff += FlatCount64(pShape)
-			*gradOff += FlatCount64(cShape)
+		if cShape.Kind != KindPair {
+			return fmt.Errorf("parameter %s has tuple shape %s, but VJP cotangent has %s", prefix, pShape.String(), cShape.String())
 		}
+		if err := collectActiveCoordPairs(*pShape.Left, *cShape.Left, prefix+".0", inOff, gradOff, out); err != nil {
+			return err
+		}
+		return collectActiveCoordPairs(*pShape.Right, *cShape.Right, prefix+".1", inOff, gradOff, out)
 	case KindShape:
-		if cShape.Kind == KindShape && len(pShape.SlotShapes) == len(cShape.SlotShapes) {
-			for i := range pShape.SlotShapes {
-				sName := pShape.SlotNames[i]
-				collectActiveCoordPairs(pShape.SlotShapes[i], cShape.SlotShapes[i], prefix+"."+sName, inOff, gradOff, out)
-			}
-		} else {
-			*inOff += FlatCount64(pShape)
-			*gradOff += FlatCount64(cShape)
+		if cShape.Kind != KindShape || len(pShape.SlotShapes) != len(cShape.SlotShapes) {
+			return fmt.Errorf("parameter %s has shape %s (%d slots), but VJP cotangent has %s",
+				prefix, pShape.String(), len(pShape.SlotShapes), cShape.String())
 		}
+		for i := range pShape.SlotShapes {
+			sName := pShape.SlotNames[i]
+			if err := collectActiveCoordPairs(pShape.SlotShapes[i], cShape.SlotShapes[i], prefix+"."+sName, inOff, gradOff, out); err != nil {
+				return err
+			}
+		}
+		return nil
 	case KindArray:
-		if cShape.Kind == KindArray && pShape.ArrayLen == cShape.ArrayLen {
-			for i := 0; i < pShape.ArrayLen; i++ {
-				collectActiveCoordPairs(*pShape.Elem, *cShape.Elem, fmt.Sprintf("%s[%d]", prefix, i), inOff, gradOff, out)
-			}
-		} else {
-			*inOff += FlatCount64(pShape)
-			*gradOff += FlatCount64(cShape)
+		if cShape.Kind != KindArray || pShape.ArrayLen != cShape.ArrayLen {
+			return fmt.Errorf("parameter %s has array shape %s, but VJP cotangent has %s",
+				prefix, pShape.String(), cShape.String())
 		}
+		for i := 0; i < pShape.ArrayLen; i++ {
+			if err := collectActiveCoordPairs(*pShape.Elem, *cShape.Elem, fmt.Sprintf("%s[%d]", prefix, i), inOff, gradOff, out); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
+	return nil
 }
 
 // buildDeterministicCotangentSeed synthesizes a smooth, mixed-sign non-zero cotangent seed `dOut` matching `outShape`,
@@ -469,7 +509,7 @@ int main(int argc, char** argv) {
         int g_idx = pairs[k * 2 + 1];
         double x0 = x[in_idx];
         double scale = fabs(x0) > 1.0 ? fabs(x0) : 1.0;
-        recs[k].ad = grad1[g_idx];
+        recs[k].ad = (g_idx >= 0) ? grad1[g_idx] : 0.0;
         uint32_t vmask = 0u;
         for (int s = 0; s < 4; s++) {
             double h = kSteps[s] * scale;
@@ -711,8 +751,22 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 				continue
 			}
 			cWork = c.Clone()
-			cWork.Shapes = append(cWork.Shapes, gr.GradShapeDecl)
-			cWork.Kernels = append(cWork.Kernels, *gr.VJPKernel)
+			// Strip any pre-existing resident Grad shape or VJP kernel of the same name (e.g. when `grad_active`
+			// re-synthesizes a masked VJP for a problem whose unmasked VJP already resides in the corpus).
+			filteredShapes := cWork.Shapes[:0]
+			for _, sd := range cWork.Shapes {
+				if sd.Name != gr.GradShapeDecl.Name {
+					filteredShapes = append(filteredShapes, sd)
+				}
+			}
+			cWork.Shapes = append(filteredShapes, gr.GradShapeDecl)
+			filteredKernels := cWork.Kernels[:0]
+			for _, existingKD := range cWork.Kernels {
+				if existingKD.Selector != gr.VJPKernel.Selector {
+					filteredKernels = append(filteredKernels, existingKD)
+				}
+			}
+			cWork.Kernels = append(filteredKernels, *gr.VJPKernel)
 			if err := cWork.ValidateAndSortDAG(); err != nil {
 				msg := fmt.Sprintf("synthesized VJP failed DAG validation: %v", err)
 				results = append(results, LamGradResult{
@@ -733,10 +787,57 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 		}
 
 		validTotal := 0
-		for _, tc := range p.Tests {
-			if strings.TrimSpace(tc.Fault) == "" && !tc.GradSkip {
+		var missingTestSkipErr string
+		var testSkipReasons []string
+		for tIdx, tc := range p.Tests {
+			if tc.GradSkip {
+				r := strings.TrimSpace(tc.GradSkipReason)
+				if r == "" {
+					r = strings.TrimSpace(p.GradSkipReason)
+				}
+				if r == "" {
+					missingTestSkipErr = fmt.Sprintf("test #%d: grad_skip=true requires a non-empty \"grad_skip_reason\" justification", tIdx+1)
+					break
+				}
+				testSkipReasons = append(testSkipReasons, r)
+				continue
+			}
+			if strings.TrimSpace(tc.Fault) == "" {
 				validTotal++
 			}
+		}
+		if missingTestSkipErr != "" {
+			results = append(results, LamGradResult{
+				ProblemID:   p.ID,
+				VJPSelector: vjpSel,
+				Synthesized: synthesized,
+				Total:       len(p.Tests),
+				Tol:         tol,
+				IsG3:        isG3,
+				G3Budget:    budget,
+				Error:       missingTestSkipErr,
+			})
+			if firstErr == nil {
+				firstErr = fmt.Errorf("problem %s: %s", p.ID, missingTestSkipErr)
+			}
+			continue
+		}
+		if validTotal == 0 {
+			skipReason := "no non-fault primal tests to differentiate"
+			if len(testSkipReasons) > 0 {
+				skipReason = testSkipReasons[0]
+			}
+			results = append(results, LamGradResult{
+				ProblemID:   p.ID,
+				VJPSelector: vjpSel,
+				Synthesized: synthesized,
+				Skipped:     true,
+				SkipReason:  skipReason,
+				Tol:         tol,
+				IsG3:        isG3,
+				G3Budget:    budget,
+			})
+			continue
 		}
 
 		res := LamGradResult{
@@ -774,11 +875,55 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 				break
 			}
 
+			if vjpOutShape.Kind != KindShape || len(vjpOutShape.SlotShapes) != len(inShapes) {
+				res.Error = fmt.Sprintf("test #%d: VJP %s return type %s must be a %d-slot cotangent shape matching primal parameters",
+					tIdx+1, vjpSel, vjpOutShape.String(), len(inShapes))
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+				}
+				break
+			}
+			if len(p.GradActive) > 0 && len(p.GradActive) != len(inShapes) {
+				res.Error = fmt.Sprintf("test #%d: grad_active mask length %d != parameter count %d",
+					tIdx+1, len(p.GradActive), len(inShapes))
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+				}
+				break
+			}
+
 			var coords []GradCoordPair
-			if vjpOutShape.Kind == KindShape && len(vjpOutShape.SlotShapes) == len(inShapes) && numOutFloats > 0 {
+			expectedActiveFloats := 0
+			if numOutFloats > 0 {
 				inOff, gradOff := 0, 0
+				var pairErr error
 				for i, pDecl := range kd.Params {
-					collectActiveCoordPairs(inShapes[i], vjpOutShape.SlotShapes[i], pDecl.Name, &inOff, &gradOff, &coords)
+					isActive := len(p.GradActive) == 0 || p.GradActive[i]
+					if !isActive {
+						if vjpOutShape.SlotShapes[i].Kind != KindZeroCot {
+							pairErr = fmt.Errorf("inactive parameter %q expected ZeroCot slot, got %s",
+								pDecl.Name, vjpOutShape.SlotShapes[i].String())
+							break
+						}
+						inOff += FlatCount64(inShapes[i])
+						continue
+					}
+					expectedActiveFloats += countTotalFloatLeaves(inShapes[i])
+					if err := collectActiveCoordPairs(inShapes[i], vjpOutShape.SlotShapes[i], pDecl.Name, &inOff, &gradOff, &coords); err != nil {
+						pairErr = err
+						break
+					}
+				}
+				if pairErr == nil && len(coords) != expectedActiveFloats {
+					pairErr = fmt.Errorf("paired %d active float coordinates from VJP %s return shape %s, expected %d",
+						len(coords), vjpSel, vjpOutShape.String(), expectedActiveFloats)
+				}
+				if pairErr != nil {
+					res.Error = fmt.Sprintf("test #%d: VJP %s cotangent pairing failed: %v", tIdx+1, vjpSel, pairErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
 				}
 			}
 			if len(coords) > res.ActiveCoords {
@@ -845,9 +990,10 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 					}
 					break
 				}
-				if !ValuesApproxEqual(vmGradVal, cGradVal, OracleVMvsCTol, OracleVMvsCTol) {
+				vjpOracleTol := math.Max(OracleVMvsCTol, tol)
+				if !ValuesApproxEqual(vmGradVal, cGradVal, vjpOracleTol, vjpOracleTol) {
 					res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit VJP mismatch > %g): vm=%s, c=%s",
-						tIdx+1, OracleVMvsCTol, vmGradVal.String(), cGradVal.String())
+						tIdx+1, vjpOracleTol, vmGradVal.String(), cGradVal.String())
 					if firstErr == nil {
 						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}

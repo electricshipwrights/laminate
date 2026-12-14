@@ -205,10 +205,11 @@ func metalCompileCommand(binPath, srcPath string) (*exec.Cmd, error) {
 }
 
 type LamTestCase struct {
-	In       []any  `json:"in"`
-	Out      any    `json:"out,omitempty"`
-	Fault    string `json:"fault,omitempty"`
-	GradSkip bool   `json:"grad_skip,omitempty"`
+	In             []any  `json:"in"`
+	Out            any    `json:"out,omitempty"`
+	Fault          string `json:"fault,omitempty"`
+	GradSkip       bool   `json:"grad_skip,omitempty"`
+	GradSkipReason string `json:"grad_skip_reason,omitempty"`
 }
 
 // DefaultG2Tol is the default relative/absolute parity tolerance (`1e-6`, G2).
@@ -2323,7 +2324,11 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 		}
 		var sumWDyn, sumRaw, sumN float64
 		var probErr error
+		validTests := 0
 		for tIdx, tc := range p.Tests {
+			if strings.TrimSpace(tc.Fault) != "" {
+				continue
+			}
 			inVals, inShapes, _, _, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
 			if err != nil {
 				probErr = fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
@@ -2335,6 +2340,7 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 				probErr = fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
 				break
 			}
+			validTests++
 			nPrim := PrimaryItemCount(inShapes, outVal.Shape)
 			rawOps := vm.DynamicOpCost()
 			sumRaw += rawOps
@@ -2347,10 +2353,13 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 			}
 			continue
 		}
-		nt := float64(len(p.Tests))
+		if validTests == 0 {
+			continue
+		}
+		nt := float64(validTests)
 		st := EntryDynamicStat{
 			ProblemID:      p.ID,
-			TestsEvaluated: len(p.Tests),
+			TestsEvaluated: validTests,
 			MeanRawOps:     sumRaw / nt,
 			MeanPrimaryN:   sumN / nt,
 			WDyn:           sumWDyn / nt,

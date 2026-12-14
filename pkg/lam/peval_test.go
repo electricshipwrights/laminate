@@ -922,8 +922,8 @@ kernel oobBranch: f32 x idx: i32 q -> f32 [
 		t.Fatalf("ParseCorpus(cOOBBranch): %v", err)
 	}
 	_, vmOOBErr := NewVM(cOOBBranch).EvalKernel(cOOBBranch.KernelMap()["oobBranch:idx:"], []Value{FloatVal64(7.0), IntVal(3)})
-	if vmOOBErr == nil || !strings.Contains(vmOOBErr.Error(), "out of bounds") {
-		t.Fatalf("Finding #7 expected VM out-of-bounds error (not div-by-zero), got: %v", vmOOBErr)
+	if vmOOBErr == nil || (!strings.Contains(vmOOBErr.Error(), "out of bounds") && !strings.Contains(vmOOBErr.Error(), "FAULT_OOB")) {
+		t.Fatalf("Finding #7 expected VM out-of-bounds / FAULT_OOB error (not div-by-zero), got: %v", vmOOBErr)
 	}
 	mkOOB, err := CompileKernel(cOOBBranch, cOOBBranch.KernelMap()["oobBranch:idx:"], []Shape{ScalarShape(KindFloat), ScalarShape(KindInt)}, ScalarShape(KindFloat), TargetMetal)
 	if err != nil {

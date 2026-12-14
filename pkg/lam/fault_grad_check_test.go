@@ -484,3 +484,147 @@ kernel sqVal: f32 x vjp: f32 dOut -> BadAD_Kernel_sqVal_1Grad [
 		t.Fatalf("expected missing grad_skip_reason error, got %v", err)
 	}
 }
+
+func TestPR5ReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+
+	// 1. Exact `-1e-6` boundary for `f64` `sqrt` returns `0.0` cleanly on VM, C, c-emu, and Metal, while `< -1e-6` raises FAULT_DOMAIN.
+	const srcSqrt64 = `
+module Sqrt64Edge
+kernel sqrt64: f64 x -> f64 [ x sqrt ]
+`
+	cSq64, err := ast.ParseCorpus(srcSqrt64)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSq64): %v", err)
+	}
+	probsSq64 := []LamProblem{{
+		ID: "sqrt64:",
+		Tests: []LamTestCase{
+			{In: []any{-1e-6}, Out: 0.0},
+			{In: []any{-1.01e-6}, Fault: "FAULT_DOMAIN"},
+		},
+	}}
+	backendSq := "vm"
+	if HasCCompiler() {
+		backendSq = "c-emu"
+		if _, err := VerifyLamCorpus(cSq64, probsSq64, true, "both"); err != nil {
+			t.Fatalf("Finding #1 VerifyLamCorpus(both) f64 sqrt -1e-6 failed: %v", err)
+		}
+	}
+	if _, err := VerifyLamCorpus(cSq64, probsSq64, true, backendSq); err != nil {
+		t.Fatalf("Finding #1 VerifyLamCorpus(%s) f64 sqrt -1e-6 failed: %v", backendSq, err)
+	}
+
+	// 2. `grad_active` works cleanly even when resident `vjp:` and `Grad` shape already exist in the corpus.
+	if HasCCompiler() {
+		const srcResMask = `
+module ResMask
+kernel prod: f32 x scale: f32 k -> f32 [ x * x * k ]
+`
+		cBase, err := ast.ParseCorpus(srcResMask)
+		if err != nil {
+			t.Fatalf("ParseCorpus(cBase): %v", err)
+		}
+		grFull, err := DifferentiateTarget(cBase, "kernel.prod:scale:", GradOptions{})
+		if err != nil {
+			t.Fatalf("DifferentiateTarget(prod:scale:): %v", err)
+		}
+		cWithResidentVJP, err := ast.ParseCorpus(srcResMask + "\n" + grFull.FormatDecls(false))
+		if err != nil {
+			t.Fatalf("ParseCorpus(cWithResidentVJP): %v", err)
+		}
+		probsMasked := []LamProblem{{
+			ID:         "prod:scale:",
+			GradActive: []bool{true, false},
+			Tests:      []LamTestCase{{In: []any{3.0, 2.5}, Out: 22.5}},
+		}}
+		grRes, err := VerifyLamCorpusGrad(cWithResidentVJP, probsMasked, false, "c-emu")
+		if err != nil {
+			t.Fatalf("Finding #2 VerifyLamCorpusGrad with grad_active + resident VJP failed: %v", err)
+		}
+		if len(grRes) != 1 || grRes[0].ActiveCoords != 1 {
+			t.Fatalf("Finding #2 expected 1 active coordinate, got %+v", grRes)
+		}
+
+		// 3. Per-test `grad_skip` requires `grad_skip_reason`, all-skipped/all-fault problems report `Skipped: true` (never `PASS 0/0`),
+		// and malformed resident `vjp:` return shapes or bogus `ZeroCot` claims fail loudly.
+		probsNoReason := []LamProblem{{
+			ID:    "prod:scale:",
+			Tests: []LamTestCase{{In: []any{3.0, 2.5}, Out: 22.5, GradSkip: true}},
+		}}
+		if _, err := VerifyLamCorpusGrad(cBase, probsNoReason, true, "c"); err == nil || !strings.Contains(err.Error(), "grad_skip_reason") {
+			t.Fatalf("Finding #3a expected per-test grad_skip without reason to fail, got %v", err)
+		}
+		probsAllFault := []LamProblem{{
+			ID:    "sqrt64:",
+			Tests: []LamTestCase{{In: []any{-2.0}, Fault: "FAULT_DOMAIN"}},
+		}}
+		resAllFault, err := VerifyLamCorpusGrad(cSq64, probsAllFault, true, "c")
+		if err != nil || len(resAllFault) != 1 || !resAllFault[0].Skipped {
+			t.Fatalf("Finding #3b expected all-fault problem to be marked Skipped=true, got res=%+v err=%v", resAllFault, err)
+		}
+		cBadResidentShape, err := ast.ParseCorpus(`
+module BadResShape
+shape WrongGrad { i32 dX }
+kernel sqBad: f32 x -> f32 [ x * x ]
+kernel sqBad: f32 x vjp: f32 dOut -> WrongGrad [ WrongGrad dX: 0 ]
+`)
+		if err != nil {
+			t.Fatalf("ParseCorpus(cBadResidentShape): %v", err)
+		}
+		if _, err := VerifyLamCorpusGrad(cBadResidentShape, []LamProblem{{ID: "sqBad:", Tests: []LamTestCase{{In: []any{2.0}, Out: 4.0}}}}, false, "c"); err == nil {
+			t.Fatalf("Finding #3c expected malformed resident VJP return shape to fail G4")
+		}
+		cBogusZeroCot, err := ast.ParseCorpus(`
+module BogusZC
+shape ZCGrad { ZeroCot dX }
+kernel sqZC: f32 x -> f32 [ x * x ]
+kernel sqZC: f32 x vjp: f32 dOut -> ZCGrad [ ZCGrad dX: ZeroCot ]
+`)
+		if err != nil {
+			t.Fatalf("ParseCorpus(cBogusZeroCot): %v", err)
+		}
+		if _, err := VerifyLamCorpusGrad(cBogusZeroCot, []LamProblem{{ID: "sqZC:", Tests: []LamTestCase{{In: []any{2.0}, Out: 4.0}}}}, false, "c"); err == nil {
+			t.Fatalf("Finding #3d expected bogus ZeroCot resident VJP on active x*x to fail G4 FD check")
+		}
+	}
+
+	// 4. 2-pass fault re-emit rollback inside `inject:into:` / `materializeArray` preserves top-level constant initialization and scratch budgets.
+	const srcRollbackConst = `
+module RollbackConst
+BigC := (5000 iota) inject: 0.0 into: [ :a :i | a + (i * 0.001) ].
+kernel foldFaultConst: f32[N] xs -> f32 [
+    xs inject: 0.0 into: [ :acc :x | acc + (BigC / x) ]
+]
+`
+	cRBC, err := ast.ParseCorpus(srcRollbackConst)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cRBC): %v", err)
+	}
+	probsRBC := []LamProblem{{
+		ID: "foldFaultConst:",
+		Tests: []LamTestCase{
+			{In: []any{[]any{2.0, 4.0}}, Out: []any{}},
+			{In: []any{[]any{2.0, 0.0}}, Fault: "FAULT_DIV_ZERO"},
+		},
+	}}
+	if _, err := VerifyLamCorpus(cRBC, probsRBC, true, backendSq); err != nil {
+		t.Fatalf("Finding #4 2-pass fault rollback with runtime BigC constant failed: %v", err)
+	}
+
+	// 5. `ComputeDynamicCosts` (`lam stats -problems`) skips expected `"fault"` fixtures and averages over non-fault tests cleanly.
+	rep, err := ComputeDynamicCosts(cSq64, []LamProblem{{
+		ID: "sqrt64:",
+		Tests: []LamTestCase{
+			{In: []any{4.0}, Out: 2.0},
+			{In: []any{-1.0}, Fault: "FAULT_DOMAIN"},
+		},
+	}})
+	if err != nil {
+		t.Fatalf("Finding #5 ComputeDynamicCosts failed on suite containing fault fixture: %v", err)
+	}
+	st, ok := rep.ByProblem["sqrt64:"]
+	if !ok || st.TestsEvaluated != 1 || st.WDyn != 28.0 {
+		t.Fatalf("Finding #5 unexpected EntryDynamicStat: %+v", st)
+	}
+}
