@@ -298,19 +298,21 @@ type polySpecKey struct {
 }
 
 type SymVal struct {
-	Kind     Kind
-	Shape    Shape
-	Expr     string   // C/MSL SSA scalar expression for KindFloat, KindFloat64, KindInt, KindBool
-	ConstF64 float64  // exact 64-bit compile-time value when Kind == KindFloatLit && PolyOp == ""
-	PolyID   int      // unique DAG node ID (> 0) for memoizing `specializeFloatSym` on non-constant `KindFloatLit`
-	PolyOp   string   // deferred polymorphic float op ("+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "select", "from_i32", "phi64")
-	PolyCond string   // condition expression when PolyOp == "select"
-	PolyA    *SymVal  // left/unary/true operand for PolyOp
-	PolyB    *SymVal  // right/false operand for PolyOp
-	Left     *SymVal  // KindPair
-	Right    *SymVal  // KindPair
-	Fields   []SymVal // KindShape
-	Arr      *SymArray
+	Kind          Kind
+	Shape         Shape
+	Expr          string   // C/MSL SSA scalar expression for KindFloat, KindFloat64, KindInt, KindBool
+	FaultExpr     string   // C/MSL uint32_t/uint expression for value-carried fault taint ("" == compile-time 0u)
+	ConstF64      float64  // exact 64-bit compile-time value when Kind == KindFloatLit && PolyOp == ""
+	PolyID        int      // unique DAG node ID (> 0) for memoizing `specializeFloatSym` on non-constant `KindFloatLit`
+	PolyOp        string   // deferred polymorphic float op ("+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "select", "from_i32", "phi64")
+	PolyCond      string   // condition expression when PolyOp == "select"
+	PolyCondFault string   // condition fault taint when PolyOp == "select"
+	PolyA         *SymVal  // left/unary/true operand for PolyOp
+	PolyB         *SymVal  // right/false operand for PolyOp
+	Left          *SymVal  // KindPair
+	Right         *SymVal  // KindPair
+	Fields        []SymVal // KindShape
+	Arr           *SymArray
 
 	// KindQuot (compile-time lexical block closure):
 	QuotParams  []string
@@ -323,7 +325,8 @@ type SymVal struct {
 type SymArray struct {
 	Len        int
 	ElemShape  Shape
-	IsComputed bool // true if produced by collect:/with:collect: and not yet materialized
+	IsComputed bool   // true if produced by collect:/with:collect: and not yet materialized
+	ArrFault   string // optional array-wide taint expression
 	ElemAt     func(c *compiler, idxExpr string) (SymVal, error)
 }
 
@@ -455,6 +458,89 @@ func (c *compiler) popHeapScope() []string {
 	return top
 }
 
+type compilerCheckpoint struct {
+	linesLen          int
+	constLinesLen     int
+	nextID            int
+	nextConstID       int
+	usesDF64          bool
+	hasHoistedDF64    bool
+	metalScratchWords int
+	heapScopeLens     []int
+	polyScopesSnap    []map[polySpecKey]SymVal
+	nextPolyID        int
+	constCacheSnap    map[string]SymVal
+	fileConstDeclsLen int
+	nextTableID       int
+}
+
+func (c *compiler) checkpoint() compilerCheckpoint {
+	ccSnap := make(map[string]SymVal, len(c.constCache))
+	for k, v := range c.constCache {
+		ccSnap[k] = v
+	}
+	heapLens := make([]int, len(c.heapScopes))
+	for i, hs := range c.heapScopes {
+		heapLens[i] = len(hs)
+	}
+	polySnap := make([]map[polySpecKey]SymVal, len(c.polyScopes))
+	for i, ps := range c.polyScopes {
+		cpMap := make(map[polySpecKey]SymVal, len(ps))
+		for k, v := range ps {
+			cpMap[k] = v
+		}
+		polySnap[i] = cpMap
+	}
+	return compilerCheckpoint{
+		linesLen:          len(c.lines),
+		constLinesLen:     len(c.constLines),
+		nextID:            c.nextID,
+		nextConstID:       c.nextConstID,
+		usesDF64:          c.usesDF64,
+		hasHoistedDF64:    c.hasHoistedDF64,
+		metalScratchWords: c.metalScratchWords,
+		heapScopeLens:     heapLens,
+		polyScopesSnap:    polySnap,
+		nextPolyID:        c.nextPolyID,
+		constCacheSnap:    ccSnap,
+		fileConstDeclsLen: len(c.fileConstDecls),
+		nextTableID:       c.nextTableID,
+	}
+}
+
+func (c *compiler) restore(cp compilerCheckpoint) {
+	c.lines = c.lines[:cp.linesLen]
+	c.constLines = c.constLines[:cp.constLinesLen]
+	c.nextID = cp.nextID
+	c.nextConstID = cp.nextConstID
+	c.usesDF64 = cp.usesDF64
+	c.hasHoistedDF64 = cp.hasHoistedDF64
+	c.metalScratchWords = cp.metalScratchWords
+	if len(c.heapScopes) > len(cp.heapScopeLens) {
+		c.heapScopes = c.heapScopes[:len(cp.heapScopeLens)]
+	}
+	for i := 0; i < len(c.heapScopes) && i < len(cp.heapScopeLens); i++ {
+		c.heapScopes[i] = c.heapScopes[i][:cp.heapScopeLens[i]]
+	}
+	polyRestored := make([]map[polySpecKey]SymVal, len(cp.polyScopesSnap))
+	for i, ps := range cp.polyScopesSnap {
+		cpMap := make(map[polySpecKey]SymVal, len(ps))
+		for k, v := range ps {
+			cpMap[k] = v
+		}
+		polyRestored[i] = cpMap
+	}
+	c.polyScopes = polyRestored
+	c.nextPolyID = cp.nextPolyID
+	ccSnap := make(map[string]SymVal, len(cp.constCacheSnap))
+	for k, v := range cp.constCacheSnap {
+		ccSnap[k] = v
+	}
+	c.constCache = ccSnap
+	c.fileConstDecls = c.fileConstDecls[:cp.fileConstDeclsLen]
+	c.nextTableID = cp.nextTableID
+}
+
 func (c *compiler) allocLocalScratch(prefix string, elemCType string, totalWords int, caller string) (string, error) {
 	if totalWords <= 0 {
 		totalWords = 1
@@ -542,6 +628,162 @@ func (c *compiler) letScalar(k Kind, expr string) SymVal {
 	return SymVal{Kind: k, Shape: ScalarShape(k), Expr: v}
 }
 
+func (c *compiler) faultUintType() string {
+	if c.target == TargetMetal {
+		return "uint"
+	}
+	return "uint32_t"
+}
+
+func (c *compiler) letFault(expr string) string {
+	if expr == "" || expr == "0u" {
+		return ""
+	}
+	v := c.fresh("flt")
+	c.emit("const %s %s = %s;", c.faultUintType(), v, expr)
+	return v
+}
+
+func (c *compiler) orFaultExprs(exprs ...string) string {
+	var uniq []string
+	seen := map[string]bool{}
+	for _, e := range exprs {
+		if e == "" || e == "0u" || seen[e] {
+			continue
+		}
+		seen[e] = true
+		uniq = append(uniq, e)
+	}
+	if len(uniq) == 0 {
+		return ""
+	}
+	if len(uniq) == 1 {
+		return uniq[0]
+	}
+	parts := make([]string, len(uniq))
+	for i, u := range uniq {
+		parts[i] = "(" + u + ")"
+	}
+	return c.letFault(strings.Join(parts, " | "))
+}
+
+func (c *compiler) muxFaultExpr(condExpr, tFault, fFault string) string {
+	if (tFault == "" || tFault == "0u") && (fFault == "" || fFault == "0u") {
+		return ""
+	}
+	if tFault == fFault {
+		return tFault
+	}
+	tf := tFault
+	if tf == "" {
+		tf = "0u"
+	}
+	ff := fFault
+	if ff == "" {
+		ff = "0u"
+	}
+	return c.letFault(fmt.Sprintf("((%s) ? (%s) : (%s))", condExpr, tf, ff))
+}
+
+func (c *compiler) attachFaultToSym(v SymVal, fExpr string) SymVal {
+	if fExpr == "" || fExpr == "0u" {
+		return v
+	}
+	switch v.Kind {
+	case KindFloat, KindFloat64, KindFloatLit, KindInt, KindBool, KindZeroCot:
+		v.FaultExpr = c.orFaultExprs(v.FaultExpr, fExpr)
+		return v
+	case KindPair:
+		l := c.attachFaultToSym(*v.Left, fExpr)
+		r := c.attachFaultToSym(*v.Right, fExpr)
+		v.Left = &l
+		v.Right = &r
+		v.FaultExpr = c.orFaultExprs(v.FaultExpr, fExpr)
+		return v
+	case KindShape:
+		cp := make([]SymVal, len(v.Fields))
+		for i, fv := range v.Fields {
+			cp[i] = c.attachFaultToSym(fv, fExpr)
+		}
+		v.Fields = cp
+		v.FaultExpr = c.orFaultExprs(v.FaultExpr, fExpr)
+		return v
+	case KindArray:
+		src := v.Arr
+		combArrFault := c.orFaultExprs(src.ArrFault, fExpr)
+		wrapped := &SymArray{
+			Len:        src.Len,
+			ElemShape:  src.ElemShape,
+			IsComputed: src.IsComputed,
+			ArrFault:   combArrFault,
+			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				el, err := src.ElemAt(cc, idxExpr)
+				if err != nil {
+					return SymVal{}, err
+				}
+				return cc.attachFaultToSym(el, fExpr), nil
+			},
+		}
+		v.Arr = wrapped
+		v.FaultExpr = c.orFaultExprs(v.FaultExpr, fExpr)
+		return v
+	default:
+		return v
+	}
+}
+
+func symHasAnyFault(v SymVal) bool {
+	if v.FaultExpr != "" && v.FaultExpr != "0u" {
+		return true
+	}
+	switch v.Kind {
+	case KindFloatLit:
+		if v.PolyCondFault != "" && v.PolyCondFault != "0u" {
+			return true
+		}
+		if v.PolyA != nil && symHasAnyFault(*v.PolyA) {
+			return true
+		}
+		if v.PolyB != nil && symHasAnyFault(*v.PolyB) {
+			return true
+		}
+	case KindPair:
+		return symHasAnyFault(*v.Left) || symHasAnyFault(*v.Right)
+	case KindShape:
+		for _, fv := range v.Fields {
+			if symHasAnyFault(fv) {
+				return true
+			}
+		}
+	case KindArray:
+		if v.Arr != nil && v.Arr.ArrFault != "" && v.Arr.ArrFault != "0u" {
+			return true
+		}
+	}
+	return false
+}
+
+func isSimpleCIdent(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (i > 0 && ch >= '0' && ch <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isFiniteFloatLiteralExpr(s string) bool {
+	trim := strings.TrimSuffix(s, "f")
+	if v, err := strconv.ParseFloat(trim, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		return true
+	}
+	return false
+}
+
 func fmtF32Literal(f float32) string {
 	if math.IsNaN(float64(f)) {
 		return "(NAN)"
@@ -609,15 +851,18 @@ func (c *compiler) promoteIntToFloatLit(v SymVal) SymVal {
 		return v
 	}
 	if iv, ok := parseConstI32Expr(v.Expr); ok {
-		return makeConstFloatLitSym(float64(iv))
+		out := makeConstFloatLitSym(float64(iv))
+		out.FaultExpr = v.FaultExpr
+		return out
 	}
 	vc := v
 	return SymVal{
-		Kind:   KindFloatLit,
-		Shape:  ScalarShape(KindFloatLit),
-		PolyID: c.allocPolyID(),
-		PolyOp: "from_i32",
-		PolyA:  &vc,
+		Kind:      KindFloatLit,
+		Shape:     ScalarShape(KindFloatLit),
+		PolyID:    c.allocPolyID(),
+		PolyOp:    "from_i32",
+		PolyA:     &vc,
+		FaultExpr: v.FaultExpr,
 	}
 }
 
@@ -649,7 +894,9 @@ func (c *compiler) makePolyBinary(op string, a, b SymVal) SymVal {
 			canFold = false
 		}
 		if canFold && !math.IsNaN(res) && !math.IsInf(res, 0) {
-			return makeConstFloatLitSym(res)
+			out := makeConstFloatLitSym(res)
+			out.FaultExpr = c.orFaultExprs(a.FaultExpr, b.FaultExpr)
+			return out
 		}
 	}
 	ac, bc := a, b
@@ -692,20 +939,23 @@ func (c *compiler) makePolyUnary(op string, a SymVal) SymVal {
 			canFold = false
 		}
 		if canFold && !math.IsNaN(res) && !math.IsInf(res, 0) {
-			return makeConstFloatLitSym(res)
+			out := makeConstFloatLitSym(res)
+			out.FaultExpr = a.FaultExpr
+			return out
 		}
 	}
 	ac := a
 	return SymVal{
-		Kind:   KindFloatLit,
-		Shape:  ScalarShape(KindFloatLit),
-		PolyID: c.allocPolyID(),
-		PolyOp: op,
-		PolyA:  &ac,
+		Kind:      KindFloatLit,
+		Shape:     ScalarShape(KindFloatLit),
+		PolyID:    c.allocPolyID(),
+		PolyOp:    op,
+		PolyA:     &ac,
+		FaultExpr: a.FaultExpr,
 	}
 }
 
-func (c *compiler) makePolySelect(condExpr string, a, b SymVal) SymVal {
+func (c *compiler) makePolySelect(condExpr, condFault string, a, b SymVal) SymVal {
 	if a.Kind == KindInt {
 		a = c.promoteIntToFloatLit(a)
 	}
@@ -714,24 +964,26 @@ func (c *compiler) makePolySelect(condExpr string, a, b SymVal) SymVal {
 	}
 	ac, bc := a, b
 	return SymVal{
-		Kind:     KindFloatLit,
-		Shape:    ScalarShape(KindFloatLit),
-		PolyID:   c.allocPolyID(),
-		PolyOp:   "select",
-		PolyCond: condExpr,
-		PolyA:    &ac,
-		PolyB:    &bc,
+		Kind:          KindFloatLit,
+		Shape:         ScalarShape(KindFloatLit),
+		PolyID:        c.allocPolyID(),
+		PolyOp:        "select",
+		PolyCond:      condExpr,
+		PolyCondFault: condFault,
+		PolyA:         &ac,
+		PolyB:         &bc,
 	}
 }
 
 func (c *compiler) makePolyPhi64(phi64 SymVal) SymVal {
 	pc := phi64
 	return SymVal{
-		Kind:   KindFloatLit,
-		Shape:  ScalarShape(KindFloatLit),
-		PolyID: c.allocPolyID(),
-		PolyOp: "phi64",
-		PolyA:  &pc,
+		Kind:      KindFloatLit,
+		Shape:     ScalarShape(KindFloatLit),
+		PolyID:    c.allocPolyID(),
+		PolyOp:    "phi64",
+		PolyA:     &pc,
+		FaultExpr: phi64.FaultExpr,
 	}
 }
 
@@ -750,68 +1002,105 @@ func (c *compiler) specializeFloatSym(v SymVal, targetKind Kind) SymVal {
 			if v.PolyID > 0 {
 				key := polySpecKey{id: v.PolyID, kind: targetKind}
 				if cached, ok := c.lookupPolySpec(key); ok {
+					cached.FaultExpr = c.orFaultExprs(cached.FaultExpr, v.FaultExpr)
 					return cached
 				}
 				lowered := c.lowerPolyFloatOp(v, targetKind)
+				lowered.FaultExpr = c.orFaultExprs(lowered.FaultExpr, v.FaultExpr)
 				c.recordPolySpec(key, lowered)
 				return lowered
 			}
-			return c.lowerPolyFloatOp(v, targetKind)
+			out := c.lowerPolyFloatOp(v, targetKind)
+			out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
+			return out
 		}
 		if c.target == TargetC {
-			return SymVal{Kind: targetKind, Shape: ScalarShape(targetKind), Expr: fmtF64Literal(v.ConstF64)}
+			return SymVal{Kind: targetKind, Shape: ScalarShape(targetKind), Expr: fmtF64Literal(v.ConstF64), FaultExpr: v.FaultExpr}
 		}
 		if targetKind == KindFloat {
-			return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: fmtF32Literal(float32(v.ConstF64))}
+			return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: fmtF32Literal(float32(v.ConstF64)), FaultExpr: v.FaultExpr}
 		}
 		hi, lo := SplitF64ToDF64(v.ConstF64)
 		return SymVal{
-			Kind:  KindFloat64,
-			Shape: ScalarShape(KindFloat64),
-			Expr:  fmt.Sprintf("df64_make(%s, %s)", fmtF32Literal(hi), fmtF32Literal(lo)),
+			Kind:      KindFloat64,
+			Shape:     ScalarShape(KindFloat64),
+			Expr:      fmt.Sprintf("df64_make(%s, %s)", fmtF32Literal(hi), fmtF32Literal(lo)),
+			FaultExpr: v.FaultExpr,
 		}
 	}
 	if v.Kind == KindInt {
 		if c.target == TargetC {
-			return SymVal{Kind: targetKind, Shape: ScalarShape(targetKind), Expr: fmt.Sprintf("((double)(%s))", v.Expr)}
+			return SymVal{Kind: targetKind, Shape: ScalarShape(targetKind), Expr: fmt.Sprintf("((double)(%s))", v.Expr), FaultExpr: v.FaultExpr}
 		}
 		if targetKind == KindFloat {
-			return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: fmt.Sprintf("((float)(%s))", v.Expr)}
+			return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: fmt.Sprintf("((float)(%s))", v.Expr), FaultExpr: v.FaultExpr}
 		}
-		return c.letScalar(KindFloat64, fmt.Sprintf("df64_from_i32(%s)", v.Expr))
+		out := c.letScalar(KindFloat64, fmt.Sprintf("df64_from_i32(%s)", v.Expr))
+		out.FaultExpr = v.FaultExpr
+		return out
 	}
 	if v.Kind == KindFloat && targetKind == KindFloat64 {
 		if c.target == TargetC {
-			return SymVal{Kind: KindFloat64, Shape: ScalarShape(KindFloat64), Expr: v.Expr}
+			return SymVal{Kind: KindFloat64, Shape: ScalarShape(KindFloat64), Expr: v.Expr, FaultExpr: v.FaultExpr}
 		}
-		return SymVal{Kind: KindFloat64, Shape: ScalarShape(KindFloat64), Expr: fmt.Sprintf("df64_from_f32(%s)", v.Expr)}
+		return SymVal{Kind: KindFloat64, Shape: ScalarShape(KindFloat64), Expr: fmt.Sprintf("df64_from_f32(%s)", v.Expr), FaultExpr: v.FaultExpr}
 	}
 	if v.Kind == KindFloat64 && targetKind == KindFloat {
 		if c.target == TargetC {
-			return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: v.Expr}
+			return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: v.Expr, FaultExpr: v.FaultExpr}
 		}
-		return c.letScalar(KindFloat, fmt.Sprintf("df64_to_f32(%s)", v.Expr))
+		out := c.letScalar(KindFloat, fmt.Sprintf("df64_to_f32(%s)", v.Expr))
+		out.FaultExpr = v.FaultExpr
+		return out
 	}
 	return v
+}
+
+func isPureImmutableReadExpr(s string) bool {
+	if isSimpleCIdent(s) || isFiniteFloatLiteralExpr(s) {
+		return true
+	}
+	if (strings.HasPrefix(s, "in_buf[") || strings.HasPrefix(s, "lam_ktbl_")) && strings.HasSuffix(s, "]") {
+		return !strings.Contains(s, "?")
+	}
+	if strings.HasPrefix(s, "df64_load_ieee64(in_buf,") && strings.HasSuffix(s, ")") {
+		return !strings.Contains(s, "?")
+	}
+	return false
+}
+
+func (c *compiler) ensureScalarBound(v SymVal) SymVal {
+	if isPureImmutableReadExpr(v.Expr) {
+		return v
+	}
+	b := c.letScalar(v.Kind, v.Expr)
+	b.FaultExpr = v.FaultExpr
+	return b
 }
 
 func (c *compiler) emitConcreteFloatBinary(fk Kind, op string, a, b SymVal) SymVal {
 	as := c.specializeFloatSym(a, fk)
 	bs := c.specializeFloatSym(b, fk)
+	baseFault := c.orFaultExprs(as.FaultExpr, bs.FaultExpr)
 	if op == "/" {
+		as = c.ensureScalarBound(as)
+		bs = c.ensureScalarBound(bs)
 		if c.target == TargetC {
-			return c.letScalar(fk, fmt.Sprintf("lam_fdiv64(%s, %s)", as.Expr, bs.Expr))
+			df := c.letFault(fmt.Sprintf("((%s) == 0.0 ? LAM_FAULT_DIV_ZERO : 0u)", bs.Expr))
+			out := c.letScalar(fk, fmt.Sprintf("lam_fdiv64_safe(%s, %s)", as.Expr, bs.Expr))
+			out.FaultExpr = c.orFaultExprs(baseFault, df)
+			return out
 		}
 		if fk == KindFloat64 {
-			if c.target == TargetCEmu {
-				return c.letScalar(KindFloat64, fmt.Sprintf("lam_df64_div(%s, %s)", as.Expr, bs.Expr))
-			}
-			return c.letScalar(KindFloat64, fmt.Sprintf("df64_div(%s, %s)", as.Expr, bs.Expr))
+			df := c.letFault(fmt.Sprintf("(((%s).hi == 0.0f && (%s).lo == 0.0f) ? LAM_FAULT_DIV_ZERO : 0u)", bs.Expr, bs.Expr))
+			out := c.letScalar(KindFloat64, fmt.Sprintf("df64_div_safe(%s, %s)", as.Expr, bs.Expr))
+			out.FaultExpr = c.orFaultExprs(baseFault, df)
+			return out
 		}
-		if c.target == TargetCEmu {
-			return c.letScalar(KindFloat, fmt.Sprintf("lam_fdiv32(%s, %s)", as.Expr, bs.Expr))
-		}
-		return c.letScalar(KindFloat, fmt.Sprintf("(%s / %s)", as.Expr, bs.Expr))
+		df := c.letFault(fmt.Sprintf("((%s) == 0.0f ? LAM_FAULT_DIV_ZERO : 0u)", bs.Expr))
+		out := c.letScalar(KindFloat, fmt.Sprintf("lam_fdiv32_safe(%s, %s)", as.Expr, bs.Expr))
+		out.FaultExpr = c.orFaultExprs(baseFault, df)
+		return out
 	}
 	if c.target != TargetC && fk == KindFloat64 {
 		var fn string
@@ -823,9 +1112,13 @@ func (c *compiler) emitConcreteFloatBinary(fk Kind, op string, a, b SymVal) SymV
 		case "*":
 			fn = "df64_mul"
 		}
-		return c.letScalar(KindFloat64, fmt.Sprintf("%s(%s, %s)", fn, as.Expr, bs.Expr))
+		out := c.letScalar(KindFloat64, fmt.Sprintf("%s(%s, %s)", fn, as.Expr, bs.Expr))
+		out.FaultExpr = baseFault
+		return out
 	}
-	return c.letScalar(fk, fmt.Sprintf("(%s %s %s)", as.Expr, op, bs.Expr))
+	out := c.letScalar(fk, fmt.Sprintf("(%s %s %s)", as.Expr, op, bs.Expr))
+	out.FaultExpr = baseFault
+	return out
 }
 
 func (c *compiler) emitConcreteFloatUnary(fk Kind, op string, a SymVal) SymVal {
@@ -833,34 +1126,50 @@ func (c *compiler) emitConcreteFloatUnary(fk Kind, op string, a SymVal) SymVal {
 	switch op {
 	case "negated":
 		if c.target != TargetC && fk == KindFloat64 {
-			return c.letScalar(KindFloat64, fmt.Sprintf("df64_neg(%s)", as.Expr))
+			out := c.letScalar(KindFloat64, fmt.Sprintf("df64_neg(%s)", as.Expr))
+			out.FaultExpr = as.FaultExpr
+			return out
 		}
-		return c.letScalar(fk, fmt.Sprintf("(-(%s))", as.Expr))
+		out := c.letScalar(fk, fmt.Sprintf("(-(%s))", as.Expr))
+		out.FaultExpr = as.FaultExpr
+		return out
 	case "sin", "cos", "exp":
 		if c.target == TargetC {
-			return c.letScalar(fk, fmt.Sprintf("%s(%s)", op, as.Expr))
+			out := c.letScalar(fk, fmt.Sprintf("%s(%s)", op, as.Expr))
+			out.FaultExpr = as.FaultExpr
+			return out
 		}
 		if fk == KindFloat64 {
-			return c.letScalar(KindFloat64, fmt.Sprintf("df64_%s(%s)", op, as.Expr))
+			out := c.letScalar(KindFloat64, fmt.Sprintf("df64_%s(%s)", op, as.Expr))
+			out.FaultExpr = as.FaultExpr
+			return out
 		}
 		if c.target == TargetMetal {
-			return c.letScalar(KindFloat, fmt.Sprintf("%s(%s)", op, as.Expr))
+			out := c.letScalar(KindFloat, fmt.Sprintf("%s(%s)", op, as.Expr))
+			out.FaultExpr = as.FaultExpr
+			return out
 		}
-		return c.letScalar(KindFloat, fmt.Sprintf("%sf(%s)", op, as.Expr))
+		out := c.letScalar(KindFloat, fmt.Sprintf("%sf(%s)", op, as.Expr))
+		out.FaultExpr = as.FaultExpr
+		return out
 	case "sqrt":
+		as = c.ensureScalarBound(as)
 		if c.target == TargetC {
-			return c.letScalar(fk, fmt.Sprintf("lam_sqrt64(%s)", as.Expr))
+			df := c.letFault(fmt.Sprintf("((%s) < -1e-6 ? LAM_FAULT_DOMAIN : 0u)", as.Expr))
+			out := c.letScalar(fk, fmt.Sprintf("lam_sqrt64_safe(%s)", as.Expr))
+			out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+			return out
 		}
 		if fk == KindFloat64 {
-			if c.target == TargetCEmu {
-				return c.letScalar(KindFloat64, fmt.Sprintf("lam_df64_sqrt(%s)", as.Expr))
-			}
-			return c.letScalar(KindFloat64, fmt.Sprintf("df64_sqrt(%s)", as.Expr))
+			df := c.letFault(fmt.Sprintf("lam_df64_sqrt_fault(%s)", as.Expr))
+			out := c.letScalar(KindFloat64, fmt.Sprintf("df64_sqrt_safe(%s)", as.Expr))
+			out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+			return out
 		}
-		if c.target == TargetCEmu {
-			return c.letScalar(KindFloat, fmt.Sprintf("lam_sqrt32(%s)", as.Expr))
-		}
-		return c.letScalar(KindFloat, fmt.Sprintf("sqrt(max(0.0f, %s))", as.Expr))
+		df := c.letFault(fmt.Sprintf("((%s) < -1e-6f ? LAM_FAULT_DOMAIN : 0u)", as.Expr))
+		out := c.letScalar(KindFloat, fmt.Sprintf("lam_sqrt32_safe(%s)", as.Expr))
+		out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+		return out
 	}
 	return as
 }
@@ -868,23 +1177,37 @@ func (c *compiler) emitConcreteFloatUnary(fk Kind, op string, a SymVal) SymVal {
 func (c *compiler) lowerPolyFloatOp(v SymVal, fk Kind) SymVal {
 	switch v.PolyOp {
 	case "from_i32":
-		return c.specializeFloatSym(*v.PolyA, fk)
+		out := c.specializeFloatSym(*v.PolyA, fk)
+		out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
+		return out
 	case "phi64":
 		if fk == KindFloat64 {
-			return *v.PolyA
+			out := *v.PolyA
+			out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
+			return out
 		}
 		if c.target == TargetC {
-			return c.letScalar(KindFloat, fmt.Sprintf("((double)((float)(%s)))", v.PolyA.Expr))
+			out := c.letScalar(KindFloat, fmt.Sprintf("((double)((float)(%s)))", v.PolyA.Expr))
+			out.FaultExpr = c.orFaultExprs(v.PolyA.FaultExpr, v.FaultExpr)
+			return out
 		}
-		return c.specializeFloatSym(*v.PolyA, KindFloat)
+		out := c.specializeFloatSym(*v.PolyA, KindFloat)
+		out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
+		return out
 	case "select":
 		tv := c.specializeFloatSym(*v.PolyA, fk)
 		fv := c.specializeFloatSym(*v.PolyB, fk)
-		return c.letScalar(fk, fmt.Sprintf("((%s) ? (%s) : (%s))", v.PolyCond, tv.Expr, fv.Expr))
+		out := c.letScalar(fk, fmt.Sprintf("((%s) ? (%s) : (%s))", v.PolyCond, tv.Expr, fv.Expr))
+		out.FaultExpr = c.orFaultExprs(v.FaultExpr, v.PolyCondFault, c.muxFaultExpr(v.PolyCond, tv.FaultExpr, fv.FaultExpr))
+		return out
 	case "+", "-", "*", "/":
-		return c.emitConcreteFloatBinary(fk, v.PolyOp, *v.PolyA, *v.PolyB)
+		out := c.emitConcreteFloatBinary(fk, v.PolyOp, *v.PolyA, *v.PolyB)
+		out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
+		return out
 	case "negated", "sin", "cos", "exp", "sqrt":
-		return c.emitConcreteFloatUnary(fk, v.PolyOp, *v.PolyA)
+		out := c.emitConcreteFloatUnary(fk, v.PolyOp, *v.PolyA)
+		out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
+		return out
 	}
 	return v
 }
@@ -911,7 +1234,7 @@ func (c *compiler) coerceSymToShape(v SymVal, target Shape) (SymVal, error) {
 		if err != nil {
 			return SymVal{}, err
 		}
-		return SymVal{Kind: KindPair, Shape: PairShape(l.Shape, r.Shape), Left: &l, Right: &r}, nil
+		return SymVal{Kind: KindPair, Shape: PairShape(l.Shape, r.Shape), FaultExpr: v.FaultExpr, Left: &l, Right: &r}, nil
 	case KindShape:
 		if v.Shape.ShapeName != target.ShapeName || len(v.Fields) != len(target.SlotShapes) {
 			return SymVal{}, fmt.Errorf("compile: cannot coerce shape %s to %s", v.Shape.String(), target.String())
@@ -924,7 +1247,7 @@ func (c *compiler) coerceSymToShape(v SymVal, target Shape) (SymVal, error) {
 			}
 			fields[i] = fv
 		}
-		return SymVal{Kind: KindShape, Shape: target, Fields: fields}, nil
+		return SymVal{Kind: KindShape, Shape: target, FaultExpr: v.FaultExpr, Fields: fields}, nil
 	case KindArray:
 		if v.Shape.Equal(target) {
 			return v, nil
@@ -935,6 +1258,7 @@ func (c *compiler) coerceSymToShape(v SymVal, target Shape) (SymVal, error) {
 			Len:        src.Len,
 			ElemShape:  elemTarget,
 			IsComputed: true,
+			ArrFault:   src.ArrFault,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 				el, err := src.ElemAt(cc, idxExpr)
 				if err != nil {
@@ -943,7 +1267,7 @@ func (c *compiler) coerceSymToShape(v SymVal, target Shape) (SymVal, error) {
 				return cc.coerceSymToShape(el, elemTarget)
 			},
 		}
-		return SymVal{Kind: KindArray, Shape: ArrayShape(src.Len, elemTarget), Arr: coercedArr}, nil
+		return SymVal{Kind: KindArray, Shape: ArrayShape(src.Len, elemTarget), FaultExpr: v.FaultExpr, Arr: coercedArr}, nil
 	}
 	return v, nil
 }
@@ -978,7 +1302,7 @@ func (c *compiler) castSymFloatPrec(v SymVal, toF64 bool, topLevel bool) (SymVal
 			if err != nil {
 				return SymVal{}, err
 			}
-			return SymVal{Kind: KindPair, Shape: sh, Left: &l, Right: &r}, nil
+			return SymVal{Kind: KindPair, Shape: sh, FaultExpr: cur.FaultExpr, Left: &l, Right: &r}, nil
 		case KindShape:
 			fields := make([]SymVal, len(cur.Fields))
 			for i, fv := range cur.Fields {
@@ -988,7 +1312,7 @@ func (c *compiler) castSymFloatPrec(v SymVal, toF64 bool, topLevel bool) (SymVal
 				}
 				fields[i] = cf
 			}
-			return SymVal{Kind: KindShape, Shape: sh, Fields: fields}, nil
+			return SymVal{Kind: KindShape, Shape: sh, FaultExpr: cur.FaultExpr, Fields: fields}, nil
 		case KindArray:
 			src := cur.Arr
 			elSh := *sh.Elem
@@ -996,6 +1320,7 @@ func (c *compiler) castSymFloatPrec(v SymVal, toF64 bool, topLevel bool) (SymVal
 				Len:        src.Len,
 				ElemShape:  elSh,
 				IsComputed: true,
+				ArrFault:   src.ArrFault,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 					el, err := src.ElemAt(cc, idxExpr)
 					if err != nil {
@@ -1004,7 +1329,7 @@ func (c *compiler) castSymFloatPrec(v SymVal, toF64 bool, topLevel bool) (SymVal
 					return conv(el, elSh, false)
 				},
 			}
-			return SymVal{Kind: KindArray, Shape: sh, Arr: arr}, nil
+			return SymVal{Kind: KindArray, Shape: sh, FaultExpr: cur.FaultExpr, Arr: arr}, nil
 		default:
 			return cur, nil
 		}
@@ -1222,6 +1547,231 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 	return nil
 }
 
+func countFaultSlots(s Shape) int {
+	switch s.Kind {
+	case KindZeroCot:
+		return 0
+	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool:
+		return 1
+	case KindPair:
+		return countFaultSlots(*s.Left) + countFaultSlots(*s.Right)
+	case KindShape:
+		sum := 0
+		for _, sl := range s.SlotShapes {
+			sum += countFaultSlots(sl)
+		}
+		return sum
+	case KindArray:
+		return s.ArrayLen * countFaultSlots(*s.Elem)
+	default:
+		return 0
+	}
+}
+
+func (c *compiler) readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string, s Shape) SymVal {
+	if faultBuf == "" {
+		return c.readFromBuf(bufExpr, baseExpr, s)
+	}
+	switch s.Kind {
+	case KindZeroCot:
+		return SymVal{Kind: KindZeroCot, Shape: s}
+	case KindFloat, KindFloatLit:
+		out := c.letScalar(KindFloat, fmt.Sprintf("%s[%s]", bufExpr, baseExpr))
+		out.FaultExpr = c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+		return out
+	case KindFloat64:
+		var out SymVal
+		if c.target == TargetC {
+			out = c.letScalar(KindFloat64, fmt.Sprintf("%s[%s]", bufExpr, baseExpr))
+		} else {
+			c.usesDF64 = true
+			out = c.letScalar(KindFloat64, fmt.Sprintf("df64_make(%s[%s], %s[(%s) + 1])", bufExpr, baseExpr, bufExpr, baseExpr))
+		}
+		out.FaultExpr = c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+		return out
+	case KindInt:
+		out := c.letScalar(KindInt, fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr))
+		out.FaultExpr = c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+		return out
+	case KindBool:
+		zeroLit := "0.0f"
+		if c.target == TargetC {
+			zeroLit = "0.0"
+		}
+		out := c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != %s)", bufExpr, baseExpr, zeroLit))
+		out.FaultExpr = c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+		return out
+	case KindPair:
+		l := c.readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase, *s.Left)
+		rOff := baseExpr
+		if lFlat := c.flatSlots(*s.Left); lFlat > 0 {
+			rOff = fmt.Sprintf("(%s + %d)", baseExpr, lFlat)
+		}
+		rfOff := faultBase
+		if lf := countFaultSlots(*s.Left); lf > 0 {
+			rfOff = fmt.Sprintf("(%s + %d)", faultBase, lf)
+		}
+		r := c.readFromLocalBuf(bufExpr, faultBuf, rOff, rfOff, *s.Right)
+		return SymVal{Kind: KindPair, Shape: s, Left: &l, Right: &r}
+	case KindShape:
+		fields := make([]SymVal, len(s.SlotShapes))
+		curOff := 0
+		curFOff := 0
+		for i, sl := range s.SlotShapes {
+			offExpr := baseExpr
+			if curOff > 0 {
+				offExpr = fmt.Sprintf("(%s + %d)", baseExpr, curOff)
+			}
+			fOffExpr := faultBase
+			if curFOff > 0 {
+				fOffExpr = fmt.Sprintf("(%s + %d)", faultBase, curFOff)
+			}
+			fields[i] = c.readFromLocalBuf(bufExpr, faultBuf, offExpr, fOffExpr, sl)
+			curOff += c.flatSlots(sl)
+			curFOff += countFaultSlots(sl)
+		}
+		return SymVal{Kind: KindShape, Shape: s, Fields: fields}
+	case KindArray:
+		stride := c.flatSlots(*s.Elem)
+		fStride := countFaultSlots(*s.Elem)
+		elemShape := *s.Elem
+		n := s.ArrayLen
+		arr := &SymArray{
+			Len:        n,
+			ElemShape:  elemShape,
+			IsComputed: false,
+			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				if stride == 0 {
+					return cc.readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase, elemShape), nil
+				}
+				off := fmt.Sprintf("(%s + (%s) * %d)", baseExpr, idxExpr, stride)
+				fOff := faultBase
+				if fStride > 0 {
+					fOff = fmt.Sprintf("(%s + (%s) * %d)", faultBase, idxExpr, fStride)
+				}
+				return cc.readFromLocalBuf(bufExpr, faultBuf, off, fOff, elemShape), nil
+			},
+		}
+		return SymVal{Kind: KindArray, Shape: s, Arr: arr}
+	}
+	return SymVal{}
+}
+
+func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string, v SymVal) (bool, error) {
+	anyFault := v.FaultExpr != "" && v.FaultExpr != "0u"
+	writeFaultSlot := func(fExpr string) {
+		if fExpr != "" && fExpr != "0u" {
+			anyFault = true
+		}
+		if faultBuf != "" {
+			fe := fExpr
+			if fe == "" {
+				fe = "0u"
+			}
+			c.emit("%s[%s] = %s;", faultBuf, faultBase, fe)
+		}
+	}
+	switch v.Kind {
+	case KindZeroCot:
+		return anyFault, nil
+	case KindFloatLit:
+		sp := c.specializeFloatSym(v, KindFloat)
+		return c.writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase, sp)
+	case KindFloat:
+		c.emit("%s[%s] = %s;", bufExpr, baseExpr, v.Expr)
+		writeFaultSlot(v.FaultExpr)
+	case KindFloat64:
+		if c.target == TargetC {
+			c.emit("%s[%s] = %s;", bufExpr, baseExpr, v.Expr)
+		} else {
+			c.usesDF64 = true
+			tmp := strings.TrimSpace(c.fresh("st"))
+			c.emit("{ const df64 %s = %s; %s[%s] = %s.hi; %s[(%s) + 1] = %s.lo; }",
+				tmp, v.Expr, bufExpr, baseExpr, tmp, bufExpr, baseExpr, tmp)
+		}
+		writeFaultSlot(v.FaultExpr)
+	case KindInt:
+		c.emit("%s[%s] = (%s)(%s);", bufExpr, baseExpr, c.bufElemType(), v.Expr)
+		writeFaultSlot(v.FaultExpr)
+	case KindBool:
+		if c.target == TargetC {
+			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
+		} else {
+			c.emit("%s[%s] = (%s) ? 1.0f : 0.0f;", bufExpr, baseExpr, v.Expr)
+		}
+		writeFaultSlot(v.FaultExpr)
+	case KindPair:
+		afL, err := c.writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase, *v.Left)
+		if err != nil {
+			return false, err
+		}
+		rOff := baseExpr
+		if lFlat := c.flatSlots(v.Left.Shape); lFlat > 0 {
+			rOff = fmt.Sprintf("(%s + %d)", baseExpr, lFlat)
+		}
+		rfOff := faultBase
+		if lf := countFaultSlots(v.Left.Shape); lf > 0 {
+			rfOff = fmt.Sprintf("(%s + %d)", faultBase, lf)
+		}
+		afR, err := c.writeToLocalBuf(bufExpr, faultBuf, rOff, rfOff, *v.Right)
+		return anyFault || afL || afR, err
+	case KindShape:
+		curOff := 0
+		curFOff := 0
+		for _, fv := range v.Fields {
+			offExpr := baseExpr
+			if curOff > 0 {
+				offExpr = fmt.Sprintf("(%s + %d)", baseExpr, curOff)
+			}
+			fOffExpr := faultBase
+			if curFOff > 0 {
+				fOffExpr = fmt.Sprintf("(%s + %d)", faultBase, curFOff)
+			}
+			af, err := c.writeToLocalBuf(bufExpr, faultBuf, offExpr, fOffExpr, fv)
+			if err != nil {
+				return false, err
+			}
+			if af {
+				anyFault = true
+			}
+			curOff += c.flatSlots(fv.Shape)
+			curFOff += countFaultSlots(fv.Shape)
+		}
+	case KindArray:
+		if v.Arr != nil && v.Arr.ArrFault != "" && v.Arr.ArrFault != "0u" {
+			anyFault = true
+		}
+		stride := c.flatSlots(v.Arr.ElemShape)
+		fStride := countFaultSlots(v.Arr.ElemShape)
+		if stride == 0 {
+			return anyFault, nil
+		}
+		idx := c.fresh("wi")
+		c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, v.Arr.Len, idx)
+		c.indent++
+		el, err := v.Arr.ElemAt(c, idx)
+		if err != nil {
+			return false, err
+		}
+		el = c.attachFaultToSym(el, c.orFaultExprs(v.FaultExpr, v.Arr.ArrFault))
+		off := fmt.Sprintf("(%s + %s * %d)", baseExpr, idx, stride)
+		fOff := faultBase
+		if fStride > 0 {
+			fOff = fmt.Sprintf("(%s + %s * %d)", faultBase, idx, fStride)
+		}
+		af, err := c.writeToLocalBuf(bufExpr, faultBuf, off, fOff, el)
+		if err != nil {
+			return false, err
+		}
+		if af {
+			anyFault = true
+		}
+		c.indent--
+		c.emit("}")
+	}
+	return anyFault, nil
+}
+
 func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 	if v.Kind != KindArray || !v.Arr.IsComputed {
 		return v, nil
@@ -1229,6 +1779,7 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 	n := v.Arr.Len
 	elemShape := DefaultConcreteShape(v.Arr.ElemShape)
 	stride := c.flatSlots(elemShape)
+	fStride := countFaultSlots(elemShape)
 	if stride == 0 {
 		return v, nil
 	}
@@ -1238,34 +1789,61 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 			return v, nil
 		}
 	}
-	buf, err := c.allocLocalScratch("arr", c.bufElemType(), totalWords, "materializeArray")
+
+	outerFault := c.orFaultExprs(v.FaultExpr, v.Arr.ArrFault)
+	snap := c.checkpoint()
+
+	emitMat := func(useFaultBuf bool) (string, string, bool, error) {
+		buf, err := c.allocLocalScratch("arr", c.bufElemType(), totalWords, "materializeArray")
+		if err != nil {
+			return "", "", false, err
+		}
+		var fBuf string
+		if useFaultBuf && fStride > 0 {
+			fBuf, err = c.allocLocalScratch("arrf", c.faultUintType(), n*fStride, "materializeArray")
+			if err != nil {
+				return "", "", false, err
+			}
+		}
+		idx := c.fresh("mi")
+		c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, n, idx)
+		c.indent++
+		c.pushHeapScope()
+		el, err := v.Arr.ElemAt(c, idx)
+		if err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
+			return "", "", false, err
+		}
+		el, err = c.coerceSymToShape(el, elemShape)
+		if err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
+			return "", "", false, err
+		}
+		el = c.attachFaultToSym(el, outerFault)
+		af, err := c.writeToLocalBuf(buf, fBuf, fmt.Sprintf("(%s * %d)", idx, stride), fmt.Sprintf("(%s * %d)", idx, maxInt(1, fStride)), el)
+		c.popAndEmitHeapScope()
+		c.indent--
+		if err != nil {
+			return "", "", false, err
+		}
+		c.emit("}")
+		return buf, fBuf, af, nil
+	}
+
+	needFault := outerFault != ""
+	buf, fBuf, sawFault, err := emitMat(needFault)
 	if err != nil {
 		return SymVal{}, err
 	}
-	idx := c.fresh("mi")
-	c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, n, idx)
-	c.indent++
-	c.pushHeapScope()
-	el, err := v.Arr.ElemAt(c, idx)
-	if err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, err
+	if !needFault && sawFault && fStride > 0 {
+		c.restore(snap)
+		buf, fBuf, _, err = emitMat(true)
+		if err != nil {
+			return SymVal{}, err
+		}
 	}
-	el, err = c.coerceSymToShape(el, elemShape)
-	if err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, err
-	}
-	if err := c.writeToBuf(buf, fmt.Sprintf("(%s * %d)", idx, stride), el); err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, err
-	}
-	c.popAndEmitHeapScope()
-	c.indent--
-	c.emit("}")
 
 	matArr := &SymArray{
 		Len:        n,
@@ -1273,7 +1851,8 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 		IsComputed: false,
 		ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 			off := fmt.Sprintf("((%s) * %d)", idxExpr, stride)
-			return cc.readFromBuf(buf, off, elemShape), nil
+			fOff := fmt.Sprintf("((%s) * %d)", idxExpr, maxInt(1, fStride))
+			return cc.readFromLocalBuf(buf, fBuf, off, fOff, elemShape), nil
 		},
 	}
 	return SymVal{Kind: KindArray, Shape: ArrayShape(n, elemShape), Arr: matArr}, nil
@@ -1321,22 +1900,26 @@ func flattenScalars(v SymVal, out *[]SymVal) {
 	}
 }
 
-func unflattenScalars(s Shape, vars []string, kinds []Kind, idx *int) SymVal {
+func unflattenScalarsWithFaults(s Shape, vars []string, faultVars []string, kinds []Kind, idx *int) SymVal {
 	switch s.Kind {
 	case KindZeroCot:
 		return SymVal{Kind: KindZeroCot, Shape: s}
 	case KindFloat, KindFloat64, KindInt, KindBool:
-		v := SymVal{Kind: kinds[*idx], Shape: s, Expr: vars[*idx]}
+		var fe string
+		if len(faultVars) > *idx {
+			fe = faultVars[*idx]
+		}
+		v := SymVal{Kind: kinds[*idx], Shape: s, Expr: vars[*idx], FaultExpr: fe}
 		*idx++
 		return v
 	case KindPair:
-		l := unflattenScalars(*s.Left, vars, kinds, idx)
-		r := unflattenScalars(*s.Right, vars, kinds, idx)
+		l := unflattenScalarsWithFaults(*s.Left, vars, faultVars, kinds, idx)
+		r := unflattenScalarsWithFaults(*s.Right, vars, faultVars, kinds, idx)
 		return SymVal{Kind: KindPair, Shape: s, Left: &l, Right: &r}
 	case KindShape:
 		fields := make([]SymVal, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {
-			fields[i] = unflattenScalars(sl, vars, kinds, idx)
+			fields[i] = unflattenScalarsWithFaults(sl, vars, faultVars, kinds, idx)
 		}
 		return SymVal{Kind: KindShape, Shape: s, Fields: fields}
 	}
@@ -1359,12 +1942,14 @@ func (c *compiler) coerceSymForSelect(v SymVal, target Shape) (SymVal, error) {
 		if err != nil {
 			return SymVal{}, err
 		}
-		return SymVal{Kind: KindPair, Shape: PairShape(l.Shape, r.Shape), Left: &l, Right: &r}, nil
+		return SymVal{Kind: KindPair, Shape: PairShape(l.Shape, r.Shape), FaultExpr: v.FaultExpr, Left: &l, Right: &r}, nil
 	}
 	return c.coerceSymToShape(v, target)
 }
 
-func (c *compiler) symSelect(condExpr string, tVal, fVal SymVal) (SymVal, error) {
+func (c *compiler) symSelect(cond SymVal, tVal, fVal SymVal) (SymVal, error) {
+	condExpr := cond.Expr
+	condFault := cond.FaultExpr
 	if tVal.Kind == KindQuot || fVal.Kind == KindQuot {
 		return SymVal{}, fmt.Errorf("compile select:else: cannot select over block closures")
 	}
@@ -1390,11 +1975,15 @@ func (c *compiler) symSelect(condExpr string, tVal, fVal SymVal) (SymVal, error)
 	selRec = func(a, b SymVal) (SymVal, error) {
 		switch a.Kind {
 		case KindZeroCot:
-			return a, nil
+			out := a
+			out.FaultExpr = c.orFaultExprs(condFault, c.muxFaultExpr(condExpr, a.FaultExpr, b.FaultExpr))
+			return out, nil
 		case KindFloatLit:
-			return c.makePolySelect(condExpr, a, b), nil
+			return c.makePolySelect(condExpr, condFault, a, b), nil
 		case KindFloat, KindFloat64, KindInt, KindBool:
-			return c.letScalar(a.Kind, fmt.Sprintf("((%s) ? (%s) : (%s))", condExpr, a.Expr, b.Expr)), nil
+			out := c.letScalar(a.Kind, fmt.Sprintf("((%s) ? (%s) : (%s))", condExpr, a.Expr, b.Expr))
+			out.FaultExpr = c.orFaultExprs(condFault, c.muxFaultExpr(condExpr, a.FaultExpr, b.FaultExpr))
+			return out, nil
 		case KindPair:
 			l, err := selRec(*a.Left, *b.Left)
 			if err != nil {
@@ -2099,6 +2688,9 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 }
 
 func evalConstPolyFloat64(v SymVal) (float64, bool) {
+	if v.FaultExpr != "" {
+		return 0, false
+	}
 	if v.Kind == KindInt {
 		iv, ok := parseConstI32Expr(v.Expr)
 		return float64(iv), ok
@@ -2107,8 +2699,13 @@ func evalConstPolyFloat64(v SymVal) (float64, bool) {
 		return 0, false
 	}
 	if v.PolyOp == "" {
+		if math.IsNaN(v.ConstF64) || math.IsInf(v.ConstF64, 0) {
+			return 0, false
+		}
 		return v.ConstF64, true
 	}
+	var res float64
+	var ok bool
 	switch v.PolyOp {
 	case "+", "-", "*", "/":
 		if v.PolyA == nil || v.PolyB == nil {
@@ -2121,16 +2718,16 @@ func evalConstPolyFloat64(v SymVal) (float64, bool) {
 		}
 		switch v.PolyOp {
 		case "+":
-			return a + b, true
+			res, ok = a+b, true
 		case "-":
-			return a - b, true
+			res, ok = a-b, true
 		case "*":
-			return a * b, true
+			res, ok = a*b, true
 		case "/":
 			if b == 0.0 {
 				return 0, false
 			}
-			return a / b, true
+			res, ok = a/b, true
 		}
 	case "negated", "sin", "cos", "exp", "sqrt":
 		if v.PolyA == nil {
@@ -2142,24 +2739,28 @@ func evalConstPolyFloat64(v SymVal) (float64, bool) {
 		}
 		switch v.PolyOp {
 		case "negated":
-			return -a, true
+			res, ok = -a, true
 		case "sin":
-			return libmSin(a), true
+			res, ok = libmSin(a), true
 		case "cos":
-			return libmCos(a), true
+			res, ok = libmCos(a), true
 		case "exp":
-			return libmExp(a), true
+			res, ok = libmExp(a), true
 		case "sqrt":
 			if a < -1e-6 {
 				return 0, false
 			}
 			if a < 0.0 {
-				return 0.0, true
+				res, ok = 0.0, true
+			} else {
+				res, ok = math.Sqrt(a), true
 			}
-			return math.Sqrt(a), true
 		}
 	}
-	return 0, false
+	if !ok || math.IsNaN(res) || math.IsInf(res, 0) {
+		return 0, false
+	}
+	return res, true
 }
 
 func (c *compiler) tryEvalPolyFloatLitCmp(sel string, a, b SymVal, depth int) (SymVal, bool) {
@@ -2195,14 +2796,18 @@ func (c *compiler) tryEvalPolyFloatLitCmp(sel string, a, b SymVal, depth int) (S
 	if a.PolyOp == "select" && a.PolyA != nil && a.PolyB != nil && a.PolyCond != "" {
 		if tCmp, okT := c.tryEvalPolyFloatLitCmp(sel, *a.PolyA, b, depth+1); okT {
 			if fCmp, okF := c.tryEvalPolyFloatLitCmp(sel, *a.PolyB, b, depth+1); okF {
-				return c.letScalar(KindBool, fmt.Sprintf("((%s) ? (%s) : (%s))", a.PolyCond, tCmp.Expr, fCmp.Expr)), true
+				out := c.letScalar(KindBool, fmt.Sprintf("((%s) ? (%s) : (%s))", a.PolyCond, tCmp.Expr, fCmp.Expr))
+				out.FaultExpr = c.orFaultExprs(a.FaultExpr, a.PolyCondFault, c.muxFaultExpr(a.PolyCond, tCmp.FaultExpr, fCmp.FaultExpr))
+				return out, true
 			}
 		}
 	}
 	if b.PolyOp == "select" && b.PolyA != nil && b.PolyB != nil && b.PolyCond != "" {
 		if tCmp, okT := c.tryEvalPolyFloatLitCmp(sel, a, *b.PolyA, depth+1); okT {
 			if fCmp, okF := c.tryEvalPolyFloatLitCmp(sel, a, *b.PolyB, depth+1); okF {
-				return c.letScalar(KindBool, fmt.Sprintf("((%s) ? (%s) : (%s))", b.PolyCond, tCmp.Expr, fCmp.Expr)), true
+				out := c.letScalar(KindBool, fmt.Sprintf("((%s) ? (%s) : (%s))", b.PolyCond, tCmp.Expr, fCmp.Expr))
+				out.FaultExpr = c.orFaultExprs(b.FaultExpr, b.PolyCondFault, c.muxFaultExpr(b.PolyCond, tCmp.FaultExpr, fCmp.FaultExpr))
+				return out, true
 			}
 		}
 	}
@@ -2236,8 +2841,13 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				return true, SymVal{}, err
 			}
 			if isInt {
+				baseFault := c.orFaultExprs(recv.FaultExpr, b.FaultExpr)
 				if sel == "/" {
-					return true, c.letScalar(KindInt, fmt.Sprintf("euclid_div(%s, %s)", recv.Expr, b.Expr)), nil
+					bs := c.ensureScalarBound(b)
+					df := c.letFault(fmt.Sprintf("((%s) == 0 ? LAM_FAULT_DIV_ZERO : 0u)", bs.Expr))
+					out := c.letScalar(KindInt, fmt.Sprintf("euclid_div_safe(%s, %s)", recv.Expr, bs.Expr))
+					out.FaultExpr = c.orFaultExprs(baseFault, df)
+					return true, out, nil
 				}
 				if av, ok1 := parseConstI32Expr(recv.Expr); ok1 {
 					if bv, ok2 := parseConstI32Expr(b.Expr); ok2 {
@@ -2250,10 +2860,12 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 						case "*":
 							rv = int32(uint32(av) * uint32(bv))
 						}
-						return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmtI32Literal(rv)}, nil
+						return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmtI32Literal(rv), FaultExpr: baseFault}, nil
 					}
 				}
-				return true, c.letScalar(KindInt, fmt.Sprintf("((int)((unsigned int)(%s) %s (unsigned int)(%s)))", recv.Expr, sel, b.Expr)), nil
+				out := c.letScalar(KindInt, fmt.Sprintf("((int)((unsigned int)(%s) %s (unsigned int)(%s)))", recv.Expr, sel, b.Expr))
+				out.FaultExpr = baseFault
+				return true, out, nil
 			}
 			if fk == KindFloatLit {
 				return true, c.makePolyBinary(sel, recv, b), nil
@@ -2265,14 +2877,20 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			if recv.Kind != KindInt || b.Kind != KindInt {
 				return true, SymVal{}, fmt.Errorf("%%: expected i32 operands, got %s and %s", recv.Shape.String(), b.Shape.String())
 			}
-			return true, c.letScalar(KindInt, fmt.Sprintf("euclid_mod(%s, %s)", recv.Expr, b.Expr)), nil
+			bs := c.ensureScalarBound(b)
+			df := c.letFault(fmt.Sprintf("((%s) == 0 ? LAM_FAULT_DIV_ZERO : 0u)", bs.Expr))
+			out := c.letScalar(KindInt, fmt.Sprintf("euclid_mod_safe(%s, %s)", recv.Expr, bs.Expr))
+			out.FaultExpr = c.orFaultExprs(recv.FaultExpr, bs.FaultExpr, df)
+			return true, out, nil
 
 		case "negated":
 			if recv.Kind == KindInt {
 				if av, ok := parseConstI32Expr(recv.Expr); ok {
-					return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmtI32Literal(int32(-uint32(av)))}, nil
+					return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmtI32Literal(int32(-uint32(av))), FaultExpr: recv.FaultExpr}, nil
 				}
-				return true, c.letScalar(KindInt, fmt.Sprintf("((int)(-(unsigned int)(%s)))", recv.Expr)), nil
+				out := c.letScalar(KindInt, fmt.Sprintf("((int)(-(unsigned int)(%s)))", recv.Expr))
+				out.FaultExpr = recv.FaultExpr
+				return true, out, nil
 			}
 			if recv.Kind == KindFloatLit {
 				return true, c.makePolyUnary("negated", recv), nil
@@ -2303,7 +2921,9 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				op = "!="
 			}
 			if isInt {
-				return true, c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", recv.Expr, op, b.Expr)), nil
+				out := c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", recv.Expr, op, b.Expr))
+				out.FaultExpr = c.orFaultExprs(recv.FaultExpr, b.FaultExpr)
+				return true, out, nil
 			}
 			if fk == KindFloatLit {
 				if cmpSym, ok := c.tryEvalPolyFloatLitCmp(sel, recv, b, 0); ok {
@@ -2311,8 +2931,9 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				}
 				fk = KindFloat64
 			}
-			as := c.specializeFloatSym(recv, fk)
-			bs := c.specializeFloatSym(b, fk)
+			as := c.ensureScalarBound(c.specializeFloatSym(recv, fk))
+			bs := c.ensureScalarBound(c.specializeFloatSym(b, fk))
+			cmpFault := c.orFaultExprs(as.FaultExpr, bs.FaultExpr, c.floatNonFiniteFaultExpr(as), c.floatNonFiniteFaultExpr(bs))
 			if c.target != TargetC && fk == KindFloat64 {
 				var expr string
 				switch sel {
@@ -2329,9 +2950,13 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				case ">=":
 					expr = fmt.Sprintf("df64_ge(%s, %s)", as.Expr, bs.Expr)
 				}
-				return true, c.letScalar(KindBool, expr), nil
+				out := c.letScalar(KindBool, expr)
+				out.FaultExpr = cmpFault
+				return true, out, nil
 			}
-			return true, c.letScalar(KindBool, fmt.Sprintf("(%s %s %s)", as.Expr, op, bs.Expr)), nil
+			out := c.letScalar(KindBool, fmt.Sprintf("(%s %s %s)", as.Expr, op, bs.Expr))
+			out.FaultExpr = cmpFault
+			return true, out, nil
 
 		case "iota":
 			n, err := strconv.Atoi(recv.Expr)
@@ -2342,11 +2967,12 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				Len:        n,
 				ElemShape:  ScalarShape(KindInt),
 				IsComputed: false,
+				ArrFault:   recv.FaultExpr,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-					return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmt.Sprintf("(%s)", idxExpr)}, nil
+					return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmt.Sprintf("(%s)", idxExpr), FaultExpr: recv.FaultExpr}, nil
 				},
 			}
-			return true, SymVal{Kind: KindArray, Shape: ArrayShape(n, ScalarShape(KindInt)), Arr: idxArr}, nil
+			return true, SymVal{Kind: KindArray, Shape: ArrayShape(n, ScalarShape(KindInt)), FaultExpr: recv.FaultExpr, Arr: idxArr}, nil
 		}
 	}
 
@@ -2361,21 +2987,29 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			if sel == "~=" {
 				op = "!="
 			}
-			return true, c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", recv.Expr, op, b.Expr)), nil
+			out := c.letScalar(KindBool, fmt.Sprintf("((%s) %s (%s))", recv.Expr, op, b.Expr))
+			out.FaultExpr = c.orFaultExprs(recv.FaultExpr, b.FaultExpr)
+			return true, out, nil
 		case "not":
-			return true, c.letScalar(KindBool, fmt.Sprintf("(!(%s))", recv.Expr)), nil
+			out := c.letScalar(KindBool, fmt.Sprintf("(!(%s))", recv.Expr))
+			out.FaultExpr = recv.FaultExpr
+			return true, out, nil
 		case "&":
 			if args[0].Kind != KindBool {
 				return true, SymVal{}, fmt.Errorf("& expects Bool, got %s", args[0].Shape.String())
 			}
-			return true, c.letScalar(KindBool, fmt.Sprintf("((%s) && (%s))", recv.Expr, args[0].Expr)), nil
+			out := c.letScalar(KindBool, fmt.Sprintf("((%s) && (%s))", recv.Expr, args[0].Expr))
+			out.FaultExpr = c.orFaultExprs(recv.FaultExpr, args[0].FaultExpr)
+			return true, out, nil
 		case "|":
 			if args[0].Kind != KindBool {
 				return true, SymVal{}, fmt.Errorf("| expects Bool, got %s", args[0].Shape.String())
 			}
-			return true, c.letScalar(KindBool, fmt.Sprintf("((%s) || (%s))", recv.Expr, args[0].Expr)), nil
+			out := c.letScalar(KindBool, fmt.Sprintf("((%s) || (%s))", recv.Expr, args[0].Expr))
+			out.FaultExpr = c.orFaultExprs(recv.FaultExpr, args[0].FaultExpr)
+			return true, out, nil
 		case "select:else:":
-			res, err := c.symSelect(recv.Expr, args[0], args[1])
+			res, err := c.symSelect(recv, args[0], args[1])
 			return true, res, err
 		case "ifTrue:ifFalse:":
 			res, err := c.compileBranch(recv, args[0], args[1])
@@ -2386,21 +3020,34 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 	if recv.Kind == KindArray {
 		switch sel {
 		case "length":
-			return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.Itoa(recv.Arr.Len)}, nil
+			return true, SymVal{
+				Kind:      KindInt,
+				Shape:     ScalarShape(KindInt),
+				Expr:      strconv.Itoa(recv.Arr.Len),
+				FaultExpr: c.orFaultExprs(recv.FaultExpr, recv.Arr.ArrFault),
+			}, nil
 
 		case "at:":
 			idxV := args[0]
 			if idxV.Kind != KindInt {
 				return true, SymVal{}, fmt.Errorf("at: expected i32 index, got %s", idxV.Shape.String())
 			}
-			var checkedIdx SymVal
-			if c.target == TargetC || c.target == TargetCEmu {
-				checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_check_at(%s, %d)", idxV.Expr, recv.Arr.Len))
+			idxBound := c.ensureScalarBound(idxV)
+			var oobFault string
+			if iv, convErr := strconv.Atoi(idxBound.Expr); convErr == nil {
+				if iv < 0 || iv >= recv.Arr.Len {
+					oobFault = c.letFault("LAM_FAULT_OOB")
+				}
 			} else {
-				checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxV.Expr, recv.Arr.Len))
+				oobFault = c.letFault(fmt.Sprintf("(((%s) < 0 || (%s) >= %d) ? LAM_FAULT_OOB : 0u)", idxBound.Expr, idxBound.Expr, recv.Arr.Len))
 			}
+			checkedIdx := c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxBound.Expr, recv.Arr.Len))
 			el, err := recv.Arr.ElemAt(c, checkedIdx.Expr)
-			return true, el, err
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			atFault := c.orFaultExprs(recv.FaultExpr, recv.Arr.ArrFault, idxBound.FaultExpr, oobFault)
+			return true, c.attachFaultToSym(el, atFault), nil
 
 		case "rotate:":
 			kV := args[0]
@@ -2410,16 +3057,22 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			kBound := c.letScalar(KindInt, kV.Expr)
 			src := recv.Arr
 			n := src.Len
+			rotFault := c.orFaultExprs(recv.FaultExpr, src.ArrFault, kV.FaultExpr)
 			rot := &SymArray{
 				Len:        n,
 				ElemShape:  src.ElemShape,
 				IsComputed: src.IsComputed,
+				ArrFault:   rotFault,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-					rIdx := fmt.Sprintf("euclid_mod((%s) + (%s), %d)", idxExpr, kBound.Expr, n)
-					return src.ElemAt(cc, rIdx)
+					rIdx := fmt.Sprintf("euclid_mod_safe((%s) + (%s), %d)", idxExpr, kBound.Expr, n)
+					el, err := src.ElemAt(cc, rIdx)
+					if err != nil {
+						return SymVal{}, err
+					}
+					return cc.attachFaultToSym(el, rotFault), nil
 				},
 			}
-			return true, SymVal{Kind: KindArray, Shape: recv.Shape, Arr: rot}, nil
+			return true, SymVal{Kind: KindArray, Shape: recv.Shape, FaultExpr: rotFault, Arr: rot}, nil
 
 		case "sliceFrom:dropLast:":
 			startV, dropEndV := args[0], args[1]
@@ -2433,30 +3086,37 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				return true, SymVal{}, fmt.Errorf("sliceFrom:dropLast: invalid bounds start=%d drop=%d for len=%d", start, dropEnd, src.Len)
 			}
 			newLen := src.Len - start - dropEnd
+			slFault := c.orFaultExprs(recv.FaultExpr, src.ArrFault, startV.FaultExpr, dropEndV.FaultExpr)
 			sl := &SymArray{
 				Len:        newLen,
 				ElemShape:  src.ElemShape,
 				IsComputed: src.IsComputed,
+				ArrFault:   slFault,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 					sIdx := fmt.Sprintf("((%s) + %d)", idxExpr, start)
-					return src.ElemAt(cc, sIdx)
+					el, err := src.ElemAt(cc, sIdx)
+					if err != nil {
+						return SymVal{}, err
+					}
+					return cc.attachFaultToSym(el, slFault), nil
 				},
 			}
-			return true, SymVal{Kind: KindArray, Shape: ArrayShape(newLen, src.ElemShape), Arr: sl}, nil
+			return true, SymVal{Kind: KindArray, Shape: ArrayShape(newLen, src.ElemShape), FaultExpr: slFault, Arr: sl}, nil
 
 		case "shift3d:by:":
-			unpackSymI3 := func(v SymVal, label string) (string, string, string, error) {
+			unpackSymI3 := func(v SymVal, label string) (string, string, string, string, error) {
 				if v.Kind == KindPair && v.Left.Kind == KindInt && v.Right.Kind == KindPair &&
 					v.Right.Left.Kind == KindInt && v.Right.Right.Kind == KindInt {
-					return v.Left.Expr, v.Right.Left.Expr, v.Right.Right.Expr, nil
+					fe := c.orFaultExprs(v.FaultExpr, v.Left.FaultExpr, v.Right.FaultExpr, v.Right.Left.FaultExpr, v.Right.Right.FaultExpr)
+					return v.Left.Expr, v.Right.Left.Expr, v.Right.Right.Expr, fe, nil
 				}
-				return "", "", "", fmt.Errorf("shift3d:by: %s must be { i32. i32. i32 }, got %s", label, v.Shape.String())
+				return "", "", "", "", fmt.Errorf("shift3d:by: %s must be { i32. i32. i32 }, got %s", label, v.Shape.String())
 			}
-			nxE, nyE, nzE, err := unpackSymI3(args[0], "dims")
+			nxE, nyE, nzE, fDims, err := unpackSymI3(args[0], "dims")
 			if err != nil {
 				return true, SymVal{}, err
 			}
-			dxE, dyE, dzE, err := unpackSymI3(args[1], "delta")
+			dxE, dyE, dzE, fDelta, err := unpackSymI3(args[1], "delta")
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -2465,6 +3125,7 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			nyC, errY := strconv.Atoi(nyE)
 			nzC, errZ := strconv.Atoi(nzE)
 			var nxSafe, nySafe, nzSafe string
+			var dimFault string
 			if errX == nil && errY == nil && errZ == nil {
 				if nxC <= 0 || nyC <= 0 || nzC <= 0 || nxC > src.Len || nyC > src.Len/nxC || nxC*nyC*nzC != src.Len {
 					return true, SymVal{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nxC, nyC, nzC, src.Len)
@@ -2482,14 +3143,10 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 					nxV.Expr, nyV.Expr, src.Len, nzV.Expr,
 					nxV.Expr, nyV.Expr, nzV.Expr, src.Len,
 				))
-				if c.target == TargetC || c.target == TargetCEmu {
-					c.emit("if (!%s) lam_trap(\"shift3d:by: invalid dims\");", validV.Expr)
-					nxSafe, nySafe, nzSafe = nxV.Expr, nyV.Expr, nzV.Expr
-				} else {
-					nxSafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : %d)", validV.Expr, nxV.Expr, src.Len)).Expr
-					nySafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nyV.Expr)).Expr
-					nzSafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nzV.Expr)).Expr
-				}
+				dimFault = c.letFault(fmt.Sprintf("(%s ? 0u : LAM_FAULT_OOB)", validV.Expr))
+				nxSafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : %d)", validV.Expr, nxV.Expr, src.Len)).Expr
+				nySafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nyV.Expr)).Expr
+				nzSafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nzV.Expr)).Expr
 			}
 			dxSafe, dySafe, dzSafe := dxE, dyE, dzE
 			if _, errD := strconv.Atoi(dxE); errD != nil {
@@ -2501,10 +3158,12 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			if _, errD := strconv.Atoi(dzE); errD != nil {
 				dzSafe = c.letScalar(KindInt, dzE).Expr
 			}
+			shFault := c.orFaultExprs(recv.FaultExpr, src.ArrFault, fDims, fDelta, dimFault)
 			sh3 := &SymArray{
 				Len:        src.Len,
 				ElemShape:  src.ElemShape,
 				IsComputed: src.IsComputed,
+				ArrFault:   shFault,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 					idxVar := cc.letScalar(KindInt, idxExpr)
 					izExpr := fmt.Sprintf("((%s) %% (%s))", idxVar.Expr, nzSafe)
@@ -2513,37 +3172,42 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 
 					szExpr := izExpr
 					if dzSafe != "0" {
-						szExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", izExpr, dzSafe, nzSafe)
+						szExpr = fmt.Sprintf("euclid_mod_safe(%s + (%s), %s)", izExpr, dzSafe, nzSafe)
 					}
 					syExpr := iyExpr
 					if dySafe != "0" {
-						syExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", iyExpr, dySafe, nySafe)
+						syExpr = fmt.Sprintf("euclid_mod_safe(%s + (%s), %s)", iyExpr, dySafe, nySafe)
 					}
 					sxExpr := ixExpr
 					if dxSafe != "0" {
-						sxExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", ixExpr, dxSafe, nxSafe)
+						sxExpr = fmt.Sprintf("euclid_mod_safe(%s + (%s), %s)", ixExpr, dxSafe, nxSafe)
 					}
-					sIdx := cc.letScalar(KindInt, fmt.Sprintf("(((%s) * (%s) + (%s)) * (%s) + (%s))", sxExpr, nySafe, syExpr, nzSafe, szExpr))
-					return src.ElemAt(cc, sIdx.Expr)
+					sIdx := cc.letScalar(KindInt, fmt.Sprintf("lam_clamp_at((((%s) * (%s) + (%s)) * (%s) + (%s)), %d)",
+						sxExpr, nySafe, syExpr, nzSafe, szExpr, src.Len))
+					el, err := src.ElemAt(cc, sIdx.Expr)
+					if err != nil {
+						return SymVal{}, err
+					}
+					return cc.attachFaultToSym(el, shFault), nil
 				},
 			}
-			return true, SymVal{Kind: KindArray, Shape: recv.Shape, Arr: sh3}, nil
+			return true, SymVal{Kind: KindArray, Shape: recv.Shape, FaultExpr: shFault, Arr: sh3}, nil
 
 		case "collect:":
 			q := args[0]
 			srcArr := recv.Arr
-			savedLines := c.lines
-			savedID := c.nextID
-			savedDF64 := c.usesDF64
-			savedScratch := c.metalScratchWords
+			arrFault := c.orFaultExprs(recv.FaultExpr, srcArr.ArrFault)
+			snap := c.checkpoint()
 			c.pushHeapScope()
 			probeEl, err := srcArr.ElemAt(c, "0")
 			if err != nil {
 				c.popHeapScope()
+				c.restore(snap)
 				return true, SymVal{}, err
 			}
-			probeOut, err := c.execBlock(q, []SymVal{probeEl}, "collect:")
+			probeOut, err := c.execBlock(q, []SymVal{c.attachFaultToSym(probeEl, arrFault)}, "collect:")
 			c.popHeapScope()
+			c.restore(snap)
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -2551,24 +3215,21 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				return true, SymVal{}, fmt.Errorf("collect: block cannot return a block closure")
 			}
 			outElemShape := probeOut.Shape
-			c.lines = savedLines
-			c.nextID = savedID
-			c.usesDF64 = savedDF64
-			c.metalScratchWords = savedScratch
 
 			mapped := &SymArray{
 				Len:        srcArr.Len,
 				ElemShape:  outElemShape,
 				IsComputed: true,
+				ArrFault:   arrFault,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 					el, err := srcArr.ElemAt(cc, idxExpr)
 					if err != nil {
 						return SymVal{}, err
 					}
-					return cc.execBlock(q, []SymVal{el}, "collect:")
+					return cc.execBlock(q, []SymVal{cc.attachFaultToSym(el, arrFault)}, "collect:")
 				},
 			}
-			return true, SymVal{Kind: KindArray, Shape: ArrayShape(srcArr.Len, outElemShape), Arr: mapped}, nil
+			return true, SymVal{Kind: KindArray, Shape: ArrayShape(srcArr.Len, outElemShape), FaultExpr: arrFault, Arr: mapped}, nil
 
 		case "with:collect:":
 			bV, q := args[0], args[1]
@@ -2576,23 +3237,26 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				return true, SymVal{}, fmt.Errorf("with:collect: expected two equal-length arrays")
 			}
 			srcA, srcB := recv.Arr, bV.Arr
-			savedLines := c.lines
-			savedID := c.nextID
-			savedDF64 := c.usesDF64
-			savedScratch := c.metalScratchWords
+			faultA := c.orFaultExprs(recv.FaultExpr, srcA.ArrFault)
+			faultB := c.orFaultExprs(bV.FaultExpr, srcB.ArrFault)
+			combFault := c.orFaultExprs(faultA, faultB)
+			snap := c.checkpoint()
 			c.pushHeapScope()
 			pA, err := srcA.ElemAt(c, "0")
 			if err != nil {
 				c.popHeapScope()
+				c.restore(snap)
 				return true, SymVal{}, err
 			}
 			pB, err := srcB.ElemAt(c, "0")
 			if err != nil {
 				c.popHeapScope()
+				c.restore(snap)
 				return true, SymVal{}, err
 			}
-			probeOut, err := c.execBlock(q, []SymVal{pA, pB}, "with:collect:")
+			probeOut, err := c.execBlock(q, []SymVal{c.attachFaultToSym(pA, faultA), c.attachFaultToSym(pB, faultB)}, "with:collect:")
 			c.popHeapScope()
+			c.restore(snap)
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -2600,15 +3264,12 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				return true, SymVal{}, fmt.Errorf("with:collect: block cannot return a block closure")
 			}
 			outElemShape := probeOut.Shape
-			c.lines = savedLines
-			c.nextID = savedID
-			c.usesDF64 = savedDF64
-			c.metalScratchWords = savedScratch
 
 			zipped := &SymArray{
 				Len:        srcA.Len,
 				ElemShape:  outElemShape,
 				IsComputed: true,
+				ArrFault:   combFault,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 					ea, err := srcA.ElemAt(cc, idxExpr)
 					if err != nil {
@@ -2618,10 +3279,10 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 					if err != nil {
 						return SymVal{}, err
 					}
-					return cc.execBlock(q, []SymVal{ea, eb}, "with:collect:")
+					return cc.execBlock(q, []SymVal{cc.attachFaultToSym(ea, faultA), cc.attachFaultToSym(eb, faultB)}, "with:collect:")
 				},
 			}
-			return true, SymVal{Kind: KindArray, Shape: ArrayShape(srcA.Len, outElemShape), Arr: zipped}, nil
+			return true, SymVal{Kind: KindArray, Shape: ArrayShape(srcA.Len, outElemShape), FaultExpr: combFault, Arr: zipped}, nil
 
 		case "inject:into:":
 			res, err := c.compileReduce(recv, args[0], args[1])
@@ -2634,6 +3295,29 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 	}
 
 	return false, SymVal{}, nil
+}
+
+func (c *compiler) floatNonFiniteFaultExpr(v SymVal) string {
+	switch v.Kind {
+	case KindFloat:
+		if isFiniteFloatLiteralExpr(v.Expr) {
+			return ""
+		}
+		if c.target == TargetC {
+			return c.letFault(fmt.Sprintf("(!isfinite(%s) ? LAM_FAULT_NONFINITE : 0u)", v.Expr))
+		}
+		return c.letFault(fmt.Sprintf("(!lam_isfinite_f32(%s) ? LAM_FAULT_NONFINITE : 0u)", v.Expr))
+	case KindFloat64:
+		if isFiniteFloatLiteralExpr(v.Expr) || strings.HasPrefix(v.Expr, "df64_make(") {
+			return ""
+		}
+		if c.target == TargetC {
+			return c.letFault(fmt.Sprintf("(!isfinite(%s) ? LAM_FAULT_NONFINITE : 0u)", v.Expr))
+		}
+		c.usesDF64 = true
+		return c.letFault(fmt.Sprintf("(!df64_isfinite(%s) ? LAM_FAULT_NONFINITE : 0u)", v.Expr))
+	}
+	return ""
 }
 
 func shapeHasFloatLit(s Shape) bool {
@@ -2688,13 +3372,13 @@ func (c *compiler) wrapPhi64Sym(v SymVal, polyShape Shape) SymVal {
 	case KindPair:
 		l := c.wrapPhi64Sym(*v.Left, *polyShape.Left)
 		r := c.wrapPhi64Sym(*v.Right, *polyShape.Right)
-		return SymVal{Kind: KindPair, Shape: polyShape, Left: &l, Right: &r}
+		return SymVal{Kind: KindPair, Shape: polyShape, FaultExpr: v.FaultExpr, Left: &l, Right: &r}
 	case KindShape:
 		fields := make([]SymVal, len(v.Fields))
 		for i := range v.Fields {
 			fields[i] = c.wrapPhi64Sym(v.Fields[i], polyShape.SlotShapes[i])
 		}
-		return SymVal{Kind: KindShape, Shape: polyShape, Fields: fields}
+		return SymVal{Kind: KindShape, Shape: polyShape, FaultExpr: v.FaultExpr, Fields: fields}
 	case KindArray:
 		src := v.Arr
 		elPoly := *polyShape.Elem
@@ -2702,6 +3386,7 @@ func (c *compiler) wrapPhi64Sym(v SymVal, polyShape Shape) SymVal {
 			Len:        src.Len,
 			ElemShape:  elPoly,
 			IsComputed: false,
+			ArrFault:   src.ArrFault,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 				el, err := src.ElemAt(cc, idxExpr)
 				if err != nil {
@@ -2710,7 +3395,7 @@ func (c *compiler) wrapPhi64Sym(v SymVal, polyShape Shape) SymVal {
 				return cc.wrapPhi64Sym(el, elPoly), nil
 			},
 		}
-		return SymVal{Kind: KindArray, Shape: polyShape, Arr: wrapped}
+		return SymVal{Kind: KindArray, Shape: polyShape, FaultExpr: v.FaultExpr, Arr: wrapped}
 	}
 	return v
 }
@@ -2791,7 +3476,26 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 				c.emit("%s %s;", c.cType(fk), pv)
 				tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, ts.Expr))
 				fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, fs.Expr))
-				return SymVal{Kind: fk, Shape: ScalarShape(fk), Expr: pv}, nil
+				var pf string
+				if cond.FaultExpr != "" || ts.FaultExpr != "" || fs.FaultExpr != "" {
+					pf = c.fresh("phif")
+					c.emit("%s %s;", c.faultUintType(), pf)
+					tf := ts.FaultExpr
+					if tf == "" {
+						tf = "0u"
+					}
+					ff := fs.FaultExpr
+					if ff == "" {
+						ff = "0u"
+					}
+					if cond.FaultExpr != "" {
+						tf = fmt.Sprintf("((%s) | (%s))", cond.FaultExpr, tf)
+						ff = fmt.Sprintf("((%s) | (%s))", cond.FaultExpr, ff)
+					}
+					tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pf, tf))
+					fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pf, ff))
+				}
+				return SymVal{Kind: fk, Shape: ScalarShape(fk), Expr: pv, FaultExpr: pf}, nil
 			}
 		}
 		uShape, ok := UnifyShapes(tv.Shape, fv.Shape)
@@ -2824,10 +3528,29 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 
 		switch tv.Kind {
 		case KindZeroCot:
-			return tv, nil
+			var pf string
+			if cond.FaultExpr != "" || tv.FaultExpr != "" || fv.FaultExpr != "" {
+				pf = c.fresh("phif")
+				c.emit("%s %s;", c.faultUintType(), pf)
+				tf := tv.FaultExpr
+				if tf == "" {
+					tf = "0u"
+				}
+				ff := fv.FaultExpr
+				if ff == "" {
+					ff = "0u"
+				}
+				if cond.FaultExpr != "" {
+					tf = fmt.Sprintf("((%s) | (%s))", cond.FaultExpr, tf)
+					ff = fmt.Sprintf("((%s) | (%s))", cond.FaultExpr, ff)
+				}
+				tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pf, tf))
+				fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pf, ff))
+			}
+			return SymVal{Kind: KindZeroCot, Shape: tv.Shape, FaultExpr: pf}, nil
 		case KindFloatLit:
 			if len(tLines) == 0 && len(fLines) == 0 && len(tHeap) == 0 && len(fHeap) == 0 && len(tAssigns) == 0 && len(fAssigns) == 0 {
-				return c.makePolySelect(cond.Expr, tv, fv), nil
+				return c.makePolySelect(cond.Expr, cond.FaultExpr, tv, fv), nil
 			}
 			c.lines = tLines
 			c.indent++
@@ -2850,9 +3573,28 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 			c.emit("%s %s;", c.cType(KindFloat64), pv)
 			tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, ts64.Expr))
 			fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, fs64.Expr))
-			return c.makePolyPhi64(SymVal{Kind: KindFloat64, Shape: ScalarShape(KindFloat64), Expr: pv}), nil
+			var pf string
+			if cond.FaultExpr != "" || ts64.FaultExpr != "" || fs64.FaultExpr != "" {
+				pf = c.fresh("phif")
+				c.emit("%s %s;", c.faultUintType(), pf)
+				tf := ts64.FaultExpr
+				if tf == "" {
+					tf = "0u"
+				}
+				ff := fs64.FaultExpr
+				if ff == "" {
+					ff = "0u"
+				}
+				if cond.FaultExpr != "" {
+					tf = fmt.Sprintf("((%s) | (%s))", cond.FaultExpr, tf)
+					ff = fmt.Sprintf("((%s) | (%s))", cond.FaultExpr, ff)
+				}
+				tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pf, tf))
+				fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pf, ff))
+			}
+			return c.makePolyPhi64(SymVal{Kind: KindFloat64, Shape: ScalarShape(KindFloat64), Expr: pv, FaultExpr: pf}), nil
 		case KindArray:
-			if tv.Arr == fv.Arr {
+			if tv.Arr == fv.Arr && cond.FaultExpr == "" && tv.FaultExpr == fv.FaultExpr {
 				return tv, nil
 			}
 			storeShape := tv.Shape
@@ -2860,14 +3602,15 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 				storeShape = promoteFloatLitsToF64Shape(storeShape)
 			}
 			stride := c.flatSlots(*storeShape.Elem)
+			fStride := countFaultSlots(*storeShape.Elem)
 			if stride == 0 {
-				return tv, nil
+				return c.attachFaultToSym(tv, cond.FaultExpr), nil
 			}
 			buf, err := c.allocLocalScratch("phiarr", c.bufElemType(), tv.Arr.Len*stride, "ifTrue:ifFalse:")
 			if err != nil {
 				return SymVal{}, err
 			}
-			fill := func(v SymVal) ([]string, error) {
+			fill := func(v SymVal, fBuf string) ([]string, bool, error) {
 				saved, savedIndent := c.lines, c.indent
 				c.lines, c.indent = nil, 0
 				c.pushHeapScope()
@@ -2876,25 +3619,43 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 				if !vc.Shape.Equal(storeShape) {
 					vc, cErr = c.coerceSymToShape(vc, storeShape)
 				}
+				var af bool
 				if cErr == nil {
-					cErr = c.writeToBuf(buf, "0", vc)
+					af, cErr = c.writeToLocalBuf(buf, fBuf, "0", "0", c.attachFaultToSym(vc, cond.FaultExpr))
 				}
 				c.popAndEmitHeapScope()
 				lines := c.lines
 				c.lines, c.indent = saved, savedIndent
-				return lines, cErr
+				return lines, af, cErr
 			}
-			tl, err := fill(tv)
+			snap := c.checkpoint()
+			tl, afT, err := fill(tv, "")
 			if err != nil {
 				return SymVal{}, err
 			}
-			fl, err := fill(fv)
+			fl, afF, err := fill(fv, "")
 			if err != nil {
 				return SymVal{}, err
+			}
+			var fBuf string
+			if (afT || afF) && fStride > 0 {
+				c.restore(snap)
+				fBuf, err = c.allocLocalScratch("phiarrf", c.faultUintType(), tv.Arr.Len*fStride, "ifTrue:ifFalse:")
+				if err != nil {
+					return SymVal{}, err
+				}
+				tl, _, err = fill(tv, fBuf)
+				if err != nil {
+					return SymVal{}, err
+				}
+				fl, _, err = fill(fv, fBuf)
+				if err != nil {
+					return SymVal{}, err
+				}
 			}
 			tAssigns = append(tAssigns, tl...)
 			fAssigns = append(fAssigns, fl...)
-			loaded := c.readFromBuf(buf, "0", storeShape)
+			loaded := c.readFromLocalBuf(buf, fBuf, "0", "0", storeShape)
 			if !storeShape.Equal(tv.Shape) {
 				return c.wrapPhi64Sym(loaded, tv.Shape), nil
 			}
@@ -2920,14 +3681,33 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 			}
 			return SymVal{Kind: KindShape, Shape: tv.Shape, Fields: fields}, nil
 		default:
-			if tv.Kind == fv.Kind && tv.Expr == fv.Expr {
+			if tv.Kind == fv.Kind && tv.Expr == fv.Expr && cond.FaultExpr == "" && tv.FaultExpr == fv.FaultExpr {
 				return tv, nil
 			}
 			pv := c.fresh("phi")
 			c.emit("%s %s;", c.cType(tv.Kind), pv)
 			tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, tv.Expr))
 			fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, fv.Expr))
-			return SymVal{Kind: tv.Kind, Shape: tv.Shape, Expr: pv}, nil
+			var pf string
+			if cond.FaultExpr != "" || tv.FaultExpr != "" || fv.FaultExpr != "" {
+				pf = c.fresh("phif")
+				c.emit("%s %s;", c.faultUintType(), pf)
+				tf := tv.FaultExpr
+				if tf == "" {
+					tf = "0u"
+				}
+				ff := fv.FaultExpr
+				if ff == "" {
+					ff = "0u"
+				}
+				if cond.FaultExpr != "" {
+					tf = fmt.Sprintf("((%s) | (%s))", cond.FaultExpr, tf)
+					ff = fmt.Sprintf("((%s) | (%s))", cond.FaultExpr, ff)
+				}
+				tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pf, tf))
+				fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pf, ff))
+			}
+			return SymVal{Kind: tv.Kind, Shape: tv.Shape, Expr: pv, FaultExpr: pf}, nil
 		}
 	}
 
@@ -2964,17 +3744,17 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 func (c *compiler) inferFoldAccShape(arrV, acc, op SymVal, caller string) (Shape, error) {
 	accShape := acc.Shape
 	if shapeHasFloatLit(accShape) && arrV.Arr.Len > 0 {
-		savedLines, savedID, savedDF64, savedScratch := c.lines, c.nextID, c.usesDF64, c.metalScratchWords
+		snap := c.checkpoint()
 		c.pushHeapScope()
 		probeEl, err := arrV.Arr.ElemAt(c, "0")
 		if err != nil {
 			c.popHeapScope()
-			c.lines, c.nextID, c.usesDF64, c.metalScratchWords = savedLines, savedID, savedDF64, savedScratch
+			c.restore(snap)
 			return Shape{}, err
 		}
 		probeNext, err := c.execBlock(op, []SymVal{acc, probeEl}, caller)
 		c.popHeapScope()
-		c.lines, c.nextID, c.usesDF64, c.metalScratchWords = savedLines, savedID, savedDF64, savedScratch
+		c.restore(snap)
 		if err != nil {
 			return Shape{}, err
 		}
@@ -3000,125 +3780,226 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 	if err != nil {
 		return SymVal{}, err
 	}
+	arrFault := c.orFaultExprs(arrV.FaultExpr, arrV.Arr.ArrFault)
+
 	if shapeHasArray(accShape) {
 		stride := c.flatSlots(accShape)
+		fStride := countFaultSlots(accShape)
 		if stride == 0 {
-			return acc, nil
+			return c.attachFaultToSym(acc, arrFault), nil
 		}
-		accBuf, err := c.allocLocalScratch("accbuf", c.bufElemType(), stride, "inject:into:")
+		snap := c.checkpoint()
+		emitArrReduce := func(useFault bool) (SymVal, bool, error) {
+			accBuf, err := c.allocLocalScratch("accbuf", c.bufElemType(), stride, "inject:into:")
+			if err != nil {
+				return SymVal{}, false, err
+			}
+			var accFBuf string
+			if useFault && fStride > 0 {
+				accFBuf, err = c.allocLocalScratch("accbuff", c.faultUintType(), fStride, "inject:into:")
+				if err != nil {
+					return SymVal{}, false, err
+				}
+			}
+			afInit, err := c.writeToLocalBuf(accBuf, accFBuf, "0", "0", acc)
+			if err != nil {
+				return SymVal{}, false, err
+			}
+			loopIdx := c.fresh("ri")
+			c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
+			c.indent++
+			c.pushHeapScope()
+			accSym := c.readFromLocalBuf(accBuf, accFBuf, "0", "0", accShape)
+			el, err := arrV.Arr.ElemAt(c, loopIdx)
+			if err != nil {
+				c.popAndEmitHeapScope()
+				c.indent--
+				return SymVal{}, false, err
+			}
+			el = c.attachFaultToSym(el, arrFault)
+			nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
+			if err != nil {
+				c.popAndEmitHeapScope()
+				c.indent--
+				return SymVal{}, false, err
+			}
+			u, ok := UnifyShapes(accShape, nextVal.Shape)
+			if !ok || !u.Equal(accShape) {
+				c.popAndEmitHeapScope()
+				c.indent--
+				return SymVal{}, false, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
+					accShape.String(), nextVal.Shape.String())
+			}
+			nextVal, err = c.coerceSymToShape(nextVal, accShape)
+			if err != nil {
+				c.popAndEmitHeapScope()
+				c.indent--
+				return SymVal{}, false, err
+			}
+			nextBuf, err := c.allocLocalScratch("accnext", c.bufElemType(), stride, "inject:into:")
+			if err != nil {
+				c.popAndEmitHeapScope()
+				c.indent--
+				return SymVal{}, false, err
+			}
+			var nextFBuf string
+			if useFault && fStride > 0 {
+				nextFBuf, err = c.allocLocalScratch("accnextf", c.faultUintType(), fStride, "inject:into:")
+				if err != nil {
+					c.popAndEmitHeapScope()
+					c.indent--
+					return SymVal{}, false, err
+				}
+			}
+			afStep, err := c.writeToLocalBuf(nextBuf, nextFBuf, "0", "0", nextVal)
+			if err != nil {
+				c.popAndEmitHeapScope()
+				c.indent--
+				return SymVal{}, false, err
+			}
+			cpIdx := c.fresh("ci")
+			c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s]; }",
+				cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, nextBuf, cpIdx)
+			if useFault && fStride > 0 {
+				fcpIdx := c.fresh("fci")
+				c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s]; }",
+					fcpIdx, fcpIdx, fStride, fcpIdx, accFBuf, fcpIdx, nextFBuf, fcpIdx)
+			}
+			c.popAndEmitHeapScope()
+			c.indent--
+			c.emit("}")
+			outSym := c.readFromLocalBuf(accBuf, accFBuf, "0", "0", accShape)
+			return c.attachFaultToSym(outSym, arrFault), afInit || afStep, nil
+		}
+		initHasFault := arrFault != "" || symHasAnyFault(acc)
+		outSym, sawFault, err := emitArrReduce(initHasFault)
 		if err != nil {
 			return SymVal{}, err
 		}
-		if err := c.writeToBuf(accBuf, "0", acc); err != nil {
-			return SymVal{}, err
+		if !initHasFault && sawFault && fStride > 0 {
+			c.restore(snap)
+			outSym, _, err = emitArrReduce(true)
+			if err != nil {
+				return SymVal{}, err
+			}
 		}
+		return outSym, nil
+	}
+
+	var initLeaves []SymVal
+	flattenScalars(acc, &initLeaves)
+	if len(initLeaves) == 0 {
+		return c.attachFaultToSym(acc, arrFault), nil
+	}
+	snap := c.checkpoint()
+
+	emitScalarReduce := func(useFault bool) (SymVal, bool, error) {
+		accVars := make([]string, len(initLeaves))
+		var accFaultVars []string
+		if useFault {
+			accFaultVars = make([]string, len(initLeaves))
+		}
+		accKinds := make([]Kind, len(initLeaves))
+		for i, lf := range initLeaves {
+			av := c.fresh("acc")
+			c.emit("%s %s = %s;", c.cType(lf.Kind), av, lf.Expr)
+			accVars[i] = av
+			accKinds[i] = lf.Kind
+			if useFault {
+				fv := c.fresh("accf")
+				initF := lf.FaultExpr
+				if initF == "" {
+					initF = "0u"
+				}
+				c.emit("%s %s = %s;", c.faultUintType(), fv, initF)
+				accFaultVars[i] = fv
+			}
+		}
+		idx0 := 0
+		accSym := unflattenScalarsWithFaults(accShape, accVars, accFaultVars, accKinds, &idx0)
+
 		loopIdx := c.fresh("ri")
 		c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
 		c.indent++
 		c.pushHeapScope()
-		accSym := c.readFromBuf(accBuf, "0", accShape)
 		el, err := arrV.Arr.ElemAt(c, loopIdx)
 		if err != nil {
 			c.popAndEmitHeapScope()
 			c.indent--
-			return SymVal{}, err
+			return SymVal{}, false, err
 		}
+		el = c.attachFaultToSym(el, arrFault)
 		nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
 		if err != nil {
 			c.popAndEmitHeapScope()
 			c.indent--
-			return SymVal{}, err
+			return SymVal{}, false, err
 		}
 		u, ok := UnifyShapes(accShape, nextVal.Shape)
 		if !ok || !u.Equal(accShape) {
 			c.popAndEmitHeapScope()
 			c.indent--
-			return SymVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
+			return SymVal{}, false, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 				accShape.String(), nextVal.Shape.String())
 		}
 		nextVal, err = c.coerceSymToShape(nextVal, accShape)
 		if err != nil {
 			c.popAndEmitHeapScope()
 			c.indent--
-			return SymVal{}, err
+			return SymVal{}, false, err
 		}
-		nextBuf, err := c.allocLocalScratch("accnext", c.bufElemType(), stride, "inject:into:")
-		if err != nil {
-			c.popAndEmitHeapScope()
-			c.indent--
-			return SymVal{}, err
+		var nextLeaves []SymVal
+		flattenScalars(nextVal, &nextLeaves)
+		sawStepFault := false
+		for _, nl := range nextLeaves {
+			if nl.FaultExpr != "" && nl.FaultExpr != "0u" {
+				sawStepFault = true
+			}
 		}
-		if err := c.writeToBuf(nextBuf, "0", nextVal); err != nil {
-			c.popAndEmitHeapScope()
-			c.indent--
-			return SymVal{}, err
+		nextTemps := make([]string, len(accVars))
+		var nextFaultTemps []string
+		if useFault {
+			nextFaultTemps = make([]string, len(accVars))
 		}
-		cpIdx := c.fresh("ci")
-		c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s]; }",
-			cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, nextBuf, cpIdx)
+		for i := range accVars {
+			tmp := c.fresh("next")
+			c.emit("const %s %s = %s;", c.cType(accKinds[i]), tmp, nextLeaves[i].Expr)
+			nextTemps[i] = tmp
+			if useFault {
+				ftmp := c.fresh("nextf")
+				nf := nextLeaves[i].FaultExpr
+				if nf == "" {
+					nf = "0u"
+				}
+				c.emit("const %s %s = %s;", c.faultUintType(), ftmp, nf)
+				nextFaultTemps[i] = ftmp
+			}
+		}
+		for i, av := range accVars {
+			c.emit("%s = %s;", av, nextTemps[i])
+			if useFault {
+				c.emit("%s = %s;", accFaultVars[i], nextFaultTemps[i])
+			}
+		}
 		c.popAndEmitHeapScope()
 		c.indent--
 		c.emit("}")
-		return c.readFromBuf(accBuf, "0", accShape), nil
+		return c.attachFaultToSym(accSym, arrFault), sawStepFault, nil
 	}
 
-	var initLeaves []SymVal
-	flattenScalars(acc, &initLeaves)
-	accVars := make([]string, len(initLeaves))
-	accKinds := make([]Kind, len(initLeaves))
-	for i, lf := range initLeaves {
-		av := c.fresh("acc")
-		c.emit("%s %s = %s;", c.cType(lf.Kind), av, lf.Expr)
-		accVars[i] = av
-		accKinds[i] = lf.Kind
-	}
-	idx0 := 0
-	accSym := unflattenScalars(accShape, accVars, accKinds, &idx0)
-
-	loopIdx := c.fresh("ri")
-	c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
-	c.indent++
-	c.pushHeapScope()
-	el, err := arrV.Arr.ElemAt(c, loopIdx)
+	initHasFault := arrFault != "" || symHasAnyFault(acc)
+	outSym, sawStepFault, err := emitScalarReduce(initHasFault)
 	if err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
 		return SymVal{}, err
 	}
-	nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
-	if err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, err
+	if !initHasFault && sawStepFault {
+		c.restore(snap)
+		outSym, _, err = emitScalarReduce(true)
+		if err != nil {
+			return SymVal{}, err
+		}
 	}
-	u, ok := UnifyShapes(accShape, nextVal.Shape)
-	if !ok || !u.Equal(accShape) {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-			accShape.String(), nextVal.Shape.String())
-	}
-	nextVal, err = c.coerceSymToShape(nextVal, accShape)
-	if err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, err
-	}
-	var nextLeaves []SymVal
-	flattenScalars(nextVal, &nextLeaves)
-	nextTemps := make([]string, len(accVars))
-	for i := range accVars {
-		tmp := c.fresh("next")
-		c.emit("const %s %s = %s;", c.cType(accKinds[i]), tmp, nextLeaves[i].Expr)
-		nextTemps[i] = tmp
-	}
-	for i, av := range accVars {
-		c.emit("%s = %s;", av, nextTemps[i])
-	}
-	c.popAndEmitHeapScope()
-	c.indent--
-	c.emit("}")
-	return accSym, nil
+	return outSym, nil
 }
 
 func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
@@ -3134,120 +4015,318 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 	if err != nil {
 		return SymVal{}, err
 	}
+	arrFault := c.orFaultExprs(arrV.FaultExpr, arrV.Arr.ArrFault)
 	stride := c.flatSlots(accShape)
+	fStride := countFaultSlots(accShape)
 	if stride == 0 {
+		accTainted := c.attachFaultToSym(acc, arrFault)
 		scanArr := &SymArray{
 			Len:       n,
 			ElemShape: accShape,
+			ArrFault:  arrFault,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-				return acc, nil
+				return accTainted, nil
 			},
 		}
-		return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), Arr: scanArr}, nil
+		return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), FaultExpr: arrFault, Arr: scanArr}, nil
 	}
-	outBuf, err := c.allocLocalScratch("scanout", c.bufElemType(), n*stride, "scan:into:")
+
+	snap := c.checkpoint()
+	viaBuf := shapeHasArray(accShape)
+
+	emitScan := func(useFault bool) (string, string, bool, error) {
+		outBuf, err := c.allocLocalScratch("scanout", c.bufElemType(), n*stride, "scan:into:")
+		if err != nil {
+			return "", "", false, err
+		}
+		var outFBuf string
+		if useFault && fStride > 0 {
+			outFBuf, err = c.allocLocalScratch("scanoutf", c.faultUintType(), n*fStride, "scan:into:")
+			if err != nil {
+				return "", "", false, err
+			}
+		}
+		var accBuf, accFBuf string
+		var accVars, accFaultVars []string
+		var accKinds []Kind
+		var accSym SymVal
+		sawFault := false
+
+		if viaBuf {
+			accBuf, err = c.allocLocalScratch("scanacc", c.bufElemType(), stride, "scan:into:")
+			if err != nil {
+				return "", "", false, err
+			}
+			if useFault && fStride > 0 {
+				accFBuf, err = c.allocLocalScratch("scanaccf", c.faultUintType(), fStride, "scan:into:")
+				if err != nil {
+					return "", "", false, err
+				}
+			}
+			afInit, err := c.writeToLocalBuf(accBuf, accFBuf, "0", "0", acc)
+			if err != nil {
+				return "", "", false, err
+			}
+			if afInit {
+				sawFault = true
+			}
+		} else {
+			var initLeaves []SymVal
+			flattenScalars(acc, &initLeaves)
+			accVars = make([]string, len(initLeaves))
+			if useFault {
+				accFaultVars = make([]string, len(initLeaves))
+			}
+			accKinds = make([]Kind, len(initLeaves))
+			for i, lf := range initLeaves {
+				av := c.fresh("sacc")
+				c.emit("%s %s = %s;", c.cType(lf.Kind), av, lf.Expr)
+				accVars[i] = av
+				accKinds[i] = lf.Kind
+				if useFault {
+					fv := c.fresh("saccf")
+					initF := lf.FaultExpr
+					if initF == "" {
+						initF = "0u"
+					}
+					c.emit("%s %s = %s;", c.faultUintType(), fv, initF)
+					accFaultVars[i] = fv
+				}
+			}
+			idx0 := 0
+			accSym = unflattenScalarsWithFaults(accShape, accVars, accFaultVars, accKinds, &idx0)
+		}
+
+		loopIdx := c.fresh("si")
+		c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, n, loopIdx)
+		c.indent++
+		c.pushHeapScope()
+		if viaBuf {
+			accSym = c.readFromLocalBuf(accBuf, accFBuf, "0", "0", accShape)
+		}
+		el, err := arrV.Arr.ElemAt(c, loopIdx)
+		if err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
+			return "", "", false, err
+		}
+		el = c.attachFaultToSym(el, arrFault)
+		nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "scan:into:")
+		if err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
+			return "", "", false, err
+		}
+		u, ok := UnifyShapes(accShape, nextVal.Shape)
+		if !ok || !u.Equal(accShape) {
+			c.popAndEmitHeapScope()
+			c.indent--
+			return "", "", false, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
+				accShape.String(), nextVal.Shape.String())
+		}
+		nextVal, err = c.coerceSymToShape(nextVal, accShape)
+		if err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
+			return "", "", false, err
+		}
+		if viaBuf {
+			afStep, err := c.writeToLocalBuf(outBuf, outFBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), fmt.Sprintf("(%s * %d)", loopIdx, maxInt(1, fStride)), nextVal)
+			if err != nil {
+				c.popAndEmitHeapScope()
+				c.indent--
+				return "", "", false, err
+			}
+			if afStep {
+				sawFault = true
+			}
+			cpIdx := c.fresh("ci")
+			c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s * %d + %s]; }",
+				cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, outBuf, loopIdx, stride, cpIdx)
+			if useFault && fStride > 0 {
+				fcpIdx := c.fresh("fci")
+				c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s * %d + %s]; }",
+					fcpIdx, fcpIdx, fStride, fcpIdx, accFBuf, fcpIdx, outFBuf, loopIdx, fStride, fcpIdx)
+			}
+		} else {
+			var nextLeaves []SymVal
+			flattenScalars(nextVal, &nextLeaves)
+			for _, nl := range nextLeaves {
+				if nl.FaultExpr != "" && nl.FaultExpr != "0u" {
+					sawFault = true
+				}
+			}
+			nextTemps := make([]string, len(accVars))
+			var nextFaultTemps []string
+			if useFault {
+				nextFaultTemps = make([]string, len(accVars))
+			}
+			for i := range accVars {
+				tmp := c.fresh("snext")
+				c.emit("const %s %s = %s;", c.cType(accKinds[i]), tmp, nextLeaves[i].Expr)
+				nextTemps[i] = tmp
+				if useFault {
+					ftmp := c.fresh("snextf")
+					nf := nextLeaves[i].FaultExpr
+					if nf == "" {
+						nf = "0u"
+					}
+					c.emit("const %s %s = %s;", c.faultUintType(), ftmp, nf)
+					nextFaultTemps[i] = ftmp
+				}
+			}
+			for i, av := range accVars {
+				c.emit("%s = %s;", av, nextTemps[i])
+				if useFault {
+					c.emit("%s = %s;", accFaultVars[i], nextFaultTemps[i])
+				}
+			}
+			if _, err := c.writeToLocalBuf(outBuf, outFBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), fmt.Sprintf("(%s * %d)", loopIdx, maxInt(1, fStride)), accSym); err != nil {
+				c.popAndEmitHeapScope()
+				c.indent--
+				return "", "", false, err
+			}
+		}
+		c.popAndEmitHeapScope()
+		c.indent--
+		c.emit("}")
+		return outBuf, outFBuf, sawFault, nil
+	}
+
+	initHasFault := arrFault != "" || symHasAnyFault(acc)
+	outBuf, outFBuf, sawFault, err := emitScan(initHasFault)
 	if err != nil {
 		return SymVal{}, err
 	}
-	viaBuf := shapeHasArray(accShape)
-	var accBuf string
-	var accVars []string
-	var accKinds []Kind
-	var accSym SymVal
-	if viaBuf {
-		accBuf, err = c.allocLocalScratch("scanacc", c.bufElemType(), stride, "scan:into:")
+	if !initHasFault && sawFault && fStride > 0 {
+		c.restore(snap)
+		outBuf, outFBuf, _, err = emitScan(true)
 		if err != nil {
 			return SymVal{}, err
 		}
-		if err := c.writeToBuf(accBuf, "0", acc); err != nil {
-			return SymVal{}, err
-		}
-	} else {
-		var initLeaves []SymVal
-		flattenScalars(acc, &initLeaves)
-		accVars = make([]string, len(initLeaves))
-		accKinds = make([]Kind, len(initLeaves))
-		for i, lf := range initLeaves {
-			av := c.fresh("sacc")
-			c.emit("%s %s = %s;", c.cType(lf.Kind), av, lf.Expr)
-			accVars[i] = av
-			accKinds[i] = lf.Kind
-		}
-		idx0 := 0
-		accSym = unflattenScalars(accShape, accVars, accKinds, &idx0)
 	}
-
-	loopIdx := c.fresh("si")
-	c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, n, loopIdx)
-	c.indent++
-	c.pushHeapScope()
-	if viaBuf {
-		accSym = c.readFromBuf(accBuf, "0", accShape)
-	}
-	el, err := arrV.Arr.ElemAt(c, loopIdx)
-	if err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, err
-	}
-	nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "scan:into:")
-	if err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, err
-	}
-	u, ok := UnifyShapes(accShape, nextVal.Shape)
-	if !ok || !u.Equal(accShape) {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-			accShape.String(), nextVal.Shape.String())
-	}
-	nextVal, err = c.coerceSymToShape(nextVal, accShape)
-	if err != nil {
-		c.popAndEmitHeapScope()
-		c.indent--
-		return SymVal{}, err
-	}
-	if viaBuf {
-		if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), nextVal); err != nil {
-			c.popAndEmitHeapScope()
-			c.indent--
-			return SymVal{}, err
-		}
-		cpIdx := c.fresh("ci")
-		c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s * %d + %s]; }",
-			cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, outBuf, loopIdx, stride, cpIdx)
-	} else {
-		var nextLeaves []SymVal
-		flattenScalars(nextVal, &nextLeaves)
-		nextTemps := make([]string, len(accVars))
-		for i := range accVars {
-			tmp := c.fresh("snext")
-			c.emit("const %s %s = %s;", c.cType(accKinds[i]), tmp, nextLeaves[i].Expr)
-			nextTemps[i] = tmp
-		}
-		for i, av := range accVars {
-			c.emit("%s = %s;", av, nextTemps[i])
-		}
-		if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), accSym); err != nil {
-			c.popAndEmitHeapScope()
-			c.indent--
-			return SymVal{}, err
-		}
-	}
-	c.popAndEmitHeapScope()
-	c.indent--
-	c.emit("}")
 
 	scanArr := &SymArray{
 		Len:       n,
 		ElemShape: accShape,
+		ArrFault:  arrFault,
 		ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-			return cc.readFromBuf(outBuf, fmt.Sprintf("((%s) * %d)", idxExpr, stride), accShape), nil
+			off := fmt.Sprintf("((%s) * %d)", idxExpr, stride)
+			fOff := fmt.Sprintf("((%s) * %d)", idxExpr, maxInt(1, fStride))
+			return cc.readFromLocalBuf(outBuf, outFBuf, off, fOff, accShape), nil
 		},
 	}
-	return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), Arr: scanArr}, nil
+	return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), FaultExpr: arrFault, Arr: scanArr}, nil
+}
+
+func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string, v SymVal, faults *[]string) error {
+	if v.FaultExpr != "" && v.FaultExpr != "0u" {
+		*faults = append(*faults, v.FaultExpr)
+	}
+	switch v.Kind {
+	case KindZeroCot:
+		return nil
+	case KindFloatLit:
+		sp := c.specializeFloatSym(v, KindFloat)
+		return c.writeToOutBufAndCollectFault(bufExpr, baseExpr, sp, faults)
+	case KindFloat:
+		vb := c.ensureScalarBound(v)
+		c.emit("%s[%s] = %s;", bufExpr, baseExpr, vb.Expr)
+		if nf := c.floatNonFiniteFaultExpr(vb); nf != "" {
+			*faults = append(*faults, nf)
+		}
+	case KindFloat64:
+		vb := c.ensureScalarBound(v)
+		if c.target == TargetC {
+			c.emit("%s[%s] = %s;", bufExpr, baseExpr, vb.Expr)
+		} else {
+			c.usesDF64 = true
+			c.emit("df64_store_ieee64(%s, %s, %s);", bufExpr, baseExpr, vb.Expr)
+		}
+		if nf := c.floatNonFiniteFaultExpr(vb); nf != "" {
+			*faults = append(*faults, nf)
+		}
+	case KindInt:
+		c.emit("%s[%s] = (%s)(%s);", bufExpr, baseExpr, c.bufElemType(), v.Expr)
+	case KindBool:
+		if c.target == TargetC {
+			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
+		} else {
+			c.emit("%s[%s] = (%s) ? 1.0f : 0.0f;", bufExpr, baseExpr, v.Expr)
+		}
+	case KindPair:
+		if err := c.writeToOutBufAndCollectFault(bufExpr, baseExpr, *v.Left, faults); err != nil {
+			return err
+		}
+		rOff := baseExpr
+		if lFlat := c.flatSlots(v.Left.Shape); lFlat > 0 {
+			rOff = fmt.Sprintf("(%s + %d)", baseExpr, lFlat)
+		}
+		return c.writeToOutBufAndCollectFault(bufExpr, rOff, *v.Right, faults)
+	case KindShape:
+		curOff := 0
+		for _, fv := range v.Fields {
+			offExpr := baseExpr
+			if curOff > 0 {
+				offExpr = fmt.Sprintf("(%s + %d)", baseExpr, curOff)
+			}
+			if err := c.writeToOutBufAndCollectFault(bufExpr, offExpr, fv, faults); err != nil {
+				return err
+			}
+			curOff += c.flatSlots(fv.Shape)
+		}
+	case KindArray:
+		if v.Arr != nil && v.Arr.ArrFault != "" && v.Arr.ArrFault != "0u" {
+			*faults = append(*faults, v.Arr.ArrFault)
+		}
+		stride := c.flatSlots(v.Arr.ElemShape)
+		if stride == 0 {
+			return nil
+		}
+		loopFault := c.fresh("wf")
+		c.emit("%s %s = 0u;", c.faultUintType(), loopFault)
+		idx := c.fresh("wi")
+		c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, v.Arr.Len, idx)
+		c.indent++
+		el, err := v.Arr.ElemAt(c, idx)
+		if err != nil {
+			c.indent--
+			return err
+		}
+		off := fmt.Sprintf("(%s + %s * %d)", baseExpr, idx, stride)
+		var subFaults []string
+		if err := c.writeToOutBufAndCollectFault(bufExpr, off, el, &subFaults); err != nil {
+			c.indent--
+			return err
+		}
+		if sf := c.orFaultExprs(subFaults...); sf != "" {
+			c.emit("%s |= %s;", loopFault, sf)
+		}
+		c.indent--
+		c.emit("}")
+		*faults = append(*faults, loopFault)
+	}
+	return nil
+}
+
+func (c *compiler) emitThreadFaultCommit(faults []string) {
+	tf := c.orFaultExprs(faults...)
+	if tf == "" {
+		return
+	}
+	if c.target == TargetMetal {
+		c.emit("if (%s != 0u) {", tf)
+		c.indent++
+		c.emit("atomic_fetch_or_explicit(fault_bits, %s, memory_order_relaxed);", tf)
+		c.indent--
+		c.emit("}")
+	} else {
+		c.emit("if (__builtin_expect(%s != 0u, 0) && fault_bits != NULL) {", tf)
+		c.indent++
+		c.emit("__atomic_fetch_or(fault_bits, %s, __ATOMIC_RELAXED);", tf)
+		c.indent--
+		c.emit("}")
+	}
 }
 
 // CompiledKernel holds generated C99, c-emu, or Metal MSL source and ABI metadata for an entrypoint.
@@ -3263,71 +4342,75 @@ type CompiledKernel struct {
 	UsesDF64    bool
 }
 
-const cCommonTrapHelpers = `
+const commonFaultMaskMacros = `
+#define LAM_FAULT_NONE       0u
+#define LAM_FAULT_DIV_ZERO   (1u << 0)
+#define LAM_FAULT_DOMAIN     (1u << 1)
+#define LAM_FAULT_NONFINITE  (1u << 2)
+#define LAM_FAULT_OOB        (1u << 3)
+#define LAM_FAULT_NOCONVERGE (1u << 4)
+`
+
+const cCommonSafeHelpers = `
 #pragma STDC FP_CONTRACT OFF
-static inline void lam_trap(const char* msg) {
-    fprintf(stderr, "lam runtime error: %s\n", msg);
-    fflush(stderr);
-    _Exit(3);
-}
-static inline int euclid_div(int a, int b) {
-    if (__builtin_expect(b == 0, 0)) lam_trap("/: integer division by zero");
+` + commonFaultMaskMacros + `
+static inline int euclid_div_safe(int a, int b) {
+    if (__builtin_expect(b == 0, 0)) return 0;
     if (__builtin_expect(a == INT32_MIN && b == -1, 0)) return INT32_MIN;
     int q = a / b;
     int r = a % b;
     if (r < 0) { if (b > 0) q--; else q++; }
     return q;
 }
-static inline int euclid_mod(int a, int b) {
-    if (__builtin_expect(b == 0, 0)) lam_trap("%: modulo by zero");
+static inline int euclid_mod_safe(int a, int b) {
+    if (__builtin_expect(b == 0, 0)) return 0;
     if (__builtin_expect(a == INT32_MIN && b == -1, 0)) return 0;
     int r = a % b;
     if (r < 0) { if (b > 0) r += b; else r -= b; }
     return r;
 }
-static inline int lam_check_at(int idx, int len) {
-    if (__builtin_expect(idx < 0 || idx >= len, 0)) lam_trap("at: index out of bounds");
-    return idx;
+static inline int lam_clamp_at(int idx, int len) {
+    return idx < 0 ? 0 : (idx >= len ? len - 1 : idx);
 }
 `
 
-const cOracleRuntimeHelpers = cCommonTrapHelpers + `
-static inline double lam_fdiv64(double a, double b) {
-    if (__builtin_expect(b == 0.0, 0)) lam_trap("/: float division by zero");
+const cOracleRuntimeHelpers = cCommonSafeHelpers + `
+static inline double lam_fdiv64_safe(double a, double b) {
+    if (__builtin_expect(b == 0.0, 0)) return a;
     return a / b;
 }
-static inline double lam_sqrt64(double x) {
-    if (__builtin_expect(x < -1e-6, 0)) lam_trap("sqrt: negative argument");
-    return sqrt(x < 0.0 ? 0.0 : x);
+static inline double lam_sqrt64_safe(double x) {
+    return (x < 0.0) ? 0.0 : sqrt(x);
 }
 `
 
-const cEmuRuntimeHelpers = cCommonTrapHelpers + `
-static inline float lam_fdiv32(float a, float b) {
-    if (__builtin_expect(b == 0.0f, 0)) lam_trap("/: float division by zero");
+const cEmuRuntimeHelpers = cCommonSafeHelpers + `
+static inline bool lam_isfinite_f32(float x) {
+    return isfinite(x) != 0;
+}
+static inline float lam_fdiv32_safe(float a, float b) {
+    if (__builtin_expect(b == 0.0f, 0)) return a;
     return a / b;
 }
-static inline float lam_sqrt32(float x) {
-    if (__builtin_expect(x < -1e-6f, 0)) lam_trap("sqrt: negative argument");
-    return sqrtf(x < 0.0f ? 0.0f : x);
-}
-`
-
-const cEmuDF64TrapHelpers = `
-static inline df64 lam_df64_div(df64 a, df64 b) {
-    if (__builtin_expect(b.hi == 0.0f && b.lo == 0.0f, 0)) lam_trap("/: float division by zero");
-    return df64_div(a, b);
-}
-static inline df64 lam_df64_sqrt(df64 x) {
-    if (__builtin_expect(x.hi < -1e-6f, 0)) lam_trap("sqrt: negative argument");
-    return df64_sqrt(x);
+static inline float lam_sqrt32_safe(float x) {
+    return (x < 0.0f) ? 0.0f : sqrtf(x);
 }
 `
 
 const metalRuntimeHelpers = `
 #pragma METAL fp math_mode(safe)
 #pragma clang fp contract(off)
-inline int euclid_div(int a, int b) {
+` + commonFaultMaskMacros + `
+inline bool lam_isfinite_f32(float x) {
+    return isfinite(x);
+}
+inline float lam_fdiv32_safe(float a, float b) {
+    return (b == 0.0f) ? a : (a / b);
+}
+inline float lam_sqrt32_safe(float x) {
+    return (x < 0.0f) ? 0.0f : metal::precise::sqrt(x);
+}
+inline int euclid_div_safe(int a, int b) {
     if (b == 0) return 0;
     if (a == (-2147483647 - 1) && b == -1) return -2147483647 - 1;
     int q = a / b;
@@ -3335,7 +4418,7 @@ inline int euclid_div(int a, int b) {
     if (r < 0) { if (b > 0) q--; else q++; }
     return q;
 }
-inline int euclid_mod(int a, int b) {
+inline int euclid_mod_safe(int a, int b) {
     if (b == 0) return 0;
     if (a == (-2147483647 - 1) && b == -1) return 0;
     int r = a % b;
@@ -3481,11 +4564,13 @@ func compileBodyInternal(
 		fmt.Fprintf(&fnBody, "\nkernel void %s(\n", fnName)
 		fnBody.WriteString("    device const float* in_buf [[buffer(0)]],\n")
 		fnBody.WriteString("    device float* out_buf [[buffer(1)]],\n")
+		fnBody.WriteString("    device atomic_uint* fault_bits [[buffer(2)]],\n")
 		fnBody.WriteString("    uint gid [[thread_position_in_grid]]\n")
 		fnBody.WriteString(") {\n")
 		if res.Kind == KindArray {
 			gridThreads = res.Arr.Len
 			elemStride := comp.flatSlots(res.Arr.ElemShape)
+			arrFault := comp.orFaultExprs(res.FaultExpr, res.Arr.ArrFault)
 			fmt.Fprintf(&fnBody, "    if (gid >= %du) return;\n", gridThreads)
 			el, err := res.Arr.ElemAt(comp, "((int)gid)")
 			if err != nil {
@@ -3495,16 +4580,23 @@ func compileBodyInternal(
 			if err != nil {
 				return nil, err
 			}
+			el = comp.attachFaultToSym(el, arrFault)
+			var faults []string
 			if elemStride > 0 {
-				if err := comp.writeToBuf("out_buf", fmt.Sprintf("(((int)gid) * %d)", elemStride), el); err != nil {
+				if err := comp.writeToOutBufAndCollectFault("out_buf", fmt.Sprintf("(((int)gid) * %d)", elemStride), el, &faults); err != nil {
 					return nil, err
 				}
+			} else if el.FaultExpr != "" {
+				faults = append(faults, el.FaultExpr)
 			}
+			comp.emitThreadFaultCommit(faults)
 		} else {
 			fnBody.WriteString("    if (gid >= 1u) return;\n")
-			if err := comp.writeToBuf("out_buf", "0", res); err != nil {
+			var faults []string
+			if err := comp.writeToOutBufAndCollectFault("out_buf", "0", res, &faults); err != nil {
 				return nil, err
 			}
+			comp.emitThreadFaultCommit(faults)
 		}
 		for _, line := range comp.constLines {
 			fnBody.WriteString(line + "\n")
@@ -3515,10 +4607,11 @@ func compileBodyInternal(
 		fnBody.WriteString("}\n")
 	} else {
 		bufElem := comp.bufElemType()
-		fmt.Fprintf(&fnBody, "\nvoid %s(const %s* restrict in_buf, %s* restrict out_buf) {\n", fnName, bufElem, bufElem)
+		fmt.Fprintf(&fnBody, "\nvoid %s(const %s* restrict in_buf, %s* restrict out_buf, uint32_t* restrict fault_bits) {\n", fnName, bufElem, bufElem)
 		if res.Kind == KindArray {
 			gridThreads = res.Arr.Len
 			elemStride := comp.flatSlots(res.Arr.ElemShape)
+			arrFault := comp.orFaultExprs(res.FaultExpr, res.Arr.ArrFault)
 			comp.emit("for (int gid = 0; gid < %d; gid++) {", gridThreads)
 			comp.indent++
 			comp.pushHeapScope()
@@ -3530,18 +4623,25 @@ func compileBodyInternal(
 			if err != nil {
 				return nil, err
 			}
+			el = comp.attachFaultToSym(el, arrFault)
+			var faults []string
 			if elemStride > 0 {
-				if err := comp.writeToBuf("out_buf", fmt.Sprintf("(gid * %d)", elemStride), el); err != nil {
+				if err := comp.writeToOutBufAndCollectFault("out_buf", fmt.Sprintf("(gid * %d)", elemStride), el, &faults); err != nil {
 					return nil, err
 				}
+			} else if el.FaultExpr != "" {
+				faults = append(faults, el.FaultExpr)
 			}
+			comp.emitThreadFaultCommit(faults)
 			comp.popAndEmitHeapScope()
 			comp.indent--
 			comp.emit("}")
 		} else {
-			if err := comp.writeToBuf("out_buf", "0", res); err != nil {
+			var faults []string
+			if err := comp.writeToOutBufAndCollectFault("out_buf", "0", res, &faults); err != nil {
 				return nil, err
 			}
+			comp.emitThreadFaultCommit(faults)
 		}
 		for _, line := range comp.constLines {
 			fnBody.WriteString(line + "\n")
@@ -3573,7 +4673,6 @@ func compileBodyInternal(
 			sb.WriteString(cEmuRuntimeHelpers)
 			if comp.usesDF64 {
 				sb.WriteString(cEmuDF64Runtime)
-				sb.WriteString(cEmuDF64TrapHelpers)
 			}
 		} else {
 			sb.WriteString("#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n")

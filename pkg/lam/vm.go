@@ -19,10 +19,11 @@ type Value struct {
 	F64    float64
 	I32    int32
 	Bool   bool
-	Left   *Value  // KindPair
-	Right  *Value  // KindPair
-	Fields []Value // KindShape slot values in declaration order
-	Elems  []Value // KindArray
+	Fault  FaultMask // value-carried runtime fault taint (`0` `W_dyn` cost, §6.1)
+	Left   *Value    // KindPair
+	Right  *Value    // KindPair
+	Fields []Value   // KindShape slot values in declaration order
+	Elems  []Value   // KindArray
 	Shape  Shape
 
 	// KindQuot (compile-time lexical block closure):
@@ -185,7 +186,9 @@ func (v Value) AsF64() float64 {
 // CoerceValueToShape specializes any polymorphic `KindFloatLit` leaves in `v` to match `target`.
 func CoerceValueToShape(v Value, target Shape) (Value, error) {
 	if v.Kind == KindFloatLit && IsFloatKind(target.Kind) {
-		return makeTypedFloatVal(target.Kind, v.F64), nil
+		out := makeTypedFloatVal(target.Kind, v.F64)
+		out.Fault = v.Fault
+		return out, nil
 	}
 	if v.Kind != target.Kind {
 		return Value{}, fmt.Errorf("cannot coerce %s to %s", v.Shape.String(), target.String())
@@ -202,7 +205,9 @@ func CoerceValueToShape(v Value, target Shape) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		return PairVal(l, r)
+		pv, err := PairVal(l, r)
+		pv.Fault = v.Fault
+		return pv, err
 	case KindShape:
 		if v.Shape.ShapeName != target.ShapeName || len(v.Fields) != len(target.SlotShapes) {
 			return Value{}, fmt.Errorf("cannot coerce shape %s to %s", v.Shape.String(), target.String())
@@ -215,7 +220,9 @@ func CoerceValueToShape(v Value, target Shape) (Value, error) {
 			}
 			fields[i] = fv
 		}
-		return ShapeVal(target, fields)
+		sv, err := ShapeVal(target, fields)
+		sv.Fault = v.Fault
+		return sv, err
 	case KindArray:
 		if target.ArrayLen > 0 && len(v.Elems) != target.ArrayLen {
 			return Value{}, fmt.Errorf("array length mismatch: %d vs %d", len(v.Elems), target.ArrayLen)
@@ -230,6 +237,7 @@ func CoerceValueToShape(v Value, target Shape) (Value, error) {
 		}
 		return Value{
 			Kind:  KindArray,
+			Fault: v.Fault,
 			Elems: elems,
 			Shape: ArrayShape(len(elems), *target.Elem),
 		}, nil
@@ -246,22 +254,31 @@ func castValueFloatPrec(shapeMap map[string]ast.ShapeDecl, v Value, toF64 bool, 
 	conv = func(cur Value, sh Shape, isTop bool) Value {
 		switch cur.Kind {
 		case KindFloat, KindFloat64, KindFloatLit:
+			var out Value
 			if sh.Kind == KindFloat64 {
-				return Float64Val(cur.F64)
+				out = Float64Val(cur.F64)
+			} else {
+				out = FloatVal64(cur.F64)
 			}
-			return FloatVal64(cur.F64)
+			out.Fault = cur.Fault
+			return out
 		case KindInt:
 			if isTop {
+				var out Value
 				if sh.Kind == KindFloat64 {
-					return Float64Val(float64(cur.I32))
+					out = Float64Val(float64(cur.I32))
+				} else {
+					out = FloatVal64(float64(cur.I32))
 				}
-				return FloatVal64(float64(cur.I32))
+				out.Fault = cur.Fault
+				return out
 			}
 			return cur
 		case KindPair:
 			l := conv(*cur.Left, *sh.Left, false)
 			r := conv(*cur.Right, *sh.Right, false)
 			pv, _ := PairVal(l, r)
+			pv.Fault = cur.Fault
 			return pv
 		case KindShape:
 			fields := make([]Value, len(cur.Fields))
@@ -269,13 +286,14 @@ func castValueFloatPrec(shapeMap map[string]ast.ShapeDecl, v Value, toF64 bool, 
 				fields[i] = conv(fv, sh.SlotShapes[i], false)
 			}
 			sv, _ := ShapeVal(sh, fields)
+			sv.Fault = cur.Fault
 			return sv
 		case KindArray:
 			elems := make([]Value, len(cur.Elems))
 			for i, ev := range cur.Elems {
 				elems[i] = conv(ev, *sh.Elem, false)
 			}
-			return Value{Kind: KindArray, Elems: elems, Shape: ArrayShape(len(elems), *sh.Elem)}
+			return Value{Kind: KindArray, Fault: cur.Fault, Elems: elems, Shape: ArrayShape(len(elems), *sh.Elem)}
 		default:
 			return cur
 		}
@@ -565,14 +583,17 @@ func unifySelectShapes(a, b Shape) (Shape, bool) {
 
 func coerceValueForSelect(v Value, target Shape) (Value, error) {
 	if v.Kind == KindInt && IsFloatKind(target.Kind) {
+		var out Value
 		switch target.Kind {
 		case KindFloat64:
-			return Float64Val(float64(v.I32)), nil
+			out = Float64Val(float64(v.I32))
 		case KindFloatLit:
-			return FloatLitVal(float64(v.I32)), nil
+			out = FloatLitVal(float64(v.I32))
 		default:
-			return FloatVal64(float64(v.I32)), nil
+			out = FloatVal64(float64(v.I32))
 		}
+		out.Fault = v.Fault
+		return out, nil
 	}
 	if v.Kind == KindPair && target.Kind == KindPair {
 		l, err := coerceValueForSelect(*v.Left, *target.Left)
@@ -583,12 +604,14 @@ func coerceValueForSelect(v Value, target Shape) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		return PairVal(l, r)
+		pv, err := PairVal(l, r)
+		pv.Fault = v.Fault
+		return pv, err
 	}
 	return CoerceValueToShape(v, target)
 }
 
-func selectVal(cond bool, tVal, fVal Value) (Value, error) {
+func selectVal(cond Value, tVal, fVal Value) (Value, error) {
 	if tVal.Kind == KindQuot || fVal.Kind == KindQuot {
 		return Value{}, fmt.Errorf("select:else: cannot select over block closures (use ifTrue:ifFalse:)")
 	}
@@ -602,20 +625,28 @@ func selectVal(cond bool, tVal, fVal Value) (Value, error) {
 			tVal.Shape.String(), fVal.Shape.String())
 	}
 	chosen := fVal
-	if cond {
+	if cond.Bool {
 		chosen = tVal
 	}
-	return coerceValueForSelect(chosen, uShape)
+	out, err := coerceValueForSelect(chosen, uShape)
+	if err != nil {
+		return Value{}, err
+	}
+	return attachFaultToValue(out, cond.Fault), nil
 }
 
 // coerceValueToSymbolicReturn specializes any remaining `KindFloatLit` leaves in a kernel return value
 // against `retSym` (resolved from `kd.ReturnType` with `allowSymbolic: true`).
 func coerceValueToSymbolicReturn(v Value, retSym Shape) Value {
 	if v.Kind == KindFloatLit && IsFloatKind(retSym.Kind) {
+		var out Value
 		if retSym.Kind == KindFloat64 {
-			return Float64Val(v.F64)
+			out = Float64Val(v.F64)
+		} else {
+			out = FloatVal64(v.F64)
 		}
-		return FloatVal64(v.F64)
+		out.Fault = v.Fault
+		return out
 	}
 	switch v.Kind {
 	case KindPair:
@@ -623,6 +654,7 @@ func coerceValueToSymbolicReturn(v Value, retSym Shape) Value {
 			l := coerceValueToSymbolicReturn(*v.Left, *retSym.Left)
 			r := coerceValueToSymbolicReturn(*v.Right, *retSym.Right)
 			pv, _ := PairVal(l, r)
+			pv.Fault = v.Fault
 			return pv
 		}
 	case KindShape:
@@ -635,6 +667,7 @@ func coerceValueToSymbolicReturn(v Value, retSym Shape) Value {
 			}
 			sh := NominalShapeWithPrec(retSym.ShapeName, retSym.ShapePrec, v.Shape.TypeArgs, v.Shape.SlotNames, slotShapes)
 			sv, _ := ShapeVal(sh, fields)
+			sv.Fault = v.Fault
 			return sv
 		}
 	case KindArray:
@@ -645,6 +678,7 @@ func coerceValueToSymbolicReturn(v Value, retSym Shape) Value {
 			}
 			av, err := ArrayVal(elems)
 			if err == nil {
+				av.Fault = v.Fault
 				return av
 			}
 		}
@@ -749,6 +783,9 @@ func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 			res = cv
 		}
 	}
+	if fm := collectFinalValueFault(res); fm != FaultNone {
+		return Value{}, &RuntimeFaultError{Fault: fm, Backend: "vm"}
+	}
 	return res, nil
 }
 
@@ -804,7 +841,14 @@ func (vm *VM) EvalMethod(md ast.MethodDecl, inputs []Value) (Value, error) {
 			vm.peCache[cacheKey] = peRes
 		}
 	}
-	return vm.evalBodyWithPEOverlay(md.Body, env, peRes)
+	res, err := vm.evalBodyWithPEOverlay(md.Body, env, peRes)
+	if err != nil {
+		return Value{}, err
+	}
+	if fm := collectFinalValueFault(res); fm != FaultNone {
+		return Value{}, &RuntimeFaultError{Fault: fm, Backend: "vm"}
+	}
+	return res, nil
 }
 
 // EvalBodyWithParams evaluates a standalone `ast.Body` binding `paramNames[i] = inputs[i]`.
@@ -834,7 +878,14 @@ func (vm *VM) EvalBodyWithParams(body ast.Body, paramNames []string, inputs []Va
 			peRes = nil
 		}
 	}
-	return vm.evalBodyWithPEOverlay(body, env, peRes)
+	res, err := vm.evalBodyWithPEOverlay(body, env, peRes)
+	if err != nil {
+		return Value{}, err
+	}
+	if fm := collectFinalValueFault(res); fm != FaultNone {
+		return Value{}, &RuntimeFaultError{Fault: fm, Backend: "vm"}
+	}
+	return res, nil
 }
 
 func (vm *VM) EvalBody(body ast.Body, env *vmEnv) (Value, error) {
@@ -1132,25 +1183,32 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				return true, Value{}, err
 			}
 			vm.OpHalfUnits += aluHalf
+			fMask := recv.Fault | b.Fault
 			if isInt {
+				var out Value
 				switch sel {
 				case "+":
-					return true, IntVal(recv.I32 + b.I32), nil
+					out = IntVal(recv.I32 + b.I32)
 				case "-":
-					return true, IntVal(recv.I32 - b.I32), nil
+					out = IntVal(recv.I32 - b.I32)
 				case "*":
-					return true, IntVal(recv.I32 * b.I32), nil
+					out = IntVal(recv.I32 * b.I32)
 				}
+				out.Fault = fMask
+				return true, out, nil
 			}
 			af, bf := recv.AsF64(), b.AsF64()
+			var out Value
 			switch sel {
 			case "+":
-				return true, makeTypedFloatVal(fk, af+bf), nil
+				out = makeTypedFloatVal(fk, af+bf)
 			case "-":
-				return true, makeTypedFloatVal(fk, af-bf), nil
+				out = makeTypedFloatVal(fk, af-bf)
 			case "*":
-				return true, makeTypedFloatVal(fk, af*bf), nil
+				out = makeTypedFloatVal(fk, af*bf)
 			}
+			out.Fault = fMask
+			return true, out, nil
 
 		case "/":
 			b := args[0]
@@ -1162,64 +1220,90 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				return true, Value{}, err
 			}
 			vm.OpHalfUnits += sfuHalf
+			fMask := recv.Fault | b.Fault
 			if isInt {
 				if b.I32 == 0 {
-					return true, Value{}, fmt.Errorf("/: integer division by zero")
+					out := IntVal(0)
+					out.Fault = fMask | FaultDivZero
+					return true, out, nil
 				}
 				q, _ := euclidDivMod32(recv.I32, b.I32)
-				return true, IntVal(q), nil
+				out := IntVal(q)
+				out.Fault = fMask
+				return true, out, nil
 			}
 			bf := b.AsF64()
 			if bf == 0.0 {
-				return true, Value{}, fmt.Errorf("/: float division by zero")
+				out := makeTypedFloatVal(fk, recv.AsF64())
+				out.Fault = fMask | FaultDivZero
+				return true, out, nil
 			}
-			return true, makeTypedFloatVal(fk, recv.AsF64()/bf), nil
+			out := makeTypedFloatVal(fk, recv.AsF64()/bf)
+			out.Fault = fMask
+			return true, out, nil
 
 		case "%":
 			b := args[0]
 			if recv.Kind != KindInt || b.Kind != KindInt {
 				return true, Value{}, fmt.Errorf("%%: expected i32 operands, got %s and %s", recv.Shape.String(), b.Shape.String())
 			}
-			if b.I32 == 0 {
-				return true, Value{}, fmt.Errorf("%%: modulo by zero")
-			}
 			vm.OpHalfUnits += 8 // 4.0
+			fMask := recv.Fault | b.Fault
+			if b.I32 == 0 {
+				out := IntVal(0)
+				out.Fault = fMask | FaultDivZero
+				return true, out, nil
+			}
 			_, r := euclidDivMod32(recv.I32, b.I32)
-			return true, IntVal(r), nil
+			out := IntVal(r)
+			out.Fault = fMask
+			return true, out, nil
 
 		case "negated":
 			if recv.Kind == KindInt {
 				vm.OpHalfUnits += 2 // 1.0
-				return true, IntVal(-recv.I32), nil
+				out := IntVal(-recv.I32)
+				out.Fault = recv.Fault
+				return true, out, nil
 			}
 			fk, aluHalf, _ := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += aluHalf
-			return true, makeTypedFloatVal(fk, -recv.F64), nil
+			out := makeTypedFloatVal(fk, -recv.F64)
+			out.Fault = recv.Fault
+			return true, out, nil
 
 		case "sin":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, libmSin(recv.AsF64())), nil
+			out := makeTypedFloatVal(fk, libmSin(recv.AsF64()))
+			out.Fault = recv.Fault
+			return true, out, nil
 		case "cos":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, libmCos(recv.AsF64())), nil
+			out := makeTypedFloatVal(fk, libmCos(recv.AsF64()))
+			out.Fault = recv.Fault
+			return true, out, nil
 		case "exp":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, libmExp(recv.AsF64())), nil
+			out := makeTypedFloatVal(fk, libmExp(recv.AsF64()))
+			out.Fault = recv.Fault
+			return true, out, nil
 		case "sqrt":
-			xf := recv.AsF64()
-			if xf < 0 {
-				if xf >= -1e-6 {
-					xf = 0
-				} else {
-					return true, Value{}, fmt.Errorf("sqrt: negative argument %v", xf)
-				}
-			}
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, math.Sqrt(xf)), nil
+			xf := recv.AsF64()
+			fMask := recv.Fault
+			if xf < 0 {
+				if xf < -1e-6 {
+					fMask |= FaultDomain
+				}
+				xf = 0
+			}
+			out := makeTypedFloatVal(fk, math.Sqrt(xf))
+			out.Fault = fMask
+			return true, out, nil
 
 		case "=", "~=":
 			b := args[0]
@@ -1231,16 +1315,23 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				return true, Value{}, err
 			}
 			vm.OpHalfUnits += aluHalf
+			fMask := recv.Fault | b.Fault
 			var eq bool
 			if isInt {
 				eq = recv.I32 == b.I32
 			} else {
-				eq = recv.AsF64() == b.AsF64()
+				af, bf := recv.AsF64(), b.AsF64()
+				if math.IsNaN(af) || math.IsInf(af, 0) || math.IsNaN(bf) || math.IsInf(bf, 0) {
+					fMask |= FaultNonFinite
+				}
+				eq = af == bf
 			}
 			if sel == "~=" {
 				eq = !eq
 			}
-			return true, BoolVal(eq), nil
+			out := BoolVal(eq)
+			out.Fault = fMask
+			return true, out, nil
 
 		case "<", ">", "<=", ">=":
 			b := args[0]
@@ -1252,6 +1343,7 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				return true, Value{}, err
 			}
 			vm.OpHalfUnits += aluHalf
+			fMask := recv.Fault | b.Fault
 			var ans bool
 			if isInt {
 				switch sel {
@@ -1266,6 +1358,9 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				}
 			} else {
 				af, bf := recv.AsF64(), b.AsF64()
+				if math.IsNaN(af) || math.IsInf(af, 0) || math.IsNaN(bf) || math.IsInf(bf, 0) {
+					fMask |= FaultNonFinite
+				}
 				switch sel {
 				case "<":
 					ans = af < bf
@@ -1277,7 +1372,9 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 					ans = af >= bf
 				}
 			}
-			return true, BoolVal(ans), nil
+			out := BoolVal(ans)
+			out.Fault = fMask
+			return true, out, nil
 
 		case "iota":
 			if recv.Kind != KindInt {
@@ -1312,24 +1409,32 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			if sel == "~=" {
 				eq = !eq
 			}
-			return true, BoolVal(eq), nil
+			out := BoolVal(eq)
+			out.Fault = recv.Fault | b.Fault
+			return true, out, nil
 		case "not":
 			vm.OpHalfUnits += 2 // 1.0
-			return true, BoolVal(!recv.Bool), nil
+			out := BoolVal(!recv.Bool)
+			out.Fault = recv.Fault
+			return true, out, nil
 		case "&":
 			if args[0].Kind != KindBool {
 				return true, Value{}, fmt.Errorf("& expects Bool, got %s", args[0].Shape.String())
 			}
 			vm.OpHalfUnits += 2 // 1.0
-			return true, BoolVal(recv.Bool && args[0].Bool), nil
+			out := BoolVal(recv.Bool && args[0].Bool)
+			out.Fault = recv.Fault | args[0].Fault
+			return true, out, nil
 		case "|":
 			if args[0].Kind != KindBool {
 				return true, Value{}, fmt.Errorf("| expects Bool, got %s", args[0].Shape.String())
 			}
 			vm.OpHalfUnits += 2 // 1.0
-			return true, BoolVal(recv.Bool || args[0].Bool), nil
+			out := BoolVal(recv.Bool || args[0].Bool)
+			out.Fault = recv.Fault | args[0].Fault
+			return true, out, nil
 		case "select:else:":
-			out, err := selectVal(recv.Bool, args[0], args[1])
+			out, err := selectVal(recv, args[0], args[1])
 			if err != nil {
 				return true, Value{}, err
 			}
@@ -1371,18 +1476,24 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s",
 					res.Shape.String(), otherShape.String())
 			}
+			var coerced Value
 			if res.Kind == KindInt && IsFloatKind(uShape.Kind) {
 				switch uShape.Kind {
 				case KindFloat64:
-					return true, Float64Val(float64(res.I32)), nil
+					coerced = Float64Val(float64(res.I32))
 				case KindFloatLit:
-					return true, FloatLitVal(float64(res.I32)), nil
+					coerced = FloatLitVal(float64(res.I32))
 				default:
-					return true, FloatVal64(float64(res.I32)), nil
+					coerced = FloatVal64(float64(res.I32))
+				}
+				coerced.Fault = res.Fault
+			} else {
+				coerced, err = CoerceValueToShape(res, uShape)
+				if err != nil {
+					return true, Value{}, err
 				}
 			}
-			coerced, err := CoerceValueToShape(res, uShape)
-			return true, coerced, err
+			return true, attachFaultToValue(coerced, recv.Fault), nil
 		}
 	}
 
@@ -1390,18 +1501,26 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 	if recv.Kind == KindArray {
 		switch sel {
 		case "length":
-			return true, IntVal(int32(len(recv.Elems))), nil
+			out := IntVal(int32(len(recv.Elems)))
+			out.Fault = recv.Fault
+			return true, out, nil
 
 		case "at:":
 			idx := args[0]
 			if idx.Kind != KindInt {
 				return true, Value{}, fmt.Errorf("at: expected i32 index, got %s", idx.Shape.String())
 			}
-			if idx.I32 < 0 || int(idx.I32) >= len(recv.Elems) {
-				return true, Value{}, fmt.Errorf("at: index %d out of bounds [0, %d)", idx.I32, len(recv.Elems))
-			}
 			vm.OpHalfUnits += 3 // 1.5
-			return true, recv.Elems[idx.I32], nil
+			fMask := recv.Fault | idx.Fault
+			clamped := int(idx.I32)
+			if clamped < 0 {
+				fMask |= FaultOOB
+				clamped = 0
+			} else if clamped >= len(recv.Elems) {
+				fMask |= FaultOOB
+				clamped = len(recv.Elems) - 1
+			}
+			return true, attachFaultToValue(recv.Elems[clamped], fMask), nil
 
 		case "rotate:":
 			k := args[0]
@@ -1418,7 +1537,10 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				out[i] = recv.Elems[idx]
 			}
 			av, err := ArrayVal(out)
-			return true, av, err
+			if err != nil {
+				return true, Value{}, err
+			}
+			return true, attachFaultToValue(av, recv.Fault|k.Fault), nil
 
 		case "sliceFrom:dropLast:":
 			s, d := args[0], args[1]
@@ -1431,21 +1553,25 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				return true, Value{}, fmt.Errorf("sliceFrom:dropLast: invalid bounds start=%d drop=%d for length %d", s.I32, d.I32, n64)
 			}
 			av, err := ArrayVal(recv.Elems[int(s64):int(n64-d64)])
-			return true, av, err
-
-		case "shift3d:by:":
-			unpackI3 := func(v Value, label string) (int, int, int, error) {
-				if v.Kind == KindPair && v.Left.Kind == KindInt && v.Right.Kind == KindPair &&
-					v.Right.Left.Kind == KindInt && v.Right.Right.Kind == KindInt {
-					return int(v.Left.I32), int(v.Right.Left.I32), int(v.Right.Right.I32), nil
-				}
-				return 0, 0, 0, fmt.Errorf("shift3d:by: %s must be { i32. i32. i32 }, got %s", label, v.Shape.String())
-			}
-			nx, ny, nz, err := unpackI3(args[0], "dims")
 			if err != nil {
 				return true, Value{}, err
 			}
-			dx, dy, dz, err := unpackI3(args[1], "delta")
+			return true, attachFaultToValue(av, recv.Fault|s.Fault|d.Fault), nil
+
+		case "shift3d:by:":
+			unpackI3 := func(v Value, label string) (int, int, int, FaultMask, error) {
+				if v.Kind == KindPair && v.Left.Kind == KindInt && v.Right.Kind == KindPair &&
+					v.Right.Left.Kind == KindInt && v.Right.Right.Kind == KindInt {
+					fm := v.Fault | v.Left.Fault | v.Right.Fault | v.Right.Left.Fault | v.Right.Right.Fault
+					return int(v.Left.I32), int(v.Right.Left.I32), int(v.Right.Right.I32), fm, nil
+				}
+				return 0, 0, 0, FaultNone, fmt.Errorf("shift3d:by: %s must be { i32. i32. i32 }, got %s", label, v.Shape.String())
+			}
+			nx, ny, nz, fmDims, err := unpackI3(args[0], "dims")
+			if err != nil {
+				return true, Value{}, err
+			}
+			dx, dy, dz, fmDelta, err := unpackI3(args[1], "delta")
 			if err != nil {
 				return true, Value{}, err
 			}
@@ -1472,20 +1598,26 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				}
 			}
 			av, err := ArrayVal(out)
-			return true, av, err
+			if err != nil {
+				return true, Value{}, err
+			}
+			return true, attachFaultToValue(av, recv.Fault|fmDims|fmDelta), nil
 
 		case "collect:":
 			q := args[0]
 			out := make([]Value, len(recv.Elems))
 			for i, el := range recv.Elems {
-				ev, err := vm.evalBlock(q, []Value{el}, "collect:")
+				ev, err := vm.evalBlock(q, []Value{attachFaultToValue(el, recv.Fault)}, "collect:")
 				if err != nil {
 					return true, Value{}, err
 				}
 				out[i] = ev
 			}
 			av, err := ArrayVal(out)
-			return true, av, err
+			if err != nil {
+				return true, Value{}, err
+			}
+			return true, attachFaultToValue(av, recv.Fault), nil
 
 		case "with:collect:":
 			other, q := args[0], args[1]
@@ -1497,14 +1629,19 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			out := make([]Value, len(recv.Elems))
 			for i := range recv.Elems {
-				ev, err := vm.evalBlock(q, []Value{recv.Elems[i], other.Elems[i]}, "with:collect:")
+				ea := attachFaultToValue(recv.Elems[i], recv.Fault)
+				eb := attachFaultToValue(other.Elems[i], other.Fault)
+				ev, err := vm.evalBlock(q, []Value{ea, eb}, "with:collect:")
 				if err != nil {
 					return true, Value{}, err
 				}
 				out[i] = ev
 			}
 			av, err := ArrayVal(out)
-			return true, av, err
+			if err != nil {
+				return true, Value{}, err
+			}
+			return true, attachFaultToValue(av, recv.Fault|other.Fault), nil
 
 		case "inject:into:":
 			acc, op := args[0], args[1]
@@ -1513,7 +1650,7 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			accShape := acc.Shape
 			for _, el := range recv.Elems {
-				next, err := vm.evalBlock(op, []Value{acc, el}, "inject:into:")
+				next, err := vm.evalBlock(op, []Value{acc, attachFaultToValue(el, recv.Fault)}, "inject:into:")
 				if err != nil {
 					return true, Value{}, err
 				}
@@ -1529,7 +1666,10 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				}
 			}
 			acc, err := CoerceValueToShape(acc, DefaultConcreteShape(accShape))
-			return true, acc, err
+			if err != nil {
+				return true, Value{}, err
+			}
+			return true, attachFaultToValue(acc, recv.Fault), nil
 
 		case "scan:into:":
 			acc, op := args[0], args[1]
@@ -1539,7 +1679,7 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			accShape := acc.Shape
 			out := make([]Value, 0, len(recv.Elems))
 			for _, el := range recv.Elems {
-				next, err := vm.evalBlock(op, []Value{acc, el}, "scan:into:")
+				next, err := vm.evalBlock(op, []Value{acc, attachFaultToValue(el, recv.Fault)}, "scan:into:")
 				if err != nil {
 					return true, Value{}, err
 				}
@@ -1564,7 +1704,10 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				}
 			}
 			av, err := ArrayVal(out)
-			return true, av, err
+			if err != nil {
+				return true, Value{}, err
+			}
+			return true, attachFaultToValue(av, recv.Fault), nil
 		}
 	}
 

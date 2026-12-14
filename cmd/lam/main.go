@@ -50,7 +50,7 @@ func printUsage() {
 
 Commands:
   primitives   List the 36 Value Smalltalk .lam primitives and their reverse-mode AD status
-  check        Verify acyclic DAG, shape/kernel types, and run tests (-backend vm|c|c-emu|metal|both|all)
+  check        Verify acyclic DAG, shape/kernel types, fault parity (G6), and optional -grad central FD (G4) (-backend vm|c|c-emu|metal|both|all)
   stats        Report identifier-length-invariant static ledger (L_compute + L_plumbing) and dynamic op cost (W_dyn)
   compile      Compile a typed kernel entrypoint (-dims N=1024) to standalone C99 (-O3) and Apple Metal
   pipeline     Compile a multi-stage layup schedule (e.g. "stageA:=1,stageB:=4") into C99 & Metal runners
@@ -91,6 +91,7 @@ func cmdCheck(args []string) error {
 	probsPath := fs.String("problems", "problems.json", "path to problems .json")
 	requireAll := fs.Bool("all", false, "require all problems solved")
 	backend := fs.String("backend", "vm", "execution backend: vm (64-bit), c (64-bit oracle), c-emu (CPU f32/df64), metal (Apple Metal GPU), both (VM + C), or all (VM + C + c-emu + Metal)")
+	checkGrad := fs.Bool("grad", false, "run exhaustive full-coordinate step-scanned central-FD gradient verification (G4 <=1e-5 median, <=1e-4 max vs 64-bit C99) and VJP backend parity (G2/G5/G6)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -135,6 +136,39 @@ func cmdCheck(args []string) error {
 	fmt.Printf("\nSummary: %d/%d passed | Shapes: %d | Methods: %d (%d [inst], %d [mod]) | Kernels: %d | L_static: %.2f (L_compute: %.2f + L_plumbing: %.2f)\n",
 		passed, len(results), led.ShapeCount, len(c.Methods), led.InstanceMethods, led.ModuleMethods, len(c.Kernels),
 		led.LStatic(), led.LCompute(), led.LPlumbing())
+
+	if *checkGrad {
+		fmt.Printf("\n=== Exhaustive Gradient & VJP Parity Check (G4 Central FD + VJP [%s]) ===\n", *backend)
+		gradResults, gradErr := lam.VerifyLamCorpusGrad(c, probs, *requireAll, *backend)
+		gradPassed := 0
+		gradSkipped := 0
+		gradActiveTotal := 0
+		for _, gr := range gradResults {
+			if gr.Skipped {
+				gradSkipped++
+				fmt.Printf("  SKIP  %-30s (%s)\n", gr.ProblemID, gr.SkipReason)
+				continue
+			}
+			gradActiveTotal++
+			g3Tag := ""
+			if gr.IsG3 {
+				g3Tag = fmt.Sprintf(" [G3 tol=%g, budget=%s]", gr.Tol, gr.G3Budget)
+			}
+			if gr.Error == "" {
+				gradPassed++
+				fmt.Printf("  PASS  %-30s -> %-32s %d/%d tests  (coords=%d, med_rel=%.2e, max_rel=%.2e) [c-fd+%s]%s\n",
+					gr.ProblemID, gr.VJPSelector, gr.Passed, gr.Total, gr.ActiveCoords, gr.MedianRelErr, gr.MaxRelErr, *backend, g3Tag)
+			} else {
+				fmt.Printf("  FAIL  %-30s -> %-32s %d/%d tests  -- %s%s\n",
+					gr.ProblemID, gr.VJPSelector, gr.Passed, gr.Total, gr.Error, g3Tag)
+			}
+		}
+		fmt.Printf("\nGrad Summary: %d/%d passed (%d skipped) | G4 gates: median <= %.0e, max <= %.0e\n",
+			gradPassed, gradActiveTotal, gradSkipped, lam.G4MaxMedianRelErr, lam.G4MaxWorstRelErr)
+		if verifyErr == nil {
+			verifyErr = gradErr
+		}
+	}
 	return verifyErr
 }
 
