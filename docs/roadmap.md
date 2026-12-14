@@ -32,7 +32,7 @@ Evaluating Laminate v1 against **G1–G7** and **C1–C9** exposes eight structu
 7. **No convergence loops, linear solves, or checkpointed time adjoints (blocks C3, C4, C5, C7):**
    - `lam pipeline -schedule "..."` is an untyped CLI string outside the language that `lam grad` cannot differentiate, while unrolling iterative solvers onto a `scan` tape both exhausts memory and differentiates the $N$-step approximation rather than the converged root.
 8. **No float/table partial evaluation or structural-zero AD pruning (bloats ABIs, `W_dyn`, and `df64` shaders):**
-   - Today the compiler only folds `i32` `+ - *`. Pure constant expressions (`-1.0 / 15120.0`) and quadrature/lattice tables (`9 iota collect: [ :i | Geometry gaussPoint: i ]`) execute dynamically on every thread and penalize `W_dyn`, forcing callers to pass mathematical constant tables as host input buffers (`C8` bloat). Under v2's strict IEEE mode (`MTLMathModeSafe`) and `precise` `df64`, neither C99 nor Metal can constant-fold multi-op `df64` constants or eliminate `dx + 0.0` emitted by `lam grad` on `GradZero` branches (`-0.0 + 0.0 = +0.0`).
+   - Today the compiler only folds `i32` `+ - *`. Pure constant expressions (`-1.0 / 15120.0`) and quadrature/lattice tables (`9 iota collect: [ :i | Module gaussPoint: i ]`) execute dynamically on every thread and penalize `W_dyn`, forcing callers to pass mathematical constant tables as host input buffers (`C8` bloat). Under v2's strict IEEE mode (`MTLMathModeSafe`) and `precise` `df64`, neither C99 nor Metal can constant-fold multi-op `df64` constants or eliminate `dx + 0.0` emitted by `lam grad` on `GradZero` branches (`-0.0 + 0.0 = +0.0`).
 
 ---
 
@@ -40,10 +40,10 @@ Evaluating Laminate v1 against **G1–G7** and **C1–C9** exposes eight structu
 
 Before adding v2 precision, `.lay`, or solver AD passes, Laminate replaces its concatenative frontend outright with **Value Smalltalk** (full grammar, dispatch rules, Smalltalk-80 differences, and `L_static` ledger in **[`docs/value-smalltalk.md`](value-smalltalk.md)**):
 
-- **Declarative top-level headers (`import`, `namespace`, `shape`, `Receiver >> selector [ ... ]`):**
-  - `shape Panel { Vec3 p0. Vec3 p1. Vec3 p2. Vec3 p3 }` (plus `.lay` buffer-bundle `shape`s like `VOFState`) declares an unboxed compile-time `SymVal` product type with statically typed slots and fixed ABI layout (`0` SSA ops to construct via `Panel p0: ...` or read via `self p0`), while `{ a. b }` packs anonymous right-nested tuples and `namespace Rankine` declares explicit stateless helper modules.
-  - `Type >> selector [ ... ]` and `Shape class >> selector [ ... ]` define zero-cost inlined helper plies with single-receiver static dispatch over an acyclic DAG (enabling shape-specific operator overloading like `Complex >> *` and `Vec3 >> +`, with mixed scalar scaling written via keyword sends like `v scale: 0.5`).
-  - `Kernel >> kw1: Type1 p1 kw2: Type2 p2 [ ... ]` defines exported GPU/C99/Swift entrypoints with **required prefix parameter types** (including C/Java-style postfix runtime array dimensions `T[]`, `T[N]`, and `f64[N*N]`—making `lam compile` and `lam grad` 100% self-contained with no `problems.json` dependency) whose keyword selectors map 1-for-1 onto labeled Swift APIs (**C8**).
+- **Declarative top-level headers (`import [as]`, `shape`, module methods, `Type >>` instance methods, and `kernel`):**
+  - `shape Panel { Vec3 p0. Vec3 p1. Vec3 p2. Vec3 p3 }` (plus `.lay` buffer-bundle `shape`s like `VOFState`) declares an unboxed compile-time `SymVal` product type with statically typed slots and fixed ABI layout (`0` SSA ops to construct via `Panel p0: ...` or read via `self p0`), while `{ a. b }` packs anonymous right-nested tuples.
+  - **`>>` is strictly for instance methods on values (`Type >> selector [ ... ]`):** Single-receiver static dispatch over an acyclic DAG enables shape-specific operator overloading (`Complex >> *`, `Vec3 >> +`), while stateless/factory helpers are receiverless module-level methods (`zero [ Complex re: 0.0 im: 0.0 ]`, called inside the module via `self` / `Module` and across files via `import 'complex.lam' as Complex` $\rightarrow$ `Complex zero`), eliminating `class >>` and standalone `namespace` declarations altogether.
+  - `kernel kw1: Type1 p1 kw2: Type2 p2 [ ... ]` defines exported GPU/C99/Swift entrypoints with **required prefix parameter types** (including C/Java-style postfix runtime array dimensions `T[]`, `T[N]`, and `f64[N*N]`—making `lam compile` and `lam grad` 100% self-contained with no `problems.json` dependency) whose keyword selectors map 1-for-1 onto labeled Swift APIs (**C8**).
 - **Math-safe binary sub-tiers inside Unary > Binary > Keyword:** **Unary** (`theta cos`, `panel f64`, `9 iota`) **> Binary** (`* / %` > `+ -` > `= ~= < > <= >=` > `& |`) **> Keyword** (`small select: maclaurin else: exact`).
 - **Native Smalltalk eager MUX vs. lazy branch:** Value-argument `cond select: t else: f` lowers to an eager branchless hardware MUX (carrying per-value `fault_bits` tainting in §6.1), whereas block-argument `cond ifTrue: [ ... ] ifFalse: [ ... ]` lowers to structured control flow (`branch`).
 - **Scope-local `| temps |`, immutable `[ :x | ... ]` block capture, & no `^`:** `:=` binds only temporaries declared in the current method/block's `| ... |` bar (rejecting non-final bare expressions, unassigned reads, and `^`), normalizing every ply directly into flat A-Normal Form for `SymVal` SROA, partial evaluation, and compact `lam grad` output with collision-free nominal cotangent and tape `Shape`s (`<Recv>_<words>_<k>Grad`, `<Recv>_<words>_<k>Tape`, and 0-byte `ZeroCot` slots for non-differentiable or inactive buffers).
@@ -77,7 +77,7 @@ Rather than adding `-prec` compiler mode flags, Laminate v2 gives each target on
 2. **Agent cost/accuracy feedback loop:**
    - `W_dyn` charges Metal-aligned weights according to static `f32` vs `f64` tags (`f32` ALU = `1.0`, SFU = `4.0`; `f64` ALU = `6.0`, SFU = `28.0`). Missing `f64` casts on thin panels or sums fail `lam check -backend all` against 64-bit C; blanket `f64` casts everywhere inflate `W_dyn` 6×.
 3. **Polymorphic stdlib via untyped literals + strict runtime casts + `Shape`/tuple recursion:**
-   - Float literals (`0.5`, `-0.1`, `1e-8`, `3.141592653589793`) start as **untyped 64-bit constants** and retain their precision polymorphism across `:=` local bindings, tuple/`Shape` slots, and top-level constants (`Gauss9`), specializing at each arithmetic use site (and defaulting to `f32` only if unconstrained). Standard plies (`Float >> cis`, `Vec3 >> +`, `Geometry >> besselJ1K:dz:`) work unmodified at both `f32` and `f64`.
+   - Float literals (`0.5`, `-0.1`, `1e-8`, `3.141592653589793`) start as **untyped 64-bit constants** and retain their precision polymorphism across `:=` local bindings, tuple/`shape` slots, and top-level constants (`Gauss9`), specializing at each arithmetic use site (and defaulting to `f32` only if unconstrained). Standard plies (`Float >> cis`, `Vec3 >> +`, `besselJ1K:dz:`) work unmodified at both `f32` and `f64`.
    - Runtime `f32` + runtime `f64` requires an explicit `f64` or `f32` unary message—preventing accidental viral `df64` promotion across a shader.
    - `f64` and `f32` recurse over arbitrarily nested `Tuple`s and `Shape`s (leaving `i32` and `bool` slots unchanged), so `panel f64` widens a whole composite `Panel` in one unary send. Widening `x: f32 -> df64(x, 0.0f)` on Metal emits **0 GPU instructions**.
    - In `lam grad`, `(f64)† = f32` and `(f32)† = f64`.
@@ -110,7 +110,7 @@ To add runtime buffer sizes (**C2**), linear solves (**C3, C5**), convergence lo
 
 ### 4.2 `.lay` Stage Vocabulary (13 Stage Primitives)
 
-`.lay` shares `.lam`'s syntax (`import '...'`, `shape Name { ... }`, `namespace Name`, `Type >> selector [ ... ]`, `Kernel >> selector [ ... ]`), `{ ... }` zero-copy tuple routing (packing equal-length `[N]` buffers and `shift3d:` views without copying memory), lazy runtime `n iota` index ranges (`n iota collect: [ :i | ... ]`), direct **host-scalar `.lam` ply sends**, plus **13 stage primitives**:
+`.lay` shares `.lam`'s syntax (`import '...' [as Name]`, `shape Name { ... }`, module methods, `Type >> selector [ ... ]`, `kernel selector [ ... ]`), `{ ... }` zero-copy tuple routing (packing equal-length `N`-element buffers and `shift3d:` views without copying memory), lazy runtime `n iota` index ranges (`n iota collect: [ :i | ... ]`), direct **host-scalar `.lam` ply sends**, plus **13 stage primitives**:
 
 #### Fused Data-Parallel Dispatchers & Structured Views (0 forward intermediate DRAM buffers)
 
@@ -144,7 +144,7 @@ Because `.lam` is pure, total, acyclic, and directly normalized to Value Smallta
 2. **Constant `select:else:` and `ifTrue:ifFalse:` specialization (IEEE-safe dead-math elimination):**
    - When a `select:else:` or `ifTrue:ifFalse:` condition is `Known(bool)`, only the chosen arm is kept. Unlike `0.0 * x -> 0.0` (illegal under strict IEEE / **G6** when `x` is `NaN`), `(cx = 0) select: 0.0 else: expr` with a `Known` stencil or lattice weight legally drops the unused expression.
 3. **Constant-array hoisting to Metal `constant` memory (`static const` in C99):**
-   - When a top-level constant or literal-sized `.lam` array (e.g. `Gauss9 := 9 iota collect: [ :i | Geometry gaussPoint: i ].` or a 64-entry lookup table computed via a compile-time Newton root-finder in `stdlib`) evaluates to all-`Known` elements:
+   - When a top-level constant or literal-sized `.lam` array (e.g. `Gauss9 := 9 iota collect: [ :i | Module gaussPoint: i ].` or a 64-entry lookup table computed via a compile-time Newton root-finder in `stdlib`) evaluates to all-`Known` elements:
      - `Known` index lookups (`Gauss9 at: 0`) substitute the scalar/`Shape` constants directly into registers (`0` loads).
      - Dynamic runtime index lookups (`OppTable at: q`, e.g. D3Q19 bounce-back) hoist to a file-scope `constant` array in Metal's hardware `constant` cache (`static const` in C99)—**zero per-thread stack RAM and zero dummy table arguments in the Swift ABI (`C8`)**.
 4. **Budgeted literal-fold unrolling & structural-zero AD pruning (`0_adj`):**
@@ -155,7 +155,7 @@ Because `.lam` is pure, total, acyclic, and directly normalized to Value Smallta
 
 ## 5. Coupled Two-Level Reverse-Mode AD (`lam grad` on `.lay` + `.lam`)
 
-Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .lay`, synthesizing `Kernel >> ... vjp: OutType dOut` returning `<Kernel_<words>_<k>Grad>` with `0`-byte `ZeroCot` slots for non-differentiable or inactive buffers) and automatically invokes `.lam -> .lam` ANF reverse-mode AD on every referenced ply. Every `.lay` primitive has an exact source-to-source VJP:
+Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .lay`, synthesizing `kernel ... vjp: OutType dOut` returning `<Kernel_<words>_<k>Grad>` with `0`-byte `ZeroCot` slots for non-differentiable or inactive buffers) and automatically invokes `.lam -> .lam` ANF reverse-mode AD on every referenced ply. Every `.lay` primitive has an exact source-to-source VJP:
 
 | `.lay` Message | Reverse-Mode Lowering (`lam grad`) | Memory & Determinism |
 |---|---|---|
@@ -189,10 +189,10 @@ Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .la
    - **Strict IEEE & non-contraction on both C99 and Metal:** Generated C99 and `c-emu` libraries compile with `clang -O3 -ffp-contract=off` (without `-ffast-math`, preventing arm64 FMA fusion from breaking `df64` `TwoProd`/`TwoSum` error-free transforms), and Metal compiles with `MTLCompileOptions.mathMode = .safe` + `mathFloatingPointFunctions = .precise` paired with `#pragma METAL fp math_mode(safe)` and `metal::precise::fma` inside `df64` helpers—verified by dedicated `df64` non-contraction unit tests on **both** C (`c-emu`) and live Metal GPUs.
 2. **Typed multi-buffer ABI, Swift bindings, and command-buffer batching (`lam compile -target swift`, `C8` + `G1` + `G7`):**
    - Emits deterministic headers containing `lam` compiler version + source tree SHA-256 (**G1**).
-   - Generates `@frozen public struct` Swift types directly from `shape` declarations (including generated `<Kernel...Grad>` cotangent structs), binds `f64[N]` to `[Double]`/`MTLBuffer` on both backends, binds `i32[N]` to `[Int32]`/`MTLBuffer` (full 32-bit `Int32`, lifting v1's $\pm 2^{24}$ `float32` cap), and binds `f32[N]` to `[Float]`/`MTLBuffer` on Metal and `[Double]` on the 64-bit C99 oracle (with a generated `[Float]` convenience overload that widens `Float -> Double` when invoking the C99 oracle from `Float` host buffers). Exposes `Kernel >>` `.lay` entrypoints (plus `vjp:` adjoints) as labeled `throws` Swift methods raising `LaminateFault`.
+   - Generates `@frozen public struct` Swift types directly from `shape` declarations (including generated `<Kernel...Grad>` cotangent structs), binds `f64[N]` to `[Double]`/`MTLBuffer` on both backends, binds `i32[N]` to `[Int32]`/`MTLBuffer` (full 32-bit `Int32`, lifting v1's $\pm 2^{24}$ `float32` cap), and binds `f32[N]` to `[Float]`/`MTLBuffer` on Metal and `[Double]` on the 64-bit C99 oracle (with a generated `[Float]` convenience overload that widens `Float -> Double` when invoking the C99 oracle from `Float` host buffers). Exposes `kernel` `.lay` entrypoints (plus `vjp:` adjoints) as labeled `throws` Swift methods raising `LaminateFault`.
    - Exposes an `encode(into: MTLCommandBuffer)` path alongside synchronous `run()` so Chine's Stage 1 can batch `froude_blended`, `Kochin`, and their `vjp:` dispatches into a single command buffer per IPOPT evaluation—amortizing macOS commit/wait latency (**G7**).
 3. **Exhaustive step-scanned gradient verification & `vjp:` Metal parity (`lam check -grad`, `G4` + `G2`):**
-   - Every synthesized `Kernel >> ... vjp:` entrypoint is treated as a first-class fixture in `lam check -backend all`, enforcing `1e-6` Metal `vjp:` vs. 64-bit C99 `vjp:` parity (**G2**), bit-identical repeat runs (**G5**), and fixture fault parity (**G6**).
+   - Every synthesized `kernel ... vjp:` entrypoint is treated as a first-class fixture in `lam check -backend all`, enforcing `1e-6` Metal `vjp:` vs. 64-bit C99 `vjp:` parity (**G2**), bit-identical repeat runs (**G5**), and fixture fault parity (**G6**).
    - `lam check -grad` runs central finite differences on the **64-bit C99 primal** across **every active input coordinate** (all $3{,}072+$ vertex coordinates, zero sampling), scanning step sizes $h \in \{10^{-4}, 10^{-5}, 10^{-6}, 10^{-7}\} \cdot \max(1, |x_i|)$ and enforcing `<= 1e-5` relative median and `<= 1e-4` worst-case agreement (**G4**).
 4. **Body-fitted, block-refined, and cut-cell meshes (`C9`):**
    - **Host vs. `.lay` division of labor (frozen conservative spatial lists):** `.lay` does not construct data-dependent buffer lengths. Discrete octree / block-AMR topology generation (cell boxes `CellBox[C]`, face connectivity `FacePair[F]`, structured block halos, and **conservative dilated panel-to-cell spatial candidate lists** padded beyond Stage 3's max shape displacement) lives **on the host in Swift**—built **once at the start of a Stage 3 solve** and held completely fixed across IPOPT iterations (rebuilding only on outer trust-region restarts) so discrete list/AMR changes never introduce objective jumps into IPOPT.
@@ -244,7 +244,7 @@ KochinMode >> pairWithPanel: panel [
 "kochin.lay — parallel 2D tree reduction across all M * P threads"
 import 'kochin.lam'
 
-Kernel >> kochinRwWeights: f64[M] weights modes: KochinMode[M] modes panels: Panel[P] panels [
+kernel kochinRwWeights: f64[M] weights modes: KochinMode[M] modes panels: Panel[P] panels [
     | amps |
     amps := modes reduce2dWith: panels
                           init: (Complex re: 0.0 im: 0.0) f64
@@ -254,7 +254,7 @@ Kernel >> kochinRwWeights: f64[M] weights modes: KochinMode[M] modes panels: Pan
 ]
 ```
 
-Running `lam grad -corpus kochin.lay -word Kernel.kochinRwWeights:modes:panels:` synthesizes `Kernel >> kochinRwWeights:modes:panels:vjp:`, automatically transposing `reduce2dWith:init:into:` from `(M, P) -> [M]` to `(P, M) -> [P]` for a zero-atomic GPU adjoint.
+Running `lam grad -corpus kochin.lay -word kernel.kochinRwWeights:modes:panels:` synthesizes `kernel kochinRwWeights:modes:panels:vjp:`, automatically transposing `reduce2dWith:init:into:` from `(M, P) -> [M]` to `(P, M) -> [P]` for a zero-atomic GPU adjoint.
 
 **Kochin precision & G7 speed budget (estimates to verify before Stage 1 cutover):** Rather than paying `28×` `df64` SFU cost on redundant per-pair geometry, `kochin` precomputes panel quadrature geometry (`x1 - x0`, normals, areas) once in an `O(P)` `df64` `collect:` stage before `reduce2dWith:init:into:`. Inside the $O(M \times P)$ pair ply (~$128 \times 3{,}000 \times 4 \approx 1.5 \times 10^6$ quadrature evaluations), back-of-the-envelope op counts put full `df64` phase reduction + hybrid Horner `sincos`/`exp` (where tail polynomial terms $< 2^{-22}$ run as `f32` `lo`-limb FMAs) around ~0.15 GFLOPs FP32 (estimated `< 0.2 ms` of GPU ALU time on M-series silicon) while targeting M1's Michell and wave-interference validation gates. Consequently, end-to-end **G7** (`>= 1.5×` at Chine's Search stage on Balanced grids) is expected to be gated primarily by **Amdahl's Law** (Kochin's baseline share of Stage 1 CPU time) and **Metal command-buffer latency** (estimated ~`0.15–0.25 ms` per synchronous commit/wait).
 
@@ -262,21 +262,20 @@ Running `lam grad -corpus kochin.lay -word Kernel.kochinRwWeights:modes:panels:`
 
 ```smalltalk
 import 'rankine.lam'
-namespace Rankine
 
-Rankine >> solvePhiPanels: panels bc: bc [
+solvePhiPanels: panels bc: bc [
     | aMat rhs |
     aMat := panels with: panels collect2d: [ :pi :pj | pi influenceOn: pj ].
     rhs  := panels with: bc collect: [ :p :b | p rhsForBc: b ].
     aMat luSolve: rhs
 ]
 
-Kernel >> rankineEquilibriumPanels: Panel[N] panels initAttitude: Attitude att0 [
+kernel rankineEquilibriumPanels: Panel[N] panels initAttitude: Attitude att0 [
     | eqAtt |
     eqAtt := att0 convergeTol: 1e-8
                      maxIters: 40
-                         step: [ :att | Rankine eqStepAttitude: att panels: panels ].
-    Rankine forcesForPanels: panels attitude: eqAtt
+                         step: [ :att | self eqStepAttitude: att panels: panels ].
+    self forcesForPanels: panels attitude: eqAtt
 ]
 ```
 
@@ -299,7 +298,7 @@ Buffer >> pressurePoissonOn: mesh from: p0 [
          precond: [ :r | r mgVcycleF32: mesh ]
 ]
 
-Kernel >> vofStage3Panels: Panel[P] panels mesh: AMRMesh amrMesh init: VOFState state0 steps: i32 nSteps [
+kernel vofStage3Panels: Panel[P] panels mesh: AMRMesh amrMesh init: VOFState state0 steps: i32 nSteps [
     | cutMesh finalState |
     cutMesh := panels embedSmoothCutCells: amrMesh.
     finalState := state0 evolveSteps: nSteps
@@ -325,8 +324,8 @@ Each module completed in Phases 1–3 progresses through `Chine#178`'s three ado
 ### Phase 1 — Value Smalltalk Frontend, Split Precision, `check -grad`, Core `.lay`, and Swift Codegen
 *Replaces the concatenative v1 frontend first, then brings `Kochin` + `vjp:` and closed-form **M1** (`panel_influence` primal/`vjp:` and fixed-waterline `lam_hydro` `Volume, CB, BM_L`) through **Experimental $\rightarrow$ Optional $\rightarrow$ Default** (and re-baselines Chine's already-Default `froude_blended` onto v2). Generic Swift `DualScalar` panel influence stays until Phase 2 (`M2`), and `lam_hydro`'s sinkage–trim root-finder waits for Phase 2 `convergeTol:maxIters:step:` (`C4`).*
 
-1. **Value Smalltalk frontend, static `shape`s, self-contained `Kernel` ABI, ANF `lam grad`, & clean `examples/` cutover ([`docs/value-smalltalk.md`](value-smalltalk.md)):**
-   - Replace `pkg/ast/` with Value Smalltalk (`import '...'`, `shape Name { ... }`, `namespace Name`, `Type >> selector`, typed `Kernel >> kw: Type param`, `[ :x | ... ]` blocks, `{ ... }` tuples, math-safe binary precedence, explicit v1-syntax detection error, and re-baselined `L_static`).
+1. **Value Smalltalk frontend, static `shape`s, self-contained `kernel` ABI, ANF `lam grad`, & clean `examples/` cutover ([`docs/value-smalltalk.md`](value-smalltalk.md)):**
+   - Replace `pkg/ast/` with Value Smalltalk (`import '...' [as Name]`, `shape Name { ... }`, module methods, `Type >> selector` instance methods, typed `kernel kw: Type param`, `[ :x | ... ]` blocks, `{ ... }` tuples, math-safe binary precedence, explicit v1-syntax detection error, and re-baselined `L_static`).
    - Lower through `SymVal` SROA (`pkg/lam/compile.go`, passing runtime `int` dimension arguments for `T[]` / `T[N]` so `lam compile` and `lam grad` require zero `problems.json`), `vm.go` (`W_dyn`), `lam pipeline -schedule`, and ANF `lam grad` (`pkg/lam/grad.go`); port all Go tests, `examples/geometry`, `examples/stencil3d`, and `scripts/build_docs.py`.
    - **Step 1 gate & external pinning:** Every ported test fixture in `examples/` passes on VM, C99, and Metal (`lam check -backend all`), and per-entrypoint `W_dyn` is unchanged (or any delta is documented). `laminate-physics` and Chine remain pinned to the pre-Step-1 v1 `lam` commit until Step 5 migrates `laminate-physics` directly to `.lam` + `.lay`.
 2. **Split precision (`C1`, `G2–G4`):** `f32`/`f64` `Shape`- and `Tuple`-recursive unary casts, 64-bit `double` VM & C99 oracle (`clang -O3 -ffp-contract=off`), optional `-backend c-emu` (`float` + `df64` in C with C `df64` non-contraction unit tests), Metal `df64` arithmetic/transcendentals + IEEE `double` (`ulong`) buffer unpack/pack, live-GPU `df64` non-contraction tests under `MTLMathModeSafe`, `[1e-28, 1e35]` literal range guard, `W_dyn` `df64` weights, and per-problem `tol` (requiring a linked G3 budget whenever `tol > 1e-6`).
