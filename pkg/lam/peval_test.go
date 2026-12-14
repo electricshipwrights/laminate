@@ -733,3 +733,201 @@ kernel heavy: f32 x -> f32 [
 		}
 	}
 }
+
+func TestPR4SecondReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	mode := "vm"
+	if HasCCompiler() {
+		mode = "both"
+	}
+
+	// 1. Nested Known 2D table & Known `inject:into:` returning an array indexed dynamically differentiate cleanly without unbound `pe_arr_N`.
+	const srcNestedGrad = `
+module NestedGrad
+
+kernel matRowIdx: f32 x idx: i32 q -> f32 [
+    | tbl row |
+    tbl := (4 iota) collect: [ :i | (3 iota) collect: [ :j | ((i * 3) + j) * 0.5 ] ].
+    row := tbl at: 2.
+    (row at: q) * x
+]
+
+kernel foldArrIdx: f32 x idx: i32 q -> f32 [
+    | arr |
+    arr := (3 iota) inject: ((5 iota) collect: [ :j | j * 0.25 ]) into: [ :acc :k |
+        acc collect: [ :v | v + 1.0 ]
+    ].
+    (arr at: q) * x
+]
+`
+	cNG, err := ast.ParseCorpus(srcNestedGrad)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cNG): %v", err)
+	}
+	gr1, err := DifferentiateTarget(cNG, "kernel.matRowIdx:idx:", GradOptions{})
+	if err != nil {
+		t.Fatalf("Finding #1 DifferentiateTarget(matRowIdx:idx:) failed: %v", err)
+	}
+	gr2, err := DifferentiateTarget(cNG, "kernel.foldArrIdx:idx:", GradOptions{})
+	if err != nil {
+		t.Fatalf("Finding #1 DifferentiateTarget(foldArrIdx:idx:) failed: %v", err)
+	}
+	cNGAug, err := ast.ParseCorpus(srcNestedGrad + "\n" + gr1.FormatDecls(false) + "\n" + gr2.FormatDecls(false))
+	if err != nil {
+		t.Fatalf("Finding #1 ParseCorpus(cNGAug) failed: %v", err)
+	}
+	// row = tbl[2] = [3.0, 3.5, 4.0], at q=1 -> 3.5; foldArr[2] = 2*0.25 + 3 = 3.5
+	probsNG := []LamProblem{
+		{
+			ID: "matRowIdx:idx:vjp:",
+			Tests: []LamTestCase{{
+				In:  []any{2.0, map[string]any{"int": 1.0}, 1.0},
+				Out: map[string]any{"dX": 3.5, "dQ": nil},
+			}},
+		},
+		{
+			ID: "foldArrIdx:idx:vjp:",
+			Tests: []LamTestCase{{
+				In:  []any{2.0, map[string]any{"int": 2.0}, 1.0},
+				Out: map[string]any{"dX": 3.5, "dQ": nil},
+			}},
+		},
+	}
+	if _, err := VerifyLamCorpus(cNGAug, probsNG, false, mode); err != nil {
+		t.Fatalf("Finding #1 VerifyLamCorpus failed: %v", err)
+	}
+
+	// 2. `N iota` with `N > 25,000,000` compiles lazily without hitting PE step limit.
+	cHugeIota, err := ast.ParseCorpus(`
+kernel hugeIota: f32 x -> f32 [
+    (30000000 iota) inject: x into: [ :a :i | a + i ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cHugeIota): %v", err)
+	}
+	for _, tgt := range []Target{TargetC, TargetMetal} {
+		if _, err := CompileKernel(cHugeIota, cHugeIota.KernelMap()["hugeIota:"], []Shape{ScalarShape(KindFloat)}, ScalarShape(KindFloat), tgt); err != nil {
+			t.Fatalf("Finding #2 CompileKernel(%v) failed on 30,000,000 iota: %v", tgt, err)
+		}
+	}
+
+	// 3. VM supports runtime integer `self iota` and `q iota` via fallback when PE sees dynamic iota/slice bounds.
+	cDynIota, err := ast.ParseCorpus(`
+Int >> sumTo [
+    (self iota) inject: 0 into: [ :a :i | a + i ]
+]
+
+kernel dynIotaSum: f64 x idx: i32 q -> f64 [
+    (q iota) inject: x into: [ :a :i | a + (i f64) ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cDynIota): %v", err)
+	}
+	vmDyn := NewVM(cDynIota)
+	mdSumTo, ok := cDynIota.LookupInstanceMethod("Int", "sumTo")
+	if !ok {
+		t.Fatalf("missing Int >> sumTo")
+	}
+	gotSumTo, err := vmDyn.EvalMethod(mdSumTo, []Value{IntVal(5)})
+	if err != nil || gotSumTo.I32 != 10 {
+		t.Fatalf("Finding #3 Int >> sumTo(5) = %v, err=%v; want 10", gotSumTo, err)
+	}
+	gotDynK, err := vmDyn.EvalKernel(cDynIota.KernelMap()["dynIotaSum:idx:"], []Value{Float64Val(12.5), IntVal(5)})
+	if err != nil || math.Abs(gotDynK.AsF64()-22.5) > 1e-12 {
+		t.Fatalf("Finding #3 dynIotaSum(12.5, 5) = %v, err=%v; want 22.5", gotDynK, err)
+	}
+
+	// 4. Foldable top-level constant array first touched during a FloatLit accumulator probe still hoists to `lam_ktbl_`.
+	const srcProbeConst = `
+module ProbeConst
+T := (6 iota) collect: [ :i | ((i * 0.3) f64) sin ].
+kernel sumT: f64 x -> f64 [
+    (40 iota) inject: 0.0 into: [ :a :i | a + ((T at: (i % 6)) * x) ]
+]
+`
+	cPC, err := ast.ParseCorpus(srcProbeConst)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cPC): %v", err)
+	}
+	ckPC, err := CompileKernel(cPC, cPC.KernelMap()["sumT:"], []Shape{ScalarShape(KindFloat64)}, ScalarShape(KindFloat64), TargetCEmu)
+	if err != nil || !strings.Contains(ckPC.Source, "lam_ktbl_") {
+		t.Fatalf("Finding #4 expected hoisted lam_ktbl_ table in c-emu source, err=%v\n%s", err, ckPC.Source)
+	}
+	if HasCCompiler() {
+		vmPC, err := NewVM(cPC).EvalKernel(cPC.KernelMap()["sumT:"], []Value{Float64Val(1.5)})
+		if err != nil {
+			t.Fatalf("Finding #4 VM sumT: %v", err)
+		}
+		emuPC, err := EvalCompiledCEmuKernel(cPC, cPC.KernelMap()["sumT:"], []Value{Float64Val(1.5)}, ScalarShape(KindFloat64))
+		if err != nil || math.Abs(emuPC.AsF64()-vmPC.AsF64()) > 1e-11 {
+			t.Fatalf("Finding #4 c-emu sumT = %v (err=%v), want %v", emuPC, err, vmPC)
+		}
+	}
+
+	// 5. Reused VM does not grow `vm.Corpus.Consts`, `vm.Consts`, or `vm.ConstCache` across 50 repeated `EvalKernel` calls.
+	cReuse, err := ast.ParseCorpus(`
+kernel lutOnce: f32 x idx: i32 q -> f32 [
+    | tbl |
+    tbl := (5 iota) collect: [ :i | i * 0.5 ].
+    (tbl at: q) + x
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cReuse): %v", err)
+	}
+	vmReuse := NewVM(cReuse)
+	kdReuse := cReuse.KernelMap()["lutOnce:idx:"]
+	for iter := 0; iter < 50; iter++ {
+		out, err := vmReuse.EvalKernel(kdReuse, []Value{FloatVal64(1.0), IntVal(int32(iter % 5))})
+		if err != nil {
+			t.Fatalf("Finding #5 iter %d failed: %v", iter, err)
+		}
+		_ = out
+	}
+	if len(vmReuse.Corpus.Consts) != 0 || len(vmReuse.Consts) != 0 || len(vmReuse.ConstCache) != 0 {
+		t.Fatalf("Finding #5 VM leaked const entries: corpus=%d consts=%d cache=%d",
+			len(vmReuse.Corpus.Consts), len(vmReuse.Consts), len(vmReuse.ConstCache))
+	}
+
+	// 6. Inline Known table read multiple times emits only ONE hoisted `lam_ktbl_` file-scope table.
+	cMultiRead, err := ast.ParseCorpus(`
+kernel multiRead: f32 x idx: i32 q -> f32 [
+    | t |
+    t := (6 iota) collect: [ :i | (i * 0.37) sin ].
+    ((t at: q) * x) + (t at: ((q + 1) % 6)) + (t at: ((q + 2) % 6))
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cMultiRead): %v", err)
+	}
+	mkMulti, err := CompileKernel(cMultiRead, cMultiRead.KernelMap()["multiRead:idx:"], []Shape{ScalarShape(KindFloat), ScalarShape(KindInt)}, ScalarShape(KindFloat), TargetMetal)
+	if err != nil {
+		t.Fatalf("Finding #6 CompileKernel(TargetMetal): %v", err)
+	}
+	if cnt := strings.Count(mkMulti.Source, "constant float lam_ktbl_"); cnt != 1 {
+		t.Fatalf("Finding #6 expected exactly 1 hoisted Metal constant table, got %d:\n%s", cnt, mkMulti.Source)
+	}
+
+	// 7. Constant-index OOB `at:` inside a runtime `ifTrue:ifFalse:` arm preserves `at:` OOB error/clamping rather than `1.0 / 0.0`.
+	cOOBBranch, err := ast.ParseCorpus(`
+kernel oobBranch: f32 x idx: i32 q -> f32 [
+    (q > 2) ifTrue: [ (((4 iota) collect: [ :i | i * 0.5 ]) at: 9) ] ifFalse: [ x ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cOOBBranch): %v", err)
+	}
+	_, vmOOBErr := NewVM(cOOBBranch).EvalKernel(cOOBBranch.KernelMap()["oobBranch:idx:"], []Value{FloatVal64(7.0), IntVal(3)})
+	if vmOOBErr == nil || !strings.Contains(vmOOBErr.Error(), "out of bounds") {
+		t.Fatalf("Finding #7 expected VM out-of-bounds error (not div-by-zero), got: %v", vmOOBErr)
+	}
+	mkOOB, err := CompileKernel(cOOBBranch, cOOBBranch.KernelMap()["oobBranch:idx:"], []Shape{ScalarShape(KindFloat), ScalarShape(KindInt)}, ScalarShape(KindFloat), TargetMetal)
+	if err != nil {
+		t.Fatalf("Finding #7 CompileKernel(TargetMetal): %v", err)
+	}
+	if !strings.Contains(mkOOB.Source, "lam_clamp_at") || strings.Contains(mkOOB.Source, "/ 0.0") {
+		t.Fatalf("Finding #7 expected Metal MSL to clamp at: 9 rather than divide by zero:\n%s", mkOOB.Source)
+	}
+}
