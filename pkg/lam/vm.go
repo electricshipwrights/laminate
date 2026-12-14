@@ -1014,11 +1014,12 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			if s.Kind != KindInt || d.Kind != KindInt {
 				return true, Value{}, fmt.Errorf("sliceFrom:dropLast: bounds must be i32")
 			}
-			n := int32(len(recv.Elems))
-			if s.I32 < 0 || d.I32 < 0 || s.I32+d.I32 >= n {
-				return true, Value{}, fmt.Errorf("sliceFrom:dropLast: invalid bounds start=%d drop=%d for length %d", s.I32, d.I32, n)
+			n64 := int64(len(recv.Elems))
+			s64, d64 := int64(s.I32), int64(d.I32)
+			if s64 < 0 || d64 < 0 || s64+d64 >= n64 {
+				return true, Value{}, fmt.Errorf("sliceFrom:dropLast: invalid bounds start=%d drop=%d for length %d", s.I32, d.I32, n64)
 			}
-			av, err := ArrayVal(recv.Elems[s.I32 : n-d.I32])
+			av, err := ArrayVal(recv.Elems[int(s64):int(n64-d64)])
 			return true, av, err
 
 		case "shift3d:by:":
@@ -1038,8 +1039,8 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				return true, Value{}, err
 			}
 			n := len(recv.Elems)
-			if nx <= 0 || ny <= 0 || nz <= 0 || nx*ny*nz != n {
-				return true, Value{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) product %d != array length %d", nx, ny, nz, nx*ny*nz, n)
+			if nx <= 0 || ny <= 0 || nz <= 0 || nx > n || ny > n/nx || nx*ny*nz != n {
+				return true, Value{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nx, ny, nz, n)
 			}
 			emod := func(a, m int) int {
 				r := a % m

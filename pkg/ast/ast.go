@@ -55,7 +55,48 @@ func LoadCorpusFileWithRoots(path string, extraRoots ...string) (*Corpus, error)
 	if err != nil {
 		return nil, err
 	}
-	return loadCorpusWithDir(string(data), filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots)
+	return loadCorpusWithDir(string(data), filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots, "", "")
+}
+
+// LoadCorpusFileForGrad loads `path` for `lam grad -word <targetSpec> [-name <customName>]`, stripping any
+// previously generated AD declarations owned by `(targetSpec, customName)` from the raw AST before semantic
+// and DAG validation so `lam grad -write` succeeds even when stale generated code no longer typechecks.
+func LoadCorpusFileForGrad(path, targetSpec, customName string) (*Corpus, error) {
+	canon, err := canonicalModulePath(path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(canon)
+	if err != nil {
+		return nil, err
+	}
+	return loadCorpusWithDir(string(data), filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), []string{targetSpec}, targetSpec, customName)
+}
+
+// ParseRawDeclsForWrite parses a single `.lam` or `.lay` file into raw top-level declarations (preserving exact
+// `[StartByte, EndByte)` spans) without running semantic or constructor validation, used by `WriteGradToFile`.
+func ParseRawDeclsForWrite(path string) (*Corpus, error) {
+	canon, err := canonicalModulePath(path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(canon)
+	if err != nil {
+		return nil, err
+	}
+	rf, err := parseRawFile(string(data), PascalCaseStem(canon), strings.HasSuffix(canon, ".lay"))
+	if err != nil {
+		return nil, err
+	}
+	return &Corpus{
+		Module:  rf.Module,
+		IsLay:   rf.IsLay,
+		Imports: rf.Imports,
+		Shapes:  rf.Shapes,
+		Consts:  rf.Consts,
+		Methods: rf.Methods,
+		Kernels: rf.Kernels,
+	}, nil
 }
 
 // ParseCorpusWithDir parses `src` while resolving relative `import '...'` paths against `baseDir`.
@@ -67,7 +108,7 @@ func ParseCorpusWithDir(src string, baseDir string, extraRoots ...string) (*Corp
 	if resolved, err := filepath.EvalSymlinks(absDir); err == nil {
 		absDir = resolved
 	}
-	return loadCorpusWithDir(src, filepath.Clean(absDir), "", false, extraRoots)
+	return loadCorpusWithDir(src, filepath.Clean(absDir), "", false, extraRoots, "", "")
 }
 
 // ParseCorpusWithPath parses in-memory `src` as if loaded from `filePath` (deriving default `<ModuleName>`,
@@ -77,7 +118,7 @@ func ParseCorpusWithPath(src string, filePath string, extraRoots ...string) (*Co
 	if err != nil {
 		return nil, err
 	}
-	return loadCorpusWithDir(src, filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots)
+	return loadCorpusWithDir(src, filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots, "", "")
 }
 
 func buildSingleFileCorpus(rf *rawFile) (*Corpus, error) {
@@ -157,7 +198,148 @@ func checkLocalUniqueness(rf *rawFile, label string) error {
 	return nil
 }
 
-func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoots []string) (*Corpus, error) {
+func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string) {
+	targetSpec = strings.TrimSpace(targetSpec)
+	if targetSpec == "" {
+		return
+	}
+	dropShapes := map[string]bool{}
+	dropMethodKeys := map[string]bool{}
+	dropKernels := map[string]bool{}
+
+	customWordsStr := ""
+	if customName != "" {
+		cw, _ := SelectorWordsAndArity(customName)
+		customWordsStr = strings.Join(cw, "_")
+		if customWordsStr == "" {
+			customWordsStr = strings.ReplaceAll(strings.TrimSuffix(customName, ":"), ":", "_")
+		}
+	}
+	addStemShapes := func(stem string) {
+		dropShapes[stem+"Grad"] = true
+		dropShapes[stem+"Tape"] = true
+		dropMethodKeys[stem+"Tape>>bwd:"] = true
+	}
+
+	for _, kd := range rf.Kernels {
+		if targetSpec == kd.Selector || targetSpec == "kernel."+kd.Selector {
+			words, arity := SelectorWordsAndArity(kd.Selector)
+			wj := strings.Join(words, "_")
+			tag := rf.Module + "_Kernel"
+			addStemShapes(fmt.Sprintf("%s_%s_%d", tag, wj, arity))
+			if customWordsStr != "" {
+				addStemShapes(fmt.Sprintf("%s_%s_%d", tag, customWordsStr, arity))
+			}
+			if len(kd.Keywords) == 0 {
+				dropKernels[kd.Selector+"Vjp:"] = true
+				dropKernels[kd.Selector+"Fwd"] = true
+				if customName != "" {
+					if strings.HasSuffix(customName, ":") {
+						dropKernels[customName] = true
+					} else {
+						dropKernels[customName+":"] = true
+					}
+				}
+			} else {
+				dropKernels[kd.Selector+"vjp:"] = true
+				fwdKws := append([]string(nil), kd.Keywords...)
+				fwdKws[0] = strings.TrimSuffix(fwdKws[0], ":") + "Fwd:"
+				dropKernels[strings.Join(fwdKws, "")] = true
+				if customName != "" {
+					dropKernels[customName] = true
+				}
+			}
+			dropKernels[fmt.Sprintf("%s_%d_bwd:dOut:", wj, arity)] = true
+		}
+	}
+
+	if dot := strings.IndexByte(targetSpec, '.'); dot > 0 {
+		lhs, rhs := targetSpec[:dot], targetSpec[dot+1:]
+		if op, ok := AliasToBinaryOp(rhs); ok {
+			rhs = op
+		}
+		for _, md := range rf.Methods {
+			match := false
+			if md.IsInstance && md.Receiver == lhs && md.Selector == rhs {
+				match = true
+			} else if !md.IsInstance && md.Selector == rhs {
+				// Module may match rf.Module or an import alias resolved by caller; matching selector on non-instance methods is safe per target.
+				if lhs == rf.Module || lhs != "kernel" {
+					match = true
+				}
+			}
+			if !match {
+				continue
+			}
+			words, arity := SelectorWordsAndArity(md.Selector)
+			wj := strings.Join(words, "_")
+			tag := rf.Module
+			if md.IsInstance {
+				tag = md.Receiver
+			}
+			addStemShapes(fmt.Sprintf("%s_%s_%d", tag, wj, arity))
+			if customWordsStr != "" {
+				addStemShapes(fmt.Sprintf("%s_%s_%d", tag, customWordsStr, arity))
+			}
+			mk := func(sel string) string {
+				if md.IsInstance {
+					return md.Receiver + ">>" + sel
+				}
+				return rf.Module + "." + sel
+			}
+			if md.IsBinary {
+				alias, _ := BinaryOpAlias(md.Selector)
+				dropMethodKeys[mk(alias+"vjp:")] = true
+				dropMethodKeys[mk(strings.TrimSuffix(alias, ":")+"Fwd:")] = true
+			} else if len(md.Keywords) == 0 {
+				dropMethodKeys[mk(md.Selector+"Vjp:")] = true
+				dropMethodKeys[mk(md.Selector+"Fwd")] = true
+			} else {
+				dropMethodKeys[mk(md.Selector+"vjp:")] = true
+				fwdKws := append([]string(nil), md.Keywords...)
+				fwdKws[0] = strings.TrimSuffix(fwdKws[0], ":") + "Fwd:"
+				dropMethodKeys[mk(strings.Join(fwdKws, ""))] = true
+			}
+			if customName != "" {
+				cs := customName
+				if !strings.HasSuffix(cs, ":") {
+					cs += ":"
+				}
+				dropMethodKeys[mk(cs)] = true
+			}
+		}
+	}
+
+	if len(dropShapes) > 0 {
+		kept := rf.Shapes[:0]
+		for _, s := range rf.Shapes {
+			if !dropShapes[s.Name] {
+				kept = append(kept, s)
+			}
+		}
+		rf.Shapes = kept
+	}
+	if len(dropMethodKeys) > 0 {
+		kept := rf.Methods[:0]
+		for _, m := range rf.Methods {
+			if !dropMethodKeys[m.Key()] {
+				kept = append(kept, m)
+			}
+		}
+		rf.Methods = kept
+	}
+	if len(dropKernels) > 0 {
+		kept := rf.Kernels[:0]
+		for _, k := range rf.Kernels {
+			if !dropKernels[k.Selector] {
+				kept = append(kept, k)
+			}
+		}
+		rf.Kernels = kept
+	}
+}
+
+func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoots []string, gradStripTarget, gradStripCustom string) (*Corpus, error) {
 	defaultMod := "Main"
 	if selfCanon != "" {
 		defaultMod = PascalCaseStem(selfCanon)
@@ -165,6 +347,9 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 	rootRaw, err := parseRawFile(src, defaultMod, selfIsLay)
 	if err != nil {
 		return nil, err
+	}
+	if gradStripTarget != "" {
+		stripGradOwnedDeclsFromRaw(rootRaw, gradStripTarget, gradStripCustom)
 	}
 	if len(rootRaw.Imports) == 0 {
 		return buildSingleFileCorpus(rootRaw)
@@ -210,6 +395,9 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 		if err != nil {
 			visiting[canon] = false
 			return nil, fmt.Errorf("in %s: %w", modPath, err)
+		}
+		if gradStripTarget != "" {
+			stripGradOwnedDeclsFromRaw(rf, gradStripTarget, gradStripCustom)
 		}
 		if err := checkLocalUniqueness(rf, modPath); err != nil {
 			visiting[canon] = false
@@ -1359,9 +1547,62 @@ func (c *Corpus) ValidateAndSortDAG() error {
 		return len(allInstSels[sel]) > 0
 	}
 
-	// inferStaticRecv attempts fast local receiver type inference (`self`, literals, constructors, slot reads)
-	// so `Vec3 >> norm` calling `(Vec2 ...) norm` produces the exact edge `Vec3>>norm -> Vec2>>norm` with zero false cycle.
-	inferBodyEdges := func(b Body, selfType string, callerKey string) (constDeps []string, methodDeps []string, err error) {
+	// Precompute slot return types across shapes so slot reads on unannotated parameters (`o a`, `o re`)
+	// resolve to their exact slot type (when unique) or narrow candidate set instead of unknown `""`.
+	slotPossibleTypes := map[string][]string{}
+	for _, s := range c.Shapes {
+		for _, sl := range s.Slots {
+			var st string
+			switch sl.Type.Kind {
+			case TypeNamed:
+				st = sl.Type.Name
+			case TypeTuple:
+				st = "Tuple"
+			case TypeArray:
+				st = "Array"
+				if sl.Type.Elem != nil && sl.Type.Elem.Kind == TypeNamed {
+					st = "Array:" + sl.Type.Elem.Name
+				} else if sl.Type.Elem != nil && sl.Type.Elem.Kind == TypeBuiltin {
+					switch sl.Type.Elem.Name {
+					case "Float", "f32", "f64":
+						st = "Array:Float"
+					case "i32":
+						st = "Array:Int"
+					case "bool":
+						st = "Array:Bool"
+					}
+				}
+			case TypeBuiltin:
+				switch sl.Type.Name {
+				case "Float", "f32", "f64":
+					st = "Float"
+				case "i32":
+					st = "Int"
+				case "bool":
+					st = "Bool"
+				case "ZeroCot":
+					st = "ZeroCot"
+				}
+			}
+			if st != "" {
+				dup := false
+				for _, ex := range slotPossibleTypes[sl.Name] {
+					if ex == st {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					slotPossibleTypes[sl.Name] = append(slotPossibleTypes[sl.Name], st)
+				}
+			}
+		}
+	}
+	knownMethodRet := map[string]string{}
+
+	// inferStaticRecv attempts fast local receiver type inference (`self`, literals, constructors, slot reads, user methods)
+	// so `Vec3 >> norm` calling `(Vec2 ...) norm` or `Segment >> add: o` calling `(o a) add: self a` produces exact DAG edges with zero false cycles.
+	inferBodyEdges := func(b Body, selfType string, callerKey string) (constDeps []string, methodDeps []string, retTag string, err error) {
 		seenC := map[string]bool{}
 		seenM := map[string]bool{}
 		addC := func(cn string) {
@@ -1513,11 +1754,16 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						return "", fmt.Errorf("unknown module method %q", mk)
 					}
 					addM(mk)
-					return "", nil
+					return knownMethodRet[mk], nil
 				default:
 					rt, err := infer(*e.Receiver)
 					if err != nil {
 						return "", err
+					}
+					var candidateRTs []string
+					if strings.HasPrefix(rt, "Union:") {
+						candidateRTs = strings.Split(strings.TrimPrefix(rt, "Union:"), "|")
+						rt = ""
 					}
 					baseRT := rt
 					if strings.HasPrefix(rt, "Array:") {
@@ -1586,7 +1832,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					if baseRT != "" && baseRT != "Block" {
 						if md, ok := c.LookupInstanceMethod(baseRT, e.Selector); ok {
 							addM(md.Key())
-							return "", nil
+							return knownMethodRet[md.Key()], nil
 						}
 						switch baseRT {
 						case "Float":
@@ -1683,15 +1929,63 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							return "", nil
 						}
 					}
-					// Receiver type is an unannotated parameter or polymorphic result:
-					impls := allInstSels[e.Selector]
-					if !IsPrimitive(e.Selector) && !allSlotSels[e.Selector] {
-						// User-defined method selector (not a built-in primitive or shape slot): add all implementors
-						// including callerKey so direct/indirect self-recursion can never bypass DAG cycle checks.
-						for _, k := range impls {
-							addM(k)
+					if len(candidateRTs) > 0 {
+						var unionRets []string
+						addRet := func(r string) {
+							if r == "" {
+								return
+							}
+							for _, ex := range unionRets {
+								if ex == r {
+									return
+								}
+							}
+							unionRets = append(unionRets, r)
 						}
-					} else {
+						for _, crt := range candidateRTs {
+							cb := crt
+							if strings.HasPrefix(crt, "Array:") {
+								cb = "Array"
+							}
+							if md, ok := c.LookupInstanceMethod(cb, e.Selector); ok {
+								addM(md.Key())
+								addRet(knownMethodRet[md.Key()])
+							} else if sh, isSh := shapeMap[cb]; isSh {
+								for _, sl := range sh.Slots {
+									if sl.Name == e.Selector {
+										addRet(typeExprTag(sl.Type))
+									}
+								}
+							}
+						}
+						if len(unionRets) == 1 {
+							return unionRets[0], nil
+						}
+						if len(unionRets) > 1 {
+							return "Union:" + strings.Join(unionRets, "|"), nil
+						}
+						return "", nil
+					}
+					// Receiver type is an unannotated parameter or polymorphic result:
+					if allSlotSels[e.Selector] && len(allInstSels[e.Selector]) == 0 {
+						pts := slotPossibleTypes[e.Selector]
+						if len(pts) == 1 {
+							return pts[0], nil
+						}
+						if len(pts) > 1 {
+							return "Union:" + strings.Join(pts, "|"), nil
+						}
+						return "", nil
+					}
+					impls := allInstSels[e.Selector]
+					if len(impls) == 1 && !IsPrimitive(e.Selector) && !allSlotSels[e.Selector] {
+						// Unique user-defined method selector: add edge unconditionally (catches single-method parameter recursion).
+						addM(impls[0])
+						return knownMethodRet[impls[0]], nil
+					}
+					if !IsPrimitive(e.Selector) {
+						// Multiple implementors on an unannotated receiver: add non-self edges without assuming self-call
+						// (polymorphic delegation `Helper1 >> apply: sub` is valid; concrete dispatch checks runtime cycles).
 						for _, k := range impls {
 							if k != callerKey {
 								addM(k)
@@ -1704,8 +1998,21 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			return "", nil
 		}
 
-		_, err = walkB(b)
-		return constDeps, methodDeps, err
+		retTag, err = walkB(b)
+		return constDeps, methodDeps, retTag, err
+	}
+
+	// Pre-pass: infer user-method return types (2 iterations propagate helper chains).
+	for pass := 0; pass < 2; pass++ {
+		for _, md := range c.Methods {
+			selfT := ""
+			if md.IsInstance {
+				selfT = md.Receiver
+			}
+			if _, _, rTag, err := inferBodyEdges(md.Body, selfT, md.Key()); err == nil && rTag != "" && !strings.HasPrefix(rTag, "Union:") {
+				knownMethodRet[md.Key()] = rTag
+			}
+		}
 	}
 
 	// Sort Constants topologically and check constant-method cycles.
@@ -1727,7 +2034,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 	}
 	constEdges := map[string]dagEdgeSet{}
 	for _, cd := range c.Consts {
-		cdC, cdM, err := inferBodyEdges(Body{Result: cd.Value}, "", "")
+		cdC, cdM, _, err := inferBodyEdges(Body{Result: cd.Value}, "", "")
 		if err != nil {
 			return fmt.Errorf("in constant %s: %w", cd.Name, err)
 		}
@@ -1739,14 +2046,14 @@ func (c *Corpus) ValidateAndSortDAG() error {
 		if md.IsInstance {
 			selfT = md.Receiver
 		}
-		mdC, mdM, err := inferBodyEdges(md.Body, selfT, md.Key())
+		mdC, mdM, _, err := inferBodyEdges(md.Body, selfT, md.Key())
 		if err != nil {
 			return fmt.Errorf("in %s: %w", md.Key(), err)
 		}
 		methodEdges[md.Key()] = dagEdgeSet{consts: mdC, methods: mdM}
 	}
 	for _, kd := range c.Kernels {
-		if _, _, err := inferBodyEdges(kd.Body, "", ""); err != nil {
+		if _, _, _, err := inferBodyEdges(kd.Body, "", ""); err != nil {
 			return fmt.Errorf("in kernel %s: %w", kd.Selector, err)
 		}
 	}

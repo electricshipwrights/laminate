@@ -142,20 +142,29 @@ type symEnv struct {
 	self    SymVal
 }
 
+const (
+	maxCStackScratchWords     = 8192
+	maxMetalMatArrayWords     = 2048
+	maxMetalTotalScratchWords = 32768
+	maxCompiledSSATemps       = 65536
+)
+
 type compiler struct {
-	target      Target
-	corpus      *ast.Corpus
-	shapes      map[string]ast.ShapeDecl
-	consts      map[string]ast.ConstDecl
-	constCache  map[string]SymVal
-	constLines  []string
-	nextConstID int
-	inConst     bool
-	modMethods  map[string]ast.MethodDecl
-	lines       []string
-	indent      int
-	nextID      int
-	depth       int
+	target            Target
+	corpus            *ast.Corpus
+	shapes            map[string]ast.ShapeDecl
+	consts            map[string]ast.ConstDecl
+	constCache        map[string]SymVal
+	constLines        []string
+	nextConstID       int
+	inConst           bool
+	modMethods        map[string]ast.MethodDecl
+	lines             []string
+	indent            int
+	nextID            int
+	depth             int
+	metalScratchWords int
+	heapScopes        [][]string
 }
 
 func newCompiler(c *ast.Corpus, target Target) *compiler {
@@ -170,7 +179,56 @@ func newCompiler(c *ast.Corpus, target Target) *compiler {
 		constCache: map[string]SymVal{},
 		modMethods: c.ModuleMethodMap(),
 		indent:     1,
+		heapScopes: [][]string{nil},
 	}
+}
+
+func (c *compiler) pushHeapScope() {
+	c.heapScopes = append(c.heapScopes, nil)
+}
+
+func (c *compiler) popAndEmitHeapScope() {
+	if len(c.heapScopes) <= 1 {
+		return
+	}
+	top := c.heapScopes[len(c.heapScopes)-1]
+	c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+	for i := len(top) - 1; i >= 0; i-- {
+		c.emit("free(%s);", top[i])
+	}
+}
+
+func (c *compiler) allocLocalScratch(prefix string, elemCType string, totalWords int, caller string) (string, error) {
+	if totalWords <= 0 {
+		totalWords = 1
+	}
+	if c.target == TargetMetal {
+		if totalWords > maxMetalTotalScratchWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords {
+			return "", fmt.Errorf("%s: local buffer of %d words exceeds Metal per-thread memory limit (%d words)",
+				caller, totalWords, maxMetalTotalScratchWords)
+		}
+		c.metalScratchWords += totalWords
+		buf := c.fresh(prefix)
+		c.emit("%s %s[%d];", elemCType, buf, totalWords)
+		return buf, nil
+	}
+	buf := c.fresh(prefix)
+	if totalWords <= maxCStackScratchWords {
+		c.emit("%s %s[%d];", elemCType, buf, totalWords)
+		return buf, nil
+	}
+	c.emit("%s* %s = (%s*)calloc(%d, sizeof(%s));", elemCType, buf, elemCType, totalWords, elemCType)
+	c.emit("if (!%s) lam_trap(\"%s: out of memory\");", buf, caller)
+	if c.inConst || len(c.heapScopes) == 0 {
+		if len(c.heapScopes) == 0 {
+			c.heapScopes = [][]string{nil}
+		}
+		c.heapScopes[0] = append(c.heapScopes[0], buf)
+	} else {
+		idx := len(c.heapScopes) - 1
+		c.heapScopes[idx] = append(c.heapScopes[idx], buf)
+	}
+	return buf, nil
 }
 
 func (c *compiler) fresh(prefix string) string {
@@ -406,24 +464,32 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 	if stride == 0 {
 		return v, nil
 	}
-	if c.target == TargetMetal && n*stride > 64 {
-		return v, nil
+	totalWords := n * stride
+	if c.target == TargetMetal {
+		if totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords {
+			return v, nil
+		}
 	}
-	if c.target == TargetC && n*stride > 8192 {
-		return v, nil
-	}
-	buf := c.fresh("arr")
-	c.emit("float %s[%d];", buf, n*stride)
-	idx := c.fresh("mi")
-	c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, n, idx)
-	c.indent++
-	el, err := v.Arr.ElemAt(c, idx)
+	buf, err := c.allocLocalScratch("arr", "float", totalWords, "materializeArray")
 	if err != nil {
 		return SymVal{}, err
 	}
-	if err := c.writeToBuf(buf, fmt.Sprintf("(%s * %d)", idx, stride), el); err != nil {
+	idx := c.fresh("mi")
+	c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, n, idx)
+	c.indent++
+	c.pushHeapScope()
+	el, err := v.Arr.ElemAt(c, idx)
+	if err != nil {
+		c.popAndEmitHeapScope()
+		c.indent--
 		return SymVal{}, err
 	}
+	if err := c.writeToBuf(buf, fmt.Sprintf("(%s * %d)", idx, stride), el); err != nil {
+		c.popAndEmitHeapScope()
+		c.indent--
+		return SymVal{}, err
+	}
+	c.popAndEmitHeapScope()
 	c.indent--
 	c.emit("}")
 
@@ -778,6 +844,9 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 }
 
 func (c *compiler) evalExpr(e ast.Expr, env *symEnv) (SymVal, error) {
+	if c.nextID > maxCompiledSSATemps {
+		return SymVal{}, fmt.Errorf("compile: kernel exceeded SSA expansion budget (%d temporaries); split multi-stage large-array chains across a lam pipeline schedule", maxCompiledSSATemps)
+	}
 	switch e.Kind {
 	case ast.ExprInt:
 		return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmtI32Literal(int32(e.IntVal))}, nil
@@ -1240,22 +1309,19 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			if kV.Kind != KindInt {
 				return true, SymVal{}, fmt.Errorf("rotate: expected i32 offset, got %s", kV.Shape.String())
 			}
-			arrV, err := c.materializeArray(recv)
-			if err != nil {
-				return true, SymVal{}, err
-			}
-			src := arrV.Arr
+			kBound := c.letScalar(KindInt, kV.Expr)
+			src := recv.Arr
 			n := src.Len
 			rot := &SymArray{
 				Len:        n,
 				ElemShape:  src.ElemShape,
-				IsComputed: false,
+				IsComputed: src.IsComputed,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-					rIdx := fmt.Sprintf("euclid_mod((%s) + (%s), %d)", idxExpr, kV.Expr, n)
+					rIdx := fmt.Sprintf("euclid_mod((%s) + (%s), %d)", idxExpr, kBound.Expr, n)
 					return src.ElemAt(cc, rIdx)
 				},
 			}
-			return true, SymVal{Kind: KindArray, Shape: arrV.Shape, Arr: rot}, nil
+			return true, SymVal{Kind: KindArray, Shape: recv.Shape, Arr: rot}, nil
 
 		case "sliceFrom:dropLast:":
 			startV, dropEndV := args[0], args[1]
@@ -1264,19 +1330,15 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			if startV.Kind != KindInt || dropEndV.Kind != KindInt || err1 != nil || err2 != nil {
 				return true, SymVal{}, fmt.Errorf("sliceFrom:dropLast: bounds must be compile-time integer constants")
 			}
-			arrV, err := c.materializeArray(recv)
-			if err != nil {
-				return true, SymVal{}, err
-			}
-			src := arrV.Arr
-			newLen := src.Len - start - dropEnd
-			if start < 0 || dropEnd < 0 || newLen <= 0 {
+			src := recv.Arr
+			if start < 0 || dropEnd < 0 || start >= src.Len || dropEnd >= src.Len-start {
 				return true, SymVal{}, fmt.Errorf("sliceFrom:dropLast: invalid bounds start=%d drop=%d for len=%d", start, dropEnd, src.Len)
 			}
+			newLen := src.Len - start - dropEnd
 			sl := &SymArray{
 				Len:        newLen,
 				ElemShape:  src.ElemShape,
-				IsComputed: false,
+				IsComputed: src.IsComputed,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 					sIdx := fmt.Sprintf("((%s) + %d)", idxExpr, start)
 					return src.ElemAt(cc, sIdx)
@@ -1300,57 +1362,89 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			if err != nil {
 				return true, SymVal{}, err
 			}
+			src := recv.Arr
 			nxC, errX := strconv.Atoi(nxE)
 			nyC, errY := strconv.Atoi(nyE)
 			nzC, errZ := strconv.Atoi(nzE)
+			var nxSafe, nySafe, nzSafe string
 			if errX == nil && errY == nil && errZ == nil {
-				if nxC <= 0 || nyC <= 0 || nzC <= 0 || nxC*nyC*nzC != recv.Arr.Len {
-					return true, SymVal{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nxC, nyC, nzC, recv.Arr.Len)
+				if nxC <= 0 || nyC <= 0 || nzC <= 0 || nxC > src.Len || nyC > src.Len/nxC || nxC*nyC*nzC != src.Len {
+					return true, SymVal{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nxC, nyC, nzC, src.Len)
+				}
+				nxSafe, nySafe, nzSafe = nxE, nyE, nzE
+			} else {
+				nxV := c.letScalar(KindInt, nxE)
+				nyV := c.letScalar(KindInt, nyE)
+				nzV := c.letScalar(KindInt, nzE)
+				validV := c.letScalar(KindBool, fmt.Sprintf(
+					"(%s > 0 && %s > 0 && %s > 0 && %s <= %d && %s <= (%d / %s) && (%s * %s) <= (%d / %s) && (%s * %s * %s) == %d)",
+					nxV.Expr, nyV.Expr, nzV.Expr,
+					nxV.Expr, src.Len,
+					nyV.Expr, src.Len, nxV.Expr,
+					nxV.Expr, nyV.Expr, src.Len, nzV.Expr,
+					nxV.Expr, nyV.Expr, nzV.Expr, src.Len,
+				))
+				if c.target == TargetC {
+					c.emit("if (!%s) lam_trap(\"shift3d:by: invalid dims\");", validV.Expr)
+					nxSafe, nySafe, nzSafe = nxV.Expr, nyV.Expr, nzV.Expr
+				} else {
+					nxSafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : %d)", validV.Expr, nxV.Expr, src.Len)).Expr
+					nySafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nyV.Expr)).Expr
+					nzSafe = c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nzV.Expr)).Expr
 				}
 			}
-			arrV, err := c.materializeArray(recv)
-			if err != nil {
-				return true, SymVal{}, err
+			dxSafe, dySafe, dzSafe := dxE, dyE, dzE
+			if _, errD := strconv.Atoi(dxE); errD != nil {
+				dxSafe = c.letScalar(KindInt, dxE).Expr
 			}
-			src := arrV.Arr
+			if _, errD := strconv.Atoi(dyE); errD != nil {
+				dySafe = c.letScalar(KindInt, dyE).Expr
+			}
+			if _, errD := strconv.Atoi(dzE); errD != nil {
+				dzSafe = c.letScalar(KindInt, dzE).Expr
+			}
 			sh3 := &SymArray{
 				Len:        src.Len,
 				ElemShape:  src.ElemShape,
-				IsComputed: false,
+				IsComputed: src.IsComputed,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 					idxVar := cc.letScalar(KindInt, idxExpr)
-					izExpr := fmt.Sprintf("((%s) %% (%s))", idxVar.Expr, nzE)
-					iyExpr := fmt.Sprintf("(((%s) / (%s)) %% (%s))", idxVar.Expr, nzE, nyE)
-					ixExpr := fmt.Sprintf("((%s) / ((%s) * (%s)))", idxVar.Expr, nyE, nzE)
+					izExpr := fmt.Sprintf("((%s) %% (%s))", idxVar.Expr, nzSafe)
+					iyExpr := fmt.Sprintf("(((%s) / (%s)) %% (%s))", idxVar.Expr, nzSafe, nySafe)
+					ixExpr := fmt.Sprintf("((%s) / ((%s) * (%s)))", idxVar.Expr, nySafe, nzSafe)
 
 					szExpr := izExpr
-					if dzE != "0" {
-						szExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", izExpr, dzE, nzE)
+					if dzSafe != "0" {
+						szExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", izExpr, dzSafe, nzSafe)
 					}
 					syExpr := iyExpr
-					if dyE != "0" {
-						syExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", iyExpr, dyE, nyE)
+					if dySafe != "0" {
+						syExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", iyExpr, dySafe, nySafe)
 					}
 					sxExpr := ixExpr
-					if dxE != "0" {
-						sxExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", ixExpr, dxE, nxE)
+					if dxSafe != "0" {
+						sxExpr = fmt.Sprintf("euclid_mod(%s + (%s), %s)", ixExpr, dxSafe, nxSafe)
 					}
-					sIdx := cc.letScalar(KindInt, fmt.Sprintf("(((%s) * (%s) + (%s)) * (%s) + (%s))", sxExpr, nyE, syExpr, nzE, szExpr))
+					sIdx := cc.letScalar(KindInt, fmt.Sprintf("(((%s) * (%s) + (%s)) * (%s) + (%s))", sxExpr, nySafe, syExpr, nzSafe, szExpr))
 					return src.ElemAt(cc, sIdx.Expr)
 				},
 			}
-			return true, SymVal{Kind: KindArray, Shape: arrV.Shape, Arr: sh3}, nil
+			return true, SymVal{Kind: KindArray, Shape: recv.Shape, Arr: sh3}, nil
 
 		case "collect:":
 			q := args[0]
 			srcArr := recv.Arr
 			savedLines := c.lines
 			savedID := c.nextID
+			savedScratch := c.metalScratchWords
+			c.pushHeapScope()
 			probeEl, err := srcArr.ElemAt(c, "0")
 			if err != nil {
+				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
 				return true, SymVal{}, err
 			}
 			probeOut, err := c.execBlock(q, []SymVal{probeEl}, "collect:")
+			c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -1360,6 +1454,7 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			outElemShape := probeOut.Shape
 			c.lines = savedLines
 			c.nextID = savedID
+			c.metalScratchWords = savedScratch
 
 			mapped := &SymArray{
 				Len:        srcArr.Len,
@@ -1383,15 +1478,20 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			srcA, srcB := recv.Arr, bV.Arr
 			savedLines := c.lines
 			savedID := c.nextID
+			savedScratch := c.metalScratchWords
+			c.pushHeapScope()
 			pA, err := srcA.ElemAt(c, "0")
 			if err != nil {
+				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
 				return true, SymVal{}, err
 			}
 			pB, err := srcB.ElemAt(c, "0")
 			if err != nil {
+				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
 				return true, SymVal{}, err
 			}
 			probeOut, err := c.execBlock(q, []SymVal{pA, pB}, "with:collect:")
+			c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -1401,6 +1501,7 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			outElemShape := probeOut.Shape
 			c.lines = savedLines
 			c.nextID = savedID
+			c.metalScratchWords = savedScratch
 
 			zipped := &SymArray{
 				Len:        srcA.Len,
@@ -1441,32 +1542,38 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	savedLines := c.lines
 	c.lines = nil
 	c.indent++
+	c.pushHeapScope()
 	tVal, err := c.execBlock(tQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
+		c.popAndEmitHeapScope()
 		c.indent--
 		c.lines = savedLines
 		return SymVal{}, err
 	}
+	c.popAndEmitHeapScope()
 	tLines := c.lines
 
 	c.lines = nil
+	c.pushHeapScope()
 	fVal, err := c.execBlock(fQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
+		c.popAndEmitHeapScope()
 		c.indent--
 		c.lines = savedLines
 		return SymVal{}, err
 	}
+	c.popAndEmitHeapScope()
 	fLines := c.lines
 	c.indent--
 	c.lines = savedLines
 
 	var tAssigns, fAssigns []string
-	var mergeSym func(tv, fv SymVal) (SymVal, error)
-	mergeSym = func(tv, fv SymVal) (SymVal, error) {
+	var mergeSym func(tv, fv SymVal, allowPromote bool) (SymVal, error)
+	mergeSym = func(tv, fv SymVal, allowPromote bool) (SymVal, error) {
 		if tv.Kind == KindQuot || fv.Kind == KindQuot {
 			return SymVal{}, fmt.Errorf("ifTrue:ifFalse: block closure cannot cross branch boundary")
 		}
-		if (tv.Kind == KindFloat || tv.Kind == KindInt) && (fv.Kind == KindFloat || fv.Kind == KindInt) && tv.Kind != fv.Kind {
+		if allowPromote && (tv.Kind == KindFloat || tv.Kind == KindInt) && (fv.Kind == KindFloat || fv.Kind == KindInt) && tv.Kind != fv.Kind {
 			pv := c.fresh("phi")
 			c.emit("float %s;", pv)
 			tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, c.asF32Expr(tv)))
@@ -1487,12 +1594,16 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 			if stride == 0 {
 				return tv, nil
 			}
-			buf := c.fresh("phiarr")
-			c.emit("float %s[%d];", buf, tv.Arr.Len*stride)
+			buf, err := c.allocLocalScratch("phiarr", "float", tv.Arr.Len*stride, "ifTrue:ifFalse:")
+			if err != nil {
+				return SymVal{}, err
+			}
 			fill := func(v SymVal) ([]string, error) {
 				saved, savedIndent := c.lines, c.indent
 				c.lines, c.indent = nil, 0
+				c.pushHeapScope()
 				err := c.writeToBuf(buf, "0", v)
+				c.popAndEmitHeapScope()
 				lines := c.lines
 				c.lines, c.indent = saved, savedIndent
 				return lines, err
@@ -1509,11 +1620,11 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 			fAssigns = append(fAssigns, fl...)
 			return c.readFromBuf(buf, "0", tv.Shape), nil
 		case KindPair:
-			l, err := mergeSym(*tv.Left, *fv.Left)
+			l, err := mergeSym(*tv.Left, *fv.Left, false)
 			if err != nil {
 				return SymVal{}, err
 			}
-			r, err := mergeSym(*tv.Right, *fv.Right)
+			r, err := mergeSym(*tv.Right, *fv.Right, false)
 			if err != nil {
 				return SymVal{}, err
 			}
@@ -1521,7 +1632,7 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 		case KindShape:
 			fields := make([]SymVal, len(tv.Fields))
 			for i := range tv.Fields {
-				mf, err := mergeSym(tv.Fields[i], fv.Fields[i])
+				mf, err := mergeSym(tv.Fields[i], fv.Fields[i], false)
 				if err != nil {
 					return SymVal{}, err
 				}
@@ -1540,7 +1651,7 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 		}
 	}
 
-	out, err := mergeSym(tVal, fVal)
+	out, err := mergeSym(tVal, fVal, true)
 	if err != nil {
 		return SymVal{}, err
 	}
@@ -1571,35 +1682,51 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 		if stride == 0 {
 			return acc, nil
 		}
-		accBuf := c.fresh("accbuf")
-		c.emit("float %s[%d];", accBuf, stride)
+		accBuf, err := c.allocLocalScratch("accbuf", "float", stride, "inject:into:")
+		if err != nil {
+			return SymVal{}, err
+		}
 		if err := c.writeToBuf(accBuf, "0", acc); err != nil {
 			return SymVal{}, err
 		}
 		loopIdx := c.fresh("ri")
 		c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
 		c.indent++
+		c.pushHeapScope()
 		accSym := c.readFromBuf(accBuf, "0", acc.Shape)
 		el, err := arrV.Arr.ElemAt(c, loopIdx)
 		if err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
 			return SymVal{}, err
 		}
 		nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
 		if err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
 			return SymVal{}, err
 		}
 		if !nextVal.Shape.Equal(acc.Shape) {
+			c.popAndEmitHeapScope()
+			c.indent--
 			return SymVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 				acc.Shape.String(), nextVal.Shape.String())
 		}
-		nextBuf := c.fresh("accnext")
-		c.emit("float %s[%d];", nextBuf, stride)
+		nextBuf, err := c.allocLocalScratch("accnext", "float", stride, "inject:into:")
+		if err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
+			return SymVal{}, err
+		}
 		if err := c.writeToBuf(nextBuf, "0", nextVal); err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
 			return SymVal{}, err
 		}
 		cpIdx := c.fresh("ci")
 		c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s]; }",
 			cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, nextBuf, cpIdx)
+		c.popAndEmitHeapScope()
 		c.indent--
 		c.emit("}")
 		return c.readFromBuf(accBuf, "0", acc.Shape), nil
@@ -1621,15 +1748,22 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 	loopIdx := c.fresh("ri")
 	c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
 	c.indent++
+	c.pushHeapScope()
 	el, err := arrV.Arr.ElemAt(c, loopIdx)
 	if err != nil {
+		c.popAndEmitHeapScope()
+		c.indent--
 		return SymVal{}, err
 	}
 	nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
 	if err != nil {
+		c.popAndEmitHeapScope()
+		c.indent--
 		return SymVal{}, err
 	}
 	if !nextVal.Shape.Equal(acc.Shape) {
+		c.popAndEmitHeapScope()
+		c.indent--
 		return SymVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 			acc.Shape.String(), nextVal.Shape.String())
 	}
@@ -1644,6 +1778,7 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 	for i, av := range accVars {
 		c.emit("%s = %s;", av, nextTemps[i])
 	}
+	c.popAndEmitHeapScope()
 	c.indent--
 	c.emit("}")
 	return accSym, nil
@@ -1666,16 +1801,20 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 		}
 		return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), Arr: scanArr}, nil
 	}
-	outBuf := c.fresh("scanout")
-	c.emit("float %s[%d];", outBuf, n*stride)
+	outBuf, err := c.allocLocalScratch("scanout", "float", n*stride, "scan:into:")
+	if err != nil {
+		return SymVal{}, err
+	}
 	viaBuf := shapeHasArray(accShape)
 	var accBuf string
 	var accVars []string
 	var accKinds []Kind
 	var accSym SymVal
 	if viaBuf {
-		accBuf = c.fresh("scanacc")
-		c.emit("float %s[%d];", accBuf, stride)
+		accBuf, err = c.allocLocalScratch("scanacc", "float", stride, "scan:into:")
+		if err != nil {
+			return SymVal{}, err
+		}
 		if err := c.writeToBuf(accBuf, "0", acc); err != nil {
 			return SymVal{}, err
 		}
@@ -1697,23 +1836,32 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 	loopIdx := c.fresh("si")
 	c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, n, loopIdx)
 	c.indent++
+	c.pushHeapScope()
 	if viaBuf {
 		accSym = c.readFromBuf(accBuf, "0", accShape)
 	}
 	el, err := arrV.Arr.ElemAt(c, loopIdx)
 	if err != nil {
+		c.popAndEmitHeapScope()
+		c.indent--
 		return SymVal{}, err
 	}
 	nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "scan:into:")
 	if err != nil {
+		c.popAndEmitHeapScope()
+		c.indent--
 		return SymVal{}, err
 	}
 	if !nextVal.Shape.Equal(accShape) {
+		c.popAndEmitHeapScope()
+		c.indent--
 		return SymVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
 			accShape.String(), nextVal.Shape.String())
 	}
 	if viaBuf {
 		if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), nextVal); err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
 			return SymVal{}, err
 		}
 		cpIdx := c.fresh("ci")
@@ -1732,9 +1880,12 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 			c.emit("%s = %s;", av, nextTemps[i])
 		}
 		if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), accSym); err != nil {
+			c.popAndEmitHeapScope()
+			c.indent--
 			return SymVal{}, err
 		}
 	}
+	c.popAndEmitHeapScope()
 	c.indent--
 	c.emit("}")
 
@@ -1952,6 +2103,7 @@ func compileBodyInternal(
 			elemStride := FlatCount(res.Arr.ElemShape)
 			comp.emit("for (int gid = 0; gid < %d; gid++) {", gridThreads)
 			comp.indent++
+			comp.pushHeapScope()
 			el, err := res.Arr.ElemAt(comp, "gid")
 			if err != nil {
 				return nil, err
@@ -1961,6 +2113,7 @@ func compileBodyInternal(
 					return nil, err
 				}
 			}
+			comp.popAndEmitHeapScope()
 			comp.indent--
 			comp.emit("}")
 		} else {
@@ -1973,6 +2126,11 @@ func compileBodyInternal(
 		}
 		for _, line := range comp.lines {
 			sb.WriteString(line + "\n")
+		}
+		if len(comp.heapScopes) > 0 {
+			for i := len(comp.heapScopes[0]) - 1; i >= 0; i-- {
+				sb.WriteString("    free(" + comp.heapScopes[0][i] + ");\n")
+			}
 		}
 		sb.WriteString("}\n")
 	}

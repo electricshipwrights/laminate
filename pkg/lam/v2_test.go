@@ -907,3 +907,345 @@ kernel bigDivB: f32[N] xs -> f32[N] [ xs collect: [ :x | 1.0 / x ] ]
 		}
 	}
 }
+
+func TestPR2ThirdReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	backendMode := "vm"
+	if _, err := exec.LookPath("clang"); err == nil {
+		backendMode = "both"
+	}
+
+	// 1. Valid non-recursive composite delegation (`Segment >> add:` -> `Vec2 >> add:` and two `+` shapes) loads without false DAG cycles.
+	cNoCycle, err := ast.ParseCorpus(`
+shape Vec2 { f32 x. f32 y }
+shape Complex2 { f32 re. f32 im }
+shape Segment { Vec2 a. Vec2 b }
+
+Vec2 >> add: o [ Vec2 x: o x + self x y: o y + self y ]
+Segment >> add: o [ Segment a: (o a add: self a) b: (o b add: self b) ]
+
+Vec2 >> + o [ Vec2 x: o x + self x y: o y + self y ]
+Complex2 >> + o [ Complex2 re: o re + self re im: o im + self im ]
+
+kernel segSum: Segment s1 with: Segment s2 -> f32 [
+    | s |
+    s := s1 add: s2.
+    (s a + s b) x
+]
+`)
+	if err != nil {
+		t.Fatalf("Finding #1 unexpected false DAG cycle: %v", err)
+	}
+	probsSeg := []LamProblem{{
+		ID: "segSum:with:",
+		Tests: []LamTestCase{{
+			In: []any{
+				map[string]any{"a": map[string]any{"x": 1.0, "y": 2.0}, "b": map[string]any{"x": 3.0, "y": 4.0}},
+				map[string]any{"a": map[string]any{"x": 5.0, "y": 6.0}, "b": map[string]any{"x": 7.0, "y": 8.0}},
+			},
+			Out: 16.0,
+		}},
+	}}
+	if _, err := VerifyLamCorpus(cNoCycle, probsSeg, false, backendMode); err != nil {
+		t.Fatalf("Finding #1 segSum:with: parity failed: %v", err)
+	}
+
+	// 2. `lam grad` lifts outer data captured by a block that is itself captured by an inner SOAC block (`Array >> mapWith:`).
+	srcNestedBlk := `
+module NestedBlkAD
+
+Array >> mapWith: f [
+    self collect: [ :x | f value: x ]
+]
+
+kernel scaleMap: f32[N] xs by: f32 k -> f32 [
+    (xs mapWith: [ :x | x * k ]) inject: 0.0 into: [ :s :v | s + v ]
+]
+`
+	cNestedBlk, err := ast.ParseCorpus(srcNestedBlk)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cNestedBlk): %v", err)
+	}
+	grNestedBlk, err := DifferentiateTarget(cNestedBlk, "kernel.scaleMap:by:", GradOptions{})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(scaleMap:by:): %v", err)
+	}
+	cNestedAug, err := ast.ParseCorpus(srcNestedBlk + "\n" + grNestedBlk.FormatDecls(false))
+	if err != nil {
+		t.Fatalf("ParseCorpus(cNestedAug): %v", err)
+	}
+	probsNestedBlk := []LamProblem{{
+		ID: "scaleMap:by:vjp:",
+		Tests: []LamTestCase{{
+			In:  []any{[]any{2.0, 3.0, 5.0}, 4.0, 1.0},
+			Out: map[string]any{"dXs": []any{4.0, 4.0, 4.0}, "dK": 10.0},
+		}},
+	}}
+	if _, err := VerifyLamCorpus(cNestedAug, probsNestedBlk, false, backendMode); err != nil {
+		t.Fatalf("Finding #2 nested captured block VJP failed: %v", err)
+	}
+
+	// 3. `buildAddCotExpr` on shapes mixing float slots with composite non-float slots (`{ i32. i32 }`, `i32[2]`).
+	srcCell := `
+module CellAD
+
+shape Cell {
+    f32 v.
+    { i32. i32 } idx.
+    i32[2] tags
+}
+
+kernel useCellTwice: Cell c -> f32 [
+    (c v * 2.0) + (c v * 3.0)
+]
+`
+	cCell, err := ast.ParseCorpus(srcCell)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cCell): %v", err)
+	}
+	grCell, err := DifferentiateTarget(cCell, "kernel.useCellTwice:", GradOptions{})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(useCellTwice:): %v", err)
+	}
+	cCellAug, err := ast.ParseCorpus(srcCell + "\n" + grCell.FormatDecls(false))
+	if err != nil {
+		t.Fatalf("ParseCorpus(cCellAug): %v", err)
+	}
+	probsCell := []LamProblem{{
+		ID: "useCellTwice:vjp:",
+		Tests: []LamTestCase{{
+			In: []any{
+				map[string]any{
+					"v":    4.0,
+					"idx":  map[string]any{"tuple": []any{map[string]any{"int": 1.0}, map[string]any{"int": 2.0}}},
+					"tags": []any{map[string]any{"int": 7.0}, map[string]any{"int": 8.0}},
+				},
+				1.0,
+			},
+			Out: map[string]any{
+				"dC": map[string]any{
+					"v":    5.0,
+					"idx":  map[string]any{"tuple": []any{map[string]any{"int": 0.0}, map[string]any{"int": 0.0}}},
+					"tags": []any{map[string]any{"int": 0.0}, map[string]any{"int": 0.0}},
+				},
+			},
+		}},
+	}}
+	if _, err := VerifyLamCorpus(cCellAug, probsCell, false, backendMode); err != nil {
+		t.Fatalf("Finding #3 mixed float + composite non-float shape cotangent sum failed: %v", err)
+	}
+
+	// 4. Runtime `shift3d:by:` `dims` mismatch or 0 dimension fails cleanly on compiled C just like the VM.
+	cDynShift, err := ast.ParseCorpus(`
+kernel dynShift: f32[N] grid dims: { i32. i32. i32 } dims -> f32[N] [
+    grid shift3d: dims by: { 1. 0. 0 }
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cDynShift): %v", err)
+	}
+	grid8 := make([]Value, 8)
+	for i := range grid8 {
+		grid8[i] = FloatVal(float32(i + 1))
+	}
+	gridVal, _ := ArrayVal(grid8)
+	badDims1, _ := PairVal(IntVal(8), mustPair(IntVal(8), IntVal(8)))
+	badDims0, _ := PairVal(IntVal(0), mustPair(IntVal(2), IntVal(4)))
+	for _, bd := range []Value{badDims1, badDims0} {
+		if _, err := NewVM(cDynShift).EvalKernel(cDynShift.KernelMap()["dynShift:dims:"], []Value{gridVal, bd}); err == nil {
+			t.Fatalf("Finding #4 expected VM error on invalid runtime shift3d dims")
+		}
+		if backendMode == "both" {
+			if _, err := EvalCompiledCKernel(cDynShift, cDynShift.KernelMap()["dynShift:dims:"], []Value{gridVal, bd}, gridVal.Shape); err == nil {
+				t.Fatalf("Finding #4 expected compiled C error on invalid runtime shift3d dims")
+			}
+		}
+	}
+
+	// 5. Huge `sliceFrom:dropLast:` bounds (`1073741824 + 1073741824`) return clean error instead of Go panic.
+	cHugeSlice, err := ast.ParseCorpus(`
+kernel hugeSlice: f32[N] xs s: i32 s d: i32 d -> i32 [
+    (xs sliceFrom: s dropLast: d) length
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cHugeSlice): %v", err)
+	}
+	_, err = NewVM(cHugeSlice).EvalKernel(cHugeSlice.KernelMap()["hugeSlice:s:d:"], []Value{gridVal, IntVal(1073741824), IntVal(1073741824)})
+	if err == nil || !strings.Contains(err.Error(), "invalid bounds") {
+		t.Fatalf("Finding #5 expected clean invalid bounds error without panic, got %v", err)
+	}
+
+	// 6 & 7. Large `scan:into:` uses heap on C / clear cap error on Metal, and 16-stage array chain avoids exponential blowup.
+	cBigScan, err := ast.ParseCorpus(`
+kernel bigScan: f32[N] xs -> f32[N] [
+    xs scan: 0.0 into: [ :a :x | a + x ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cBigScan): %v", err)
+	}
+	in4M, out4M, err := SpecializeKernelDims(cBigScan, cBigScan.KernelMap()["bigScan:"], "N=4000000")
+	if err != nil {
+		t.Fatalf("SpecializeKernelDims(4000000): %v", err)
+	}
+	ckScan, err := CompileKernel(cBigScan, cBigScan.KernelMap()["bigScan:"], in4M, out4M, TargetC)
+	if err != nil || !strings.Contains(ckScan.Source, "calloc(") {
+		t.Fatalf("Finding #6 expected TargetC to heap-allocate 4M scan buffer via calloc, err=%v", err)
+	}
+	if _, err := CompileKernel(cBigScan, cBigScan.KernelMap()["bigScan:"], in4M, out4M, TargetMetal); err == nil || !strings.Contains(err.Error(), "exceeds Metal per-thread memory limit") {
+		t.Fatalf("Finding #6 expected TargetMetal to reject 4M local scan buffer cleanly, got %v", err)
+	}
+
+	var chainLines []string
+	chainLines = append(chainLines, "kernel chain16: f32[N] x0 -> f32[N] [")
+	chainLines = append(chainLines, "    | x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 x16 |")
+	for i := 1; i <= 16; i++ {
+		prev := "x" + itoaTest(i-1)
+		cur := "x" + itoaTest(i)
+		chainLines = append(chainLines, "    "+cur+" := "+prev+" with: ("+prev+" rotate: 1) collect: [ :a :b | a + b ].")
+	}
+	chainLines = append(chainLines, "    x16")
+	chainLines = append(chainLines, "]")
+	cChain16, err := ast.ParseCorpus(strings.Join(chainLines, "\n"))
+	if err != nil {
+		t.Fatalf("ParseCorpus(cChain16): %v", err)
+	}
+	in1k, out1k, _ := SpecializeKernelDims(cChain16, cChain16.KernelMap()["chain16:"], "N=1024")
+	for _, tgt := range []Target{TargetC, TargetMetal} {
+		ck, err := CompileKernel(cChain16, cChain16.KernelMap()["chain16:"], in1k, out1k, tgt)
+		if err != nil {
+			t.Fatalf("Finding #7 CompileKernel(%v, N=1024) failed on 16-stage chain: %v", tgt, err)
+		}
+		if strings.Count(ck.Source, "\n") > 500 {
+			t.Fatalf("Finding #7 expected linear O(16) code size, got %d lines", strings.Count(ck.Source, "\n"))
+		}
+	}
+	in16k, out16k, _ := SpecializeKernelDims(cChain16, cChain16.KernelMap()["chain16:"], "N=16384")
+	ck16k, err := CompileKernel(cChain16, cChain16.KernelMap()["chain16:"], in16k, out16k, TargetC)
+	if err != nil || strings.Count(ck16k.Source, "\n") > 500 {
+		t.Fatalf("Finding #7 TargetC N=16384 16-stage chain failed or blew up: err=%v", err)
+	}
+
+	// 8. `lam grad -write` succeeds when regenerating stale AD declarations after changing a shape's slots.
+	tmpDir := t.TempDir()
+	staleFile := filepath.Join(tmpDir, "foo_mod.lam")
+	v1Src := `module FooMod
+
+shape Foo { f32 x. f32 y }
+
+Foo >> normSq [ self x * self x + (self y * self y) ]
+`
+	if err := os.WriteFile(staleFile, []byte(v1Src), 0644); err != nil {
+		t.Fatalf("WriteFile(v1Src): %v", err)
+	}
+	cV1, err := ast.LoadCorpusFileForGrad(staleFile, "Foo.normSq", "")
+	if err != nil {
+		t.Fatalf("LoadCorpusFileForGrad(v1): %v", err)
+	}
+	fooSh1, err := ParseShapeSpecWithCorpus(cV1, "Foo")
+	if err != nil {
+		t.Fatalf("ParseShapeSpecWithCorpus(Foo v1): %v", err)
+	}
+	resV1, err := DifferentiateTarget(cV1, "Foo.normSq", GradOptions{InShapes: []Shape{fooSh1}, Split: true})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(v1): %v", err)
+	}
+	if _, err := WriteGradToFile(staleFile, resV1, true); err != nil {
+		t.Fatalf("WriteGradToFile(v1): %v", err)
+	}
+	// Now mutate `shape Foo` to add a 3rd slot `f32 z` while leaving the old 2-slot VJP/Fwd/Bwd declarations in `staleFile`!
+	curBytes, _ := os.ReadFile(staleFile)
+	mutSrc := strings.Replace(string(curBytes), "shape Foo { f32 x. f32 y }", "shape Foo { f32 x. f32 y. f32 z }", 1)
+	if err := os.WriteFile(staleFile, []byte(mutSrc), 0644); err != nil {
+		t.Fatalf("WriteFile(mutSrc): %v", err)
+	}
+	cV2, err := ast.LoadCorpusFileForGrad(staleFile, "Foo.normSq", "")
+	if err != nil {
+		t.Fatalf("Finding #8 LoadCorpusFileForGrad failed on stale VJP: %v", err)
+	}
+	fooSh2, err := ParseShapeSpecWithCorpus(cV2, "Foo")
+	if err != nil {
+		t.Fatalf("ParseShapeSpecWithCorpus(Foo v2): %v", err)
+	}
+	resV2, err := DifferentiateTarget(cV2, "Foo.normSq", GradOptions{InShapes: []Shape{fooSh2}, Split: true})
+	if err != nil {
+		t.Fatalf("Finding #8 DifferentiateTarget(v2) failed: %v", err)
+	}
+	if _, err := WriteGradToFile(staleFile, resV2, true); err != nil {
+		t.Fatalf("Finding #8 WriteGradToFile(v2) failed to overwrite stale VJP: %v", err)
+	}
+	if _, err := ast.LoadCorpusFile(staleFile); err != nil {
+		t.Fatalf("Finding #8 regenerated file failed LoadCorpusFile: %v", err)
+	}
+
+	// 9. `lam grad -name rot:by:vjp:` mangles multi-keyword custom names into valid shape stems.
+	srcRot := `
+module RotCustom
+
+kernel rotateX: f32 x by: f32 k -> f32 [ x * k ]
+`
+	cRot, err := ast.ParseCorpus(srcRot)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cRot): %v", err)
+	}
+	grRot, err := DifferentiateTarget(cRot, "kernel.rotateX:by:", GradOptions{CustomName: "rot:by:vjp:", Split: true})
+	if err != nil {
+		t.Fatalf("Finding #9 DifferentiateTarget(-name rot:by:vjp:): %v", err)
+	}
+	if strings.Contains(grRot.GradShapeDecl.Name, ":") {
+		t.Fatalf("Finding #9 illegal colon in GradShapeDecl name %q", grRot.GradShapeDecl.Name)
+	}
+	if _, err := ast.ParseCorpus(srcRot + "\n" + grRot.FormatDecls(true)); err != nil {
+		t.Fatalf("Finding #9 ParseCorpus with -name rot:by:vjp: failed: %v\n%s", err, grRot.FormatDecls(true))
+	}
+
+	// 10. `ifTrue:ifFalse:` rejects mixed Int/Float leaves inside tuples on compiled backends just like the VM.
+	cMixTupleBr, err := ast.ParseCorpus(`
+kernel badTupleBranch: bool c -> { f32. f32 } [
+    c ifTrue: [ { 1. 2.0 } ] ifFalse: [ { 1.0. 2.0 } ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cMixTupleBr): %v", err)
+	}
+	if _, err := NewVM(cMixTupleBr).EvalKernel(cMixTupleBr.KernelMap()["badTupleBranch:"], []Value{BoolVal(true)}); err == nil {
+		t.Fatalf("Finding #10 expected VM to reject { i32. f32 } vs { f32. f32 } branch")
+	}
+	if _, err := CompileKernel(cMixTupleBr, cMixTupleBr.KernelMap()["badTupleBranch:"], []Shape{ScalarShape(KindBool)}, PairShape(ScalarShape(KindFloat), ScalarShape(KindFloat)), TargetC); err == nil {
+		t.Fatalf("Finding #10 expected CompileKernel(TargetC) to reject { i32. f32 } vs { f32. f32 } branch")
+	}
+
+	// 11. `"out": []` W_dyn-only placeholder fixtures pass `VerifyLamCorpus` without comparing against dummy 0.0.
+	cProbeOut, err := ast.ParseCorpus(`
+kernel arrProbe: f32[N] xs -> f32[N] [ xs collect: [ :x | x + 5.0 ] ]
+kernel scalProbe: f32 x -> f32 [ x + 5.0 ]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cProbeOut): %v", err)
+	}
+	probsProbeOut := []LamProblem{
+		{ID: "arrProbe:", Tests: []LamTestCase{{In: []any{[]any{1.0, 2.0}}, Out: []any{}}}},
+		{ID: "scalProbe:", Tests: []LamTestCase{{In: []any{3.0}, Out: []any{}}}},
+	}
+	if _, err := VerifyLamCorpus(cProbeOut, probsProbeOut, false, backendMode); err != nil {
+		t.Fatalf("Finding #11 expected placeholder out:[] fixtures to pass VerifyLamCorpus, got %v", err)
+	}
+}
+
+func mustPair(a, b Value) Value {
+	p, _ := PairVal(a, b)
+	return p
+}
+
+func itoaTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits []byte
+	for n > 0 {
+		digits = append([]byte{byte('0' + n%10)}, digits...)
+		n /= 10
+	}
+	return string(digits)
+}

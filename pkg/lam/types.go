@@ -664,6 +664,17 @@ func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, ra
 	return inVals, inShapes, wantOut, outShape, nil
 }
 
+// IsPlaceholderOutJSON reports whether a problems.json `out` field is omitted (`nil`) or the `[]` W_dyn-only placeholder.
+func IsPlaceholderOutJSON(rawOut any) bool {
+	if rawOut == nil {
+		return true
+	}
+	if rawSlice, isSlice := rawOut.([]any); isSlice && len(rawSlice) == 0 {
+		return true
+	}
+	return false
+}
+
 // ParseJSONValueAs decodes `raw` JSON into a Value matching `target` Shape.
 func ParseJSONValueAs(raw any, target Shape) (Value, error) {
 	switch target.Kind {

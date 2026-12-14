@@ -310,7 +310,7 @@ func cmdGrad(args []string) error {
 	}
 
 	lam.InitLamPrimitives()
-	c, err := ast.LoadCorpusFileWithRoots(*corpusPath, *target)
+	c, err := ast.LoadCorpusFileForGrad(*corpusPath, *target, *outName)
 	if err != nil {
 		return err
 	}

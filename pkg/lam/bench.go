@@ -395,7 +395,8 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				}
 			}
 
-			if runVM && !ValuesApproxEqual(vmVal, wantVal, 1.5e-4, 1.5e-4) {
+			hasExpectedOut := !IsPlaceholderOutJSON(tc.Out)
+			if hasExpectedOut && runVM && !ValuesApproxEqual(vmVal, wantVal, 1.5e-4, 1.5e-4) {
 				res.Error = fmt.Sprintf("test #%d (vm): expected %s, got %s",
 					tIdx+1, wantVal.String(), vmVal.String())
 				if firstErr == nil {
@@ -403,7 +404,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				}
 				break
 			}
-			if runC && !ValuesApproxEqual(cVal, wantVal, 1.5e-4, 1.5e-4) {
+			if hasExpectedOut && runC && !ValuesApproxEqual(cVal, wantVal, 1.5e-4, 1.5e-4) {
 				res.Error = fmt.Sprintf("test #%d (c): expected %s, got %s",
 					tIdx+1, wantVal.String(), cVal.String())
 				if firstErr == nil {
@@ -411,7 +412,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				}
 				break
 			}
-			if runMetal && !ValuesApproxEqual(metalVal, wantVal, 1.5e-4, 1.5e-4) {
+			if hasExpectedOut && runMetal && !ValuesApproxEqual(metalVal, wantVal, 1.5e-4, 1.5e-4) {
 				res.Error = fmt.Sprintf("test #%d (metal): expected %s, got %s",
 					tIdx+1, wantVal.String(), metalVal.String())
 				if firstErr == nil {

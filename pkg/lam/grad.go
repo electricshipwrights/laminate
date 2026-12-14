@@ -302,8 +302,39 @@ func buildZeroExpr(g *astGen, s Shape, dimWitness map[string]ast.Expr) (ast.Expr
 	return astZeroCot(), nil
 }
 
+func buildNonFloatCotZeroExpr(g *astGen, s Shape, witness ast.Expr) ast.Expr {
+	switch s.Kind {
+	case KindInt:
+		return astInt(0)
+	case KindBool:
+		return astBool(false)
+	case KindZeroCot:
+		return astZeroCot()
+	case KindPair:
+		va := g.bind("zpa", witness)
+		al, ar := g.unpackPair(va)
+		return astTuple2(buildNonFloatCotZeroExpr(g, *s.Left, al), buildNonFloatCotZeroExpr(g, *s.Right, ar))
+	case KindShape:
+		va := g.bind("zsa", witness)
+		fields := make([]ast.Expr, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fields[i] = buildNonFloatCotZeroExpr(g, sl, astUnary(va, s.SlotNames[i]))
+		}
+		return astShapeCtor(s, fields)
+	case KindArray:
+		px := g.freshParam("zx")
+		subG := &astGen{nextID: g.nextID}
+		elZero := buildNonFloatCotZeroExpr(subG, *s.Elem, astIdent(px))
+		g.nextID = subG.nextID
+		return astKw(witness, []string{"collect:"}, []ast.Expr{
+			astBlock([]string{px}, subG.finish(elZero)),
+		})
+	}
+	return astZeroCot()
+}
+
 // buildAddCotExpr synthesizes leafwise cotangent addition `a + b` for cotangent shape `s`
-// (preserving `0`/`false`/`ZeroCot` on non-float leaves of mixed shapes like `PegasusBracket`).
+// (preserving typed zero values on non-float leaves of mixed shapes like `PegasusBracket` or `Cell`).
 func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 	if !shapeHasFloat(s) || s.Kind == KindZeroCot {
 		return astZeroCot()
@@ -316,6 +347,14 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 		vb := g.bind("pb", b)
 		al, ar := g.unpackPair(va)
 		bl, br := g.unpackPair(vb)
+		if !shapeHasFloat(*s.Left) {
+			sumR := buildAddCotExpr(g, *s.Right, ar, br)
+			return astTuple2(buildNonFloatCotZeroExpr(g, *s.Left, al), sumR)
+		}
+		if !shapeHasFloat(*s.Right) {
+			sumL := buildAddCotExpr(g, *s.Left, al, bl)
+			return astTuple2(sumL, buildNonFloatCotZeroExpr(g, *s.Right, ar))
+		}
 		sumL := buildAddCotExpr(g, *s.Left, al, bl)
 		sumR := buildAddCotExpr(g, *s.Right, ar, br)
 		return astTuple2(sumL, sumR)
@@ -326,14 +365,7 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 		for i, sl := range s.SlotShapes {
 			sn := s.SlotNames[i]
 			if !shapeHasFloat(sl) {
-				switch sl.Kind {
-				case KindInt:
-					fields[i] = astInt(0)
-				case KindBool:
-					fields[i] = astBool(false)
-				default:
-					fields[i] = astZeroCot()
-				}
+				fields[i] = buildNonFloatCotZeroExpr(g, sl, astUnary(va, sn))
 				continue
 			}
 			fields[i] = buildAddCotExpr(g, sl, astUnary(va, sn), astUnary(vb, sn))
@@ -682,67 +714,50 @@ func (l *anfLowerer) lowerClosureToSubFunc(parentFn *anfFunc, q anfEnvVal, extra
 		subEnv[pName] = anfEnvVal{varName: vn, shape: sh}
 	}
 
+	// Recursively collect all non-closure parent ANF variables referenced directly or via nested captured blocks:
+	parentVarShapes := map[string]Shape{}
 	var capParentVars []string
-	// Deterministic order of captured variables:
-	var capKeys []string
-	for k := range q.quotCapt {
-		capKeys = append(capKeys, k)
-	}
-	// Sort capKeys for deterministic generated code!
-	for i := 0; i < len(capKeys); i++ {
-		for j := i + 1; j < len(capKeys); j++ {
-			if capKeys[j] < capKeys[i] {
-				capKeys[i], capKeys[j] = capKeys[j], capKeys[i]
-			}
+	addParentVar := func(vn string, sh Shape) {
+		if vn == "" {
+			return
+		}
+		if _, exists := parentVarShapes[vn]; !exists {
+			parentVarShapes[vn] = sh
+			capParentVars = append(capParentVars, vn)
 		}
 	}
+	collectQuotParentDataVars(q, addParentVar)
 
-	var subSelf anfEnvVal
-	subHasSelf := q.quotHasSelf
-	if q.quotHasSelf && q.quotSelf != nil {
-		if q.quotSelf.isQuot {
-			subSelf = *q.quotSelf
-		} else if bodyUsesSelf(q.quotBody) {
-			l.nextVar++
-			vn := fmt.Sprintf("cap_self_%d", l.nextVar)
-			sh := q.quotSelf.shape
-			subFn.Params = append(subFn.Params, anfParam{Name: vn, Shape: sh, Active: shapeHasFloat(sh)})
-			subFn.VarShapes[vn] = sh
-			var cInt *int
-			if ci, ok := parentFn.ConstInts[q.quotSelf.varName]; ok {
-				v := ci
-				cInt = &v
-				subFn.ConstInts[vn] = v
-			}
-			subSelf = anfEnvVal{varName: vn, shape: sh, constInt: cInt}
-			capParentVars = append(capParentVars, q.quotSelf.varName)
-		} else {
-			subHasSelf = false
-		}
-	}
-
-	for _, k := range capKeys {
-		cv := q.quotCapt[k]
-		if cv.isQuot {
-			subEnv[k] = cv
-			continue
-		}
+	pVarToSub := map[string]anfEnvVal{}
+	for idx, pvn := range capParentVars {
 		l.nextVar++
-		vn := fmt.Sprintf("cap_%s_%d", k, l.nextVar)
-		sh := cv.shape
+		vn := fmt.Sprintf("cap_%d_%d", idx, l.nextVar)
+		sh := parentVarShapes[pvn]
 		subFn.Params = append(subFn.Params, anfParam{Name: vn, Shape: sh, Active: shapeHasFloat(sh)})
 		subFn.VarShapes[vn] = sh
 		var cInt *int
-		if ci, ok := parentFn.ConstInts[cv.varName]; ok {
+		if ci, ok := parentFn.ConstInts[pvn]; ok {
 			v := ci
 			cInt = &v
 			subFn.ConstInts[vn] = v
 		}
-		subEnv[k] = anfEnvVal{varName: vn, shape: sh, constInt: cInt}
-		capParentVars = append(capParentVars, cv.varName)
+		pVarToSub[pvn] = anfEnvVal{varName: vn, shape: sh, constInt: cInt}
 	}
 
-	res, err := l.lowerBody(subFn, q.quotBody, subEnv, subHasSelf, subSelf)
+	remappedQ := remapQuotDataVars(q, pVarToSub)
+	for k, cv := range remappedQ.quotCapt {
+		subEnv[k] = cv
+	}
+	var subSelf anfEnvVal
+	subHasSelf := false
+	if remappedQ.quotHasSelf && remappedQ.quotSelf != nil {
+		if remappedQ.quotSelf.isQuot || bodyUsesSelf(remappedQ.quotBody) {
+			subHasSelf = true
+			subSelf = *remappedQ.quotSelf
+		}
+	}
+
+	res, err := l.lowerBody(subFn, remappedQ.quotBody, subEnv, subHasSelf, subSelf)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -752,6 +767,62 @@ func (l *anfLowerer) lowerClosureToSubFunc(parentFn *anfFunc, q anfEnvVal, extra
 	subFn.Result = res.varName
 	subFn.OutShape = res.shape
 	return subFn, capParentVars, nil
+}
+
+func collectQuotParentDataVars(q anfEnvVal, addFn func(vn string, sh Shape)) {
+	if q.quotHasSelf && q.quotSelf != nil {
+		if q.quotSelf.isQuot {
+			collectQuotParentDataVars(*q.quotSelf, addFn)
+		} else if bodyUsesSelf(q.quotBody) {
+			addFn(q.quotSelf.varName, q.quotSelf.shape)
+		}
+	}
+	var keys []string
+	for k := range q.quotCapt {
+		keys = append(keys, k)
+	}
+	for i := 0; i < len(keys); i++ {
+		for j := i + 1; j < len(keys); j++ {
+			if keys[j] < keys[i] {
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+	}
+	for _, k := range keys {
+		cv := q.quotCapt[k]
+		if cv.isQuot {
+			collectQuotParentDataVars(cv, addFn)
+		} else {
+			addFn(cv.varName, cv.shape)
+		}
+	}
+}
+
+func remapQuotDataVars(q anfEnvVal, pVarToSub map[string]anfEnvVal) anfEnvVal {
+	if !q.isQuot {
+		if ev, ok := pVarToSub[q.varName]; ok {
+			return ev
+		}
+		return q
+	}
+	out := q
+	if q.quotHasSelf && q.quotSelf != nil {
+		if q.quotSelf.isQuot {
+			rs := remapQuotDataVars(*q.quotSelf, pVarToSub)
+			out.quotSelf = &rs
+		} else if ev, ok := pVarToSub[q.quotSelf.varName]; ok {
+			evCopy := ev
+			out.quotSelf = &evCopy
+		}
+	}
+	if len(q.quotCapt) > 0 {
+		nc := make(map[string]anfEnvVal, len(q.quotCapt))
+		for k, cv := range q.quotCapt {
+			nc[k] = remapQuotDataVars(cv, pVarToSub)
+		}
+		out.quotCapt = nc
+	}
+	return out
 }
 
 func bodyUsesSelf(b ast.Body) bool {
@@ -1236,35 +1307,16 @@ func (l *anfLowerer) lowerBranchArms(parentFn *anfFunc, tQ, fQ anfEnvVal) (*anfF
 	parentVarSet := map[string]Shape{}
 	var orderedParentVars []string
 	addParent := func(vn string, sh Shape) {
+		if vn == "" {
+			return
+		}
 		if _, ok := parentVarSet[vn]; !ok {
 			parentVarSet[vn] = sh
 			orderedParentVars = append(orderedParentVars, vn)
 		}
 	}
-	collectFromQ := func(q anfEnvVal) {
-		if q.quotHasSelf && q.quotSelf != nil && !q.quotSelf.isQuot && bodyUsesSelf(q.quotBody) {
-			addParent(q.quotSelf.varName, q.quotSelf.shape)
-		}
-		var keys []string
-		for k := range q.quotCapt {
-			keys = append(keys, k)
-		}
-		for i := 0; i < len(keys); i++ {
-			for j := i + 1; j < len(keys); j++ {
-				if keys[j] < keys[i] {
-					keys[i], keys[j] = keys[j], keys[i]
-				}
-			}
-		}
-		for _, k := range keys {
-			cv := q.quotCapt[k]
-			if !cv.isQuot {
-				addParent(cv.varName, cv.shape)
-			}
-		}
-	}
-	collectFromQ(tQ)
-	collectFromQ(fQ)
+	collectQuotParentDataVars(tQ, addParent)
+	collectQuotParentDataVars(fQ, addParent)
 
 	buildArm := func(q anfEnvVal) (*anfFunc, error) {
 		subFn := &anfFunc{
@@ -1286,26 +1338,20 @@ func (l *anfLowerer) lowerBranchArms(parentFn *anfFunc, tQ, fQ anfEnvVal) (*anfF
 			}
 			pVarToSub[pvn] = anfEnvVal{varName: svn, shape: sh, constInt: cInt}
 		}
+		remappedQ := remapQuotDataVars(q, pVarToSub)
 		subEnv := map[string]anfEnvVal{}
-		for k, cv := range q.quotCapt {
-			if cv.isQuot {
-				subEnv[k] = cv
-			} else {
-				subEnv[k] = pVarToSub[cv.varName]
-			}
+		for k, cv := range remappedQ.quotCapt {
+			subEnv[k] = cv
 		}
 		var subSelf anfEnvVal
 		subHasSelf := false
-		if q.quotHasSelf && q.quotSelf != nil {
-			if q.quotSelf.isQuot {
+		if remappedQ.quotHasSelf && remappedQ.quotSelf != nil {
+			if remappedQ.quotSelf.isQuot || bodyUsesSelf(remappedQ.quotBody) {
 				subHasSelf = true
-				subSelf = *q.quotSelf
-			} else if ev, ok := pVarToSub[q.quotSelf.varName]; ok {
-				subHasSelf = true
-				subSelf = ev
+				subSelf = *remappedQ.quotSelf
 			}
 		}
-		res, err := l.lowerBody(subFn, q.quotBody, subEnv, subHasSelf, subSelf)
+		res, err := l.lowerBody(subFn, remappedQ.quotBody, subEnv, subHasSelf, subSelf)
 		if err != nil {
 			return nil, err
 		}
@@ -3397,7 +3443,10 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 	tag := kd.Module + "_Kernel"
 	stem := fmt.Sprintf("%s_%s_%d", tag, wordJoin, arity)
 	if opts.CustomName != "" {
-		cleanCustom := strings.TrimSuffix(opts.CustomName, ":")
+		cleanCustom, err := sanitizeGradCustomStem(opts.CustomName)
+		if err != nil {
+			return nil, err
+		}
 		stem = fmt.Sprintf("%s_%s_%d", tag, cleanCustom, arity)
 	}
 	if err := checkGradStemCollision(c, stem, kd.Selector, true); err != nil {
@@ -3583,7 +3632,10 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 	}
 	stem := fmt.Sprintf("%s_%s_%d", tag, wordJoin, arity)
 	if opts.CustomName != "" {
-		cleanCustom := strings.TrimSuffix(opts.CustomName, ":")
+		cleanCustom, err := sanitizeGradCustomStem(opts.CustomName)
+		if err != nil {
+			return nil, err
+		}
 		stem = fmt.Sprintf("%s_%s_%d", tag, cleanCustom, arity)
 	}
 	if err := checkGradStemCollision(c, stem, md.Key(), false); err != nil {
@@ -3971,6 +4023,24 @@ func kernelDefaultStem(kd ast.KernelDecl) string {
 	return fmt.Sprintf("%s_Kernel_%s_%d", kd.Module, strings.Join(words, "_"), arity)
 }
 
+func sanitizeGradCustomStem(custom string) (string, error) {
+	cw, _ := ast.SelectorWordsAndArity(custom)
+	clean := strings.Join(cw, "_")
+	if clean == "" {
+		clean = strings.ReplaceAll(strings.TrimSuffix(custom, ":"), ":", "_")
+	}
+	if clean == "" {
+		return "", fmt.Errorf("invalid -name %q", custom)
+	}
+	for i := 0; i < len(clean); i++ {
+		ch := clean[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (ch >= '0' && ch <= '9')) {
+			return "", fmt.Errorf("invalid -name %q: contains illegal identifier character %q", custom, ch)
+		}
+	}
+	return clean, nil
+}
+
 // WriteGradToFile writes or idempotently replaces generated `lam grad` declarations in place (§5),
 // preserving all user comments and surrounding formatting, and landing definitions in the file that
 // defines the differentiated method (`res.TargetFile` when imported/paired, else `corpusPath`).
@@ -3987,8 +4057,9 @@ func WriteGradToFile(corpusPath string, res *GradDeclResult, split bool) (string
 	}
 	origSrc := string(origBytes)
 
-	// Parse target file standalone to locate exact `[StartByte, EndByte)` spans of any existing generated declarations for `res`!
-	fileCorpus, err := ast.LoadCorpusFile(targetPath)
+	// Parse target file raw (without semantic validation) to locate exact `[StartByte, EndByte)` spans
+	// of any existing generated declarations for `res` even if those old declarations have gone stale!
+	fileCorpus, err := ast.ParseRawDeclsForWrite(targetPath)
 	if err != nil {
 		return "", err
 	}
