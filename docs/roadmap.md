@@ -40,13 +40,13 @@ Evaluating Laminate v1 against **G1–G7** and **C1–C9** exposes eight structu
 
 Before adding v2 precision, `.lay`, or solver AD passes, Laminate replaces its concatenative frontend outright with **Value Smalltalk** (full grammar, dispatch rules, Smalltalk-80 differences, and `L_static` ledger in **[`docs/value-smalltalk.md`](value-smalltalk.md)**):
 
-- **Tonel-style definitions (`Receiver >> selector [ ... ]`), `Shape`s, & `Namespace`s:**
-  - `Shape named: #Panel slots: #(p0 p1 p2 p3).` declares an unboxed compile-time `SymVal` product type (`0` SSA ops to construct via `Panel p0: ...` or read via `self p0`), while `{ a. b }` packs anonymous right-nested tuples and `Namespace named: #Rankine.` declares explicit stateless helper modules.
+- **Tonel-style definitions (`Receiver >> selector [ ... ]`), typed `Shape`s, & `Namespace`s:**
+  - `Shape named: #Panel slots: #(p0 p1 p2 p3) types: { Vec3. Vec3. Vec3. Vec3 }.` (with `types:` defaulting to all-`Float` when omitted, plus `.lay` buffer-bundle `Shape`s like `VOFState`) declares an unboxed compile-time `SymVal` product type with fixed ABI layout (`0` SSA ops to construct via `Panel p0: ...` or read via `self p0`), while `{ a. b }` packs anonymous right-nested tuples and `Namespace named: #Rankine.` declares explicit stateless helper modules.
   - `Type >> selector [ ... ]` and `Shape class >> selector [ ... ]` define zero-cost inlined helper plies with single-receiver static dispatch over an acyclic DAG (enabling shape-specific operator overloading like `Complex >> *` and `Vec3 >> +`, with mixed scalar scaling written via keyword sends like `v scale: 0.5`).
-  - `Kernel >> kw1: (p1 : Type1) kw2: (p2 : Type2) [ ... ]` defines exported GPU/C99/Swift entrypoints with **required parameter type annotations** whose keyword selectors map 1-for-1 onto labeled Swift APIs (**C8**).
+  - `Kernel >> kw1: (p1 : Type1) kw2: (p2 : Type2) [ ... ]` defines exported GPU/C99/Swift entrypoints with **required parameter type annotations** (including product buffer extents `[N*N]f64`) whose keyword selectors map 1-for-1 onto labeled Swift APIs (**C8**).
 - **Math-safe binary sub-tiers inside Unary > Binary > Keyword:** **Unary** (`theta cos`, `panel f64`, `9 iota`) **> Binary** (`* / %` > `+ -` > `= ~= < > <= >=` > `& |`) **> Keyword** (`small select: maclaurin else: exact`).
 - **Native Smalltalk eager MUX vs. lazy branch:** Value-argument `cond select: t else: f` lowers to an eager branchless hardware MUX (carrying per-value `fault_bits` tainting in §6.1), whereas block-argument `cond ifTrue: [ ... ] ifFalse: [ ... ]` lowers to structured control flow (`branch`).
-- **Scope-local `| temps |`, immutable `[ :x | ... ]` block capture, & no `^`:** `:=` binds only temporaries declared in the current method/block's `| ... |` bar (rejecting non-final bare expressions, unassigned reads, and `^`), normalizing every ply directly into flat A-Normal Form for `SymVal` SROA, partial evaluation, and compact `lam grad` output with activity-invariant nominal cotangent and tape `Shape`s (`<Recv><Selector>Grad`, `<Recv><Selector>Tape`).
+- **Scope-local `| temps |`, immutable `[ :x | ... ]` block capture, & no `^`:** `:=` binds only temporaries declared in the current method/block's `| ... |` bar (rejecting non-final bare expressions, unassigned reads, and `^`), normalizing every ply directly into flat A-Normal Form for `SymVal` SROA, partial evaluation, and compact `lam grad` output with collision-free nominal cotangent and tape `Shape`s (`<Recv>_<words>_<k>Grad`, `<Recv>_<words>_<k>Tape`, and 0-byte `ZeroCot` slots for non-differentiable or inactive buffers).
 
 ---
 
@@ -120,8 +120,8 @@ To add runtime buffer sizes (**C2**), linear solves (**C3, C5**), convergence lo
 | `bufA with: bufB collect: [ :a :b \| ... ]` | 1 fused zip dispatch over `N` threads (`A, B -> C` $\rightarrow$ `[N]C`). |
 | `bufA with: bufB collect2d: [ :a :b \| ... ]` | 1 fused 2D dispatch over `N * M` threads (`A, B -> C` $\rightarrow$ `[N*M]C`), e.g. dense BEM matrix assembly. |
 | `buf shift3d: dims by: delta halo: mode` | Zero-copy 3D structured/block stencil view (`mode`: `#periodic` wrap or `#zero` padded halo). Multiple shifted views pack via `{ ... }` into a single `collect:`/`inject:into:` forward kernel (`0` forward DRAM buffers); see §5 for reverse-mode cotangent buffer accounting. |
-| `buf inject: init into: [ :acc :a \| ... ]` | Fuses `[ :acc :a \| ... ]` straight into a deterministic 2-pass SIMD-group + threadgroup associative tree reduction. |
-| `modes reduce2dWith: panels init: zero into: [ :m :p \| ... ]` | Fuses pair evaluation into a tiled / split-K 2D GPU reduction across all `M * P` threads (`-> [M]acc`)—fixing v1's 1-thread/64-thread occupancy bottleneck on Kochin and `froude_blended` with 0 `[M*P]` DRAM spill. |
+| `buf inject: init into: [ :acc :a \| ... ]` | Fuses compiler-verified associative folds (identity-additive `sum`-like or `max`/`min`-like selection; non-associative blocks are rejected at compile time) into a deterministic 2-pass SIMD-group + threadgroup tree reduction. |
+| `modes reduce2dWith: panels init: zero into: [ :m :p \| ... ]` | Fuses pair evaluation into an additive (`zero + sum_p block(m, p)` via leafwise float `+` on float-only `Acc`) tiled / split-K 2D GPU reduction across all `M * P` threads (`-> [M]Acc`)—fixing v1's 1-thread/64-thread occupancy bottleneck on Kochin and `froude_blended` with 0 `[M*P]` DRAM spill. |
 | `dest scatterAddFrom: src using: [ :a \| ... ]` | Block maps each `A` in `[M]A` to `{ idx. delta }` or literal-sized `[K]{ idx. delta }` (e.g. `K = 2` for FVM face `{ owner. flux }` and `{ neighbor. flux negated }`). Because floating-point addition is non-associative (so atomic float accumulation varies with thread scheduling and violates **G5**, and MSL's `atomic_ulong` lacks `fetch_add`), Metal lowers `scatterAddFrom:using:` via **deterministic radix-sort by `(target_idx, source_rank)` + segmented tree reduction** in native `f32`/`df64`—hoisting a static **CSR transpose gather** outside solver/time loops whenever the index table is loop-invariant. |
 
 #### Solvers & Multi-Dispatch Control Flow
@@ -155,7 +155,7 @@ Because `.lam` is pure, total, acyclic, and directly normalized to Value Smallta
 
 ## 5. Coupled Two-Level Reverse-Mode AD (`lam grad` on `.lay` + `.lam`)
 
-Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .lay`, synthesizing `Kernel >> ... vjp: (dOut : OutType)` returning an activity-invariant `<Kernel...Grad>` `Shape`) and automatically invokes `.lam -> .lam` ANF reverse-mode AD on every referenced ply. Every `.lay` primitive has an exact source-to-source VJP:
+Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .lay`, synthesizing `Kernel >> ... vjp: (dOut : OutType)` returning `<Kernel_<words>_<k>Grad>` with `0`-byte `ZeroCot` slots for non-differentiable or inactive buffers) and automatically invokes `.lam -> .lam` ANF reverse-mode AD on every referenced ply. Every `.lay` primitive has an exact source-to-source VJP:
 
 | `.lay` Message | Reverse-Mode Lowering (`lam grad`) | Memory & Determinism |
 |---|---|---|
@@ -207,8 +207,9 @@ Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .la
 ```smalltalk
 "kochin.lam — per-(mode, panel) df64 quadrature ply"
 Shape named: #Complex slots: #(re im).
+Shape named: #Vec3 slots: #(x y z).
 Shape named: #KochinMode slots: #(kx ky weight).
-Shape named: #Panel slots: #(p0 p1 p2 p3).
+Shape named: #Panel slots: #(p0 p1 p2 p3) types: { Vec3. Vec3. Vec3. Vec3 }.
 
 Complex >> normSq [
     self re sq + self im sq
