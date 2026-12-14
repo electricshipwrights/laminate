@@ -75,7 +75,9 @@ static inline df64 df64_sqrt_safe(df64 a) {
     return df64_sqrt_nonneg(a);
 }
 static inline uint32_t lam_df64_sqrt_fault(df64 a) {
-    return (a.hi < -1e-6f || (a.hi == -1e-6f && a.lo < 0.0f)) ? LAM_FAULT_DOMAIN : 0u;
+    const float neg1e6_hi = lam_u32_to_f32(0xb58637bdu); // -9.999999974752427e-07f
+    const float neg1e6_lo = lam_u32_to_f32(0xa735ed8du); // -2.524757246870664e-15f
+    return (a.hi < neg1e6_hi || (a.hi == neg1e6_hi && a.lo < neg1e6_lo)) ? LAM_FAULT_DOMAIN : 0u;
 }
 static inline bool df64_isfinite(df64 a) {
     return lam_isfinite32(a.hi) && lam_isfinite32(a.lo);
@@ -142,7 +144,9 @@ inline df64 df64_sqrt_safe(df64 a) {
     return df64_sqrt_nonneg(a);
 }
 inline uint lam_df64_sqrt_fault(df64 a) {
-    return (a.hi < -1e-6f || (a.hi == -1e-6f && a.lo < 0.0f)) ? LAM_FAULT_DOMAIN : 0u;
+    const float neg1e6_hi = lam_u32_to_f32(0xb58637bdu); // -9.999999974752427e-07f
+    const float neg1e6_lo = lam_u32_to_f32(0xa735ed8du); // -2.524757246870664e-15f
+    return (a.hi < neg1e6_hi || (a.hi == neg1e6_hi && a.lo < neg1e6_lo)) ? LAM_FAULT_DOMAIN : 0u;
 }
 inline bool df64_isfinite(df64 a) {
     return lam_isfinite32(a.hi) && lam_isfinite32(a.lo);
