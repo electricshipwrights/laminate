@@ -245,13 +245,13 @@ func castValueFloatPrec(shapeMap map[string]ast.ShapeDecl, v Value, toF64 bool, 
 	conv = func(cur Value, sh Shape, isTop bool) Value {
 		switch cur.Kind {
 		case KindFloat, KindFloat64, KindFloatLit:
-			if toF64 {
+			if sh.Kind == KindFloat64 {
 				return Float64Val(cur.F64)
 			}
 			return FloatVal64(cur.F64)
 		case KindInt:
 			if isTop {
-				if toF64 {
+				if sh.Kind == KindFloat64 {
 					return Float64Val(float64(cur.I32))
 				}
 				return FloatVal64(float64(cur.I32))
@@ -520,7 +520,9 @@ func resolveBinaryNumericKind(a, b Kind, op string) (isInt bool, floatKind Kind,
 	if a == KindFloat64 || b == KindFloat64 {
 		return false, KindFloat64, 12, 56, nil // f64 ALU = 6.0 (12 half-units), SFU = 28.0 (56 half-units)
 	}
-	if a == KindFloatLit && b == KindFloatLit {
+	if (a == KindFloatLit && b == KindFloatLit) ||
+		(a == KindFloatLit && b == KindInt) ||
+		(a == KindInt && b == KindFloatLit) {
 		return false, KindFloatLit, 2, 8, nil
 	}
 	return false, KindFloat, 2, 8, nil // f32 ALU = 1.0 (2 half-units), SFU = 4.0 (8 half-units)
@@ -544,7 +546,7 @@ func unifySelectShapes(a, b Shape) (Shape, bool) {
 	if (IsFloatKind(a.Kind) && b.Kind == KindInt) || (a.Kind == KindInt && IsFloatKind(b.Kind)) {
 		_, fk, _, _, err := resolveBinaryNumericKind(a.Kind, b.Kind, "select:else:")
 		if err == nil {
-			return DefaultConcreteShape(ScalarShape(fk)), true
+			return ScalarShape(fk), true
 		}
 	}
 	if a.Kind == KindPair && b.Kind == KindPair {
@@ -559,10 +561,14 @@ func unifySelectShapes(a, b Shape) (Shape, bool) {
 
 func coerceValueForSelect(v Value, target Shape) (Value, error) {
 	if v.Kind == KindInt && IsFloatKind(target.Kind) {
-		if target.Kind == KindFloat64 {
+		switch target.Kind {
+		case KindFloat64:
 			return Float64Val(float64(v.I32)), nil
+		case KindFloatLit:
+			return FloatLitVal(float64(v.I32)), nil
+		default:
+			return FloatVal64(float64(v.I32)), nil
 		}
-		return FloatVal64(float64(v.I32)), nil
 	}
 	if v.Kind == KindPair && target.Kind == KindPair {
 		l, err := coerceValueForSelect(*v.Left, *target.Left)
@@ -1062,15 +1068,15 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 		case "sin":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, math.Sin(recv.AsF64())), nil
+			return true, makeTypedFloatVal(fk, libmSin(recv.AsF64())), nil
 		case "cos":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, math.Cos(recv.AsF64())), nil
+			return true, makeTypedFloatVal(fk, libmCos(recv.AsF64())), nil
 		case "exp":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, math.Exp(recv.AsF64())), nil
+			return true, makeTypedFloatVal(fk, libmExp(recv.AsF64())), nil
 		case "sqrt":
 			xf := recv.AsF64()
 			if xf < 0 {
@@ -1224,24 +1230,25 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			if (IsFloatKind(res.Kind) && otherShape.Kind == KindInt) || (res.Kind == KindInt && IsFloatKind(otherShape.Kind)) {
 				_, fk, _, _, rErr := resolveBinaryNumericKind(res.Kind, otherShape.Kind, "ifTrue:ifFalse:")
 				if rErr == nil {
-					uShape = DefaultConcreteShape(ScalarShape(fk))
+					uShape = ScalarShape(fk)
 					ok = true
 				}
 			} else {
 				uShape, ok = UnifyShapes(res.Shape, otherShape)
-				if ok {
-					uShape = DefaultConcreteShape(uShape)
-				}
 			}
 			if !ok {
 				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s",
 					res.Shape.String(), otherShape.String())
 			}
 			if res.Kind == KindInt && IsFloatKind(uShape.Kind) {
-				if uShape.Kind == KindFloat64 {
+				switch uShape.Kind {
+				case KindFloat64:
 					return true, Float64Val(float64(res.I32)), nil
+				case KindFloatLit:
+					return true, FloatLitVal(float64(res.I32)), nil
+				default:
+					return true, FloatVal64(float64(res.I32)), nil
 				}
-				return true, FloatVal64(float64(res.I32)), nil
 			}
 			coerced, err := CoerceValueToShape(res, uShape)
 			return true, coerced, err
@@ -1487,6 +1494,8 @@ func (vm *VM) compileBranchArmShape(q Value, concreteInts bool) (Shape, error) {
 	sc.inConst = false
 	sc.metalScratchWords = 0
 	sc.heapScopes = [][]string{nil}
+	sc.polyScopes = []map[polySpecKey]SymVal{{}}
+	sc.nextPolyID = 0
 	symQ := valToScratchSymInts(sc, q, concreteInts)
 	out, err := sc.execBlock(symQ, nil, "ifTrue:ifFalse:")
 	if err != nil {

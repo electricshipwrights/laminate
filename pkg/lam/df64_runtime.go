@@ -229,8 +229,11 @@ LAM_INLINE df64 df64_mul_f32(df64 a, float b) {
 }
 
 LAM_INLINE df64 df64_div_unchecked(df64 a, df64 b) {
+    if (!lam_isfinite32(a.hi) || !lam_isfinite32(b.hi)) {
+        return df64_make(a.hi / b.hi, 0.0f);
+    }
     float q1 = a.hi / b.hi;
-    if (!lam_isfinite32(q1)) return df64_make(q1, 0.0f);
+    if (!lam_isfinite32(q1) || q1 == 0.0f) return df64_make(q1, 0.0f);
     df64 r = df64_sub(a, df64_mul_f32(b, q1));
     float q2 = r.hi / b.hi;
     r = df64_sub(r, df64_mul_f32(b, q2));
@@ -300,6 +303,73 @@ LAM_INLINE int lam_f32_int_mod4(float kf) {
     return m < 0 ? m + 4 : m;
 }
 
+typedef struct {
+    df64 r;
+    int quad;
+} df64_pio2_red;
+
+// Exact 288-bit Payne-Hanek Q2.62 modular product 'val * (2/pi) mod 4' for any finite float32 up to 3.4e38.
+LAM_INLINE uint64_t df64_ph_f32_q62(float val) {
+    uint32_t bits = lam_f32_to_u32(val);
+    uint32_t abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits == 0u) return (uint64_t)0u;
+    uint32_t sign = bits >> 31;
+    int exp_raw = (int)((abs_bits >> 23) & 0xFFu);
+    int exp;
+    uint64_t mant;
+    if (exp_raw == 0) {
+        int lz = lam_clz32(abs_bits & 0x7FFFFFu) - 8;
+        exp = -126 - lz;
+        mant = (uint64_t)((abs_bits & 0x7FFFFFu) << lz);
+    } else {
+        exp = exp_raw - 127;
+        mant = (uint64_t)((abs_bits & 0x7FFFFFu) | 0x800000u);
+    }
+    const uint32_t two_over_pi[9] = {
+        0xa2f9836eu, 0x4e441529u, 0xfc2757d1u,
+        0xf534ddc0u, 0xdb629599u, 0x3c439041u,
+        0xfe5163abu, 0xdebbc561u, 0xb7246e3au
+    };
+    int shift0 = exp - 23 + 62;
+    uint64_t acc = (uint64_t)0u;
+    for (int w = 0; w < 9; w++) {
+        int sh = shift0 - 32 * (w + 1);
+        if (sh >= 64 || sh <= -64) continue;
+        uint64_t prod = mant * (uint64_t)two_over_pi[w];
+        if (sh >= 0) {
+            acc += (prod << (uint32_t)sh);
+        } else {
+            acc += (prod >> (uint32_t)(-sh));
+        }
+    }
+    if (sign != 0u) {
+        acc = (~acc) + (uint64_t)1u;
+    }
+    return acc;
+}
+
+LAM_INLINE df64_pio2_red df64_payne_hanek_pio2(df64 x, float pio2_0, float pio2_1, float pio2_2) {
+    uint64_t u = df64_ph_f32_q62(x.hi) + df64_ph_f32_q62(x.lo);
+    uint64_t half_quad = ((uint64_t)1u) << 61;
+    uint64_t mask_quad = (((uint64_t)1u) << 62) - (uint64_t)1u;
+    uint64_t u_rnd = u + half_quad;
+    df64_pio2_red out;
+    out.quad = (int)((u_rnd >> 62) & (uint64_t)3u);
+    int64_t frac_u = (int64_t)(u_rnd & mask_quad) - (int64_t)half_quad;
+    bool neg = frac_u < 0;
+    uint64_t mag = neg ? ((uint64_t)(-(frac_u + 1)) + (uint64_t)1u) : (uint64_t)frac_u;
+    uint32_t top18 = (uint32_t)(mag >> 44);
+    uint32_t mid22 = (uint32_t)((mag >> 22) & 0x3FFFFFu);
+    uint32_t bot22 = (uint32_t)(mag & 0x3FFFFFu);
+    float f_top = (float)top18 * lam_u32_to_f32(0x36800000u); // * 2^-18
+    float f_mid = (float)mid22 * lam_u32_to_f32(0x2b800000u); // * 2^-40
+    float f_bot = (float)bot22 * lam_u32_to_f32(0x20800000u); // * 2^-62
+    df64 f = df64_add(df64_quick_two_sum(f_top, f_mid), df64_make(f_bot, 0.0f));
+    if (neg) f = df64_neg(f);
+    out.r = df64_add_f32(df64_mul(f, df64_make(pio2_0, pio2_1)), f.hi * pio2_2);
+    return out;
+}
+
 LAM_INLINE df64_pair df64_sincos_eval(df64 x) {
     df64_pair res;
     if (!lam_isfinite32(x.hi)) {
@@ -308,7 +378,7 @@ LAM_INLINE df64_pair df64_sincos_eval(df64 x) {
         res.c = df64_make(nanv, 0.0f);
         return res;
     }
-    // 122-bit 5-limb expansion of pi/2 and 48-bit 2-limb expansion of 2/pi:
+    // 122-bit 5-limb expansion of pi/2 and 48-bit 2-limb expansion of 2/pi (plus 288-bit Payne-Hanek for |x| > 2^20):
     const float INV_PIO2_HI = lam_u32_to_f32(0x3f22f983u); //  6.366197467e-01f
     const float INV_PIO2_LO = lam_u32_to_f32(0x32dc9c88u); //  2.568255297e-08f
     const float PIO2_0      = lam_u32_to_f32(0x3fc90fdbu); //  1.570796371e+00f
@@ -317,24 +387,27 @@ LAM_INLINE df64_pair df64_sincos_eval(df64 x) {
     const float PIO2_3      = lam_u32_to_f32(0x194c5170u); //  1.056299898e-23f
     const float PIO2_4      = lam_u32_to_f32(0x0bdc1cd1u); //  8.478427566e-32f
 
-    df64_tf3 t;
-    t.h = x.hi;
-    t.m = x.lo;
-    t.l = 0.0f;
+    df64 r;
     int quad = 0;
-
-    // Iterative 72-bit multi-peel Cody-Waite reduction handles arbitrarily large |x| (1e8, 5e9, 1e12+)
-    // with zero int32 overflow and zero extra cost on small angles |x| <= 1024:
-    for (int peel = 0; peel < 6 && (t.h > 1024.0f || t.h < -1024.0f); peel++) {
-        float k_peel = lam_rint32(t.h * INV_PIO2_HI);
-        quad = (quad + lam_f32_int_mod4(k_peel)) & 3;
-        t = df64_tf3_sub_pio2(t, k_peel, PIO2_0, PIO2_1, PIO2_2, PIO2_3, PIO2_4);
+    if (x.hi > 1048576.0f || x.hi < -1048576.0f) {
+        df64_pio2_red ph = df64_payne_hanek_pio2(x, PIO2_0, PIO2_1, PIO2_2);
+        r = ph.r;
+        quad = ph.quad;
+    } else {
+        df64_tf3 t;
+        t.h = x.hi;
+        t.m = x.lo;
+        t.l = 0.0f;
+        for (int peel = 0; peel < 4 && (t.h > 1024.0f || t.h < -1024.0f); peel++) {
+            float k_peel = lam_rint32(t.h * INV_PIO2_HI);
+            quad = (quad + lam_f32_int_mod4(k_peel)) & 3;
+            t = df64_tf3_sub_pio2(t, k_peel, PIO2_0, PIO2_1, PIO2_2, PIO2_3, PIO2_4);
+        }
+        float kf = lam_rint32((t.h * INV_PIO2_HI) + ((t.h * INV_PIO2_LO) + (t.m * INV_PIO2_HI)));
+        quad = (quad + lam_f32_int_mod4(kf)) & 3;
+        t = df64_tf3_sub_pio2(t, kf, PIO2_0, PIO2_1, PIO2_2, PIO2_3, PIO2_4);
+        r = df64_two_sum(t.h, t.m + t.l);
     }
-
-    float kf = lam_rint32((t.h * INV_PIO2_HI) + ((t.h * INV_PIO2_LO) + (t.m * INV_PIO2_HI)));
-    quad = (quad + lam_f32_int_mod4(kf)) & 3;
-    t = df64_tf3_sub_pio2(t, kf, PIO2_0, PIO2_1, PIO2_2, PIO2_3, PIO2_4);
-    df64 r = df64_two_sum(t.h, t.m + t.l);
 
     df64 r2 = df64_mul(r, r);
     float r2f = r2.hi;
@@ -537,7 +610,7 @@ LAM_INLINE df64 df64_unpack_ieee64(uint64_t bits) {
         if (e32_lo < -23) {
             return df64_make(hi, 0.0f);
         }
-        int sh = (1 - e32_lo) + (msb - 22);
+        int sh = (msb - 22) - e32_lo;
         uint32_t sub_m = 0u;
         if (sh <= 0) {
             sub_m = urem << (-sh);

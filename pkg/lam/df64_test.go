@@ -2,8 +2,10 @@ package lam
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -827,9 +829,9 @@ kernel scale64: f64[N] xs factor: f64 k -> f64[N] [
 		}
 	}
 
-	// 4. All-literal `ifTrue:ifFalse:`, `inject:into:`, and `scan:into:` results default to f32 consistently on VM and compilers.
+	// 4. All-literal `inject:into:` and `scan:into:` results default to f32 consistently on VM and compilers,
+	//    while `ifTrue:ifFalse:` with literal arms stays polymorphic `KindFloatLit` (like `select:else:`).
 	for _, bodySrc := range []string{
-		"| a | a := (y > 0.0) ifTrue: [ 1.5 ] ifFalse: [ 2.5 ]. a * y",
 		"| a | a := (3 iota) inject: 0.0 into: [ :acc :e | acc + 1.0 ]. a * y",
 		"| s | s := (3 iota) scan: 0.0 into: [ :acc :e | acc + 1.0 ]. (s at: 0) * y",
 	} {
@@ -906,5 +908,260 @@ kernel step64: f64[N] u rate: f64 r -> f64[N] [ u collect: [ :x | x * r ] ]
 	_, err = BuildPipelineBinariesFromShapes(cPipe, stagesMix, inPipe, t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "step64:rate:") {
 		t.Fatalf("Finding #7 expected BuildPipelineBinariesFromShapes to reject mismatched f64 stage, got %v", err)
+	}
+}
+
+func TestPR3SecondReviewFixes(t *testing.T) {
+	// 1. Subnormal `lo` limb in `df64_unpack_ieee64` preserves ~49-bit precision near `1e-31 .. 1e-36`.
+	if HasCCompiler() {
+		const srcSubLo = `
+module SubnormalLo
+kernel id64: f64 x -> f64 [ x * 3.0 ]
+`
+		cSub := parseTestCorpus(t, srcSubLo)
+		for _, xv := range []float64{3.3333333333333333e-31, -7.777777777777778e-33, 1.123456789012345e-36} {
+			want := xv * 3.0
+			gotEmu, err := EvalCompiledCEmuKernel(cSub, cSub.KernelMap()["id64:"], []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
+			if err != nil {
+				t.Fatalf("Finding #2 subnormal lo c-emu failed for %g: %v", xv, err)
+			}
+			absErr := math.Abs(gotEmu.AsF64() - want)
+			relErr := absErr / math.Abs(want)
+			// At 1e-36, lo is ~2^-143 where IEEE-754 float32 subnormals have LSB 2^-149 (~1.4e-45), so check both 1e-13 and 3*2^-149!
+			maxAbs := math.Max(1e-13*math.Abs(want), 4.0*float64(math.SmallestNonzeroFloat32))
+			if absErr > maxAbs {
+				t.Fatalf("Finding #2 subnormal lo %g: got %.17g, want %.17g (absErr=%g > %g, relErr=%g)",
+					xv, gotEmu.AsF64(), want, absErr, maxAbs, relErr)
+			}
+		}
+	}
+
+	// 2. Shape mixing polymorphic `Float` slots and fixed `f64` slots (`shape MixedSlot { Float x. f64 y }`)
+	//    casts ONLY `Float` slots under `f32`/`f64` across VM, C, c-emu, and `lam grad`.
+	const srcMixedSlot = `
+module MixedSlotMod
+
+shape MixedSlot {
+    Float x.
+    f64 y
+}
+
+kernel castMixed: f64 a b: f64 b -> MixedSlot [
+    | m64 |
+    m64 := MixedSlot x: a y: b.
+    m64 f32
+]
+
+kernel scoreMixed: f64 a b: f64 b -> f64 [
+    | m32 |
+    m32 := (MixedSlot x: a y: b) f32.
+    ((m32 x) f64 * 2.0) + (m32 y * 3.0)
+]
+`
+	cMS := parseTestCorpus(t, srcMixedSlot)
+	grMS, err := DifferentiateTarget(cMS, "kernel.scoreMixed:b:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Finding #3 DifferentiateTarget(scoreMixed:b:): %v", err)
+	}
+	cMSAug := parseTestCorpus(t, srcMixedSlot+"\n"+grMS.FormatDecls(true))
+	probsMS := []LamProblem{
+		{ID: "castMixed:b:", Tests: []LamTestCase{{
+			In:  []any{1.25, 0.1},
+			Out: map[string]any{"x": 1.25, "y": 0.1},
+		}}},
+		{ID: "scoreMixed:b:", Tests: []LamTestCase{{
+			In:  []any{1.25, 0.1},
+			Out: 2.5 + 0.3,
+		}}},
+		{ID: "scoreMixed:b:vjp:", Tests: []LamTestCase{{
+			In:  []any{1.25, 0.1, 1.0},
+			Out: map[string]any{"dA": 2.0, "dB": 3.0},
+		}}},
+	}
+	modeEmu := "vm"
+	if HasCCompiler() {
+		modeEmu = "c-emu"
+		if _, err := VerifyLamCorpus(cMSAug, probsMS, false, "both"); err != nil {
+			t.Fatalf("Finding #3 VerifyLamCorpus(both) MixedSlot failed: %v", err)
+		}
+	}
+	if _, err := VerifyLamCorpus(cMSAug, probsMS, false, modeEmu); err != nil {
+		t.Fatalf("Finding #3 VerifyLamCorpus(%s) MixedSlot failed: %v", modeEmu, err)
+	}
+
+	// 3. `ifTrue:ifFalse:` with float-literal arms AND `Int` + `FloatLit` arithmetic stay polymorphic `KindFloatLit`
+	//    across VM, C, c-emu, and `lam grad`.
+	const srcPolyIf = `
+module PolyIfInt
+
+kernel polyCalc: f64 x flag: bool c k: i32 k -> f64 [
+    | a b d |
+    a := c ifTrue: [ 0.1 ] ifFalse: [ 0.2 ].
+    b := (x > 0.0) ifTrue: [ | t | t := 2 * 0.1. t + 0.05 ] ifFalse: [ 0 ].
+    d := (k * 0.25) + (c select: 1 else: 0.5).
+    (x * a) + b + d
+]
+`
+	cPI := parseTestCorpus(t, srcPolyIf)
+	grPI, err := DifferentiateTarget(cPI, "kernel.polyCalc:flag:k:", GradOptions{})
+	if err != nil {
+		t.Fatalf("Findings #4/#5 DifferentiateTarget(polyCalc:flag:k:): %v", err)
+	}
+	cPIAug := parseTestCorpus(t, srcPolyIf+"\n"+grPI.FormatDecls(false))
+	probsPI := []LamProblem{
+		{ID: "polyCalc:flag:k:", Tests: []LamTestCase{
+			{In: []any{10.0, true, 3.0}, Out: 10.0*0.1 + 0.25 + (0.75 + 1.0)},
+			{In: []any{-10.0, false, 2.0}, Out: -10.0*0.2 + 0.0 + (0.5 + 0.5)},
+		}},
+		{ID: "polyCalc:flag:k:vjp:", Tests: []LamTestCase{
+			{In: []any{10.0, true, 3.0, 1.0}, Out: map[string]any{"dX": 0.1, "dC": nil, "dK": nil}},
+			{In: []any{-10.0, false, 2.0, 1.0}, Out: map[string]any{"dX": 0.2, "dC": nil, "dK": nil}},
+		}},
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpus(cPIAug, probsPI, false, "both"); err != nil {
+			t.Fatalf("Findings #4/#5 VerifyLamCorpus(both) failed: %v", err)
+		}
+	}
+	if _, err := VerifyLamCorpus(cPIAug, probsPI, false, modeEmu); err != nil {
+		t.Fatalf("Findings #4/#5 VerifyLamCorpus(%s) failed: %v", modeEmu, err)
+	}
+
+	// 4. Reused `KindFloatLit` DAG (`t1 := t0 + t0 ... t25 := t24 + t24`) compiles in O(N) lines without exponential blowup.
+	var dagSB strings.Builder
+	dagSB.WriteString("module PolyDAG\nkernel dag64: f64 x flag: bool c -> f64 [\n    | t0")
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&dagSB, " t%d", i)
+	}
+	dagSB.WriteString(" |\n    t0 := c select: 0.25 else: 0.5.\n")
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&dagSB, "    t%d := t%d + t%d.\n", i, i-1, i-1)
+	}
+	dagSB.WriteString("    x + t25\n]\n")
+	cDAG := parseTestCorpus(t, dagSB.String())
+	kdDAG := cDAG.KernelMap()["dag64:flag:"]
+	ckDAG, err := CompileKernel(cDAG, kdDAG, []Shape{ScalarShape(KindFloat64), ScalarShape(KindBool)}, ScalarShape(KindFloat64), TargetCEmu)
+	if err != nil {
+		t.Fatalf("Finding #6 CompileKernel(dag64:flag:) failed: %v", err)
+	}
+	if nLines := strings.Count(ckDAG.Source, "\n"); nLines > 1200 {
+		t.Fatalf("Finding #6 expected O(N) emitted lines for 25-step FloatLit DAG, got %d lines", nLines)
+	}
+	probsDAG := []LamProblem{{
+		ID: "dag64:flag:",
+		Tests: []LamTestCase{
+			{In: []any{1.0, true}, Out: 1.0 + 0.25*float64(int(1)<<25)},
+			{In: []any{1.0, false}, Out: 1.0 + 0.5*float64(int(1)<<25)},
+		},
+	}}
+	if _, err := VerifyLamCorpus(cDAG, probsDAG, true, modeEmu); err != nil {
+		t.Fatalf("Finding #6 VerifyLamCorpus(dag64:flag:) failed: %v", err)
+	}
+
+	// 5. Paired `input.bin` & `input_c.bin` regeneration + `fread` short-read rejection in `bench_c`.
+	if HasCCompiler() && HasMetalToolchain() {
+		const srcBenchCheck = `
+module BenchPair
+kernel addPair: f64[N] xs -> f64[N] [ xs collect: [ :x | x + 1.0 ] ]
+`
+		cBP := parseTestCorpus(t, srcBenchCheck)
+		kdBP := cBP.KernelMap()["addPair:"]
+		inBP, outBP, err := SpecializeKernelDims(cBP, kdBP, "N=4")
+		if err != nil {
+			t.Fatalf("SpecializeKernelDims: %v", err)
+		}
+		outDir := t.TempDir()
+		// Pre-seed mismatched `input_c.bin` (right size 32 bytes, all 99.0) and wrong-sized `input.bin` (4 bytes):
+		var staleC [32]byte
+		for i := 0; i < 4; i++ {
+			binary.LittleEndian.PutUint64(staleC[i*8:], math.Float64bits(99.0))
+		}
+		if err := os.WriteFile(filepath.Join(outDir, "input_c.bin"), staleC[:], 0644); err != nil {
+			t.Fatalf("WriteFile(stale input_c.bin): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(outDir, "input.bin"), []byte{0, 0, 0, 0}, 0644); err != nil {
+			t.Fatalf("WriteFile(short input.bin): %v", err)
+		}
+		// Calling `buildBenchmarkBinariesInternal(..., writeSynthInput=false)` must regenerate BOTH files together!
+		if _, _, err := buildBenchmarkBinariesInternal(cBP, kdBP, inBP, outBP, outDir, false); err != nil {
+			t.Fatalf("Finding #7 buildBenchmarkBinariesInternal: %v", err)
+		}
+		rawM, _ := os.ReadFile(filepath.Join(outDir, "input.bin"))
+		rawC, _ := os.ReadFile(filepath.Join(outDir, "input_c.bin"))
+		if string(rawM) != string(rawC) {
+			t.Fatalf("Finding #7 expected input.bin and input_c.bin to be regenerated together to matching bytes")
+		}
+		// Running `bench_c` on a truncated input file must fail non-zero!
+		shortIn := filepath.Join(outDir, "short.bin")
+		if err := os.WriteFile(shortIn, []byte{1, 2, 3, 4, 5, 6, 7, 8}, 0644); err != nil {
+			t.Fatalf("WriteFile(short.bin): %v", err)
+		}
+		if err := exec.Command(filepath.Join(outDir, "bench_c"), shortIn, filepath.Join(outDir, "out.bin"), "1").Run(); err == nil {
+			t.Fatalf("Finding #7 expected bench_c to exit non-zero on short input file")
+		}
+	}
+
+	// 6. Extreme-argument `f64` `sin`/`cos` (`1e20 .. 3.4e38`) via 288-bit Payne-Hanek AND `1.0 / +Inf == 0.0` in `df64_div_unchecked`.
+	if HasCCompiler() {
+		const srcExtreme = `
+module ExtremeDF64
+kernel extremeTrig: f64 x -> { f64. f64 } [
+    { x sin. x cos }
+]
+kernel divByOverflowExp: f64 x -> f64 [
+    1.0 / (x exp)
+]
+`
+		cExt := parseTestCorpus(t, srcExtreme)
+		var extTrigTests []LamTestCase
+		for _, xv := range []float64{1e20, -3.7e22, 1e30, 3.0e38} {
+			// Use single-precision-representable inputs so binary64 -> df64 has 0 input truncation and tests range reduction directly!
+			xf := float64(float32(xv))
+			extTrigTests = append(extTrigTests, LamTestCase{
+				In:  []any{xf},
+				Out: map[string]any{"pair": []any{libmSin(xf), libmCos(xf)}},
+			})
+		}
+		probsExt := []LamProblem{
+			{ID: "extremeTrig:", Tests: extTrigTests},
+			{ID: "divByOverflowExp:", Tests: []LamTestCase{{In: []any{100.0}, Out: 0.0}}},
+		}
+		if _, err := VerifyLamCorpus(cExt, probsExt, true, "c-emu"); err != nil {
+			t.Fatalf("Findings #8/#9 extreme Payne-Hanek trig & 1.0/+Inf div on c-emu failed: %v", err)
+		}
+		if _, err := VerifyLamCorpus(cExt, probsExt, true, "both"); err != nil {
+			t.Fatalf("Findings #8/#9 VerifyLamCorpus(both) with strict 1e-13 oracleTol failed: %v", err)
+		}
+	}
+
+	// 7. `lam grad` keeps `(xs collect: [:e | 0.1])` polymorphic `KindFloatLit` when subsequently combined with `f64`.
+	const srcMapLit = `
+module MapLitGrad
+kernel weighted64: i32[N] idx weights: f64[N] ws -> f64 [
+    | ks |
+    ks := idx collect: [ :i | 0.1 ].
+    (ks with: ws collect: [ :k :w | k * w ]) inject: (0.0 f64) into: [ :a :b | a + b ]
+]
+`
+	cML := parseTestCorpus(t, srcMapLit)
+	grML, err := DifferentiateTarget(cML, "kernel.weighted64:weights:", GradOptions{})
+	if err != nil {
+		t.Fatalf("Finding #10 DifferentiateTarget(weighted64:weights:) failed: %v", err)
+	}
+	cMLAug := parseTestCorpus(t, srcMapLit+"\n"+grML.FormatDecls(false))
+	probsML := []LamProblem{{
+		ID: "weighted64:weights:vjp:",
+		Tests: []LamTestCase{{
+			In:  []any{[]any{0.0, 1.0, 2.0}, []any{2.0, 3.0, 4.0}, 1.0},
+			Out: map[string]any{"dIdx": nil, "dWs": []any{0.1, 0.1, 0.1}},
+		}},
+	}}
+	if _, err := VerifyLamCorpus(cMLAug, probsML, false, modeEmu); err != nil {
+		t.Fatalf("Finding #10 VerifyLamCorpus(weighted64:weights:vjp:) failed: %v", err)
+	}
+
+	// 8. `metalSafeCompileOptionsObjC` guards `MTLMathModeSafe` behind `__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000`.
+	if !strings.Contains(metalSafeCompileOptionsObjC, "__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000") {
+		t.Fatalf("Finding #11 expected __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 guard in metalSafeCompileOptionsObjC")
 	}
 }

@@ -292,12 +292,18 @@ func EncodeWordsBytes(words []uint32) []byte {
 // SymVal is a compile-time symbolic value during SROA + pull-array lowering.
 // Tuples, nominal `shape`s, `ZeroCot`, lexical bindings, `rotate:`, `sliceFrom:dropLast:`, and `shift3d:by:`
 // manipulate SymVal structures purely at compile time with zero runtime overhead.
+type polySpecKey struct {
+	id   int
+	kind Kind
+}
+
 type SymVal struct {
 	Kind     Kind
 	Shape    Shape
 	Expr     string   // C/MSL SSA scalar expression for KindFloat, KindFloat64, KindInt, KindBool
 	ConstF64 float64  // exact 64-bit compile-time value when Kind == KindFloatLit && PolyOp == ""
-	PolyOp   string   // deferred polymorphic float op ("+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "select")
+	PolyID   int      // unique DAG node ID (> 0) for memoizing `specializeFloatSym` on non-constant `KindFloatLit`
+	PolyOp   string   // deferred polymorphic float op ("+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "select", "from_i32", "phi64")
 	PolyCond string   // condition expression when PolyOp == "select"
 	PolyA    *SymVal  // left/unary/true operand for PolyOp
 	PolyB    *SymVal  // right/false operand for PolyOp
@@ -355,6 +361,8 @@ type compiler struct {
 	usesDF64          bool
 	metalScratchWords int
 	heapScopes        [][]string
+	nextPolyID        int
+	polyScopes        []map[polySpecKey]SymVal
 }
 
 func newCompiler(c *ast.Corpus, target Target) *compiler {
@@ -370,14 +378,55 @@ func newCompiler(c *ast.Corpus, target Target) *compiler {
 		modMethods: c.ModuleMethodMap(),
 		indent:     1,
 		heapScopes: [][]string{nil},
+		polyScopes: []map[polySpecKey]SymVal{{}},
 	}
+}
+
+func (c *compiler) allocPolyID() int {
+	c.nextPolyID++
+	return c.nextPolyID
+}
+
+func (c *compiler) pushPolyScope() {
+	c.polyScopes = append(c.polyScopes, map[polySpecKey]SymVal{})
+}
+
+func (c *compiler) popPolyScope() {
+	if len(c.polyScopes) > 1 {
+		c.polyScopes = c.polyScopes[:len(c.polyScopes)-1]
+	}
+}
+
+func (c *compiler) lookupPolySpec(key polySpecKey) (SymVal, bool) {
+	for i := len(c.polyScopes) - 1; i >= 0; i-- {
+		if sv, ok := c.polyScopes[i][key]; ok {
+			return sv, true
+		}
+	}
+	return SymVal{}, false
+}
+
+func (c *compiler) recordPolySpec(key polySpecKey, sv SymVal) {
+	if len(c.polyScopes) == 0 {
+		c.polyScopes = []map[polySpecKey]SymVal{{}}
+	}
+	idx := len(c.polyScopes) - 1
+	if c.inConst {
+		idx = 0
+	}
+	if c.polyScopes[idx] == nil {
+		c.polyScopes[idx] = map[polySpecKey]SymVal{}
+	}
+	c.polyScopes[idx][key] = sv
 }
 
 func (c *compiler) pushHeapScope() {
 	c.heapScopes = append(c.heapScopes, nil)
+	c.pushPolyScope()
 }
 
 func (c *compiler) popAndEmitHeapScope() {
+	c.popPolyScope()
 	if len(c.heapScopes) <= 1 {
 		return
 	}
@@ -392,6 +441,7 @@ func (c *compiler) popAndEmitHeapScope() {
 // returns the buffers it owned, so the caller can free them at a later point
 // in the same C block (after the last read of anything they back).
 func (c *compiler) popHeapScope() []string {
+	c.popPolyScope()
 	if len(c.heapScopes) <= 1 {
 		return nil
 	}
@@ -540,6 +590,146 @@ func fmtF64Literal(d float64) string {
 	return s
 }
 
+func makeConstFloatLitSym(val float64) SymVal {
+	return SymVal{
+		Kind:     KindFloatLit,
+		Shape:    ScalarShape(KindFloatLit),
+		ConstF64: val,
+		Expr:     fmtF64Literal(val),
+	}
+}
+
+func (c *compiler) promoteIntToFloatLit(v SymVal) SymVal {
+	if v.Kind != KindInt {
+		return v
+	}
+	if iv, ok := parseConstI32Expr(v.Expr); ok {
+		return makeConstFloatLitSym(float64(iv))
+	}
+	vc := v
+	return SymVal{
+		Kind:   KindFloatLit,
+		Shape:  ScalarShape(KindFloatLit),
+		PolyID: c.allocPolyID(),
+		PolyOp: "from_i32",
+		PolyA:  &vc,
+	}
+}
+
+func (c *compiler) makePolyBinary(op string, a, b SymVal) SymVal {
+	if a.Kind == KindInt {
+		a = c.promoteIntToFloatLit(a)
+	}
+	if b.Kind == KindInt {
+		b = c.promoteIntToFloatLit(b)
+	}
+	if a.Kind == KindFloatLit && a.PolyOp == "" && b.Kind == KindFloatLit && b.PolyOp == "" {
+		av, bv := a.ConstF64, b.ConstF64
+		var res float64
+		canFold := true
+		switch op {
+		case "+":
+			res = av + bv
+		case "-":
+			res = av - bv
+		case "*":
+			res = av * bv
+		case "/":
+			if bv == 0.0 {
+				canFold = false
+			} else {
+				res = av / bv
+			}
+		default:
+			canFold = false
+		}
+		if canFold && !math.IsNaN(res) && !math.IsInf(res, 0) {
+			return makeConstFloatLitSym(res)
+		}
+	}
+	ac, bc := a, b
+	return SymVal{
+		Kind:   KindFloatLit,
+		Shape:  ScalarShape(KindFloatLit),
+		PolyID: c.allocPolyID(),
+		PolyOp: op,
+		PolyA:  &ac,
+		PolyB:  &bc,
+	}
+}
+
+func (c *compiler) makePolyUnary(op string, a SymVal) SymVal {
+	if a.Kind == KindInt {
+		a = c.promoteIntToFloatLit(a)
+	}
+	if a.Kind == KindFloatLit && a.PolyOp == "" {
+		av := a.ConstF64
+		var res float64
+		canFold := true
+		switch op {
+		case "negated":
+			res = -av
+		case "sin":
+			res = libmSin(av)
+		case "cos":
+			res = libmCos(av)
+		case "exp":
+			res = libmExp(av)
+		case "sqrt":
+			if av < -1e-6 {
+				canFold = false
+			} else if av < 0.0 {
+				res = 0.0
+			} else {
+				res = math.Sqrt(av)
+			}
+		default:
+			canFold = false
+		}
+		if canFold && !math.IsNaN(res) && !math.IsInf(res, 0) {
+			return makeConstFloatLitSym(res)
+		}
+	}
+	ac := a
+	return SymVal{
+		Kind:   KindFloatLit,
+		Shape:  ScalarShape(KindFloatLit),
+		PolyID: c.allocPolyID(),
+		PolyOp: op,
+		PolyA:  &ac,
+	}
+}
+
+func (c *compiler) makePolySelect(condExpr string, a, b SymVal) SymVal {
+	if a.Kind == KindInt {
+		a = c.promoteIntToFloatLit(a)
+	}
+	if b.Kind == KindInt {
+		b = c.promoteIntToFloatLit(b)
+	}
+	ac, bc := a, b
+	return SymVal{
+		Kind:     KindFloatLit,
+		Shape:    ScalarShape(KindFloatLit),
+		PolyID:   c.allocPolyID(),
+		PolyOp:   "select",
+		PolyCond: condExpr,
+		PolyA:    &ac,
+		PolyB:    &bc,
+	}
+}
+
+func (c *compiler) makePolyPhi64(phi64 SymVal) SymVal {
+	pc := phi64
+	return SymVal{
+		Kind:   KindFloatLit,
+		Shape:  ScalarShape(KindFloatLit),
+		PolyID: c.allocPolyID(),
+		PolyOp: "phi64",
+		PolyA:  &pc,
+	}
+}
+
 func (c *compiler) specializeFloatSym(v SymVal, targetKind Kind) SymVal {
 	if targetKind == KindFloatLit {
 		targetKind = KindFloat
@@ -552,6 +742,15 @@ func (c *compiler) specializeFloatSym(v SymVal, targetKind Kind) SymVal {
 	}
 	if v.Kind == KindFloatLit {
 		if v.PolyOp != "" {
+			if v.PolyID > 0 {
+				key := polySpecKey{id: v.PolyID, kind: targetKind}
+				if cached, ok := c.lookupPolySpec(key); ok {
+					return cached
+				}
+				lowered := c.lowerPolyFloatOp(v, targetKind)
+				c.recordPolySpec(key, lowered)
+				return lowered
+			}
 			return c.lowerPolyFloatOp(v, targetKind)
 		}
 		if c.target == TargetC {
@@ -663,6 +862,16 @@ func (c *compiler) emitConcreteFloatUnary(fk Kind, op string, a SymVal) SymVal {
 
 func (c *compiler) lowerPolyFloatOp(v SymVal, fk Kind) SymVal {
 	switch v.PolyOp {
+	case "from_i32":
+		return c.specializeFloatSym(*v.PolyA, fk)
+	case "phi64":
+		if fk == KindFloat64 {
+			return *v.PolyA
+		}
+		if c.target == TargetC {
+			return c.letScalar(KindFloat, fmt.Sprintf("((double)((float)(%s)))", v.PolyA.Expr))
+		}
+		return c.specializeFloatSym(*v.PolyA, KindFloat)
 	case "select":
 		tv := c.specializeFloatSym(*v.PolyA, fk)
 		fv := c.specializeFloatSym(*v.PolyB, fk)
@@ -739,21 +948,20 @@ func (c *compiler) castSymFloatPrec(v SymVal, toF64 bool, topLevel bool) (SymVal
 	if err != nil {
 		return SymVal{}, err
 	}
-	targetKind := KindFloat
-	if toF64 {
-		targetKind = KindFloat64
-		if c.target != TargetC {
-			c.usesDF64 = true
-		}
-	}
 	var conv func(cur SymVal, sh Shape, isTop bool) (SymVal, error)
 	conv = func(cur SymVal, sh Shape, isTop bool) (SymVal, error) {
 		switch cur.Kind {
 		case KindFloat, KindFloat64, KindFloatLit:
-			return c.specializeFloatSym(cur, targetKind), nil
+			if sh.Kind == KindFloat64 && c.target != TargetC {
+				c.usesDF64 = true
+			}
+			return c.specializeFloatSym(cur, sh.Kind), nil
 		case KindInt:
-			if isTop {
-				return c.specializeFloatSym(cur, targetKind), nil
+			if isTop && IsFloatKind(sh.Kind) {
+				if sh.Kind == KindFloat64 && c.target != TargetC {
+					c.usesDF64 = true
+				}
+				return c.specializeFloatSym(cur, sh.Kind), nil
 			}
 			return cur, nil
 		case KindPair:
@@ -788,7 +996,7 @@ func (c *compiler) castSymFloatPrec(v SymVal, toF64 bool, topLevel bool) (SymVal
 					if err != nil {
 						return SymVal{}, err
 					}
-					return cc.castSymFloatPrec(el, toF64, false)
+					return conv(el, elSh, false)
 				},
 			}
 			return SymVal{Kind: KindArray, Shape: sh, Arr: arr}, nil
@@ -1132,7 +1340,10 @@ func unflattenScalars(s Shape, vars []string, kinds []Kind, idx *int) SymVal {
 
 func (c *compiler) coerceSymForSelect(v SymVal, target Shape) (SymVal, error) {
 	if v.Kind == KindInt && IsFloatKind(target.Kind) {
-		return c.specializeFloatSym(v, DefaultConcreteShape(target).Kind), nil
+		if target.Kind == KindFloatLit {
+			return c.promoteIntToFloatLit(v), nil
+		}
+		return c.specializeFloatSym(v, target.Kind), nil
 	}
 	if v.Kind == KindPair && target.Kind == KindPair {
 		l, err := c.coerceSymForSelect(*v.Left, *target.Left)
@@ -1176,15 +1387,7 @@ func (c *compiler) symSelect(condExpr string, tVal, fVal SymVal) (SymVal, error)
 		case KindZeroCot:
 			return a, nil
 		case KindFloatLit:
-			ac, bc := a, b
-			return SymVal{
-				Kind:     KindFloatLit,
-				Shape:    ScalarShape(KindFloatLit),
-				PolyOp:   "select",
-				PolyCond: condExpr,
-				PolyA:    &ac,
-				PolyB:    &bc,
-			}, nil
+			return c.makePolySelect(condExpr, a, b), nil
 		case KindFloat, KindFloat64, KindInt, KindBool:
 			return c.letScalar(a.Kind, fmt.Sprintf("((%s) ? (%s) : (%s))", condExpr, a.Expr, b.Expr)), nil
 		case KindPair:
@@ -1721,11 +1924,11 @@ func evalConstPolyFloat64(v SymVal) (float64, bool) {
 		case "negated":
 			return -a, true
 		case "sin":
-			return math.Sin(a), true
+			return libmSin(a), true
 		case "cos":
-			return math.Cos(a), true
+			return libmCos(a), true
 		case "exp":
-			return math.Exp(a), true
+			return libmExp(a), true
 		case "sqrt":
 			if a < -1e-6 {
 				return 0, false
@@ -1833,14 +2036,7 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				return true, c.letScalar(KindInt, fmt.Sprintf("((int)((unsigned int)(%s) %s (unsigned int)(%s)))", recv.Expr, sel, b.Expr)), nil
 			}
 			if fk == KindFloatLit {
-				ac, bc := recv, b
-				return true, SymVal{
-					Kind:   KindFloatLit,
-					Shape:  ScalarShape(KindFloatLit),
-					PolyOp: sel,
-					PolyA:  &ac,
-					PolyB:  &bc,
-				}, nil
+				return true, c.makePolyBinary(sel, recv, b), nil
 			}
 			return true, c.emitConcreteFloatBinary(fk, sel, recv, b), nil
 
@@ -1859,34 +2055,14 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				return true, c.letScalar(KindInt, fmt.Sprintf("((int)(-(unsigned int)(%s)))", recv.Expr)), nil
 			}
 			if recv.Kind == KindFloatLit {
-				if recv.PolyOp == "" {
-					return true, SymVal{
-						Kind:     KindFloatLit,
-						Shape:    ScalarShape(KindFloatLit),
-						ConstF64: -recv.ConstF64,
-						Expr:     fmtF64Literal(-recv.ConstF64),
-					}, nil
-				}
-				rc := recv
-				return true, SymVal{
-					Kind:   KindFloatLit,
-					Shape:  ScalarShape(KindFloatLit),
-					PolyOp: "negated",
-					PolyA:  &rc,
-				}, nil
+				return true, c.makePolyUnary("negated", recv), nil
 			}
 			return true, c.emitConcreteFloatUnary(recv.Kind, "negated", recv), nil
 
 		case "sin", "cos", "exp", "sqrt":
 			fk, _, _ := unaryFloatKindAndCost(recv.Kind)
 			if fk == KindFloatLit {
-				rc := recv
-				return true, SymVal{
-					Kind:   KindFloatLit,
-					Shape:  ScalarShape(KindFloatLit),
-					PolyOp: sel,
-					PolyA:  &rc,
-				}, nil
+				return true, c.makePolyUnary(sel, recv), nil
 			}
 			return true, c.emitConcreteFloatUnary(fk, sel, recv), nil
 
@@ -2143,11 +2319,11 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			c.pushHeapScope()
 			probeEl, err := srcArr.ElemAt(c, "0")
 			if err != nil {
-				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+				c.popHeapScope()
 				return true, SymVal{}, err
 			}
 			probeOut, err := c.execBlock(q, []SymVal{probeEl}, "collect:")
-			c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+			c.popHeapScope()
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -2187,16 +2363,16 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			c.pushHeapScope()
 			pA, err := srcA.ElemAt(c, "0")
 			if err != nil {
-				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+				c.popHeapScope()
 				return true, SymVal{}, err
 			}
 			pB, err := srcB.ElemAt(c, "0")
 			if err != nil {
-				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+				c.popHeapScope()
 				return true, SymVal{}, err
 			}
 			probeOut, err := c.execBlock(q, []SymVal{pA, pB}, "with:collect:")
-			c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+			c.popHeapScope()
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -2258,6 +2434,67 @@ func shapeHasFloatLit(s Shape) bool {
 	return false
 }
 
+func promoteFloatLitsToF64Shape(s Shape) Shape {
+	switch s.Kind {
+	case KindFloatLit:
+		return ScalarShape(KindFloat64)
+	case KindPair:
+		return PairShape(promoteFloatLitsToF64Shape(*s.Left), promoteFloatLitsToF64Shape(*s.Right))
+	case KindShape:
+		slots := make([]Shape, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			slots[i] = promoteFloatLitsToF64Shape(sl)
+		}
+		prec := s.ShapePrec
+		if prec == "poly" {
+			prec = "f64"
+		}
+		return NominalShapeWithPrec(s.ShapeName, prec, s.TypeArgs, s.SlotNames, slots)
+	case KindArray:
+		if s.ArrayLen > 0 {
+			return ArrayShape(s.ArrayLen, promoteFloatLitsToF64Shape(*s.Elem))
+		}
+		return SymbolicArrayShape(s.DimSym, promoteFloatLitsToF64Shape(*s.Elem))
+	default:
+		return s
+	}
+}
+
+func (c *compiler) wrapPhi64Sym(v SymVal, polyShape Shape) SymVal {
+	if polyShape.Kind == KindFloatLit && v.Kind == KindFloat64 {
+		return c.makePolyPhi64(v)
+	}
+	switch polyShape.Kind {
+	case KindPair:
+		l := c.wrapPhi64Sym(*v.Left, *polyShape.Left)
+		r := c.wrapPhi64Sym(*v.Right, *polyShape.Right)
+		return SymVal{Kind: KindPair, Shape: polyShape, Left: &l, Right: &r}
+	case KindShape:
+		fields := make([]SymVal, len(v.Fields))
+		for i := range v.Fields {
+			fields[i] = c.wrapPhi64Sym(v.Fields[i], polyShape.SlotShapes[i])
+		}
+		return SymVal{Kind: KindShape, Shape: polyShape, Fields: fields}
+	case KindArray:
+		src := v.Arr
+		elPoly := *polyShape.Elem
+		wrapped := &SymArray{
+			Len:        src.Len,
+			ElemShape:  elPoly,
+			IsComputed: false,
+			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				el, err := src.ElemAt(cc, idxExpr)
+				if err != nil {
+					return SymVal{}, err
+				}
+				return cc.wrapPhi64Sym(el, elPoly), nil
+			},
+		}
+		return SymVal{Kind: KindArray, Shape: polyShape, Arr: wrapped}
+	}
+	return v
+}
+
 func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	if tQ.Kind != KindQuot || fQ.Kind != KindQuot || len(tQ.QuotParams) != 0 || len(fQ.QuotParams) != 0 {
 		return SymVal{}, fmt.Errorf("compile ifTrue:ifFalse: expects two 0-parameter blocks")
@@ -2305,35 +2542,48 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 			if err != nil {
 				return SymVal{}, err
 			}
-			fk = DefaultConcreteShape(ScalarShape(fk)).Kind
-			curOuter := c.lines
-			c.lines = tLines
-			c.indent++
-			ts := c.specializeFloatSym(tv, fk)
-			c.indent--
-			tLines = c.lines
+			if fk == KindFloatLit {
+				if tv.Kind == KindInt {
+					tv = c.promoteIntToFloatLit(tv)
+				}
+				if fv.Kind == KindInt {
+					fv = c.promoteIntToFloatLit(fv)
+				}
+			} else {
+				curOuter := c.lines
+				c.lines = tLines
+				c.indent++
+				c.pushPolyScope()
+				ts := c.specializeFloatSym(tv, fk)
+				c.popPolyScope()
+				c.indent--
+				tLines = c.lines
 
-			c.lines = fLines
-			c.indent++
-			fs := c.specializeFloatSym(fv, fk)
-			c.indent--
-			fLines = c.lines
-			c.lines = curOuter
-			pv := c.fresh("phi")
-			c.emit("%s %s;", c.cType(fk), pv)
-			tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, ts.Expr))
-			fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, fs.Expr))
-			return SymVal{Kind: fk, Shape: ScalarShape(fk), Expr: pv}, nil
+				c.lines = fLines
+				c.indent++
+				c.pushPolyScope()
+				fs := c.specializeFloatSym(fv, fk)
+				c.popPolyScope()
+				c.indent--
+				fLines = c.lines
+				c.lines = curOuter
+				pv := c.fresh("phi")
+				c.emit("%s %s;", c.cType(fk), pv)
+				tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, ts.Expr))
+				fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, fs.Expr))
+				return SymVal{Kind: fk, Shape: ScalarShape(fk), Expr: pv}, nil
+			}
 		}
 		uShape, ok := UnifyShapes(tv.Shape, fv.Shape)
 		if !ok {
 			return SymVal{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s", tv.Shape.String(), fv.Shape.String())
 		}
-		uShape = DefaultConcreteShape(uShape)
 		curOuter := c.lines
 		c.lines = tLines
 		c.indent++
+		c.pushPolyScope()
 		tv, err = c.coerceSymToShape(tv, uShape)
+		c.popPolyScope()
 		c.indent--
 		tLines = c.lines
 		if err != nil {
@@ -2342,7 +2592,9 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 		}
 		c.lines = fLines
 		c.indent++
+		c.pushPolyScope()
 		fv, err = c.coerceSymToShape(fv, uShape)
+		c.popPolyScope()
 		c.indent--
 		fLines = c.lines
 		c.lines = curOuter
@@ -2353,11 +2605,41 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 		switch tv.Kind {
 		case KindZeroCot:
 			return tv, nil
+		case KindFloatLit:
+			if len(tLines) == 0 && len(fLines) == 0 && len(tHeap) == 0 && len(fHeap) == 0 && len(tAssigns) == 0 && len(fAssigns) == 0 {
+				return c.makePolySelect(cond.Expr, tv, fv), nil
+			}
+			c.lines = tLines
+			c.indent++
+			c.pushPolyScope()
+			ts64 := c.specializeFloatSym(tv, KindFloat64)
+			c.popPolyScope()
+			c.indent--
+			tLines = c.lines
+
+			c.lines = fLines
+			c.indent++
+			c.pushPolyScope()
+			fs64 := c.specializeFloatSym(fv, KindFloat64)
+			c.popPolyScope()
+			c.indent--
+			fLines = c.lines
+			c.lines = curOuter
+
+			pv := c.fresh("phi")
+			c.emit("%s %s;", c.cType(KindFloat64), pv)
+			tAssigns = append(tAssigns, fmt.Sprintf("%s = %s;", pv, ts64.Expr))
+			fAssigns = append(fAssigns, fmt.Sprintf("%s = %s;", pv, fs64.Expr))
+			return c.makePolyPhi64(SymVal{Kind: KindFloat64, Shape: ScalarShape(KindFloat64), Expr: pv}), nil
 		case KindArray:
 			if tv.Arr == fv.Arr {
 				return tv, nil
 			}
-			stride := c.flatSlots(tv.Arr.ElemShape)
+			storeShape := tv.Shape
+			if shapeHasFloatLit(storeShape) {
+				storeShape = promoteFloatLitsToF64Shape(storeShape)
+			}
+			stride := c.flatSlots(*storeShape.Elem)
 			if stride == 0 {
 				return tv, nil
 			}
@@ -2369,11 +2651,18 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 				saved, savedIndent := c.lines, c.indent
 				c.lines, c.indent = nil, 0
 				c.pushHeapScope()
-				err := c.writeToBuf(buf, "0", v)
+				vc := v
+				var cErr error
+				if !vc.Shape.Equal(storeShape) {
+					vc, cErr = c.coerceSymToShape(vc, storeShape)
+				}
+				if cErr == nil {
+					cErr = c.writeToBuf(buf, "0", vc)
+				}
 				c.popAndEmitHeapScope()
 				lines := c.lines
 				c.lines, c.indent = saved, savedIndent
-				return lines, err
+				return lines, cErr
 			}
 			tl, err := fill(tv)
 			if err != nil {
@@ -2385,7 +2674,11 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 			}
 			tAssigns = append(tAssigns, tl...)
 			fAssigns = append(fAssigns, fl...)
-			return c.readFromBuf(buf, "0", tv.Shape), nil
+			loaded := c.readFromBuf(buf, "0", storeShape)
+			if !storeShape.Equal(tv.Shape) {
+				return c.wrapPhi64Sym(loaded, tv.Shape), nil
+			}
+			return loaded, nil
 		case KindPair:
 			l, err := mergeSym(*tv.Left, *fv.Left, false)
 			if err != nil {
@@ -2422,27 +2715,29 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	if err != nil {
 		return SymVal{}, err
 	}
-	c.emit("if (%s) {", cond.Expr)
-	c.lines = append(c.lines, tLines...)
-	c.indent++
-	for _, asgn := range tAssigns {
-		c.emit("%s", asgn)
+	if len(tLines) > 0 || len(fLines) > 0 || len(tAssigns) > 0 || len(fAssigns) > 0 || len(tHeap) > 0 || len(fHeap) > 0 {
+		c.emit("if (%s) {", cond.Expr)
+		c.lines = append(c.lines, tLines...)
+		c.indent++
+		for _, asgn := range tAssigns {
+			c.emit("%s", asgn)
+		}
+		for i := len(tHeap) - 1; i >= 0; i-- {
+			c.emit("free(%s);", tHeap[i])
+		}
+		c.indent--
+		c.emit("} else {")
+		c.lines = append(c.lines, fLines...)
+		c.indent++
+		for _, asgn := range fAssigns {
+			c.emit("%s", asgn)
+		}
+		for i := len(fHeap) - 1; i >= 0; i-- {
+			c.emit("free(%s);", fHeap[i])
+		}
+		c.indent--
+		c.emit("}")
 	}
-	for i := len(tHeap) - 1; i >= 0; i-- {
-		c.emit("free(%s);", tHeap[i])
-	}
-	c.indent--
-	c.emit("} else {")
-	c.lines = append(c.lines, fLines...)
-	c.indent++
-	for _, asgn := range fAssigns {
-		c.emit("%s", asgn)
-	}
-	for i := len(fHeap) - 1; i >= 0; i-- {
-		c.emit("free(%s);", fHeap[i])
-	}
-	c.indent--
-	c.emit("}")
 	return out, nil
 }
 
@@ -2453,12 +2748,12 @@ func (c *compiler) inferFoldAccShape(arrV, acc, op SymVal, caller string) (Shape
 		c.pushHeapScope()
 		probeEl, err := arrV.Arr.ElemAt(c, "0")
 		if err != nil {
-			c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+			c.popHeapScope()
 			c.lines, c.nextID, c.usesDF64, c.metalScratchWords = savedLines, savedID, savedDF64, savedScratch
 			return Shape{}, err
 		}
 		probeNext, err := c.execBlock(op, []SymVal{acc, probeEl}, caller)
-		c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+		c.popHeapScope()
 		c.lines, c.nextID, c.usesDF64, c.metalScratchWords = savedLines, savedID, savedDF64, savedScratch
 		if err != nil {
 			return Shape{}, err
