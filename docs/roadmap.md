@@ -40,10 +40,10 @@ Evaluating Laminate v1 against **G1–G7** and **C1–C9** exposes eight structu
 
 Before adding v2 precision, `.lay`, or solver AD passes, Laminate replaces its concatenative frontend outright with **Value Smalltalk** (full grammar, dispatch rules, Smalltalk-80 differences, and `L_static` ledger in **[`docs/value-smalltalk.md`](value-smalltalk.md)**):
 
-- **Tonel-style definitions (`Receiver >> selector [ ... ]`), typed `Shape`s, & `Namespace`s:**
-  - `Shape named: #Panel slots: #(p0 p1 p2 p3) types: { Vec3. Vec3. Vec3. Vec3 }.` (with `types:` defaulting to all-`Float` when omitted, plus `.lay` buffer-bundle `Shape`s like `VOFState`) declares an unboxed compile-time `SymVal` product type with fixed ABI layout (`0` SSA ops to construct via `Panel p0: ...` or read via `self p0`), while `{ a. b }` packs anonymous right-nested tuples and `Namespace named: #Rankine.` declares explicit stateless helper modules.
+- **Declarative top-level headers (`import`, `namespace`, `shape`, `Receiver >> selector [ ... ]`):**
+  - `shape Panel { Vec3 p0. Vec3 p1. Vec3 p2. Vec3 p3 }` (plus `.lay` buffer-bundle `shape`s like `VOFState`) declares an unboxed compile-time `SymVal` product type with statically typed slots and fixed ABI layout (`0` SSA ops to construct via `Panel p0: ...` or read via `self p0`), while `{ a. b }` packs anonymous right-nested tuples and `namespace Rankine` declares explicit stateless helper modules.
   - `Type >> selector [ ... ]` and `Shape class >> selector [ ... ]` define zero-cost inlined helper plies with single-receiver static dispatch over an acyclic DAG (enabling shape-specific operator overloading like `Complex >> *` and `Vec3 >> +`, with mixed scalar scaling written via keyword sends like `v scale: 0.5`).
-  - `Kernel >> kw1: (p1 : Type1) kw2: (p2 : Type2) [ ... ]` defines exported GPU/C99/Swift entrypoints with **required parameter type annotations** (including product buffer extents `[N*N]f64`) whose keyword selectors map 1-for-1 onto labeled Swift APIs (**C8**).
+  - `Kernel >> kw1: Type1 p1 kw2: Type2 p2 [ ... ]` defines exported GPU/C99/Swift entrypoints with **required prefix parameter types** (including runtime array dimensions `[]T`, `[N]T`, and `[N*N]f64`—making `lam compile` and `lam grad` 100% self-contained with no `problems.json` dependency) whose keyword selectors map 1-for-1 onto labeled Swift APIs (**C8**).
 - **Math-safe binary sub-tiers inside Unary > Binary > Keyword:** **Unary** (`theta cos`, `panel f64`, `9 iota`) **> Binary** (`* / %` > `+ -` > `= ~= < > <= >=` > `& |`) **> Keyword** (`small select: maclaurin else: exact`).
 - **Native Smalltalk eager MUX vs. lazy branch:** Value-argument `cond select: t else: f` lowers to an eager branchless hardware MUX (carrying per-value `fault_bits` tainting in §6.1), whereas block-argument `cond ifTrue: [ ... ] ifFalse: [ ... ]` lowers to structured control flow (`branch`).
 - **Scope-local `| temps |`, immutable `[ :x | ... ]` block capture, & no `^`:** `:=` binds only temporaries declared in the current method/block's `| ... |` bar (rejecting non-final bare expressions, unassigned reads, and `^`), normalizing every ply directly into flat A-Normal Form for `SymVal` SROA, partial evaluation, and compact `lam grad` output with collision-free nominal cotangent and tape `Shape`s (`<Recv>_<words>_<k>Grad`, `<Recv>_<words>_<k>Tape`, and 0-byte `ZeroCot` slots for non-differentiable or inactive buffers).
@@ -110,7 +110,7 @@ To add runtime buffer sizes (**C2**), linear solves (**C3, C5**), convergence lo
 
 ### 4.2 `.lay` Stage Vocabulary (13 Stage Primitives)
 
-`.lay` shares `.lam`'s syntax (`Corpus import: '...'.`, `Shape named:slots:.`, `Namespace named:.`, `Type >> selector [ ... ]`, `Kernel >> selector [ ... ]`), `{ ... }` zero-copy tuple routing (packing equal-length `[N]` buffers and `shift3d:` views without copying memory), lazy runtime `n iota` index ranges (`n iota collect: [ :i | ... ]`), direct **host-scalar `.lam` ply sends**, plus **13 stage primitives**:
+`.lay` shares `.lam`'s syntax (`import '...'`, `shape Name { ... }`, `namespace Name`, `Type >> selector [ ... ]`, `Kernel >> selector [ ... ]`), `{ ... }` zero-copy tuple routing (packing equal-length `[N]` buffers and `shift3d:` views without copying memory), lazy runtime `n iota` index ranges (`n iota collect: [ :i | ... ]`), direct **host-scalar `.lam` ply sends**, plus **13 stage primitives**:
 
 #### Fused Data-Parallel Dispatchers & Structured Views (0 forward intermediate DRAM buffers)
 
@@ -155,7 +155,7 @@ Because `.lam` is pure, total, acyclic, and directly normalized to Value Smallta
 
 ## 5. Coupled Two-Level Reverse-Mode AD (`lam grad` on `.lay` + `.lam`)
 
-Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .lay`, synthesizing `Kernel >> ... vjp: (dOut : OutType)` returning `<Kernel_<words>_<k>Grad>` with `0`-byte `ZeroCot` slots for non-differentiable or inactive buffers) and automatically invokes `.lam -> .lam` ANF reverse-mode AD on every referenced ply. Every `.lay` primitive has an exact source-to-source VJP:
+Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .lay`, synthesizing `Kernel >> ... vjp: OutType dOut` returning `<Kernel_<words>_<k>Grad>` with `0`-byte `ZeroCot` slots for non-differentiable or inactive buffers) and automatically invokes `.lam -> .lam` ANF reverse-mode AD on every referenced ply. Every `.lay` primitive has an exact source-to-source VJP:
 
 | `.lay` Message | Reverse-Mode Lowering (`lam grad`) | Memory & Determinism |
 |---|---|---|
@@ -206,10 +206,29 @@ Running `lam grad` on a `.lay` file differentiates the stage graph (`.lay -> .la
 
 ```smalltalk
 "kochin.lam — per-(mode, panel) df64 quadrature ply"
-Shape named: #Complex slots: #(re im).
-Shape named: #Vec3 slots: #(x y z).
-Shape named: #KochinMode slots: #(kx ky weight).
-Shape named: #Panel slots: #(p0 p1 p2 p3) types: { Vec3. Vec3. Vec3. Vec3 }.
+shape Complex {
+    Float re.
+    Float im
+}
+
+shape Vec3 {
+    Float x.
+    Float y.
+    Float z
+}
+
+shape KochinMode {
+    Float kx.
+    Float ky.
+    Float weight
+}
+
+shape Panel {
+    Vec3 p0.
+    Vec3 p1.
+    Vec3 p2.
+    Vec3 p3
+}
 
 Complex >> normSq [
     self re sq + self im sq
@@ -223,9 +242,9 @@ KochinMode >> pairWithPanel: panel [
 
 ```smalltalk
 "kochin.lay — parallel 2D tree reduction across all M * P threads"
-Corpus import: 'kochin.lam'.
+import 'kochin.lam'
 
-Kernel >> kochinRwWeights: (weights : [M]f64) modes: (modes : [M]KochinMode) panels: (panels : [P]Panel) [
+Kernel >> kochinRwWeights: [M]f64 weights modes: [M]KochinMode modes panels: [P]Panel panels [
     | amps |
     amps := modes reduce2dWith: panels
                           init: (Complex re: 0.0 im: 0.0) f64
@@ -242,8 +261,8 @@ Running `lam grad -corpus kochin.lay -word Kernel.kochinRwWeights:modes:panels:`
 ### M2: Free-Surface Rankine BEM (`rankine.lay`)
 
 ```smalltalk
-Corpus import: 'rankine.lam'.
-Namespace named: #Rankine.
+import 'rankine.lam'
+namespace Rankine
 
 Rankine >> solvePhiPanels: panels bc: bc [
     | aMat rhs |
@@ -252,7 +271,7 @@ Rankine >> solvePhiPanels: panels bc: bc [
     aMat luSolve: rhs
 ]
 
-Kernel >> rankineEquilibriumPanels: (panels : [N]Panel) initAttitude: (att0 : Attitude) [
+Kernel >> rankineEquilibriumPanels: [N]Panel panels initAttitude: Attitude att0 [
     | eqAtt |
     eqAtt := att0 convergeTol: 1e-8
                      maxIters: 40
@@ -264,7 +283,7 @@ Kernel >> rankineEquilibriumPanels: (panels : [N]Panel) initAttitude: (att0 : At
 ### V1: Mixed-Precision Defect-Correction VOF Time Polish (`vof.lay`)
 
 ```smalltalk
-Corpus import: 'vof.lam'.
+import 'vof.lam'
 
 Buffer >> mgVcycleF32: mesh [
     "4-level f32 V-cycle across block buffers using #zero halo shift3d:by:halo:"
@@ -280,7 +299,7 @@ Buffer >> pressurePoissonOn: mesh from: p0 [
          precond: [ :r | r mgVcycleF32: mesh ]
 ]
 
-Kernel >> vofStage3Panels: (panels : [P]Panel) mesh: (amrMesh : AMRMesh) init: (state0 : VOFState) steps: (nSteps : i32) [
+Kernel >> vofStage3Panels: [P]Panel panels mesh: AMRMesh amrMesh init: VOFState state0 steps: i32 nSteps [
     | cutMesh finalState |
     cutMesh := panels embedSmoothCutCells: amrMesh.
     finalState := state0 evolveSteps: nSteps
@@ -306,10 +325,10 @@ Each module completed in Phases 1–3 progresses through `Chine#178`'s three ado
 ### Phase 1 — Value Smalltalk Frontend, Split Precision, `check -grad`, Core `.lay`, and Swift Codegen
 *Replaces the concatenative v1 frontend first, then brings `Kochin` + `vjp:` and closed-form **M1** (`panel_influence` primal/`vjp:` and fixed-waterline `lam_hydro` `Volume, CB, BM_L`) through **Experimental $\rightarrow$ Optional $\rightarrow$ Default** (and re-baselines Chine's already-Default `froude_blended` onto v2). Generic Swift `DualScalar` panel influence stays until Phase 2 (`M2`), and `lam_hydro`'s sinkage–trim root-finder waits for Phase 2 `convergeTol:maxIters:step:` (`C4`).*
 
-1. **Value Smalltalk frontend, static `Shape`s, ANF `lam grad`, & clean `examples/` cutover ([`docs/value-smalltalk.md`](value-smalltalk.md)):**
-   - Replace `pkg/ast/` with Value Smalltalk (`Corpus import:`, `Shape named:slots:`, `Namespace named:`, `Type >> selector`, typed `Kernel >> selector`, `[ :x | ... ]` blocks, `{ ... }` tuples, math-safe binary precedence, explicit v1-syntax detection error, and re-baselined `L_static`).
-   - Lower through `SymVal` SROA (`pkg/lam/compile.go`), `vm.go` (`W_dyn`), `lam pipeline -schedule`, and ANF `lam grad` (`pkg/lam/grad.go`); port all Go tests, `examples/geometry`, `examples/stencil3d`, and `scripts/build_docs.py`.
-   - **Step 1 gate & external pinning:** Every existing `problems.json` fixture passes on VM, C99, and Metal (`-backend all`), and per-problem `W_dyn` is unchanged (or any delta is documented). `laminate-physics` and Chine remain pinned to the pre-Step-1 v1 `lam` commit until Step 5 migrates `laminate-physics` directly to `.lam` + `.lay`.
+1. **Value Smalltalk frontend, static `shape`s, self-contained `Kernel` ABI, ANF `lam grad`, & clean `examples/` cutover ([`docs/value-smalltalk.md`](value-smalltalk.md)):**
+   - Replace `pkg/ast/` with Value Smalltalk (`import '...'`, `shape Name { ... }`, `namespace Name`, `Type >> selector`, typed `Kernel >> kw: Type param`, `[ :x | ... ]` blocks, `{ ... }` tuples, math-safe binary precedence, explicit v1-syntax detection error, and re-baselined `L_static`).
+   - Lower through `SymVal` SROA (`pkg/lam/compile.go`, passing runtime `int` dimension arguments for `[]T` / `[N]T` so `lam compile` and `lam grad` require zero `problems.json`), `vm.go` (`W_dyn`), `lam pipeline -schedule`, and ANF `lam grad` (`pkg/lam/grad.go`); port all Go tests, `examples/geometry`, `examples/stencil3d`, and `scripts/build_docs.py`.
+   - **Step 1 gate & external pinning:** Every ported test fixture in `examples/` passes on VM, C99, and Metal (`lam check -backend all`), and per-entrypoint `W_dyn` is unchanged (or any delta is documented). `laminate-physics` and Chine remain pinned to the pre-Step-1 v1 `lam` commit until Step 5 migrates `laminate-physics` directly to `.lam` + `.lay`.
 2. **Split precision (`C1`, `G2–G4`):** `f32`/`f64` `Shape`- and `Tuple`-recursive unary casts, 64-bit `double` VM & C99 oracle (`clang -O3 -ffp-contract=off`), optional `-backend c-emu` (`float` + `df64` in C with C `df64` non-contraction unit tests), Metal `df64` arithmetic/transcendentals + IEEE `double` (`ulong`) buffer unpack/pack, live-GPU `df64` non-contraction tests under `MTLMathModeSafe`, `[1e-28, 1e35]` literal range guard, `W_dyn` `df64` weights, and per-problem `tol` (requiring a linked G3 budget whenever `tol > 1e-6`).
 3. **Compile-time partial evaluation & AD zero-pruning:** 64-bit ANF constant folding with value-carried `KnownFault` ahead of `W_dyn`/`grad`/codegen, `Known(bool)` `select:else:`/`ifTrue:ifFalse:` specialization, hoisting `Known` tables to Metal `constant` / C99 `static const` memory, op-budgeted literal-fold unrolling (cumulative trip product `<= 32`, `<= 512` ops), and structural-zero (`0_adj`) cotangent elision + unselected `select:else:` arm adjoint skipping in `lam grad`.
 4. **Fault, IEEE, and exhaustive gradient gates (`G4`, `G5`, `G6`):** Value-carried `select:else:`-safe `fault_bits` ABI (`cond.fault | ...`, `idx.fault`, `0` `W_dyn` cost) across VM, C99, `c-emu`, and Metal (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise`); `lam check -grad` full-coordinate step-scanned central-FD harness against 64-bit C99; and `vjp:` entrypoints checked as first-class Metal parity fixtures in `lam check -backend all`.
