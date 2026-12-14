@@ -3,8 +3,10 @@ package lam
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
@@ -297,7 +299,30 @@ type VM struct {
 	OpHalfUnits int64 // exact dynamic weighted op accumulator in half-units (2 = 1.0, 3 = 1.5, 8 = 4.0)
 	MaxSteps    int
 	depth       int
+
+	// Untaken-arm shape inference for `ifTrue:ifFalse:` is a symbolic compile of
+	// the arm; it is cached per block and capture signature so a branch inside a
+	// hot loop pays for it once, not once per evaluation.
+	branchSC         *compiler
+	branchShapeCache map[branchShapeKey]branchShapeEntry
 }
+
+// branchShapeKey identifies a block closure by its AST body and the shapes of
+// everything it captures (`sig`).
+type branchShapeKey struct {
+	body unsafe.Pointer
+	leaf string
+	sig  string
+}
+
+type branchShapeEntry struct {
+	shape Shape
+	// needsConcrete is set on the int-abstract entry when the arm could not be
+	// compiled without knowing the captured integer values.
+	needsConcrete bool
+}
+
+const maxBranchShapeCacheEntries = 8192
 
 func (vm *VM) DynamicOpCost() float64 {
 	return float64(vm.OpHalfUnits) * 0.5
@@ -1144,8 +1169,58 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 }
 
 func (vm *VM) inferUnchosenBranchShape(q Value) (Shape, error) {
-	sc := newCompiler(vm.Corpus, TargetC)
-	symQ := valToScratchSym(sc, q)
+	if vm.branchSC == nil || vm.branchSC.corpus != vm.Corpus {
+		vm.branchSC = newCompiler(vm.Corpus, TargetC)
+		vm.branchShapeCache = map[branchShapeKey]branchShapeEntry{}
+	}
+	if len(vm.branchShapeCache) > maxBranchShapeCacheEntries {
+		vm.branchShapeCache = map[branchShapeKey]branchShapeEntry{}
+	}
+	bodyPtr, leaf := quotBodyIdentity(q.QuotBody)
+
+	// First try with captured integers left abstract: when that compiles, the
+	// arm's shape does not depend on their values, so one entry serves every
+	// evaluation (e.g. a block capturing a loop index).
+	var sb strings.Builder
+	writeBranchCaptureSig(&sb, q, false)
+	absKey := branchShapeKey{body: bodyPtr, leaf: leaf, sig: sb.String()}
+	ent, ok := vm.branchShapeCache[absKey]
+	if !ok {
+		shape, err := vm.compileBranchArmShape(q, false)
+		ent = branchShapeEntry{shape: shape, needsConcrete: err != nil}
+		vm.branchShapeCache[absKey] = ent
+	}
+	if !ent.needsConcrete {
+		return ent.shape, nil
+	}
+
+	// The arm needs compile-time integer values (array lengths, slice bounds),
+	// or is genuinely ill-typed: compile it against the actual values.
+	sb.Reset()
+	writeBranchCaptureSig(&sb, q, true)
+	concKey := branchShapeKey{body: bodyPtr, leaf: leaf, sig: sb.String()}
+	if ent, ok := vm.branchShapeCache[concKey]; ok {
+		return ent.shape, nil
+	}
+	shape, err := vm.compileBranchArmShape(q, true)
+	if err != nil {
+		return Shape{}, err
+	}
+	vm.branchShapeCache[concKey] = branchShapeEntry{shape: shape}
+	return shape, nil
+}
+
+func (vm *VM) compileBranchArmShape(q Value, concreteInts bool) (Shape, error) {
+	sc := vm.branchSC
+	// The scratch compiler is reused only for its corpus maps; its emitted code
+	// is never read, so drop it (and the SSA budget it consumed) every time.
+	sc.lines, sc.constLines = nil, nil
+	sc.constCache = map[string]SymVal{}
+	sc.indent, sc.nextID, sc.nextConstID, sc.depth = 1, 0, 0, 0
+	sc.inConst = false
+	sc.metalScratchWords = 0
+	sc.heapScopes = [][]string{nil}
+	symQ := valToScratchSymInts(sc, q, concreteInts)
 	out, err := sc.execBlock(symQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
 		return Shape{}, err
@@ -1156,24 +1231,104 @@ func (vm *VM) inferUnchosenBranchShape(q Value) (Shape, error) {
 	return out.Shape, nil
 }
 
-func valToScratchSym(sc *compiler, v Value) SymVal {
+// quotBodyIdentity returns a cheap identity for a block body. Copies of an
+// ast.Body share their slices and child pointers, so the address of the first
+// child identifies the source block; a body that is a single leaf expression
+// has no children and is identified by the leaf's contents instead.
+func quotBodyIdentity(b ast.Body) (unsafe.Pointer, string) {
+	if len(b.Assigns) > 0 {
+		return unsafe.Pointer(&b.Assigns[0]), ""
+	}
+	r := b.Result
+	switch {
+	case r.Receiver != nil:
+		return unsafe.Pointer(r.Receiver), ""
+	case r.BlockBody != nil:
+		return unsafe.Pointer(r.BlockBody), ""
+	case len(r.Args) > 0:
+		return unsafe.Pointer(&r.Args[0]), ""
+	case len(r.Tuple) > 0:
+		return unsafe.Pointer(&r.Tuple[0]), ""
+	}
+	return nil, fmt.Sprintf("%d|%d|%g|%t|%s|%t|%s|%s|%s", r.Kind, r.IntVal, r.FloatVal, r.BoolVal,
+		r.Sym, r.IsConst, r.Selector, r.TargetShape, r.TargetModule)
+}
+
+// writeBranchCaptureSig writes everything about a block's captures that can
+// affect the shape its body compiles to: capture names and shapes, nested
+// block identities, and (when withInts is set) captured integer values.
+func writeBranchCaptureSig(sb *strings.Builder, q Value, withInts bool) {
+	names := make([]string, 0, len(q.QuotCapt))
+	for k := range q.QuotCapt {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		sb.WriteString(k)
+		sb.WriteByte('=')
+		writeBranchValueSig(sb, q.QuotCapt[k], withInts)
+		sb.WriteByte(';')
+	}
+	if q.QuotHasSelf && q.QuotSelf != nil {
+		sb.WriteString("self=")
+		writeBranchValueSig(sb, *q.QuotSelf, withInts)
+	}
+}
+
+func writeBranchValueSig(sb *strings.Builder, v Value, withInts bool) {
+	switch v.Kind {
+	case KindInt:
+		sb.WriteString("i32")
+		if withInts {
+			sb.WriteByte('#')
+			sb.WriteString(strconv.FormatInt(int64(v.I32), 10))
+		}
+	case KindPair:
+		sb.WriteByte('{')
+		writeBranchValueSig(sb, *v.Left, withInts)
+		sb.WriteByte('.')
+		writeBranchValueSig(sb, *v.Right, withInts)
+		sb.WriteByte('}')
+	case KindShape:
+		sb.WriteString(v.Shape.String())
+		sb.WriteByte('(')
+		for i := range v.Fields {
+			writeBranchValueSig(sb, v.Fields[i], withInts)
+			sb.WriteByte(',')
+		}
+		sb.WriteByte(')')
+	case KindQuot:
+		ptr, leaf := quotBodyIdentity(v.QuotBody)
+		fmt.Fprintf(sb, "[%p|%s|%s|", ptr, leaf, strings.Join(v.QuotParams, ","))
+		writeBranchCaptureSig(sb, v, withInts)
+		sb.WriteByte(']')
+	default:
+		// Floats, bools and arrays compile to opaque reads: only the shape matters.
+		sb.WriteString(v.Shape.String())
+	}
+}
+
+func valToScratchSymInts(sc *compiler, v Value, concreteInts bool) SymVal {
 	switch v.Kind {
 	case KindZeroCot:
 		return SymVal{Kind: KindZeroCot, Shape: v.Shape}
 	case KindFloat:
 		return SymVal{Kind: KindFloat, Shape: v.Shape, Expr: "in_f32"}
 	case KindInt:
-		return SymVal{Kind: KindInt, Shape: v.Shape, Expr: strconv.FormatInt(int64(v.I32), 10)}
+		if !concreteInts {
+			return SymVal{Kind: KindInt, Shape: v.Shape, Expr: "in_i32"}
+		}
+		return SymVal{Kind: KindInt, Shape: v.Shape, Expr: fmtI32Literal(v.I32)}
 	case KindBool:
 		return SymVal{Kind: KindBool, Shape: v.Shape, Expr: "in_bool"}
 	case KindPair:
-		l := valToScratchSym(sc, *v.Left)
-		r := valToScratchSym(sc, *v.Right)
+		l := valToScratchSymInts(sc, *v.Left, concreteInts)
+		r := valToScratchSymInts(sc, *v.Right, concreteInts)
 		return SymVal{Kind: KindPair, Shape: v.Shape, Left: &l, Right: &r}
 	case KindShape:
 		fields := make([]SymVal, len(v.Fields))
 		for i := range v.Fields {
-			fields[i] = valToScratchSym(sc, v.Fields[i])
+			fields[i] = valToScratchSymInts(sc, v.Fields[i], concreteInts)
 		}
 		return SymVal{Kind: KindShape, Shape: v.Shape, Fields: fields}
 	case KindArray:
@@ -1181,7 +1336,7 @@ func valToScratchSym(sc *compiler, v Value) SymVal {
 	case KindQuot:
 		capt := make(map[string]SymVal, len(v.QuotCapt))
 		for k, cv := range v.QuotCapt {
-			capt[k] = valToScratchSym(sc, cv)
+			capt[k] = valToScratchSymInts(sc, cv, concreteInts)
 		}
 		sq := SymVal{
 			Kind:        KindQuot,
@@ -1192,7 +1347,7 @@ func valToScratchSym(sc *compiler, v Value) SymVal {
 			QuotHasSelf: v.QuotHasSelf,
 		}
 		if v.QuotHasSelf && v.QuotSelf != nil {
-			sv := valToScratchSym(sc, *v.QuotSelf)
+			sv := valToScratchSymInts(sc, *v.QuotSelf, concreteInts)
 			sq.QuotSelf = &sv
 		}
 		return sq

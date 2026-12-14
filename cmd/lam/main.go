@@ -230,6 +230,7 @@ func cmdCompile(args []string) error {
 	}
 
 	var ck, mk *lam.CompiledKernel
+	synthInput := false
 	if *probsPath != "" && *dimsSpec == "" {
 		probs, err := lam.LoadLamProblems(*probsPath)
 		if err != nil {
@@ -256,6 +257,7 @@ func cmdCompile(args []string) error {
 				inShapes[i] = lam.ResizeArrayShapes(inShapes[i], oldN, *resizeN)
 			}
 			outShape = lam.ResizeArrayShapes(outShape, oldN, *resizeN)
+			synthInput = true
 			ck, mk, err = lam.BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, *outDir)
 		} else {
 			ck, mk, err = lam.BuildBenchmarkBinaries(c, kd, inVals, outShape, *outDir)
@@ -268,10 +270,16 @@ func cmdCompile(args []string) error {
 		if err != nil {
 			return err
 		}
+		synthInput = true
 		ck, mk, err = lam.BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, *outDir)
 		if err != nil {
 			return err
 		}
+	}
+	if synthInput && lam.ShapesHaveNonFloatLeaves(ck.InShapes) {
+		fmt.Fprintf(os.Stderr, "warning: kernel %s has i32/bool inputs; the synthetic input.bin sets every i32 to 1 and every bool to true.\n"+
+			"         If those inputs must satisfy a relation (e.g. lattice dims whose product is the array length), the benchmark\n"+
+			"         will trap or time the wrong path: build from a fixture instead with -problems <file> (and no -dims).\n", sel)
 	}
 
 	fmt.Printf("Compiled kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)
@@ -293,7 +301,7 @@ func cmdGrad(args []string) error {
 	target := fs.String("word", "", "shell-safe target: kernel.<sel> (or <sel>), <Module>.<sel>, or <Receiver>.<sel> (use mul:, add:, etc. for binary ops)")
 	inSpec := fs.String("in", "", "semicolon-separated input types for helper plies, e.g. \"Complex[4]; f32\" (not needed for kernel targets)")
 	activeSpec := fs.String("active", "", "optional comma-separated 1/0 activity mask")
-	outName := fs.String("name", "", "optional custom VJP selector / stem name")
+	outName := fs.String("name", "", "optional custom VJP selector, e.g. \"areaVjp:\" or \"rot:by:vjp:\": same keyword count as the default VJP and ending in vjp:/Vjp:; the Grad/Tape shapes and Fwd/Bwd names are derived from it")
 	split := fs.Bool("split", false, "also emit nominal Tape shape, Fwd method/kernel, and Bwd method/kernel")
 	keepPrimal := fs.Bool("keep-primal", false, "return { primalOut. gradShape } from combined VJP")
 	writeInPlace := fs.Bool("write", false, "idempotently write or replace generated declarations in place")

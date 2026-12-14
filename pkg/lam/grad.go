@@ -3438,18 +3438,15 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 		return nil, err
 	}
 
-	words, arity := ast.SelectorWordsAndArity(kd.Selector)
-	wordJoin := strings.Join(words, "_")
-	tag := kd.Module + "_Kernel"
-	stem := fmt.Sprintf("%s_%s_%d", tag, wordJoin, arity)
-	if opts.CustomName != "" {
-		cleanCustom, err := sanitizeGradCustomStem(opts.CustomName)
-		if err != nil {
-			return nil, err
-		}
-		stem = fmt.Sprintf("%s_%s_%d", tag, cleanCustom, arity)
+	names, err := ast.GradNamesForKernel(kd.Module, kd.Selector, kd.Keywords, opts.CustomName)
+	if err != nil {
+		return nil, err
 	}
+	stem := names.Stem
 	if err := checkGradStemCollision(c, stem, kd.Selector, true); err != nil {
+		return nil, err
+	}
+	if err := checkGradSelectorCollision(c, kd.Module, "", names, opts.Split); err != nil {
 		return nil, err
 	}
 
@@ -3483,20 +3480,11 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 		vjpRetType = ast.TypeExpr{Kind: ast.TypeTuple, Tuple: []ast.TypeExpr{dOutType, vjpRetType}}
 	}
 
-	var vjpKws []string
+	vjpKws := names.VJPKws
 	var vjpParams []ast.KernelParam
 	if len(kd.Keywords) == 0 {
-		kw := kd.Selector + "Vjp:"
-		if opts.CustomName != "" {
-			kw = ensureTrailingColon(opts.CustomName)
-		}
-		vjpKws = []string{kw}
 		vjpParams = []ast.KernelParam{{Name: dOutName, Type: dOutType}}
 	} else {
-		vjpKws = append(append([]string(nil), kd.Keywords...), "vjp:")
-		if opts.CustomName != "" && strings.Count(opts.CustomName, ":") == len(vjpKws) {
-			vjpKws = splitSelectorKeywords(opts.CustomName)
-		}
 		vjpParams = append(append([]ast.KernelParam(nil), normParams...), ast.KernelParam{Name: dOutName, Type: dOutType})
 	}
 	vjpKernel := &ast.KernelDecl{
@@ -3515,15 +3503,7 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 		return nil, err
 	}
 	tapeVal := constructTapeShapeExpr(tapeShape, fwdTapes)
-	var fwdSel string
-	var fwdKws []string
-	if len(kd.Keywords) == 0 {
-		fwdSel = kd.Selector + "Fwd"
-	} else {
-		fwdKws = append([]string(nil), kd.Keywords...)
-		fwdKws[0] = strings.TrimSuffix(fwdKws[0], ":") + "Fwd:"
-		fwdSel = strings.Join(fwdKws, "")
-	}
+	fwdSel, fwdKws := names.FwdSel, names.FwdKws
 	fwdKernel := &ast.KernelDecl{
 		Module:     kd.Module,
 		Selector:   fwdSel,
@@ -3541,8 +3521,7 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 	if err != nil {
 		return nil, err
 	}
-	bwdKw0 := fmt.Sprintf("%s_%d_bwd:", wordJoin, arity)
-	bwdKws := []string{bwdKw0, "dOut:"}
+	bwdKws := names.BwdKws
 	bwdKernel := &ast.KernelDecl{
 		Module:   kd.Module,
 		Selector: strings.Join(bwdKws, ""),
@@ -3624,21 +3603,19 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 		return nil, err
 	}
 
-	words, arity := ast.SelectorWordsAndArity(md.Selector)
-	wordJoin := strings.Join(words, "_")
-	tag := md.Module
-	if md.IsInstance {
-		tag = md.Receiver
+	names, err := ast.GradNamesForMethod(md, opts.CustomName)
+	if err != nil {
+		return nil, err
 	}
-	stem := fmt.Sprintf("%s_%s_%d", tag, wordJoin, arity)
-	if opts.CustomName != "" {
-		cleanCustom, err := sanitizeGradCustomStem(opts.CustomName)
-		if err != nil {
-			return nil, err
-		}
-		stem = fmt.Sprintf("%s_%s_%d", tag, cleanCustom, arity)
-	}
+	stem := names.Stem
 	if err := checkGradStemCollision(c, stem, md.Key(), false); err != nil {
+		return nil, err
+	}
+	methodRecv := ""
+	if md.IsInstance {
+		methodRecv = md.Receiver
+	}
+	if err := checkGradSelectorCollision(c, md.Module, methodRecv, names, opts.Split); err != nil {
 		return nil, err
 	}
 
@@ -3680,25 +3657,14 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 		vjpRes = astTuple2(primalOut, gradVal)
 	}
 
-	var vjpKws []string
+	vjpKws := names.VJPKws
 	var vjpParams []string
 	if md.IsBinary {
-		alias, _ := ast.BinaryOpAlias(md.Selector)
-		vjpKws = []string{alias, "vjp:"}
 		vjpParams = []string{md.Params[0], dOutName}
 	} else if len(md.Keywords) == 0 {
-		vjpKws = []string{md.Selector + "Vjp:"}
 		vjpParams = []string{dOutName}
 	} else {
-		vjpKws = append(append([]string(nil), md.Keywords...), "vjp:")
 		vjpParams = append(append([]string(nil), md.Params...), dOutName)
-	}
-	if opts.CustomName != "" {
-		if len(vjpParams) == 1 {
-			vjpKws = []string{ensureTrailingColon(opts.CustomName)}
-		} else if strings.Count(opts.CustomName, ":") == len(vjpParams) {
-			vjpKws = splitSelectorKeywords(opts.CustomName)
-		}
 	}
 
 	vjpMethod := &ast.MethodDecl{
@@ -3719,20 +3685,7 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 		return nil, err
 	}
 	tapeVal := constructTapeShapeExpr(tapeShape, fwdTapes)
-	var fwdSel string
-	var fwdKws []string
-	if md.IsBinary {
-		alias, _ := ast.BinaryOpAlias(md.Selector)
-		kw := strings.TrimSuffix(alias, ":") + "Fwd:"
-		fwdKws = []string{kw}
-		fwdSel = kw
-	} else if len(md.Keywords) == 0 {
-		fwdSel = md.Selector + "Fwd"
-	} else {
-		fwdKws = append([]string(nil), md.Keywords...)
-		fwdKws[0] = strings.TrimSuffix(fwdKws[0], ":") + "Fwd:"
-		fwdSel = strings.Join(fwdKws, "")
-	}
+	fwdSel, fwdKws := names.FwdSel, names.FwdKws
 	fwdMethod := &ast.MethodDecl{
 		IsInstance: md.IsInstance,
 		Module:     md.Module,
@@ -3961,22 +3914,6 @@ func uniqueParamName(base string, existing []string) string {
 	}
 }
 
-func ensureTrailingColon(s string) string {
-	if strings.HasSuffix(s, ":") {
-		return s
-	}
-	return s + ":"
-}
-
-func splitSelectorKeywords(sel string) []string {
-	parts := strings.Split(strings.TrimSuffix(sel, ":"), ":")
-	out := make([]string, len(parts))
-	for i, p := range parts {
-		out[i] = p + ":"
-	}
-	return out
-}
-
 // checkGradStemCollision rejects underscore stem collisions between two distinct methods in the same import closure
 // (e.g. `Foo_a >> b` vs `Foo >> a_b`, both producing `Foo_a_b_0Grad`), overridable via `-name`.
 func checkGradStemCollision(c *ast.Corpus, stem string, targetIdentity string, isKernel bool) error {
@@ -4023,22 +3960,49 @@ func kernelDefaultStem(kd ast.KernelDecl) string {
 	return fmt.Sprintf("%s_Kernel_%s_%d", kd.Module, strings.Join(words, "_"), arity)
 }
 
-func sanitizeGradCustomStem(custom string) (string, error) {
-	cw, _ := ast.SelectorWordsAndArity(custom)
-	clean := strings.Join(cw, "_")
-	if clean == "" {
-		clean = strings.ReplaceAll(strings.TrimSuffix(custom, ":"), ":", "_")
+// checkGradSelectorCollision refuses to generate a declaration whose selector is already taken by a
+// declaration `lam grad` did not generate for this variant. Generated declarations always refer to the
+// variant's reserved Grad/Tape shape; anything else with the same selector is the user's (or another
+// variant's) code, and regenerating must never shadow or replace it.
+func checkGradSelectorCollision(c *ast.Corpus, module, receiver string, names ast.GradNames, split bool) error {
+	owned := names.OwnedShapes()
+	sels := map[string]string{names.VJPSel(): "VJP"}
+	if split {
+		sels[names.FwdSel] = "Fwd"
 	}
-	if clean == "" {
-		return "", fmt.Errorf("invalid -name %q", custom)
+	hint := "pass a different -name"
+	if receiver != "" {
+		for _, md := range c.Methods {
+			if md.IsInstance && md.Receiver == receiver {
+				if what, ok := sels[md.Selector]; ok && !ast.MethodReferencesShapes(md, owned) {
+					return fmt.Errorf("generated %s selector %q collides with existing method '%s >> %s' that 'lam grad' did not generate for this target (%s)",
+						what, md.Selector, md.Receiver, md.Selector, hint)
+				}
+			}
+		}
+		return nil
 	}
-	for i := 0; i < len(clean); i++ {
-		ch := clean[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || (ch >= '0' && ch <= '9')) {
-			return "", fmt.Errorf("invalid -name %q: contains illegal identifier character %q", custom, ch)
+	// Module methods and kernels of one module share a selector namespace.
+	if split && len(names.BwdKws) > 1 {
+		sels[names.BwdSel()] = "Bwd"
+	}
+	for _, md := range c.Methods {
+		if !md.IsInstance && md.Module == module {
+			if what, ok := sels[md.Selector]; ok && !ast.MethodReferencesShapes(md, owned) {
+				return fmt.Errorf("generated %s selector %q collides with existing module method '%s.%s' that 'lam grad' did not generate for this target (%s)",
+					what, md.Selector, md.Module, md.Selector, hint)
+			}
 		}
 	}
-	return clean, nil
+	for _, kd := range c.Kernels {
+		if kd.Module == module {
+			if what, ok := sels[kd.Selector]; ok && !ast.KernelReferencesShapes(kd, owned) {
+				return fmt.Errorf("generated %s selector %q collides with existing kernel %q that 'lam grad' did not generate for this target (%s)",
+					what, kd.Selector, kd.Selector, hint)
+			}
+		}
+	}
+	return nil
 }
 
 // WriteGradToFile writes or idempotently replaces generated `lam grad` declarations in place (§5),
@@ -4101,15 +4065,65 @@ func WriteGradToFile(corpusPath string, res *GradDeclResult, split bool) (string
 			spans = append(spans, byteSpan{s.StartByte, s.EndByte})
 		}
 	}
+	// A declaration is replaced only if a previous run generated it for this variant, which shows in its
+	// reference to the variant's reserved Grad/Tape shape. Anything else with the same selector is
+	// hand-written (or another variant's): it is left alone, and it is an error if this run would have
+	// to emit a declaration with that selector.
+	emittedMethodKeys := map[string]bool{}
+	emittedKernels := map[string]bool{}
+	if res.VJPMethod != nil {
+		emittedMethodKeys[res.VJPMethod.Key()] = true
+	}
+	if res.VJPKernel != nil {
+		emittedKernels[res.VJPKernel.Selector] = true
+	}
+	if split {
+		if res.FwdMethod != nil {
+			emittedMethodKeys[res.FwdMethod.Key()] = true
+		}
+		if res.BwdMethod != nil {
+			emittedMethodKeys[res.BwdMethod.Key()] = true
+		}
+		if res.FwdKernel != nil {
+			emittedKernels[res.FwdKernel.Selector] = true
+		}
+		if res.BwdKernel != nil {
+			emittedKernels[res.BwdKernel.Selector] = true
+		}
+	}
+	const notGenerated = "it has a selector 'lam grad' would generate, but was not generated for this target (pass a different -name)"
 	for _, m := range fileCorpus.Methods {
-		if m.ImportedFrom == "" && ownedMethodKeys[m.Key()] {
-			spans = append(spans, byteSpan{m.StartByte, m.EndByte})
+		if m.ImportedFrom != "" || !ownedMethodKeys[m.Key()] {
+			continue
+		}
+		if !ast.MethodReferencesShapes(m, ownedShapes) {
+			if emittedMethodKeys[m.Key()] {
+				return "", fmt.Errorf("refusing to overwrite '%s' in %s: %s", m.Key(), targetPath, notGenerated)
+			}
+			continue
+		}
+		spans = append(spans, byteSpan{m.StartByte, m.EndByte})
+	}
+	// Kernels and module methods of one module share a selector namespace.
+	if res.VJPKernel != nil {
+		for _, m := range fileCorpus.Methods {
+			if !m.IsInstance && m.ImportedFrom == "" && emittedKernels[m.Selector] {
+				return "", fmt.Errorf("refusing to generate kernel %q in %s: module method '%s' already has that selector (pass a different -name)",
+					m.Selector, targetPath, m.Key())
+			}
 		}
 	}
 	for _, k := range fileCorpus.Kernels {
-		if ownedKernels[k.Selector] {
-			spans = append(spans, byteSpan{k.StartByte, k.EndByte})
+		if !ownedKernels[k.Selector] {
+			continue
 		}
+		if !ast.KernelReferencesShapes(k, ownedShapes) {
+			if emittedKernels[k.Selector] {
+				return "", fmt.Errorf("refusing to overwrite kernel %q in %s: %s", k.Selector, targetPath, notGenerated)
+			}
+			continue
+		}
+		spans = append(spans, byteSpan{k.StartByte, k.EndByte})
 	}
 
 	// Sort spans in ascending file order:
@@ -4146,6 +4160,12 @@ func WriteGradToFile(corpusPath string, res *GradDeclResult, split bool) (string
 				cursor = sp.end
 			} else {
 				chunk := origSrc[cursor:sp.start]
+				if strings.TrimSpace(chunk) == "" {
+					// Adjacent generated declarations: the new block already replaces the whole run,
+					// separators included, so regenerating is byte-for-byte idempotent.
+					cursor = sp.end
+					continue
+				}
 				chunk = strings.TrimRight(chunk, " \t")
 				if strings.HasSuffix(chunk, "\n\n") {
 					chunk = chunk[:len(chunk)-1]

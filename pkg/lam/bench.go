@@ -237,7 +237,11 @@ func ParseJSONValue(raw any) (Value, error) {
 			if !ok {
 				return Value{}, fmt.Errorf("expected number in {\"int\": ...}")
 			}
-			return IntVal(int32(f)), nil
+			i32, err := jsonNumberToI32(f)
+			if err != nil {
+				return Value{}, err
+			}
+			return IntVal(i32), nil
 		}
 		if pv, ok := v["pair"]; ok {
 			arr, ok := pv.([]any)
@@ -710,6 +714,68 @@ func BuildBenchmarkBinariesFromShapes(c *ast.Corpus, kd ast.KernelDecl, inShapes
 	return buildBenchmarkBinariesInternal(c, kd, inShapes, outShape, outDir, true)
 }
 
+// SynthBenchInput builds the synthetic `input.bin` contents used when a benchmark is compiled from shapes
+// alone (`lam compile -dims` / `-resize-arrays`). Values are typed per ABI slot: float slots get a small
+// repeating non-zero pattern, `i32` slots get 1 and `bool` slots get true, so no slot holds a value its type
+// cannot represent. Integer inputs that must satisfy a relation (lattice dims whose product is the array
+// length, indices, counts) cannot be guessed: see ShapesHaveNonFloatLeaves.
+func SynthBenchInput(inShapes []Shape) []float32 {
+	var out []float32
+	var fill func(s Shape)
+	fill = func(s Shape) {
+		switch s.Kind {
+		case KindFloat:
+			out = append(out, float32((len(out)%17)+1)*0.125)
+		case KindInt, KindBool:
+			out = append(out, 1)
+		case KindPair:
+			fill(*s.Left)
+			fill(*s.Right)
+		case KindShape:
+			for _, sl := range s.SlotShapes {
+				fill(sl)
+			}
+		case KindArray:
+			for i := 0; i < s.ArrayLen; i++ {
+				fill(*s.Elem)
+			}
+		}
+	}
+	for _, s := range inShapes {
+		fill(s)
+	}
+	return out
+}
+
+// ShapesHaveNonFloatLeaves reports whether any input carries `i32` or `bool` data, for which synthetic
+// benchmark input is only a placeholder.
+func ShapesHaveNonFloatLeaves(shapes []Shape) bool {
+	var has func(s Shape) bool
+	has = func(s Shape) bool {
+		switch s.Kind {
+		case KindInt, KindBool:
+			return true
+		case KindPair:
+			return has(*s.Left) || has(*s.Right)
+		case KindShape:
+			for _, sl := range s.SlotShapes {
+				if has(sl) {
+					return true
+				}
+			}
+		case KindArray:
+			return has(*s.Elem)
+		}
+		return false
+	}
+	for _, s := range shapes {
+		if has(s) {
+			return true
+		}
+	}
+	return false
+}
+
 func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, outShape Shape, outDir string, writeSynthInput bool) (*CompiledKernel, *CompiledKernel, error) {
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return nil, nil, err
@@ -734,9 +800,9 @@ func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes [
 		}
 	}
 	if needSynth {
-		synth := make([]float32, maxInt(1, cKern.InFloats))
-		for i := range synth {
-			synth[i] = float32((i%17)+1) * 0.125
+		synth := SynthBenchInput(cKern.InShapes)
+		if len(synth) == 0 {
+			synth = []float32{0}
 		}
 		if err := writeFloat32File(inBinPath, synth); err != nil {
 			return nil, nil, err

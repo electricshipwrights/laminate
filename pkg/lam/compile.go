@@ -142,6 +142,10 @@ type symEnv struct {
 	self    SymVal
 }
 
+// MaxArrayLen is the largest array length (and flat ABI buffer size) Laminate accepts: generated C and Metal
+// index arrays and buffers with 32-bit `int`.
+const MaxArrayLen = math.MaxInt32
+
 const (
 	maxCStackScratchWords     = 8192
 	maxMetalMatArrayWords     = 2048
@@ -198,6 +202,18 @@ func (c *compiler) popAndEmitHeapScope() {
 	}
 }
 
+// popHeapScope pops the innermost heap scope without emitting its frees and
+// returns the buffers it owned, so the caller can free them at a later point
+// in the same C block (after the last read of anything they back).
+func (c *compiler) popHeapScope() []string {
+	if len(c.heapScopes) <= 1 {
+		return nil
+	}
+	top := c.heapScopes[len(c.heapScopes)-1]
+	c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+	return top
+}
+
 func (c *compiler) allocLocalScratch(prefix string, elemCType string, totalWords int, caller string) (string, error) {
 	if totalWords <= 0 {
 		totalWords = 1
@@ -219,15 +235,11 @@ func (c *compiler) allocLocalScratch(prefix string, elemCType string, totalWords
 	}
 	c.emit("%s* %s = (%s*)calloc(%d, sizeof(%s));", elemCType, buf, elemCType, totalWords, elemCType)
 	c.emit("if (!%s) lam_trap(\"%s: out of memory\");", buf, caller)
-	if c.inConst || len(c.heapScopes) == 0 {
-		if len(c.heapScopes) == 0 {
-			c.heapScopes = [][]string{nil}
-		}
-		c.heapScopes[0] = append(c.heapScopes[0], buf)
-	} else {
-		idx := len(c.heapScopes) - 1
-		c.heapScopes[idx] = append(c.heapScopes[idx], buf)
+	if len(c.heapScopes) == 0 {
+		c.heapScopes = [][]string{nil}
 	}
+	idx := len(c.heapScopes) - 1
+	c.heapScopes[idx] = append(c.heapScopes[idx], buf)
 	return buf, nil
 }
 
@@ -440,14 +452,22 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 		idx := c.fresh("wi")
 		c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, v.Arr.Len, idx)
 		c.indent++
+		// Anything the element computation heap-allocates is declared inside
+		// this loop body, so it must be freed here and not by the caller.
+		c.pushHeapScope()
 		el, err := v.Arr.ElemAt(c, idx)
 		if err != nil {
+			c.popHeapScope()
+			c.indent--
 			return err
 		}
 		off := fmt.Sprintf("(%s + %s * %d)", baseExpr, idx, stride)
 		if err := c.writeToBuf(bufExpr, off, el); err != nil {
+			c.popHeapScope()
+			c.indent--
 			return err
 		}
+		c.popAndEmitHeapScope()
 		c.indent--
 		c.emit("}")
 	}
@@ -820,13 +840,20 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 		return SymVal{}, fmt.Errorf("compile: unknown constant %q", name)
 	}
 	savedLines, savedIndent, savedInConst := c.lines, c.indent, c.inConst
+	// Constant definitions are emitted at function scope (constLines), not at
+	// the point of first use, so they get their own heap scope stack: buffers
+	// allocated at the constant's top level live until the function returns,
+	// while buffers allocated inside one of its loops are freed in that loop.
+	savedHeap := c.heapScopes
 	c.lines = nil
 	c.indent = 1
 	c.inConst = true
+	c.heapScopes = [][]string{nil}
 	defer func() {
 		c.lines = savedLines
 		c.indent = savedIndent
 		c.inConst = savedInConst
+		c.heapScopes = savedHeap
 	}()
 	sv, err := c.evalExpr(cd.Value, &symEnv{vars: map[string]SymVal{}})
 	if err != nil {
@@ -840,6 +867,10 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 	}
 	c.constLines = append(c.constLines, c.lines...)
 	c.constCache[name] = sv
+	if len(savedHeap) == 0 {
+		savedHeap = [][]string{nil}
+	}
+	savedHeap[0] = append(savedHeap[0], c.heapScopes[0]...)
 	return sv, nil
 }
 
@@ -1545,24 +1576,26 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	c.pushHeapScope()
 	tVal, err := c.execBlock(tQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
-		c.popAndEmitHeapScope()
+		c.popHeapScope()
 		c.indent--
 		c.lines = savedLines
 		return SymVal{}, err
 	}
-	c.popAndEmitHeapScope()
+	// The arm's result may be backed by its heap buffers, and the phi
+	// assignments below read it, so the frees go after those assignments.
+	tHeap := c.popHeapScope()
 	tLines := c.lines
 
 	c.lines = nil
 	c.pushHeapScope()
 	fVal, err := c.execBlock(fQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
-		c.popAndEmitHeapScope()
+		c.popHeapScope()
 		c.indent--
 		c.lines = savedLines
 		return SymVal{}, err
 	}
-	c.popAndEmitHeapScope()
+	fHeap := c.popHeapScope()
 	fLines := c.lines
 	c.indent--
 	c.lines = savedLines
@@ -1661,12 +1694,18 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	for _, asgn := range tAssigns {
 		c.emit("%s", asgn)
 	}
+	for i := len(tHeap) - 1; i >= 0; i-- {
+		c.emit("free(%s);", tHeap[i])
+	}
 	c.indent--
 	c.emit("} else {")
 	c.lines = append(c.lines, fLines...)
 	c.indent++
 	for _, asgn := range fAssigns {
 		c.emit("%s", asgn)
+	}
+	for i := len(fHeap) - 1; i >= 0; i-- {
+		c.emit("free(%s);", fHeap[i])
 	}
 	c.indent--
 	c.emit("}")
@@ -2039,12 +2078,19 @@ func compileBodyInternal(
 		allInShapes = append(allInShapes, sh)
 	}
 
+	if inOffset < 0 || inOffset > MaxArrayLen {
+		return nil, fmt.Errorf("%s: inputs need %d ABI slots, more than the maximum buffer size %d", label, inOffset, MaxArrayLen)
+	}
+
 	res, err := comp.evalBody(body, env)
 	if err != nil {
 		return nil, err
 	}
 	if res.Kind == KindQuot {
 		return nil, fmt.Errorf("%s: compiled entrypoint cannot return a block closure", label)
+	}
+	if n := FlatCount(res.Shape); n < 0 || n > MaxArrayLen {
+		return nil, fmt.Errorf("%s: output needs %d ABI slots, more than the maximum buffer size %d", label, n, MaxArrayLen)
 	}
 	if expectedOut != nil && !res.Shape.Equal(*expectedOut) {
 		return nil, fmt.Errorf("kernel %s declared return type %s, but body produced %s",

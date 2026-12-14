@@ -256,16 +256,28 @@ func evalDimSpec(d ast.DimSpec, dims map[string]int, symSubst map[string]string,
 	prod := 1
 	allConcrete := true
 	var symAtoms []string
+	// Array lengths become `int` loop bounds, offsets and buffer sizes in generated C and Metal, so a
+	// dimension product must stay within i32; multiply with an overflow check instead of wrapping.
+	mul := func(n int) error {
+		if n <= 0 {
+			return fmt.Errorf("array dimension must be positive, got %d", n)
+		}
+		if prod > MaxArrayLen/n {
+			return fmt.Errorf("array dimension %s is too large: the product exceeds the maximum array length %d",
+				strings.Join(d.Atoms, "*"), MaxArrayLen)
+		}
+		prod *= n
+		return nil
+	}
 	for _, atom := range d.Atoms {
 		sub := atom
 		if s, ok := symSubst[atom]; ok {
 			sub = s
 		}
 		if n, parseErr := strconv.Atoi(sub); parseErr == nil {
-			if n <= 0 {
-				return 0, "", fmt.Errorf("array dimension must be positive, got %d", n)
+			if err := mul(n); err != nil {
+				return 0, "", err
 			}
-			prod *= n
 			symAtoms = append(symAtoms, strconv.Itoa(n))
 			continue
 		}
@@ -273,13 +285,17 @@ func evalDimSpec(d ast.DimSpec, dims map[string]int, symSubst map[string]string,
 		subParts := strings.Split(sub, "*")
 		for _, sp := range subParts {
 			if n, parseErr := strconv.Atoi(sp); parseErr == nil {
-				prod *= n
+				if err := mul(n); err != nil {
+					return 0, "", err
+				}
 				symAtoms = append(symAtoms, strconv.Itoa(n))
 			} else if v, bound := dims[sp]; bound {
 				if v <= 0 {
 					return 0, "", fmt.Errorf("dimension %s must be positive, got %d", sp, v)
 				}
-				prod *= v
+				if err := mul(v); err != nil {
+					return 0, "", err
+				}
 				symAtoms = append(symAtoms, strconv.Itoa(v))
 			} else {
 				if !allowSymbolic {
@@ -546,8 +562,101 @@ func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, ra
 	dims := map[string]int{}
 	anonBind := 0
 
-	var bindFromRaw func(t ast.TypeExpr, raw any) error
-	bindFromRaw = func(t ast.TypeExpr, raw any) error {
+	// expand rewrites dimension atoms through `subst` (a parameterized shape's dim params -> the atoms of the
+	// enclosing type's arguments) and splits products, yielding atoms in the kernel's own dimension names.
+	// Inside a shape (`scoped`), an atom that is neither numeric nor a dim param has no kernel-level meaning.
+	expand := func(atoms []string, subst map[string][]string, scoped bool) ([]string, bool) {
+		var out []string
+		for _, atom := range atoms {
+			for _, part := range strings.Split(atom, "*") {
+				part = strings.TrimSpace(part)
+				if rep, ok := subst[part]; ok {
+					out = append(out, rep...)
+				} else if _, numErr := strconv.Atoi(part); numErr == nil || !scoped {
+					out = append(out, part)
+				} else {
+					return nil, false
+				}
+			}
+		}
+		return out, true
+	}
+	// bindDimFromLen solves an array dimension such as `N`, `3*N` or `N*N` for its one unbound symbol, given
+	// the fixture array's length. Dimensions with several unbound symbols are left for another input to bind.
+	bindDimFromLen := func(atoms []string, n int) error {
+		known := 1
+		unknown := ""
+		power := 0
+		for _, atom := range atoms {
+			v, numErr := strconv.Atoi(atom)
+			if numErr != nil {
+				bound, ok := dims[atom]
+				if !ok {
+					if unknown != "" && unknown != atom {
+						return nil
+					}
+					unknown = atom
+					power++
+					continue
+				}
+				v = bound
+			}
+			if v <= 0 || known > MaxArrayLen/v {
+				return nil // reported with a precise message when the type is resolved
+			}
+			known *= v
+		}
+		if unknown == "" {
+			return nil // fully bound: a length mismatch is reported when the value is parsed
+		}
+		dimStr := strings.Join(atoms, "*")
+		if n%known != 0 {
+			return fmt.Errorf("array length %d does not fit dimension %s", n, dimStr)
+		}
+		q := n / known
+		root := int(math.Round(math.Pow(float64(q), 1/float64(power))))
+		check := 1
+		for i := 0; i < power; i++ {
+			check *= root
+		}
+		if root <= 0 || check != q {
+			return fmt.Errorf("array length %d does not fit dimension %s (no integer %s)", n, dimStr, unknown)
+		}
+		dims[unknown] = root
+		return nil
+	}
+	// shapeSlotRaws picks a shape's slot values out of any encoding ParseJSONValueAs accepts.
+	shapeSlotRaws := func(sd ast.ShapeDecl, raw any) []any {
+		obj, isObj := raw.(map[string]any)
+		if !isObj {
+			return nil
+		}
+		named := make([]any, len(sd.Slots))
+		allNamed := true
+		for i, sl := range sd.Slots {
+			v, ok := obj[sl.Name]
+			if !ok {
+				allNamed = false
+				break
+			}
+			named[i] = v
+		}
+		if allNamed {
+			return named
+		}
+		if tup, ok := obj["tuple"].([]any); ok && len(tup) == len(sd.Slots) {
+			return tup
+		}
+		if _, ok := obj["pair"]; ok && len(sd.Slots) >= 2 {
+			if items, err := unpackRightNestedJSONPairs(raw, len(sd.Slots)); err == nil {
+				return items
+			}
+		}
+		return nil
+	}
+
+	var bindType func(t ast.TypeExpr, raw any, subst map[string][]string, scoped bool) error
+	bindType = func(t ast.TypeExpr, raw any, subst map[string][]string, scoped bool) error {
 		switch t.Kind {
 		case ast.TypeArray:
 			arr, ok := raw.([]any)
@@ -558,53 +667,53 @@ func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, ra
 				return fmt.Errorf("empty arrays are disallowed in Laminate")
 			}
 			if t.Dim.IsEmpty {
-				k := fmt.Sprintf("_anon_%d", anonBind)
-				anonBind++
-				dims[k] = len(arr)
-			} else if len(t.Dim.Atoms) == 1 {
-				atom := t.Dim.Atoms[0]
-				if _, convErr := strconv.Atoi(atom); convErr != nil {
-					if prev, exists := dims[atom]; exists && prev != len(arr) {
-						return fmt.Errorf("dimension %s mismatch: saw length %d and %d", atom, prev, len(arr))
+				if !scoped {
+					k := fmt.Sprintf("_anon_%d", anonBind)
+					anonBind++
+					dims[k] = len(arr)
+				}
+			} else if atoms, ok := expand(t.Dim.Atoms, subst, scoped); ok {
+				if len(atoms) == 1 {
+					if _, numErr := strconv.Atoi(atoms[0]); numErr != nil {
+						if prev, exists := dims[atoms[0]]; exists && prev != len(arr) {
+							return fmt.Errorf("dimension %s mismatch: saw length %d and %d", atoms[0], prev, len(arr))
+						}
 					}
-					dims[atom] = len(arr)
+				}
+				if err := bindDimFromLen(atoms, len(arr)); err != nil {
+					return err
 				}
 			}
 			if t.Elem != nil {
-				return bindFromRaw(*t.Elem, arr[0])
+				return bindType(*t.Elem, arr[0], subst, scoped)
 			}
 		case ast.TypeNamed:
 			sd, ok := shapeMap[t.Name]
-			if ok && len(sd.DimParams) > 0 && len(sd.DimParams) == len(t.TypeArgs) {
-				if obj, isObj := raw.(map[string]any); isObj {
-					// Match named slots against parameterized slots to extract linear dimensions.
-					paramToArg := map[string]string{}
-					for i, dp := range sd.DimParams {
-						if len(t.TypeArgs[i].Atoms) == 1 {
-							paramToArg[dp] = t.TypeArgs[i].Atoms[0]
-						}
+			if !ok {
+				return nil
+			}
+			inner := map[string][]string{}
+			if len(sd.DimParams) == len(t.TypeArgs) {
+				for i, dp := range sd.DimParams {
+					if atoms, ok := expand(t.TypeArgs[i].Atoms, subst, scoped); ok {
+						inner[dp] = atoms
 					}
-					for _, sl := range sd.Slots {
-						if slVal, hasSlot := obj[sl.Name]; hasSlot && sl.Type.Kind == ast.TypeArray && len(sl.Type.Dim.Atoms) == 1 {
-							if outerSym, mapped := paramToArg[sl.Type.Dim.Atoms[0]]; mapped {
-								if arr, isArr := slVal.([]any); isArr && len(arr) > 0 {
-									if _, convErr := strconv.Atoi(outerSym); convErr != nil {
-										if prev, exists := dims[outerSym]; exists && prev != len(arr) {
-											return fmt.Errorf("dimension %s mismatch: saw %d and %d", outerSym, prev, len(arr))
-										}
-										dims[outerSym] = len(arr)
-									}
-								}
-							}
-						}
-					}
+				}
+			}
+			slotRaws := shapeSlotRaws(sd, raw)
+			if slotRaws == nil {
+				return nil // malformed encodings are reported when the value is parsed
+			}
+			for i, sl := range sd.Slots {
+				if err := bindType(sl.Type, slotRaws[i], inner, true); err != nil {
+					return err
 				}
 			}
 		case ast.TypeTuple:
 			if obj, isObj := raw.(map[string]any); isObj {
 				if tup, hasTup := obj["tuple"].([]any); hasTup && len(tup) == len(t.Tuple) {
 					for i := range t.Tuple {
-						if err := bindFromRaw(t.Tuple[i], tup[i]); err != nil {
+						if err := bindType(t.Tuple[i], tup[i], subst, scoped); err != nil {
 							return err
 						}
 					}
@@ -614,7 +723,7 @@ func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, ra
 						return err
 					}
 					for i := range t.Tuple {
-						if err := bindFromRaw(t.Tuple[i], rawItems[i]); err != nil {
+						if err := bindType(t.Tuple[i], rawItems[i], subst, scoped); err != nil {
 							return err
 						}
 					}
@@ -623,7 +732,17 @@ func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, ra
 		}
 		return nil
 	}
+	bindFromRaw := func(t ast.TypeExpr, raw any) error {
+		return bindType(t, raw, nil, false)
+	}
 
+	// Two passes: a dimension such as `M*N` can only be solved once another input has bound `M`.
+	for i, p := range kd.Params {
+		if err := bindFromRaw(p.Type, rawIns[i]); err != nil {
+			return nil, nil, Value{}, Shape{}, fmt.Errorf("input %d (%s): %w", i, p.Name, err)
+		}
+	}
+	anonBind = 0
 	for i, p := range kd.Params {
 		if err := bindFromRaw(p.Type, rawIns[i]); err != nil {
 			return nil, nil, Value{}, Shape{}, fmt.Errorf("input %d (%s): %w", i, p.Name, err)
@@ -689,17 +808,22 @@ func ParseJSONValueAs(raw any, target Shape) (Value, error) {
 	case KindInt:
 		switch v := raw.(type) {
 		case float64:
-			if v != math.Trunc(v) {
-				return Value{}, fmt.Errorf("expected integer for i32, got %v", v)
+			iv, err := jsonNumberToI32(v)
+			if err != nil {
+				return Value{}, err
 			}
-			return IntVal(int32(v)), nil
+			return IntVal(iv), nil
 		case map[string]any:
-			if iv, ok := v["int"]; ok {
-				f, ok := iv.(float64)
+			if raw, ok := v["int"]; ok {
+				f, ok := raw.(float64)
 				if !ok {
 					return Value{}, fmt.Errorf("expected number in {\"int\": ...}")
 				}
-				return IntVal(int32(f)), nil
+				iv, err := jsonNumberToI32(f)
+				if err != nil {
+					return Value{}, err
+				}
+				return IntVal(iv), nil
 			}
 		}
 		return Value{}, fmt.Errorf("expected integer or {\"int\": N} for i32, got %v", raw)
@@ -812,6 +936,18 @@ func ParseJSONValueAs(raw any, target Shape) (Value, error) {
 		return ArrayVal(elems)
 	}
 	return Value{}, fmt.Errorf("unsupported target shape %s", target.String())
+}
+
+// jsonNumberToI32 converts a fixture number to i32, rejecting fractional and out-of-range values instead of
+// silently truncating or wrapping them (which would run the test on inputs other than the ones written).
+func jsonNumberToI32(f float64) (int32, error) {
+	if math.IsNaN(f) || f != math.Trunc(f) {
+		return 0, fmt.Errorf("expected integer for i32, got %v", f)
+	}
+	if f < math.MinInt32 || f > math.MaxInt32 {
+		return 0, fmt.Errorf("integer %v is out of range for i32 [%d, %d]", f, math.MinInt32, math.MaxInt32)
+	}
+	return int32(f), nil
 }
 
 func parseTupleSliceAsPair(items []any, target Shape) (Value, error) {

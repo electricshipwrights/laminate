@@ -198,8 +198,16 @@ func checkLocalUniqueness(rf *rawFile, label string) error {
 	return nil
 }
 
-func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string) {
+// stripGradOwnedDeclsFromRaw drops, from one raw file, the declarations a previous `lam grad` run generated
+// for `(targetSpec, customName)`, so that stale generated code cannot fail validation before it is replaced.
+//
+// A declaration is dropped only when it has one of the variant's generated names AND refers to the variant's
+// reserved Grad/Tape shape: a hand-written declaration that happens to share a generated selector is kept.
+// `qualIsThisModule` says whether the `<Qualifier>` of a `<Qualifier>.<selector>` target names this file's
+// module (directly or through an import alias of the root file); module methods match only in that case.
+func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string, qualIsThisModule bool) {
 	targetSpec = strings.TrimSpace(targetSpec)
+	customName = strings.TrimSpace(customName)
 	if targetSpec == "" {
 		return
 	}
@@ -207,109 +215,81 @@ func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string) {
 	dropMethodKeys := map[string]bool{}
 	dropKernels := map[string]bool{}
 
-	customWordsStr := ""
-	if customName != "" {
-		cw, _ := SelectorWordsAndArity(customName)
-		customWordsStr = strings.Join(cw, "_")
-		if customWordsStr == "" {
-			customWordsStr = strings.ReplaceAll(strings.TrimSuffix(customName, ":"), ":", "_")
-		}
-	}
-	addStemShapes := func(stem string) {
-		dropShapes[stem+"Grad"] = true
-		dropShapes[stem+"Tape"] = true
-		dropMethodKeys[stem+"Tape>>bwd:"] = true
-	}
-
 	for _, kd := range rf.Kernels {
-		if targetSpec == kd.Selector || targetSpec == "kernel."+kd.Selector {
-			words, arity := SelectorWordsAndArity(kd.Selector)
-			wj := strings.Join(words, "_")
-			tag := rf.Module + "_Kernel"
-			addStemShapes(fmt.Sprintf("%s_%s_%d", tag, wj, arity))
-			if customWordsStr != "" {
-				addStemShapes(fmt.Sprintf("%s_%s_%d", tag, customWordsStr, arity))
-			}
-			if len(kd.Keywords) == 0 {
-				dropKernels[kd.Selector+"Vjp:"] = true
-				dropKernels[kd.Selector+"Fwd"] = true
-				if customName != "" {
-					if strings.HasSuffix(customName, ":") {
-						dropKernels[customName] = true
-					} else {
-						dropKernels[customName+":"] = true
-					}
-				}
-			} else {
-				dropKernels[kd.Selector+"vjp:"] = true
-				fwdKws := append([]string(nil), kd.Keywords...)
-				fwdKws[0] = strings.TrimSuffix(fwdKws[0], ":") + "Fwd:"
-				dropKernels[strings.Join(fwdKws, "")] = true
-				if customName != "" {
-					dropKernels[customName] = true
-				}
-			}
-			dropKernels[fmt.Sprintf("%s_%d_bwd:dOut:", wj, arity)] = true
+		if targetSpec != kd.Selector && targetSpec != "kernel."+kd.Selector {
+			continue
 		}
+		names, err := GradNamesForKernel(rf.Module, kd.Selector, kd.Keywords, customName)
+		if err != nil {
+			continue // reported by `lam grad` itself once the corpus is loaded
+		}
+		dropShapes[names.GradShapeName()] = true
+		dropShapes[names.TapeShapeName()] = true
+		dropKernels[names.VJPSel()] = true
+		dropKernels[names.FwdSel] = true
+		dropKernels[names.BwdSel()] = true
 	}
 
-	if dot := strings.IndexByte(targetSpec, '.'); dot > 0 {
+	if dot := strings.IndexByte(targetSpec, '.'); dot > 0 && targetSpec[:dot] != "kernel" {
 		lhs, rhs := targetSpec[:dot], targetSpec[dot+1:]
 		if op, ok := AliasToBinaryOp(rhs); ok {
 			rhs = op
 		}
+		// `<Receiver>.<selector>` resolves to an instance method before a module method.
+		hasInstance := false
 		for _, md := range rf.Methods {
-			match := false
 			if md.IsInstance && md.Receiver == lhs && md.Selector == rhs {
-				match = true
-			} else if !md.IsInstance && md.Selector == rhs {
-				// Module may match rf.Module or an import alias resolved by caller; matching selector on non-instance methods is safe per target.
-				if lhs == rf.Module || lhs != "kernel" {
-					match = true
-				}
+				hasInstance = true
+				break
 			}
-			if !match {
+		}
+		for _, md := range rf.Methods {
+			if md.Selector != rhs {
 				continue
 			}
-			words, arity := SelectorWordsAndArity(md.Selector)
-			wj := strings.Join(words, "_")
-			tag := rf.Module
 			if md.IsInstance {
-				tag = md.Receiver
+				if md.Receiver != lhs {
+					continue
+				}
+			} else if hasInstance || !qualIsThisModule {
+				continue
 			}
-			addStemShapes(fmt.Sprintf("%s_%s_%d", tag, wj, arity))
-			if customWordsStr != "" {
-				addStemShapes(fmt.Sprintf("%s_%s_%d", tag, customWordsStr, arity))
+			names, err := GradNamesForMethod(md, customName)
+			if err != nil {
+				continue
 			}
+			dropShapes[names.GradShapeName()] = true
+			dropShapes[names.TapeShapeName()] = true
 			mk := func(sel string) string {
 				if md.IsInstance {
 					return md.Receiver + ">>" + sel
 				}
 				return rf.Module + "." + sel
 			}
-			if md.IsBinary {
-				alias, _ := BinaryOpAlias(md.Selector)
-				dropMethodKeys[mk(alias+"vjp:")] = true
-				dropMethodKeys[mk(strings.TrimSuffix(alias, ":")+"Fwd:")] = true
-			} else if len(md.Keywords) == 0 {
-				dropMethodKeys[mk(md.Selector+"Vjp:")] = true
-				dropMethodKeys[mk(md.Selector+"Fwd")] = true
-			} else {
-				dropMethodKeys[mk(md.Selector+"vjp:")] = true
-				fwdKws := append([]string(nil), md.Keywords...)
-				fwdKws[0] = strings.TrimSuffix(fwdKws[0], ":") + "Fwd:"
-				dropMethodKeys[mk(strings.Join(fwdKws, ""))] = true
-			}
-			if customName != "" {
-				cs := customName
-				if !strings.HasSuffix(cs, ":") {
-					cs += ":"
-				}
-				dropMethodKeys[mk(cs)] = true
-			}
+			dropMethodKeys[mk(names.VJPSel())] = true
+			dropMethodKeys[mk(names.FwdSel)] = true
+			dropMethodKeys[names.TapeShapeName()+">>"+names.BwdSel()] = true
 		}
 	}
 
+	if len(dropMethodKeys) > 0 {
+		kept := rf.Methods[:0]
+		for _, m := range rf.Methods {
+			if !(dropMethodKeys[m.Key()] && MethodReferencesShapes(m, dropShapes)) {
+				kept = append(kept, m)
+			}
+		}
+		rf.Methods = kept
+	}
+	if len(dropKernels) > 0 {
+		kept := rf.Kernels[:0]
+		for _, k := range rf.Kernels {
+			if !(dropKernels[k.Selector] && KernelReferencesShapes(k, dropShapes)) {
+				kept = append(kept, k)
+			}
+		}
+		rf.Kernels = kept
+	}
 	if len(dropShapes) > 0 {
 		kept := rf.Shapes[:0]
 		for _, s := range rf.Shapes {
@@ -319,24 +299,16 @@ func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string) {
 		}
 		rf.Shapes = kept
 	}
-	if len(dropMethodKeys) > 0 {
-		kept := rf.Methods[:0]
-		for _, m := range rf.Methods {
-			if !dropMethodKeys[m.Key()] {
-				kept = append(kept, m)
-			}
-		}
-		rf.Methods = kept
+}
+
+// gradTargetQualifier returns the `<Qualifier>` of a `<Qualifier>.<selector>` grad target ("" for kernels).
+func gradTargetQualifier(targetSpec string) string {
+	targetSpec = strings.TrimSpace(targetSpec)
+	dot := strings.IndexByte(targetSpec, '.')
+	if dot <= 0 || targetSpec[:dot] == "kernel" {
+		return ""
 	}
-	if len(dropKernels) > 0 {
-		kept := rf.Kernels[:0]
-		for _, k := range rf.Kernels {
-			if !dropKernels[k.Selector] {
-				kept = append(kept, k)
-			}
-		}
-		rf.Kernels = kept
-	}
+	return targetSpec[:dot]
 }
 
 func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoots []string, gradStripTarget, gradStripCustom string) (*Corpus, error) {
@@ -348,8 +320,28 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 	if err != nil {
 		return nil, err
 	}
+	// Which files does the target's module qualifier name? Either a file whose module has that name, or the
+	// file a root `import ... as <Qualifier>` points at.
+	gradQual := gradTargetQualifier(gradStripTarget)
+	gradQualIsAlias := false
+	gradAliasCanon := map[string]bool{}
+	if gradQual != "" {
+		for _, imp := range rootRaw.Imports {
+			if imp.Alias != gradQual {
+				continue
+			}
+			gradQualIsAlias = true
+			target := imp.Path
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(baseDir, imp.Path)
+			}
+			if canon, err := canonicalModulePath(target); err == nil {
+				gradAliasCanon[canon] = true
+			}
+		}
+	}
 	if gradStripTarget != "" {
-		stripGradOwnedDeclsFromRaw(rootRaw, gradStripTarget, gradStripCustom)
+		stripGradOwnedDeclsFromRaw(rootRaw, gradStripTarget, gradStripCustom, !gradQualIsAlias && rootRaw.Module == gradQual)
 	}
 	if len(rootRaw.Imports) == 0 {
 		return buildSingleFileCorpus(rootRaw)
@@ -397,7 +389,8 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 			return nil, fmt.Errorf("in %s: %w", modPath, err)
 		}
 		if gradStripTarget != "" {
-			stripGradOwnedDeclsFromRaw(rf, gradStripTarget, gradStripCustom)
+			qualHere := gradAliasCanon[canon] || (!gradQualIsAlias && rf.Module == gradQual)
+			stripGradOwnedDeclsFromRaw(rf, gradStripTarget, gradStripCustom, qualHere)
 		}
 		if err := checkLocalUniqueness(rf, modPath); err != nil {
 			visiting[canon] = false
