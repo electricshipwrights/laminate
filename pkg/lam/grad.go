@@ -2922,30 +2922,37 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 		}
 
 		cots := map[string]*cotNode{}
-		addCotNodeVar := func(vName string, delta *cotNode) {
+		addCotNodeVar := func(vName string, delta *cotNode) error {
 			if !act[vName] || cotNodeIsZero(delta) {
-				return
+				return nil
 			}
 			sh := CotShape(fn.VarShapes[vName])
 			if sh.Kind == KindZeroCot {
-				return
+				return nil
 			}
-			cots[vName] = combineCotNodes(g, sh, cots[vName], delta, dimWitness)
+			merged, err := combineCotNodes(g, sh, cots[vName], delta, dimWitness)
+			if err != nil {
+				return err
+			}
+			cots[vName] = merged
+			return nil
 		}
-		addCotGuarded := func(vName string, delta ast.Expr, guard *cotGuard) {
+		addCotGuarded := func(vName string, delta ast.Expr, guard *cotGuard) error {
 			if !act[vName] || delta.Kind == ast.ExprZeroCot {
-				return
+				return nil
 			}
 			sh := CotShape(fn.VarShapes[vName])
 			if sh.Kind == KindZeroCot {
-				return
+				return nil
 			}
 			dBound := g.bind("d", delta)
-			addCotNodeVar(vName, &cotNode{hasExpr: true, expr: dBound, guard: guard})
+			return addCotNodeVar(vName, &cotNode{hasExpr: true, expr: dBound, guard: guard})
 		}
 
 		if act[fn.Result] && CotShape(fn.OutShape).Kind != KindZeroCot && dOutExpr.Kind != ast.ExprZeroCot {
-			addCotGuarded(fn.Result, dOutExpr, nil)
+			if err := addCotGuarded(fn.Result, dOutExpr, nil); err != nil {
+				return nil, err
+			}
 		}
 
 		// Reverse sweep over statements with structural-zero (`0_adj`) elision & guarded `select:else:` arm skipping (§4.3 item 4, §6.1)!
@@ -2963,25 +2970,35 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			case opPairMake:
 				a, b := st.Args[0], st.Args[1]
 				dl, dr := splitCotPair(g, dn, dstCotSh)
-				addCotNodeVar(a, dl)
-				addCotNodeVar(b, dr)
+				if err := addCotNodeVar(a, dl); err != nil {
+					return nil, err
+				}
+				if err := addCotNodeVar(b, dr); err != nil {
+					return nil, err
+				}
 
 			case opPairLeft:
 				p := st.Args[0]
 				if act[p] {
-					addCotNodeVar(p, &cotNode{left: dn, right: &cotNode{isZero: true}})
+					if err := addCotNodeVar(p, &cotNode{left: dn, right: &cotNode{isZero: true}}); err != nil {
+						return nil, err
+					}
 				}
 
 			case opPairRight:
 				p := st.Args[0]
 				if act[p] {
-					addCotNodeVar(p, &cotNode{left: &cotNode{isZero: true}, right: dn})
+					if err := addCotNodeVar(p, &cotNode{left: &cotNode{isZero: true}, right: dn}); err != nil {
+						return nil, err
+					}
 				}
 
 			case opShapeMake:
 				for idx, fVar := range st.Args {
 					if act[fVar] && shapeHasFloat(fn.VarShapes[fVar]) {
-						addCotNodeVar(fVar, extractCotShapeField(g, dn, dstCotSh, idx))
+						if err := addCotNodeVar(fVar, extractCotShapeField(g, dn, dstCotSh, idx)); err != nil {
+							return nil, err
+						}
 					}
 				}
 
@@ -2997,7 +3014,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 							fields[idx] = &cotNode{isZero: true}
 						}
 					}
-					addCotNodeVar(sVar, &cotNode{fields: fields})
+					if err := addCotNodeVar(sVar, &cotNode{fields: fields}); err != nil {
+						return nil, err
+					}
 				}
 
 			case opSelect:
@@ -3009,7 +3028,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					if err != nil {
 						return nil, err
 					}
-					addCotNodeVar(tVar, tm)
+					if err := addCotNodeVar(tVar, tm); err != nil {
+						return nil, err
+					}
 				}
 				if act[fVar] {
 					notCond := g.bind("nc", astUnary(condVal, "not"))
@@ -3018,7 +3039,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					if err != nil {
 						return nil, err
 					}
-					addCotNodeVar(fVar, fm)
+					if err := addCotNodeVar(fVar, fm); err != nil {
+						return nil, err
+					}
 				}
 
 			case opUnary:
@@ -3033,9 +3056,13 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
 				switch st.StrOp {
 				case "f32", "f64":
-					addCotGuarded(x, buildCastCotExpr(g, dv, dstCotSh, CotShape(fn.VarShapes[x])), stmtGuard)
+					if err := addCotGuarded(x, buildCastCotExpr(g, dv, dstCotSh, CotShape(fn.VarShapes[x])), stmtGuard); err != nil {
+						return nil, err
+					}
 				case "negated":
-					addCotGuarded(x, astUnary(dv, "negated"), stmtGuard)
+					if err := addCotGuarded(x, astUnary(dv, "negated"), stmtGuard); err != nil {
+						return nil, err
+					}
 				default:
 					err := runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
 						switch st.StrOp {
@@ -3081,11 +3108,19 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
 				switch st.StrOp {
 				case "+":
-					addCotGuarded(a, dv, stmtGuard)
-					addCotGuarded(b, dv, stmtGuard)
+					if err := addCotGuarded(a, dv, stmtGuard); err != nil {
+						return nil, err
+					}
+					if err := addCotGuarded(b, dv, stmtGuard); err != nil {
+						return nil, err
+					}
 				case "-":
-					addCotGuarded(a, dv, stmtGuard)
-					addCotGuarded(b, astUnary(dv, "negated"), stmtGuard)
+					if err := addCotGuarded(a, dv, stmtGuard); err != nil {
+						return nil, err
+					}
+					if err := addCotGuarded(b, astUnary(dv, "negated"), stmtGuard); err != nil {
+						return nil, err
+					}
 				default:
 					err := runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
 						switch st.StrOp {
@@ -3557,20 +3592,28 @@ func materializeCotNode(g *astGen, n *cotNode, sh Shape, dimWitness map[string]a
 	return g.bind("zc", z), nil
 }
 
-func combineCotNodes(g *astGen, sh Shape, prev, delta *cotNode, dimWitness map[string]ast.Expr) *cotNode {
+func combineCotNodes(g *astGen, sh Shape, prev, delta *cotNode, dimWitness map[string]ast.Expr) (*cotNode, error) {
 	if cotNodeIsZero(delta) {
-		return prev
+		return prev, nil
 	}
 	if cotNodeIsZero(prev) {
-		return delta
+		return delta, nil
 	}
 	if sh.Kind == KindPair && (prev.left != nil || delta.left != nil) {
 		pl, pr := splitCotPair(g, prev, sh)
 		dl, dr := splitCotPair(g, delta, sh)
-		return &cotNode{
-			left:  combineCotNodes(g, *sh.Left, pl, dl, dimWitness),
-			right: combineCotNodes(g, *sh.Right, pr, dr, dimWitness),
+		l, err := combineCotNodes(g, *sh.Left, pl, dl, dimWitness)
+		if err != nil {
+			return nil, err
 		}
+		r, err := combineCotNodes(g, *sh.Right, pr, dr, dimWitness)
+		if err != nil {
+			return nil, err
+		}
+		return &cotNode{
+			left:  l,
+			right: r,
+		}, nil
 	}
 	if sh.Kind == KindShape && (len(prev.fields) > 0 || len(delta.fields) > 0) {
 		fields := make([]*cotNode, len(sh.SlotShapes))
@@ -3581,19 +3624,26 @@ func combineCotNodes(g *astGen, sh Shape, prev, delta *cotNode, dimWitness map[s
 			}
 			pf := extractCotShapeField(g, prev, sh, i)
 			df := extractCotShapeField(g, delta, sh, i)
-			fields[i] = combineCotNodes(g, sl, pf, df, dimWitness)
+			cf, err := combineCotNodes(g, sl, pf, df, dimWitness)
+			if err != nil {
+				return nil, err
+			}
+			fields[i] = cf
 		}
-		return &cotNode{fields: fields}
+		return &cotNode{fields: fields}, nil
 	}
-	e1, err1 := materializeCotNode(g, prev, sh, dimWitness)
-	e2, err2 := materializeCotNode(g, delta, sh, dimWitness)
-	if err1 != nil || err2 != nil {
-		return prev
+	e1, err := materializeCotNode(g, prev, sh, dimWitness)
+	if err != nil {
+		return nil, err
+	}
+	e2, err := materializeCotNode(g, delta, sh, dimWitness)
+	if err != nil {
+		return nil, err
 	}
 	sumExpr := g.bind("d", buildAddCotExpr(g, sh, e1, e2))
 	g1, _ := cotNodeEffectiveGuard(g, prev)
 	g2, _ := cotNodeEffectiveGuard(g, delta)
-	return &cotNode{hasExpr: true, expr: sumExpr, guard: orCotGuards(g, g1, g2)}
+	return &cotNode{hasExpr: true, expr: sumExpr, guard: orCotGuards(g, g1, g2)}, nil
 }
 
 func maskCotNodeBySelect(
@@ -3663,18 +3713,27 @@ func runGuardedStmtBwd(
 	dimWitness map[string]ast.Expr,
 	fn *anfFunc,
 	act map[string]bool,
-	addCotGuarded func(string, ast.Expr, *cotGuard),
+	addCotGuarded func(string, ast.Expr, *cotGuard) error,
 	bodyFn func(eg *astGen, emitAdd func(string, ast.Expr)) error,
 ) error {
 	if stmtGuard == nil {
-		return bodyFn(g, func(vn string, d ast.Expr) {
-			addCotGuarded(vn, d, nil)
+		var addErr error
+		err := bodyFn(g, func(vn string, d ast.Expr) {
+			if addErr != nil {
+				return
+			}
+			addErr = addCotGuarded(vn, d, nil)
 		})
+		if err != nil {
+			return err
+		}
+		return addErr
 	}
 	tg := g.subGen()
 	var targets []string
 	var targetShapes []Shape
 	var deltas []ast.Expr
+	anyHasArray := false
 	err := bodyFn(tg, func(vn string, d ast.Expr) {
 		if !act[vn] || d.Kind == ast.ExprZeroCot {
 			return
@@ -3682,6 +3741,9 @@ func runGuardedStmtBwd(
 		sh := CotShape(fn.VarShapes[vn])
 		if sh.Kind == KindZeroCot {
 			return
+		}
+		if shapeHasArray(sh) {
+			anyHasArray = true
 		}
 		targets = append(targets, vn)
 		targetShapes = append(targetShapes, sh)
@@ -3691,6 +3753,19 @@ func runGuardedStmtBwd(
 		return err
 	}
 	if len(targets) == 0 {
+		return nil
+	}
+	// Never wrap array-valued adjoints in `stmtGuard ifTrue: [...] ifFalse: [zeros]`: on Metal, `ifTrue:ifFalse:`
+	// over arrays allocates per-thread `phiarr` stack buffers and breaks pull-array fusion, whereas `dv` is
+	// already masked to zero by `opSelect` and every reverse-mode VJP rule is strictly linear in `dv`.
+	if anyHasArray {
+		g.temps = append(g.temps, tg.temps...)
+		g.stmts = append(g.stmts, tg.stmts...)
+		for i, vn := range targets {
+			if err := addCotGuarded(vn, deltas[i], stmtGuard); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	fg := g.subGen()
@@ -3708,7 +3783,9 @@ func runGuardedStmtBwd(
 	}))
 	unpacked := unpackTapeTupleExpr(g, gated, targetShapes)
 	for i, vn := range targets {
-		addCotGuarded(vn, unpacked[i], stmtGuard)
+		if err := addCotGuarded(vn, unpacked[i], stmtGuard); err != nil {
+			return err
+		}
 	}
 	return nil
 }

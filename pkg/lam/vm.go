@@ -713,9 +713,20 @@ func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 	}
 	cacheKey := formatVMShapesCacheKey("K:"+kd.Selector, paramShapes)
 	peRes, cached := vm.peCache[cacheKey]
+	anon := 0
+	var retSym Shape
+	var hasRetSym bool
+	if rs, rErr := ResolveTypeExpr(vm.Corpus, kd.ReturnType, nil, &anon, true); rErr == nil {
+		retSym = rs
+		hasRetSym = true
+	}
 	if !cached {
 		var peErr error
-		peRes, peErr = PartialEvalBody(vm.Corpus, kd.Body, false, Shape{}, paramNames, paramShapes, vm.vmPEOptions())
+		opts := vm.vmPEOptions()
+		if hasRetSym {
+			opts.ReturnShape = &retSym
+		}
+		peRes, peErr = PartialEvalBody(vm.Corpus, kd.Body, false, Shape{}, paramNames, paramShapes, opts)
 		if peErr != nil {
 			var ctf *CompileTimeFaultError
 			if errors.As(peErr, &ctf) {
@@ -730,8 +741,7 @@ func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 	if err != nil {
 		return Value{}, err
 	}
-	anon := 0
-	if retSym, rErr := ResolveTypeExpr(vm.Corpus, kd.ReturnType, nil, &anon, true); rErr == nil {
+	if hasRetSym {
 		res = coerceValueToSymbolicReturn(res, retSym)
 	} else {
 		defShape := DefaultConcreteShape(res.Shape)

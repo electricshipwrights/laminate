@@ -931,3 +931,268 @@ kernel oobBranch: f32 x idx: i32 q -> f32 [
 		t.Fatalf("Finding #7 expected Metal MSL to clamp at: 9 rather than divide by zero:\n%s", mkOOB.Source)
 	}
 }
+
+func TestPR4ThirdReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+
+	// C.1: Residual SOACs (`collect:`, `with:collect:`, `inject:into:`, `scan:into:`) with a compile-time fault
+	// inside a discarded `Known(bool)` `ifTrue:ifFalse:` arm are discarded without `CompileTimeFaultError`,
+	// whereas a live residual SOAC still fails with `*CompileTimeFaultError`.
+	cDiscardedSOACs, err := ast.ParseCorpus(`
+kernel deadSOACs: f32[4] xs other: f32[4] ys -> f32[4] [
+    | a b s sc |
+    a := false ifTrue: [ xs collect: [ :x | x + (1.0 / 0.0) ] ] ifFalse: [ xs ].
+    b := false ifTrue: [ a with: ys collect: [ :x :y | (x + y) / 0.0 ] ] ifFalse: [ a ].
+    s := false
+        ifTrue: [ ((64 iota) collect: [ :i | (i f32) ]) inject: 0.0 into: [ :acc :v | acc + (v / 0.0) ] ]
+        ifFalse: [ 1.0 ].
+    sc := false ifTrue: [ b scan: 0.0 into: [ :acc :v | acc + (v / 0.0) ] ] ifFalse: [ b ].
+    sc collect: [ :v | v * s ]
+]
+
+kernel liveSOACFault: f32[4] xs -> f32[4] [
+    xs collect: [ :x | x + (1.0 / 0.0) ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cDiscardedSOACs): %v", err)
+	}
+	in4, _ := ArrayVal([]Value{FloatVal64(1), FloatVal64(2), FloatVal64(3), FloatVal64(4)})
+	gotDead, err := NewVM(cDiscardedSOACs).EvalKernel(cDiscardedSOACs.KernelMap()["deadSOACs:other:"], []Value{in4, in4})
+	if err != nil {
+		t.Fatalf("C.1 deadSOACs VM failed: %v", err)
+	}
+	if gotDead.Elems[2].AsF64() != 3.0 {
+		t.Fatalf("C.1 deadSOACs[2] = %v, want 3.0", gotDead.Elems[2].AsF64())
+	}
+	if _, err := CompileKernel(cDiscardedSOACs, cDiscardedSOACs.KernelMap()["deadSOACs:other:"], []Shape{in4.Shape, in4.Shape}, in4.Shape, TargetMetal); err != nil {
+		t.Fatalf("C.1 deadSOACs CompileKernel(TargetMetal) failed: %v", err)
+	}
+	var ctf *CompileTimeFaultError
+	if _, err := CompileKernel(cDiscardedSOACs, cDiscardedSOACs.KernelMap()["liveSOACFault:"], []Shape{in4.Shape}, in4.Shape, TargetC); !errors.As(err, &ctf) || ctf.Fault != FaultDivZero {
+		t.Fatalf("C.1 liveSOACFault expected CompileTimeFaultError(FaultDivZero), got: %v", err)
+	}
+
+	// C.2: `(4 iota) collect: [:i | x + (1.0 / 0.0)]` (`pePullView` / `materializePullIfNeeded`) triggers
+	// `CompileTimeFaultError` when live, is discarded in `Known(false)` `ifTrue:ifFalse:`, and defers to runtime in dynamic `ifTrue:ifFalse:`.
+	cPullFault, err := ast.ParseCorpus(`
+kernel livePullFault: f32 x -> f32[4] [
+    (4 iota) collect: [ :i | x + (1.0 / 0.0) ]
+]
+
+kernel deadPullFault: f32 x -> f32[4] [
+    false
+        ifTrue: [ (4 iota) collect: [ :i | x + (1.0 / 0.0) ] ]
+        ifFalse: [ (4 iota) collect: [ :i | x + (i f32) ] ]
+]
+
+kernel dynPullFault: f32 x flag: i32 q -> f32[4] [
+    (q > 0)
+        ifTrue: [ (4 iota) collect: [ :i | x + (1.0 / 0.0) ] ]
+        ifFalse: [ (4 iota) collect: [ :i | x + (i f32) ] ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cPullFault): %v", err)
+	}
+	ctf = nil
+	if _, err := NewVM(cPullFault).EvalKernel(cPullFault.KernelMap()["livePullFault:"], []Value{FloatVal64(2.0)}); !errors.As(err, &ctf) || ctf.Fault != FaultDivZero {
+		t.Fatalf("C.2 livePullFault VM expected CompileTimeFaultError(FaultDivZero), got: %v", err)
+	}
+	ctf = nil
+	if _, err := CompileKernel(cPullFault, cPullFault.KernelMap()["livePullFault:"], []Shape{ScalarShape(KindFloat)}, in4.Shape, TargetMetal); !errors.As(err, &ctf) || ctf.Fault != FaultDivZero {
+		t.Fatalf("C.2 livePullFault Metal expected CompileTimeFaultError(FaultDivZero), got: %v", err)
+	}
+	if _, err := NewVM(cPullFault).EvalKernel(cPullFault.KernelMap()["deadPullFault:"], []Value{FloatVal64(2.0)}); err != nil {
+		t.Fatalf("C.2 deadPullFault VM unexpected error: %v", err)
+	}
+	gotDynSafe, err := NewVM(cPullFault).EvalKernel(cPullFault.KernelMap()["dynPullFault:flag:"], []Value{FloatVal64(2.0), IntVal(0)})
+	if err != nil || gotDynSafe.Elems[3].AsF64() != 5.0 {
+		t.Fatalf("C.2 dynPullFault(flag=0) = (%v, %v), want 5.0", gotDynSafe, err)
+	}
+
+	// C.3: `runGuardedStmtBwd` must NOT wrap array-valued adjoints in `guard ifTrue: [...] ifFalse: [zeros]`,
+	// avoiding `phiarr` per-thread stack buffers on `TargetMetal` even at `N = 4096`.
+	const srcLargeGuarded = `
+module LargeGuarded
+kernel sumIfPos: f32[N] xs flag: f32 f -> f32 [
+    | s |
+    s := xs inject: 0.0 into: [ :acc :x | acc + (x * x) ].
+    (f > 0.0) select: s else: 0.0
+]
+`
+	cLG, err := ast.ParseCorpus(srcLargeGuarded)
+	if err != nil {
+		t.Fatalf("ParseCorpus(srcLargeGuarded): %v", err)
+	}
+	grLG, err := DifferentiateTarget(cLG, "kernel.sumIfPos:flag:", GradOptions{})
+	if err != nil {
+		t.Fatalf("C.3 DifferentiateTarget(sumIfPos:flag:) failed: %v", err)
+	}
+	cLGAug, err := ast.ParseCorpus(srcLargeGuarded + "\n" + grLG.FormatDecls(false))
+	if err != nil {
+		t.Fatalf("C.3 ParseCorpus(augmented): %v", err)
+	}
+	vjpKD := cLGAug.KernelMap()["sumIfPos:flag:vjp:"]
+	arr4096 := ArrayShape(4096, ScalarShape(KindFloat))
+	gradSh4096, err := ConstructNominalShape(cLGAug.ShapeMap(), cLGAug.ShapeMap()["LargeGuarded_Kernel_sumIfPos_flag_2Grad"], []Shape{
+		arr4096,
+		ScalarShape(KindFloat),
+	})
+	if err != nil {
+		t.Fatalf("C.3 ConstructNominalShape(4096): %v", err)
+	}
+	mkLG, err := CompileKernel(cLGAug, vjpKD, []Shape{arr4096, ScalarShape(KindFloat), ScalarShape(KindFloat)}, gradSh4096, TargetMetal)
+	if err != nil {
+		t.Fatalf("C.3 CompileKernel(TargetMetal, N=4096) failed: %v", err)
+	}
+	if strings.Contains(mkLG.Source, "phiarr") {
+		t.Fatalf("C.3 expected zero phiarr stack buffers in N=4096 VJP Metal source:\n%s", mkLG.Source)
+	}
+	probsLG := []LamProblem{
+		{
+			ID: "sumIfPos:flag:",
+			Tests: []LamTestCase{
+				{In: []any{[]any{1.0, 2.0, 3.0, 4.0}, 1.0}, Out: 30.0},
+				{In: []any{[]any{1.0, 2.0, 3.0, 4.0}, -1.0}, Out: 0.0},
+			},
+		},
+		{
+			ID: "sumIfPos:flag:vjp:",
+			Tests: []LamTestCase{
+				{
+					In:  []any{[]any{1.0, 2.0, 3.0, 4.0}, 1.0, 1.0},
+					Out: map[string]any{"dXs": []any{2.0, 4.0, 6.0, 8.0}, "dF": 0.0},
+				},
+				{
+					In:  []any{[]any{1.0, 2.0, 3.0, 4.0}, -1.0, 1.0},
+					Out: map[string]any{"dXs": []any{0.0, 0.0, 0.0, 0.0}, "dF": 0.0},
+				},
+			},
+		},
+	}
+	if _, err := VerifyLamCorpus(cLGAug, probsLG, true, "c"); err != nil {
+		t.Fatalf("C.3 VerifyLamCorpus(sumIfPos:flag:vjp:) failed: %v", err)
+	}
+
+	// C.4: `canonicalTableDedupKey` distinguishes 64-bit `KindFloat` tables that collide in `float32`.
+	cDedup64, err := ast.ParseCorpus(`
+kernel twoTables64: i32 i -> f32 [
+    | t1 t2 |
+    t1 := (2 iota) collect: [ :k | 1.0 + ((k f32) * 0.0) ].
+    t2 := (2 iota) collect: [ :k | 1.0000000000000002 + ((k f32) * 0.0) ].
+    (t2 at: i) - (t1 at: i)
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cDedup64): %v", err)
+	}
+	gotDiff, err := NewVM(cDedup64).EvalKernel(cDedup64.KernelMap()["twoTables64:"], []Value{IntVal(0)})
+	if err != nil {
+		t.Fatalf("C.4 EvalKernel(twoTables64:) failed: %v", err)
+	}
+	if gotDiff.AsF64() == 0.0 {
+		t.Fatalf("C.4 expected non-zero 64-bit difference (~2.22e-16), got 0.0 (distinct 64-bit tables were deduped together!)")
+	}
+
+	// C.5: `Tbl f64` on a Known array in `lam grad` (`HoistInlineConstArrays: false`) emits `(Tbl) f64` in O(1) AST size,
+	// not an O(N^2) `select:else:` chain.
+	const srcTblCast = `
+module TblCastGrad
+Tbl64 := (64 iota) collect: [ :i | ((i + 1) f32) * 0.25 ].
+kernel dotTbl64: f64[64] xs -> f64 [
+    ((Tbl64 f64) with: xs collect: [ :w :x | w * x ]) inject: (0.0 f64) into: [ :a :b | a + b ]
+]
+`
+	cTC, err := ast.ParseCorpus(srcTblCast)
+	if err != nil {
+		t.Fatalf("ParseCorpus(srcTblCast): %v", err)
+	}
+	peTC, err := PartialEvalBody(cTC, cTC.KernelMap()["dotTbl64:"].Body, false, Shape{}, []string{"xs"}, []Shape{ArrayShape(64, ScalarShape(KindFloat64))}, PEOptions{
+		HoistInlineConstArrays: false,
+	})
+	if err != nil {
+		t.Fatalf("C.5 PartialEvalBody(dotTbl64:, HoistInlineConstArrays=false) failed: %v", err)
+	}
+	if len(peTC.Body.Assigns) > 4 {
+		t.Fatalf("C.5 expected O(1) residual statements for 'Tbl64 f64', got %d assigns", len(peTC.Body.Assigns))
+	}
+	grTC, err := DifferentiateTarget(cTC, "kernel.dotTbl64:", GradOptions{})
+	if err != nil {
+		t.Fatalf("C.5 DifferentiateTarget(dotTbl64:) failed: %v", err)
+	}
+	genTCSrc := grTC.FormatDecls(false)
+	if strings.Contains(genTCSrc, "select:") {
+		t.Fatalf("C.5 expected O(1) cast without select:else: chain in generated VJP, got:\n%s", genTCSrc)
+	}
+	if !strings.Contains(genTCSrc, " f64.") {
+		t.Fatalf("C.5 expected 'f64' cast in generated VJP, got:\n%s", genTCSrc)
+	}
+
+	// C.6: Multi-read `pePullView` passed as block argument, module method argument, instance method `self`,
+	// or tuple-destructured binding is materialized once rather than recomputed on every read.
+	cPullMulti, err := ast.ParseCorpus(`
+module PullMulti
+
+shape PullBox {
+    f32[4] arr
+}
+
+PullBox >> sumFirstTwo [
+    ((self arr) at: 0) + ((self arr) at: 1)
+]
+
+sumFirstTwoMod: a [
+    (a at: 0) + (a at: 1)
+]
+
+kernel blockArgPull: f32 x -> f32 [
+    [ :a | ((a rotate: 1) at: 0) + ((a rotate: 2) at: 0) ] value: ((4 iota) collect: [ :i | x * ((i + 1) f32) ])
+]
+
+kernel modArgPull: f32 x -> f32 [
+    PullMulti sumFirstTwoMod: ((4 iota) collect: [ :i | (x sin) + (i f32) ])
+]
+
+kernel selfPull: f32 x -> f32 [
+    (PullBox arr: ((4 iota) collect: [ :i | (x sin) + (i f32) ])) sumFirstTwo
+]
+
+kernel tuplePatPull: f32 x -> f32 [
+    | a b |
+    { a. b } := { ((4 iota) collect: [ :i | (x sin) + (i f32) ]). 1.0 }.
+    ((a rotate: 1) at: 0) + ((a rotate: 2) at: 0) + b
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cPullMulti): %v", err)
+	}
+	for _, tc := range []struct {
+		sel     string
+		maxCost float64
+	}{
+		{"blockArgPull:", 12.0}, // 4*(i+1 + mul) = 8.0 + 2 at: (3.0) + 1 add (1.0) = 12.0 (would be 20.0 if pull recomputed!)
+		{"modArgPull:", 24.0},  // 4*(sin 4.0 + add 1.0) = 20.0 + 2 at: (3.0) + 1 add (1.0) = 24.0 (would be 44.0 if recomputed!)
+		{"selfPull:", 24.0},
+		{"tuplePatPull:", 25.0},
+	} {
+		vmPM := NewVM(cPullMulti)
+		if _, err := vmPM.EvalKernel(cPullMulti.KernelMap()[tc.sel], []Value{FloatVal64(0.5)}); err != nil {
+			t.Fatalf("C.6 %s VM failed: %v", tc.sel, err)
+		}
+		if vmPM.DynamicOpCost() > tc.maxCost {
+			t.Fatalf("C.6 %s W_dyn = %v > %v (multi-read pePullView was recomputed!)", tc.sel, vmPM.DynamicOpCost(), tc.maxCost)
+		}
+	}
+
+	// C.7: `combineCotNodes` propagates `materializeCotNode` errors instead of silently dropping `delta`.
+	gTest := newASTGen(nil)
+	unboundSymArr := SymbolicArrayShape("UnboundDimN", ScalarShape(KindFloat))
+	malformedPrev := &cotNode{
+		left: &cotNode{hasExpr: true, expr: astFloat(1.0)},
+	}
+	deltaNode := &cotNode{hasExpr: true, expr: astIdent("dArr")}
+	if _, err := combineCotNodes(gTest, unboundSymArr, malformedPrev, deltaNode, map[string]ast.Expr{}); err == nil {
+		t.Fatalf("C.7 expected combineCotNodes to return error on unbound symbolic array dimension, got nil")
+	}
+}
