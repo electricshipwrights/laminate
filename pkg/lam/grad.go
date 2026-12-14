@@ -2,7 +2,6 @@ package lam
 
 import (
 	"fmt"
-	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -1903,13 +1902,7 @@ func unpackTapeTupleExpr(g *astGen, packed ast.Expr, shapes []Shape) []ast.Expr 
 }
 
 func formatADFloatLitExpr(fk Kind, val float64) ast.Expr {
-	if fk == KindFloat64 {
-		return astUnary(astFloat(val), "f64")
-	}
-	if val != 0 && (math.Abs(val) < 1e-28 || math.Abs(val) > 1e35) {
-		return astUnary(astFloat(val), "f32")
-	}
-	return astFloat(val)
+	return buildInRangeFloatExpr(fk, val, false)
 }
 
 // emitPrimalOnly emits straight-line Value Smalltalk AST for an `*anfFunc` without taping.
