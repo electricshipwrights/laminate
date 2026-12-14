@@ -1119,7 +1119,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				}
 				outSh = ArrayShape(newLen, *recv.shape.Elem)
 			} else {
-				outSh = SymbolicArrayShape(fmt.Sprintf("%s_slice_%d_%d", recv.shape.DimSym, sv, dv), *recv.shape.Elem)
+				outSh = SymbolicArrayShape(canonicalSlicedDimSym(recv.shape.DimSym, sv+dv), *recv.shape.Elem)
 			}
 			return true, l.emitStmt(fn, "sl", outSh, nil, anfStmt{
 				Op:       opViewSlice,
@@ -2349,8 +2349,12 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					addCot(x, astBin(dv, "*", yVal))
 				case "sqrt":
 					yVal := tapeExprs[pl.tapeStart]
+					safeDen := astKw(astBin(yVal, ">", astFloat(0.0)), []string{"select:", "else:"}, []ast.Expr{
+						astBin(astFloat(2.0), "*", yVal),
+						astFloat(1.0),
+					})
 					addCot(x, astKw(astBin(yVal, ">", astFloat(0.0)), []string{"select:", "else:"}, []ast.Expr{
-						astBin(dv, "/", astBin(astFloat(2.0), "*", yVal)),
+						astBin(dv, "/", safeDen),
 						astFloat(0.0),
 					}))
 				}
@@ -3739,6 +3743,18 @@ func receiverMatchesShape(recv string, sh Shape) bool {
 	default:
 		return sh.Kind == KindShape && sh.ShapeName == recv
 	}
+}
+
+func canonicalSlicedDimSym(dimSym string, removed int) string {
+	if removed <= 0 {
+		return dimSym
+	}
+	if idx := strings.LastIndex(dimSym, "_minus_"); idx > 0 {
+		if prev, err := strconv.Atoi(dimSym[idx+len("_minus_"):]); err == nil && prev >= 0 {
+			return fmt.Sprintf("%s_minus_%d", dimSym[:idx], prev+removed)
+		}
+	}
+	return fmt.Sprintf("%s_minus_%d", dimSym, removed)
 }
 
 func collectShapeSymbolicDims(shapes []Shape) []string {

@@ -701,3 +701,209 @@ kernel badMesh: f32[N] xs -> f32 [
 		t.Fatalf("Comment #8 expected SpecializeKernelDims(N=64) to succeed, got %v", err)
 	}
 }
+
+func TestPR2SecondReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	backendMode := "vm"
+	if _, err := exec.LookPath("clang"); err == nil {
+		backendMode = "both"
+	}
+
+	// 1. Nested constant referenced inside another constant's `collect:` / `with:collect:` block.
+	cNestedConst, err := ast.ParseCorpus(`
+A := 2.0 * 3.0.
+B := (4 iota) collect: [ :i | A + 1.0 + i ].
+
+kernel readB: i32 idx -> f32 [
+    B at: idx
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cNestedConst): %v", err)
+	}
+	probsNested := []LamProblem{{
+		ID:    "readB:",
+		Tests: []LamTestCase{{In: []any{map[string]any{"int": 1.0}}, Out: 8.0}},
+	}}
+	if _, err := VerifyLamCorpus(cNestedConst, probsNested, false, backendMode); err != nil {
+		t.Fatalf("Finding #1 nested constant inside collect: failed: %v", err)
+	}
+
+	// 2. `sqrt` VJP at y = 0.0 returns guarded 0.0 without dividing by 0.0.
+	srcSqrt := `
+module SqrtZero
+
+kernel f7: f32 x -> f32 [
+    (x * x) sqrt
+]
+`
+	cSqrt, err := ast.ParseCorpus(srcSqrt)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSqrt): %v", err)
+	}
+	grSqrt, err := DifferentiateTarget(cSqrt, "kernel.f7:", GradOptions{})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(f7:): %v", err)
+	}
+	cSqrtAug, err := ast.ParseCorpus(srcSqrt + "\n" + grSqrt.FormatDecls(false))
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSqrtAug): %v", err)
+	}
+	probsSqrt := []LamProblem{{
+		ID: "f7:vjp:",
+		Tests: []LamTestCase{
+			{In: []any{0.0, 1.0}, Out: map[string]any{"dX": 0.0}},
+			{In: []any{3.0, 2.0}, Out: map[string]any{"dX": 2.0}},
+		},
+	}}
+	if _, err := VerifyLamCorpus(cSqrtAug, probsSqrt, false, backendMode); err != nil {
+		t.Fatalf("Finding #2 sqrt VJP at y=0 failed: %v", err)
+	}
+
+	// 3. Float literal overflowing f32 (`1e39`) emits INFINITY rather than 0.0f.
+	cInfLit, err := ast.ParseCorpus(`
+kernel k2: f32 x -> f32 [
+    x + 1e39
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cInfLit): %v", err)
+	}
+	vmInf, err := NewVM(cInfLit).EvalKernel(cInfLit.KernelMap()["k2:"], []Value{FloatVal(1.0)})
+	var vmInfFlat []float32
+	FlattenValue(vmInf, &vmInfFlat)
+	if err != nil || len(vmInfFlat) != 1 || !math.IsInf(float64(vmInfFlat[0]), 1) {
+		t.Fatalf("Finding #3 expected VM +Inf, got %v (err=%v)", vmInf, err)
+	}
+	if backendMode == "both" {
+		cInf, err := EvalCompiledCKernel(cInfLit, cInfLit.KernelMap()["k2:"], []Value{FloatVal(1.0)}, ScalarShape(KindFloat))
+		var cInfFlat []float32
+		FlattenValue(cInf, &cInfFlat)
+		if err != nil || len(cInfFlat) != 1 || !math.IsInf(float64(cInfFlat[0]), 1) {
+			t.Fatalf("Finding #3 expected C +Inf, got %v (err=%v)", cInf, err)
+		}
+	}
+
+	// 4. Compile-time i32 arithmetic wraps at int32 just like the VM.
+	cI32Wrap, err := ast.ParseCorpus(`
+kernel k4: f32 x -> i32 [
+    | a |
+    a := 65536 * 65536.
+    a + 1
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cI32Wrap): %v", err)
+	}
+	probsI32 := []LamProblem{{
+		ID:    "k4:",
+		Tests: []LamTestCase{{In: []any{0.0}, Out: map[string]any{"int": 1.0}}},
+	}}
+	if _, err := VerifyLamCorpus(cI32Wrap, probsI32, false, backendMode); err != nil {
+		t.Fatalf("Finding #4 i32 compile-time wrap parity failed: %v", err)
+	}
+
+	// 5. Self-recursive method is rejected by ValidateAndSortDAG even when another type implements the same selector.
+	_, err = ast.ParseCorpus(`
+Float >> fact [
+    (self <= 1.0) ifTrue: [ 1.0 ] ifFalse: [ (self - 1.0) fact * self ]
+]
+Int >> fact [ 1 ]
+
+kernel runFact: f32 x -> f32 [ x fact ]
+`)
+	if err == nil || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("Finding #5 expected DAG cycle error for recursive Float >> fact, got %v", err)
+	}
+
+	// 6. `lam grad` zips two equal-length symbolic slices (`sliceFrom: 1 dropLast: 0` & `sliceFrom: 0 dropLast: 1`).
+	srcSlices := `
+module SliceZip
+
+kernel adjDot: f32[N] xs -> f32 [
+    ((xs sliceFrom: 1 dropLast: 0) with: (xs sliceFrom: 0 dropLast: 1) collect: [ :p :q | p * q ])
+        inject: 0.0 into: [ :s :v | s + v ]
+]
+`
+	cSlices, err := ast.ParseCorpus(srcSlices)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSlices): %v", err)
+	}
+	grSlices, err := DifferentiateTarget(cSlices, "kernel.adjDot:", GradOptions{})
+	if err != nil {
+		t.Fatalf("Finding #6 DifferentiateTarget(adjDot:) failed: %v", err)
+	}
+	cSlicesAug, err := ast.ParseCorpus(srcSlices + "\n" + grSlices.FormatDecls(false))
+	if err != nil {
+		t.Fatalf("Finding #6 ParseCorpus(cSlicesAug) failed: %v", err)
+	}
+	probsSlices := []LamProblem{{
+		ID: "adjDot:vjp:",
+		Tests: []LamTestCase{{
+			In:  []any{[]any{2.0, 3.0, 5.0}, 1.0},
+			Out: map[string]any{"dXs": []any{3.0, 7.0, 3.0}},
+		}},
+	}}
+	if _, err := VerifyLamCorpus(cSlicesAug, probsSlices, false, backendMode); err != nil {
+		t.Fatalf("Finding #6 adjDot:vjp: parity failed: %v", err)
+	}
+
+	// 7. One mismatched fixture records failure on that problem without discarding other problems' results.
+	cSuite, err := ast.ParseCorpus(`
+kernel badOut: f32[N] xs -> f32[N] [
+    xs sliceFrom: 0 dropLast: 1
+]
+kernel goodDouble: f32 x -> f32 [
+    x * 2.0
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSuite): %v", err)
+	}
+	probsSuite := []LamProblem{
+		{ID: "badOut:", Tests: []LamTestCase{{In: []any{[]any{1.0, 2.0, 3.0}}, Out: []any{1.0, 2.0}}}},
+		{ID: "goodDouble:", Tests: []LamTestCase{{In: []any{4.5}, Out: 9.0}}},
+	}
+	suiteRes, suiteErr := VerifyLamCorpus(cSuite, probsSuite, false, backendMode)
+	if suiteErr == nil || len(suiteRes) != 2 || suiteRes[0].Error == "" || suiteRes[1].Passed != 1 {
+		t.Fatalf("Finding #7 expected per-problem failure + healthy problem PASS, got results=%+v err=%v", suiteRes, suiteErr)
+	}
+	dynRep, dynErr := ComputeDynamicCosts(cSuite, probsSuite)
+	if dynErr == nil || dynRep == nil || len(dynRep.Entries) != 1 || dynRep.Entries[0].ProblemID != "goodDouble:" {
+		t.Fatalf("Finding #7 expected partial ComputeDynamicCosts report + error, got rep=%+v err=%v", dynRep, dynErr)
+	}
+
+	// 8. `BuildBenchmarkBinariesFromShapes` (`lam compile -dims`) overwrites stale `input.bin` in shared `-out`.
+	if backendMode == "both" {
+		tmpBuild := t.TempDir()
+		cShared, err := ast.ParseCorpus(`
+kernel smallA: f32[N] xs -> f32[N] [ xs ]
+kernel bigDivB: f32[N] xs -> f32[N] [ xs collect: [ :x | 1.0 / x ] ]
+`)
+		if err != nil {
+			t.Fatalf("ParseCorpus(cShared): %v", err)
+		}
+		in16, out16, err := SpecializeKernelDims(cShared, cShared.KernelMap()["smallA:"], "N=16")
+		if err != nil {
+			t.Fatalf("SpecializeKernelDims(N=16): %v", err)
+		}
+		if _, _, err := BuildBenchmarkBinariesFromShapes(cShared, cShared.KernelMap()["smallA:"], in16, out16, tmpBuild); err != nil {
+			t.Fatalf("BuildBenchmarkBinariesFromShapes(smallA:): %v", err)
+		}
+		in128, out128, err := SpecializeKernelDims(cShared, cShared.KernelMap()["bigDivB:"], "N=128")
+		if err != nil {
+			t.Fatalf("SpecializeKernelDims(N=128): %v", err)
+		}
+		if _, _, err := BuildBenchmarkBinariesFromShapes(cShared, cShared.KernelMap()["bigDivB:"], in128, out128, tmpBuild); err != nil {
+			t.Fatalf("BuildBenchmarkBinariesFromShapes(bigDivB:): %v", err)
+		}
+		st, err := os.Stat(filepath.Join(tmpBuild, "input.bin"))
+		if err != nil || st.Size() != 128*4 {
+			t.Fatalf("Finding #8 expected input.bin rewritten to 512 bytes, got size=%v err=%v", st, err)
+		}
+		outCmd, err := exec.Command(filepath.Join(tmpBuild, "bench_c"), filepath.Join(tmpBuild, "input.bin"), filepath.Join(tmpBuild, "out.bin"), "1").CombinedOutput()
+		if err != nil {
+			t.Fatalf("Finding #8 bench_c trapped on stale input.bin: %v (%s)", err, string(outCmd))
+		}
+	}
+}

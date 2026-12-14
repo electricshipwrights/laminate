@@ -333,7 +333,11 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 		for tIdx, tc := range p.Tests {
 			inVals, inShapes, wantVal, outShape, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
 			if err != nil {
-				return nil, fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
+				res.Error = fmt.Sprintf("test #%d: %v", tIdx+1, err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+				}
+				break
 			}
 
 			var vmVal, cVal, metalVal Value
@@ -698,10 +702,14 @@ func BuildBenchmarkBinaries(c *ast.Corpus, kd ast.KernelDecl, inVals []Value, ou
 	if err := writeFloat32File(filepath.Join(outDir, "input.bin"), inFlat); err != nil {
 		return nil, nil, err
 	}
-	return BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, outDir)
+	return buildBenchmarkBinariesInternal(c, kd, inShapes, outShape, outDir, false)
 }
 
 func BuildBenchmarkBinariesFromShapes(c *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, outShape Shape, outDir string) (*CompiledKernel, *CompiledKernel, error) {
+	return buildBenchmarkBinariesInternal(c, kd, inShapes, outShape, outDir, true)
+}
+
+func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, outShape Shape, outDir string, writeSynthInput bool) (*CompiledKernel, *CompiledKernel, error) {
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return nil, nil, err
 	}
@@ -715,9 +723,16 @@ func BuildBenchmarkBinariesFromShapes(c *ast.Corpus, kd ast.KernelDecl, inShapes
 		return nil, nil, err
 	}
 
-	// Ensure `input.bin` exists even when compiled directly via `-dims N=1024` with zero `problems.json`!
+	// Always write a fresh matching `input.bin` on `-dims` / `-resize-arrays` builds so a previous
+	// kernel's `input.bin` in a shared `-out` directory is never reused with mismatched length/layout.
 	inBinPath := filepath.Join(outDir, "input.bin")
-	if _, statErr := os.Stat(inBinPath); os.IsNotExist(statErr) {
+	needSynth := writeSynthInput
+	if !needSynth {
+		if st, statErr := os.Stat(inBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != cKern.InFloats*4) {
+			needSynth = true
+		}
+	}
+	if needSynth {
 		synth := make([]float32, maxInt(1, cKern.InFloats))
 		for i := range synth {
 			synth[i] = float32((i%17)+1) * 0.125
@@ -1464,27 +1479,37 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 	rep := &CorpusDynamicReport{
 		ByProblem: make(map[string]EntryDynamicStat, len(probs)),
 	}
+	var firstErr error
 	for _, p := range probs {
 		kd, hasKern := kernMap[p.ID]
 		if !hasKern || len(p.Tests) == 0 {
 			continue
 		}
 		var sumWDyn, sumRaw, sumN float64
+		var probErr error
 		for tIdx, tc := range p.Tests {
 			inVals, inShapes, _, _, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
 			if err != nil {
-				return nil, fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
+				probErr = fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
+				break
 			}
 			vm := NewVM(c)
 			outVal, err := vm.EvalKernel(kd, inVals)
 			if err != nil {
-				return nil, fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
+				probErr = fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
+				break
 			}
 			nPrim := PrimaryItemCount(inShapes, outVal.Shape)
 			rawOps := vm.DynamicOpCost()
 			sumRaw += rawOps
 			sumN += float64(nPrim)
 			sumWDyn += rawOps / float64(nPrim)
+		}
+		if probErr != nil {
+			if firstErr == nil {
+				firstErr = probErr
+			}
+			continue
 		}
 		nt := float64(len(p.Tests))
 		st := EntryDynamicStat{
@@ -1498,5 +1523,5 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 		rep.ByProblem[p.ID] = st
 		rep.WDynTotal += st.WDyn
 	}
-	return rep, nil
+	return rep, firstErr
 }

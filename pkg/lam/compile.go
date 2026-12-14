@@ -206,14 +206,39 @@ func (c *compiler) letScalar(k Kind, expr string) SymVal {
 }
 
 func fmtF32Literal(f float32) string {
-	if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
-		return "0.0f"
+	if math.IsNaN(float64(f)) {
+		return "(NAN)"
+	}
+	if math.IsInf(float64(f), 1) {
+		return "(INFINITY)"
+	}
+	if math.IsInf(float64(f), -1) {
+		return "(-INFINITY)"
 	}
 	s := strconv.FormatFloat(float64(f), 'g', 9, 32)
 	if !strings.ContainsAny(s, ".eE") {
 		s += ".0"
 	}
 	return s + "f"
+}
+
+func fmtI32Literal(v int32) string {
+	if v == math.MinInt32 {
+		return "(-2147483647 - 1)"
+	}
+	return strconv.FormatInt(int64(v), 10)
+}
+
+func parseConstI32Expr(expr string) (int32, bool) {
+	s := strings.TrimSpace(expr)
+	if s == "(-2147483647 - 1)" {
+		return math.MinInt32, true
+	}
+	iv, err := strconv.ParseInt(s, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int32(iv), true
 }
 
 func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape) SymVal {
@@ -728,18 +753,15 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 	if !ok {
 		return SymVal{}, fmt.Errorf("compile: unknown constant %q", name)
 	}
-	if !c.inConst {
-		savedLines, savedIndent := c.lines, c.indent
-		c.lines = c.constLines
-		c.indent = 1
-		c.inConst = true
-		defer func() {
-			c.constLines = c.lines
-			c.lines = savedLines
-			c.indent = savedIndent
-			c.inConst = false
-		}()
-	}
+	savedLines, savedIndent, savedInConst := c.lines, c.indent, c.inConst
+	c.lines = nil
+	c.indent = 1
+	c.inConst = true
+	defer func() {
+		c.lines = savedLines
+		c.indent = savedIndent
+		c.inConst = savedInConst
+	}()
 	sv, err := c.evalExpr(cd.Value, &symEnv{vars: map[string]SymVal{}})
 	if err != nil {
 		return SymVal{}, err
@@ -750,6 +772,7 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 			return SymVal{}, err
 		}
 	}
+	c.constLines = append(c.constLines, c.lines...)
 	c.constCache[name] = sv
 	return sv, nil
 }
@@ -757,7 +780,7 @@ func (c *compiler) evalConst(name string) (SymVal, error) {
 func (c *compiler) evalExpr(e ast.Expr, env *symEnv) (SymVal, error) {
 	switch e.Kind {
 	case ast.ExprInt:
-		return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.FormatInt(e.IntVal, 10)}, nil
+		return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmtI32Literal(int32(e.IntVal))}, nil
 	case ast.ExprFloat:
 		return SymVal{Kind: KindFloat, Shape: ScalarShape(KindFloat), Expr: fmtF32Literal(float32(e.FloatVal))}, nil
 	case ast.ExprBool:
@@ -1066,21 +1089,21 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 					recv.Shape.ReceiverTypeName(), sel, b.Shape.String())
 			}
 			if recv.Kind == KindInt && b.Kind == KindInt {
-				if av, err1 := strconv.Atoi(recv.Expr); err1 == nil {
-					if bv, err2 := strconv.Atoi(b.Expr); err2 == nil {
-						var rv int
+				if av, ok1 := parseConstI32Expr(recv.Expr); ok1 {
+					if bv, ok2 := parseConstI32Expr(b.Expr); ok2 {
+						var rv int32
 						switch sel {
 						case "+":
-							rv = av + bv
+							rv = int32(uint32(av) + uint32(bv))
 						case "-":
-							rv = av - bv
+							rv = int32(uint32(av) - uint32(bv))
 						case "*":
-							rv = av * bv
+							rv = int32(uint32(av) * uint32(bv))
 						}
-						return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.Itoa(rv)}, nil
+						return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmtI32Literal(rv)}, nil
 					}
 				}
-				return true, c.letScalar(KindInt, fmt.Sprintf("((%s) %s (%s))", recv.Expr, sel, b.Expr)), nil
+				return true, c.letScalar(KindInt, fmt.Sprintf("((int)((unsigned int)(%s) %s (unsigned int)(%s)))", recv.Expr, sel, b.Expr)), nil
 			}
 			return true, c.letScalar(KindFloat, fmt.Sprintf("(%s %s %s)", c.asF32Expr(recv), sel, c.asF32Expr(b))), nil
 
@@ -1106,10 +1129,10 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 
 		case "negated":
 			if recv.Kind == KindInt {
-				if av, err := strconv.Atoi(recv.Expr); err == nil {
-					return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: strconv.Itoa(-av)}, nil
+				if av, ok := parseConstI32Expr(recv.Expr); ok {
+					return true, SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: fmtI32Literal(int32(-uint32(av)))}, nil
 				}
-				return true, c.letScalar(KindInt, fmt.Sprintf("(-(%s))", recv.Expr)), nil
+				return true, c.letScalar(KindInt, fmt.Sprintf("((int)(-(unsigned int)(%s)))", recv.Expr)), nil
 			}
 			return true, c.letScalar(KindFloat, fmt.Sprintf("(-(%s))", recv.Expr)), nil
 

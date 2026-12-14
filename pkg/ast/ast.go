@@ -1377,9 +1377,73 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			}
 		}
 
+		var typeExprTag func(ty TypeExpr) string
+		typeExprTag = func(ty TypeExpr) string {
+			switch ty.Kind {
+			case TypeNamed:
+				return ty.Name
+			case TypeTuple:
+				return "Tuple"
+			case TypeArray:
+				if ty.Elem != nil {
+					et := typeExprTag(*ty.Elem)
+					if et != "" {
+						return "Array:" + et
+					}
+				}
+				return "Array"
+			case TypeBuiltin:
+				switch ty.Name {
+				case "Float", "f32", "f64":
+					return "Float"
+				case "i32":
+					return "Int"
+				case "bool":
+					return "Bool"
+				case "ZeroCot":
+					return "ZeroCot"
+				}
+			}
+			return ""
+		}
+		makeArrayTag := func(et string) string {
+			if et != "" {
+				return "Array:" + et
+			}
+			return "Array"
+		}
+		arrayElemTag := func(t string) string {
+			if strings.HasPrefix(t, "Array:") {
+				return strings.TrimPrefix(t, "Array:")
+			}
+			return ""
+		}
+
 		localTypes := map[string]string{}
 		var infer func(e Expr) (string, error)
 		var walkB func(bb Body) (string, error)
+		inferBlock := func(e Expr, paramTags []string) (string, error) {
+			if e.Kind != ExprBlock || e.BlockBody == nil {
+				return infer(e)
+			}
+			saved := make(map[string]string, len(localTypes))
+			for k, v := range localTypes {
+				saved[k] = v
+			}
+			for idx, bp := range e.BlockPars {
+				if idx < len(paramTags) && paramTags[idx] != "" {
+					localTypes[bp] = paramTags[idx]
+				} else {
+					delete(localTypes, bp)
+				}
+			}
+			for _, t := range e.BlockBody.Temps {
+				delete(localTypes, t)
+			}
+			ret, err := walkB(*e.BlockBody)
+			localTypes = saved
+			return ret, err
+		}
 		walkB = func(bb Body) (string, error) {
 			for _, a := range bb.Assigns {
 				rt, err := infer(a.Value)
@@ -1425,34 +1489,25 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				}
 				return "Tuple", nil
 			case ExprBlock:
-				if e.BlockBody != nil {
-					saved := make(map[string]string, len(localTypes))
-					for k, v := range localTypes {
-						saved[k] = v
-					}
-					for _, bp := range e.BlockPars {
-						delete(localTypes, bp)
-					}
-					for _, t := range e.BlockBody.Temps {
-						delete(localTypes, t)
-					}
-					_, err := walkB(*e.BlockBody)
-					localTypes = saved
-					if err != nil {
-						return "", err
-					}
+				if _, err := inferBlock(e, nil); err != nil {
+					return "", err
 				}
 				return "Block", nil
 			case ExprSend:
-				for _, arg := range e.Args {
-					if _, err := infer(arg); err != nil {
-						return "", err
-					}
-				}
 				switch e.SendKind {
 				case SendShapeCtor, SendShapeFromTuple:
+					for _, arg := range e.Args {
+						if _, err := infer(arg); err != nil {
+							return "", err
+						}
+					}
 					return e.TargetShape, nil
 				case SendModuleMethod:
+					for _, arg := range e.Args {
+						if _, err := infer(arg); err != nil {
+							return "", err
+						}
+					}
 					mk := e.TargetModule + "." + e.Selector
 					if _, ok := modMethods[mk]; !ok {
 						return "", fmt.Errorf("unknown module method %q", mk)
@@ -1464,51 +1519,178 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					if err != nil {
 						return "", err
 					}
+					baseRT := rt
+					if strings.HasPrefix(rt, "Array:") {
+						baseRT = "Array"
+					}
+					argTags := make([]string, len(e.Args))
+					switch e.Selector {
+					case "collect:":
+						if len(e.Args) == 1 {
+							br, err := inferBlock(e.Args[0], []string{arrayElemTag(rt)})
+							if err != nil {
+								return "", err
+							}
+							argTags[0] = br
+						}
+					case "with:collect:":
+						if len(e.Args) == 2 {
+							ot, err := infer(e.Args[0])
+							if err != nil {
+								return "", err
+							}
+							argTags[0] = ot
+							br, err := inferBlock(e.Args[1], []string{arrayElemTag(rt), arrayElemTag(ot)})
+							if err != nil {
+								return "", err
+							}
+							argTags[1] = br
+						}
+					case "inject:into:", "scan:into:":
+						if len(e.Args) == 2 {
+							it, err := infer(e.Args[0])
+							if err != nil {
+								return "", err
+							}
+							argTags[0] = it
+							br, err := inferBlock(e.Args[1], []string{it, arrayElemTag(rt)})
+							if err != nil {
+								return "", err
+							}
+							argTags[1] = br
+						}
+					case "ifTrue:ifFalse:":
+						if len(e.Args) == 2 {
+							tTag, err := inferBlock(e.Args[0], nil)
+							if err != nil {
+								return "", err
+							}
+							fTag, err := inferBlock(e.Args[1], nil)
+							if err != nil {
+								return "", err
+							}
+							argTags[0], argTags[1] = tTag, fTag
+						}
+					default:
+						for idx, arg := range e.Args {
+							at, err := infer(arg)
+							if err != nil {
+								return "", err
+							}
+							argTags[idx] = at
+						}
+					}
 					if !isKnownValueSelector(e.Selector) {
 						return "", fmt.Errorf("unknown selector %q", e.Selector)
 					}
-					if rt != "" && rt != "Block" && rt != "Value" && rt != "Number" {
-						// Exact receiver type is known!
-						if md, ok := c.LookupInstanceMethod(rt, e.Selector); ok {
+					if baseRT != "" && baseRT != "Block" {
+						if md, ok := c.LookupInstanceMethod(baseRT, e.Selector); ok {
 							addM(md.Key())
-						} else if sh, isSh := shapeMap[rt]; isSh {
+							return "", nil
+						}
+						switch baseRT {
+						case "Float":
+							switch e.Selector {
+							case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "f32", "f64":
+								return "Float", nil
+							case "=", "~=", "<", ">", "<=", ">=":
+								return "Bool", nil
+							}
+						case "Int":
+							switch e.Selector {
+							case "negated", "%":
+								return "Int", nil
+							case "+", "-", "*", "/":
+								if len(argTags) == 1 && argTags[0] == "Float" {
+									return "Float", nil
+								}
+								if len(argTags) == 1 && argTags[0] == "Int" {
+									return "Int", nil
+								}
+								return "", nil
+							case "f32", "f64":
+								return "Float", nil
+							case "=", "~=", "<", ">", "<=", ">=":
+								return "Bool", nil
+							case "iota":
+								return "Array:Int", nil
+							}
+						case "Number":
+							switch e.Selector {
+							case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "f32", "f64":
+								return "Number", nil
+							case "=", "~=", "<", ">", "<=", ">=":
+								return "Bool", nil
+							}
+						case "Bool":
+							switch e.Selector {
+							case "not", "&", "|", "=", "~=":
+								return "Bool", nil
+							case "select:else:", "ifTrue:ifFalse:":
+								if len(argTags) == 2 && argTags[0] != "" && argTags[0] == argTags[1] {
+									return argTags[0], nil
+								}
+								return "", nil
+							}
+						case "Array":
+							switch e.Selector {
+							case "length":
+								return "Int", nil
+							case "at:":
+								return arrayElemTag(rt), nil
+							case "rotate:", "sliceFrom:dropLast:", "shift3d:by:":
+								return rt, nil
+							case "collect:":
+								return makeArrayTag(argTags[0]), nil
+							case "with:collect:":
+								if len(argTags) == 2 {
+									return makeArrayTag(argTags[1]), nil
+								}
+								return "Array", nil
+							case "inject:into:":
+								if len(argTags) == 2 && argTags[0] != "" {
+									return argTags[0], nil
+								}
+								return "", nil
+							case "scan:into:":
+								if len(argTags) == 2 {
+									return makeArrayTag(argTags[0]), nil
+								}
+								return "Array", nil
+							}
+						}
+						if sh, isSh := shapeMap[baseRT]; isSh {
+							if e.Selector == "f32" || e.Selector == "f64" {
+								return baseRT, nil
+							}
 							foundSlot := (e.Selector == "asTuple" && len(sh.Slots) >= 2)
 							var slotRet string
+							if e.Selector == "asTuple" && len(sh.Slots) >= 2 {
+								slotRet = "Tuple"
+							}
 							for _, sl := range sh.Slots {
 								if sl.Name == e.Selector {
 									foundSlot = true
-									if sl.Type.Kind == TypeNamed {
-										slotRet = sl.Type.Name
-									} else if sl.Type.Kind == TypeArray {
-										slotRet = "Array"
-									} else if sl.Type.Kind == TypeTuple {
-										slotRet = "Tuple"
-									} else if sl.Type.Kind == TypeBuiltin {
-										switch sl.Type.Name {
-										case "Float", "f32", "f64":
-											slotRet = "Float"
-										case "i32":
-											slotRet = "Int"
-										case "bool":
-											slotRet = "Bool"
-										case "ZeroCot":
-											slotRet = "ZeroCot"
-										}
-									}
+									slotRet = typeExprTag(sl.Type)
 								}
 							}
 							if !foundSlot && !IsBuiltinMethodOnReceiver("Value", e.Selector) {
-								return "", fmt.Errorf("shape %s does not understand %q", rt, e.Selector)
+								return "", fmt.Errorf("shape %s does not understand %q", baseRT, e.Selector)
 							}
 							return slotRet, nil
 						}
-						return "", nil
+						if baseRT != "Value" && baseRT != "Number" {
+							return "", nil
+						}
 					}
 					// Receiver type is an unannotated parameter or polymorphic result:
 					impls := allInstSels[e.Selector]
-					if len(impls) == 1 && !IsPrimitive(e.Selector) && !allSlotSels[e.Selector] {
-						// Unique user implementor — add edge unconditionally (catches uncalled parameter recursion!).
-						addM(impls[0])
+					if !IsPrimitive(e.Selector) && !allSlotSels[e.Selector] {
+						// User-defined method selector (not a built-in primitive or shape slot): add all implementors
+						// including callerKey so direct/indirect self-recursion can never bypass DAG cycle checks.
+						for _, k := range impls {
+							addM(k)
+						}
 					} else {
 						for _, k := range impls {
 							if k != callerKey {

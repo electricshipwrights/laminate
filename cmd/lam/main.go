@@ -159,18 +159,21 @@ func cmdStats(args []string) error {
 		if err != nil {
 			return err
 		}
-		dynRep, err = lam.ComputeDynamicCosts(c, probs)
-		if err != nil {
-			return err
+		var dynErr error
+		dynRep, dynErr = lam.ComputeDynamicCosts(c, probs)
+		if dynRep != nil && len(dynRep.Entries) > 0 {
+			fmt.Printf("\n=== Dynamic Op Cost (W_dyn, Hardware-Aligned) ===\n")
+			for _, ed := range dynRep.Entries {
+				fmt.Printf("  %-28s W_dyn = %9.2f  (mean raw ops: %.1f / N_primary: %.1f across %d tests)\n",
+					ed.ProblemID, ed.WDyn, ed.MeanRawOps, ed.MeanPrimaryN, ed.TestsEvaluated)
+			}
+			fmt.Printf("  W_dyn_total:         %8.2f\n", dynRep.WDynTotal)
+			fmt.Printf("  Combined Score:      %8.2f  (L_static %.2f + W_dyn_total %.2f)\n",
+				led.LStatic()+dynRep.WDynTotal, led.LStatic(), dynRep.WDynTotal)
 		}
-		fmt.Printf("\n=== Dynamic Op Cost (W_dyn, Hardware-Aligned) ===\n")
-		for _, ed := range dynRep.Entries {
-			fmt.Printf("  %-28s W_dyn = %9.2f  (mean raw ops: %.1f / N_primary: %.1f across %d tests)\n",
-				ed.ProblemID, ed.WDyn, ed.MeanRawOps, ed.MeanPrimaryN, ed.TestsEvaluated)
+		if dynErr != nil {
+			return dynErr
 		}
-		fmt.Printf("  W_dyn_total:         %8.2f\n", dynRep.WDynTotal)
-		fmt.Printf("  Combined Score:      %8.2f  (L_static %.2f + W_dyn_total %.2f)\n",
-			led.LStatic()+dynRep.WDynTotal, led.LStatic(), dynRep.WDynTotal)
 	}
 
 	mStats := ast.ComputeMethodStats(c)
