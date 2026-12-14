@@ -548,7 +548,7 @@ func tryPlanSelectionReduce(
 
 		// Build augmented fold step `[ :augAcc :elemAndIdx | ... ]`:
 		pAug, pPair := g.freshParam("ag"), g.freshParam("ep")
-		sg := &astGen{nextID: g.nextID}
+		sg := g.subGen()
 		elemExpr, idxExpr := sg.unpackPair(astIdent(pPair))
 		plainAccBefore := sg.bind("placc", selCoerceExpr(sg, astIdent(pAug), wantAccItem, plainTarget, zeroAccBound))
 
@@ -634,7 +634,6 @@ func tryPlanSelectionReduce(
 
 		rawRes := selCoerceExpr(sg, sEnv[stepFn.Result], resTag, wantAccItem, zeroAccBound)
 		fixedRes := selFixStepLeaves(sg, rawRes, wantAccItem, idxExpr, plainAccBefore)
-		g.nextID = sg.nextID
 
 		finalAug := g.bind("agf", astKw(indexedArr, []string{"inject:", "into:"}, []ast.Expr{
 			augInit,
@@ -699,17 +698,15 @@ func tryPlanSelectionReduce(
 			dvMasked := g.bind("dvm", selMaskCotangent(g, dv, accCotSh, k, &curLeaf))
 
 			// When `wK = -1` (initial value won): `{ zArr. dvMasked. zCaps... }`
-			tg := &astGen{nextID: g.nextID}
-			initWinTuple := packTapeTupleExpr(append([]ast.Expr{dArrTotal, dvMasked}, zCaps...))
-			// Wait: for leaf k contribution alone, use `zArr`!
+			tg := g.subGen()
 			zArrK, err := buildZeroExpr(tg, arrCotSh, dimWitness)
 			if err != nil {
 				return ast.Expr{}, ast.Expr{}, nil, err
 			}
-			initWinTuple = packTapeTupleExpr(append([]ast.Expr{zArrK, dvMasked}, zCaps...))
+			initWinTuple := packTapeTupleExpr(append([]ast.Expr{zArrK, dvMasked}, zCaps...))
 
 			// When `wK >= 0` (step `wK` won): evaluate `stepConstAccAD` at `(snapK, arr at: wK, caps...)`!
-			fg := &astGen{nextID: tg.nextID}
+			fg := g.subGen()
 			winElem := fg.bind("wel", astKw(arrExpr, []string{"at:"}, []ast.Expr{wK}))
 			stepIns := append([]ast.Expr{snapK, winElem}, capExprs...)
 			_, stepTapes, err := stepConstAccAD.emitFwd(fg, stepIns)
@@ -737,7 +734,6 @@ func tryPlanSelectionReduce(
 				return ast.Expr{}, ast.Expr{}, nil, err
 			}
 			stepWinTuple := packTapeTupleExpr(append([]ast.Expr{dArrK, zAccK}, stepGrads[2:]...))
-			g.nextID = fg.nextID
 
 			leafContrib := g.bind("lfc", astKw(astBin(wK, "=", astInt(-1)), []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
 				astBlock(nil, tg.finish(initWinTuple)),
@@ -782,27 +778,23 @@ func emitSinglePlainANFOp(g *astGen, fn *anfFunc, st anfStmt, args []ast.Expr, c
 		return astKw(args[0], []string{"shift3d:", "by:"}, []ast.Expr{args[1], args[2]})
 	case opMap:
 		pe := g.freshParam("el")
-		sg := &astGen{nextID: g.nextID}
+		sg := g.subGen()
 		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pe)}, caps...))
-		g.nextID = sg.nextID
 		return astKw(args[0], []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(subOut))})
 	case opZip:
 		pa, pb := g.freshParam("ea"), g.freshParam("eb")
-		sg := &astGen{nextID: g.nextID}
+		sg := g.subGen()
 		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pb)}, caps...))
-		g.nextID = sg.nextID
 		return astKw(args[0], []string{"with:", "collect:"}, []ast.Expr{args[1], astBlock([]string{pa, pb}, sg.finish(subOut))})
 	case opReduce:
 		pa, pe := g.freshParam("acc"), g.freshParam("el")
-		sg := &astGen{nextID: g.nextID}
+		sg := g.subGen()
 		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pe)}, caps...))
-		g.nextID = sg.nextID
 		return astKw(args[0], []string{"inject:", "into:"}, []ast.Expr{args[1], astBlock([]string{pa, pe}, sg.finish(subOut))})
 	case opScan:
 		pa, pe := g.freshParam("acc"), g.freshParam("el")
-		sg := &astGen{nextID: g.nextID}
+		sg := g.subGen()
 		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pe)}, caps...))
-		g.nextID = sg.nextID
 		return astKw(args[0], []string{"scan:", "into:"}, []ast.Expr{args[1], astBlock([]string{pa, pe}, sg.finish(subOut))})
 	}
 	_ = fn

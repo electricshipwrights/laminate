@@ -390,3 +390,381 @@ kernel sumSq: f32[N] ys sq: f32[N*N] xs -> f32 [ (xs inject: 0.0 into: [ :a :b |
 		t.Fatalf("Finding #8: ShapesHaveNonFloatLeaves misclassifies shapes")
 	}
 }
+
+func TestPR2FifthReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+
+	// 1. Mixed Int/Float `ifTrue:ifFalse:` arms promote cleanly inside generated VJP and Split Fwd/Bwd.
+	srcReluInt := `module ReluInt
+
+kernel reluInt: f32 x -> f32 [
+    ((x > 0.0) ifTrue: [ x * 3.0 ] ifFalse: [ 0 ]) +
+    ((x < 0.0) ifTrue: [ 1 ] ifFalse: [ x * 2.0 ])
+]
+`
+	cRelu, err := ast.ParseCorpus(srcReluInt)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cRelu): %v", err)
+	}
+	grRelu, err := DifferentiateTarget(cRelu, "kernel.reluInt:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Finding #1 DifferentiateTarget(reluInt:): %v", err)
+	}
+	cReluAug, err := ast.ParseCorpus(srcReluInt + "\n" + grRelu.FormatDecls(true))
+	if err != nil {
+		t.Fatalf("Finding #1 ParseCorpus(cReluAug): %v\n%s", err, grRelu.FormatDecls(true))
+	}
+	probsRelu := []LamProblem{
+		{ID: "reluInt:", Tests: []LamTestCase{
+			{In: []any{2.0}, Out: 10.0},
+			{In: []any{-2.0}, Out: 1.0},
+		}},
+		{ID: "reluInt:vjp:", Tests: []LamTestCase{
+			{In: []any{2.0, 1.0}, Out: map[string]any{"dX": 5.0}},
+			{In: []any{-2.0, 1.0}, Out: map[string]any{"dX": 0.0}},
+		}},
+	}
+	checkMode := "vm"
+	if HasCCompiler() {
+		checkMode = "both"
+	}
+	if _, err := VerifyLamCorpus(cReluAug, probsRelu, false, checkMode); err != nil {
+		t.Fatalf("Finding #1 VerifyLamCorpus(reluInt:vjp:): %v", err)
+	}
+
+	// 2. `CotShape` on parameterized container shapes with non-float slots (`Mesh[C] { f32[C] vals. i32[C] idx }`)
+	//    preserves `Mesh[C]` and synthesizes typed zero arrays in both VJP and Split Fwd/Bwd.
+	srcMesh := `module MeshMod
+
+shape Mesh[C] { f32[C] vals. i32[C] idx }
+shape MeshScale[C] { f32 scale. f32[C] vals. i32[C] idx }
+
+kernel sumMesh: Mesh[C] m -> f32 [
+    (m vals) inject: 0.0 into: [ :a :b | a + (b * 2.0) ]
+]
+
+kernel onlyScale: MeshScale[C] m -> f32 [
+    m scale * 4.0
+]
+`
+	cMesh, err := ast.ParseCorpus(srcMesh)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cMesh): %v", err)
+	}
+	grMesh1, err := DifferentiateTarget(cMesh, "kernel.sumMesh:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Finding #2 DifferentiateTarget(sumMesh:): %v", err)
+	}
+	grMesh2, err := DifferentiateTarget(cMesh, "kernel.onlyScale:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Finding #2 DifferentiateTarget(onlyScale:): %v", err)
+	}
+	cMeshAug, err := ast.ParseCorpus(srcMesh + "\n" + grMesh1.FormatDecls(true) + "\n" + grMesh2.FormatDecls(true))
+	if err != nil {
+		t.Fatalf("Finding #2 ParseCorpus(cMeshAug): %v", err)
+	}
+	probsMesh := []LamProblem{
+		{ID: "sumMesh:vjp:", Tests: []LamTestCase{{
+			In: []any{map[string]any{"vals": []any{1.5, 2.5, 3.5}, "idx": []any{2.0, 1.0, 0.0}}, 1.0},
+			Out: map[string]any{"dM": map[string]any{
+				"vals": []any{2.0, 2.0, 2.0},
+				"idx":  []any{0.0, 0.0, 0.0},
+			}},
+		}}},
+		{ID: "onlyScale:vjp:", Tests: []LamTestCase{{
+			In: []any{map[string]any{"scale": 3.0, "vals": []any{1.0, 2.0}, "idx": []any{0.0, 1.0}}, 1.0},
+			Out: map[string]any{"dM": map[string]any{
+				"scale": 4.0,
+				"vals":  []any{0.0, 0.0},
+				"idx":   []any{0.0, 0.0},
+			}},
+		}}},
+	}
+	if _, err := VerifyLamCorpus(cMeshAug, probsMesh, false, checkMode); err != nil {
+		t.Fatalf("Finding #2 VerifyLamCorpus(Mesh[C]): %v", err)
+	}
+	// Also test Split Fwd -> Bwd on `onlyScale:`!
+	kdOSFwd := cMeshAug.KernelMap()["onlyScaleFwd:"]
+	kdOSBwd := cMeshAug.KernelMap()["onlyScale_1_bwd:dOut:"]
+	inOS, _, _, _, err := SpecializeKernelFromJSON(cMeshAug, cMeshAug.KernelMap()["onlyScale:"],
+		[]any{map[string]any{"scale": 3.0, "vals": []any{1.0, 2.0}, "idx": []any{0.0, 1.0}}}, 12.0)
+	if err != nil {
+		t.Fatalf("Finding #2 Specialize(onlyScale:): %v", err)
+	}
+	fwdOutOS, err := NewVM(cMeshAug).EvalKernel(kdOSFwd, inOS)
+	if err != nil {
+		t.Fatalf("Finding #2 EvalKernel(onlyScaleFwd:): %v", err)
+	}
+	bwdOutOS, err := NewVM(cMeshAug).EvalKernel(kdOSBwd, []Value{*fwdOutOS.Right, FloatVal(1.0)})
+	if err != nil {
+		t.Fatalf("Finding #2 EvalKernel(onlyScale_1_bwd:dOut:): %v", err)
+	}
+	if bwdOutOS.Fields[0].Fields[0].F32 != 4.0 {
+		t.Fatalf("Finding #2 onlyScale Bwd dM.scale = %v, want 4.0", bwdOutOS.Fields[0].Fields[0].F32)
+	}
+
+	// 3. Generated temps and block params never shadow or capture user parameter names like `v_1`, `p_1`, `el_1`..`el_8`.
+	srcShadow := `module ShadowMod
+
+kernel tricky: f32[N] xs v1: f32 v_1 el1: f32 el_1 el2: f32 el_2 el3: f32 el_3 el4: f32 el_4 d1: f32 d_1 -> f32 [
+    (xs collect: [ :u | (u * v_1) + (el_1 * el_2) + (el_3 * el_4) + d_1 ])
+        inject: 0.0 into: [ :a :b | a + b ]
+]
+`
+	cShadow, err := ast.ParseCorpus(srcShadow)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cShadow): %v", err)
+	}
+	grShadow, err := DifferentiateTarget(cShadow, "kernel.tricky:v1:el1:el2:el3:el4:d1:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Finding #3 DifferentiateTarget(tricky:...): %v", err)
+	}
+	cShadowAug, err := ast.ParseCorpus(srcShadow + "\n" + grShadow.FormatDecls(true))
+	if err != nil {
+		t.Fatalf("Finding #3 ParseCorpus(cShadowAug): %v\n%s", err, grShadow.FormatDecls(true))
+	}
+	probsShadow := []LamProblem{{
+		ID: "tricky:v1:el1:el2:el3:el4:d1:vjp:",
+		Tests: []LamTestCase{{
+			In: []any{[]any{2.0, 5.0}, 3.0, 7.0, 11.0, 13.0, 17.0, 19.0, 1.0},
+			Out: map[string]any{
+				"dXs":   []any{3.0, 3.0},
+				"dV_1":  7.0,
+				"dEl_1": 22.0,
+				"dEl_2": 14.0,
+				"dEl_3": 34.0,
+				"dEl_4": 26.0,
+				"dD_1":  2.0,
+			},
+		}},
+	}}
+	if _, err := VerifyLamCorpus(cShadowAug, probsShadow, false, checkMode); err != nil {
+		t.Fatalf("Finding #3 VerifyLamCorpus(shadowing): %v", err)
+	}
+
+	// 4. Omitted/nil `"out"` fails `VerifyLamCorpus`, while explicit `"out": []` passes as W_dyn-only placeholder.
+	if IsPlaceholderOutJSON(nil) {
+		t.Fatalf("Finding #4: IsPlaceholderOutJSON(nil) returned true, want false")
+	}
+	if !IsPlaceholderOutJSON([]any{}) {
+		t.Fatalf("Finding #4: IsPlaceholderOutJSON([]) returned false, want true")
+	}
+	cNilOut, err := ast.ParseCorpus(`kernel sq: f32 x -> f32 [ x * x ]`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cNilOut): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cNilOut, []LamProblem{{
+		ID:    "sq:",
+		Tests: []LamTestCase{{In: []any{3.0}, Out: nil}},
+	}}, true, "vm"); err == nil || !strings.Contains(err.Error(), "missing expected \"out\"") {
+		t.Fatalf("Finding #4: expected missing \"out\" error on Out:nil, got %v", err)
+	}
+	if _, err := VerifyLamCorpus(cNilOut, []LamProblem{{
+		ID:    "sq:",
+		Tests: []LamTestCase{{In: []any{3.0}, Out: []any{}}},
+	}}, true, "vm"); err != nil {
+		t.Fatalf("Finding #4: explicit Out:[] placeholder should pass, got %v", err)
+	}
+
+	// 5. `LoadCorpusFileForGrad` retains imported shapes only referenced via slot readers so `-in "Triangle"` works.
+	tmpDir := t.TempDir()
+	geomImpPath := filepath.Join(tmpDir, "tri_defs.lam")
+	if err := os.WriteFile(geomImpPath, []byte(`module TriDefs
+shape Triangle { f32 a. f32 b. f32 c }
+`), 0644); err != nil {
+		t.Fatalf("WriteFile(tri_defs.lam): %v", err)
+	}
+	rootTriPath := filepath.Join(tmpDir, "use_tri.lam")
+	if err := os.WriteFile(rootTriPath, []byte(`module UseTri
+import 'tri_defs.lam'
+
+perim: t [ t a + t b + t c ]
+`), 0644); err != nil {
+		t.Fatalf("WriteFile(use_tri.lam): %v", err)
+	}
+	cForGrad, err := ast.LoadCorpusFileForGrad(rootTriPath, "UseTri.perim:", "")
+	if err != nil {
+		t.Fatalf("Finding #5 LoadCorpusFileForGrad: %v", err)
+	}
+	triSh, err := ParseShapeSpecWithCorpus(cForGrad, "Triangle")
+	if err != nil {
+		t.Fatalf("Finding #5 ParseShapeSpecWithCorpus(Triangle) failed: %v", err)
+	}
+	if _, err := DifferentiateTarget(cForGrad, "UseTri.perim:", GradOptions{InShapes: []Shape{triSh}}); err != nil {
+		t.Fatalf("Finding #5 DifferentiateTarget(UseTri.perim: -in Triangle) failed: %v", err)
+	}
+
+	// 6. Typoed problem IDs / untested non-AD kernels fail `VerifyLamCorpus` and `CheckUntestedCorpusKernels`,
+	//    while `lam grad`-generated VJP/Fwd/Bwd kernels are exempted.
+	cTypo, err := ast.ParseCorpus(`
+kernel rotatePoint: f32 x by: f32 a -> f32 [ x * a ]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cTypo): %v", err)
+	}
+	// Even with `requireAll = false`, 0 matched problems must fail!
+	if _, err := VerifyLamCorpus(cTypo, []LamProblem{{
+		ID:    "rotatePoints:by:",
+		Tests: []LamTestCase{{In: []any{2.0, 3.0}, Out: 6.0}},
+	}}, false, "vm"); err == nil {
+		t.Fatalf("Finding #6: expected failure when problem ID rotatePoints:by: matches no kernel")
+	}
+	// With 2 non-AD kernels and only 1 tested problem, `requireAll = true` and `CheckUntestedCorpusKernels` fail!
+	cTwoK, err := ast.ParseCorpus(`
+kernel tested: f32 x -> f32 [ x * 2.0 ]
+kernel forgotten: f32 x -> f32 [ x * 3.0 ]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cTwoK): %v", err)
+	}
+	probsOne := []LamProblem{{ID: "tested:", Tests: []LamTestCase{{In: []any{4.0}, Out: 8.0}}}}
+	if _, err := VerifyLamCorpus(cTwoK, probsOne, true, "vm"); err == nil || !strings.Contains(err.Error(), "forgotten:") {
+		t.Fatalf("Finding #6: expected VerifyLamCorpus(requireAll=true) to fail on untested kernel forgotten:, got %v", err)
+	}
+	if uRes, uErr := CheckUntestedCorpusKernels(cTwoK, probsOne); uErr == nil || len(uRes) != 1 || uRes[0].ProblemID != "forgotten:" {
+		t.Fatalf("Finding #6: expected CheckUntestedCorpusKernels to flag forgotten:, got %+v (%v)", uRes, uErr)
+	}
+	// Generated VJP/Fwd/Bwd kernels in `cReluAug` are exempted when `probs` only tests `reluInt:`!
+	if _, err := VerifyLamCorpus(cReluAug, probsRelu[:1], true, "vm"); err != nil {
+		t.Fatalf("Finding #6: expected generated VJP/Fwd/Bwd kernels to be exempted under requireAll=true, got %v", err)
+	}
+
+	// 7. `lam grad -split` on symbolic-dimension kernel zipping/mapping over a slice produces valid `[N]` Tape
+	//    and computes exact gradients across Fwd -> Bwd and compiled backends!
+	srcAdj := `module SliceSplit
+
+kernel adjDot: f32[N] xs -> f32 [
+    ((xs sliceFrom: 1 dropLast: 0) with: (xs sliceFrom: 0 dropLast: 1) collect: [ :p :q | p * q ])
+        inject: 0.0 into: [ :s :v | s + v ]
+]
+`
+	cAdj, err := ast.ParseCorpus(srcAdj)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cAdj): %v", err)
+	}
+	grAdj, err := DifferentiateTarget(cAdj, "kernel.adjDot:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Finding #7 DifferentiateTarget(adjDot: -split): %v", err)
+	}
+	cAdjAug, err := ast.ParseCorpus(srcAdj + "\n" + grAdj.FormatDecls(true))
+	if err != nil {
+		t.Fatalf("Finding #7 ParseCorpus(cAdjAug -split) failed: %v\n%s", err, grAdj.FormatDecls(true))
+	}
+	inAdj, inAdjShapes, _, _, err := SpecializeKernelFromJSON(cAdjAug, cAdjAug.KernelMap()["adjDot:"],
+		[]any{[]any{2.0, 3.0, 5.0}}, 21.0)
+	if err != nil {
+		t.Fatalf("Finding #7 Specialize(adjDot:): %v", err)
+	}
+	kdAdjFwd := cAdjAug.KernelMap()["adjDotFwd:"]
+	kdAdjBwd := cAdjAug.KernelMap()["adjDot_1_bwd:dOut:"]
+	fwdAdjOut, err := NewVM(cAdjAug).EvalKernel(kdAdjFwd, inAdj)
+	if err != nil {
+		t.Fatalf("Finding #7 VM adjDotFwd:: %v", err)
+	}
+	if _, err := CompileKernel(cAdjAug, kdAdjFwd, inAdjShapes, fwdAdjOut.Shape, TargetC); err != nil {
+		t.Fatalf("Finding #7 CompileKernel(adjDotFwd:, C): %v", err)
+	}
+	if _, err := CompileKernel(cAdjAug, kdAdjFwd, inAdjShapes, fwdAdjOut.Shape, TargetMetal); err != nil {
+		t.Fatalf("Finding #7 CompileKernel(adjDotFwd:, Metal): %v", err)
+	}
+	bwdAdjIn := []Value{*fwdAdjOut.Right, FloatVal(1.0)}
+	bwdAdjOut, err := NewVM(cAdjAug).EvalKernel(kdAdjBwd, bwdAdjIn)
+	if err != nil {
+		t.Fatalf("Finding #7 VM adjDot_1_bwd:dOut:: %v", err)
+	}
+	if _, err := CompileKernel(cAdjAug, kdAdjBwd, []Shape{fwdAdjOut.Right.Shape, ScalarShape(KindFloat)}, bwdAdjOut.Shape, TargetC); err != nil {
+		t.Fatalf("Finding #7 CompileKernel(adjDot_1_bwd:dOut:, C): %v", err)
+	}
+	if HasCCompiler() {
+		cFwdOut, err := EvalCompiledCKernel(cAdjAug, kdAdjFwd, inAdj, fwdAdjOut.Shape)
+		if err != nil {
+			t.Fatalf("Finding #7 C adjDotFwd:: %v", err)
+		}
+		cBwdOut, err := EvalCompiledCKernel(cAdjAug, kdAdjBwd, []Value{*cFwdOut.Right, FloatVal(1.0)}, bwdAdjOut.Shape)
+		if err != nil {
+			t.Fatalf("Finding #7 C adjDot_1_bwd:dOut:: %v", err)
+		}
+		if !ValuesApproxEqual(cBwdOut, bwdAdjOut, 1e-5, 1e-5) {
+			t.Fatalf("Finding #7 C vs VM mismatch on adjDot Split Bwd: c=%s vm=%s", cBwdOut.String(), bwdAdjOut.String())
+		}
+	}
+	wantAdjGrad := []float32{3.0, 7.0, 3.0}
+	for i, w := range wantAdjGrad {
+		if got := bwdAdjOut.Fields[0].Elems[i].F32; got != w {
+			t.Fatalf("Finding #7 adjDot Split Bwd dXs[%d] = %v, want %v", i, got, w)
+		}
+	}
+
+	// 8. `WriteGradToFile` without `-split` preserves previously generated Tape/Fwd/Bwd declarations!
+	splitKeepPath := filepath.Join(tmpDir, "split_keep.lam")
+	if err := os.WriteFile(splitKeepPath, []byte(`module SplitKeep
+
+kernel heat: f32 x -> f32 [ x * x * 2.0 ]
+`), 0644); err != nil {
+		t.Fatalf("WriteFile(split_keep.lam): %v", err)
+	}
+	cSK1, err := ast.LoadCorpusFileForGrad(splitKeepPath, "kernel.heat:", "")
+	if err != nil {
+		t.Fatalf("Finding #8 LoadCorpusFileForGrad(1): %v", err)
+	}
+	resSK1, err := DifferentiateTarget(cSK1, "kernel.heat:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Finding #8 DifferentiateTarget(1): %v", err)
+	}
+	if _, err := WriteGradToFile(splitKeepPath, resSK1, true); err != nil {
+		t.Fatalf("Finding #8 WriteGradToFile(split=true): %v", err)
+	}
+	// Now re-run WITHOUT `-split`: `heatFwd:`, `heat_1_bwd:dOut:`, and `SplitKeep_Kernel_heat_1Tape` must survive!
+	cSK2, err := ast.LoadCorpusFileForGrad(splitKeepPath, "kernel.heat:", "")
+	if err != nil {
+		t.Fatalf("Finding #8 LoadCorpusFileForGrad(2): %v", err)
+	}
+	resSK2, err := DifferentiateTarget(cSK2, "kernel.heat:", GradOptions{Split: false})
+	if err != nil {
+		t.Fatalf("Finding #8 DifferentiateTarget(2): %v", err)
+	}
+	if _, err := WriteGradToFile(splitKeepPath, resSK2, false); err != nil {
+		t.Fatalf("Finding #8 WriteGradToFile(split=false): %v", err)
+	}
+	cSKLoaded, err := ast.LoadCorpusFile(splitKeepPath)
+	if err != nil {
+		t.Fatalf("Finding #8 LoadCorpusFile after non-split write: %v", err)
+	}
+	for _, sel := range []string{"heat:", "heat:vjp:", "heatFwd:", "heat_1_bwd:dOut:"} {
+		if _, ok := cSKLoaded.KernelMap()[sel]; !ok {
+			t.Fatalf("Finding #8: kernel %q missing after WriteGradToFile(split=false)", sel)
+		}
+	}
+	if _, ok := cSKLoaded.ShapeMap()["SplitKeep_Kernel_heat_1Tape"]; !ok {
+		t.Fatalf("Finding #8: Tape shape missing after WriteGradToFile(split=false)")
+	}
+
+	// 9. `ResizeKernelFromJSON` resizes ONLY the symbolic dimension `N`, leaving fixed inner `[3]` untouched even when fixture `N == 3`.
+	cPts, err := ast.ParseCorpus(`
+kernel scalePts: f32[N][3] pts by: f32 s -> f32[N][3] [
+    pts collect: [ :p | p collect: [ :c | c * s ] ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cPts): %v", err)
+	}
+	kdPts := cPts.KernelMap()["scalePts:by:"]
+	rawPts3x3 := []any{
+		[]any{1.0, 2.0, 3.0},
+		[]any{4.0, 5.0, 6.0},
+		[]any{7.0, 8.0, 9.0},
+	}
+	resizedIns, resizedOut, err := ResizeKernelFromJSON(cPts, kdPts, []any{rawPts3x3, 2.0}, 1024)
+	if err != nil {
+		t.Fatalf("Finding #9 ResizeKernelFromJSON: %v", err)
+	}
+	if resizedIns[0].ArrayLen != 1024 || resizedIns[0].Elem.ArrayLen != 3 {
+		t.Fatalf("Finding #9 resized input shape = %s, want f32[1024][3]", resizedIns[0].String())
+	}
+	if resizedOut.ArrayLen != 1024 || resizedOut.Elem.ArrayLen != 3 {
+		t.Fatalf("Finding #9 resized output shape = %s, want f32[1024][3]", resizedOut.String())
+	}
+	if _, err := CompileKernel(cPts, kdPts, resizedIns, resizedOut, TargetC); err != nil {
+		t.Fatalf("Finding #9 CompileKernel(scalePts:by: 1024x3): %v", err)
+	}
+}

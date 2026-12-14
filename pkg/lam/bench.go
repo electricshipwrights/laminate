@@ -315,6 +315,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 	runC := backend == "c" || backend == "both" || backend == "all"
 	runMetal := backend == "metal" || backend == "all"
 
+	matchedProblems := 0
 	for _, p := range probs {
 		kd, hasKern := kernMap[p.ID]
 		if !hasKern {
@@ -327,6 +328,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 			}
 			continue
 		}
+		matchedProblems++
 
 		res := LamResult{
 			ProblemID: p.ID,
@@ -335,6 +337,13 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 		}
 
 		for tIdx, tc := range p.Tests {
+			if tc.Out == nil {
+				res.Error = fmt.Sprintf("test #%d: missing expected \"out\" field in test fixture (use \"out\": [] for W_dyn-only probes)", tIdx+1)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+				}
+				break
+			}
 			inVals, inShapes, wantVal, outShape, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
 			if err != nil {
 				res.Error = fmt.Sprintf("test #%d: %v", tIdx+1, err)
@@ -444,7 +453,39 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 		}
 		results = append(results, res)
 	}
+	if requireAll || (matchedProblems == 0 && len(c.Kernels) > 0) {
+		untested, uErr := CheckUntestedCorpusKernels(c, probs)
+		results = append(results, untested...)
+		if firstErr == nil && uErr != nil {
+			firstErr = uErr
+		}
+	}
+	if matchedProblems == 0 && firstErr == nil && (len(probs) > 0 || len(c.Kernels) > 0) {
+		firstErr = fmt.Errorf("no problems in suite matched any corpus kernel")
+	}
 	return results, firstErr
+}
+
+// CheckUntestedCorpusKernels reports every non-AD `kernel` in `c` that has no matching problem entry in `probs`
+// (exempting `lam grad`-generated VJP, Fwd, and Bwd kernels).
+func CheckUntestedCorpusKernels(c *ast.Corpus, probs []LamProblem) ([]LamResult, error) {
+	probSet := make(map[string]bool, len(probs))
+	for _, p := range probs {
+		probSet[p.ID] = true
+	}
+	var out []LamResult
+	var firstErr error
+	for _, kd := range c.Kernels {
+		if probSet[kd.Selector] || ast.IsGeneratedADKernel(c, kd) {
+			continue
+		}
+		msg := fmt.Sprintf("kernel %s has no matching problem in suite", kd.Selector)
+		out = append(out, LamResult{ProblemID: kd.Selector, Error: msg})
+		if firstErr == nil {
+			firstErr = fmt.Errorf("%s", msg)
+		}
+	}
+	return out, firstErr
 }
 
 func writeFloat32File(path string, data []float32) error {
@@ -1124,28 +1165,6 @@ int main(int argc, char** argv) {
 	}
 
 	return cKern, mKern, nil
-}
-
-func ResizeArrayShapes(s Shape, oldLen, newLen int) Shape {
-	switch s.Kind {
-	case KindArray:
-		el := ResizeArrayShapes(*s.Elem, oldLen, newLen)
-		n := s.ArrayLen
-		if n == oldLen {
-			n = newLen
-		}
-		return ArrayShape(n, el)
-	case KindPair:
-		return PairShape(ResizeArrayShapes(*s.Left, oldLen, newLen), ResizeArrayShapes(*s.Right, oldLen, newLen))
-	case KindShape:
-		slots := make([]Shape, len(s.SlotShapes))
-		for i, sl := range s.SlotShapes {
-			slots[i] = ResizeArrayShapes(sl, oldLen, newLen)
-		}
-		return NominalShape(s.ShapeName, s.TypeArgs, s.SlotNames, slots)
-	default:
-		return s
-	}
 }
 
 func maxInt(a, b int) int {

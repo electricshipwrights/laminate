@@ -456,15 +456,8 @@ func ParseDimsFlag(spec string) (named map[string]int, positional []int, err err
 	return named, positional, nil
 }
 
-// SpecializeKernelDims binds symbolic and unindexed `[]` dimensions of `kd` from a `-dims` flag string.
-func SpecializeKernelDims(c *ast.Corpus, kd ast.KernelDecl, dimsFlag string) (inShapes []Shape, outShape Shape, err error) {
-	named, positional, err := ParseDimsFlag(dimsFlag)
-	if err != nil {
-		return nil, Shape{}, err
-	}
-	// Collect ordered distinct symbolic & anonymous input dimensions in order of first appearance.
-	var orderedKeys []string
-	seenKey := map[string]bool{}
+func collectKernelDimKeys(kd ast.KernelDecl) (orderedKeys []string, seenKey map[string]bool) {
+	seenKey = map[string]bool{}
 	anonCount := 0
 	var scan func(t ast.TypeExpr, allowAnon bool)
 	scan = func(t ast.TypeExpr, allowAnon bool) {
@@ -506,6 +499,16 @@ func SpecializeKernelDims(c *ast.Corpus, kd ast.KernelDecl, dimsFlag string) (in
 		scan(p.Type, true)
 	}
 	scan(kd.ReturnType, false)
+	return orderedKeys, seenKey
+}
+
+// SpecializeKernelDims binds symbolic and unindexed `[]` dimensions of `kd` from a `-dims` flag string.
+func SpecializeKernelDims(c *ast.Corpus, kd ast.KernelDecl, dimsFlag string) (inShapes []Shape, outShape Shape, err error) {
+	named, positional, err := ParseDimsFlag(dimsFlag)
+	if err != nil {
+		return nil, Shape{}, err
+	}
+	orderedKeys, seenKey := collectKernelDimKeys(kd)
 
 	if len(named) > 0 {
 		var unknown []string
@@ -552,10 +555,9 @@ func SpecializeKernelDims(c *ast.Corpus, kd ast.KernelDecl, dimsFlag string) (in
 	return inShapes, outShape, nil
 }
 
-// SpecializeKernelFromJSON binds symbolic dimensions from a JSON test fixture's input values and parses typed inputs + expected output.
-func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, rawOut any) ([]Value, []Shape, Value, Shape, error) {
+func bindKernelDimsFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any) (map[string]int, error) {
 	if len(rawIns) != len(kd.Params) {
-		return nil, nil, Value{}, Shape{}, fmt.Errorf("kernel %s expects %d inputs, fixture has %d",
+		return nil, fmt.Errorf("kernel %s expects %d inputs, fixture has %d",
 			kd.Selector, len(kd.Params), len(rawIns))
 	}
 	shapeMap := c.ShapeMap()
@@ -739,14 +741,54 @@ func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, ra
 	// Two passes: a dimension such as `M*N` can only be solved once another input has bound `M`.
 	for i, p := range kd.Params {
 		if err := bindFromRaw(p.Type, rawIns[i]); err != nil {
-			return nil, nil, Value{}, Shape{}, fmt.Errorf("input %d (%s): %w", i, p.Name, err)
+			return nil, fmt.Errorf("input %d (%s): %w", i, p.Name, err)
 		}
 	}
 	anonBind = 0
 	for i, p := range kd.Params {
 		if err := bindFromRaw(p.Type, rawIns[i]); err != nil {
-			return nil, nil, Value{}, Shape{}, fmt.Errorf("input %d (%s): %w", i, p.Name, err)
+			return nil, fmt.Errorf("input %d (%s): %w", i, p.Name, err)
 		}
+	}
+	return dims, nil
+}
+
+// ResizeKernelFromJSON binds secondary dimensions from a JSON fixture's inputs while overriding the kernel's
+// primary symbolic (or unindexed `[]`) dimension to `newN`, leaving fixed concrete inner dimensions untouched.
+func ResizeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, newN int) (inShapes []Shape, outShape Shape, err error) {
+	if newN <= 0 {
+		return nil, Shape{}, fmt.Errorf("-resize-arrays requires a positive length, got %d", newN)
+	}
+	dims, err := bindKernelDimsFromJSON(c, kd, rawIns)
+	if err != nil {
+		return nil, Shape{}, err
+	}
+	orderedKeys, _ := collectKernelDimKeys(kd)
+	if len(orderedKeys) == 0 {
+		return nil, Shape{}, fmt.Errorf("kernel %s has no symbolic or unindexed array dimensions to resize with -resize-arrays", kd.Selector)
+	}
+	dims[orderedKeys[0]] = newN
+	anonResolve := 0
+	inShapes = make([]Shape, len(kd.Params))
+	for i, p := range kd.Params {
+		sh, err := ResolveTypeExpr(c, p.Type, dims, &anonResolve, false)
+		if err != nil {
+			return nil, Shape{}, fmt.Errorf("input %d (%s): %w", i, p.Name, err)
+		}
+		inShapes[i] = sh
+	}
+	outShape, err = ResolveTypeExpr(c, kd.ReturnType, dims, &anonResolve, false)
+	if err != nil {
+		return nil, Shape{}, fmt.Errorf("return type: %w", err)
+	}
+	return inShapes, outShape, nil
+}
+
+// SpecializeKernelFromJSON binds symbolic dimensions from a JSON test fixture's input values and parses typed inputs + expected output.
+func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, rawOut any) ([]Value, []Shape, Value, Shape, error) {
+	dims, err := bindKernelDimsFromJSON(c, kd, rawIns)
+	if err != nil {
+		return nil, nil, Value{}, Shape{}, err
 	}
 
 	anonResolve := 0
@@ -783,15 +825,11 @@ func SpecializeKernelFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any, ra
 	return inVals, inShapes, wantOut, outShape, nil
 }
 
-// IsPlaceholderOutJSON reports whether a problems.json `out` field is omitted (`nil`) or the `[]` W_dyn-only placeholder.
+// IsPlaceholderOutJSON reports whether a problems.json `out` field is the explicit `[]` W_dyn-only placeholder.
+// Omitted (`nil`) `out` fields are not valid placeholders in `lam check`.
 func IsPlaceholderOutJSON(rawOut any) bool {
-	if rawOut == nil {
-		return true
-	}
-	if rawSlice, isSlice := rawOut.([]any); isSlice && len(rawSlice) == 0 {
-		return true
-	}
-	return false
+	rawSlice, isSlice := rawOut.([]any)
+	return isSlice && len(rawSlice) == 0
 }
 
 // ParseJSONValueAs decodes `raw` JSON into a Value matching `target` Shape.

@@ -683,8 +683,9 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 		return nil, err
 	}
 
-	// 4. Tree-shake unreachable imported shapes, constants, and methods (retaining root declarations + extraRoots).
-	treeShakeImported(full, extraRoots)
+	// 4. Tree-shake unreachable imported shapes, constants, and methods (retaining root declarations + extraRoots;
+	//    for `lam grad`, retain all imported shapes so `-in` type annotations can reference shapes used only via slot readers).
+	treeShakeImported(full, extraRoots, gradStripTarget != "")
 	return full, nil
 }
 
@@ -731,7 +732,7 @@ func (c *Corpus) ResolveMethodTargetKey(target string) (isKernel bool, key strin
 	return false, qual + ">>" + binSel
 }
 
-func treeShakeImported(c *Corpus, extraRoots []string) {
+func treeShakeImported(c *Corpus, extraRoots []string, keepAllShapes bool) {
 	shapeMap := c.ShapeMap()
 	constMap := c.ConstMap()
 	methodByKey := map[string]MethodDecl{}
@@ -835,7 +836,7 @@ func treeShakeImported(c *Corpus, extraRoots []string) {
 
 	// Enqueue all root-local declarations and extraRoots.
 	for _, s := range c.Shapes {
-		if s.ImportedFrom == "" {
+		if keepAllShapes || s.ImportedFrom == "" {
 			enqShape(s.Name)
 		}
 	}
@@ -2216,4 +2217,19 @@ func collectGradLinkedShapes(c *Corpus) map[string]bool {
 		}
 	}
 	return linked
+}
+
+// IsGeneratedADKernel reports whether `kd` is a `lam grad`-generated VJP, Fwd, or Bwd kernel
+// (distinguished from hand-written kernels by both an AD selector and a reference to a reserved `Grad`/`Tape` shape).
+func IsGeneratedADKernel(c *Corpus, kd KernelDecl) bool {
+	if c == nil || !isADGeneratedSelector(kd.Selector) {
+		return false
+	}
+	reserved := map[string]bool{}
+	for _, s := range c.Shapes {
+		if IsReservedGradShapeName(s.Name) {
+			reserved[s.Name] = true
+		}
+	}
+	return len(reserved) > 0 && KernelReferencesShapes(kd, reserved)
 }

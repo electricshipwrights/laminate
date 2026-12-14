@@ -103,6 +103,21 @@ func cmdCheck(args []string) error {
 		return err
 	}
 	results, verifyErr := lam.VerifyLamCorpus(c, probs, *requireAll, *backend)
+	if !*requireAll {
+		seen := make(map[string]bool, len(results))
+		for _, r := range results {
+			seen[r.ProblemID] = true
+		}
+		untested, uErr := lam.CheckUntestedCorpusKernels(c, probs)
+		for _, ur := range untested {
+			if !seen[ur.ProblemID] {
+				results = append(results, ur)
+			}
+		}
+		if verifyErr == nil && uErr != nil {
+			verifyErr = uErr
+		}
+	}
 	passed := 0
 	for _, r := range results {
 		if r.Error == "" {
@@ -247,19 +262,18 @@ func cmdCompile(args []string) error {
 			return fmt.Errorf("problem %q or test #%d not found in %s", sel, *testIdx, *probsPath)
 		}
 		tc := prob.Tests[*testIdx-1]
-		inVals, inShapes, _, outShape, err := lam.SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
-		if err != nil {
-			return err
-		}
-		if *resizeN > 0 && len(inShapes) > 0 && inShapes[0].Kind == lam.KindArray {
-			oldN := inShapes[0].ArrayLen
-			for i := range inShapes {
-				inShapes[i] = lam.ResizeArrayShapes(inShapes[i], oldN, *resizeN)
+		if *resizeN > 0 {
+			inShapes, outShape, rErr := lam.ResizeKernelFromJSON(c, kd, tc.In, *resizeN)
+			if rErr != nil {
+				return rErr
 			}
-			outShape = lam.ResizeArrayShapes(outShape, oldN, *resizeN)
 			synthInput = true
 			ck, mk, err = lam.BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, *outDir)
 		} else {
+			inVals, _, _, outShape, sErr := lam.SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
+			if sErr != nil {
+				return sErr
+			}
 			ck, mk, err = lam.BuildBenchmarkBinaries(c, kd, inVals, outShape, *outDir)
 		}
 		if err != nil {
@@ -423,14 +437,15 @@ func cmdPipeline(args []string) error {
 			return fmt.Errorf("problem %q or test #%d not found in %s", targetID, *testIdx, *probsPath)
 		}
 		tc := prob.Tests[*testIdx-1]
-		_, inShapes, _, _, err = lam.SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
-		if err != nil {
-			return err
-		}
-		if *resizeN > 0 && len(inShapes) > 0 && inShapes[0].Kind == lam.KindArray {
-			oldN := inShapes[0].ArrayLen
-			for i := range inShapes {
-				inShapes[i] = lam.ResizeArrayShapes(inShapes[i], oldN, *resizeN)
+		if *resizeN > 0 {
+			inShapes, _, err = lam.ResizeKernelFromJSON(c, kd, tc.In, *resizeN)
+			if err != nil {
+				return err
+			}
+		} else {
+			_, inShapes, _, _, err = lam.SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
+			if err != nil {
+				return err
 			}
 		}
 	} else {
