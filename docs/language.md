@@ -39,7 +39,7 @@ Constructs lower at compile time to flat scalar SSA registers, zero-copy pull vi
   - `.lam` nominal `extension` receiver tags (valid *only* after `:` in `.lam` `extension (x: Tag)`): `Float`, `Int`, `Num`, `Bool`, `Arr` (plus any `case class` name in `.lam` scope).
   - `.lay` built-in types, bounds & modules: `F32`, `F64`, `I32`, `Bool`, `Float` / `Val` (valid *only* as `.lay` type-parameter bounds `[T: Float]`, `[T: Val]`), `Arr`, `View`, `Buf`, `Buf2D`, `Halo` (`Halo.Periodic`, `Halo.Zero`), and `Solver`.
   - Built-in eager MUX function (both layers): `select(cond, onTrue, onFalse)`.
-- **Targeted Scala-subset diagnostics:** Because Laminate intentionally omits mutable state, unbounded loops, heap closures, and general pattern matching, the Phase 1 parser and typechecker emit dedicated diagnostics for unsupported Scala constructs: `var`, `while`, `return`, `match` / `case` patterns, `_ + _` placeholder lambdas, `.scanLeft` (directing to `K`-element `.scan`), lowercase top-level `val`s, and `: Type` annotations inside `.lam`.
+- **Targeted Scala-subset diagnostics:** Because Laminate intentionally omits mutable state, unbounded loops, heap closures, and general pattern matching, the Phase 1 parser and typechecker emit dedicated diagnostics for unsupported Scala constructs: `var`, `while`, `return`, `match` / `case` patterns, `_ + _` placeholder lambdas, `.scanLeft` (directing to `K`-element `.scan`), lowercase top-level `val`s, `: Type` annotations inside `.lam`, and `@synthesized grad` blocks pasted from `lam grad` inspection dumps.
 
 ### 2.2 Literals & Precision Inference
 
@@ -47,7 +47,7 @@ Constructs lower at compile time to flat scalar SSA registers, zero-copy pull vi
 - **Floats:** Decimal numbers containing `.` followed by $\ge 1$ digit (`0.0`, `1.5`), an exponent `e`/`E` (`1e-8`, `1.0e-20`, `1e8`), or both.
   - **Precision-scoped literal range guard:** When a nonzero float literal specializes to `F64`, magnitudes outside **`[1e-28, 1e35]`** are rejected at compile time so Metal `df64` `(hi, lo)` representations never silently underflow their `lo` limb below $2^{-102} \approx 2 \times 10^{-31}$ or overflow `float32` (preventing silent `c` vs. `metal` divergence). When specialized to `F32`, nonzero literals must lie within IEEE `float32` normal range **`[1.18e-38, 3.40e38]`**.
   - **Expected-type inference in `.lay` (no `0.0f` suffix tax):** Bare float literals (`0.0`, `-6.0`, `(1.0, 0.0)`) adopt `F32`, `F64`, or bounded `T: Float` from their expected parameter, return, field, or binary-operand type. Optional `f` / `d` suffixes (`0.5f`, `0.5d`) or `val c: F32 = 0.5` disambiguate unconstrained local bindings.
-  - **Polymorphic constant propagation in `.lam`:** Float literals in `.lam` remain untyped 64-bit polymorphic constants (`FloatLit`) across `val` bindings, tuple/`case class` slots, function returns, and top-level `val` tables (including zero-float-input helpers like `val Gauss9 = (0 until 9).map { i => gaussPoint(i) }`). When a `.lam` function or constant table is specialized at a `.lay` call/use site, each `FloatLit` leaf unifies with its peer float operand or enclosing `.lay` expected/return type (falling back to the call's ambient float precision if all float inputs agree; mixed-precision `.lam` expressions without a peer operand or expected type must disambiguate with `.toF32` / `.toF64`).
+  - **Polymorphic constant propagation in `.lam`:** Float literals in `.lam` remain untyped 64-bit polymorphic constants (`FloatLit`) across `val` bindings, tuple/`case class` slots, function returns, and top-level `val` tables (including zero-float-input helpers like `val Gauss9 = (0 until 9).map { i => gaussPoint(i) }`). When a `.lam` function or constant table is specialized at a `.lay` call/use site, each `FloatLit` leaf unifies with its peer float operand or enclosing `.lay` expected/return type (falling back to the call's ambient float precision if all float inputs agree; mixed-precision `.lam` expressions without a peer operand or expected type must disambiguate with `.toF32` / `.toF64`) and is checked against the target precision's literal range guard (`[1e-28, 1e35]` for `F64`, `[1.18e-38, 3.40e38]` for `F32`), reporting **both** the `.lam` literal span and the `.lay` specialization site if out of range.
 - **Booleans:** `true` and `false`.
 
 ### 2.3 Packages, One-Way Companion Merging, & Scala Package Imports
@@ -66,7 +66,7 @@ Constructs lower at compile time to flat scalar SSA registers, zero-copy pull vi
   import hydro.kochin as kochin
   ```
   - **Resolution roots:** `stdlib.*` resolves against Laminate's bundled standard library; other package paths resolve relative to the workspace root (nearest `laminate.toml` or `-I` search path, falling back to the entry file's directory).
-  - **Stratification across imports:** A `.lam` file can only import `.lam` packages (or the `.lam` half of a companion package). A `.lay` file importing a package sees both its `.lam` and `.lay` declarations (including `@grad` companion projections on imported `@grad` `.lay` functions).
+  - **Stratification across imports:** A `.lam` file can only import `.lam` packages (or the `.lam` half of a companion package). A `.lay` file importing a package sees both its `.lam` and `.lay` declarations (including `@grad` companion projections on imported `@grad` `.lay` functions). During `.lay` compilation and AD, every transitively imported package loads both its `.lam` and `.lay` companion files so custom `grad` rules declared in a package's `.lay` half always apply even when reached via `.lam`-to-`.lam` calls (§7.2).
   - **Transitive `extension` coherence:** Importing a package brings its `case class` methods and `extension` blocks into scope. Across the transitive import closure, `(ReceiverType, methodName)` must be unique (duplicate extensions on the same receiver and method name are a compile error).
 
 ---
@@ -113,11 +113,11 @@ ParamClause   := '(' TypedParams? ')'
 TypedParams   := TypedParam (',' TypedParam)* ','?
 TypedParam    := Ident ':' TypeExpr
 
-// --- Structured `grad` companion block (emitted by `lam grad` or hand-written in `.lay` to override AD) ---
-GradBlock     := 'grad' LowerIdent '{' GradMember* '}'
+// --- Custom `grad` override block in `.lay` (`lam grad` inspection dumps prefix `@synthesized`, rejected in source) ---
+GradBlock     := 'grad' GradTarget TypeParams? '{' GradMember* '}'
+GradTarget    := LowerIdent | UpperIdent '.' DefName
 GradMember    := 'opaque' 'type' 'Tape' TypeParams? '=' TypeExpr
                | 'case' 'class' 'Grad' TypeParams? '(' TypedParams? ')' LayClassBody?
-               | 'case' 'class' UpperIdent TypeParams? '(' TypedParams? ')'
                | 'kernel'? LayDefDecl
 
 // --- .lay Type expressions ---
@@ -128,7 +128,7 @@ TypeExpr      := 'F32' | 'F64' | 'I32' | 'Bool'
                | 'Buf2D' '[' TypeExpr ',' DimArg ',' DimArg ']'
                | QualType ('[' TypeArg (',' TypeArg)* ']')?
                | '(' TypeExpr (',' TypeExpr)+ ')'
-QualType      := (Ident '.')* UpperIdent     // e.g. Complex, quad1Img.Tape, kochin.kochinRw.Grad
+QualType      := (Ident '.')* UpperIdent     // e.g. Complex, FacePair.Cot, quad1Img.Tape, kochin.kochinRw.Grad
 TypeArg       := TypeExpr | IntLit           // UpperIdent covers type params & symbolic dim params
 DimArg        := UpperIdent | IntLit
 
@@ -220,10 +220,11 @@ case class Complex(re, im) {
 
 `.lay` distinguishes **symbolic runtime dimensions** from **value type parameters** syntactically in `[...]` headers:
 
-- **Bare `[M, N]` = symbolic runtime dimensions:** Unbounded identifiers in `.lay` `[...]` parameter lists **always** declare positive runtime `I32` dimensions (`M, N > 0`).
+- **Bare `[M, N]` = symbolic runtime dimensions (`M, N >= 0`):** Unbounded identifiers in `.lay` `[...]` parameter lists **always** declare non-negative runtime `I32` dimensions (`M, N >= 0`; compile-time `IntLit` dimensions in `Arr[T, K]` and `Buf[T, K]` require `K >= 1` so C99/Metal struct arrays are never zero-sized).
+  - **Empty runtime buffers (`N == 0`) & `N < 0` ABI guard:** Passing `N < 0` at the C99/Metal ABI (or mismatched buffer counts in Swift) sets `FAULT_OOB` (`LaminateFault.oob`) and skips execution. When `N == 0`, elementwise stages (`toBuf`, `unzipToBuf`, `buf.map`, `tabulate2d`, and `scatterAdd` from empty `src`) launch `0` threads and return empty buffers (`dest` unchanged for `scatterAdd`), while `fold(zero)`, `sum`, and `reduce2d(..., zero)` (at `P == 0`) return `zero` (`0` for `sum`). Operations requiring a strictly positive domain—`shift3d` unless `nx > 0, ny > 0, nz > 0, nx * ny * nz == N`, and `Solver.{luSolve, pcg, bicgstab}` when `N <= 0`—raise `FAULT_OOB`.
   - **First-class `I32` dimension witnesses:** Any in-scope symbolic dimension `N` may be referenced directly in `.lay` value expressions as an `I32` value statically bound to dimension `N` (e.g. `0 until N: View[I32, N]`, `1.0 / N.toF64`), eliminating redundant `(n: I32)` parameters.
   - **`kernel def` ABI invariant:** Exported `kernel def` headers may declare **only** bare symbolic dimensions `[M, P]`; all scalar and buffer element types in a `kernel def` signature must be concrete so C99, Metal, and Swift buffer layouts are fixed.
-- **Bounded `[T: Float]` / `[T: Val]` = monomorphized value type parameters:** Non-kernel `.lay` `def` (including `@grad def`), `case class`, `type`, and `extension` headers may abstract over precision (`T: Float`, instantiated at `F32` or `F64`) or concrete value types (`T: Val`, excluding `Buf`/`View`/containers). Passing a type where a `DimArg` is expected (or a dimension where a `TypeExpr` is expected) produces a targeted kind-mismatch compile error.
+- **Bounded `[T: Float]` / `[T: Val]` = monomorphized value type parameters:** Non-kernel `.lay` `def`, `case class`, `type`, and `extension` headers may abstract over precision (`T: Float`, instantiated at `F32` or `F64`) or concrete value types (`T: Val`, excluding `Buf`/`View`/containers). **`@grad` declarations and custom `grad` blocks allow symbolic dimensions `[M, N]` and at most one `[T: Float]` parameter** (`[T: Val]` and multi-type `[A: Float, B: Float]` are restricted to non-`@grad` declarations so cotangent signatures are fixed in Pass 0 before monomorphization). Passing a type where a `DimArg` is expected (or a dimension where a `TypeExpr` is expected) produces a targeted kind-mismatch compile error.
 
 `.lay` declares typed `case class`es for two purposes:
 
@@ -349,30 +350,33 @@ Laminate has **one** AD annotation—`@grad`, valid on source `.lay` `def`s and 
 | `f.bwd` | `def bwd[Params...](tape: f.Tape[Params...], dOut: Cot(Out)): f.Grad[Params...]` | Runs the reverse sweep from read-only `tape` and seed cotangent `dOut` (may be called multiple times on the same `tape`). |
 | `f.vjp` | `def vjp[Params...](p1: T1, ..., pk: Tk)(dOut: Cot(Out)): f.Grad[Params...]` | Curried one-shot VJP, defined as `{ val (_, t) = fwd(p1, ..., pk); bwd(t, dOut) }`. |
 
-- **One uniform float-only cotangent rule `Cot(T)` (zero placeholder integer/boolean slots):**
+- **One uniform float-only cotangent rule `Cot(T)` (zero placeholder slots, zero invented top-level names):**
   - `F32` $\rightarrow$ `F32`; `F64` $\rightarrow$ `F64`; `T: Float` $\rightarrow$ `T`; `I32`, `Bool` $\rightarrow$ omitted (`0` float leaves).
-  - Tuple `(T1, ..., Tk)` $\rightarrow$ tuple of the float-bearing `Cot(Ti)` elements (unwrapping to `Cot(Ti)` if only one element carries floats; omitted if zero elements carry floats).
+  - **Float-only boundary tuples:** Tuples `(T1, ..., Tk)` appearing in `@grad` or custom `grad` parameter and return types must have float-bearing elements in **every** slot, mapping to `(Cot(T1), ..., Cot(Tk))` with unchanged arity and `._1`..`._k` indices. Mixing float and zero-float (`I32`/`Bool`) elements in a boundary tuple is a compile error directing the author to declare a named `case class` (local tuples inside function bodies may mix types freely).
   - Value `case class` (`PanelGeom`, `FacePair`) or container `case class` (`VOFState[C]`, `AMRMesh[C, F]`):
     - Zero float leaves (`CellBox` of integers, `AMRMesh` if integer-only) $\rightarrow$ omitted from `Grad`.
     - Pure-float leaves where every field satisfies `Cot(Fi) == Fi` (`Vec3[F32]`, `PanelGeom`, `VOFState[C]`) $\rightarrow$ the `case class` type itself.
-    - Mixed float and non-float fields (`FacePair(left: I32, right: I32, area: F32, normal: Vec3[F32])` or a mixed float/int container) $\rightarrow$ Pass 0 canonically synthesizes `<StructName>Cot` once per struct declaration (e.g. `case class FacePairCot(area: F32, normal: Vec3[F32])`), stripping non-float fields so placeholder `0`/`false` slots never exist.
+    - Mixed float and non-float fields (`FacePair(left: I32, right: I32, area: F32, normal: Vec3[F32])` or a mixed float/int container) $\rightarrow$ Pass 0 canonically synthesizes a nested member type **`StructName.Cot`** once per struct declaration (e.g. `FacePair.Cot` with fields `(area: F32, normal: Vec3[F32])`), stripping non-float fields without inventing top-level identifiers.
   - `Arr[T, K]` / `Buf[T, N]` / `Buf2D[T, M, N]` $\rightarrow$ `Arr[Cot(T), K]` / `Buf[Cot(T), N]` / `Buf2D[Cot(T), M, N]` (omitted if `T` has zero float leaves).
 - **Synthesized cotangent algebra on scalar `f.Grad`:** When `f` is a scalar/register `.lay` `def` (no `Buf` / `Buf2D` fields in `f.Grad`), the compiler synthesizes `+`, `def *(s: ScalarFloat): Grad`, and `def dot(dP1: T1, ...): ScalarFloat` on `f.Grad`:
-  - **`ScalarFloat` precision rule:** `ScalarFloat` is `F64` whenever `f.Grad` contains any `F64` leaf (widening `F32` leaf products via `.toF64` before summing), `F32` when all float leaves are `F32`, or `T` when `f` is generic over a single `[T: Float]`.
+  - **`ScalarFloat` precision rule:** With at most one `[T: Float]` allowed on `@grad`, if all float leaves of `f.Grad` use `T`, `ScalarFloat` is `T`; for concrete signatures, `ScalarFloat` is `F64` whenever any `F64` leaf is present (widening `F32` leaf products via `.toF64` before summing) and `F32` when all float leaves are `F32` (if a generic `[T: Float]` `@grad` function mixes `T` with concrete `F32`/`F64`, `+` is synthesized and `*`/`dot` are omitted).
   - `dot` accepts primal-typed tangent values `(dP1: T1, ...)` for `f`'s differentiable parameters (ignoring any non-float fields on mixed structs like `FacePair` so `Dual2[FacePair]` tangents pass directly).
 - **`kernel` inheritance & higher-order AD:** When `@grad` annotates a `kernel def`, `fwd`, `bwd`, and `vjp` are all exposed as kernel entrypoints (compiling the `fwd` and `bwd` Metal pipelines once while supporting both one-shot `f.vjp` and IPOPT tape-caching `f.fwd` + `f.bwd`). Higher-order derivatives are written by calling `g.vjp(...)` or `g.fwd`/`g.bwd` inside another `@grad def` / `@grad kernel def` (`@grad` annotates source `def` declarations, not generated projections).
 
-### 7.2 In-Memory Compile-Time Synthesis, `lam grad` Inspection, & Custom `grad f` Overrides
+### 7.2 In-Memory Compile-Time Synthesis, `@synthesized` Inspection Dumps, & Custom `grad` Overrides
 
-Because `f.Tape` (opaque), `f.Grad` (plus any canonical `<Struct>Cot`), and the signatures of `f.fwd`, `f.bwd`, and `f.vjp` are **completely determined from `@grad def f`'s `.lay` header in Pass 0**:
+Because `@grad` allows at most one `[T: Float]` (plus symbolic dimensions `[M, N]`), `f.Tape` (opaque), `f.Grad`, any nested `StructName.Cot`, and the signatures of `f.fwd`, `f.bwd`, and `f.vjp` are **completely determined from `@grad def f`'s `.lay` header in Pass 0**:
 
-1. **In-memory synthesis by default (zero checked-in sidecar files, zero staleness errors):**
-   - `lam check`, `lam compile`, and `lam stats` register Pass-0 `@grad` signatures, typecheck all `.lay` bodies, and synthesize `@grad` implementations in memory in bottom-up call-DAG order (deduplicating shared specialized `.lam` helper adjoints at module scope). No `.grad.lay` file needs to exist on disk.
+1. **In-memory synthesis & deterministic caching (zero checked-in sidecar files):**
+   - `lam check`, `lam compile`, and `lam stats` register Pass-0 `@grad` signatures, typecheck all `.lay` bodies, and synthesize `@grad` implementations in memory in bottom-up call-DAG order (deduplicating shared specialized `.lam` helper adjoints internally under reserved `__`-prefixed symbols that cannot collide with user identifiers, and optionally caching synthesized AD artifacts keyed by `(compiler_version, normalized_ast_sha256)`). No `.grad.lay` file needs to exist on disk.
    - Calling `h.fwd`, `h.bwd`, or `h.vjp` (or referencing `h.Tape` / `h.Grad`) in user `.lay` code **requires `@grad` on `h`**. Unannotated `.lay` helpers called transitively inside an `@grad` function are differentiated privately inside the compiler's AD pass (including unannotated helpers imported from other packages), so typechecking `foo.lay` never depends on function bodies.
-2. **`lam grad foo.lay` for inspection & diffing:**
-   - Running `lam grad path/to/foo.lay` prints the synthesized `grad <fn> { ... }` blocks as valid, readable `.lay` code to stdout (or writes `-out <path>` when requested) so developers and agents can inspect `Tape` layouts, `W_dyn`, and stage dispatches directly.
-3. **Hand-written custom adjoints (`grad f { ... }` in `.lay`):**
-   - For numerically delicate primitives or custom solver adjoints, `foo.lay` may include an explicit `grad f { ... }` block alongside `@grad def f`. The compiler verifies `grad f`'s `Tape`, `Grad`, `fwd`, `bwd` (and optional `vjp`, synthesized as `bwd ∘ fwd` if omitted) against `f`'s header-derived signatures and uses the custom block in place of automatic differentiation.
+2. **Inspection-only `lam grad foo.lay` dumps (paste-safe):**
+   - Running `lam grad path/to/foo.lay` prints the compiler-synthesized adjoints to stdout (or `-out <path>` for CI golden-diff tests on validated physics modules) headed by **`@synthesized grad <fn> { ... }`** (with `__`-prefixed internal `.lam` helper adjoints). Because the `.lay` source parser explicitly rejects `@synthesized` and `__` identifiers, pasting a `lam grad` dump into `foo.lay` cannot silently freeze a stale snapshot as an override.
+3. **Hand-written custom adjoints (`grad <target> { ... }` in defining `.lay`, including companion `.lam` math):**
+   - To attach an analytical or Implicit-Function-Theorem adjoint (for example, to a 12-step Pegasus scalar root-finder in `foo.lam` or a delicate solver primitive in `foo.lay`), `foo.lay` may declare `grad f[Params...] { ... }` (or `grad Receiver.method[Params...] { ... }`) targeting **either** an `@grad` declaration in `foo.lay` **or** a `def` / method declared in companion `foo.lam`:
+     - **Defining-module coherence:** Only `foo.lay` may declare a `grad` block for a function/method in `foo.lay` or companion `foo.lam`; overriding an imported function's adjoint from a downstream package is a compile error.
+     - **Signature & primal type verification:** For `@grad` `.lay` targets, `grad f` is checked against `f`'s Pass-0 header. For companion `.lam` targets (which have untyped parameters), `grad f` declares concrete types (or at most one `[T: Float]` + symbolic dimensions) on `fwd` matching `f`'s exact parameter names and arity (`self` first for `Receiver.method`), and the compiler verifies that `f`'s `.lam` body typechecks at `fwd`'s input/output types and that `Grad` and `bwd` match `Cot(...)` (`vjp` is synthesized as `bwd ∘ fwd` if omitted; `.lam`-targeted `grad` blocks do not expose `.fwd`/`.bwd`/`.vjp` to user `.lay` code unless wrapped in an `@grad def`).
+     - **Transitive application & `lam check -grad` FD verification:** Custom `grad` blocks are used **transitively at every matching call site**—including `.lam`-to-`.lam` calls (such as `clippedArea` calling `pegasusRoot`) and outer `@grad` callers—instead of differentiating `f`'s primal body, and **`lam check -grad` finite-difference checks custom `grad` blocks** against `f`'s primal under the standard **G4** tolerances.
 
 ```scala
 // froude.lam — standalone untyped value shapes & panel math (zero .lay dependency)
@@ -419,11 +423,12 @@ kernel def bodyDual3[M, N](
 ```
 
 ```scala
-// Output of `lam grad froude.lay` (synthesized in memory during `lam compile` / `lam check`)
+// Inspection-only output of `lam grad froude.lay` (`@synthesized` is rejected if pasted into `.lay` source)
 package hydro.froude
 
 import stdlib.vec3.*
 
+@synthesized
 grad quad1Img {
   opaque type Tape = (F32, F32, Vec3[F32], Bool)
 
@@ -454,9 +459,10 @@ grad quad1Img {
   - Dots in multi-segment package names (`package hydro.kochin`) join with `__` (`<mangled_pkg> = hydro__kochin`) so `a.b` + `c` (`lam_a__b__c`) and `a_b` + `c` (`lam_a_b__c`) never collide:
     - Primal: `lam_<mangled_pkg>__<fn>`
     - `@grad` kernels: `lam_<mangled_pkg>__<fn>__fwd`, `lam_<mangled_pkg>__<fn>__bwd`, `lam_<mangled_pkg>__<fn>__vjp` (with host C struct `lam_<mangled_pkg>__<fn>__Tape` + `lam_<mangled_pkg>__<fn>__tape_free` and `lam_<mangled_pkg>__<fn>__Grad`).
-  - Runtime symbolic dimensions `[M, P]` pass one `int32_t` parameter per symbol in declaration order alongside typed buffer pointers (`float*` / `double*` / `int32_t*` / `uint8_t*` / `@frozen`-layout `struct*`) and `uint32_t* fault_bits` (`device atomic_uint*` on Metal).
-- **Swift bindings (`lam compile -target swift`, capability `C8`):**
-  - Emits `@frozen public struct` definitions for value shapes, `<Struct>Cot` shapes, and `Grad` structs, SHA-256 provenance headers (**G1**), and `LaminateFault` error handling.
+  - Runtime symbolic dimensions `[M, P]` pass one `int32_t` parameter per symbol (`>= 0`; negative values set `FAULT_OOB` and return immediately) in declaration order alongside typed buffer pointers (`float*` / `double*` / `int32_t*` / `uint8_t*` / `@frozen`-layout `struct*`, with mixed-struct cotangents mangled as `lam_<mangled_pkg>__<Struct>__Cot`) and `uint32_t* fault_bits` (`device atomic_uint*` on Metal).
+- **Provenance headers (`G1`) & Swift bindings (`lam compile -target swift`, capability `C8`):**
+  - Generated C99, Metal, and Swift outputs record **both** the `lam` compiler version/commit identifier and the SHA-256 of the transitive `.lam`/`.lay` source closure (**G1**), ensuring compiler upgrades that affect in-memory `@grad` synthesis always surface in generated provenance headers.
+  - Emits `@frozen public struct` definitions for value shapes, nested `StructName.Cot` shapes (`FacePair.Cot`), and `Grad` structs, plus `LaminateFault` error handling.
   - Exposes each `kernel def` as a callable Swift struct property (`callAsFunction`) on the module runner so Swift mirrors `.lay` syntax without string-mangled method names:
     - Primal: `try kernels.kochinRw(weights: w, modes: m, panels: p)` (plus `encode(into: commandBuffer, ...)` for multi-kernel GPU batching, **G7**).
     - One-shot VJP: `try kernels.kochinRw.vjp(weights: w, modes: m, panels: p, dOut: 1.0)` $\rightarrow$ `KochinKernels.KochinRw.Grad` (`dOut` is reserved on `@grad kernel def` parameters so flattening `.vjp`'s second parameter clause never collides).
