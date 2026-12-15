@@ -981,10 +981,6 @@ func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes [
 	if err != nil {
 		return nil, nil, err
 	}
-	mKern, err := CompileKernel(c, kd, inShapes, outShape, TargetMetal)
-	if err != nil {
-		return nil, nil, err
-	}
 
 	// Always write a fresh matching `input.bin` on `-dims` / `-resize-arrays` builds so a previous
 	// kernel's `input.bin` in a shared `-out` directory is never reused with mismatched length/layout.
@@ -1006,9 +1002,6 @@ func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes [
 	}
 
 	if err := os.WriteFile(filepath.Join(outDir, "kernel.c"), []byte(cKern.Source), 0644); err != nil {
-		return nil, nil, err
-	}
-	if err := os.WriteFile(filepath.Join(outDir, "kernel.metal"), []byte(mKern.Source), 0644); err != nil {
 		return nil, nil, err
 	}
 
@@ -1057,6 +1050,13 @@ int main(int argc, char** argv) {
 	}
 
 	// 2. Standalone Apple Metal GPU benchmark binary
+	mKern, err := CompileKernel(c, kd, inShapes, outShape, TargetMetal)
+	if err != nil {
+		return cKern, nil, err
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "kernel.metal"), []byte(mKern.Source), 0644); err != nil {
+		return cKern, nil, err
+	}
 	escapedMSL := strings.ReplaceAll(mKern.Source, `\`, `\\`)
 	escapedMSL = strings.ReplaceAll(escapedMSL, `"`, `\"`)
 	escapedMSL = strings.ReplaceAll(escapedMSL, "\n", `\n"`+"\n"+`"`)

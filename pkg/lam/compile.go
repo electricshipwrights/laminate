@@ -253,10 +253,11 @@ type symEnv struct {
 const MaxArrayLen = math.MaxInt32
 
 const (
-	maxCStackScratchWords     = 8192
-	maxMetalMatArrayWords     = 2048
-	maxMetalTotalScratchWords = 12288 // 48 KB (stays within Apple Silicon Metal's 64 KB per-thread stack limit)
-	maxCompiledSSATemps       = 65536
+	maxCStackScratchWords        = 8192
+	maxMetalMatArrayWords        = 2048
+	maxMetalOptionalScratchWords = 6144  // caps optional CSE pull-array materialization so mandatory buffers (e.g. `scan:into:`) keep budget
+	maxMetalTotalScratchWords    = 16000 // 62.5 KB (stays within Apple Silicon Metal's 64 KB per-thread stack limit)
+	maxCompiledSSATemps          = 65536
 )
 
 type compiler struct {
@@ -379,9 +380,13 @@ func (c *compiler) allocLocalScratch(prefix string, elemCType string, totalWords
 		totalWords = 1
 	}
 	if c.target == TargetMetal {
-		if totalWords > maxMetalTotalScratchWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords {
+		if totalWords > maxMetalTotalScratchWords {
 			return "", fmt.Errorf("%s: local buffer of %d words exceeds Metal per-thread memory limit (%d words)",
 				caller, totalWords, maxMetalTotalScratchWords)
+		}
+		if c.metalScratchWords+totalWords > maxMetalTotalScratchWords {
+			return "", fmt.Errorf("%s: local buffer of %d words pushes total scratch (%d words) past Metal per-thread memory limit (%d words)",
+				caller, totalWords, c.metalScratchWords+totalWords, maxMetalTotalScratchWords)
 		}
 		c.metalScratchWords += totalWords
 		buf := c.fresh(prefix)
@@ -678,7 +683,7 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 	}
 	totalWords := n * stride
 	if c.target == TargetMetal {
-		if totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords {
+		if totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalOptionalScratchWords {
 			return v, nil
 		}
 	}

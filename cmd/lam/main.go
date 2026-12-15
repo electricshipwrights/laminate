@@ -291,9 +291,9 @@ func cmdCompile(args []string) error {
 		}
 	}
 	if synthInput && lam.ShapesHaveNonFloatLeaves(ck.InShapes) {
-		fmt.Fprintf(os.Stderr, "warning: kernel %s has i32/bool inputs; the synthetic input.bin sets every i32 to 1 and every bool to true.\n"+
-			"         If those inputs must satisfy a relation (e.g. lattice dims whose product is the array length), the benchmark\n"+
-			"         will trap or time the wrong path: build from a fixture instead with -problems <file> (and no -dims).\n", sel)
+		fmt.Fprintf(os.Stderr, "warning: kernel %s has i32/bool inputs; synthetic input.bin fills {i32. i32. i32} triples with factors of N, other i32 slots with 1 (or 0 for length-1 arrays), and bool slots with true.\n"+
+			"         If those inputs must satisfy a custom relation (e.g. non-cubic lattice dims, indices, or counts), the benchmark\n"+
+			"         may trap or time the wrong path: build from a fixture instead with -problems <file> (and no -dims).\n", sel)
 	}
 
 	fmt.Printf("Compiled kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)

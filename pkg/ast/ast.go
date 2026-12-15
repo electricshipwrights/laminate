@@ -30,7 +30,7 @@ func ParseCorpus(src string) (*Corpus, error) {
 	if len(rf.Imports) > 0 {
 		return nil, fmt.Errorf("cannot resolve import %q without a base directory (use LoadCorpusFile or ParseCorpusWithDir)", rf.Imports[0].Path)
 	}
-	c, err := buildSingleFileCorpus(rf, "", nil, false)
+	c, err := buildSingleFileCorpus(rf, "", nil, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +148,7 @@ func ParseCorpusForGradVerify(src string, filePath string, verifyShapes map[stri
 	return loadCorpusWithDirVerify(src, filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), nil, "", "", verifyShapes, true)
 }
 
-func buildSingleFileCorpus(rf *rawFile, gradStripTarget string, verifyShapes map[string]bool, pruneToTarget bool) (*Corpus, error) {
+func buildSingleFileCorpus(rf *rawFile, gradStripTarget string, verifyShapes map[string]bool, strippedOwnSels map[string]bool, pruneToTarget bool) (*Corpus, error) {
 	if err := checkLocalUniqueness(rf, "<memory>"); err != nil {
 		return nil, err
 	}
@@ -162,11 +162,11 @@ func buildSingleFileCorpus(rf *rawFile, gradStripTarget string, verifyShapes map
 		Kernels:  rf.Kernels,
 		AliasMap: map[string]string{rf.Module: rf.Module},
 	}
-	amFn := func(string) map[string]string { return c.AliasMap }
 	if pruneToTarget && gradStripTarget != "" {
-		pruneCorpusToGradTarget(c, amFn, gradStripTarget)
+		snapshotRawDecls(c)
+		stripForeignGeneratedADDecls(c, nil, strippedOwnSels)
 	} else if pruneToTarget && len(verifyShapes) > 0 {
-		stripForeignGeneratedADDecls(c, verifyShapes)
+		stripForeignGeneratedADDecls(c, verifyShapes, nil)
 	}
 	if err := c.ValidateAndSortDAG(); err != nil {
 		return nil, err
@@ -174,20 +174,40 @@ func buildSingleFileCorpus(rf *rawFile, gradStripTarget string, verifyShapes map
 	return c, nil
 }
 
+func snapshotRawDecls(c *Corpus) {
+	c.AllRawShapes = make([]ShapeDecl, len(c.Shapes))
+	for i := range c.Shapes {
+		c.AllRawShapes[i] = c.Shapes[i].Clone()
+	}
+	c.AllRawMethods = make([]MethodDecl, len(c.Methods))
+	for i := range c.Methods {
+		c.AllRawMethods[i] = c.Methods[i].Clone()
+	}
+	c.AllRawKernels = make([]KernelDecl, len(c.Kernels))
+	for i := range c.Kernels {
+		c.AllRawKernels[i] = c.Kernels[i].Clone()
+	}
+}
+
 // stripForeignGeneratedADDecls removes generated AD declarations belonging to reserved `*Grad`/`*Tape` shapes
-// OTHER than `verifyShapes` (along with any callers of those stripped selectors) before verifying a fresh `-write`.
-func stripForeignGeneratedADDecls(c *Corpus, verifyShapes map[string]bool) {
+// OTHER than `verifyShapes` (along with direct callers of those stripped selectors or `extraDroppedSels`)
+// while keeping all hand-written user methods and kernels intact so broken unrelated declarations still report errors.
+func stripForeignGeneratedADDecls(c *Corpus, verifyShapes map[string]bool, extraDroppedSels map[string]bool) {
 	foreignShapes := map[string]bool{}
 	for _, s := range c.Shapes {
 		if IsReservedGradShapeName(s.Name) && !verifyShapes[s.Name] {
 			foreignShapes[s.Name] = true
 		}
 	}
-	if len(foreignShapes) == 0 {
+	if len(foreignShapes) == 0 && len(extraDroppedSels) == 0 {
 		return
 	}
 	droppedModSels := map[string]bool{}
 	droppedInstSels := map[string]bool{}
+	for sel := range extraDroppedSels {
+		droppedModSels[sel] = true
+		droppedInstSels[sel] = true
+	}
 	var keptMethods []MethodDecl
 	for _, m := range c.Methods {
 		isForeignAD := (isADGeneratedSelector(m.Selector) || (m.IsInstance && foreignShapes[m.Receiver])) &&
@@ -528,11 +548,11 @@ func checkLocalUniqueness(rf *rawFile, label string) error {
 // reserved Grad/Tape shape: a hand-written declaration that happens to share a generated selector is kept.
 // `qualIsThisModule` says whether the `<Qualifier>` of a `<Qualifier>.<selector>` target names this file's
 // module (directly or through an import alias of the root file); module methods match only in that case.
-func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string, qualIsThisModule bool) {
+func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string, qualIsThisModule bool) []string {
 	targetSpec = strings.TrimSpace(targetSpec)
 	customName = strings.TrimSpace(customName)
 	if targetSpec == "" {
-		return
+		return nil
 	}
 	dropShapes := map[string]bool{}
 	dropMethodKeys := map[string]bool{}
@@ -595,21 +615,26 @@ func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string, qual
 		}
 	}
 
+	var strippedSels []string
 	if len(dropMethodKeys) > 0 {
 		kept := rf.Methods[:0]
 		for _, m := range rf.Methods {
-			if !(dropMethodKeys[m.Key()] && MethodReferencesShapes(m, dropShapes)) {
-				kept = append(kept, m)
+			if dropMethodKeys[m.Key()] && MethodReferencesShapes(m, dropShapes) {
+				strippedSels = append(strippedSels, m.Selector)
+				continue
 			}
+			kept = append(kept, m)
 		}
 		rf.Methods = kept
 	}
 	if len(dropKernels) > 0 {
 		kept := rf.Kernels[:0]
 		for _, k := range rf.Kernels {
-			if !(dropKernels[k.Selector] && KernelReferencesShapes(k, dropShapes)) {
-				kept = append(kept, k)
+			if dropKernels[k.Selector] && KernelReferencesShapes(k, dropShapes) {
+				strippedSels = append(strippedSels, k.Selector)
+				continue
 			}
+			kept = append(kept, k)
 		}
 		rf.Kernels = kept
 	}
@@ -622,6 +647,7 @@ func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string, qual
 		}
 		rf.Shapes = kept
 	}
+	return strippedSels
 }
 
 // gradTargetQualifier returns the `<Qualifier>` of a `<Qualifier>.<selector>` grad target ("" for kernels).
@@ -667,11 +693,14 @@ func loadCorpusWithDirVerify(src, baseDir, selfCanon string, selfIsLay bool, ext
 			}
 		}
 	}
+	strippedOwnSels := map[string]bool{}
 	if gradStripTarget != "" {
-		stripGradOwnedDeclsFromRaw(rootRaw, gradStripTarget, gradStripCustom, !gradQualIsAlias && rootRaw.Module == gradQual)
+		for _, sel := range stripGradOwnedDeclsFromRaw(rootRaw, gradStripTarget, gradStripCustom, !gradQualIsAlias && rootRaw.Module == gradQual) {
+			strippedOwnSels[sel] = true
+		}
 	}
 	if len(rootRaw.Imports) == 0 {
-		return buildSingleFileCorpus(rootRaw, gradStripTarget, verifyShapes, pruneToTarget)
+		return buildSingleFileCorpus(rootRaw, gradStripTarget, verifyShapes, strippedOwnSels, pruneToTarget)
 	}
 
 	rootKey := selfCanon
@@ -717,7 +746,9 @@ func loadCorpusWithDirVerify(src, baseDir, selfCanon string, selfIsLay bool, ext
 		}
 		if gradStripTarget != "" {
 			qualHere := gradAliasCanon[canon] || (!gradQualIsAlias && rf.Module == gradQual)
-			stripGradOwnedDeclsFromRaw(rf, gradStripTarget, gradStripCustom, qualHere)
+			for _, sel := range stripGradOwnedDeclsFromRaw(rf, gradStripTarget, gradStripCustom, qualHere) {
+				strippedOwnSels[sel] = true
+			}
 		}
 		if err := checkLocalUniqueness(rf, modPath); err != nil {
 			visiting[canon] = false
@@ -975,9 +1006,10 @@ func loadCorpusWithDirVerify(src, baseDir, selfCanon string, selfIsLay bool, ext
 		return units[impFrom].aliasMap
 	}
 	if pruneToTarget && gradStripTarget != "" {
-		pruneCorpusToGradTarget(full, aliasByImp, gradStripTarget)
+		snapshotRawDecls(full)
+		stripForeignGeneratedADDecls(full, nil, strippedOwnSels)
 	} else if pruneToTarget && len(verifyShapes) > 0 {
-		stripForeignGeneratedADDecls(full, verifyShapes)
+		stripForeignGeneratedADDecls(full, verifyShapes, nil)
 	}
 	shapeMap = full.ShapeMap()
 	constMap = full.ConstMap()
@@ -1880,43 +1912,114 @@ func (c *Corpus) ValidateAndSortDAG() error {
 		return len(allInstSels[sel]) > 0
 	}
 
+	capTagDepth := func(t string) string {
+		if len(t) > 128 {
+			if strings.HasPrefix(t, "Tuple(") {
+				return "Tuple"
+			}
+			if strings.HasPrefix(t, "Array:") {
+				return "Array"
+			}
+			return ""
+		}
+		if strings.HasPrefix(t, "Array:Array:") {
+			return "Array:Array"
+		}
+		if strings.HasPrefix(t, "Union:") {
+			parts := strings.Split(strings.TrimPrefix(t, "Union:"), "|")
+			if len(parts) > 8 {
+				return ""
+			}
+		}
+		depth := 0
+		for i := 0; i < len(t); i++ {
+			if t[i] == '(' {
+				depth++
+				if depth > 4 {
+					return "Tuple"
+				}
+			} else if t[i] == ')' {
+				depth--
+			}
+		}
+		return t
+	}
+	makePairTag := func(a, b string) string {
+		if a == "" && b == "" {
+			return "Tuple"
+		}
+		return capTagDepth("Tuple(" + a + "," + b + ")")
+	}
+	makeTupleTag := func(elems []string) string {
+		if len(elems) < 2 {
+			return "Tuple"
+		}
+		cur := elems[len(elems)-1]
+		for i := len(elems) - 2; i >= 0; i-- {
+			cur = makePairTag(elems[i], cur)
+		}
+		return cur
+	}
+	splitPairTag := func(t string) (string, string, bool) {
+		if !strings.HasPrefix(t, "Tuple(") || !strings.HasSuffix(t, ")") {
+			return "", "", false
+		}
+		inner := t[6 : len(t)-1]
+		depth := 0
+		for i := 0; i < len(inner); i++ {
+			switch inner[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			case ',':
+				if depth == 0 {
+					return inner[:i], inner[i+1:], true
+				}
+			}
+		}
+		return "", "", false
+	}
+	var typeExprTag func(ty TypeExpr) string
+	typeExprTag = func(ty TypeExpr) string {
+		switch ty.Kind {
+		case TypeNamed:
+			return ty.Name
+		case TypeTuple:
+			ts := make([]string, len(ty.Tuple))
+			for i, el := range ty.Tuple {
+				ts[i] = typeExprTag(el)
+			}
+			return makeTupleTag(ts)
+		case TypeArray:
+			if ty.Elem != nil {
+				et := typeExprTag(*ty.Elem)
+				if et != "" {
+					return capTagDepth("Array:" + et)
+				}
+			}
+			return "Array"
+		case TypeBuiltin:
+			switch ty.Name {
+			case "Float", "f32", "f64":
+				return "Float"
+			case "i32":
+				return "Int"
+			case "bool":
+				return "Bool"
+			case "ZeroCot":
+				return "ZeroCot"
+			}
+		}
+		return ""
+	}
+
 	// Precompute slot return types across shapes so slot reads on unannotated parameters (`o a`, `o re`)
 	// resolve to their exact slot type (when unique) or narrow candidate set instead of unknown `""`.
 	slotPossibleTypes := map[string][]string{}
 	for _, s := range c.Shapes {
 		for _, sl := range s.Slots {
-			var st string
-			switch sl.Type.Kind {
-			case TypeNamed:
-				st = sl.Type.Name
-			case TypeTuple:
-				st = "Tuple"
-			case TypeArray:
-				st = "Array"
-				if sl.Type.Elem != nil && sl.Type.Elem.Kind == TypeNamed {
-					st = "Array:" + sl.Type.Elem.Name
-				} else if sl.Type.Elem != nil && sl.Type.Elem.Kind == TypeBuiltin {
-					switch sl.Type.Elem.Name {
-					case "Float", "f32", "f64":
-						st = "Array:Float"
-					case "i32":
-						st = "Array:Int"
-					case "bool":
-						st = "Array:Bool"
-					}
-				}
-			case TypeBuiltin:
-				switch sl.Type.Name {
-				case "Float", "f32", "f64":
-					st = "Float"
-				case "i32":
-					st = "Int"
-				case "bool":
-					st = "Bool"
-				case "ZeroCot":
-					st = "ZeroCot"
-				}
-			}
+			st := typeExprTag(sl.Type)
 			if st != "" {
 				dup := false
 				for _, ex := range slotPossibleTypes[sl.Name] {
@@ -1936,18 +2039,6 @@ func (c *Corpus) ValidateAndSortDAG() error {
 	type specMethodCall struct {
 		key     string
 		argTags []string
-	}
-	capTagDepth := func(t string) string {
-		if strings.HasPrefix(t, "Array:Array:") {
-			return "Array:Array"
-		}
-		if strings.HasPrefix(t, "Union:") {
-			parts := strings.Split(strings.TrimPrefix(t, "Union:"), "|")
-			if len(parts) > 8 {
-				return ""
-			}
-		}
-		return t
 	}
 
 	// inferBodyEdges performs local receiver & parameter type propagation (`self`, literals, constructors, slot reads,
@@ -1982,35 +2073,6 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			}
 		}
 
-		var typeExprTag func(ty TypeExpr) string
-		typeExprTag = func(ty TypeExpr) string {
-			switch ty.Kind {
-			case TypeNamed:
-				return ty.Name
-			case TypeTuple:
-				return "Tuple"
-			case TypeArray:
-				if ty.Elem != nil {
-					et := typeExprTag(*ty.Elem)
-					if et != "" {
-						return capTagDepth("Array:" + et)
-					}
-				}
-				return "Array"
-			case TypeBuiltin:
-				switch ty.Name {
-				case "Float", "f32", "f64":
-					return "Float"
-				case "i32":
-					return "Int"
-				case "bool":
-					return "Bool"
-				case "ZeroCot":
-					return "ZeroCot"
-				}
-			}
-			return ""
-		}
 		makeArrayTag := func(et string) string {
 			if et != "" && et != "Invalid" {
 				return capTagDepth("Array:" + et)
@@ -2068,11 +2130,32 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						delete(localTypes, a.Var)
 					}
 				}
-				for _, p := range a.TuplePat {
+				if len(a.TuplePat) > 0 {
 					if rt == "Invalid" {
-						localTypes[p] = "Invalid"
+						for _, p := range a.TuplePat {
+							localTypes[p] = "Invalid"
+						}
 					} else {
-						delete(localTypes, p)
+						cur := rt
+						for idx, p := range a.TuplePat {
+							if idx == len(a.TuplePat)-1 {
+								if cur != "" {
+									localTypes[p] = cur
+								} else {
+									delete(localTypes, p)
+								}
+							} else if h, tl, ok := splitPairTag(cur); ok {
+								if h != "" {
+									localTypes[p] = h
+								} else {
+									delete(localTypes, p)
+								}
+								cur = tl
+							} else {
+								delete(localTypes, p)
+								cur = ""
+							}
+						}
 					}
 				}
 			}
@@ -2135,8 +2218,13 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					return "Int", true
 				case "at:":
 					return arrayElemTag(fullRT), true
-				case "rotate:", "sliceFrom:dropLast:", "shift3d:by:":
+				case "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "reversed":
 					return fullRT, true
+				case "zip:":
+					if len(argTags) == 1 {
+						return makeArrayTag(makePairTag(arrayElemTag(fullRT), arrayElemTag(argTags[0]))), true
+					}
+					return "Array", true
 				case "collect:":
 					return makeArrayTag(argTags[0]), true
 				case "with:collect:":
@@ -2157,7 +2245,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				}
 			case "Tuple", "ZeroCot":
 				if sel == "f32" || sel == "f64" {
-					return baseRT, true
+					return fullRT, true
 				}
 			}
 			if IsBuiltinMethodOnReceiver("Value", sel) || (baseRT != "" && IsBuiltinMethodOnReceiver(baseRT, sel)) {
@@ -2185,7 +2273,8 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				}
 				return localTypes[e.Sym], nil
 			case ExprTuple:
-				for _, el := range e.Tuple {
+				ts := make([]string, len(e.Tuple))
+				for i, el := range e.Tuple {
 					t, err := infer(el)
 					if err != nil {
 						return "", err
@@ -2193,8 +2282,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					if isSpeculative && t == "Invalid" {
 						return "Invalid", nil
 					}
+					ts[i] = t
 				}
-				return "Tuple", nil
+				return makeTupleTag(ts), nil
 			case ExprBlock:
 				if _, err := inferBlock(e, nil); err != nil {
 					return "", err
@@ -2248,6 +2338,8 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					baseRT := rt
 					if strings.HasPrefix(rt, "Array:") {
 						baseRT = "Array"
+					} else if strings.HasPrefix(rt, "Tuple(") {
+						baseRT = "Tuple"
 					}
 					argTags := make([]string, len(e.Args))
 					switch e.Selector {
@@ -2334,7 +2426,11 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							foundSlot := (e.Selector == "asTuple" && len(sh.Slots) >= 2)
 							var slotRet string
 							if e.Selector == "asTuple" && len(sh.Slots) >= 2 {
-								slotRet = "Tuple"
+								sts := make([]string, len(sh.Slots))
+								for si, sl := range sh.Slots {
+									sts[si] = typeExprTag(sl.Type)
+								}
+								slotRet = makeTupleTag(sts)
 							}
 							for _, sl := range sh.Slots {
 								if sl.Name == e.Selector {
@@ -2431,11 +2527,12 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						return knownMethodRet[impls[0]], nil
 					}
 					for _, k := range impls {
-						// Specialized cycle check explores ALL implementors (including callerKey!),
-						// while unspecialized topological ordering skips self/polymorphic edges once cycle-freedom is proven.
-						addSpecCall(k, argTags)
-						if !IsPrimitive(e.Selector) && k != callerKey {
+						if k == callerKey {
+							continue
+						}
+						if !IsPrimitive(e.Selector) {
 							addUnspecM(k)
+							addSpecCall(k, nil)
 						}
 					}
 					return "", nil
@@ -2448,8 +2545,8 @@ func (c *Corpus) ValidateAndSortDAG() error {
 		return constDeps, specCalls, unspecMethodDeps, retTag, err
 	}
 
-	// Pre-pass: infer user-method return types (2 iterations propagate helper chains).
-	for pass := 0; pass < 2; pass++ {
+	// Pre-pass: infer user-method return types (4 iterations propagate helper chains).
+	for pass := 0; pass < 4; pass++ {
 		for _, md := range c.Methods {
 			selfT := ""
 			if md.IsInstance {
@@ -2505,26 +2602,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 		pTags := make([]string, len(kd.Params))
 		for i, p := range kd.Params {
 			pNames[i] = p.Name
-			// Resolve concrete kernel parameter tag for specialized cycle checking:
-			switch p.Type.Kind {
-			case TypeNamed:
-				pTags[i] = p.Type.Name
-			case TypeTuple:
-				pTags[i] = "Tuple"
-			case TypeArray:
-				pTags[i] = "Array"
-			case TypeBuiltin:
-				switch p.Type.Name {
-				case "Float", "f32", "f64":
-					pTags[i] = "Float"
-				case "i32":
-					pTags[i] = "Int"
-				case "bool":
-					pTags[i] = "Bool"
-				case "ZeroCot":
-					pTags[i] = "ZeroCot"
-				}
-			}
+			pTags[i] = typeExprTag(p.Type)
 		}
 		if _, _, _, _, err := inferBodyEdges(kd.Body, "", "", nil, nil, false); err != nil {
 			return fmt.Errorf("in kernel %s: %w", kd.Selector, err)

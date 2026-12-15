@@ -1150,3 +1150,112 @@ kernel first: f32 x -> f32 [ x + 1.0 ]
 		t.Fatalf("Also-Noticed #4: expected empty tests:[] to fail VerifyLamCorpus, got %v", err)
 	}
 }
+
+func TestPR2ReReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	checkMode := "vm"
+	if HasCCompiler() {
+		checkMode = "both"
+	}
+
+	// 1. Non-recursive methods sending their own selector to a destructured tuple element, helper result,
+	//    or disjoint polymorphic parameter (`Duo >> area`, `Duo >> first`, `A >> down: o` passed `B`).
+	cDuo, err := ast.ParseCorpus(`
+shape Tri { f32 b. f32 h }
+shape Duo { { Tri. Tri } pair }
+Tri >> area [ self b * self h * 0.5 ]
+Duo >> first [ | a b | { a. b } := self pair. a ]
+Duo >> area [ | a b | { a. b } := self pair. a area + b area ]
+Duo >> firstArea2 [ self first area * 2.0 ]
+shape A { f32 v }
+shape B { f32 v }
+A >> down: o [ o down: self ]
+B >> down: o [ o v + self v ]
+kernel k1: f32 x -> f32 [ (Duo pair: { Tri b: x h: 2.0. Tri b: 1.0 h: 2.0 }) area ]
+kernel k2: f32 x -> f32 [ (Duo pair: { Tri b: x h: 2.0. Tri b: 1.0 h: 2.0 }) firstArea2 ]
+kernel k3: f32 x -> f32 [ (A v: x) down: (B v: 1.0) ]
+`)
+	if err != nil {
+		t.Fatalf("Inline #1: unexpected false cycle error: %v", err)
+	}
+	if _, err := VerifyLamCorpus(cDuo, []LamProblem{
+		{ID: "k1:", Tests: []LamTestCase{{In: []any{3.0}, Out: 4.0}}},
+		{ID: "k2:", Tests: []LamTestCase{{In: []any{3.0}, Out: 6.0}}},
+		{ID: "k3:", Tests: []LamTestCase{{In: []any{3.0}, Out: 4.0}}},
+	}, true, checkMode); err != nil {
+		t.Fatalf("Inline #1 VerifyLamCorpus: %v", err)
+	}
+
+	// 2. Optional pull-array materialization on Metal preserves scratch budget for mandatory `scan:into:`
+	//    (`chainScan:` at N=2048), two 7000-word scans fit in 16000-word Metal budget, and cumulative overflow
+	//    reports running total while still writing `kernel.c` in `BuildBenchmarkBinariesFromShapes`.
+	cChainScan, err := ast.ParseCorpus(`
+Array >> twiceSelf [ self with: self collect: [ :a :b | a * 0.5 + b ] ]
+kernel chainScan: f32[N] xs -> f32[N] [
+    (xs twiceSelf twiceSelf twiceSelf twiceSelf twiceSelf twiceSelf twiceSelf) scan: 0.0 into: [ :a :x | a + x ]
+]
+kernel twoScans: f32[N] xs -> f32[N] [
+    | s1 s2 |
+    s1 := xs scan: 0.0 into: [ :a :x | a + x ].
+    s2 := xs scan: 0.0 into: [ :a :x | a + (x * 2.0) ].
+    s1 with: s2 collect: [ :a :b | a + b ]
+]
+kernel threeScans: f32[N] xs -> f32[N] [
+    | s1 s2 s3 |
+    s1 := xs scan: 0.0 into: [ :a :x | a + x ].
+    s2 := s1 scan: 0.0 into: [ :a :x | a + x ].
+    s3 := s2 scan: 0.0 into: [ :a :x | a + x ].
+    s3
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cChainScan): %v", err)
+	}
+	sh2048 := ArrayShape(2048, ScalarShape(KindFloat))
+	if _, err := CompileKernel(cChainScan, cChainScan.KernelMap()["chainScan:"], []Shape{sh2048}, sh2048, TargetMetal); err != nil {
+		t.Fatalf("Inline #2: expected chainScan: at N=2048 to compile on Metal, got %v", err)
+	}
+	sh7000 := ArrayShape(7000, ScalarShape(KindFloat))
+	if _, err := CompileKernel(cChainScan, cChainScan.KernelMap()["twoScans:"], []Shape{sh7000}, sh7000, TargetMetal); err != nil {
+		t.Fatalf("Inline #2: expected two 7000-word scans to compile on Metal, got %v", err)
+	}
+	if HasCCompiler() {
+		tmpDir := t.TempDir()
+		chainDir := filepath.Join(tmpDir, "chain_scan_bench")
+		if _, _, err := BuildBenchmarkBinariesFromShapes(cChainScan, cChainScan.KernelMap()["chainScan:"], []Shape{sh2048}, sh2048, chainDir); err != nil {
+			t.Fatalf("Inline #2 BuildBenchmarkBinariesFromShapes(chainScan: N=2048): %v", err)
+		}
+		if HasMetalDevice() {
+			outMtl, err := exec.Command(filepath.Join(chainDir, "bench_metal"), filepath.Join(chainDir, "input.bin"), filepath.Join(chainDir, "output_mtl.bin"), "2").CombinedOutput()
+			if err != nil {
+				t.Fatalf("Inline #2 bench_metal(chainScan: N=2048) failed: %v (%s)", err, string(outMtl))
+			}
+			in7k := floatArrayVal(t, 7000, func(i int) float32 { return 1.0 })
+			got7k, err := EvalCompiledMetalKernel(cChainScan, cChainScan.KernelMap()["twoScans:"], []Value{in7k}, sh7000)
+			if err != nil || got7k.Elems[6999].F32 != 21000.0 {
+				t.Fatalf("Inline #2 live Metal twoScans: N=7000 got (%v, err=%v), want last=21000", got7k.Elems[6999].F32, err)
+			}
+		}
+		// Cumulative overflow (3 * 7000 = 21000 > 16000) reports running total AND still writes `kernel.c`!
+		overDir := filepath.Join(tmpDir, "over_bench")
+		_, _, overErr := BuildBenchmarkBinariesFromShapes(cChainScan, cChainScan.KernelMap()["threeScans:"], []Shape{sh7000}, sh7000, overDir)
+		if overErr == nil || !strings.Contains(overErr.Error(), "pushes total scratch") {
+			t.Fatalf("Inline #2: expected cumulative scratch overflow message 'pushes total scratch', got %v", overErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(overDir, "kernel.c")); statErr != nil {
+			t.Fatalf("Inline #2: expected kernel.c to be written even when Metal scratch limit fails: %v", statErr)
+		}
+	}
+
+	// 3. `LoadCorpusFileForGrad` rejects a corpus with a broken unrelated hand-written kernel (rather than pruning it).
+	brokenPath := filepath.Join(t.TempDir(), "broken_sibling.lam")
+	if err := os.WriteFile(brokenPath, []byte(`module Main
+kernel good: f32 x -> f32 [ x * x ]
+kernel bad: f32 x -> f32 [ x unknownSelectorXYZ ]
+`), 0644); err != nil {
+		t.Fatalf("WriteFile(brokenPath): %v", err)
+	}
+	if _, err := ast.LoadCorpusFileForGrad(brokenPath, "kernel.good:", ""); err == nil || !strings.Contains(err.Error(), "unknownSelectorXYZ") {
+		t.Fatalf("expected LoadCorpusFileForGrad to report broken unrelated hand-written kernel error, got %v", err)
+	}
+}
