@@ -1,7 +1,10 @@
 package lam
 
 import (
+	"encoding/binary"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -723,5 +726,185 @@ kernel id32: f32 x -> f32 [ x ]
 	}
 	if len(results) != 1 || !results[0].IsG3 || results[0].G3Budget != "docs/budgets/test.md#g3" {
 		t.Fatalf("expected IsG3 result metadata, got %+v", results)
+	}
+}
+
+func TestPR3ReviewFixes(t *testing.T) {
+	// 1. Large-argument f64 sin/cos (|x| = 1e8, 1e9, 5e9) on c-emu and Metal match 64-bit C/VM well within 1e-10.
+	const srcLargeTrig = `
+module LargeTrig
+kernel trig64: f64 x -> { f64. f64 } [
+    { x sin. x cos }
+]
+`
+	cTrig := parseTestCorpus(t, srcLargeTrig)
+	var trigTests []LamTestCase
+	for _, xv := range []float64{1e8, -1e8, 1e9, 5e9, -5e9} {
+		trigTests = append(trigTests, LamTestCase{
+			In:  []any{xv},
+			Out: map[string]any{"pair": []any{math.Sin(xv), math.Cos(xv)}},
+		})
+	}
+	probsTrig := []LamProblem{{ID: "trig64:", Tests: trigTests}}
+	backendTrig := "vm"
+	if HasCCompiler() {
+		backendTrig = "c-emu"
+		if _, err := VerifyLamCorpus(cTrig, probsTrig, true, "both"); err != nil {
+			t.Fatalf("Finding #1 VerifyLamCorpus(both) large f64 trig failed: %v", err)
+		}
+	}
+	if _, err := VerifyLamCorpus(cTrig, probsTrig, true, backendTrig); err != nil {
+		t.Fatalf("Finding #1 VerifyLamCorpus(%s) large f64 trig failed: %v", backendTrig, err)
+	}
+	if HasMetalDevice() {
+		if _, err := VerifyLamCorpus(cTrig, probsTrig, true, "all"); err != nil {
+			t.Fatalf("Finding #1 VerifyLamCorpus(all) large f64 trig on Metal failed: %v", err)
+		}
+	}
+
+	// 2. Parameterized shape with composite slot dim `shape Mat[N] { f32[N*N] a. i32 n }` constructs and runs across backends.
+	const srcMat = `
+module MatComposite
+shape Mat[N] {
+    f32[N*N] a.
+    i32 n
+}
+kernel trace2x2: f32[4] flat -> f32 [
+    | m |
+    m := Mat a: flat n: 2.
+    ((m a) at: 0) + ((m a) at: 3)
+]
+`
+	cMat := parseTestCorpus(t, srcMat)
+	probsMat := []LamProblem{{
+		ID:    "trace2x2:",
+		Tests: []LamTestCase{{In: []any{[]any{1.5, 2.0, 3.0, 4.5}}, Out: 6.0}},
+	}}
+	backendMat := "vm"
+	if HasCCompiler() {
+		backendMat = "both"
+	}
+	if _, err := VerifyLamCorpus(cMat, probsMat, true, backendMat); err != nil {
+		t.Fatalf("Finding #2 composite dim Mat[N] construction failed: %v", err)
+	}
+
+	// 3. `BuildBenchmarkBinariesFromShapes` writes split binary64 words to `input.bin` matching `input_c.bin` for `f64` inputs.
+	if HasCCompiler() && HasMetalToolchain() {
+		const srcBench64 = `
+module Bench64
+kernel scale64: f64[N] xs factor: f64 k -> f64[N] [
+    xs collect: [ :x | x * k ]
+]
+`
+		cB64 := parseTestCorpus(t, srcBench64)
+		kdB64 := cB64.KernelMap()["scale64:factor:"]
+		inSh, outSh, err := SpecializeKernelDims(cB64, kdB64, "N=4")
+		if err != nil {
+			t.Fatalf("SpecializeKernelDims: %v", err)
+		}
+		outDir := t.TempDir()
+		if _, _, err := BuildBenchmarkBinariesFromShapes(cB64, kdB64, inSh, outSh, outDir); err != nil {
+			t.Fatalf("Finding #3 BuildBenchmarkBinariesFromShapes: %v", err)
+		}
+		rawM, err := os.ReadFile(filepath.Join(outDir, "input.bin"))
+		if err != nil {
+			t.Fatalf("read input.bin: %v", err)
+		}
+		rawC, err := os.ReadFile(filepath.Join(outDir, "input_c.bin"))
+		if err != nil {
+			t.Fatalf("read input_c.bin: %v", err)
+		}
+		if len(rawM) != 5*8 || len(rawC) != 5*8 {
+			t.Fatalf("Finding #3 expected 40 bytes in both input.bin (%d) and input_c.bin (%d)", len(rawM), len(rawC))
+		}
+		for i := 0; i < 5; i++ {
+			mBits := binary.LittleEndian.Uint64(rawM[i*8:])
+			cBits := binary.LittleEndian.Uint64(rawC[i*8:])
+			if mBits != cBits || math.Float64frombits(mBits) != float64(i+1)*0.125 {
+				t.Fatalf("Finding #3 leaf %d mismatch: input.bin=%g input_c.bin=%g",
+					i, math.Float64frombits(mBits), math.Float64frombits(cBits))
+			}
+		}
+	}
+
+	// 4. All-literal `ifTrue:ifFalse:`, `inject:into:`, and `scan:into:` results default to f32 consistently on VM and compilers.
+	for _, bodySrc := range []string{
+		"| a | a := (y > 0.0) ifTrue: [ 1.5 ] ifFalse: [ 2.5 ]. a * y",
+		"| a | a := (3 iota) inject: 0.0 into: [ :acc :e | acc + 1.0 ]. a * y",
+		"| s | s := (3 iota) scan: 0.0 into: [ :acc :e | acc + 1.0 ]. (s at: 0) * y",
+	} {
+		srcMix := "module MixFold\nkernel bad: f64 y -> f64 [ " + bodySrc + " ]\n"
+		cMix := parseTestCorpus(t, srcMix)
+		kdMix := cMix.KernelMap()["bad:"]
+		_, vmErr := NewVM(cMix).EvalKernel(kdMix, []Value{Float64Val(2.0)})
+		_, compErr := CompileKernel(cMix, kdMix, []Shape{ScalarShape(KindFloat64)}, ScalarShape(KindFloat64), TargetCEmu)
+		if vmErr == nil || compErr == nil {
+			t.Fatalf("Finding #4 expected both VM (%v) and compiler (%v) to reject implicit f32 * f64 for %q", vmErr, compErr, bodySrc)
+		}
+	}
+
+	// 5. Literal-only comparisons like `(0.1 + 0.2) = 0.3` evaluate in 64-bit precision identically across VM, C, c-emu, and Metal.
+	const srcLitCmp = `
+module LitCmp
+kernel cmpLit: bool flag -> { bool. bool } [
+    { (0.1 + 0.2) = 0.3. (flag select: (0.1 + 0.2) else: 0.3) = 0.3 }
+]
+`
+	cCmp := parseTestCorpus(t, srcLitCmp)
+	probsCmp := []LamProblem{{
+		ID: "cmpLit:",
+		Tests: []LamTestCase{
+			{In: []any{true}, Out: map[string]any{"pair": []any{false, false}}},
+			{In: []any{false}, Out: map[string]any{"pair": []any{false, true}}},
+		},
+	}}
+	backendCmp := "vm"
+	if HasCCompiler() {
+		backendCmp = "c-emu"
+		if _, err := VerifyLamCorpus(cCmp, probsCmp, true, "both"); err != nil {
+			t.Fatalf("Finding #5 VerifyLamCorpus(both) literal cmp failed: %v", err)
+		}
+	}
+	if _, err := VerifyLamCorpus(cCmp, probsCmp, true, backendCmp); err != nil {
+		t.Fatalf("Finding #5 VerifyLamCorpus(%s) literal cmp failed: %v", backendCmp, err)
+	}
+
+	// 6. Amplified 1-ULP Go `math` vs C `libm` transcendental differences (e.g. `((x sin) * 1000000.0) sin`) pass G2 `lam check -backend both`.
+	if HasCCompiler() {
+		const srcAmp = `
+module AmpTrig
+kernel ampSin: f64 x -> f64 [
+    ((x sin) * 1000000.0) sin
+]
+`
+		cAmp := parseTestCorpus(t, srcAmp)
+		xv := 0.7
+		probsAmp := []LamProblem{{
+			ID:    "ampSin:",
+			Tests: []LamTestCase{{In: []any{xv}, Out: math.Sin(math.Sin(xv) * 1000000.0)}},
+		}}
+		if _, err := VerifyLamCorpus(cAmp, probsAmp, true, "both"); err != nil {
+			t.Fatalf("Finding #6 amplified 1-ULP transcendental kernel failed VerifyLamCorpus(both): %v", err)
+		}
+	}
+
+	// 7. `BuildPipelineBinariesFromShapes` rejects multi-stage schedules mixing incompatible stage types (f32[N] vs f64[N]).
+	const srcPipeMix = `
+module PipeMix
+kernel step32: f32[N] u rate: f32 r -> f32[N] [ u collect: [ :x | x * r ] ]
+kernel step64: f64[N] u rate: f64 r -> f64[N] [ u collect: [ :x | x * r ] ]
+`
+	cPipe := parseTestCorpus(t, srcPipeMix)
+	inPipe, _, err := SpecializeKernelDims(cPipe, cPipe.KernelMap()["step32:rate:"], "N=4")
+	if err != nil {
+		t.Fatalf("SpecializeKernelDims(step32:rate:): %v", err)
+	}
+	stagesMix, err := ParsePipelineSchedule("step32:rate:=1,step64:rate:=1")
+	if err != nil {
+		t.Fatalf("ParsePipelineSchedule: %v", err)
+	}
+	_, err = BuildPipelineBinariesFromShapes(cPipe, stagesMix, inPipe, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "step64:rate:") {
+		t.Fatalf("Finding #7 expected BuildPipelineBinariesFromShapes to reject mismatched f64 stage, got %v", err)
 	}
 }

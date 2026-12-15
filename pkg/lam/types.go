@@ -241,32 +241,225 @@ func ShapeDeclHasPolyFloat(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl) 
 	return false
 }
 
-// ConstructNominalShape validates and resolves the concrete/polymorphic Shape for `ShapeName kw1: a1 ...` construction,
-// enforcing §1.2 uniform precision across all polymorphic `Float` slots of `sd`.
-func ConstructNominalShape(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl, argShapes []Shape) (Shape, error) {
-	if len(sd.DimParams) > 0 {
-		// Parameterized container shapes (or `lam grad` parameterized `[N]` shapes): infer dimension args from array arguments!
-		dimValues := map[string]string{}
-		for i, sl := range sd.Slots {
-			if sl.Type.Kind == ast.TypeArray && len(sl.Type.Dim.Atoms) == 1 && argShapes[i].Kind == KindArray {
-				dp := sl.Type.Dim.Atoms[0]
-				for _, formal := range sd.DimParams {
-					if formal == dp {
-						var val string
-						if argShapes[i].ArrayLen > 0 {
-							val = strconv.Itoa(argShapes[i].ArrayLen)
-						} else {
-							val = argShapes[i].DimSym
+func intPowPositive(base, exp int) int {
+	if base <= 0 || exp <= 0 {
+		return 0
+	}
+	res := 1
+	for i := 0; i < exp; i++ {
+		if base > math.MaxInt/res {
+			return 0
+		}
+		res *= base
+	}
+	return res
+}
+
+func solveSingleUnknownConcreteDim(atoms []string, arrLen int, known map[string]int, allowedUnknown func(string) bool) (sym string, val int, solved bool, err error) {
+	if arrLen <= 0 || len(atoms) == 0 {
+		return "", 0, false, nil
+	}
+	knownProd := 1
+	unk := ""
+	unkExp := 0
+	for _, atom := range atoms {
+		if n, convErr := strconv.Atoi(atom); convErr == nil {
+			if n <= 0 {
+				return "", 0, false, nil
+			}
+			knownProd *= n
+			continue
+		}
+		if v, bound := known[atom]; bound {
+			knownProd *= v
+			continue
+		}
+		if allowedUnknown != nil && !allowedUnknown(atom) {
+			return "", 0, false, nil
+		}
+		if unk == "" || unk == atom {
+			unk = atom
+			unkExp++
+		} else {
+			return "", 0, false, nil
+		}
+	}
+	if unk == "" || unkExp == 0 {
+		return "", 0, false, nil
+	}
+	if arrLen%knownProd != 0 {
+		return "", 0, false, fmt.Errorf("array length %d is not divisible by factor %d in dimension %s",
+			arrLen, knownProd, strings.Join(atoms, "*"))
+	}
+	target := arrLen / knownProd
+	root := target
+	if unkExp > 1 {
+		root = int(math.Round(math.Pow(float64(target), 1.0/float64(unkExp))))
+	}
+	if intPowPositive(root, unkExp) != target {
+		return "", 0, false, fmt.Errorf("array length %d does not satisfy dimension %s",
+			arrLen, strings.Join(atoms, "*"))
+	}
+	return unk, root, true, nil
+}
+
+func inferShapeDimBindings(sd ast.ShapeDecl, argShapes []Shape) (map[string]string, error) {
+	dimValues := map[string]string{}
+	formalSet := make(map[string]bool, len(sd.DimParams))
+	for _, dp := range sd.DimParams {
+		formalSet[dp] = true
+	}
+
+	type dimPair struct {
+		atoms []string
+		arg   Shape
+	}
+	var pairs []dimPair
+	var collectPairs func(t ast.TypeExpr, arg Shape)
+	collectPairs = func(t ast.TypeExpr, arg Shape) {
+		switch t.Kind {
+		case ast.TypeArray:
+			if arg.Kind == KindArray {
+				if !t.Dim.IsEmpty && len(t.Dim.Atoms) > 0 {
+					pairs = append(pairs, dimPair{atoms: t.Dim.Atoms, arg: arg})
+				}
+				if t.Elem != nil && arg.Elem != nil {
+					collectPairs(*t.Elem, *arg.Elem)
+				}
+			}
+		case ast.TypeTuple:
+			cur := arg
+			for i := 0; i < len(t.Tuple); i++ {
+				if i < len(t.Tuple)-1 {
+					if cur.Kind != KindPair {
+						return
+					}
+					collectPairs(t.Tuple[i], *cur.Left)
+					cur = *cur.Right
+				} else {
+					collectPairs(t.Tuple[i], cur)
+				}
+			}
+		}
+	}
+	for i, sl := range sd.Slots {
+		if i < len(argShapes) {
+			collectPairs(sl.Type, argShapes[i])
+		}
+	}
+
+	bindDim := func(dp, val string) error {
+		if prev, exists := dimValues[dp]; exists && prev != val {
+			return fmt.Errorf("shape %s dimension %s mismatch: %s vs %s", sd.Name, dp, prev, val)
+		}
+		dimValues[dp] = val
+		return nil
+	}
+
+	// Pass 1: single-atom formal bindings (`f32[N]`).
+	for _, p := range pairs {
+		if len(p.atoms) == 1 && formalSet[p.atoms[0]] {
+			val := p.arg.DimSym
+			if p.arg.ArrayLen > 0 {
+				val = strconv.Itoa(p.arg.ArrayLen)
+			}
+			if val != "" {
+				if err := bindDim(p.atoms[0], val); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	// Pass 2: iterative single-unknown composite product bindings (`f32[N*N]`, `f32[2*N*N]`, `f32[M*N]` once M bound).
+	for progress := true; progress; {
+		progress = false
+		knownConcrete := map[string]int{}
+		for k, vStr := range dimValues {
+			if n, err := strconv.Atoi(vStr); err == nil && n > 0 {
+				knownConcrete[k] = n
+			}
+		}
+		for _, p := range pairs {
+			if p.arg.ArrayLen > 0 {
+				sym, val, solved, err := solveSingleUnknownConcreteDim(p.atoms, p.arg.ArrayLen, knownConcrete, func(a string) bool {
+					return formalSet[a]
+				})
+				if err != nil {
+					return nil, fmt.Errorf("shape %s: %w", sd.Name, err)
+				}
+				if solved {
+					if err := bindDim(sym, strconv.Itoa(val)); err != nil {
+						return nil, err
+					}
+					progress = true
+				}
+			} else if p.arg.DimSym != "" {
+				// Symbolic matching (e.g. `N*N` against `M*M` during symbolic AD / verification):
+				remArg := strings.Split(p.arg.DimSym, "*")
+				unk := ""
+				unkExp := 0
+				okSym := true
+				for _, atom := range p.atoms {
+					sub, bound := dimValues[atom]
+					if !bound && !formalSet[atom] {
+						sub = atom
+						bound = true
+					}
+					if bound {
+						removed := false
+						for j, ra := range remArg {
+							if ra == sub {
+								remArg = append(remArg[:j], remArg[j+1:]...)
+								removed = true
+								break
+							}
 						}
-						if prev, exists := dimValues[dp]; exists && prev != val {
-							return Shape{}, fmt.Errorf("shape %s dimension %s mismatch: %s vs %s", sd.Name, dp, prev, val)
+						if !removed {
+							okSym = false
+							break
 						}
-						dimValues[dp] = val
+					} else if unk == "" || unk == atom {
+						unk = atom
+						unkExp++
+					} else {
+						okSym = false
+						break
+					}
+				}
+				if okSym && unk != "" && unkExp > 0 && len(remArg) == unkExp {
+					cand := remArg[0]
+					allSame := cand != ""
+					for _, ra := range remArg[1:] {
+						if ra != cand {
+							allSame = false
+							break
+						}
+					}
+					if allSame {
+						if err := bindDim(unk, cand); err != nil {
+							return nil, err
+						}
+						progress = true
 					}
 				}
 			}
 		}
-		var typeArgs []string
+	}
+	return dimValues, nil
+}
+
+// ConstructNominalShape validates and resolves the concrete/polymorphic Shape for `ShapeName kw1: a1 ...` construction,
+// enforcing §1.2 uniform precision across all polymorphic `Float` slots of `sd`.
+func ConstructNominalShape(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl, argShapes []Shape) (Shape, error) {
+	var dimValues map[string]string
+	var typeArgs []string
+	if len(sd.DimParams) > 0 {
+		var err error
+		dimValues, err = inferShapeDimBindings(sd, argShapes)
+		if err != nil {
+			return Shape{}, err
+		}
 		for _, dp := range sd.DimParams {
 			if v, ok := dimValues[dp]; ok {
 				typeArgs = append(typeArgs, v)
@@ -274,6 +467,10 @@ func ConstructNominalShape(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl, 
 				typeArgs = append(typeArgs, dp)
 			}
 		}
+	}
+
+	hasPoly := ShapeDeclHasPolyFloat(shapeMap, sd)
+	if !hasPoly {
 		slotNames := make([]string, len(sd.Slots))
 		slotShapes := make([]Shape, len(sd.Slots))
 		for i, sl := range sd.Slots {
@@ -293,34 +490,13 @@ func ConstructNominalShape(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl, 
 		return NominalShapeWithPrec(sd.Name, "", typeArgs, slotNames, slotShapes), nil
 	}
 
-	hasPoly := ShapeDeclHasPolyFloat(shapeMap, sd)
-	if !hasPoly {
-		slotNames := make([]string, len(sd.Slots))
-		slotShapes := make([]Shape, len(sd.Slots))
-		for i, sl := range sd.Slots {
-			anon := 0
-			expected, err := resolveTypeExprRec(shapeMap, sl.Type, nil, nil, KindFloat, &anon, true)
-			if err != nil {
-				return Shape{}, err
-			}
-			u, ok := UnifyShapes(argShapes[i], expected)
-			if !ok {
-				return Shape{}, fmt.Errorf("shape %s slot %q expects %s, got %s",
-					sd.Name, sl.Name, expected.String(), argShapes[i].String())
-			}
-			slotNames[i] = sl.Name
-			slotShapes[i] = u
-		}
-		return NominalShapeWithPrec(sd.Name, "", nil, slotNames, slotShapes), nil
-	}
-
 	// `sd` has polymorphic `Float` leaves: try matching against `KindFloatLit` (all poly), `KindFloat` (f32), and `KindFloat64` (f64)!
 	tryPrec := func(polyKind Kind, precTag string) (Shape, bool) {
 		slotNames := make([]string, len(sd.Slots))
 		slotShapes := make([]Shape, len(sd.Slots))
 		for i, sl := range sd.Slots {
 			anon := 0
-			expected, err := resolveTypeExprRec(shapeMap, sl.Type, nil, nil, polyKind, &anon, true)
+			expected, err := resolveTypeExprRec(shapeMap, sl.Type, nil, dimValues, polyKind, &anon, true)
 			if err != nil {
 				return Shape{}, false
 			}
@@ -339,7 +515,7 @@ func ConstructNominalShape(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl, 
 			slotNames[i] = sl.Name
 			slotShapes[i] = u
 		}
-		return NominalShapeWithPrec(sd.Name, precTag, nil, slotNames, slotShapes), true
+		return NominalShapeWithPrec(sd.Name, precTag, typeArgs, slotNames, slotShapes), true
 	}
 
 	if shPoly, ok := tryPrec(KindFloatLit, "poly"); ok {
@@ -926,6 +1102,129 @@ func SpecializeKernelDims(c *ast.Corpus, kd ast.KernelDecl, dimsFlag string) (in
 	return inShapes, outShape, nil
 }
 
+// ValidateKernelConcreteSignature verifies that concrete `inShapes` and `outShape` satisfy `kd`'s declared parameter and return types.
+func ValidateKernelConcreteSignature(c *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, outShape Shape) error {
+	if len(inShapes) != len(kd.Params) {
+		return fmt.Errorf("kernel %s expects %d parameters, got %d", kd.Selector, len(kd.Params), len(inShapes))
+	}
+	var shapeMap map[string]ast.ShapeDecl
+	if c != nil {
+		shapeMap = c.ShapeMap()
+	}
+	dims := map[string]int{}
+	anonBind := 0
+
+	var bindFromShape func(t ast.TypeExpr, sh Shape) error
+	bindFromShape = func(t ast.TypeExpr, sh Shape) error {
+		switch t.Kind {
+		case ast.TypeArray:
+			// Also normalize `ShapeName[N]` written as `TypeArray` over 1-param `ShapeName`:
+			if t.Elem != nil && t.Elem.Kind == ast.TypeNamed && len(t.Elem.TypeArgs) == 0 {
+				if sd, ok := shapeMap[t.Elem.Name]; ok && len(sd.DimParams) == 1 {
+					return bindFromShape(ast.TypeExpr{
+						Kind:     ast.TypeNamed,
+						Name:     t.Elem.Name,
+						TypeArgs: []ast.DimSpec{t.Dim},
+						Prec:     t.Elem.Prec,
+					}, sh)
+				}
+			}
+			if sh.Kind != KindArray {
+				return nil
+			}
+			if t.Dim.IsEmpty {
+				k := fmt.Sprintf("_anon_%d", anonBind)
+				anonBind++
+				dims[k] = sh.ArrayLen
+			} else if len(t.Dim.Atoms) == 1 && sh.ArrayLen > 0 {
+				atom := t.Dim.Atoms[0]
+				if _, convErr := strconv.Atoi(atom); convErr != nil {
+					if prev, exists := dims[atom]; exists && prev != sh.ArrayLen {
+						return fmt.Errorf("dimension %s mismatch: saw %d and %d", atom, prev, sh.ArrayLen)
+					}
+					dims[atom] = sh.ArrayLen
+				}
+			} else if len(t.Dim.Atoms) > 1 && sh.ArrayLen > 0 {
+				sym, val, solved, sErr := solveSingleUnknownConcreteDim(t.Dim.Atoms, sh.ArrayLen, dims, nil)
+				if sErr != nil {
+					return sErr
+				}
+				if solved {
+					if prev, exists := dims[sym]; exists && prev != val {
+						return fmt.Errorf("dimension %s mismatch: saw %d and %d", sym, prev, val)
+					}
+					dims[sym] = val
+				}
+			}
+			if t.Elem != nil && sh.Elem != nil {
+				return bindFromShape(*t.Elem, *sh.Elem)
+			}
+		case ast.TypeNamed:
+			if sh.Kind == KindShape && sh.ShapeName == t.Name && len(t.TypeArgs) == len(sh.TypeArgs) {
+				for i, ta := range t.TypeArgs {
+					if n, convErr := strconv.Atoi(sh.TypeArgs[i]); convErr == nil && n > 0 {
+						sym, val, solved, sErr := solveSingleUnknownConcreteDim(ta.Atoms, n, dims, nil)
+						if sErr != nil {
+							return sErr
+						}
+						if solved {
+							if prev, exists := dims[sym]; exists && prev != val {
+								return fmt.Errorf("dimension %s mismatch: saw %d and %d", sym, prev, val)
+							}
+							dims[sym] = val
+						}
+					}
+				}
+			}
+		case ast.TypeTuple:
+			cur := sh
+			for i := 0; i < len(t.Tuple); i++ {
+				if i < len(t.Tuple)-1 {
+					if cur.Kind != KindPair {
+						return nil
+					}
+					if err := bindFromShape(t.Tuple[i], *cur.Left); err != nil {
+						return err
+					}
+					cur = *cur.Right
+				} else {
+					if err := bindFromShape(t.Tuple[i], cur); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	for i, p := range kd.Params {
+		if err := bindFromShape(p.Type, inShapes[i]); err != nil {
+			return fmt.Errorf("kernel %s parameter %q: %w", kd.Selector, p.Name, err)
+		}
+	}
+
+	anonResolve := 0
+	for i, p := range kd.Params {
+		wantIn, err := ResolveTypeExpr(c, p.Type, dims, &anonResolve, false)
+		if err != nil {
+			return fmt.Errorf("kernel %s parameter %q: %w", kd.Selector, p.Name, err)
+		}
+		if !wantIn.Equal(inShapes[i]) {
+			return fmt.Errorf("kernel %s parameter %q declared type %s does not match %s",
+				kd.Selector, p.Name, wantIn.String(), inShapes[i].String())
+		}
+	}
+	wantOut, err := ResolveTypeExpr(c, kd.ReturnType, dims, &anonResolve, false)
+	if err != nil {
+		return fmt.Errorf("kernel %s return type: %w", kd.Selector, err)
+	}
+	if !wantOut.Equal(outShape) {
+		return fmt.Errorf("kernel %s declared return type %s does not match %s",
+			kd.Selector, wantOut.String(), outShape.String())
+	}
+	return nil
+}
+
 func bindKernelDimsFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any) (map[string]int, error) {
 	if len(rawIns) != len(kd.Params) {
 		return nil, fmt.Errorf("kernel %s expects %d inputs, fixture has %d",
@@ -1055,6 +1354,17 @@ func bindKernelDimsFromJSON(c *ast.Corpus, kd ast.KernelDecl, rawIns []any) (map
 				}
 				if err := bindDimFromLen(atoms, len(arr)); err != nil {
 					return err
+				}
+			} else if len(t.Dim.Atoms) > 1 {
+				sym, val, solved, sErr := solveSingleUnknownConcreteDim(t.Dim.Atoms, len(arr), dims, nil)
+				if sErr != nil {
+					return sErr
+				}
+				if solved {
+					if prev, exists := dims[sym]; exists && prev != val {
+						return fmt.Errorf("dimension %s mismatch: saw %d and %d", sym, prev, val)
+					}
+					dims[sym] = val
 				}
 			}
 			if t.Elem != nil {

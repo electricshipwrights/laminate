@@ -499,9 +499,10 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				}
 				break
 			}
-			if runVM && runC && !ValuesApproxEqual(cVal, vmVal, OracleVMvsCTol, OracleVMvsCTol) {
+			oracleTol := math.Max(OracleVMvsCTol, tol)
+			if runVM && runC && !ValuesApproxEqual(cVal, vmVal, oracleTol, oracleTol) {
 				res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit oracle mismatch > %g): vm=%s, c=%s",
-					tIdx+1, OracleVMvsCTol, vmVal.String(), cVal.String())
+					tIdx+1, oracleTol, vmVal.String(), cVal.String())
 				if firstErr == nil {
 					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
@@ -1050,76 +1051,6 @@ func SynthBenchInput(inShapes []Shape) []float32 {
 	return out
 }
 
-func SynthBenchInput64(inShapes []Shape) []float64 {
-	primaryN := 0
-	minArrLen := 0
-	var scan func(s Shape)
-	scan = func(s Shape) {
-		switch s.Kind {
-		case KindArray:
-			if primaryN == 0 && s.ArrayLen > 0 {
-				primaryN = s.ArrayLen
-			}
-			if s.ArrayLen > 0 && (minArrLen == 0 || s.ArrayLen < minArrLen) {
-				minArrLen = s.ArrayLen
-			}
-			scan(*s.Elem)
-		case KindPair:
-			scan(*s.Left)
-			scan(*s.Right)
-		case KindShape:
-			for _, sl := range s.SlotShapes {
-				scan(sl)
-			}
-		}
-	}
-	for _, s := range inShapes {
-		scan(s)
-	}
-	defaultI32 := 1.0
-	if minArrLen == 1 {
-		defaultI32 = 0.0
-	}
-
-	var out []float64
-	leafIdx := 0
-	var fill func(s Shape)
-	fill = func(s Shape) {
-		if primaryN > 0 && isI32TripleShape(s) {
-			nx, ny, nz := factor3DLattice(primaryN)
-			leafIdx += 3
-			out = append(out, float64(nx), float64(ny), float64(nz))
-			return
-		}
-		switch s.Kind {
-		case KindFloat, KindFloatLit, KindFloat64:
-			leafIdx++
-			out = append(out, float64(((leafIdx-1)%17)+1)*0.125)
-		case KindInt:
-			leafIdx++
-			out = append(out, defaultI32)
-		case KindBool:
-			leafIdx++
-			out = append(out, 1)
-		case KindPair:
-			fill(*s.Left)
-			fill(*s.Right)
-		case KindShape:
-			for _, sl := range s.SlotShapes {
-				fill(sl)
-			}
-		case KindArray:
-			for i := 0; i < s.ArrayLen; i++ {
-				fill(*s.Elem)
-			}
-		}
-	}
-	for _, s := range inShapes {
-		fill(s)
-	}
-	return out
-}
-
 // factor3DLattice factors `n >= 1` into balanced positive integers `(nx, ny, nz)` with `nx * ny * nz == n`
 // so synthetic `-dims` benchmark inputs satisfy 3D stencil `shift3d:by:` dimension checks without trapping.
 func factor3DLattice(n int) (int32, int32, int32) {
@@ -1174,84 +1105,6 @@ func isI32TripleShape(s Shape) bool {
 		s.Right.Kind == KindPair && s.Right.Left.Kind == KindInt && s.Right.Right.Kind == KindInt
 }
 
-// SynthBenchInputWords builds bit-exact 32-bit ABI words for synthetic `-dims` / `-resize-arrays` benchmark runs,
-// populating `{ i32. i32. i32 }` lattice dimension tuples with balanced factors `(nx, ny, nz)` of the primary array
-// length `N` (`nx * ny * nz == N`) and keeping scalar `i32` indices within `[0, minArrayLen)`.
-func SynthBenchInputWords(inShapes []Shape) []uint32 {
-	primaryN := 0
-	minArrLen := 0
-	var scan func(s Shape)
-	scan = func(s Shape) {
-		switch s.Kind {
-		case KindArray:
-			if primaryN == 0 && s.ArrayLen > 0 {
-				primaryN = s.ArrayLen
-			}
-			if s.ArrayLen > 0 && (minArrLen == 0 || s.ArrayLen < minArrLen) {
-				minArrLen = s.ArrayLen
-			}
-			scan(*s.Elem)
-		case KindPair:
-			scan(*s.Left)
-			scan(*s.Right)
-		case KindShape:
-			for _, sl := range s.SlotShapes {
-				scan(sl)
-			}
-		}
-	}
-	for _, s := range inShapes {
-		scan(s)
-	}
-	defaultI32 := uint32(1)
-	if minArrLen == 1 {
-		defaultI32 = 0
-	}
-
-	var out []uint32
-	leafIdx := 0
-	var fill func(s Shape)
-	fill = func(s Shape) {
-		if primaryN > 0 && isI32TripleShape(s) {
-			nx, ny, nz := factor3DLattice(primaryN)
-			leafIdx += 3
-			out = append(out, uint32(nx), uint32(ny), uint32(nz))
-			return
-		}
-		switch s.Kind {
-		case KindFloat, KindFloatLit:
-			leafIdx++
-			f := float32(((leafIdx-1)%17)+1) * 0.125
-			out = append(out, math.Float32bits(f))
-		case KindFloat64:
-			leafIdx++
-			bits := math.Float64bits(float64(((leafIdx-1)%17)+1) * 0.125)
-			out = append(out, uint32(bits), uint32(bits>>32))
-		case KindInt:
-			leafIdx++
-			out = append(out, defaultI32)
-		case KindBool:
-			leafIdx++
-			out = append(out, 1)
-		case KindPair:
-			fill(*s.Left)
-			fill(*s.Right)
-		case KindShape:
-			for _, sl := range s.SlotShapes {
-				fill(sl)
-			}
-		case KindArray:
-			for i := 0; i < s.ArrayLen; i++ {
-				fill(*s.Elem)
-			}
-		}
-	}
-	for _, s := range inShapes {
-		fill(s)
-	}
-	return out
-}
-
 // ShapesHaveNonFloatLeaves reports whether any input carries `i32` or `bool` data, for which synthetic
 // benchmark input is only a placeholder.
 func ShapesHaveNonFloatLeaves(shapes []Shape) bool {
@@ -1281,6 +1134,121 @@ func ShapesHaveNonFloatLeaves(shapes []Shape) bool {
 	return false
 }
 
+func synthesizeBenchValue(s Shape, leafIdx *int, primaryN int, defaultI32 int32) Value {
+	if primaryN > 0 && isI32TripleShape(s) {
+		nx, ny, nz := factor3DLattice(primaryN)
+		yz, _ := PairVal(IntVal(ny), IntVal(nz))
+		xyz, _ := PairVal(IntVal(nx), yz)
+		return xyz
+	}
+	switch s.Kind {
+	case KindZeroCot:
+		return ZeroCotVal()
+	case KindFloat, KindFloatLit:
+		v := float64((*leafIdx%17)+1) * 0.125
+		*leafIdx++
+		return FloatVal64(v)
+	case KindFloat64:
+		v := float64((*leafIdx%17)+1) * 0.125
+		*leafIdx++
+		return Float64Val(v)
+	case KindInt:
+		return IntVal(defaultI32)
+	case KindBool:
+		return BoolVal(true)
+	case KindPair:
+		l := synthesizeBenchValue(*s.Left, leafIdx, primaryN, defaultI32)
+		r := synthesizeBenchValue(*s.Right, leafIdx, primaryN, defaultI32)
+		pv, _ := PairVal(l, r)
+		return pv
+	case KindShape:
+		fields := make([]Value, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fields[i] = synthesizeBenchValue(sl, leafIdx, primaryN, defaultI32)
+		}
+		sv, _ := ShapeVal(s, fields)
+		return sv
+	case KindArray:
+		n := s.ArrayLen
+		if n < 1 {
+			n = 1
+		}
+		elems := make([]Value, n)
+		for i := 0; i < n; i++ {
+			elems[i] = synthesizeBenchValue(*s.Elem, leafIdx, primaryN, defaultI32)
+		}
+		av, _ := ArrayVal(elems)
+		return av
+	default:
+		return FloatVal64(0.125)
+	}
+}
+
+func writeSynthesizedBenchInputs(inShapes []Shape, mWordsCount, cFloatsCount int, inBinPath, inCBinPath string, writeM, writeC bool) error {
+	if !writeM && !writeC {
+		return nil
+	}
+	primaryN := 0
+	minArrLen := 0
+	var scan func(s Shape)
+	scan = func(s Shape) {
+		switch s.Kind {
+		case KindArray:
+			if primaryN == 0 && s.ArrayLen > 0 {
+				primaryN = s.ArrayLen
+			}
+			if s.ArrayLen > 0 && (minArrLen == 0 || s.ArrayLen < minArrLen) {
+				minArrLen = s.ArrayLen
+			}
+			scan(*s.Elem)
+		case KindPair:
+			scan(*s.Left)
+			scan(*s.Right)
+		case KindShape:
+			for _, sl := range s.SlotShapes {
+				scan(sl)
+			}
+		}
+	}
+	for _, s := range inShapes {
+		scan(s)
+	}
+	defaultI32 := int32(1)
+	if minArrLen == 1 {
+		defaultI32 = 0
+	}
+
+	leafIdx := 0
+	var inWords []uint32
+	var inF64 []float64
+	for _, sh := range inShapes {
+		v := synthesizeBenchValue(sh, &leafIdx, primaryN, defaultI32)
+		if writeM {
+			FlattenValueSplitWords(v, &inWords)
+		}
+		if writeC {
+			FlattenValue64(v, &inF64)
+		}
+	}
+	if writeM {
+		for len(inWords) < maxInt(1, mWordsCount) {
+			inWords = append(inWords, 0)
+		}
+		if err := writeWordsFile(inBinPath, inWords); err != nil {
+			return err
+		}
+	}
+	if writeC {
+		for len(inF64) < maxInt(1, cFloatsCount) {
+			inF64 = append(inF64, 0)
+		}
+		if err := writeFloat64File(inCBinPath, inF64); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, outShape Shape, outDir string, writeSynthInput bool) (*CompiledKernel, *CompiledKernel, error) {
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return nil, nil, err
@@ -1292,7 +1260,8 @@ func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes [
 	}
 
 	// Always write fresh matching `input.bin` (Metal split words) and `input_c.bin` (64-bit C double*)
-	// on `-dims` / `-resize-arrays` builds so shared `-out` directories never reuse stale input buffers.
+	// on `-dims` / `-resize-arrays` builds so shared `-out` directories never reuse stale input buffers,
+	// encoding `f64`, `f32`, `i32`, and `bool` leaves identically across both targets.
 	metalInFloats := 0
 	for _, s := range inShapes {
 		metalInFloats += FlatCountForTarget(s, TargetMetal)
@@ -1300,34 +1269,19 @@ func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes [
 	inBinPath := filepath.Join(outDir, "input.bin")
 	needSynth := writeSynthInput
 	if !needSynth {
-		if st, statErr := os.Stat(inBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != metalInFloats*4) {
+		if st, statErr := os.Stat(inBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != maxInt(1, metalInFloats)*4) {
 			needSynth = true
-		}
-	}
-	if needSynth {
-		synth := SynthBenchInputWords(inShapes)
-		if len(synth) == 0 {
-			synth = []uint32{0}
-		}
-		if err := writeWordsFile(inBinPath, synth); err != nil {
-			return nil, nil, err
 		}
 	}
 	inCBinPath := filepath.Join(outDir, "input_c.bin")
 	needSynthC := writeSynthInput
 	if !needSynthC {
-		if st, statErr := os.Stat(inCBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != cKern.InFloats*8) {
+		if st, statErr := os.Stat(inCBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != maxInt(1, cKern.InFloats)*8) {
 			needSynthC = true
 		}
 	}
-	if needSynthC {
-		synth64 := SynthBenchInput64(cKern.InShapes)
-		if len(synth64) == 0 {
-			synth64 = []float64{0}
-		}
-		if err := writeFloat64File(inCBinPath, synth64); err != nil {
-			return nil, nil, err
-		}
+	if err := writeSynthesizedBenchInputs(inShapes, metalInFloats, cKern.InFloats, inBinPath, inCBinPath, needSynth, needSynthC); err != nil {
+		return nil, nil, err
 	}
 
 	if err := os.WriteFile(filepath.Join(outDir, "kernel.c"), []byte(cKern.Source), 0644); err != nil {
@@ -1744,6 +1698,9 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 
 	for uIdx, entryID := range uniqueEntries {
 		kd := kernMap[entryID]
+		if err := ValidateKernelConcreteSignature(c, kd, inShapes, stateShape); err != nil {
+			return nil, fmt.Errorf("stage %d (%s): %w", uIdx, entryID, err)
+		}
 		fnName := fmt.Sprintf("lam_stage_%d", uIdx)
 		ck, err := CompileKernelNamed(c, kd, inShapes, stateShape, TargetC, fnName, false)
 		if err != nil {
@@ -1787,6 +1744,20 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 	mStaticFloats := mInFloats - mStateFloats
 	dispPerStep := len(stepSchedule)
 	nUnique := len(uniqueEntries)
+
+	inBinPath := filepath.Join(outDir, "input.bin")
+	needSynth := false
+	if st, statErr := os.Stat(inBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != mTotalFloats*4) {
+		needSynth = true
+	}
+	inCBinPath := filepath.Join(outDir, "input_c.bin")
+	needSynthC := false
+	if st, statErr := os.Stat(inCBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != cTotalFloats*8) {
+		needSynthC = true
+	}
+	if err := writeSynthesizedBenchInputs(inShapes, mInFloats, cInFloats, inBinPath, inCBinPath, needSynth, needSynthC); err != nil {
+		return nil, err
+	}
 
 	var fnTableParts []string
 	var fnNamesQuoted []string

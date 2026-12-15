@@ -251,6 +251,55 @@ LAM_INLINE df64 df64_sqrt_nonneg(df64 a) {
     return df64_add_f32(y, dy2);
 }
 
+typedef struct {
+    float h;
+    float m;
+    float l;
+} df64_tf3;
+
+LAM_INLINE df64_tf3 df64_tf3_renorm(float a0, float a1, float a2) {
+    df64 s1 = df64_two_sum(a1, a2);
+    df64 s0 = df64_two_sum(a0, s1.hi);
+    df64 s2 = df64_two_sum(s0.lo, s1.lo);
+    df64_tf3 out;
+    out.h = s0.hi;
+    out.m = s2.hi;
+    out.l = s2.lo;
+    return out;
+}
+
+LAM_INLINE df64_tf3 df64_tf3_add_f32(df64_tf3 t, float x) {
+    df64 s0 = df64_two_sum(t.h, x);
+    df64 s1 = df64_two_sum(t.m, s0.lo);
+    return df64_tf3_renorm(s0.hi, s1.hi, t.l + s1.lo);
+}
+
+LAM_INLINE df64_tf3 df64_tf3_sub_pio2(df64_tf3 t, float kf, float p0, float p1, float p2, float p3, float p4) {
+    df64 q0 = df64_two_prod(kf, p0);
+    df64 q1 = df64_two_prod(kf, p1);
+    df64 q2 = df64_two_prod(kf, p2);
+    df64 q3 = df64_two_prod(kf, p3);
+    t = df64_tf3_add_f32(t, -q0.hi);
+    t = df64_tf3_add_f32(t, -q0.lo);
+    t = df64_tf3_add_f32(t, -q1.hi);
+    t = df64_tf3_add_f32(t, -q1.lo);
+    t = df64_tf3_add_f32(t, -q2.hi);
+    t = df64_tf3_add_f32(t, -q2.lo);
+    t = df64_tf3_add_f32(t, -q3.hi);
+    t = df64_tf3_add_f32(t, -q3.lo);
+    t = df64_tf3_add_f32(t, -kf * p4);
+    return t;
+}
+
+LAM_INLINE int lam_f32_int_mod4(float kf) {
+    float ak = kf < 0.0f ? -kf : kf;
+    if (ak >= 33554432.0f) {
+        return 0; // |kf| >= 2^25 => ULP(kf) >= 4 => exact integer multiple of 4
+    }
+    int m = ((int)kf) % 4;
+    return m < 0 ? m + 4 : m;
+}
+
 LAM_INLINE df64_pair df64_sincos_eval(df64 x) {
     df64_pair res;
     if (!lam_isfinite32(x.hi)) {
@@ -259,25 +308,33 @@ LAM_INLINE df64_pair df64_sincos_eval(df64 x) {
         res.c = df64_make(nanv, 0.0f);
         return res;
     }
-    // 96-bit 4-limb expansions of 2/pi and pi/2:
+    // 122-bit 5-limb expansion of pi/2 and 48-bit 2-limb expansion of 2/pi:
     const float INV_PIO2_HI = lam_u32_to_f32(0x3f22f983u); //  6.366197467e-01f
     const float INV_PIO2_LO = lam_u32_to_f32(0x32dc9c88u); //  2.568255297e-08f
     const float PIO2_0      = lam_u32_to_f32(0x3fc90fdbu); //  1.570796371e+00f
     const float PIO2_1      = lam_u32_to_f32(0xb33bbd2eu); // -4.371138829e-08f
     const float PIO2_2      = lam_u32_to_f32(0xa6f72cedu); // -1.715124510e-15f
     const float PIO2_3      = lam_u32_to_f32(0x194c5170u); //  1.056299898e-23f
+    const float PIO2_4      = lam_u32_to_f32(0x0bdc1cd1u); //  8.478427566e-32f
 
-    df64 q = df64_mul(x, df64_make(INV_PIO2_HI, INV_PIO2_LO));
-    float kf = lam_rint32(q.hi + q.lo);
+    df64_tf3 t;
+    t.h = x.hi;
+    t.m = x.lo;
+    t.l = 0.0f;
+    int quad = 0;
 
-    // Exact multi-limb FMA Cody-Waite subtraction r = x - kf * (pi / 2):
-    df64 p0 = df64_two_prod(kf, PIO2_0);
-    df64 p1 = df64_two_prod(kf, PIO2_1);
-    df64 p2 = df64_two_prod(kf, PIO2_2);
-    df64 r = df64_sub(x, p0);
-    r = df64_sub(r, p1);
-    r = df64_sub(r, p2);
-    r = df64_add_f32(r, -kf * PIO2_3);
+    // Iterative 72-bit multi-peel Cody-Waite reduction handles arbitrarily large |x| (1e8, 5e9, 1e12+)
+    // with zero int32 overflow and zero extra cost on small angles |x| <= 1024:
+    for (int peel = 0; peel < 6 && (t.h > 1024.0f || t.h < -1024.0f); peel++) {
+        float k_peel = lam_rint32(t.h * INV_PIO2_HI);
+        quad = (quad + lam_f32_int_mod4(k_peel)) & 3;
+        t = df64_tf3_sub_pio2(t, k_peel, PIO2_0, PIO2_1, PIO2_2, PIO2_3, PIO2_4);
+    }
+
+    float kf = lam_rint32((t.h * INV_PIO2_HI) + ((t.h * INV_PIO2_LO) + (t.m * INV_PIO2_HI)));
+    quad = (quad + lam_f32_int_mod4(kf)) & 3;
+    t = df64_tf3_sub_pio2(t, kf, PIO2_0, PIO2_1, PIO2_2, PIO2_3, PIO2_4);
+    df64 r = df64_two_sum(t.h, t.m + t.l);
 
     df64 r2 = df64_mul(r, r);
     float r2f = r2.hi;
@@ -313,7 +370,6 @@ LAM_INLINE df64_pair df64_sincos_eval(df64 x) {
     cp = df64_mul(cp, r2);
     df64 cr = df64_add_f32(cp, 1.0f);
 
-    int quad = ((int)kf) & 3;
     if (quad == 0) {
         res.s = sr;
         res.c = cr;
