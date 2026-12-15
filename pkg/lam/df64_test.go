@@ -1297,3 +1297,85 @@ kernel id: f64 x -> f64 [ x ]
 		}
 	}
 }
+
+func TestPR3ReReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+
+	// 1. Out-of-domain `sin`/`cos` inside literal comparisons must NOT fold silently on compiled backends:
+	//    VM, C, and `c-emu` trap, while Metal uses its documented `0.0` fallback (`0.0 < 0.0` -> false -> `x + 1.0`).
+	const srcCmpLit = `
+module CmpLit
+kernel cmpSin: f64 x -> f64 [ ((1e10 sin) < 0.0) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ]
+kernel cmpCos: f64 x -> f64 [ ((1e10 cos) > 0.5) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ]
+`
+	cCmp := parseTestCorpus(t, srcCmpLit)
+	for _, sel := range []string{"cmpSin:", "cmpCos:"} {
+		kd := cCmp.KernelMap()[sel]
+		if _, err := NewVM(cCmp).EvalKernel(kd, []Value{Float64Val(3.0)}); err == nil {
+			t.Fatalf("%s: expected VM trap on out-of-domain literal trig comparison", sel)
+		}
+		if HasCCompiler() {
+			if _, err := EvalCompiledCKernel(cCmp, kd, []Value{Float64Val(3.0)}, ScalarShape(KindFloat64)); err == nil {
+				t.Fatalf("%s: expected TargetC trap on out-of-domain literal trig comparison", sel)
+			}
+			if _, err := EvalCompiledCEmuKernel(cCmp, kd, []Value{Float64Val(3.0)}, ScalarShape(KindFloat64)); err == nil {
+				t.Fatalf("%s: expected TargetCEmu trap on out-of-domain literal trig comparison", sel)
+			}
+		}
+		if HasMetalDevice() {
+			gotMtl, err := EvalCompiledMetalKernel(cCmp, kd, []Value{Float64Val(3.0)}, ScalarShape(KindFloat64))
+			if err != nil || gotMtl.AsF64() != 4.0 {
+				t.Fatalf("%s: expected Metal fallback 0.0 -> false branch 4.0, got (%v, err=%v)", sel, gotMtl.AsF64(), err)
+			}
+		}
+	}
+
+	// 2. Subnormal `exp` 0-ULP bit-identical parity between Go VM and `TargetC` (`x = -709.94359460922635` + 4096 subnormal sweep).
+	if HasCCompiler() {
+		const srcSubExp = `
+module SubExp
+kernel e64: f64 x -> f64 [ x exp ]
+kernel e64Sweep: f64[N] xs -> f64[N] [ xs collect: [ :x | x exp ] ]
+`
+		cExp := parseTestCorpus(t, srcSubExp)
+		kdE := cExp.KernelMap()["e64:"]
+		xProbe := -709.94359460922635
+		vmProbe, err := NewVM(cExp).EvalKernel(kdE, []Value{Float64Val(xProbe)})
+		if err != nil {
+			t.Fatalf("VM e64(%v): %v", xProbe, err)
+		}
+		cProbe, err := EvalCompiledCKernel(cExp, kdE, []Value{Float64Val(xProbe)}, ScalarShape(KindFloat64))
+		if err != nil {
+			t.Fatalf("TargetC e64(%v): %v", xProbe, err)
+		}
+		if math.Float64bits(vmProbe.AsF64()) != math.Float64bits(cProbe.AsF64()) {
+			t.Fatalf("subnormal e64(%v) VM vs TargetC bit mismatch: vm=%.17g (0x%016x) vs c=%.17g (0x%016x)",
+				xProbe, vmProbe.AsF64(), math.Float64bits(vmProbe.AsF64()), cProbe.AsF64(), math.Float64bits(cProbe.AsF64()))
+		}
+
+		const nSweep = 4096
+		elems := make([]Value, nSweep)
+		for i := 0; i < nSweep; i++ {
+			// Sweep across subnormal domain [-745.2, -708.0] where k in [-1075, -1021]:
+			elems[i] = Float64Val(-745.2 + (float64(i)/float64(nSweep-1))*37.2)
+		}
+		inArr, _ := ArrayVal(elems)
+		kdSweep := cExp.KernelMap()["e64Sweep:"]
+		vmSweep, err := NewVM(cExp).EvalKernel(kdSweep, []Value{inArr})
+		if err != nil {
+			t.Fatalf("VM e64Sweep: %v", err)
+		}
+		cSweep, err := EvalCompiledCKernel(cExp, kdSweep, []Value{inArr}, ArrayShape(nSweep, ScalarShape(KindFloat64)))
+		if err != nil {
+			t.Fatalf("TargetC e64Sweep: %v", err)
+		}
+		for i := 0; i < nSweep; i++ {
+			vb := math.Float64bits(vmSweep.Elems[i].AsF64())
+			cb := math.Float64bits(cSweep.Elems[i].AsF64())
+			if vb != cb {
+				t.Fatalf("subnormal e64Sweep[%d] (x=%.17g) VM vs TargetC bit mismatch: vm=%.17g (0x%016x) vs c=%.17g (0x%016x)",
+					i, elems[i].AsF64(), vmSweep.Elems[i].AsF64(), vb, cSweep.Elems[i].AsF64(), cb)
+			}
+		}
+	}
+}

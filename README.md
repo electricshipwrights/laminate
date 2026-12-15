@@ -46,7 +46,7 @@
 | Integer `/` or `%` by `0` | Runtime error / trap | Returns `0` (`euclid_div` / `euclid_mod`) |
 | Float `/` by `0.0` | Runtime error / trap | IEEE-754 float division (`±Inf` / `NaN`) |
 | `x sqrt` for negative `x` | Clamps `[-1e-6, 0]` to `0.0`; traps for `x < -1e-6` | Clamps all `x < 0` to `0.0` (`sqrt(max(0.0f, x))`) |
-| `x sin` / `x cos` outside `[-2^33, 2^33]` | Runtime error / trap (`|x| <= 8.59e9` rad supported domain) | Returns `0.0` outside `[-2^33, 2^33]` |
+| `x sin` / `x cos` outside `[-2^33, 2^33]` or `NaN`/`±Inf` | Runtime error / trap (`|x| <= 8.59e9` rad supported domain) | Returns `0.0` outside `[-2^33, 2^33]` or for `NaN`/`±Inf` (near `±2^33`, `df64` input quantization yields up to `~8e-6` error on `c-emu`/Metal) |
 | `arr at: idx` out of bounds | Runtime error / trap | Clamps index to `[0, len - 1]` (`lam_clamp_at`) |
 
 - **CPU L1 hoisting vs. GPU zero-spill streaming:** When lowering captured intermediate arrays, `TargetC` materializes shared lookup tables once in CPU L1 cache outside outer loops, whereas `TargetMetal` keeps arrays `> 64` floats lazy so GPU threads stream reductions directly in registers with **0 bytes of per-thread DRAM spill**.

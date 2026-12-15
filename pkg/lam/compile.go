@@ -2200,10 +2200,19 @@ func evalConstPolyFloat64(v SymVal) (float64, bool) {
 		case "negated":
 			return -a, true
 		case "sin":
+			if math.IsNaN(a) || math.IsInf(a, 0) || math.Abs(a) > MaxTrigDomainRad {
+				return 0, false
+			}
 			return libmSin(a), true
 		case "cos":
+			if math.IsNaN(a) || math.IsInf(a, 0) || math.Abs(a) > MaxTrigDomainRad {
+				return 0, false
+			}
 			return libmCos(a), true
 		case "exp":
+			if math.IsNaN(a) {
+				return 0, false
+			}
 			return libmExp(a), true
 		case "sqrt":
 			if a < -1e-6 {

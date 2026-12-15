@@ -14,6 +14,27 @@ type dd64 struct {
 	lo float64
 }
 
+func ddPow2(exp int) float64 {
+	return math.Float64frombits(uint64(exp+1023) << 52)
+}
+
+func ddScalePow2(y float64, k int) float64 {
+	y = float64(y)
+	if k > 1024 {
+		return math.Inf(1)
+	}
+	if k < -1075 {
+		return 0.0
+	}
+	if k < -1021 {
+		t := float64(y * ddPow2(k+54))
+		return float64(t * 0x1p-54)
+	}
+	k1 := k / 2
+	k2 := k - k1
+	t := float64(y * ddPow2(k1))
+	return float64(t * ddPow2(k2))
+}
 func ddRoundToEven(y float64) float64 {
 	const magic = 0x1.8p52
 	if y >= 0.0 {
@@ -314,7 +335,7 @@ func libmExp(x float64) float64 {
 	ep = ddAdd(ep, dd64{1.0, 0})
 	ep = ddMul(ep, r)
 	ep = ddAddF64(ep, 1.0)
-	return math.Ldexp(ep.hi+ep.lo, k)
+	return ddScalePow2(float64(ep.hi+ep.lo), k)
 }
 
 // cDD64MathHelpers provides the exact ISO C99 mirror of the 106-bit `dd64` `libmSin`/`libmCos`/`libmExp`
@@ -323,6 +344,23 @@ func libmExp(x float64) float64 {
 const cDD64MathHelpers = `
 typedef struct { double hi; double lo; } lam_dd64;
 
+static inline double lam_dd_pow2(int exp) {
+    union { uint64_t u; double d; } cvt;
+    cvt.u = ((uint64_t)(exp + 1023)) << 52;
+    return cvt.d;
+}
+static inline double lam_dd_scale_pow2(double y, int k) {
+    if (k > 1024) return INFINITY;
+    if (k < -1075) return 0.0;
+    if (k < -1021) {
+        double t = y * lam_dd_pow2(k + 54);
+        return t * 0x1p-54;
+    }
+    int k1 = k / 2;
+    int k2 = k - k1;
+    double t = y * lam_dd_pow2(k1);
+    return t * lam_dd_pow2(k2);
+}
 static inline double lam_dd_round_even(double y) {
     const double magic = 0x1.8p52;
     return (y >= 0.0) ? ((y + magic) - magic) : ((y - magic) + magic);
@@ -571,6 +609,6 @@ static inline double lam_dd_exp64(double x) {
     ep = lam_dd_add(ep, e2c); ep = lam_dd_mul(ep, r);
     ep = lam_dd_add(ep, e1c); ep = lam_dd_mul(ep, r);
     ep = lam_dd_add_f64(ep, 1.0);
-    return ldexp(ep.hi + ep.lo, k);
+    return lam_dd_scale_pow2(ep.hi + ep.lo, k);
 }
 `
