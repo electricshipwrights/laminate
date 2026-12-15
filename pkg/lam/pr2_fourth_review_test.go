@@ -1241,11 +1241,12 @@ kernel threeScans: f32[N] xs -> f32[N] [
 				t.Fatalf("Inline #2 live Metal twoScans: N=7000 got (%v, err=%v), want last=21000", got7k.Elems[6999].F32, err)
 			}
 		}
-		// Cumulative overflow (3 * 7000 = 21000 > 16000) reports running total AND still writes `kernel.c`!
+		// Metal scratch overflow (N=18000 > 16000) fails Metal while still writing `kernel.c`!
 		overDir := filepath.Join(tmpDir, "over_bench")
-		_, _, overErr := BuildBenchmarkBinariesFromShapes(cChainScan, cChainScan.KernelMap()["threeScans:"], []Shape{sh7000}, sh7000, overDir)
-		if overErr == nil || !strings.Contains(overErr.Error(), "pushes total scratch") {
-			t.Fatalf("Inline #2: expected cumulative scratch overflow message 'pushes total scratch', got %v", overErr)
+		sh18k := ArrayShape(18000, ScalarShape(KindFloat))
+		_, _, overErr := BuildBenchmarkBinariesFromShapes(cChainScan, cChainScan.KernelMap()["threeScans:"], []Shape{sh18k}, sh18k, overDir)
+		if overErr == nil || !strings.Contains(overErr.Error(), "Metal per-thread memory limit") {
+			t.Fatalf("Inline #2: expected Metal scratch overflow error, got %v", overErr)
 		}
 		if _, statErr := os.Stat(filepath.Join(overDir, "kernel.c")); statErr != nil {
 			t.Fatalf("Inline #2: expected kernel.c to be written even when Metal scratch limit fails: %v", statErr)

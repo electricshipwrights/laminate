@@ -3505,7 +3505,7 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 				IsComputed: src.IsComputed,
 				ArrFault:   rotFault,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-					rVar := cc.letPureIndex(fmt.Sprintf("euclid_mod_safe((%s) + (%s), %d)", idxExpr, kBound.Expr, n))
+					rVar := cc.letPureIndex(fmt.Sprintf("euclid_mod_add(%s, %s, %d)", idxExpr, kBound.Expr, n))
 					el, err := src.ElemAt(cc, rVar.Expr)
 					if err != nil {
 						return SymVal{}, err
@@ -3615,15 +3615,15 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 
 					szExpr := izExpr
 					if dzSafe != "0" {
-						szExpr = fmt.Sprintf("euclid_mod_safe(%s + (%s), %s)", izExpr, dzSafe, nzSafe)
+						szExpr = fmt.Sprintf("euclid_mod_add(%s, %s, %s)", izExpr, dzSafe, nzSafe)
 					}
 					syExpr := iyExpr
 					if dySafe != "0" {
-						syExpr = fmt.Sprintf("euclid_mod_safe(%s + (%s), %s)", iyExpr, dySafe, nySafe)
+						syExpr = fmt.Sprintf("euclid_mod_add(%s, %s, %s)", iyExpr, dySafe, nySafe)
 					}
 					sxExpr := ixExpr
 					if dxSafe != "0" {
-						sxExpr = fmt.Sprintf("euclid_mod_safe(%s + (%s), %s)", ixExpr, dxSafe, nxSafe)
+						sxExpr = fmt.Sprintf("euclid_mod_add(%s, %s, %s)", ixExpr, dxSafe, nxSafe)
 					}
 					sIdx := cc.letScalar(KindInt, fmt.Sprintf("lam_clamp_at((((%s) * (%s) + (%s)) * (%s) + (%s)), %d)",
 						sxExpr, nySafe, syExpr, nzSafe, szExpr, src.Len))
@@ -5107,6 +5107,11 @@ static inline int euclid_mod_safe(int a, int b) {
     if (r < 0) { if (b > 0) r += b; else r -= b; }
     return r;
 }
+static inline int euclid_mod_add(int a, int b, int m) {
+    if (__builtin_expect(m <= 0, 0)) return 0;
+    int64_t r = ((int64_t)a + (int64_t)b) % (int64_t)m;
+    return (int)(r < 0 ? r + (int64_t)m : r);
+}
 static inline int lam_clamp_at(int idx, int len) {
     return idx < 0 ? 0 : (idx >= len ? len - 1 : idx);
 }
@@ -5192,6 +5197,11 @@ inline int euclid_mod_safe(int a, int b) {
     int r = a % b;
     if (r < 0) { if (b > 0) r += b; else r -= b; }
     return r;
+}
+inline int euclid_mod_add(int a, int b, int m) {
+    if (m <= 0) return 0;
+    long r = ((long)a + (long)b) % (long)m;
+    return (int)(r < 0 ? r + (long)m : r);
 }
 inline int lam_clamp_at(int idx, int len) {
     return idx < 0 ? 0 : (idx >= len ? len - 1 : idx);

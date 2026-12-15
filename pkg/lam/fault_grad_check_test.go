@@ -1023,3 +1023,92 @@ kernel guardedLocalShift: f32[4] xs flag: i32 q -> f32[4] [
 		}
 	}
 }
+
+func TestPR5ReReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	allMode := "vm"
+	if HasCCompiler() {
+		allMode = "both"
+	}
+	if HasMetalDevice() {
+		allMode = "all"
+	}
+
+	// 1. A polymorphic float literal in `[float32(-1e-6), -1e-6)` under `sqrt` (`-1.00000001e-6 sqrt`)
+	//    clamps to `0.0` with NO fault in an `f32` context across VM, C, `c-emu`, and Metal, while raising
+	//    `FAULT_DOMAIN` consistently across all four backends in an `f64` context.
+	cTiny, err := ast.ParseCorpus(`
+module S
+kernel tinyNeg32: f32 x -> f32 [ x + (-1.00000001e-6 sqrt) ]
+kernel tinyNeg64: f64 x -> f64 [ x + (-1.00000001e-6 sqrt) ]
+kernel tinyNegShared32: f32 x -> f32 [
+    | s |
+    s := -1.00000001e-6 sqrt.
+    x + (s * 2.0)
+]
+kernel tinyNegShared64: f64 x -> f64 [
+    | s |
+    s := -1.00000001e-6 sqrt.
+    x + (s * 2.0)
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cTiny): %v", err)
+	}
+	probsTiny := []LamProblem{
+		{ID: "tinyNeg32:", Tests: []LamTestCase{{In: []any{1.0}, Out: 1.0}}},
+		{ID: "tinyNeg64:", Tests: []LamTestCase{{In: []any{1.0}, Fault: "FAULT_DOMAIN"}}},
+		{ID: "tinyNegShared32:", Tests: []LamTestCase{{In: []any{1.0}, Out: 1.0}}},
+		{ID: "tinyNegShared64:", Tests: []LamTestCase{{In: []any{1.0}, Fault: "FAULT_DOMAIN"}}},
+	}
+	if _, err := VerifyLamCorpus(cTiny, probsTiny, true, allMode); err != nil {
+		t.Fatalf("VerifyLamCorpus(cTiny %s) failed: %v", allMode, err)
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpus(cTiny, probsTiny, true, "c-emu"); err != nil {
+			t.Fatalf("VerifyLamCorpus(cTiny c-emu) failed: %v", err)
+		}
+	}
+
+	// 2. `shift3d:by:` and `rotate:` with INT32_MAX delta (`2147483647`) on non-power-of-two axes (`{ 2. 3. 4 }`)
+	//    avoid 32-bit signed `c + d` overflow so VM, C, `c-emu`, and Metal match identically.
+	cMaxShift, err := ast.ParseCorpus(`
+module MaxDelta
+kernel shiftMaxY: f32[24] xs delta: i32 d -> f32[24] [
+    xs shift3d: { 2. 3. 4 } by: { 0. d. 0 }
+]
+kernel rotMax: f32[7] xs delta: i32 d -> f32[7] [
+    xs rotate: d
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cMaxShift): %v", err)
+	}
+	in24 := make([]any, 24)
+	out24 := make([]any, 24)
+	for i := 0; i < 24; i++ {
+		in24[i] = float64(i + 1)
+	}
+	// 2147483647 % 3 == 1: iy' = (iy + 1) % 3
+	for ix := 0; ix < 2; ix++ {
+		for iy := 0; iy < 3; iy++ {
+			sy := (iy + 1) % 3
+			for iz := 0; iz < 4; iz++ {
+				out24[(ix*3+iy)*4+iz] = float64((ix*3+sy)*4 + iz + 1)
+			}
+		}
+	}
+	// 2147483647 % 7 == 1: i' = (i + 1) % 7
+	probsShift := []LamProblem{
+		{ID: "shiftMaxY:delta:", Tests: []LamTestCase{{In: []any{in24, 2147483647.0}, Out: out24}}},
+		{ID: "rotMax:delta:", Tests: []LamTestCase{{In: []any{[]any{10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0}, 2147483647.0}, Out: []any{20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 10.0}}}},
+	}
+	if _, err := VerifyLamCorpus(cMaxShift, probsShift, true, allMode); err != nil {
+		t.Fatalf("VerifyLamCorpus(cMaxShift %s) failed: %v", allMode, err)
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpus(cMaxShift, probsShift, true, "c-emu"); err != nil {
+			t.Fatalf("VerifyLamCorpus(cMaxShift c-emu) failed: %v", err)
+		}
+	}
+}

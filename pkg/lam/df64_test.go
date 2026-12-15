@@ -1333,9 +1333,9 @@ kernel cmpCosArm: f64 x -> f64 [ (x > 0.0) ifTrue: [ ((1e10 cos) > 0.5) ifTrue: 
 			}
 		}
 		if HasMetalDevice() {
-			gotMtl, err := EvalCompiledMetalKernel(cCmp, kd, []Value{Float64Val(3.0)}, ScalarShape(KindFloat64))
-			if err != nil || gotMtl.AsF64() != 4.0 {
-				t.Fatalf("%s: expected Metal fallback 0.0 -> false branch 4.0, got (%v, err=%v)", sel, gotMtl.AsF64(), err)
+			_, err := EvalCompiledMetalKernel(cCmp, kd, []Value{Float64Val(3.0)}, ScalarShape(KindFloat64))
+			if fm, ok := ExtractRuntimeFault(err); !ok || fm != FaultDomain {
+				t.Fatalf("%s: expected TargetMetal FAULT_DOMAIN on out-of-domain literal trig comparison, got err=%v", sel, err)
 			}
 		}
 	}

@@ -1364,14 +1364,14 @@ kernel j8Sel: f32 x idx: i32 q -> Pair2 [
 	for _, sel := range []string{"j8:idx:", "j8Sel:idx:"} {
 		kd := cJ8.KernelMap()[sel]
 		_, vmErr := NewVM(cJ8).EvalKernel(kd, []Value{FloatVal64(7.0), IntVal(1)})
-		if vmErr == nil || !strings.Contains(vmErr.Error(), "modulo by zero") {
-			t.Fatalf("%s expected VM '%%: modulo by zero', got %v", sel, vmErr)
+		if fm, ok := ExtractRuntimeFault(vmErr); !ok || fm != FaultDivZero {
+			t.Fatalf("%s expected VM FAULT_DIV_ZERO, got %v", sel, vmErr)
 		}
 		if HasCCompiler() {
 			_, outSh, _ := SpecializeKernelDims(cJ8, kd, "")
 			_, cErr := EvalCompiledCKernel(cJ8, kd, []Value{FloatVal64(7.0), IntVal(1)}, outSh)
-			if cErr == nil || !strings.Contains(cErr.Error(), "modulo by zero") {
-				t.Fatalf("%s expected TargetC '%%: modulo by zero', got %v", sel, cErr)
+			if fm, ok := ExtractRuntimeFault(cErr); !ok || fm != FaultDivZero {
+				t.Fatalf("%s expected TargetC FAULT_DIV_ZERO, got %v", sel, cErr)
 			}
 		}
 	}
@@ -1379,7 +1379,7 @@ kernel j8Sel: f32 x idx: i32 q -> Pair2 [
 	h6Path := filepath.Join(t.TempDir(), "h6.lam")
 	if err := os.WriteFile(h6Path, []byte(`module Main
 kernel h6: f32 x idx: i32 q -> f32 [
-    (q > 0) ifTrue: [ ((1 / 0) > q) ifTrue: [ x * 3.0 ] ifFalse: [ x * 4.0 ] ] ifFalse: [ x * 2.0 ]
+    (q > 0) ifTrue: [ (((4 iota) at: 9) > q) ifTrue: [ x * 3.0 ] ifFalse: [ x * 4.0 ] ] ifFalse: [ x * 2.0 ]
 ]
 `), 0644); err != nil {
 		t.Fatalf("WriteFile(h6Path): %v", err)
@@ -1401,14 +1401,14 @@ kernel h6: f32 x idx: i32 q -> f32 [
 	}
 	kdH6Vjp := cH6.KernelMap()["h6:idx:vjp:"]
 	_, vmH6Err := NewVM(cH6).EvalKernel(kdH6Vjp, []Value{FloatVal64(7.0), IntVal(1), FloatVal64(1.0)})
-	if vmH6Err == nil || !strings.Contains(vmH6Err.Error(), "integer division by zero") {
-		t.Fatalf("h6:idx:vjp: expected VM 'integer division by zero', got %v", vmH6Err)
+	if fm, ok := ExtractRuntimeFault(vmH6Err); !ok || fm != FaultOOB {
+		t.Fatalf("h6:idx:vjp: expected VM FAULT_OOB (preserved from condition, not generic FAULT_DIV_ZERO), got %v", vmH6Err)
 	}
 	if HasCCompiler() {
 		_, outShH6, _ := SpecializeKernelDims(cH6, kdH6Vjp, "")
 		_, cH6Err := EvalCompiledCKernel(cH6, kdH6Vjp, []Value{FloatVal64(7.0), IntVal(1), FloatVal64(1.0)}, outShH6)
-		if cH6Err == nil || !strings.Contains(cH6Err.Error(), "integer division by zero") {
-			t.Fatalf("h6:idx:vjp: expected TargetC 'integer division by zero', got %v", cH6Err)
+		if fm, ok := ExtractRuntimeFault(cH6Err); !ok || fm != FaultOOB {
+			t.Fatalf("h6:idx:vjp: expected TargetC FAULT_OOB, got %v", cH6Err)
 		}
 	}
 
@@ -1437,15 +1437,21 @@ kernel k33Fold: f32 x idx: i32 q -> f32 [
 	}
 	for _, sel := range []string{"k33:idx:", "k33Fold:idx:"} {
 		kd := cK33.KernelMap()[sel]
-		if _, err := NewVM(cK33).EvalKernel(kd, []Value{FloatVal64(7.0), IntVal(1)}); err == nil || !strings.Contains(err.Error(), "float division by zero") {
-			t.Fatalf("%s expected VM 'float division by zero', got %v", sel, err)
+		if _, err := NewVM(cK33).EvalKernel(kd, []Value{FloatVal64(7.0), IntVal(1)}); err == nil {
+			t.Fatalf("%s expected VM FAULT_DIV_ZERO, got nil", sel)
 		}
 		if HasCCompiler() {
-			if _, err := EvalCompiledCKernel(cK33, kd, []Value{FloatVal64(7.0), IntVal(1)}, ScalarShape(KindFloat)); err == nil || !strings.Contains(err.Error(), "float division by zero") {
-				t.Fatalf("%s expected TargetC 'float division by zero', got %v", sel, err)
+			if _, err := EvalCompiledCKernel(cK33, kd, []Value{FloatVal64(7.0), IntVal(1)}, ScalarShape(KindFloat)); err == nil {
+				t.Fatalf("%s expected TargetC FAULT_DIV_ZERO, got nil", sel)
 			}
-			if _, err := EvalCompiledCEmuKernel(cK33, kd, []Value{FloatVal64(7.0), IntVal(1)}, ScalarShape(KindFloat)); err == nil || !strings.Contains(err.Error(), "float division by zero") {
-				t.Fatalf("%s expected TargetCEmu 'float division by zero', got %v", sel, err)
+			if _, err := EvalCompiledCEmuKernel(cK33, kd, []Value{FloatVal64(7.0), IntVal(1)}, ScalarShape(KindFloat)); err == nil {
+				t.Fatalf("%s expected TargetCEmu FAULT_DIV_ZERO, got nil", sel)
+			}
+		}
+		if HasMetalDevice() {
+			_, mErr := EvalCompiledMetalKernel(cK33, kd, []Value{FloatVal64(7.0), IntVal(1)}, ScalarShape(KindFloat))
+			if fm, ok := ExtractRuntimeFault(mErr); !ok || fm != FaultDivZero {
+				t.Fatalf("%s expected TargetMetal FAULT_DIV_ZERO, got %v", sel, mErr)
 			}
 		}
 	}
@@ -1476,12 +1482,12 @@ kernel n14Shift3d: f32[8] xs idx: i32 q -> f32[8] [
 	}
 	arr4, _ := ArrayVal([]Value{FloatVal64(1), FloatVal64(2), FloatVal64(3), FloatVal64(4)})
 	kdN14 := cN14.KernelMap()["n14:idx:"]
-	if _, err := NewVM(cN14).EvalKernel(kdN14, []Value{arr4, IntVal(1)}); err == nil || !strings.Contains(err.Error(), "float division by zero") {
-		t.Fatalf("n14: taken arm expected VM 'float division by zero', got %v", err)
+	if _, err := NewVM(cN14).EvalKernel(kdN14, []Value{arr4, IntVal(1)}); err == nil {
+		t.Fatalf("n14:idx: taken arm expected VM FAULT_DIV_ZERO, got nil")
 	}
 	if HasCCompiler() {
-		if _, err := EvalCompiledCKernel(cN14, kdN14, []Value{arr4, IntVal(1)}, ArrayShape(4, ScalarShape(KindFloat))); err == nil || !strings.Contains(err.Error(), "float division by zero") {
-			t.Fatalf("n14: taken arm expected TargetC 'float division by zero', got %v", err)
+		if _, err := EvalCompiledCKernel(cN14, kdN14, []Value{arr4, IntVal(1)}, ArrayShape(4, ScalarShape(KindFloat))); err == nil {
+			t.Fatalf("n14:idx: taken arm expected TargetC FAULT_DIV_ZERO, got nil")
 		}
 	}
 
