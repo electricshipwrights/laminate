@@ -1,0 +1,901 @@
+package lam
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/electricshipwrights/laminate/pkg/ast"
+)
+
+const (
+	// G4MaxMedianRelErr is the G4 gate maximum allowed median relative error across all active input coordinates (§6.3).
+	G4MaxMedianRelErr = 1e-5
+	// G4MaxWorstRelErr is the G4 gate maximum allowed worst-case relative error across all active input coordinates (§6.3).
+	G4MaxWorstRelErr = 1e-4
+)
+
+// G4StepFactors are the four relative finite-difference step multipliers `h = s * max(1, |x_i|)` scanned per coordinate (§6.3).
+var G4StepFactors = [4]float64{1e-4, 1e-5, 1e-6, 1e-7}
+
+// GradCoordPair maps one active float leaf coordinate in flattened 64-bit `TargetC` input buffer
+// (`InIdx`) to its corresponding cotangent slot in flattened 64-bit `TargetC` `...Grad` output buffer (`GradIdx`).
+type GradCoordPair struct {
+	InIdx   int
+	GradIdx int
+	Label   string
+}
+
+// LamGradResult summarizes exhaustive G4 central-FD + VJP backend parity (`G2`/`G5`/`G6`) for one kernel problem.
+type LamGradResult struct {
+	ProblemID    string
+	VJPSelector  string
+	Synthesized  bool
+	Skipped      bool
+	SkipReason   string
+	Passed       int
+	Total        int
+	ActiveCoords int
+	MedianRelErr float64
+	MaxRelErr    float64
+	WorstCoord   string
+	Tol          float64
+	IsG3         bool
+	G3Budget     string
+	Error        string
+}
+
+func isSynthesizedVJPKernel(kernMap map[string]ast.KernelDecl, sel string) bool {
+	if strings.HasSuffix(sel, "vjp:") && len(sel) > len("vjp:") {
+		base := strings.TrimSuffix(sel, "vjp:")
+		if _, ok := kernMap[base]; ok {
+			return true
+		}
+	}
+	if strings.HasSuffix(sel, "Vjp:") && len(sel) > len("Vjp:") {
+		base := strings.TrimSuffix(sel, "Vjp:")
+		if _, ok := kernMap[base]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func expectedVJPSelector(kd ast.KernelDecl) string {
+	if len(kd.Keywords) == 0 {
+		return kd.Selector + "Vjp:"
+	}
+	return kd.Selector + "vjp:"
+}
+
+func collectActiveCoordPairs(pShape, cShape Shape, prefix string, inOff, gradOff *int, out *[]GradCoordPair) {
+	if cShape.Kind == KindZeroCot {
+		*inOff += FlatCount64(pShape)
+		return
+	}
+	switch pShape.Kind {
+	case KindZeroCot:
+		return
+	case KindFloat, KindFloat64, KindFloatLit:
+		*out = append(*out, GradCoordPair{
+			InIdx:   *inOff,
+			GradIdx: *gradOff,
+			Label:   prefix,
+		})
+		*inOff++
+		*gradOff++
+	case KindInt, KindBool:
+		// Mixed float+int `.lam` value shape slot (`Cot(S) == S`): occupies 1 slot in both buffers, not differentiable.
+		*inOff++
+		*gradOff++
+	case KindPair:
+		if cShape.Kind == KindPair {
+			collectActiveCoordPairs(*pShape.Left, *cShape.Left, prefix+".0", inOff, gradOff, out)
+			collectActiveCoordPairs(*pShape.Right, *cShape.Right, prefix+".1", inOff, gradOff, out)
+		} else {
+			*inOff += FlatCount64(pShape)
+			*gradOff += FlatCount64(cShape)
+		}
+	case KindShape:
+		if cShape.Kind == KindShape && len(pShape.SlotShapes) == len(cShape.SlotShapes) {
+			for i := range pShape.SlotShapes {
+				sName := pShape.SlotNames[i]
+				collectActiveCoordPairs(pShape.SlotShapes[i], cShape.SlotShapes[i], prefix+"."+sName, inOff, gradOff, out)
+			}
+		} else {
+			*inOff += FlatCount64(pShape)
+			*gradOff += FlatCount64(cShape)
+		}
+	case KindArray:
+		if cShape.Kind == KindArray && pShape.ArrayLen == cShape.ArrayLen {
+			for i := 0; i < pShape.ArrayLen; i++ {
+				collectActiveCoordPairs(*pShape.Elem, *cShape.Elem, fmt.Sprintf("%s[%d]", prefix, i), inOff, gradOff, out)
+			}
+		} else {
+			*inOff += FlatCount64(pShape)
+			*gradOff += FlatCount64(cShape)
+		}
+	}
+}
+
+// buildDeterministicCotangentSeed synthesizes a smooth, mixed-sign non-zero cotangent seed `dOut` matching `outShape`,
+// along with its flat 64-bit `double` directional weights `w` (`len == FlatCount64(outShape)`).
+// `f32` leaves are quantized to exact IEEE binary32 so `TargetC` (`double*`) and `TargetMetal` (`float*`) receive identical `dOut` values.
+func buildDeterministicCotangentSeed(outShape Shape) (dOutVal Value, weights []float64, numFloatLeaves int) {
+	totalFloats := countTotalFloatLeaves(outShape)
+	floatIdx := 0
+	var build func(s Shape) Value
+	build = func(s Shape) Value {
+		switch s.Kind {
+		case KindZeroCot:
+			return ZeroCotVal()
+		case KindFloat, KindFloatLit:
+			var w float64
+			if totalFloats == 1 {
+				w = 1.0
+			} else {
+				sign := 1.0
+				if floatIdx%2 == 1 {
+					sign = -1.0
+				}
+				raw := sign * (0.65 + 0.35*math.Cos(1.13*float64(floatIdx)+0.29))
+				w = float64(float32(raw))
+			}
+			floatIdx++
+			numFloatLeaves++
+			weights = append(weights, w)
+			return FloatVal64(w)
+		case KindFloat64:
+			var w float64
+			if totalFloats == 1 {
+				w = 1.0
+			} else {
+				sign := 1.0
+				if floatIdx%2 == 1 {
+					sign = -1.0
+				}
+				w = sign * (0.65 + 0.35*math.Cos(1.13*float64(floatIdx)+0.29))
+			}
+			floatIdx++
+			numFloatLeaves++
+			weights = append(weights, w)
+			return Float64Val(w)
+		case KindInt:
+			weights = append(weights, 0.0)
+			return IntVal(0)
+		case KindBool:
+			weights = append(weights, 0.0)
+			return BoolVal(false)
+		case KindPair:
+			l := build(*s.Left)
+			r := build(*s.Right)
+			pv, _ := PairVal(l, r)
+			return pv
+		case KindShape:
+			fields := make([]Value, len(s.SlotShapes))
+			for i, sl := range s.SlotShapes {
+				fields[i] = build(sl)
+			}
+			sv, _ := ShapeVal(s, fields)
+			return sv
+		case KindArray:
+			elems := make([]Value, s.ArrayLen)
+			for i := 0; i < s.ArrayLen; i++ {
+				elems[i] = build(*s.Elem)
+			}
+			av, _ := ArrayVal(elems)
+			return av
+		}
+		return ZeroCotVal()
+	}
+	dOutVal = build(outShape)
+	return dOutVal, weights, numFloatLeaves
+}
+
+func countTotalFloatLeaves(s Shape) int {
+	switch s.Kind {
+	case KindFloat, KindFloat64, KindFloatLit:
+		return 1
+	case KindPair:
+		return countTotalFloatLeaves(*s.Left) + countTotalFloatLeaves(*s.Right)
+	case KindShape:
+		sum := 0
+		for _, sl := range s.SlotShapes {
+			sum += countTotalFloatLeaves(sl)
+		}
+		return sum
+	case KindArray:
+		return s.ArrayLen * countTotalFloatLeaves(*s.Elem)
+	default:
+		return 0
+	}
+}
+
+func resolveConcreteVJPShapes(c *ast.Corpus, vjpKD ast.KernelDecl, vjpInVals []Value) ([]Shape, Shape, error) {
+	if len(vjpInVals) != len(vjpKD.Params) {
+		return nil, Shape{}, fmt.Errorf("VJP kernel %s expects %d inputs, got %d", vjpKD.Selector, len(vjpKD.Params), len(vjpInVals))
+	}
+	dims := map[string]int{}
+	anonBind := 0
+	var bind func(t ast.TypeExpr, v Value) error
+	bind = func(t ast.TypeExpr, v Value) error {
+		switch t.Kind {
+		case ast.TypeArray:
+			if v.Kind != KindArray {
+				return fmt.Errorf("expected Array for %s, got %s", ast.FormatTypeExpr(t), v.Shape.String())
+			}
+			n := len(v.Elems)
+			if t.Dim.IsEmpty {
+				k := fmt.Sprintf("_anon_%d", anonBind)
+				anonBind++
+				dims[k] = n
+			} else if len(t.Dim.Atoms) == 1 {
+				atom := t.Dim.Atoms[0]
+				if _, err := strconv.Atoi(atom); err != nil {
+					dims[atom] = n
+				}
+			}
+			if t.Elem != nil && n > 0 {
+				return bind(*t.Elem, v.Elems[0])
+			}
+		case ast.TypeNamed:
+			if v.Kind == KindShape && len(v.Shape.TypeArgs) == len(t.TypeArgs) {
+				for i, arg := range t.TypeArgs {
+					if len(arg.Atoms) == 1 {
+						if n, err := strconv.Atoi(v.Shape.TypeArgs[i]); err == nil {
+							if _, isLit := strconv.Atoi(arg.Atoms[0]); isLit != nil {
+								dims[arg.Atoms[0]] = n
+							}
+						}
+					}
+				}
+			}
+		case ast.TypeTuple:
+			cur := v
+			for i := 0; i < len(t.Tuple)-1; i++ {
+				if cur.Kind != KindPair {
+					return nil
+				}
+				if err := bind(t.Tuple[i], *cur.Left); err != nil {
+					return err
+				}
+				cur = *cur.Right
+			}
+			if len(t.Tuple) > 0 {
+				return bind(t.Tuple[len(t.Tuple)-1], cur)
+			}
+		}
+		return nil
+	}
+	for i, p := range vjpKD.Params {
+		if err := bind(p.Type, vjpInVals[i]); err != nil {
+			return nil, Shape{}, err
+		}
+	}
+	inShapes := make([]Shape, len(vjpInVals))
+	for i, v := range vjpInVals {
+		inShapes[i] = v.Shape
+	}
+	anonResolve := 0
+	outShape, err := ResolveTypeExpr(c, vjpKD.ReturnType, dims, &anonResolve, false)
+	if err != nil {
+		return nil, Shape{}, err
+	}
+	return inShapes, outShape, nil
+}
+
+type fdCoordStats struct {
+	medianRelErr float64
+	maxRelErr    float64
+	worstCoord   string
+	worstAD      float64
+	worstFD      float64
+}
+
+func runExhaustiveC99CentralFD(
+	cWork *ast.Corpus,
+	primalKD ast.KernelDecl,
+	inShapes []Shape,
+	outShape Shape,
+	vjpKD ast.KernelDecl,
+	vjpInShapes []Shape,
+	vjpOutShape Shape,
+	inVals []Value,
+	dOutVal Value,
+	outWeights []float64,
+	coords []GradCoordPair,
+) (cGradVal Value, stats fdCoordStats, err error) {
+	if !HasCCompiler() {
+		return Value{}, fdCoordStats{}, fmt.Errorf("lam check -grad requires a working C99 compiler (`clang`) for 64-bit central finite differences")
+	}
+
+	primalCK, err := CompileKernelNamed(cWork, primalKD, inShapes, outShape, TargetC, "lam_fd_primal", false)
+	if err != nil {
+		return Value{}, fdCoordStats{}, fmt.Errorf("compile C99 primal %s: %w", primalKD.Selector, err)
+	}
+	vjpCK, err := CompileKernelNamed(cWork, vjpKD, vjpInShapes, vjpOutShape, TargetC, "lam_fd_vjp", false)
+	if err != nil {
+		return Value{}, fdCoordStats{}, fmt.Errorf("compile C99 VJP %s: %w", vjpKD.Selector, err)
+	}
+
+	var xFlat, wFlat []float64
+	for _, v := range inVals {
+		FlattenValue64(v, &xFlat)
+	}
+	FlattenValue64(dOutVal, &wFlat)
+	if len(wFlat) != len(outWeights) {
+		return Value{}, fdCoordStats{}, fmt.Errorf("internal error: dOut flat length %d != weights length %d", len(wFlat), len(outWeights))
+	}
+
+	tmpDir, err := os.MkdirTemp("", "lam_fd_*")
+	if err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	xPath := filepath.Join(tmpDir, "x.bin")
+	dOutPath := filepath.Join(tmpDir, "dout.bin")
+	wPath := filepath.Join(tmpDir, "w.bin")
+	idxPath := filepath.Join(tmpDir, "coords.bin")
+	gradOutPath := filepath.Join(tmpDir, "grad_c.bin")
+	fdOutPath := filepath.Join(tmpDir, "fd_report.bin")
+
+	if err := writeFloat64File(xPath, xFlat); err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+	if err := writeFloat64File(dOutPath, wFlat); err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+	if err := writeFloat64File(wPath, outWeights); err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+
+	numCoords := len(coords)
+	idxBuf := make([]byte, numCoords*8)
+	for i, cp := range coords {
+		binary.LittleEndian.PutUint32(idxBuf[i*8:], uint32(cp.InIdx))
+		binary.LittleEndian.PutUint32(idxBuf[i*8+4:], uint32(cp.GradIdx))
+	}
+	if err := os.WriteFile(idxPath, idxBuf, 0644); err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+
+	pIn := primalCK.InFloats
+	pOut := primalCK.OutFloats
+	vIn := vjpCK.InFloats
+	vOut := vjpCK.OutFloats
+
+	driverSrc := "#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n" +
+		cOracleRuntimeHelpers + "\n" + primalCK.Source + "\n" + vjpCK.Source + fmt.Sprintf(`
+
+typedef struct {
+    double ad;
+    double fd[4];
+    uint32_t valid_mask;
+    uint32_t pad;
+} fd_rec_t;
+
+static double dot_weights(const double* w, const double* y, int n) {
+    double s = 0.0;
+    for (int i = 0; i < n; i++) {
+        if (w[i] != 0.0) {
+            s += w[i] * y[i];
+        }
+    }
+    return s;
+}
+
+int main(int argc, char** argv) {
+    (void)argc;
+    const int p_in = %d;
+    const int p_out = %d;
+    const int v_in = %d;
+    const int v_out = %d;
+    const int n_coords = %d;
+
+    double* x = (double*)calloc((size_t)(p_in > 0 ? p_in : 1), sizeof(double));
+    double* dout = (double*)calloc((size_t)(p_out > 0 ? p_out : 1), sizeof(double));
+    double* w = (double*)calloc((size_t)(p_out > 0 ? p_out : 1), sizeof(double));
+    double* y0 = (double*)calloc((size_t)(p_out > 0 ? p_out : 1), sizeof(double));
+    double* yp = (double*)calloc((size_t)(p_out > 0 ? p_out : 1), sizeof(double));
+    double* ym = (double*)calloc((size_t)(p_out > 0 ? p_out : 1), sizeof(double));
+    double* vjp_in = (double*)calloc((size_t)(v_in > 0 ? v_in : 1), sizeof(double));
+    double* grad1 = (double*)calloc((size_t)(v_out > 0 ? v_out : 1), sizeof(double));
+    double* grad2 = (double*)calloc((size_t)(v_out > 0 ? v_out : 1), sizeof(double));
+    int32_t* pairs = (int32_t*)calloc((size_t)(n_coords > 0 ? n_coords * 2 : 2), sizeof(int32_t));
+
+    FILE* fx = fopen(argv[1], "rb");
+    if (!fx) return 1;
+    if (p_in > 0) fread(x, sizeof(double), (size_t)p_in, fx);
+    fclose(fx);
+
+    FILE* fd = fopen(argv[2], "rb");
+    if (!fd) return 2;
+    if (p_out > 0) fread(dout, sizeof(double), (size_t)p_out, fd);
+    fclose(fd);
+
+    FILE* fw = fopen(argv[3], "rb");
+    if (!fw) return 3;
+    if (p_out > 0) fread(w, sizeof(double), (size_t)p_out, fw);
+    fclose(fw);
+
+    FILE* fc = fopen(argv[4], "rb");
+    if (!fc) return 4;
+    if (n_coords > 0) fread(pairs, sizeof(int32_t), (size_t)(n_coords * 2), fc);
+    fclose(fc);
+
+    uint32_t fault_p = 0u;
+    lam_fd_primal(x, y0, &fault_p);
+    if (fault_p != 0u) {
+        fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault_p);
+        return 70;
+    }
+    double f0 = dot_weights(w, y0, p_out);
+
+    if (p_in > 0) memcpy(vjp_in, x, (size_t)p_in * sizeof(double));
+    if (p_out > 0 && p_in + p_out <= v_in) memcpy(vjp_in + p_in, dout, (size_t)p_out * sizeof(double));
+
+    uint32_t fault_v1 = 0u, fault_v2 = 0u;
+    lam_fd_vjp(vjp_in, grad1, &fault_v1);
+    lam_fd_vjp(vjp_in, grad2, &fault_v2);
+    if (fault_v1 != fault_v2) {
+        fprintf(stderr, "LAM_G5_MISMATCH: vjp fault1=0x%%x fault2=0x%%x\n", fault_v1, fault_v2);
+        return 71;
+    }
+    if (fault_v1 != 0u) {
+        fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault_v1);
+        return 70;
+    }
+    if (v_out > 0 && memcmp(grad1, grad2, (size_t)v_out * sizeof(double)) != 0) {
+        fprintf(stderr, "LAM_G5_MISMATCH: repeat C99 VJP output bytes differed\n");
+        return 71;
+    }
+
+    FILE* fg = fopen(argv[5], "wb");
+    if (!fg) return 5;
+    if (v_out > 0) fwrite(grad1, sizeof(double), (size_t)v_out, fg);
+    fclose(fg);
+
+    static const double kSteps[4] = { 1e-4, 1e-5, 1e-6, 1e-7 };
+    fd_rec_t* recs = (fd_rec_t*)calloc((size_t)(n_coords > 0 ? n_coords : 1), sizeof(fd_rec_t));
+    for (int k = 0; k < n_coords; k++) {
+        int in_idx = pairs[k * 2];
+        int g_idx = pairs[k * 2 + 1];
+        double x0 = x[in_idx];
+        double scale = fabs(x0) > 1.0 ? fabs(x0) : 1.0;
+        recs[k].ad = grad1[g_idx];
+        uint32_t vmask = 0u;
+        for (int s = 0; s < 4; s++) {
+            double h = kSteps[s] * scale;
+            double xp = x0 + h;
+            double xm = x0 - h;
+            double two_h = xp - xm;
+            uint32_t fp = 0u, fm = 0u;
+            x[in_idx] = xp;
+            lam_fd_primal(x, yp, &fp);
+            x[in_idx] = xm;
+            lam_fd_primal(x, ym, &fm);
+            x[in_idx] = x0;
+            if (fp == 0u && fm == 0u && two_h != 0.0) {
+                double df = dot_weights(w, yp, p_out) - dot_weights(w, ym, p_out);
+                double fd_val = df / two_h;
+                if (isfinite(fd_val)) {
+                    recs[k].fd[s] = fd_val;
+                    vmask |= (1u << s);
+                }
+            }
+        }
+        recs[k].valid_mask = vmask;
+    }
+
+    FILE* fr = fopen(argv[6], "wb");
+    if (!fr) return 6;
+    fwrite(&f0, sizeof(double), 1, fr);
+    if (n_coords > 0) fwrite(recs, sizeof(fd_rec_t), (size_t)n_coords, fr);
+    fclose(fr);
+    return 0;
+}
+`, pIn, pOut, vIn, vOut, numCoords)
+
+	cPath := filepath.Join(tmpDir, "fd_driver.c")
+	binPath := filepath.Join(tmpDir, "fd_driver")
+	if err := os.WriteFile(cPath, []byte(driverSrc), 0644); err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+	cmd, err := cCompileCommand(binPath, cPath, false)
+	if err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return Value{}, fdCoordStats{}, fmt.Errorf("clang C99 FD harness compile failed: %v\n%s", err, string(out))
+	}
+	runCmd := exec.Command(binPath, xPath, dOutPath, wPath, idxPath, gradOutPath, fdOutPath)
+	if out, err := runCmd.CombinedOutput(); err != nil {
+		if fErr := parseRunnerFaultOutput("c", string(out)); fErr != nil {
+			return Value{}, fdCoordStats{}, fErr
+		}
+		return Value{}, fdCoordStats{}, fmt.Errorf("C99 FD harness execution failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	gradFlat, err := readFloat64File(gradOutPath, vOut)
+	if err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+	off := 0
+	cGradVal = UnflattenValue64(vjpOutShape, gradFlat, &off)
+
+	if numCoords == 0 {
+		return cGradVal, fdCoordStats{}, nil
+	}
+
+	repBytes, err := os.ReadFile(fdOutPath)
+	if err != nil {
+		return Value{}, fdCoordStats{}, err
+	}
+	wantBytes := 8 + numCoords*48 // sizeof(double) + numCoords * sizeof(fd_rec_t = 48)
+	if len(repBytes) != wantBytes {
+		return Value{}, fdCoordStats{}, fmt.Errorf("FD report size mismatch: got %d bytes, want %d", len(repBytes), wantBytes)
+	}
+	f0 := math.Float64frombits(binary.LittleEndian.Uint64(repBytes[:8]))
+
+	ads := make([]float64, numCoords)
+	fds := make([][4]float64, numCoords)
+	vmasks := make([]uint32, numCoords)
+	maxAbsGrad := 0.0
+	for k := 0; k < numCoords; k++ {
+		base := 8 + k*48
+		ad := math.Float64frombits(binary.LittleEndian.Uint64(repBytes[base:]))
+		ads[k] = ad
+		if math.Abs(ad) > maxAbsGrad {
+			maxAbsGrad = math.Abs(ad)
+		}
+		for s := 0; s < 4; s++ {
+			fds[k][s] = math.Float64frombits(binary.LittleEndian.Uint64(repBytes[base+8+s*8:]))
+		}
+		vmasks[k] = binary.LittleEndian.Uint32(repBytes[base+40:])
+	}
+
+	scaleRef := math.Max(1.0, math.Max(math.Abs(f0), maxAbsGrad))
+	refFloor := 1e-6 * scaleRef
+
+	relErrs := make([]float64, numCoords)
+	stats.maxRelErr = -1.0
+	for k := 0; k < numCoords; k++ {
+		vm := vmasks[k]
+		if vm == 0 {
+			return cGradVal, fdCoordStats{}, fmt.Errorf("coordinate #%d (%s): all 4 central-FD step perturbations faulted", k, coords[k].Label)
+		}
+		bestErr := math.Inf(1)
+		bestFD := 0.0
+		ad := ads[k]
+		for s := 0; s < 4; s++ {
+			if (vm & (1 << uint(s))) == 0 {
+				continue
+			}
+			fdVal := fds[k][s]
+			denom := math.Max(refFloor, math.Max(math.Abs(ad), math.Abs(fdVal)))
+			re := math.Abs(ad-fdVal) / denom
+			if re < bestErr {
+				bestErr = re
+				bestFD = fdVal
+			}
+		}
+		relErrs[k] = bestErr
+		if bestErr > stats.maxRelErr {
+			stats.maxRelErr = bestErr
+			stats.worstCoord = coords[k].Label
+			stats.worstAD = ad
+			stats.worstFD = bestFD
+		}
+	}
+
+	sorted := append([]float64(nil), relErrs...)
+	sort.Float64s(sorted)
+	if numCoords%2 == 1 {
+		stats.medianRelErr = sorted[numCoords/2]
+	} else {
+		stats.medianRelErr = 0.5 * (sorted[numCoords/2-1] + sorted[numCoords/2])
+	}
+	return cGradVal, stats, nil
+}
+
+// VerifyLamCorpusGrad runs Step 4's exhaustive full-coordinate step-scanned central-FD harness (`G4`,
+// `median <= 1e-5`, `max <= 1e-4` against the 64-bit C99 primal across `h in {1e-4, 1e-5, 1e-6, 1e-7} * max(1, |x_i|)`)
+// and checks every `vjp:` entrypoint across the selected backends (`G2` `1e-6` Metal/c-emu parity, `G5` bit-identity, `G6` fault parity).
+func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, backend string) ([]LamGradResult, error) {
+	switch backend {
+	case "vm", "c", "c-emu", "metal", "both", "all":
+	default:
+		return nil, fmt.Errorf("invalid backend %q (expected \"vm\", \"c\", \"c-emu\", \"metal\", \"both\", or \"all\")", backend)
+	}
+	InitLamPrimitives()
+	if err := c.ValidateAndSortDAG(); err != nil {
+		return nil, err
+	}
+	kernMap := c.KernelMap()
+
+	runVM := backend == "vm" || backend == "both" || backend == "all"
+	runCEmu := backend == "c-emu" || backend == "all"
+	runMetal := backend == "metal" || backend == "all"
+
+	var results []LamGradResult
+	var firstErr error
+
+	for _, p := range probs {
+		kd, hasKern := kernMap[p.ID]
+		if !hasKern {
+			if requireAll {
+				msg := fmt.Sprintf("missing kernel %s", p.ID)
+				results = append(results, LamGradResult{ProblemID: p.ID, Total: len(p.Tests), Error: msg})
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s", msg)
+				}
+			}
+			continue
+		}
+
+		if isSynthesizedVJPKernel(kernMap, kd.Selector) {
+			results = append(results, LamGradResult{
+				ProblemID:   p.ID,
+				VJPSelector: kd.Selector,
+				Skipped:     true,
+				SkipReason:  "first-class VJP fixture (verified by lam check)",
+			})
+			continue
+		}
+
+		tol := p.Tol
+		if tol == 0 {
+			tol = DefaultG2Tol
+		}
+		budget := strings.TrimSpace(p.G3Budget)
+		isG3 := tol > DefaultG2Tol
+
+		if p.GradSkip {
+			reason := strings.TrimSpace(p.GradSkipReason)
+			if reason == "" {
+				msg := "grad_skip=true requires a non-empty \"grad_skip_reason\" justification"
+				results = append(results, LamGradResult{
+					ProblemID: p.ID,
+					Total:     len(p.Tests),
+					Tol:       tol,
+					IsG3:      isG3,
+					G3Budget:  budget,
+					Error:     msg,
+				})
+				if firstErr == nil {
+					firstErr = fmt.Errorf("problem %s: %s", p.ID, msg)
+				}
+				continue
+			}
+			results = append(results, LamGradResult{
+				ProblemID:  p.ID,
+				Skipped:    true,
+				SkipReason: reason,
+				Tol:        tol,
+				IsG3:       isG3,
+				G3Budget:   budget,
+			})
+			continue
+		}
+
+		vjpSel := expectedVJPSelector(kd)
+		cWork := c
+		var vjpKD ast.KernelDecl
+		synthesized := false
+		if existingVJP, ok := kernMap[vjpSel]; ok && len(p.GradActive) == 0 {
+			vjpKD = existingVJP
+		} else {
+			gr, err := DifferentiateTarget(c, "kernel."+kd.Selector, GradOptions{
+				ActiveMask: p.GradActive,
+			})
+			if err != nil {
+				msg := fmt.Sprintf("lam grad synthesis failed: %v", err)
+				results = append(results, LamGradResult{
+					ProblemID: p.ID,
+					Total:     len(p.Tests),
+					Tol:       tol,
+					IsG3:      isG3,
+					G3Budget:  budget,
+					Error:     msg,
+				})
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s: %s", p.ID, msg)
+				}
+				continue
+			}
+			cWork = c.Clone()
+			cWork.Shapes = append(cWork.Shapes, gr.GradShapeDecl)
+			cWork.Kernels = append(cWork.Kernels, *gr.VJPKernel)
+			if err := cWork.ValidateAndSortDAG(); err != nil {
+				msg := fmt.Sprintf("synthesized VJP failed DAG validation: %v", err)
+				results = append(results, LamGradResult{
+					ProblemID:   p.ID,
+					VJPSelector: gr.VJPKernel.Selector,
+					Synthesized: true,
+					Total:       len(p.Tests),
+					Error:       msg,
+				})
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s: %s", p.ID, msg)
+				}
+				continue
+			}
+			vjpKD = *gr.VJPKernel
+			vjpSel = vjpKD.Selector
+			synthesized = true
+		}
+
+		validTotal := 0
+		for _, tc := range p.Tests {
+			if strings.TrimSpace(tc.Fault) == "" && !tc.GradSkip {
+				validTotal++
+			}
+		}
+
+		res := LamGradResult{
+			ProblemID:   p.ID,
+			VJPSelector: vjpSel,
+			Synthesized: synthesized,
+			Total:       validTotal,
+			Tol:         tol,
+			IsG3:        isG3,
+			G3Budget:    budget,
+		}
+
+		for tIdx, tc := range p.Tests {
+			if strings.TrimSpace(tc.Fault) != "" || tc.GradSkip {
+				continue
+			}
+			inVals, inShapes, _, outShape, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
+			if err != nil {
+				return nil, fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
+			}
+
+			dOutVal, outWeights, numOutFloats := buildDeterministicCotangentSeed(outShape)
+			var vjpInVals []Value
+			if len(kd.Keywords) == 0 {
+				vjpInVals = []Value{dOutVal}
+			} else {
+				vjpInVals = append(append([]Value(nil), inVals...), dOutVal)
+			}
+			vjpInShapes, vjpOutShape, err := resolveConcreteVJPShapes(cWork, vjpKD, vjpInVals)
+			if err != nil {
+				res.Error = fmt.Sprintf("test #%d: resolve VJP shapes: %v", tIdx+1, err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+				}
+				break
+			}
+
+			var coords []GradCoordPair
+			if vjpOutShape.Kind == KindShape && len(vjpOutShape.SlotShapes) == len(inShapes) && numOutFloats > 0 {
+				inOff, gradOff := 0, 0
+				for i, pDecl := range kd.Params {
+					collectActiveCoordPairs(inShapes[i], vjpOutShape.SlotShapes[i], pDecl.Name, &inOff, &gradOff, &coords)
+				}
+			}
+			if len(coords) > res.ActiveCoords {
+				res.ActiveCoords = len(coords)
+			}
+
+			cGradVal, stats, err := runExhaustiveC99CentralFD(
+				cWork, kd, inShapes, outShape, vjpKD, vjpInShapes, vjpOutShape, inVals, dOutVal, outWeights, coords,
+			)
+			if err != nil {
+				res.Error = fmt.Sprintf("test #%d (G4 C99 FD): %v", tIdx+1, err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+				}
+				break
+			}
+
+			if len(coords) > 0 {
+				if stats.medianRelErr > res.MedianRelErr {
+					res.MedianRelErr = stats.medianRelErr
+				}
+				if stats.maxRelErr >= res.MaxRelErr {
+					res.MaxRelErr = stats.maxRelErr
+					res.WorstCoord = stats.worstCoord
+				}
+				if stats.medianRelErr > G4MaxMedianRelErr || stats.maxRelErr > G4MaxWorstRelErr {
+					res.Error = fmt.Sprintf("test #%d (G4 FD mismatch across %d coords): median=%.3e (limit %.0e), max=%.3e (limit %.0e) at %s (AD=%.10g vs FD=%.10g)",
+						tIdx+1, len(coords), stats.medianRelErr, G4MaxMedianRelErr, stats.maxRelErr, G4MaxWorstRelErr,
+						stats.worstCoord, stats.worstAD, stats.worstFD)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+			}
+
+			// Verify compile-ability of VJP across non-executed targets & G2/G5/G6 execution parity across enabled targets:
+			if !runCEmu {
+				if _, ceErr := CompileKernel(cWork, vjpKD, vjpInShapes, vjpOutShape, TargetCEmu); ceErr != nil {
+					res.Error = fmt.Sprintf("test #%d: c-emu compiler rejected VJP %s: %v", tIdx+1, vjpSel, ceErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+			}
+			if !runMetal {
+				if _, mErr := CompileKernel(cWork, vjpKD, vjpInShapes, vjpOutShape, TargetMetal); mErr != nil {
+					res.Error = fmt.Sprintf("test #%d: Metal compiler rejected VJP %s: %v", tIdx+1, vjpSel, mErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+			}
+
+			if runVM {
+				vm := NewVM(cWork)
+				vmGradVal, vmErr := vm.EvalKernel(vjpKD, vjpInVals)
+				if vmErr != nil {
+					res.Error = fmt.Sprintf("test #%d (vm VJP %s): %v", tIdx+1, vjpSel, vmErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+				if !ValuesApproxEqual(vmGradVal, cGradVal, OracleVMvsCTol, OracleVMvsCTol) {
+					res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit VJP mismatch > %g): vm=%s, c=%s",
+						tIdx+1, OracleVMvsCTol, vmGradVal.String(), cGradVal.String())
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+			}
+
+			if runCEmu {
+				cEmuGradVal, ceErr := EvalCompiledCEmuKernel(cWork, vjpKD, vjpInVals, vjpOutShape)
+				if ceErr != nil {
+					res.Error = fmt.Sprintf("test #%d (c-emu VJP %s): %v", tIdx+1, vjpSel, ceErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+				if !ValuesApproxEqual(cEmuGradVal, cGradVal, tol, tol) {
+					res.Error = fmt.Sprintf("test #%d (c-emu vs 64-bit C VJP %s, tol=%g): c=%s, c-emu=%s",
+						tIdx+1, vjpSel, tol, cGradVal.String(), cEmuGradVal.String())
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+			}
+
+			if runMetal {
+				metalGradVal, mErr := EvalCompiledMetalKernel(cWork, vjpKD, vjpInVals, vjpOutShape)
+				if mErr != nil {
+					res.Error = fmt.Sprintf("test #%d (metal VJP %s): %v", tIdx+1, vjpSel, mErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+				if !ValuesApproxEqual(metalGradVal, cGradVal, tol, tol) {
+					res.Error = fmt.Sprintf("test #%d (metal vs 64-bit C VJP %s, tol=%g): c=%s, metal=%s",
+						tIdx+1, vjpSel, tol, cGradVal.String(), metalGradVal.String())
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+			}
+
+			res.Passed++
+		}
+		results = append(results, res)
+	}
+	return results, firstErr
+}

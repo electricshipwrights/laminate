@@ -427,8 +427,11 @@ kernel mVec: f32[N] xs -> f32[N] [
 kernel mClampAt: f32[3] arr -> { f32. f32 } [
     { arr at: -3. arr at: 99 }
 ]
-kernel mIdivZero: i32 x -> i32 [ x / 0 ]
-kernel mImodZero: i32 x -> i32 [ x % 0 ]
+kernel mGuardedAt: f32[3] arr idx: i32 i -> f32 [
+    (i >= 0 & i < 3) select: (arr at: i) else: 99.0
+]
+kernel mIdivZero: i32 x by: i32 d -> i32 [ x / d ]
+kernel mImodZero: i32 x by: i32 d -> i32 [ x % d ]
 kernel mSqrtNeg: f32 x -> f32 [ x sqrt ]
 `)
 	if err != nil {
@@ -438,28 +441,41 @@ kernel mSqrtNeg: f32 x -> f32 [ x sqrt ]
 	arr, _ := ArrayVal([]Value{FloatVal(10), FloatVal(20), FloatVal(30)})
 	pairOut := PairShape(ScalarShape(KindFloat), ScalarShape(KindFloat))
 
-	gotAt, err := EvalCompiledMetalKernel(cEdge, km["mClampAt:"], []Value{arr}, pairOut)
-	if err != nil {
-		t.Fatalf("EvalCompiledMetalKernel(mClampAt:): %v", err)
-	}
-	wantAt, _ := PairVal(FloatVal(10), FloatVal(30))
-	if !ValuesApproxEqual(gotAt, wantAt, 1e-6, 1e-6) {
-		t.Fatalf("Metal clamped at: mismatch: got %s, want %s", gotAt.String(), wantAt.String())
+	// Step 4 (§6.1 G6): Metal no longer silently clamps unguarded faults; it sets `fault_bits`!
+	if _, err := EvalCompiledMetalKernel(cEdge, km["mClampAt:"], []Value{arr}, pairOut); err == nil {
+		t.Fatalf("expected FAULT_OOB on unguarded Metal OOB at:")
+	} else if fm, ok := ExtractRuntimeFault(err); !ok || fm != FaultOOB {
+		t.Fatalf("expected FaultOOB, got %v", err)
 	}
 
-	gotDiv0, err := EvalCompiledMetalKernel(cEdge, km["mIdivZero:"], []Value{IntVal(42)}, ScalarShape(KindInt))
-	if err != nil || gotDiv0.Kind != KindInt || gotDiv0.I32 != 0 {
-		t.Fatalf("Metal int div-by-zero mismatch: got %v, err %v", gotDiv0, err)
+	// Guarded `select:else:` discards the unselected OOB `at:` taint cleanly on Metal GPU:
+	gotGuardedAt, err := EvalCompiledMetalKernel(cEdge, km["mGuardedAt:idx:"], []Value{arr, IntVal(-3)}, ScalarShape(KindFloat))
+	if err != nil || !ValuesApproxEqual(gotGuardedAt, FloatVal(99.0), 1e-6, 1e-6) {
+		t.Fatalf("Metal guarded at: mismatch: got %v, err %v", gotGuardedAt, err)
 	}
 
-	gotMod0, err := EvalCompiledMetalKernel(cEdge, km["mImodZero:"], []Value{IntVal(42)}, ScalarShape(KindInt))
-	if err != nil || gotMod0.Kind != KindInt || gotMod0.I32 != 0 {
-		t.Fatalf("Metal int mod-by-zero mismatch: got %v, err %v", gotMod0, err)
+	if _, err := EvalCompiledMetalKernel(cEdge, km["mIdivZero:by:"], []Value{IntVal(42), IntVal(0)}, ScalarShape(KindInt)); err == nil {
+		t.Fatalf("expected FAULT_DIV_ZERO on Metal int div-by-zero")
+	} else if fm, ok := ExtractRuntimeFault(err); !ok || fm != FaultDivZero {
+		t.Fatalf("expected FaultDivZero on int /, got %v", err)
 	}
 
-	gotSqrtNeg, err := EvalCompiledMetalKernel(cEdge, km["mSqrtNeg:"], []Value{FloatVal(-4.0)}, ScalarShape(KindFloat))
-	if err != nil || !ValuesApproxEqual(gotSqrtNeg, FloatVal(0.0), 1e-6, 1e-6) {
-		t.Fatalf("Metal negative sqrt clamp mismatch: got %v, err %v", gotSqrtNeg, err)
+	if _, err := EvalCompiledMetalKernel(cEdge, km["mImodZero:by:"], []Value{IntVal(42), IntVal(0)}, ScalarShape(KindInt)); err == nil {
+		t.Fatalf("expected FAULT_DIV_ZERO on Metal int mod-by-zero")
+	} else if fm, ok := ExtractRuntimeFault(err); !ok || fm != FaultDivZero {
+		t.Fatalf("expected FaultDivZero on int %%, got %v", err)
+	}
+
+	if _, err := EvalCompiledMetalKernel(cEdge, km["mSqrtNeg:"], []Value{FloatVal(-4.0)}, ScalarShape(KindFloat)); err == nil {
+		t.Fatalf("expected FAULT_DOMAIN on Metal sqrt(-4.0)")
+	} else if fm, ok := ExtractRuntimeFault(err); !ok || fm != FaultDomain {
+		t.Fatalf("expected FaultDomain on sqrt(-4.0), got %v", err)
+	}
+
+	// Tiny negative `[-1e-6, 0]` clamps cleanly to 0 without faulting across all backends:
+	gotSqrtTiny, err := EvalCompiledMetalKernel(cEdge, km["mSqrtNeg:"], []Value{FloatVal(-5e-7)}, ScalarShape(KindFloat))
+	if err != nil || !ValuesApproxEqual(gotSqrtTiny, FloatVal(0.0), 1e-6, 1e-6) {
+		t.Fatalf("Metal tiny negative sqrt [-1e-6, 0] clamp mismatch: got %v, err %v", gotSqrtTiny, err)
 	}
 }
 

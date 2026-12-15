@@ -1585,19 +1585,25 @@ func ParseJSONValueAs(raw any, target Shape) (Value, error) {
 	case KindZeroCot:
 		return ZeroCotVal(), nil
 	case KindFloat:
-		f, ok := raw.(float64)
+		f, ok := parseSpecialJSONFloat(raw)
 		if !ok {
 			return Value{}, fmt.Errorf("expected float number, got %T (%v)", raw, raw)
 		}
 		return FloatVal64(f), nil
 	case KindFloat64:
-		f, ok := raw.(float64)
+		f, ok := parseSpecialJSONFloat(raw)
 		if !ok {
 			return Value{}, fmt.Errorf("expected float number for f64, got %T (%v)", raw, raw)
 		}
 		return Float64Val(f), nil
 	case KindInt:
 		switch v := raw.(type) {
+		case int:
+			return IntVal(int32(v)), nil
+		case int32:
+			return IntVal(v), nil
+		case int64:
+			return IntVal(int32(v)), nil
 		case float64:
 			iv, err := jsonNumberToI32(v)
 			if err != nil {
@@ -1658,17 +1664,24 @@ func ParseJSONValueAs(raw any, target Shape) (Value, error) {
 		if !ok {
 			return Value{}, fmt.Errorf("expected JSON object for shape %s, got %T", target.ShapeName, raw)
 		}
-		// 1. Idiomatic named-slot JSON object `{"re": -2.0, "im": 0.0}`:
+		// 1. Idiomatic named-slot JSON object `{"re": -2.0, "im": 0.0}` (ZeroCot slots may be null or omitted):
 		allNamedPresent := true
-		for _, sn := range target.SlotNames {
-			if _, ok := obj[sn]; !ok {
+		anyNamedPresent := false
+		for i, sn := range target.SlotNames {
+			if _, ok := obj[sn]; ok {
+				anyNamedPresent = true
+			} else if target.SlotShapes[i].Kind != KindZeroCot {
 				allNamedPresent = false
 				break
 			}
 		}
-		if allNamedPresent {
+		if allNamedPresent && (anyNamedPresent || len(target.SlotNames) == 1 && target.SlotShapes[0].Kind == KindZeroCot) {
 			fields := make([]Value, len(target.SlotNames))
 			for i, sn := range target.SlotNames {
+				if target.SlotShapes[i].Kind == KindZeroCot {
+					fields[i] = ZeroCotVal()
+					continue
+				}
 				fv, err := ParseJSONValueAs(obj[sn], target.SlotShapes[i])
 				if err != nil {
 					return Value{}, fmt.Errorf("%s.%s: %w", target.ShapeName, sn, err)

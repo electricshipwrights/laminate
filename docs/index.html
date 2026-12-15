@@ -831,15 +831,15 @@
   <text x="902" y="79" font-size="12" font-weight="700" fill="#064e3b">Fused .metal (f32 + df64)</text>
   <text x="902" y="99" font-size="10.7" fill="#065f46">&bull; MTLMathModeSafe + precise fma</text>
   <text x="902" y="117" font-size="10.7" fill="#065f46">&bull; Zero-atomic GPU reverse AD</text>
-  <text x="902" y="135" font-size="10.7" font-weight="700" fill="#047857">&bull; IEEE binary64 f64 buffer ABI</text>
+  <text x="902" y="135" font-size="10.7" font-weight="700" fill="#047857">&bull; IEEE f64 &amp; fault_bits ABI</text>
 
   <!-- Stage 4b: Vectorized C99 -->
   <rect x="888" y="176" width="216" height="122" rx="11" fill="#f0fdf4" stroke="#34d399" stroke-width="1.5"/>
   <text x="902" y="199" font-size="11" font-weight="700" fill="#047857" letter-spacing="0.05em">4B &middot; 64-BIT C99 &amp; C-EMU</text>
   <text x="902" y="221" font-size="12" font-weight="700" fill="#064e3b">clang -O3 -ffp-contract=off</text>
   <text x="902" y="241" font-size="10.7" fill="#065f46">&bull; 64-bit double* oracle + c-emu</text>
-  <text x="902" y="259" font-size="10.7" fill="#065f46">&bull; Zero heap / zero call stack</text>
-  <text x="902" y="277" font-size="10.7" font-weight="700" fill="#047857">&bull; G2 1e-6 parity vs Metal GPU</text>
+  <text x="902" y="259" font-size="10.7" fill="#065f46">&bull; 100%-coord 4-step FD (G4)</text>
+  <text x="902" y="277" font-size="10.7" font-weight="700" fill="#047857">&bull; G2/G5/G6 parity vs Metal</text>
 </svg>
       <div class="diagram-caption">
         <strong>Standalone Typed Kernels, Dual Native Targets:</strong> Typed <code class="inline">kernel</code> signatures compile directly via
@@ -885,10 +885,10 @@
     </div>
 
     <div class="callout">
-      <strong>Split-Precision Buffer ABI (<code class="inline">double</code> Oracle vs. Metal <code class="inline">f32</code>/<code class="inline">df64</code>) &amp; Safe Math:</strong>
+      <strong>Split-Precision Buffer ABI (<code class="inline">double</code> Oracle vs. Metal <code class="inline">f32</code>/<code class="inline">df64</code>) &amp; Unified Non-Fatal <code class="inline">fault_bits</code> ABI (<code class="inline">G6</code>):</strong>
       <ul style="margin:0.45rem 0 0; padding-left:1.2rem;">
         <li style="margin-bottom:0.35rem;"><strong>64-Bit C99 Oracle &amp; Split-Precision Metal/<code class="inline">c-emu</code>:</strong> <code class="inline">TargetC</code> evaluates both <code class="inline">f32</code> and <code class="inline">f64</code> in 64-bit IEEE <code class="inline">double*</code> buffers (<code class="inline">clang -O3 -ffp-contract=off</code>, <code class="inline">VM vs C</code> at <code class="inline">1e-13</code>). <code class="inline">TargetMetal</code> (<code class="inline">MTLMathModeSafe</code> + <code class="inline">metal::precise::fma</code>) and <code class="inline">-backend c-emu</code> evaluate <code class="inline">f32</code> in 4-byte <code class="inline">float</code> and <code class="inline">f64</code> in unboxed 2-limb <code class="inline">df64 (hi, lo)</code> (~48&ndash;49 mantissa bits), marshaling <code class="inline">f64</code> across buffers as standard 8-byte IEEE-754 <code class="inline">double</code> (<code class="inline">[1e-28, 1e35]</code> compile-time float literal guard).</li>
-        <li><strong>VM/C99 Traps vs. GPU-Safe Metal Clamping:</strong> Because GPU compute shaders cannot abort mid-dispatch, <code class="inline">TargetMetal</code> uses total/clamped fallbacks where the VM, <code class="inline">TargetC</code>, and <code class="inline">TargetCEmu</code> trap: integer <code class="inline">/</code> or <code class="inline">%</code> by zero returns <code class="inline">0</code>; float <code class="inline">/ 0.0</code> yields IEEE <code class="inline">&plusmn;Inf</code>/<code class="inline">NaN</code>; <code class="inline">x sqrt</code> clamps all <code class="inline">x &lt; 0</code> to <code class="inline">0</code> (whereas CPU backends clamp only <code class="inline">[-1e-6, 0]</code> and trap below <code class="inline">-1e-6</code>); out-of-bounds <code class="inline">at:</code> clamps indices to <code class="inline">[0, len - 1]</code>.</li>
+        <li><strong>Unified Non-Fatal <code class="inline">fault_bits</code> &amp; <code class="inline">select:else:</code> Tainting (<code class="inline">G6</code>):</strong> Neither CPU (<code class="inline">TargetC</code>, <code class="inline">TargetCEmu</code>, VM) nor <code class="inline">TargetMetal</code> aborts mid-dispatch or silently hides numerical faults. Runtime edge cases produce total fallback values tagged with a value-carried 32-bit <code class="inline">FaultMask</code> (<code class="inline">FAULT_DIV_ZERO</code>, <code class="inline">FAULT_DOMAIN</code> for <code class="inline">sqrt &lt; -1e-6</code>, <code class="inline">FAULT_NONFINITE</code>, <code class="inline">FAULT_OOB</code>, <code class="inline">FAULT_NOCONVERGE</code>; <code class="inline">0</code> <code class="inline">W<sub>dyn</sub></code> cost) and merge live output taints into <code class="inline">uint32_t* fault_bits</code> or <code class="inline">device atomic_uint* fault_bits [[buffer(2)]]</code>. Eager <code class="inline">cond select: t else: f</code> propagates <code class="inline">cond.fault | (cond ? t.fault : f.fault)</code>&mdash;discarding unselected arm faults&mdash;while <code class="inline">arr at: idx</code> merges <code class="inline">idx.fault</code>.</li>
       </ul>
     </div>
   </section>
@@ -994,6 +994,7 @@
 <span class="hl-kw">kernel</span> <span class="hl-kw">void</span> lam_gradCis_dOut_2(
     <span class="hl-kw">device</span> <span class="hl-kw">const</span> <span class="hl-kw">float</span>* in_buf [[<span class="hl-prim">buffer</span>(<span class="hl-num">0</span>)]],
     <span class="hl-kw">device</span> <span class="hl-kw">float</span>* out_buf [[<span class="hl-prim">buffer</span>(<span class="hl-num">1</span>)]],
+    <span class="hl-kw">device</span> <span class="hl-kw">atomic_uint</span>* fault_bits [[<span class="hl-prim">buffer</span>(<span class="hl-num">2</span>)]],
     <span class="hl-kw">uint</span> gid [[<span class="hl-prim">thread_position_in_grid</span>]]
 ) {
     <span class="hl-kw">if</span> (gid &gt;= <span class="hl-num">1</span>u) <span class="hl-kw">return</span>;
@@ -1130,11 +1131,11 @@
   <rect x="310" y="64" width="224" height="146" rx="11" fill="#ffffff" stroke="#0284c7" stroke-width="1.9"/>
   <rect x="324" y="76" width="128" height="20" rx="9" fill="#e0f2fe"/>
   <text x="388" y="90" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="700" fill="#0369a1">2 &middot; DETERMINISTIC</text>
-  <text x="324" y="114" font-size="12.5" font-weight="700" fill="#0f172a">./lam check -backend all</text>
-  <text x="324" y="135" font-size="10.8" fill="#334155">&bull; Lexical scope, definite assign</text>
-  <text x="332" y="151" font-size="10.8" fill="#334155">&amp; acyclic shape/call DAG</text>
-  <text x="324" y="171" font-size="10.8" fill="#334155">&bull; Static C99 &amp; Metal layouts</text>
-  <text x="324" y="187" font-size="10.8" fill="#0369a1" font-weight="600">&bull; VM + C99 + Metal parity</text>
+  <text x="324" y="114" font-size="12.5" font-weight="700" fill="#0f172a">./lam check -grad -all</text>
+  <text x="324" y="135" font-size="10.6" fill="#334155">&bull; Scope, DAG &amp; G2/G5/G6 gates</text>
+  <text x="332" y="151" font-size="10.2" fill="#475569">(<tspan font-family="JetBrains Mono, monospace">1e-6</tspan>, repeat &amp; <tspan font-family="JetBrains Mono, monospace">fault_bits</tspan>)</text>
+  <text x="324" y="171" font-size="10.6" fill="#334155">&bull; G4 100%-coord 4-step C99 FD</text>
+  <text x="324" y="187" font-size="10.6" fill="#0369a1" font-weight="600">&bull; VM + C99 + Metal vjp: parity</text>
 
   <!-- Arrow 2 -> 3 -->
   <line x1="534" y1="137" x2="572" y2="137" stroke="#0284c7" stroke-width="2.0" marker-end="url(#wfArr)"/>
@@ -1190,9 +1191,9 @@
         </thead>
         <tbody>
           <tr>
-            <td><strong>1. Multi-Backend Scope, Shape &amp; G2/G3 Parity Gate</strong></td>
-            <td><code class="inline">./lam check -all -backend both|c-emu|all</code></td>
-            <td>Verifies lexical scopes, definite assignment, acyclic <code class="inline">shape</code>/call DAGs, and static layouts; checks 64-bit VM vs <code class="inline">clang -O3 -ffp-contract=off</code> C99 (<code class="inline">1e-13</code>) and <code class="inline">c-emu</code> / live Apple Metal (<code class="inline">MTLMathModeSafe</code>) against default G2 <code class="inline">tol = 1e-6</code> (requiring <code class="inline">g3_budget</code> when <code class="inline">tol &gt; 1e-6</code>).</td>
+            <td><strong>1. Parity, Fault/IEEE &amp; Exhaustive Gradient Gate (<code class="inline">G2</code>&ndash;<code class="inline">G6</code>)</strong></td>
+            <td><code class="inline">./lam check -all [-grad] -backend all</code></td>
+            <td>Verifies lexical scopes, acyclic DAGs, G5 bit-identical repeat dispatches, G6 <code class="inline">fault_bits</code> parity, and G2 <code class="inline">1e-6</code> parity (<code class="inline">g3_budget</code> if loosened); under <code class="inline">-grad</code>, sweeps 4-step central FD across <strong>100% of active input coordinates</strong> on 64-bit C99 (G4: <code class="inline">&le; 1e-5</code> med, <code class="inline">&le; 1e-4</code> max) plus first-class Metal <code class="inline">vjp:</code> parity.</td>
           </tr>
           <tr class="highlight-row">
             <td><strong>2. Static + Dynamic Op Profile</strong></td>
@@ -1393,6 +1394,7 @@
 <span class="hl-kw">kernel</span> <span class="hl-kw">void</span> lam_heelPts_by_2(
     <span class="hl-kw">device</span> <span class="hl-kw">const</span> <span class="hl-kw">float</span>* in_buf [[<span class="hl-prim">buffer</span>(<span class="hl-num">0</span>)]],
     <span class="hl-kw">device</span> <span class="hl-kw">float</span>* out_buf [[<span class="hl-prim">buffer</span>(<span class="hl-num">1</span>)]],
+    <span class="hl-kw">device</span> <span class="hl-kw">atomic_uint</span>* fault_bits [[<span class="hl-prim">buffer</span>(<span class="hl-num">2</span>)]],
     <span class="hl-kw">uint</span> gid [[<span class="hl-prim">thread_position_in_grid</span>]]
 ) {
     <span class="hl-kw">if</span> (gid &gt;= <span class="hl-num">4</span>u) <span class="hl-kw">return</span>;
@@ -1420,6 +1422,7 @@
 <span class="hl-kw">kernel</span> <span class="hl-kw">void</span> lam_wakeField_points_2(
     <span class="hl-kw">device</span> <span class="hl-kw">const</span> <span class="hl-kw">float</span>* in_buf [[<span class="hl-prim">buffer</span>(<span class="hl-num">0</span>)]],
     <span class="hl-kw">device</span> <span class="hl-kw">float</span>* out_buf [[<span class="hl-prim">buffer</span>(<span class="hl-num">1</span>)]],
+    <span class="hl-kw">device</span> <span class="hl-kw">atomic_uint</span>* fault_bits [[<span class="hl-prim">buffer</span>(<span class="hl-num">2</span>)]],
     <span class="hl-kw">uint</span> gid [[<span class="hl-prim">thread_position_in_grid</span>]]
 ) {
     <span class="hl-kw">if</span> (gid &gt;= <span class="hl-num">4</span>u) <span class="hl-kw">return</span>;
@@ -1463,8 +1466,9 @@
 <span class="hl-cmt"># 1. Inspect the 36 Value Smalltalk .lam primitives and their GRAD column</span>
 <span class="hl-entry">$ ./lam primitives</span>
 
-<span class="hl-cmt"># 2. Validate lexical scopes, acyclic DAGs, static GPU layouts, and G2 1e-6 parity (-backend both, c-emu, or all)</span>
+<span class="hl-cmt"># 2. Validate G2 1e-6 parity, G5 repeat determinism, G6 fault_bits, and exhaustive G4 gradients (-grad)</span>
 <span class="hl-entry">$ ./lam check -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json -all -backend both</span>
+<span class="hl-entry">$ ./lam check -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json -all -grad -backend all</span>
 
 <span class="hl-cmt"># 3. Profile identifier-length-invariant static cost (L_static) and dynamic hardware ops/item (W_dyn)</span>
 <span class="hl-entry">$ ./lam stats -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json</span>
