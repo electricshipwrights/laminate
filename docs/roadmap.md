@@ -41,12 +41,12 @@ Evaluating Laminate v1 against **G1–G7** and **C1–C9** exposes eight structu
 Laminate replaces its concatenative frontend with a **braced Scala-inspired language** stratified cleanly across untyped `.lam` math files and fully typed `.lay` layout/schedule/AD files (complete grammar, dispatch rules, and `L_static` ledger in **[`docs/language.md`](language.md)**):
 
 - **Hard `.lam` / `.lay` separation with one shared expression grammar:**
-  - **`.lam` (untyped Scala-lite value math):** Contains `package`, Scala package `import`s (`import stdlib.complex.*`), untyped `case class` shapes (`case class Complex(re, im) { ... }`), nominal-only `extension` blocks (`extension (x: Float) { ... }`, `extension (x: Num) { ... }`, `extension (g: PanelGeom) { ... }`), top-level `val` constant tables, and untyped `def` functions. **No storage or dimension types (`F32`, `F64`, `I32`, `Buf`, `View`, `[M, N]`), no `kernel def`, and no `@grad` ever appear in `.lam`.**
-  - **`.lay` (100% typed Scala layout, schedule, solvers & AD):** Every `case class`, `def`, `kernel def`, and `extension` carries explicit Scala generic type/dimension parameters (`[M, N]`) and concrete types (`F32`, `F64`, `I32`, `Bool`, `Arr[T, K]`, `View[T, N]`, `Buf[T, N]`, `Buf2D[T, M, N]`). Same-directory `foo.lam`, `foo.lay`, and generated `foo.grad.lay` merge into one package scope automatically.
-- **Zero-boilerplate `Shape[T]` auto-lifting:** Every `.lam` `case class Name(f1, ..., fk)` lifts automatically into `.lay` as a 1-parameter uniform type constructor `Name[T]` (`Complex[F64]`, `Vec3[F32]`, `Panel[Vec3[F64]]`, `Dual2[Vec3[F32]]`), so `stdlib` math modules need zero companion `.lay` boilerplate; `.lay` only declares `case class`es for heterogeneous ABI structs (`PanelGeom`, `FacePair`) and buffer bundles (`AMRMesh[C, F]`, `VOFState[C]`).
-- **Single-receiver static acyclic dispatch & compile-time-only `{ params => ... }` lambdas:** Method and operator calls resolve solely on the static receiver (`Float`/`Int` $\rightarrow$ `Num`, or exact `case class`/`Arr`/`View`/`Buf` tag) over an acyclic call DAG, with `{ (a, b) => ... }` automatic tuple untupling and `0` runtime closure allocation.
-- **Eager hardware MUX vs. lazy structured branch:** `select(cond, onTrue, onFalse)` evaluates eagerly into a branchless MUX (with `a && b` and `a || b` lowering to fault-masking `select(a, b, false)` and `select(a, true, b)`), whereas `if (cond) { ... } else { ... }` lowers to lazy structured control flow.
-- **Pure SSA `val`s & single `@grad` annotation with zero mangled names:** Every block is a brace-delimited sequence of `val` bindings (supporting `val (a, b) = pair` destructuring) ending in a result expression. Marking `@grad` on a `.lay` `def` or `kernel def` emits a `grad <fn> { opaque type Tape ...; case class Grad ...; def fwd ...; def bwd ...; def vjp ... }` block into `<stem>.grad.lay`, accessed as `fn.fwd`, `fn.bwd`, `fn.vjp`, `fn.Tape`, and `fn.Grad`.
+  - **`.lam` (untyped Scala-lite value math):** Contains `package`, Scala package `import`s (`import stdlib.complex.*`), untyped `case class` shapes (`case class Complex(re, im) { ... }`), nominal-only `extension` blocks (`extension (x: Float) { ... }`, `extension (x: Num) { ... }`), top-level `val` constant tables, and untyped `def` functions. **`.lam` never depends on `.lay`: no storage or dimension types (`F32`, `F64`, `I32`, `Buf`, `View`, `[M, N]`), no `kernel def`, and no `@grad` ever appear in `.lam`.**
+  - **`.lay` (typed Scala layout, schedule, solvers & AD):** Every `case class`, `def`, `kernel def`, and `extension` carries explicit symbolic dimension parameters (`[M, N]`, usable directly as runtime `I32` witnesses in `.lay` expressions) or bounded value-type parameters (`[T: Float]`, `[T: Val]` on non-kernel declarations) and concrete types (`F32`, `F64`, `I32`, `Bool`, `Arr[T, K]`, `View[T, N]`, `Buf[T, N]`, `Buf2D[T, M, N]`). Same-directory `foo.lam` and `foo.lay` merge into one package scope automatically (`foo.lay` sees all of `foo.lam` with zero self-imports).
+- **`Shape[T]` auto-lifting & companion heterogeneous layout refinement:** Every `.lam` `case class Name(f1, ..., fk)` lifts into `.lay` as a 1-parameter uniform type constructor `Name[T]` (`Complex[F64]`, `Vec3[F32]`, `Panel[Vec3[F64]]`, `Dual2[PanelGeom]`), while companion `foo.lay` may refine heterogeneous `.lam` structs (`PanelGeom`, `FacePair`) with concrete field types (inheriting all `.lam` value methods) or declare buffer-bundle containers (`AMRMesh[C, F]`, `VOFState[C]`).
+- **Single-receiver static acyclic dispatch & compile-time-only `{ params => ... }` lambdas:** Method and operator calls resolve solely on the static receiver (`Float`/`Int` $\rightarrow$ `Num`, or exact `case class`/`Arr`/`View`/`Buf` tag) over an acyclic call DAG, with `{ (a, b) => ... }` automatic tuple untupling, targeted diagnostics for unsupported Scala constructs (`var`, `while`, `match`, `_ + _`, `.scanLeft`), and `0` runtime closure allocation.
+- **Eager hardware MUX vs. lazy structured branch:** `select(cond, onTrue, onFalse)` evaluates eagerly into a branchless MUX (with per-thread `a && b` and `a || b` lowering to fault-masking `select(a, b, false)` and `select(a, true, b)`), whereas `if (cond) { ... } else { ... }` lowers to lazy structured control flow (`View` results disallowed on `if/else`; host stage branches accounted explicitly in `lam stats`).
+- **Pure SSA `val`s & in-memory `@grad` synthesis (zero mangled names, zero checked-in sidecar files):** Every block is a brace-delimited sequence of `val` bindings (supporting `val (a, b) = pair` destructuring) ending in a result expression. Marking `@grad` on a `.lay` `def` or `kernel def` synthesizes immutable multi-call-reusable `fn.Tape`, float-only `fn.Grad`, `fn.fwd`, `fn.bwd`, and `fn.vjp` in memory at compile time (`lam grad foo.lay` dumps readable `.lay` `grad <fn> { ... }` code for inspection, and hand-written `grad <fn> { ... }` blocks in `.lay` override automatic generation).
 
 ---
 
@@ -80,9 +80,9 @@ Rather than adding `-prec` compiler mode flags, Laminate v2 gives each target on
 3. **Polymorphic `.lam` stdlib + expected-type `.lay` literals (no `0.0f` tax):**
    - In `.lay`, bare float literals (`0.0`, `-6.0`, `(1.0, 0.0)`) adopt expected `F32` or `F64` context directly; in `.lam`, float literals remain polymorphic 64-bit constants across `val` bindings, tuple/`case class` slots, and top-level tables (`Gauss9`), specializing per call site so `.lam` libraries work unmodified at both `F32` and `F64`.
    - Runtime `F32` + runtime `F64` requires an explicit `.toF64` or `.toF32` conversion—preventing accidental viral `df64` promotion across a shader.
-   - `.toF64` and `.toF32` recurse over arbitrarily nested tuples, `Arr`s, and value `case class`es (leaving `I32` and `Bool` slots unchanged), so `panel.toF64` widens a whole composite `Panel` in one call (`0` GPU instructions to widen `x: F32 -> df64(x, 0.0f)` on Metal). In `lam grad`, `(toF64)† = toF32` and `(toF32)† = toF64`.
-4. **Compile-time literal exponent range guard (`[1e-28, 1e35]`):**
-   - Because `df64` retains `float32`'s 8-bit exponent range (its `lo` limb underflows below $2^{-102} \approx 2 \times 10^{-31}$), the compiler rejects nonzero float *literals* outside `[1e-28, 1e35]` so literal guard epsilons never silently lose their `lo` limb on Metal `df64`.
+   - On a direct scalar `F32`/`F64` or `I32` receiver (`i.toF64 / N.toF64`), `.toF64` and `.toF32` convert directly to `F64`/`F32`; on composite tuples, `Arr`s, and value `case class`es, they convert float leaves recursively while leaving `I32` and `Bool` fields unchanged (`0` GPU instructions to widen `x: F32 -> df64(x, 0.0f)` on Metal). On float leaves, `(toF64)† = toF32` and `(toF32)† = toF64`.
+4. **Precision-scoped compile-time literal exponent range guard:**
+   - Because `df64` retains `float32`'s 8-bit exponent range (its `lo` limb underflows below $2^{-102} \approx 2 \times 10^{-31}$), nonzero float literals specialized to `F64` must lie in **`[1e-28, 1e35]`** so literal guard epsilons never silently lose their `lo` limb on Metal `df64` (literals specialized to `F32` enforce IEEE normal `float32` range `[1.18e-38, 3.40e38]`).
 
 ---
 
@@ -95,8 +95,8 @@ To support runtime buffer sizes (**C2**), linear solves (**C3, C5**), convergenc
 
 ### 4.1 `.lam` Vocabulary Summary
 
-- **Precision conversions:** `x.toF64` and `x.toF32` (recursive across tuples, `Arr`s, and value `case class`es).
-- **Literal-sized register `Arr` combinators:** `Arr(e0, e1, ...)`, `0 until K`, `arr(idx)`, `arr.size`, `arr.rotate(k)`, `arr.slice(from, dropLast)`, `arr.map { x => ... }`, `a.zip(b)`, `arr.foldLeft(init) { (acc, x) => ... }`, and `arr.scanLeft(init) { (acc, x) => ... }`. Keeping local literal-sized `foldLeft` in `.lam` preserves single-pass register fusion for intra-cell work (e.g. 19-velocity D3Q19 moments + collision or 9-point Gauss quadrature on one panel without DRAM round-trips).
+- **Precision conversions:** `x.toF64` and `x.toF32` (scalar `Float`/`I32` conversion; recursive over float leaves of tuples, `Arr`s, and value `case class`es).
+- **Literal-sized register `Arr` combinators:** `Arr(e0, e1, ...)`, `0 until K`, `arr(idx)`, `arr.size`, `arr.rotate(k)`, `arr.slice(from, dropLast)`, `arr.map { x => ... }`, `a.zip(b)`, `arr.foldLeft(init) { (acc, x) => ... }`, and `arr.scan(init) { (acc, x) => ... }` (`K`-element post-step scan). Keeping local literal-sized `foldLeft` in `.lam` preserves single-pass register fusion for intra-cell work (e.g. 19-velocity D3Q19 moments + collision or 9-point Gauss quadrature on one panel without DRAM round-trips).
 
 ### 4.2 `.lay` Explicit Fusion (`View` vs. `Buf`) & `Solver.*` Vocabulary
 
@@ -104,11 +104,12 @@ To support runtime buffer sizes (**C2**), linear solves (**C3, C5**), convergenc
 
 | Operation | Signature & Lowering |
 |---|---|
-| `buf.view` · `0 until n` · `a.zip(b)` · `v.map { ... }` · `u.shift3d(dims, delta, halo)` | Produce **`View[..., N]` (`0` DRAM bytes, `0` dispatches)**. `halo` is `Halo.Periodic` or `Halo.Zero`; multi-neighbor stencil chains (`addShifted` over `View[F32, N]`) fuse arbitrarily deep in registers until materialized. |
+| `N` · `buf.size` · `view.size` · `mat.rows` · `mat.cols` | Host/register `I32` witnesses bound to symbolic (or literal) dimension `N` (`M`, `N`) with `0` DRAM bytes and `0` dispatches. |
+| `buf.view` · `0 until N` · `a.zip(b)` · `v.map { ... }` · `u.shift3d(dims, delta, halo)` | Produce **`View[..., N]` (`0` DRAM bytes, `0` dispatches)**. `halo` is `Halo.Periodic` or `Halo.Zero`; multi-neighbor stencil chains (`addShifted` over `View[F32, N]`) fuse arbitrarily deep in registers until materialized. |
 | `v.toBuf` · `buf.map { x => ... }` | **1 fused `N`-thread GPU dispatch** materializing `Buf[B, N]` (`buf.map(f)` is shorthand for `buf.view.map(f).toBuf`). |
 | `v.unzipToBuf` | **1 fused `N`-thread SoA GPU dispatch** materializing `View[(A, B, ...), N]` into `(Buf[A, N], Buf[B, N], ...)` without AoS intermediate buffers or mixed-precision struct padding. |
 | `rows.tabulate2d(cols) { (r, c) => ... }` | **1 fused `M * N` 2D dispatch** materializing `Buf2D[Out, M, N]` (e.g. dense BEM matrix or `Dual2` influence assembly). |
-| `xs.fold(zero) { (a, b) => ... }` · `xs.sum` | Fuses compiler-verified associative folds (identity-additive `+`, boolean `&&`/`\|\|`, or lower-index tie-broken `max`/`min` selection on `View` or `Buf`) into a deterministic 2-pass SIMD-group + threadgroup tree reduction (`0` intermediate DRAM when called on a `View`). |
+| `xs.fold(zero) { (a, b) => ... }` · `xs.sum` | Fuses recognized associative folds (identity-additive `+`, boolean `&&`/`\|\|`, or lower-index tie-broken `max`/`min` selection on `View` or `Buf`) into a deterministic 2-pass SIMD-group + threadgroup tree reduction (`0` intermediate DRAM when called on a `View`). |
 | `rows.reduce2d(cols, zero) { (r, c) => ... }` | Tiled / split-K additive 2D GPU reduction (`zero + sum_p f(rows[m], cols[p])` on float-leaf `Acc`) across all `M * P` threads producing `Buf[Acc, M]` with `0` `M * P` DRAM spill. |
 | `buf(i)` · `mat(i, j)` · `dest.scatterAdd(src) { x => ... }` | Bounds-tainted random-access gathers inside `.lay` closures and deterministic multi-target scatter-add (`x => (idx, delta)` or `Arr((i0, d0), (i1, d1), ...)`), lowered on Metal via radix-sort by `(target_idx, source_rank)` + segmented tree reduction in `f32`/`df64` (hoisting a static CSR transpose gather whenever indices are loop-invariant, **G5**). |
 
@@ -119,8 +120,8 @@ To support runtime buffer sizes (**C2**), linear solves (**C3, C5**), convergenc
 | `Solver.luSolve(aMat, rhs)` | Solves dense $A x = b$ (`Buf2D[F64, N, N]`, `Buf[F64, N] -> Buf[F64, N]`). Enforces **G5** bit-identity (`BLAS_THREADING_SINGLE_THREADED`, fixed-block tiled LU, or GPU mixed-precision `simdgroup_matrix` LU + `df64` iterative refinement if CPU solve time bounds **M2**'s 3× gate). Raises `FAULT_NOCONVERGE` on singular pivot (**G6**). |
 | `Solver.pcg(rhs, x0, tol, maxIters)(operator = ..., precond = ...)`<br>`Solver.bicgstab(rhs, x0, tol, maxIters)(operator = ..., precond = ...)` | Matrix-free Krylov solvers for SPD (`pcg`) and nonsymmetric (`bicgstab`) operators (`Buf[T, N] => Buf[T, N]`). Supports mixed-precision defect correction (`df64` outer defect + `df64` inner products wrapping `f32` Multigrid V-cycle sweeps, **C5**). Raises `FAULT_NOCONVERGE` if relative residual `> tol` at `maxIters` (**G6**). |
 | `Solver.converge(x0, tol, maxIters) { x => ... }` | Iterates `x => (xNext, relRes)` until dimensionless relative residual `relRes <= tol` (recommended `1e-8` in `F64`, enforced by `lam check -grad` **G4**); raises `FAULT_NOCONVERGE` on `maxIters`. |
-| `Solver.evolve(state0, steps, checkpoints) { s => ... }` | Runs `steps: I32` in ping-pong buffers (`0` snapshots in primal calls; fixed `checkpoints`-slot offline Revolve ring in `.fwd`/`.bwd`/`.vjp`, **C7**). |
-| `if (cond) { ... } else { ... }` | Host-dispatched conditional over scalar `cond: Bool` (dispatches only the taken branch). |
+| `Solver.evolve(state0, steps, checkpoints) { s => ... }` | Runs `steps: I32` in ping-pong buffers (`0` snapshots in primal calls; `checkpoints` read-only anchor snapshots in `.fwd` `Tape` + transient replay scratch in `.bwd`, **C7**). |
+| `if (cond) { ... } else { ... }` | Host-dispatched conditional over scalar `cond: Bool` (non-`View` return; dispatches only the taken branch, accounted as `min..max` dispatches in `lam stats`). |
 
 ### 4.3 Compile-Time Partial Evaluation & Constant-Table Hoisting
 
@@ -133,14 +134,14 @@ Ahead of `W_dyn` (`lam stats`), `lam grad`, and C99/Metal codegen, `lam` runs a 
 
 ---
 
-## 5. Structured Two-Level Reverse-Mode AD (`@grad` & `<stem>.grad.lay`)
+## 5. Structured Two-Level Reverse-Mode AD (`@grad`, In-Memory Synthesis, & `grad f` Overrides)
 
-Laminate has **one** AD annotation—`@grad`, placed on `.lay` `def`s and `kernel def`s—and generates **zero mangled top-level names**:
+Laminate has **one** AD annotation—`@grad`, placed on `.lay` `def`s and `kernel def`s—with **zero mangled top-level names** and **zero checked-in sidecar files**:
 
-- **Structured companion members on `@grad def f`:** `lam grad foo.lay` emits a `grad f { ... }` companion block into `foo.grad.lay` always defining **`f.Tape`** (`opaque type`), **`f.Grad`** (`case class` omitting non-differentiable `I32`/`Bool`/`AMRMesh` parameters, with synthesized `+`, `*`, and `.dot(...)` on scalar `Grad` structs), **`f.fwd`**, **`f.bwd`**, and **`f.vjp`** (`{ val (_, t) = fwd(...); bwd(t, dOut) }`).
-- **Zero sidecar bootstrap cycle & zero shader duplication:** Because `f.Tape` (opaque), `f.Grad`, `f.fwd`, `f.bwd`, and `f.vjp` signatures are 100% determined from `@grad def f`'s typed `.lay` header in Pass 0, **`lam grad foo.lay` never reads `foo.grad.lay`** (even when `bodyDual3` calls `quad1Img.fwd`/`bwd` or a 2nd-order `@grad` kernel differentiates through an inner `.vjp`). On exported `@grad kernel def`s, Metal compiles the `fwd` and `bwd` shaders once, while host callers get both one-shot `f.vjp` and tape-caching `f.fwd` + `f.bwd` (saving an entire redundant forward run across IPOPT's `eval_f` / `eval_grad_f` callbacks).
+- **Structured companion members & uniform float-only `Cot(T)`:** `@grad def f` exposes **`f.Tape`** (opaque, immutable, multi-call reusable), **`f.Grad`** (float-only cotangent `case class` stripping `I32`/`Bool` fields uniformly via canonical `<Struct>Cot` shapes, with synthesized `+`, `*`, and `F64`-widening `.dot(...)` on scalar `Grad` structs), **`f.fwd`**, **`f.bwd`**, and **`f.vjp`** (`{ val (_, t) = fwd(...); bwd(t, dOut) }`).
+- **In-memory synthesis, `lam grad` inspection, & custom `grad f` overrides:** Because `f.Tape` (opaque), `f.Grad`, `f.fwd`, `f.bwd`, and `f.vjp` signatures are determined from `@grad def f`'s `.lay` header in Pass 0, `lam check` / `lam compile` / `lam stats` synthesize `@grad` implementations in memory in one bottom-up pass (no `.grad.lay` file on disk, no hash staleness). `lam grad foo.lay` dumps the generated `grad <fn> { ... }` `.lay` code for inspection, while an explicit `grad f { ... }` block in `foo.lay` overrides automatic differentiation with a typechecked custom adjoint. On exported `@grad kernel def`s, Metal compiles the `fwd` and `bwd` shaders once, exposing both one-shot `f.vjp` and tape-caching `f.fwd` + `f.bwd` for IPOPT.
 
-| `.lay` Construct | Reverse-Mode Lowering (`grad f` in `.grad.lay`) | Memory & Determinism |
+| `.lay` Construct | Reverse-Mode Lowering (`grad f`) | Memory & Determinism |
 |---|---|---|
 | `View` / `Buf` `map`, `toBuf`, `unzipToBuf`, `tabulate2d` | 1D `toBuf` / `unzipToBuf` $\rightarrow$ fused `View` / `Buf` pullback (`0` atomics); `tabulate2d` $\rightarrow$ two `reduce2d` passes summing row and column cotangents | Zero atomics; bit-identical (**G5**) |
 | `shift3d(dims, delta, halo)` | Adjoint is `shift3d(dims, -delta, halo)`. A $K$-point nonlinear stencil runs 1 `Buf[Arr[T, K], N]` partial-cotangent pass + 1 shifted-sum pass (linear constant stencils fuse to 1 zero-buffer pass) | Zero atomics, zero CSR tables; accounted explicitly in `lam stats` |
@@ -149,7 +150,7 @@ Laminate has **one** AD annotation—`@grad`, placed on `.lay` `def`s and `kerne
 | `Solver.luSolve(aMat, rhs)` | `Tape` saves $LU$ factors + $x$; `bwd` solves $A^T\lambda = \bar{x}$ in $O(N^2)$, sets $\bar{b} = \lambda$, and fuses $-\lambda_i x_j$ directly into `tabulate2d`'s `reduce2d` VJP | **$O(1)$ extra matrices** ($\bar{A}$ never materialized when fused with `tabulate2d`) |
 | `Solver.pcg` / `Solver.bicgstab` | `Tape` saves $x^*$ (`0` Krylov steps taped); `bwd` solves $A^T\lambda = \bar{x}$ (`bicgstab` synthesizes zero-tape linear transpose `precondT` with `GradZero` wrt params) and runs `operator`'s VJP once at $(x^*, -\lambda)$ | **Zero Krylov steps taped**; `FAULT_NOCONVERGE` on primal or adjoint miss |
 | `Solver.converge` | **Implicit Function Theorem** at $x^*$: `Tape` saves only $x^*$; `bwd` solves $(I - J_x^T)\lambda = \bar{x}^*$ via `bicgstab` at `tol_adj <= tol`, then runs `step`'s param VJP once at $x^*$ | **$O(1)$ memory**; gradient follows converged root (**C4**), verified by `lam check -grad` (**G4**) |
-| `Solver.evolve` | `fwd` populates a **fixed `checkpoints`-slot offline Revolve ring** in `Tape`; `bwd` replays short spans inside the ring | **$O(\text{checkpoints})$ memory** independent of `steps` (**C7**); `fwd`/`bwd` split avoids re-running primal step `0..T` in IPOPT |
+| `Solver.evolve` | `fwd` records **`checkpoints` read-only anchor snapshots** in `Tape`; `bwd` replays short spans in transient internal scratch without mutating `Tape` | **$O(\text{checkpoints})$ memory** independent of `steps` (**C7**); immutable `Tape` reusable across `bwd` calls |
 
 ---
 
@@ -211,13 +212,26 @@ kernel def kochinRw[M, P](
 }
 ```
 
-Running `lam grad kochin.lay` writes `kochin.grad.lay` containing `grad kochinRw { opaque type Tape ...; case class Grad[M, P] ...; kernel def fwd ...; kernel def bwd ...; kernel def vjp ... }`, automatically transposing `reduce2d` from `(M, P) -> Buf[Complex[F64], M]` to `(P, M) -> Buf[Panel[Vec3[F64]], P]` with zero atomics.
+At compile time, `kochinRw` synthesizes `kochinRw.Tape`, `kochinRw.Grad[M, P]`, `kochinRw.fwd`, `kochinRw.bwd`, and `kochinRw.vjp` in memory (inspectable via `lam grad kochin.lay`), transposing `reduce2d` from `(M, P) -> Buf[Complex[F64], M]` to `(P, M) -> Buf[Panel[Vec3[F64]], P]` with zero atomics.
 
 **Kochin precision & G7 speed budget (estimates to verify before Stage 1 cutover):** Rather than paying `28×` `df64` SFU cost on redundant per-pair geometry, `kochin.lay` precomputes panel quadrature geometry (`x1 - x0`, normals, areas) once in an explicit `O(P)` `val panelGeoms: Buf[..., P] = panels.map { ... }` stage before `reduce2d`. Inside the $O(M \times P)$ pair closure (~$1.5 \times 10^6$ quadrature evaluations), full `df64` phase reduction + hybrid Horner `sincos`/`exp` runs ~0.15 GFLOPs FP32 (`< 0.2 ms` GPU ALU time on M-series silicon), so end-to-end **G7** (`>= 1.5×` Stage 1 Search speedup on Balanced grids) is gated primarily by Amdahl's Law and Metal command-buffer batching (`encode(into:)`).
 
-### Stage 1 `froude_blended`: Shared-Tape `Dual2` Matrix Assembly (`froude.lay`)
+### Stage 1 `froude_blended`: Shared-Tape `Dual2` Matrix Assembly (`froude.lam` + `froude.lay`)
 
 ```scala
+// froude.lam — standalone untyped value shapes & panel quadrature
+package hydro.froude
+
+import stdlib.vec3.*
+
+case class Dual2(v, d0, d1)
+case class PanelGeom(p0, p1, p2, p3, center, normal, area, diag)
+
+def quadSd(pt, geom, active) = { ... }
+```
+
+```scala
+// froude.lay — refines PanelGeom layout and assembles Dual2 influence matrix from shared quad1Img.Tape
 package hydro.froude
 
 import stdlib.vec3.*
@@ -226,7 +240,6 @@ case class PanelGeom(
   p0: Vec3[F32], p1: Vec3[F32], p2: Vec3[F32], p3: Vec3[F32],
   center: Vec3[F32], normal: Vec3[F32], area: F32, diag: F32,
 )
-case class Dual2(v, d0, d1)
 
 @grad
 def quad1Img(pt: Vec3[F32], geom: PanelGeom, active: Bool): (F32, F32) = {
@@ -238,7 +251,7 @@ kernel def bodyDual3[M, N](
   panels: Buf[Dual2[PanelGeom], N],
 ): Buf2D[(Dual2[F32], Dual2[F32]), M, N] = {
   pts.tabulate2d(panels) { (pt, pan) =>
-    val ((b, c), tape) = quad1Img.fwd(pt.v, pan.v, true)
+    val ((b, c), tape) = quad1Img.fwd(pt.v, pan.v, active = true)
     val gb = quad1Img.bwd(tape, (1.0, 0.0))
     val gc = quad1Img.bwd(tape, (0.0, 1.0))
     (
@@ -315,22 +328,28 @@ kernel def vofStage3[P, C, F](
 
 ---
 
-## 8. Phased Implementation Order & Adoption Tiers
+## 8. Phased Implementation Order, Prototype Reuse, & Adoption Tiers
+
+### Reuse From the PRs #2–#7 Prototype Stack (`feat/core-lay-compiler`)
+
+Phase 1 builds directly atop the `feat/core-lay-compiler` compiler stack (PRs #2, #3, #4, #5, #7; superseding and closing PR #6) rather than starting from v1 concatenative `main`:
+- **Preserved (~80–85% of compiler & runtime):** Split-precision `SymVal` & Metal `df64` / Cody–Waite runtime (`pkg/lam/{types.go,math64.go,df64_runtime.go}`), 64-bit partial evaluator with `KnownFault` & `constant`-memory table hoisting (`pkg/lam/peval.go`), non-fatal `fault_bits` ABI & step-scanned central-FD `lam check -grad` (`pkg/lam/{fault.go,grad_check.go,lay_grad_check.go}`), per-thread ANF reverse-mode differentiator & C99/Metal codegen (`pkg/lam/{grad.go,compile.go,vm.go}`), and `.lay` multi-buffer C99/Metal lowering, static associativity checker, and 2-pass SIMD/threadgroup `fold` / split-K `reduce2d` kernels (`pkg/lam/{lay_vm.go,lay_assoc.go,lay_compile.go,lay_compile_reduce_metal.go}`).
+- **Replaced (~15–20% frontend & surface corpus):** Value Smalltalk lexer/parser/selector-mangling & stale-AD stripping (`pkg/ast/*`), rewired to the braced Scala `.lam`/`.lay` parser, one-way companion/package loader, bidirectional `.lay` typechecker (`View` vs. `Buf`, `unzipToBuf`, `[M, N]` vs. `[T: Float]`), in-memory `@grad` synthesis + `lam grad` `.lay` pretty-printer, and ported `stdlib` / `examples`.
 
 Each module completed in Phases 1–3 progresses through `Chine#178`'s three adoption tiers (**Experimental $\rightarrow$ Optional $\rightarrow$ Default**):
 
 ### Phase 1 — Braced Scala-Lite `.lam` + Typed `.lay` Frontend, Split Precision, Structured `@grad`, and Swift Codegen
-*Lands the stratified `.lam` + `.lay` frontend over the split-precision `SymVal`/ANF backend, then brings `Kochin` + `.vjp` and closed-form **M1** (`panel_influence` primal/`.vjp` and fixed-waterline `lam_hydro` `Volume, CB, BM_L`) through **Experimental $\rightarrow$ Optional $\rightarrow$ Default** and re-baselines Chine's `froude_blended` onto v2.*
+*Ports the stratified Scala `.lam` + `.lay` frontend onto the `feat/core-lay-compiler` split-precision `SymVal`/ANF backend, then brings `Kochin` + `.vjp` and closed-form **M1** (`panel_influence` primal/`.vjp` and fixed-waterline `lam_hydro` `Volume, CB, BM_L`) through **Experimental $\rightarrow$ Optional $\rightarrow$ Default** and re-baselines Chine's `froude_blended` onto v2.*
 
 1. **Unified `.lam` / `.lay` Scala-family parser, static types, & `View`/`Buf` lowering ([`docs/language.md`](language.md)):**
-   - Implement the shared braced lexer/parser (`pkg/ast/`) enforcing `.lam` untyped purity (only nominal `extension (x: Tag)` receivers; no `: Type`, `kernel def`, or `@grad`) and `.lay` full typing (`[M, N]`, `F32`/`F64`/`I32`/`Bool`, `Arr[T, K]`, `View[T, N]`, `Buf[T, N]`, `Buf2D[T, M, N]`, auto-lifted `Shape[T]`, `unzipToBuf`, companion `foo.lam` + `foo.lay` + `foo.grad.lay` merging, and `stdlib.*` / workspace Scala package imports).
+   - Implement the shared braced lexer/parser (`pkg/ast/`) with targeted Scala-subset diagnostics (`var`, `while`, `match`, `_ + _`, `.scanLeft`), enforcing strict one-way `.lam` untyped purity (no `.lay` dependencies, `: Type`, `kernel def`, or `@grad`) and `.lay` full typing (`[M, N]` `I32` witnesses vs. `[T: Float]`/`[T: Val]`, `F32`/`F64`/`I32`/`Bool`, `Arr[T, K]`, `View[T, N]`, `Buf[T, N]`, `Buf2D[T, M, N]`, auto-lifted `Shape[T]` + companion heterogeneous layout refinement, `unzipToBuf`, companion `foo.lam` + `foo.lay` merging, and `stdlib.*` / workspace Scala package imports).
    - Port `stdlib`, `examples/geometry`, and `examples/stencil3d` to `.lam` + `.lay`, retiring `lam pipeline -schedule` and re-baselining `L_static` while preserving `W_dyn`.
 2. **Split precision (`C1`, `G2–G4`), 64-bit partial evaluation, & `fault_bits` (`G4–G6`):**
-   - Recursive `.toF64` / `.toF32`, expected-type `.lay` float literals, `[1e-28, 1e35]` literal range guard, 64-bit C/VM oracle (`-ffp-contract=off`), `c-emu`, and Metal `df64` under `MTLMathModeSafe`.
+   - Scalar & recursive `.toF64` / `.toF32`, expected-type `.lay` float literals, precision-scoped literal range guards (`[1e-28, 1e35]` on `F64`, `[1.18e-38, 3.40e38]` on `F32`), 64-bit C/VM oracle (`-ffp-contract=off`), `c-emu`, and Metal `df64` under `MTLMathModeSafe`.
    - 64-bit `Known` / `KnownFault` constant folding, `constant`-memory `Arr` table hoisting (`Gauss9`), budgeted `foldLeft` unrolling, `select` / `&&` / `||` `fault_bits` taint masking, and `lam check -grad` full-coordinate central-FD verification.
-3. **Structured `@grad` & `<stem>.grad.lay` companion codegen:**
-   - Pass-0 header registration of `f.Tape`, `f.Grad` (omitting non-differentiable fields + synthesizing scalar `.dot(...)`), `f.fwd`, `f.bwd`, and `f.vjp` so `lam grad foo.lay` generates `foo.grad.lay` in one bottom-up pass without reading stale sidecars.
-   - Verified-associative 2-pass GPU tree reductions (`fold`, `sum`) and 2D split-K `reduce2d` + transposed reverse adjoints.
+3. **In-memory `@grad` synthesis, custom `grad f` overrides, & `lam grad` inspection:**
+   - Pass-0 header registration of immutable `f.Tape`, uniform float-only `f.Grad` (`<Struct>Cot` stripping non-float slots + synthesizing `F64`-widening scalar `.dot(...)`), `f.fwd`, `f.bwd`, and `f.vjp`, with single-pass in-memory AD synthesis, `lam grad` `.lay` pretty-printing, and typechecked `grad f { ... }` overrides in `.lay`.
+   - Recognized-associative 2-pass GPU tree reductions (`fold`, `sum`) and 2D split-K `reduce2d` + transposed reverse adjoints.
 4. **Swift `callAsFunction` bindings (`C8`, `G1`, `G7`) & `laminate-physics` / Chine Stage 1 migration:**
    - Ship `lam compile -target swift` generating `@frozen public struct` shapes, callable kernel structs (`kochinRw(...)`, `.fwd`, `.bwd`, `.vjp`, `encode(into: MTLCommandBuffer)`), `LaminateFault` errors, and SHA-256 provenance headers (**G1**).
    - Migrate `laminate-physics` (`froude`, `kochin`, closed-form `M1`), profile Chine Stage 1 (`Kochin` Amdahl stop rule in §9.6), and regenerate `LaminateFroude*.swift` directly from `froude.lam` + `froude.lay` (retiring `gen_chine_froude_shaders.py`).
