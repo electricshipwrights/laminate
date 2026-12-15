@@ -3854,7 +3854,10 @@ func compileBodyInternal(
 	for i := range paramShapes {
 		peParamShapes[i] = DefaultConcreteShape(paramShapes[i])
 	}
-	peRes, err := PartialEvalBody(corpus, body, hasSelf, peSelfShape, paramNames, peParamShapes, PEOptions{HoistInlineConstArrays: true})
+	peRes, err := PartialEvalBody(corpus, body, hasSelf, peSelfShape, paramNames, peParamShapes, PEOptions{
+		HoistInlineConstArrays: true,
+		ReturnShape:            expectedOut,
+	})
 	if err != nil {
 		return nil, err
 	}
