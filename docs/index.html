@@ -161,6 +161,9 @@
     padding: 0.14em 0.42em;
     border-radius: 5px;
   }
+  .phase-card code.inline {
+    overflow-wrap: anywhere;
+  }
 
   .card {
     background: var(--surface);
@@ -786,20 +789,20 @@
   <path d="M 254 128 L 296 106" fill="none" stroke="#0284c7" stroke-width="1.9" marker-end="url(#arrBlue)"/>
   <path d="M 254 214 L 296 236" fill="none" stroke="#7c3aed" stroke-width="1.9" marker-end="url(#arrPurple)"/>
 
-  <!-- Stage 2a: SymVal Symbolic Abstract Interpreter -->
+  <!-- Stage 2a: 64-Bit Partial Eval & SymVal SROA -->
   <rect x="302" y="34" width="268" height="122" rx="11" fill="#f0f9ff" stroke="#38bdf8" stroke-width="1.5"/>
-  <text x="318" y="57" font-size="11" font-weight="700" fill="#0369a1" letter-spacing="0.05em">2A &middot; SYMVAL INTERPRETER (SROA)</text>
-  <text x="318" y="79" font-size="12" font-weight="700" fill="#0f172a">Compile-Time Shape &amp; Block Elimination</text>
-  <text x="318" y="99" font-size="10.8" fill="#334155">Inlines <tspan font-family="JetBrains Mono, monospace">[ :x | ... ]</tspan>, traits &amp; plies;</text>
-  <text x="318" y="116" font-size="10.8" fill="#334155">unboxes nested <tspan font-family="JetBrains Mono, monospace">shape</tspan> &amp; <tspan font-family="JetBrains Mono, monospace">{ a. b }</tspan> trees</text>
+  <text x="318" y="57" font-size="11" font-weight="700" fill="#0369a1" letter-spacing="0.04em">2A &middot; 64-BIT PEVAL &amp; SYMVAL SROA</text>
+  <text x="318" y="79" font-size="12" font-weight="700" fill="#0f172a">Partial Eval, Fold Unroll &amp; Unboxing</text>
+  <text x="318" y="99" font-size="10.7" fill="#334155">Folds <tspan font-family="JetBrains Mono, monospace">Known</tspan> ops w/ <tspan font-family="JetBrains Mono, monospace">KnownFault</tspan> (0 W_dyn);</text>
+  <text x="318" y="116" font-size="10.7" fill="#334155">unrolls &le;32-trip folds &amp; unboxes <tspan font-family="JetBrains Mono, monospace">shape</tspan>s</text>
   <text x="318" y="136" font-family="JetBrains Mono, monospace" font-size="10.0" font-weight="700" fill="#0284c7">&rarr; Flat SSA scalar registers (0 heap / box)</text>
 
   <!-- Stage 2b: lam grad ANF Reverse-Mode AD -->
   <rect x="302" y="176" width="268" height="122" rx="11" fill="#faf5ff" stroke="#a855f7" stroke-width="1.5"/>
-  <text x="318" y="199" font-size="11" font-weight="700" fill="#6d28d9" letter-spacing="0.05em">2B &middot; ./LAM GRAD ANF REVERSE AD</text>
-  <text x="318" y="221" font-size="12" font-weight="700" fill="#1e1b4b">Source-to-Source .lam &rarr; .lam VJP</text>
-  <text x="318" y="241" font-family="JetBrains Mono, monospace" font-size="10.3" fill="#4c1d95">shape ...Grad / ...Tape + ZeroCot slots</text>
-  <text x="318" y="260" font-size="10.8" fill="#334155">Emits typed <tspan font-family="JetBrains Mono, monospace">vjp:</tspan>, <tspan font-family="JetBrains Mono, monospace">Fwd</tspan> &amp; <tspan font-family="JetBrains Mono, monospace">bwd:</tspan> methods</text>
+  <text x="318" y="199" font-size="11" font-weight="700" fill="#6d28d9" letter-spacing="0.04em">2B &middot; ./LAM GRAD ANF REVERSE AD</text>
+  <text x="318" y="221" font-size="12" font-weight="700" fill="#1e1b4b">0_adj Pruning &amp; Guarded Adjoints</text>
+  <text x="318" y="241" font-family="JetBrains Mono, monospace" font-size="9.8" fill="#4c1d95">Grad &amp; Tape shapes &middot; ZeroCot + 0_adj</text>
+  <text x="318" y="260" font-size="10.7" fill="#334155">Skips unselected <tspan font-family="JetBrains Mono, monospace">select:else:</tspan> arm VJPs</text>
   <text x="318" y="280" font-family="JetBrains Mono, monospace" font-size="10.4" font-weight="700" fill="#6d28d9">&rarr; Feeds directly back into SymVal SROA</text>
 
   <!-- Loop arrow from 2b -> 2a & arrows -> Stage 3 -->
@@ -807,16 +810,16 @@
   <line x1="570" y1="95" x2="612" y2="142" stroke="#0284c7" stroke-width="1.9" marker-end="url(#arrBlue)"/>
   <line x1="570" y1="237" x2="612" y2="190" stroke="#7c3aed" stroke-width="1.9" marker-end="url(#arrPurple)"/>
 
-  <!-- Stage 3: Target-Aware Pull-Array Lowering -->
+  <!-- Stage 3: Constant Hoisting & Target-Aware Pull-Array Lowering -->
   <rect x="618" y="76" width="224" height="180" rx="11" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
-  <text x="632" y="100" font-size="11" font-weight="700" fill="#334155" letter-spacing="0.05em">3 &middot; PULL-ARRAY FUSION</text>
-  <text x="632" y="122" font-size="12" font-weight="700" fill="#0f172a">Target-Aware SOAC Lowering</text>
-  <text x="632" y="144" font-size="10.8" fill="#334155">&bull; <tspan font-weight="700">TargetC:</tspan> hoists captured</text>
-  <text x="642" y="160" font-size="10.6" fill="#475569">tables into CPU L1 cache</text>
-  <text x="632" y="182" font-size="10.8" fill="#334155">&bull; <tspan font-weight="700">TargetMetal:</tspan> streams lazy</text>
-  <text x="642" y="198" font-size="10.6" fill="#475569">pull-arrays (&gt;64f) in regs</text>
-  <text x="632" y="220" font-size="10.8" fill="#334155">&bull; <tspan font-weight="700">shift3d:by:</tspan> 1-float stencil</text>
-  <text x="642" y="236" font-size="10.6" fill="#047857" font-weight="600">0 B per-thread DRAM spills</text>
+  <text x="632" y="100" font-size="10.8" font-weight="700" fill="#334155" letter-spacing="0.04em">3 &middot; CONST &amp; PULL FUSION</text>
+  <text x="632" y="122" font-size="11.8" font-weight="700" fill="#0f172a">Constant &amp; SOAC Lowering</text>
+  <text x="632" y="144" font-size="10.6" fill="#334155">&bull; <tspan font-weight="700">Known LUTs:</tspan> Metal <tspan font-family="JetBrains Mono, monospace">constant</tspan></text>
+  <text x="642" y="160" font-size="10.5" fill="#475569">&amp; C99 <tspan font-family="JetBrains Mono, monospace">static const</tspan> memory</text>
+  <text x="632" y="182" font-size="10.6" fill="#334155">&bull; <tspan font-weight="700">TargetMetal:</tspan> streams lazy</text>
+  <text x="642" y="198" font-size="10.5" fill="#475569">pull-arrays (&gt;64f) in regs</text>
+  <text x="632" y="220" font-size="10.6" fill="#334155">&bull; <tspan font-weight="700">shift3d:by:</tspan> 1-float stencil</text>
+  <text x="642" y="236" font-size="10.6" fill="#047857" font-weight="600">0 B per-thread stack/DRAM spill</text>
 
   <!-- Arrows 3 -> 4a / 4b -->
   <path d="M 842 136 L 882 96" fill="none" stroke="#059669" stroke-width="1.9" marker-end="url(#arrEmerald)"/>
@@ -858,14 +861,14 @@
       </div>
 
       <div class="phase-card">
-        <div class="step-tag">Mechanism 2 &middot; Target-Aware Pull-Arrays</div>
-        <h4>CPU L1 Hoisting vs. GPU Zero-Spill Streaming</h4>
+        <div class="step-tag">Mechanism 2 &middot; Partial Eval, Constant LUTs &amp; Pull-Arrays</div>
+        <h4>Metal <code class="inline">constant</code> Hoisting, Fold Unrolling &amp; Zero-Spill Streaming</h4>
         <p>
-          Every <code class="inline">collect:</code> / <code class="inline">with:collect:</code> produces a lazy pull-array closure
-          <code class="inline">ElemAt(idxExpr)</code>. When a computed array is captured into an outer parallel loop,
-          <code class="inline">TargetC</code> materializes it once in CPU L1 cache, whereas <code class="inline">TargetMetal</code>
-          keeps arrays <code class="inline">&gt; 64</code> floats lazy so GPU threads stream values in registers with
-          <strong>0 bytes of per-thread stack/DRAM spill</strong>.
+          Ahead of <code class="inline">W<sub>dyn</sub></code>, <code class="inline">grad</code>, and codegen, 64-bit partial evaluation folds
+          <code class="inline">Known</code> expressions with value-carried <code class="inline">KnownFault</code> tainting (<code class="inline">0</code> <code class="inline">W<sub>dyn</sub></code>),
+          unrolls literal folds (<code class="inline">&le; 32</code> cumulative trip product, <code class="inline">&le; 512</code> ops), and hoists
+          <code class="inline">Known</code> tables (including compile-time Newton LUTs) into Apple Metal <code class="inline">constant</code> / C99 <code class="inline">static const</code> memory,
+          while streaming runtime pull-arrays <code class="inline">&gt; 64</code> floats in GPU registers with <strong>0 bytes of per-thread spill</strong>.
         </p>
       </div>
 
@@ -897,9 +900,11 @@
     <h2>4. ANF Source-to-Source Reverse-Mode AD (<code class="inline">./lam grad</code>)</h2>
     <p>
       Because Value Smalltalk has <strong>pure value semantics</strong>&mdash;no mutable slot writes, no reference aliasing, and no global state&mdash;<code class="inline">./lam grad</code>
-      (<code class="inline">pkg/lam/grad.go</code>) monomorphizes any first-order <code class="inline">kernel</code> or helper ply into
-      Administrative Normal Form (ANF), runs static activity analysis, and synthesizes readable, self-contained
-      <strong>Value Smalltalk <code class="inline">shape</code>s, plies, and <code class="inline">kernel</code>s</strong>:
+      (<code class="inline">pkg/lam/grad.go</code>) runs 64-bit partial evaluation, monomorphizes any first-order <code class="inline">kernel</code> or helper ply into
+      Administrative Normal Form (ANF), intersects forward activity with backward <strong>structural-zero (<code class="inline">0_adj</code>) reachability</strong>
+      (eliding <code class="inline">dx + 0_adj &rarr; dx</code>, pruning dead composite slots from <code class="inline">Tape</code>, and gating <code class="inline">select:else:</code> arm adjoints
+      behind the primal condition so guarded denominators like <code class="inline">(d = 0.0) select: 0.0 else: n / d</code> never evaluate <code class="inline">0.0 * Inf = NaN</code> or trap in reverse mode),
+      and synthesizes readable <strong>Value Smalltalk <code class="inline">shape</code>s, plies, and <code class="inline">kernel</code>s</strong>:
     </p>
 
     <div class="table-wrap">
