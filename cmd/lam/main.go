@@ -366,16 +366,16 @@ func cmdGrad(args []string) error {
 		return err
 	}
 	if *target == "" {
-		// No -word: regenerate the gradient sidecar from the file's `grad '...'` directives.
+		// No -word: regenerate the gradient sidecar from the file's `<grad>` pragmas.
 		if *inSpec != "" || *activeSpec != "" || *outName != "" || *split || *keepPrimal || *writeInPlace {
-			return fmt.Errorf("without -word, lam grad regenerates the sidecar from the file's grad directives and takes no other options (put them in the directive)")
+			return fmt.Errorf("without -word, lam grad regenerates the sidecar from the file's <grad> pragmas and takes no other options (put them in the pragma)")
 		}
 		path, n, err := lam.RegenerateGradSidecar(*corpusPath)
 		if err != nil {
 			return err
 		}
 		if n == 0 {
-			fmt.Printf("%s has no grad directives; no sidecar\n", *corpusPath)
+			fmt.Printf("%s has no <grad> pragmas; no sidecar\n", *corpusPath)
 			return nil
 		}
 		fmt.Printf("Wrote %d gradient(s) into %s\n", n, path)

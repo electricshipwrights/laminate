@@ -455,10 +455,30 @@ type MethodDecl struct {
 	IsBinary     bool
 	Keywords     []string
 	Params       []string
+	// ParamTypes and ReturnType are set (HasTypes) when the ply is written with a kernel-style typed
+	// signature, `norm: f32 x -> f32 [ ... ]`. A ply with a `<grad>` pragma must be typed.
+	HasTypes     bool
+	ParamTypes   []TypeExpr
+	ReturnType   TypeExpr
+	Grad         *GradPragma
 	Body         Body
 	ImportedFrom string
 	StartByte    int
 	EndByte      int
+}
+
+// GradPragma is a `<grad ...>` pragma at the top of a kernel or typed ply body: it asks `lam grad` to generate
+// the ply's gradient into the file's `.grad.lam` sidecar.
+//
+//	<grad>                 combined VJP
+//	<grad split>           also the Tape shape and separate Fwd / Bwd plies
+//	<grad wrt: w h>        differentiate with respect to these inputs only (`self` allowed)
+//	<grad self: f32>       type of `self`, when the receiver alone does not fix it (`Float`, `Mesh[C]`)
+type GradPragma struct {
+	Split    bool
+	Wrt      []string
+	SelfType *TypeExpr
+	Line     int
 }
 
 // Key returns a unique canonical dictionary key for this method across the import closure:
@@ -479,6 +499,10 @@ func (m MethodDecl) Clone() MethodDecl {
 		IsBinary:     m.IsBinary,
 		Keywords:     append([]string(nil), m.Keywords...),
 		Params:       append([]string(nil), m.Params...),
+		HasTypes:     m.HasTypes,
+		ParamTypes:   append([]TypeExpr(nil), m.ParamTypes...),
+		ReturnType:   m.ReturnType,
+		Grad:         m.Grad,
 		Body:         m.Body.Clone(),
 		ImportedFrom: m.ImportedFrom,
 		StartByte:    m.StartByte,
@@ -503,6 +527,7 @@ type KernelDecl struct {
 	Keywords   []string
 	Params     []KernelParam
 	ReturnType TypeExpr
+	Grad       *GradPragma
 	Body       Body
 	StartByte  int
 	EndByte    int
@@ -519,6 +544,7 @@ func (k KernelDecl) Clone() KernelDecl {
 		Keywords:   append([]string(nil), k.Keywords...),
 		Params:     params,
 		ReturnType: k.ReturnType.Clone(),
+		Grad:       k.Grad,
 		Body:       k.Body.Clone(),
 		StartByte:  k.StartByte,
 		EndByte:    k.EndByte,
@@ -649,8 +675,6 @@ type Corpus struct {
 	Methods   []MethodDecl
 	Kernels   []KernelDecl
 	AliasMap  map[string]string // root file's qualifier -> canonical `<ModuleName>`
-	// Grads are the root file's `grad '...'` directives: what `lam grad` writes into its `.grad.lam` sidecar.
-	Grads []GradDirective
 }
 
 func (c *Corpus) Clone() *Corpus {
@@ -663,7 +687,6 @@ func (c *Corpus) Clone() *Corpus {
 		Methods:  make([]MethodDecl, len(c.Methods)),
 		Kernels:  make([]KernelDecl, len(c.Kernels)),
 		AliasMap: make(map[string]string, len(c.AliasMap)),
-		Grads:    append([]GradDirective(nil), c.Grads...),
 	}
 	for k, v := range c.AliasMap {
 		out.AliasMap[k] = v

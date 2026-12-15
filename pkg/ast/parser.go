@@ -50,7 +50,6 @@ type rawFile struct {
 	Consts     []ConstDecl
 	Methods    []MethodDecl
 	Kernels    []KernelDecl
-	Grads      []GradDirective
 }
 
 func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error) {
@@ -118,16 +117,6 @@ func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error
 				p.next()
 			}
 			rf.Imports = append(rf.Imports, ImportDecl{Path: impPath, Alias: alias})
-			continue
-		}
-
-		// 1b. `grad 'target' (in 'types')? (as 'name')? (active 'mask')? split? keepPrimal? '.'`
-		if t.Kind == TokLowerIdent && t.Text == "grad" && p.peek(1).Kind == TokString {
-			gd, err := p.parseGradDirective()
-			if err != nil {
-				return nil, err
-			}
-			rf.Grads = append(rf.Grads, gd)
 			continue
 		}
 
@@ -317,6 +306,7 @@ func (p *parser) parseInstanceMethodDecl(modName string) (MethodDecl, error) {
 	var isBin bool
 	var kws []string
 	var params []string
+	var ptypes []TypeExpr
 
 	t := p.cur()
 	switch {
@@ -330,11 +320,18 @@ func (p *parser) parseInstanceMethodDecl(modName string) (MethodDecl, error) {
 		isBin = true
 		sel = t.Text
 		p.next()
+		ty, typed, err := p.parseOptParamType()
+		if err != nil {
+			return MethodDecl{}, err
+		}
 		pt := p.cur()
 		if err := p.checkParamTok(pt); err != nil {
 			return MethodDecl{}, err
 		}
 		params = append(params, pt.Text)
+		if typed {
+			ptypes = append(ptypes, ty)
+		}
 		p.next()
 	case t.Kind == TokKeyword:
 		seenP := map[string]bool{}
@@ -343,6 +340,13 @@ func (p *parser) parseInstanceMethodDecl(modName string) (MethodDecl, error) {
 			kw := p.next().Text
 			sb.WriteString(kw)
 			kws = append(kws, kw)
+			ty, typed, err := p.parseOptParamType()
+			if err != nil {
+				return MethodDecl{}, err
+			}
+			if typed {
+				ptypes = append(ptypes, ty)
+			}
 			pt := p.cur()
 			if err := p.checkParamTok(pt); err != nil {
 				return MethodDecl{}, err
@@ -359,10 +363,22 @@ func (p *parser) parseInstanceMethodDecl(modName string) (MethodDecl, error) {
 		return MethodDecl{}, p.errAt(t, "expected unary, binary, or keyword method signature after '%s >>'", recvTok.Text)
 	}
 
+	desc := recvTok.Text + " >> " + sel
+	hasTypes, retType, err := p.parseMethodTypes(desc, params, ptypes)
+	if err != nil {
+		return MethodDecl{}, err
+	}
 	if p.cur().Kind != TokLBrack {
 		return MethodDecl{}, p.errAt(p.cur(), "expected '[' to start body of %s >> %s", recvTok.Text, sel)
 	}
 	p.next()
+	grad, err := p.parseGradPragma(desc, params, true)
+	if err != nil {
+		return MethodDecl{}, err
+	}
+	if grad != nil && !hasTypes {
+		return MethodDecl{}, fmt.Errorf("line %d: %s has <grad> but no types: give every parameter a type and add '-> ReturnType', as for a kernel", grad.Line, desc)
+	}
 	body, err := p.parseBody()
 	if err != nil {
 		return MethodDecl{}, fmt.Errorf("in %s >> %s: %w", recvTok.Text, sel, err)
@@ -380,6 +396,10 @@ func (p *parser) parseInstanceMethodDecl(modName string) (MethodDecl, error) {
 		IsBinary:   isBin,
 		Keywords:   kws,
 		Params:     params,
+		HasTypes:   hasTypes,
+		ParamTypes: ptypes,
+		ReturnType: retType,
+		Grad:       grad,
 		Body:       body,
 		StartByte:  recvTok.StartByte,
 		EndByte:    endTok.EndByte,
@@ -391,6 +411,7 @@ func (p *parser) parseModuleMethodDecl(modName string) (MethodDecl, error) {
 	var sel string
 	var kws []string
 	var params []string
+	var ptypes []TypeExpr
 
 	if startTok.Kind == TokLowerIdent {
 		if startTok.Text == "self" || startTok.Text == "i32" || startTok.Text == "bool" {
@@ -405,6 +426,13 @@ func (p *parser) parseModuleMethodDecl(modName string) (MethodDecl, error) {
 			kw := p.next().Text
 			sb.WriteString(kw)
 			kws = append(kws, kw)
+			ty, typed, err := p.parseOptParamType()
+			if err != nil {
+				return MethodDecl{}, err
+			}
+			if typed {
+				ptypes = append(ptypes, ty)
+			}
 			pt := p.cur()
 			if err := p.checkParamTok(pt); err != nil {
 				return MethodDecl{}, err
@@ -421,10 +449,22 @@ func (p *parser) parseModuleMethodDecl(modName string) (MethodDecl, error) {
 		return MethodDecl{}, p.errAt(startTok, "expected unary or keyword module method signature")
 	}
 
+	desc := modName + "." + sel
+	hasTypes, retType, err := p.parseMethodTypes(desc, params, ptypes)
+	if err != nil {
+		return MethodDecl{}, err
+	}
 	if p.cur().Kind != TokLBrack {
 		return MethodDecl{}, p.errAt(p.cur(), "expected '[' to start body of module method %s", sel)
 	}
 	p.next()
+	grad, err := p.parseGradPragma(desc, params, false)
+	if err != nil {
+		return MethodDecl{}, err
+	}
+	if grad != nil && !hasTypes {
+		return MethodDecl{}, fmt.Errorf("line %d: %s has <grad> but no types: give every parameter a type and add '-> ReturnType', as for a kernel", grad.Line, desc)
+	}
 	body, err := p.parseBody()
 	if err != nil {
 		return MethodDecl{}, fmt.Errorf("in %s.%s: %w", modName, sel, err)
@@ -440,6 +480,10 @@ func (p *parser) parseModuleMethodDecl(modName string) (MethodDecl, error) {
 		Selector:   sel,
 		Keywords:   kws,
 		Params:     params,
+		HasTypes:   hasTypes,
+		ParamTypes: ptypes,
+		ReturnType: retType,
+		Grad:       grad,
 		Body:       body,
 		StartByte:  startTok.StartByte,
 		EndByte:    endTok.EndByte,
@@ -504,6 +548,14 @@ func (p *parser) parseKernelDecl(modName string) (KernelDecl, error) {
 		return KernelDecl{}, p.errAt(p.cur(), "expected '[' to start body of kernel %s", sel)
 	}
 	p.next()
+	var kpNames []string
+	for _, kp := range params {
+		kpNames = append(kpNames, kp.Name)
+	}
+	grad, err := p.parseGradPragma("kernel "+sel, kpNames, false)
+	if err != nil {
+		return KernelDecl{}, err
+	}
 	body, err := p.parseBody()
 	if err != nil {
 		return KernelDecl{}, fmt.Errorf("in kernel %s: %w", sel, err)
@@ -519,6 +571,7 @@ func (p *parser) parseKernelDecl(modName string) (KernelDecl, error) {
 		Keywords:   kws,
 		Params:     params,
 		ReturnType: retType,
+		Grad:       grad,
 		Body:       body,
 		StartByte:  startTok.StartByte,
 		EndByte:    endTok.EndByte,
@@ -1185,57 +1238,86 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 	return Expr{}, p.errAt(t, "expected expression, got %q", t.Text)
 }
 
-// parseGradDirective parses `grad 'target' (in 'types')? (as 'name')? (active 'mask')? split? keepPrimal? '.'`.
-// The closing '.' is required: without it `split` could not be told from a unary module method that follows.
-func (p *parser) parseGradDirective() (GradDirective, error) {
-	start := p.next() // 'grad'
-	tgt := p.next()
-	gd := GradDirective{Target: strings.TrimSpace(tgt.Text), Line: start.Line}
-	if gd.Target == "" {
-		return gd, p.errAt(tgt, "grad directive target cannot be empty")
+// parseOptParamType parses the type in front of a ply parameter, if there is one. An untyped parameter is a
+// bare lowercase name; anything else in that position (`f32`, `Foo`, `{ ... }`) starts a type.
+func (p *parser) parseOptParamType() (TypeExpr, bool, error) {
+	t := p.cur()
+	if t.Kind == TokLowerIdent && t.Text != "f32" && t.Text != "f64" && t.Text != "i32" && t.Text != "bool" {
+		return TypeExpr{}, false, nil
 	}
-	str := func(opt string) (string, error) {
-		p.next()
-		st := p.cur()
-		if st.Kind != TokString {
-			return "", p.errAt(st, "expected a single-quoted string after '%s' in grad directive, got %q", opt, st.Text)
+	ty, err := p.parseTypeExpr(false)
+	return ty, true, err
+}
+
+// parseMethodTypes finishes a ply signature: an optional `-> ReturnType`, which makes the ply typed. A typed
+// ply types every parameter; an untyped one types none.
+func (p *parser) parseMethodTypes(desc string, params []string, ptypes []TypeExpr) (bool, TypeExpr, error) {
+	if p.cur().Kind != TokReturnArrow {
+		if len(ptypes) > 0 {
+			return false, TypeExpr{}, p.errAt(p.cur(), "%s has typed parameters, so it needs '-> ReturnType' before '['", desc)
 		}
-		p.next()
-		return strings.TrimSpace(st.Text), nil
+		return false, TypeExpr{}, nil
+	}
+	arrow := p.next()
+	if len(ptypes) != len(params) {
+		return false, TypeExpr{}, p.errAt(arrow, "%s declares '-> ReturnType', so every parameter needs a type", desc)
+	}
+	ret, err := p.parseTypeExpr(false)
+	return true, ret, err
+}
+
+// parseGradPragma parses an optional `<grad (split | wrt: name+ | self: Type)*>` at the top of a body.
+func (p *parser) parseGradPragma(desc string, params []string, isInstance bool) (*GradPragma, error) {
+	lt := p.cur()
+	if !(lt.Kind == TokBinOp && lt.Text == "<" && p.peek(1).Kind == TokLowerIdent && p.peek(1).Text == "grad") {
+		return nil, nil
+	}
+	p.next()
+	p.next()
+	g := &GradPragma{Line: lt.Line}
+	isParam := map[string]bool{}
+	for _, n := range params {
+		isParam[n] = true
 	}
 	seen := map[string]bool{}
 	for {
 		t := p.cur()
-		if t.Kind == TokDot {
+		if t.Kind == TokBinOp && t.Text == ">" {
 			p.next()
-			return gd, nil
-		}
-		if t.Kind != TokLowerIdent {
-			return gd, p.errAt(t, "grad directive for %q must end with '.' (options: in '...', as '...', active '...', split, keepPrimal)", gd.Target)
+			return g, nil
 		}
 		if seen[t.Text] {
-			return gd, p.errAt(t, "duplicate option %q in grad directive for %q", t.Text, gd.Target)
+			return nil, p.errAt(t, "duplicate %q in <grad> of %s", t.Text, desc)
 		}
 		seen[t.Text] = true
-		var err error
-		switch t.Text {
-		case "in":
-			gd.In, err = str("in")
-		case "as":
-			gd.Name, err = str("as")
-		case "active":
-			gd.Active, err = str("active")
-		case "split":
-			gd.Split = true
+		switch {
+		case t.Kind == TokLowerIdent && t.Text == "split":
+			g.Split = true
 			p.next()
-		case "keepPrimal":
-			gd.KeepPrimal = true
+		case t.Kind == TokKeyword && t.Text == "wrt:":
 			p.next()
+			for p.cur().Kind == TokLowerIdent && p.cur().Text != "split" {
+				n := p.next()
+				if !(isParam[n.Text] || (isInstance && n.Text == "self")) {
+					return nil, p.errAt(n, "<grad wrt: %s>: %s has no input %q", n.Text, desc, n.Text)
+				}
+				g.Wrt = append(g.Wrt, n.Text)
+			}
+			if len(g.Wrt) == 0 {
+				return nil, p.errAt(p.cur(), "<grad wrt:> of %s needs at least one input name", desc)
+			}
+		case t.Kind == TokKeyword && t.Text == "self:":
+			if !isInstance {
+				return nil, p.errAt(t, "<grad self: ...> only applies to instance plies; %s has no self", desc)
+			}
+			p.next()
+			ty, err := p.parseTypeExpr(false)
+			if err != nil {
+				return nil, err
+			}
+			g.SelfType = &ty
 		default:
-			return gd, p.errAt(t, "grad directive for %q must end with '.' before %q (options: in '...', as '...', active '...', split, keepPrimal)", gd.Target, t.Text)
-		}
-		if err != nil {
-			return gd, err
+			return nil, p.errAt(t, "unexpected %q in <grad> of %s (expected split, wrt: names, self: Type, or '>')", t.Text, desc)
 		}
 	}
 }

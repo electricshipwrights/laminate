@@ -10,8 +10,8 @@ import (
 )
 
 // RegenerateGradSidecar rewrites the gradient sidecar of `corpusPath` (`heat.lam` -> `heat.grad.lam`) from the
-// `grad '...'` directives in that file, and returns the sidecar path and the number of directives generated.
-// With no directives it removes a leftover sidecar.
+// `<grad>` pragmas in that file, and returns the sidecar path and the number of gradients generated.
+// With no pragmas it removes a leftover sidecar.
 //
 // The sidecar on disk is never read: every run starts from the hand-written source alone, so stale or broken
 // generated code cannot get in the way. Hand-written code may call generated declarations; such code is left
@@ -32,29 +32,41 @@ func RegenerateGradSidecar(corpusPath string) (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	if len(raw.Grads) == 0 {
+	type job struct {
+		desc  string // for messages
+		line  int
+		key   string // `kernel:<sel>` or MethodDecl.Key()
+		names ast.GradNames
+		done  bool
+	}
+	var jobs []*job
+	for _, kd := range raw.Kernels {
+		if kd.Grad == nil {
+			continue
+		}
+		names, err := ast.GradNamesForKernel(kd.Module, kd.Selector, kd.Keywords, "")
+		if err != nil {
+			return "", 0, err
+		}
+		jobs = append(jobs, &job{desc: "kernel " + kd.Selector, line: kd.Grad.Line, key: "kernel:" + kd.Selector, names: names})
+	}
+	for _, md := range raw.Methods {
+		if md.Grad == nil {
+			continue
+		}
+		names, err := ast.GradNamesForMethod(md, "")
+		if err != nil {
+			return "", 0, err
+		}
+		jobs = append(jobs, &job{desc: md.Key(), line: md.Grad.Line, key: md.Key(), names: names})
+	}
+	if len(jobs) == 0 {
 		if err := os.Remove(sidecarPath); err != nil && !os.IsNotExist(err) {
 			return "", 0, err
 		}
 		return sidecarPath, 0, nil
 	}
-
-	type job struct {
-		d     ast.GradDirective
-		names ast.GradNames
-		key   string
-		done  bool
-	}
-	jobs := make([]*job, len(raw.Grads))
 	var roots []string
-	for i, d := range raw.Grads {
-		names, key, err := ast.ResolveGradDirective(raw, d)
-		if err != nil {
-			return "", 0, err
-		}
-		jobs[i] = &job{d: d, names: names, key: key}
-		roots = append(roots, d.Target)
-	}
 
 	var blocks []string
 	body := func() string { return strings.Join(blocks, "\n\n") }
@@ -80,9 +92,9 @@ func RegenerateGradSidecar(corpusPath string) (string, int, error) {
 			if j.done || pruned[j.key] {
 				continue
 			}
-			block, err := generateGradDirective(c, j.d)
+			block, err := generateGradFor(c, j.key)
 			if err != nil {
-				return "", 0, fmt.Errorf("line %d: grad '%s': %w", j.d.Line, j.d.Target, err)
+				return "", 0, fmt.Errorf("line %d: <grad> of %s: %w", j.line, j.desc, err)
 			}
 			blocks = append(blocks, block)
 			j.done = true
@@ -93,10 +105,10 @@ func RegenerateGradSidecar(corpusPath string) (string, int, error) {
 			var stuck []string
 			for _, j := range jobs {
 				if !j.done {
-					stuck = append(stuck, fmt.Sprintf("'%s' (line %d)", j.d.Target, j.d.Line))
+					stuck = append(stuck, fmt.Sprintf("%s (line %d)", j.desc, j.line))
 				}
 			}
-			return "", 0, fmt.Errorf("grad directives depend on each other's output in a cycle: %s", strings.Join(stuck, ", "))
+			return "", 0, fmt.Errorf("<grad> plies depend on each other's generated output in a cycle: %s", strings.Join(stuck, ", "))
 		}
 	}
 
@@ -117,36 +129,88 @@ func RegenerateGradSidecar(corpusPath string) (string, int, error) {
 	return sidecarPath, len(jobs), nil
 }
 
-func generateGradDirective(c *ast.Corpus, d ast.GradDirective) (string, error) {
-	opts := GradOptions{CustomName: d.Name, Split: d.Split, KeepPrimal: d.KeepPrimal}
-	for _, p := range strings.Split(d.In, ";") {
-		if strings.TrimSpace(p) == "" {
-			continue
+// generateGradFor differentiates the root declaration `key` (`kernel:<sel>` or MethodDecl.Key()) as its
+// `<grad>` pragma asks, and returns the generated declarations as source text.
+func generateGradFor(c *ast.Corpus, key string) (string, error) {
+	if sel, ok := strings.CutPrefix(key, "kernel:"); ok {
+		kd, found := c.KernelMap()[sel]
+		if !found || kd.Grad == nil {
+			return "", fmt.Errorf("kernel not found after load")
 		}
-		sh, err := ParseShapeSpecWithCorpus(c, p)
+		var names []string
+		for _, p := range kd.Params {
+			names = append(names, p.Name)
+		}
+		mask, err := wrtMask(kd.Grad, names)
 		if err != nil {
 			return "", err
 		}
-		opts.InShapes = append(opts.InShapes, sh)
+		res, err := differentiateKernelDecl(c, kd, GradOptions{Split: kd.Grad.Split, ActiveMask: mask})
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(res.FormatDecls(kd.Grad.Split), "\n"), nil
 	}
-	if strings.TrimSpace(d.Active) != "" {
-		for _, tok := range strings.Split(d.Active, ",") {
-			switch strings.TrimSpace(tok) {
-			case "1", "true":
-				opts.ActiveMask = append(opts.ActiveMask, true)
-			case "0", "false":
-				opts.ActiveMask = append(opts.ActiveMask, false)
-			default:
-				return "", fmt.Errorf("active mask %q: expected comma-separated 1/0", d.Active)
+
+	md, found := c.InstanceMethodMap()[key]
+	if !found {
+		md, found = c.ModuleMethodMap()[key]
+	}
+	if !found || md.Grad == nil || md.ImportedFrom != "" {
+		return "", fmt.Errorf("ply not found after load")
+	}
+	var names []string
+	var types []ast.TypeExpr
+	if md.IsInstance {
+		names = append(names, "self")
+		if md.Grad.SelfType != nil {
+			types = append(types, *md.Grad.SelfType)
+		} else {
+			ty, err := ast.ParseTypeExprString(md.Receiver, false)
+			if err != nil {
+				return "", fmt.Errorf("receiver %s does not fix the type of self; add <grad self: Type>", md.Receiver)
 			}
+			types = append(types, ty)
 		}
 	}
-	res, err := DifferentiateTarget(c, d.Target, opts)
+	names = append(names, md.Params...)
+	types = append(types, md.ParamTypes...)
+	opts := GradOptions{Split: md.Grad.Split}
+	anon := 0
+	for i, ty := range types {
+		sh, err := ResolveTypeExpr(c, ty, nil, &anon, true)
+		if err != nil {
+			if md.IsInstance && i == 0 && md.Grad.SelfType == nil {
+				return "", fmt.Errorf("receiver %s does not fix the type of self (%v); add <grad self: Type>", md.Receiver, err)
+			}
+			return "", fmt.Errorf("type of %s: %w", names[i], err)
+		}
+		opts.InShapes = append(opts.InShapes, sh)
+	}
+	mask, err := wrtMask(md.Grad, names)
 	if err != nil {
 		return "", err
 	}
-	if res.TargetFile != "" {
-		return "", fmt.Errorf("target is declared in %s; put the directive in that file", res.TargetFile)
+	opts.ActiveMask = mask
+	res, err := differentiateMethodDecl(c, md, opts)
+	if err != nil {
+		return "", err
 	}
-	return strings.TrimRight(res.FormatDecls(d.Split), "\n"), nil
+	return strings.TrimRight(res.FormatDecls(md.Grad.Split), "\n"), nil
+}
+
+// wrtMask turns `<grad wrt: a b>` into an activity mask over `inputs`; nil means every float-bearing input.
+func wrtMask(g *ast.GradPragma, inputs []string) ([]bool, error) {
+	if len(g.Wrt) == 0 {
+		return nil, nil
+	}
+	want := map[string]bool{}
+	for _, n := range g.Wrt {
+		want[n] = true
+	}
+	mask := make([]bool, len(inputs))
+	for i, n := range inputs {
+		mask[i] = want[n]
+	}
+	return mask, nil
 }

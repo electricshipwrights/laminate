@@ -44,16 +44,20 @@ func wantLoadErr(t *testing.T, path, frag string) {
 
 const sidecarDemoSrc = `module Demo
 
-grad 'Demo.norm:' in 'f32'.
-grad 'kernel.sumSq:' split.
-grad 'kernel.useVjp:'.
+norm: f32 x -> f32 [ <grad> x * x ]
 
-norm: x [ x * x ]
+kernel sumSq: f32[N] xs -> f32 [
+    <grad split>
+    xs inject: 0.0 into: [ :a :x | a + (x * x) ]
+]
 
-kernel sumSq: f32[N] xs -> f32 [ xs inject: 0.0 into: [ :a :x | a + (x * x) ] ]
-
-"hand-written code that calls a generated VJP, itself differentiated by a later directive"
-kernel useVjp: f32 x -> f32 [ | g | g := Demo norm: x vjp: 1.0. (g dX) * x ]
+"hand-written code that calls a generated VJP, and is itself differentiated"
+kernel useVjp: f32 x -> f32 [
+    <grad>
+    | g |
+    g := Demo norm: x vjp: 1.0.
+    (g dX) * x
+]
 `
 
 func TestGradSidecar(t *testing.T) {
@@ -64,7 +68,7 @@ func TestGradSidecar(t *testing.T) {
 		src := filepath.Join(dir, "demo.lam")
 		writeFileT(t, src, sidecarDemoSrc)
 
-		wantLoadErr(t, src, "has grad directives but no gradient sidecar")
+		wantLoadErr(t, src, "has <grad> pragmas but no gradient sidecar")
 
 		sc := regenT(t, src)
 		if filepath.Base(sc) != "demo.grad.lam" {
@@ -104,7 +108,7 @@ func TestGradSidecar(t *testing.T) {
 		src := filepath.Join(dir, "demo.lam")
 		writeFileT(t, src, sidecarDemoSrc)
 		regenT(t, src)
-		writeFileT(t, src, strings.Replace(sidecarDemoSrc, "norm: x [ x * x ]", "norm: x [ x * x * x ]", 1))
+		writeFileT(t, src, strings.Replace(sidecarDemoSrc, "<grad> x * x ]", "<grad> x * x * x ]", 1))
 		wantLoadErr(t, src, "is out of date")
 		regenT(t, src)
 		c, err := ast.LoadCorpusFile(src)
@@ -125,11 +129,9 @@ func TestGradSidecar(t *testing.T) {
 		dir := t.TempDir()
 		src := filepath.Join(dir, "foo.lam")
 		text := `module M
-grad 'Foo.norm2' in 'Foo'.
-grad 'Foo.sum' in 'Foo'.
 shape Foo { f32 x. f32 y }
-Foo >> norm2 [ self x * self x + (self y * self y) ]
-Foo >> sum [ self x + self y ]
+Foo >> norm2 -> f32 [ <grad> self x * self x + (self y * self y) ]
+Foo >> sum -> f32 [ <grad> self x + self y ]
 kernel k: f32 a -> f32 [ (Foo x: a y: a) sum ]
 `
 		writeFileT(t, src, text)
@@ -151,8 +153,7 @@ kernel k: f32 a -> f32 [ (Foo x: a y: a) sum ]
 		dir := t.TempDir()
 		src := filepath.Join(dir, "h.lam")
 		text := `module H
-grad 'kernel.sq:'.
-kernel sq: f32 x -> f32 [ x * x ]
+kernel sq: f32 x -> f32 [ <grad> x * x ]
 kernel sq: f32 x vjp: f32 d -> f32 [ d ]
 `
 		writeFileT(t, src, text)
@@ -167,30 +168,46 @@ kernel sq: f32 x vjp: f32 d -> f32 [ d ]
 		}
 	})
 
-	t.Run("two directives with different names for one target coexist", func(t *testing.T) {
+	t.Run("wrt, typed plies with symbolic dims, and self types", func(t *testing.T) {
 		dir := t.TempDir()
 		src := filepath.Join(dir, "v.lam")
 		writeFileT(t, src, `module V
-grad 'kernel.area:by:'.
-grad 'kernel.area:by:' as 'areaA:by:vjp:' active '1,0' split.
-kernel area: f32 w by: f32 h -> f32 [ w * h ]
+kernel area: f32 w by: f32 h -> f32 [ <grad wrt: w split> w * h ]
+total: f32[N] xs scale: f32 k -> f32 [ <grad> (xs inject: 0.0 into: [ :a :x | a + x ]) * k ]
+Float >> cube -> f32 [ <grad self: f32> self * self * self ]
+kernel dCube: f32 x -> f32 [ (x cubeVjp: 1.0) dSelf ]
+kernel dTotal: f32[N] xs -> f32 [ (V total: xs scale: 2.0 vjp: 1.0) dK ]
 `)
-		regenT(t, src)
+		sc := regenT(t, src)
 		c, err := ast.LoadCorpusFile(src)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("%v\n%s", err, readFileT(t, sc))
 		}
-		for _, sel := range []string{"area:by:vjp:", "areaA:by:vjp:", "areaAFwd:by:"} {
+		for _, sel := range []string{"area:by:vjp:", "areaFwd:by:"} {
 			if _, ok := c.KernelMap()[sel]; !ok {
 				t.Errorf("kernel %q missing", sel)
 			}
 		}
+		got, err := NewVM(c).EvalKernel(c.KernelMap()["dCube:"], []Value{FloatVal(2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g := got.AsF64(); g < 11.99 || g > 12.01 {
+			t.Fatalf("dCube: = %v, want 12", g)
+		}
+		got, err = NewVM(c).EvalKernel(c.KernelMap()["dTotal:"], []Value{floatArrayVal(t, 3, func(i int) float32 { return float32(i + 1) })})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g := got.AsF64(); g < 5.99 || g > 6.01 {
+			t.Fatalf("dTotal: = %v, want 6", g)
+		}
 	})
 
-	t.Run("removing the directives removes the sidecar", func(t *testing.T) {
+	t.Run("removing the pragmas removes the sidecar", func(t *testing.T) {
 		dir := t.TempDir()
 		src := filepath.Join(dir, "r.lam")
-		writeFileT(t, src, "module R\ngrad 'kernel.sq:'.\nkernel sq: f32 x -> f32 [ x * x ]\n")
+		writeFileT(t, src, "module R\nkernel sq: f32 x -> f32 [ <grad> x * x ]\n")
 		sc := regenT(t, src)
 		writeFileT(t, src, "module R\nkernel sq: f32 x -> f32 [ x * x ]\n")
 		wantLoadErr(t, src, "is out of date")
@@ -207,14 +224,13 @@ kernel area: f32 w by: f32 h -> f32 [ w * h ]
 		dir := t.TempDir()
 		geom := filepath.Join(dir, "geom.lam")
 		main := filepath.Join(dir, "main.lam")
-		writeFileT(t, geom, "module Geom\ngrad 'Geom.area:' in 'f32'.\narea: r [ r * r * 3.0 ]\n")
+		writeFileT(t, geom, "module Geom\narea: f32 r -> f32 [ <grad> r * r * 3.0 ]\n")
 		writeFileT(t, main, `module Main
 import 'geom.lam'
-grad 'kernel.twice:'.
-kernel twice: f32 r -> f32 [ (Geom area: r) * 2.0 ]
+kernel twice: f32 r -> f32 [ <grad> (Geom area: r) * 2.0 ]
 kernel dArea: f32 r -> f32 [ (Geom area: r vjp: 1.0) dR ]
 `)
-		wantLoadErr(t, main, "geom.lam has grad directives but no gradient sidecar")
+		wantLoadErr(t, main, "geom.lam has <grad> pragmas but no gradient sidecar")
 		regenT(t, geom)
 		regenT(t, main)
 		c, err := ast.LoadCorpusFile(main)
@@ -228,7 +244,7 @@ kernel dArea: f32 r -> f32 [ (Geom area: r vjp: 1.0) dR ]
 		if g := got.AsF64(); g < 11.99 || g > 12.01 {
 			t.Fatalf("dArea: = %v, want 12", g)
 		}
-		writeFileT(t, geom, "module Geom\ngrad 'Geom.area:' in 'f32'.\narea: r [ r * r * 4.0 ]\n")
+		writeFileT(t, geom, "module Geom\narea: f32 r -> f32 [ <grad> r * r * 4.0 ]\n")
 		wantLoadErr(t, main, "geom.grad.lam is out of date")
 		regenT(t, geom)
 		wantLoadErr(t, main, "main.grad.lam is out of date")
@@ -238,16 +254,21 @@ kernel dArea: f32 r -> f32 [ (Geom area: r vjp: 1.0) dR ]
 		}
 	})
 
-	t.Run("directive errors", func(t *testing.T) {
+	t.Run("pragma errors", func(t *testing.T) {
 		dir := t.TempDir()
 		src := filepath.Join(dir, "e.lam")
-		writeFileT(t, src, "module E\ngrad 'kernel.sq:' split\nkernel sq: f32 x -> f32 [ x * x ]\n")
-		if _, _, err := RegenerateGradSidecar(src); err == nil || !strings.Contains(err.Error(), "must end with '.'") {
-			t.Fatalf("missing '.': got %v", err)
-		}
-		writeFileT(t, src, "module E\ngrad 'kernel.nope:'.\nkernel sq: f32 x -> f32 [ x * x ]\n")
-		if _, _, err := RegenerateGradSidecar(src); err == nil || !strings.Contains(err.Error(), "no kernel") {
-			t.Fatalf("unknown target: got %v", err)
+		for _, tc := range []struct{ text, frag string }{
+			{"module E\nsq: x [ <grad> x * x ]\n", "has <grad> but no types"},
+			{"module E\nsq: f32 x [ x * x ]\n", "needs '-> ReturnType'"},
+			{"module E\nmul: f32 x by: y -> f32 [ x * y ]\n", "every parameter needs a type"},
+			{"module E\nkernel sq: f32 x -> f32 [ <grad wrt: y> x * x ]\n", "has no input \"y\""},
+			{"module E\nkernel sq: f32 x -> f32 [ <grad fast> x * x ]\n", "unexpected \"fast\""},
+			{"module E\nFloat >> cube -> f32 [ <grad> self * self * self ]\n", "add <grad self: Type>"},
+		} {
+			writeFileT(t, src, tc.text)
+			if _, _, err := RegenerateGradSidecar(src); err == nil || !strings.Contains(err.Error(), tc.frag) {
+				t.Errorf("%q: got %v, want error containing %q", tc.text, err, tc.frag)
+			}
 		}
 	})
 }

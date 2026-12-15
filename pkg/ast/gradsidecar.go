@@ -12,24 +12,13 @@ import (
 
 // Gradient sidecars
 //
-// A source file says which gradients it wants with `grad '...'` directives. `lam grad -corpus heat.lam` writes
-// every declaration those directives generate into `heat.grad.lam`, next to the source, replacing the whole file.
+// A ply asks for its gradient with a `<grad>` pragma at the top of its body. `lam grad -corpus heat.lam` writes
+// every declaration those pragmas generate into `heat.grad.lam`, next to the source, replacing the whole file.
 // The loader merges a sidecar into its source file's module, so generated and hand-written declarations never
 // share a file and nothing has to guess which is which.
 //
 // The sidecar records a hash of the sources it was generated from (the source file and everything it imports).
 // Loading a file whose sidecar is missing or out of date is an error that names the command to run.
-
-// GradDirective is one `grad 'target' (in 'types')? (as 'name')? (active 'mask')? split? keepPrimal? .`
-type GradDirective struct {
-	Target     string // `kernel.<sel>`, `<Module>.<sel>` or `<Receiver>.<sel>`, as for `lam grad -word`
-	In         string // semicolon-separated input types, as for `-in`
-	Name       string // custom VJP selector, as for `-name`
-	Active     string // comma-separated 1/0 mask, as for `-active`
-	Split      bool
-	KeepPrimal bool
-	Line       int
-}
 
 // GradSidecarSuffix is the file-name suffix of a generated gradient sidecar.
 const GradSidecarSuffix = ".grad.lam"
@@ -106,7 +95,7 @@ func attachSidecar(rf *rawFile, canon string, override *string) (*sidecarState, 
 	if canon == "" || IsGradSidecarPath(canon) {
 		return nil, nil
 	}
-	st := &sidecarState{source: canon, path: GradSidecarPath(canon), nGrads: len(rf.Grads)}
+	st := &sidecarState{source: canon, path: GradSidecarPath(canon), nGrads: countGradPragmas(rf)}
 	var text string
 	if override != nil {
 		text = *override
@@ -136,8 +125,8 @@ func attachSidecar(rf *rawFile, canon string, override *string) (*sidecarState, 
 		return nil, fmt.Errorf("gradient sidecar %s is for module %s, but %s is module %s: run 'lam grad -corpus %s'",
 			st.path, sf.Module, canon, rf.Module, canon)
 	}
-	if len(sf.Imports) > 0 || len(sf.Grads) > 0 {
-		return nil, fmt.Errorf("gradient sidecar %s must not contain imports or grad directives", st.path)
+	if len(sf.Imports) > 0 || countGradPragmas(sf) > 0 {
+		return nil, fmt.Errorf("gradient sidecar %s must not contain imports or <grad> pragmas", st.path)
 	}
 	rf.Shapes = append(rf.Shapes, sf.Shapes...)
 	rf.Consts = append(rf.Consts, sf.Consts...)
@@ -154,7 +143,7 @@ func (st *sidecarState) check(want string) error {
 	st.checked = true
 	if !st.found {
 		if st.nGrads > 0 {
-			return fmt.Errorf("%s has grad directives but no gradient sidecar: run 'lam grad -corpus %s'", st.source, st.source)
+			return fmt.Errorf("%s has <grad> pragmas but no gradient sidecar: run 'lam grad -corpus %s'", st.source, st.source)
 		}
 		return nil
 	}
@@ -168,7 +157,7 @@ func (st *sidecarState) check(want string) error {
 // name, then everything that uses something removed. It returns the removed kernels and methods.
 //
 // Uses are matched by selector and by name, not by resolved target, because this runs before resolution. That
-// can remove more than strictly necessary; anything removed comes back once the directives it waits for have
+// can remove more than strictly necessary; anything removed comes back once the gradients it waits for have
 // been generated.
 func pruneRawPending(rf *rawFile, sels, names map[string]bool) map[string]bool {
 	sels = copyBoolSet(sels)
@@ -279,41 +268,20 @@ func exprUsesPending(e Expr, sels, names map[string]bool) bool {
 	return false
 }
 
-// ResolveGradDirective finds the declaration `d` targets among the declarations of its own file (`raw`, from
-// ParseRawDeclsForWrite) and returns the names `lam grad` will generate for it, plus the declaration's key
-// (`kernel:<sel>` or MethodDecl.Key()). A directive can only target a declaration in the file it is written in,
-// because that file's sidecar is where the generated declarations go.
-func ResolveGradDirective(raw *Corpus, d GradDirective) (GradNames, string, error) {
-	fail := func(format string, args ...any) (GradNames, string, error) {
-		return GradNames{}, "", fmt.Errorf("line %d: grad '%s': %s", d.Line, d.Target, fmt.Sprintf(format, args...))
-	}
-	isKernel, key := raw.ResolveMethodTargetKey(d.Target)
-	mm := raw.ModuleMethodMap()
-	if isKernel {
-		if kd, ok := raw.KernelMap()[key]; ok {
-			n, err := GradNamesForKernel(kd.Module, kd.Selector, kd.Keywords, d.Name)
-			if err != nil {
-				return fail("%v", err)
-			}
-			return n, "kernel:" + kd.Selector, nil
+// countGradPragmas counts the `<grad>` pragmas in a file.
+func countGradPragmas(rf *rawFile) int {
+	n := 0
+	for _, md := range rf.Methods {
+		if md.Grad != nil {
+			n++
 		}
-		if _, ok := mm[raw.Module+"."+key]; !ok {
-			return fail("no kernel %q in this file (a directive must target a declaration in its own file)", key)
+	}
+	for _, kd := range rf.Kernels {
+		if kd.Grad != nil {
+			n++
 		}
-		key = raw.Module + "." + key
 	}
-	md, ok := raw.InstanceMethodMap()[key]
-	if !ok {
-		md, ok = mm[key]
-	}
-	if !ok {
-		return fail("no method %q in this file (a directive must target a declaration in its own file)", key)
-	}
-	n, err := GradNamesForMethod(md, d.Name)
-	if err != nil {
-		return fail("%v", err)
-	}
-	return n, md.Key(), nil
+	return n
 }
 
 // LoadCorpusFileForSidecarGen loads `path` the way `lam grad -corpus` needs while it regenerates the sidecar:

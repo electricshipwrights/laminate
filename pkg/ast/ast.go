@@ -96,7 +96,6 @@ func ParseRawDeclsForWrite(path string) (*Corpus, error) {
 		Consts:  rf.Consts,
 		Methods: rf.Methods,
 		Kernels: rf.Kernels,
-		Grads:   rf.Grads,
 	}, nil
 }
 
@@ -132,7 +131,6 @@ func buildSingleFileCorpus(rf *rawFile) (*Corpus, error) {
 		Methods:  rf.Methods,
 		Kernels:  rf.Kernels,
 		AliasMap: map[string]string{rf.Module: rf.Module},
-		Grads:    rf.Grads,
 	}
 	if err := checkLocalUniqueness(rf, "<memory>"); err != nil {
 		return nil, err
@@ -350,12 +348,12 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 	if gradStripTarget != "" {
 		stripGradOwnedDeclsFromRaw(rootRaw, gradStripTarget, gradStripCustom, !gradQualIsAlias && rootRaw.Module == gradQual)
 	}
-	if opt.pendingSels != nil || opt.pendingNames != nil {
-		opt.pruned = pruneRawPending(rootRaw, opt.pendingSels, opt.pendingNames)
-	}
 	rootSidecar, err := attachSidecar(rootRaw, selfCanon, opt.rootSidecar)
 	if err != nil {
 		return nil, err
+	}
+	if opt.pendingSels != nil || opt.pendingNames != nil {
+		opt.pruned = pruneRawPending(rootRaw, opt.pendingSels, opt.pendingNames)
 	}
 	if len(rootRaw.Imports) == 0 {
 		opt.rootHash = gradSourceHash(src, nil)
@@ -678,7 +676,6 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 		Methods:  allMethods,
 		Kernels:  append([]KernelDecl(nil), rootRaw.Kernels...),
 		AliasMap: rootUnit.aliasMap,
-		Grads:    rootRaw.Grads,
 	}
 	shapeMap := full.ShapeMap()
 	constMap := full.ConstMap()
