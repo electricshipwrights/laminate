@@ -473,12 +473,10 @@ type MethodDecl struct {
 //	<grad>                 combined VJP
 //	<grad split>           also the Tape shape and separate Fwd / Bwd plies
 //	<grad wrt: w h>        differentiate with respect to these inputs only (`self` allowed)
-//	<grad self: f32>       type of `self`, when the receiver alone does not fix it (`Float`, `Mesh[C]`)
 type GradPragma struct {
-	Split    bool
-	Wrt      []string
-	SelfType *TypeExpr
-	Line     int
+	Split bool
+	Wrt   []string
+	Line  int
 }
 
 // Key returns a unique canonical dictionary key for this method across the import closure:

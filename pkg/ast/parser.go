@@ -1245,7 +1245,7 @@ func (p *parser) parseOptParamType() (TypeExpr, bool, error) {
 	if t.Kind == TokLowerIdent && t.Text != "f32" && t.Text != "f64" && t.Text != "i32" && t.Text != "bool" {
 		return TypeExpr{}, false, nil
 	}
-	ty, err := p.parseTypeExpr(false)
+	ty, err := p.parseTypeExpr(true)
 	return ty, true, err
 }
 
@@ -1262,11 +1262,11 @@ func (p *parser) parseMethodTypes(desc string, params []string, ptypes []TypeExp
 	if len(ptypes) != len(params) {
 		return false, TypeExpr{}, p.errAt(arrow, "%s declares '-> ReturnType', so every parameter needs a type", desc)
 	}
-	ret, err := p.parseTypeExpr(false)
+	ret, err := p.parseTypeExpr(true)
 	return true, ret, err
 }
 
-// parseGradPragma parses an optional `<grad (split | wrt: name+ | self: Type)*>` at the top of a body.
+// parseGradPragma parses an optional `<grad (split | wrt: name+)*>` at the top of a body.
 func (p *parser) parseGradPragma(desc string, params []string, isInstance bool) (*GradPragma, error) {
 	lt := p.cur()
 	if !(lt.Kind == TokBinOp && lt.Text == "<" && p.peek(1).Kind == TokLowerIdent && p.peek(1).Text == "grad") {
@@ -1306,18 +1306,8 @@ func (p *parser) parseGradPragma(desc string, params []string, isInstance bool) 
 			if len(g.Wrt) == 0 {
 				return nil, p.errAt(p.cur(), "<grad wrt:> of %s needs at least one input name", desc)
 			}
-		case t.Kind == TokKeyword && t.Text == "self:":
-			if !isInstance {
-				return nil, p.errAt(t, "<grad self: ...> only applies to instance plies; %s has no self", desc)
-			}
-			p.next()
-			ty, err := p.parseTypeExpr(false)
-			if err != nil {
-				return nil, err
-			}
-			g.SelfType = &ty
 		default:
-			return nil, p.errAt(t, "unexpected %q in <grad> of %s (expected split, wrt: names, self: Type, or '>')", t.Text, desc)
+			return nil, p.errAt(t, "unexpected %q in <grad> of %s (expected split, wrt: names, or '>')", t.Text, desc)
 		}
 	}
 }

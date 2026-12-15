@@ -174,8 +174,12 @@ kernel sq: f32 x vjp: f32 d -> f32 [ d ]
 		writeFileT(t, src, `module V
 kernel area: f32 w by: f32 h -> f32 [ <grad wrt: w split> w * h ]
 total: f32[N] xs scale: f32 k -> f32 [ <grad> (xs inject: 0.0 into: [ :a :x | a + x ]) * k ]
-Float >> cube -> f32 [ <grad self: f32> self * self * self ]
+Float >> cube -> Float [ <grad> self * self * self ]
+Int >> twice -> i32 [ <grad> self * 2 ]
+shape Mesh[C] { f32[C] vals }
+Mesh >> total -> f32 [ <grad> self vals inject: 0.0 into: [ :a :x | a + x ] ]
 kernel dCube: f32 x -> f32 [ (x cubeVjp: 1.0) dSelf ]
+kernel dMesh: f32[N] xs -> f32[N] [ ((Mesh vals: xs) totalVjp: 1.0) dSelf vals ]
 kernel dTotal: f32[N] xs -> f32 [ (V total: xs scale: 2.0 vjp: 1.0) dK ]
 `)
 		sc := regenT(t, src)
@@ -254,6 +258,79 @@ kernel dArea: f32 r -> f32 [ (Geom area: r vjp: 1.0) dR ]
 		}
 	})
 
+	t.Run("a Float ply gets one gradient that is right at f32 and at f64", func(t *testing.T) {
+		bodies := []string{
+			"(s * s * 0.5) sin + (s sqrt)",
+			"(s > 1.0) ifTrue: [ s * s ] ifFalse: [ s * 0.25 ]",
+			"(4 iota) inject: 0.0 into: [ :acc :i | acc + (s * (i + 1)) ]",
+			"((4 iota) collect: [ :i | s * s + i ]) inject: 0.0 into: [ :acc :e | acc + e ]",
+			"(s > 2.0) select: (s exp) else: (1.0 / s)",
+			"| t | t := { s * 2.0. s cos }. (V2 fromTuple: t) x * 3.0",
+			"((3 iota) scan: 1.0 into: [ :acc :i | acc * s ]) at: 2",
+			"(s * 0.1) sin * ((s > 0.0) ifTrue: [ 0.1 ] ifFalse: [ 0.2 ])",
+		}
+		var sb strings.Builder
+		sb.WriteString("module G\nshape V2 { Float x. Float y }\n")
+		for i, b := range bodies {
+			n := string(rune('a' + i))
+			sb.WriteString("p" + n + ": Float s -> Float [ <grad split> " + b + " ]\n")
+			for _, prec := range []string{"f32", "f64"} {
+				one := "1.0"
+				if prec == "f64" {
+					one = "1.0 f64"
+				}
+				sb.WriteString("q" + n + prec + ": " + prec + " s -> " + prec + " [ <grad> " + b + " ]\n")
+				sb.WriteString("kernel poly" + n + prec + ": " + prec + " s -> " + prec + " [ (G p" + n + ": s vjp: " + one + ") dS ]\n")
+				sb.WriteString("kernel pin" + n + prec + ": " + prec + " s -> " + prec + " [ (G q" + n + prec + ": s vjp: " + one + ") dS ]\n")
+				sb.WriteString("kernel split" + n + prec + ": " + prec + " s -> " + prec + " [ | o tp | { o. tp } := G p" + n + "Fwd: s. (tp bwd: " + one + ") dS ]\n")
+			}
+		}
+		dir := t.TempDir()
+		src := filepath.Join(dir, "g.lam")
+		writeFileT(t, src, sb.String())
+		sc := regenT(t, src)
+		if strings.Contains(readFileT(t, sc)[:strings.Index(readFileT(t, sc), "qaf32")], "f32") {
+			t.Error("the generic gradient of pa still mentions f32")
+		}
+		c, err := ast.LoadCorpusFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eval := func(sel string, in Value) float64 {
+			t.Helper()
+			kd, ok := c.KernelMap()[sel]
+			if !ok {
+				t.Fatalf("kernel %s missing", sel)
+			}
+			v, err := NewVM(c).EvalKernel(kd, []Value{in})
+			if err != nil {
+				t.Fatalf("%s: %v", sel, err)
+			}
+			return v.AsF64()
+		}
+		for i, b := range bodies {
+			n := string(rune('a' + i))
+			for _, x := range []float64{0.75, 2.5} {
+				for _, prec := range []string{"f32", "f64"} {
+					in, tol := FloatVal(float32(x)), 1e-5
+					if prec == "f64" {
+						in, tol = Float64Val(x), 1e-12
+					}
+					want := eval("pin"+n+prec+":", in)
+					for _, k := range []string{"poly", "split"} {
+						got := eval(k+n+prec+":", in)
+						if d := got - want; d > tol*(1+absF(want)) || -d > tol*(1+absF(want)) {
+							t.Errorf("%s at %s, x=%v: %s gradient %v, pinned gradient %v", b, prec, x, k, got, want)
+						}
+					}
+				}
+			}
+		}
+		// The generic gradient also compiles at f64 on the C backend.
+		vmAndC(t, "polyaf64", c, "polyaf64:", []Value{Float64Val(0.75)})
+		vmAndC(t, "polygf64", c, "polygf64:", []Value{Float64Val(0.75)})
+	})
+
 	t.Run("pragma errors", func(t *testing.T) {
 		dir := t.TempDir()
 		src := filepath.Join(dir, "e.lam")
@@ -263,7 +340,9 @@ kernel dArea: f32 r -> f32 [ (Geom area: r vjp: 1.0) dR ]
 			{"module E\nmul: f32 x by: y -> f32 [ x * y ]\n", "every parameter needs a type"},
 			{"module E\nkernel sq: f32 x -> f32 [ <grad wrt: y> x * x ]\n", "has no input \"y\""},
 			{"module E\nkernel sq: f32 x -> f32 [ <grad fast> x * x ]\n", "unexpected \"fast\""},
-			{"module E\nFloat >> cube -> f32 [ <grad> self * self * self ]\n", "add <grad self: Type>"},
+			{"module E\nArray >> total -> f32 [ <grad> self inject: 0.0 into: [ :a :x | a + x ] ]\n", "not supported on Array plies"},
+			{"module E\nmix: Float a with: f32 b -> Float [ <grad> a * b ]\n", "mixes Float with f32"},
+			{"module E\nFloat >> cube -> Float [ <grad self: f32> self * self * self ]\n", "unexpected \"self:\""},
 		} {
 			writeFileT(t, src, tc.text)
 			if _, _, err := RegenerateGradSidecar(src); err == nil || !strings.Contains(err.Error(), tc.frag) {
@@ -271,4 +350,11 @@ kernel dArea: f32 r -> f32 [ (Geom area: r vjp: 1.0) dR ]
 			}
 		}
 	})
+}
+
+func absF(x float64) float64 {
+	if x < 0 {
+		return -x
+	}
+	return x
 }

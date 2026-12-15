@@ -16,6 +16,9 @@ type GradOptions struct {
 	CustomName string  // optional `-name` override
 	Split      bool    // `-split`: also synthesize Tape shape + Fwd + Bwd methods/kernels
 	KeepPrimal bool    // `-keep-primal`: combined VJP returns `{ primalOut. gradShape }`
+	// PolyFloat: the inputs are precision-polymorphic `Float`s standing in as f32. Casts the lowering inserts
+	// only to pin a float literal to that stand-in precision are left out of the generated code.
+	PolyFloat bool
 }
 
 // GradDeclResult holds the Value Smalltalk declarations synthesized by `DifferentiateTarget`.
@@ -551,6 +554,8 @@ type anfStmt struct {
 	Captures []string
 	SubFn1   *anfFunc
 	SubFn2   *anfFunc
+	// Pin marks an `f32` cast inserted only to give a float literal a concrete precision (GradOptions.PolyFloat).
+	Pin bool
 }
 
 type anfFunc struct {
@@ -582,6 +587,7 @@ type anfLowerer struct {
 	modMethods map[string]ast.MethodDecl
 	nextVar    int
 	depth      int
+	polyFloat  bool
 }
 
 func newANFLowerer(c *ast.Corpus) *anfLowerer {
@@ -629,7 +635,7 @@ func (l *anfLowerer) coerceANFVal(fn *anfFunc, ev anfEnvVal, target Shape) (anfE
 		if target.Kind == KindFloat64 {
 			castSel = "f64"
 		}
-		return l.emitStmt(fn, "pc", target, nil, anfStmt{Op: opUnary, StrOp: castSel, Args: []string{ev.varName}}), nil
+		return l.emitStmt(fn, "pc", target, nil, anfStmt{Op: opUnary, StrOp: castSel, Args: []string{ev.varName}, Pin: l.polyFloat && target.Kind == KindFloat}), nil
 	}
 	if ev.shape.Kind != target.Kind {
 		return anfEnvVal{}, fmt.Errorf("grad: cannot coerce %s to %s", ev.shape.String(), target.String())
@@ -1878,6 +1884,8 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 		case opUnary:
 			if st.StrOp == "iota" {
 				expr = astUnary(astInt(st.Start), "iota")
+			} else if st.Pin {
+				expr = env[st.Args[0]]
 			} else {
 				expr = astUnary(env[st.Args[0]], st.StrOp)
 			}
@@ -2588,6 +2596,8 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			case opUnary:
 				if st.StrOp == "iota" {
 					dstExpr = astUnary(astInt(st.Start), "iota")
+				} else if st.Pin {
+					dstExpr = env[st.Args[0]]
 				} else {
 					dstExpr = g.bind("u", astUnary(env[st.Args[0]], st.StrOp))
 				}
@@ -4730,6 +4740,7 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 	}
 
 	lowerer := newANFLowerer(c)
+	lowerer.polyFloat = opts.PolyFloat
 	fn, err := lowerer.lowerEntry(md.Body, md.IsInstance, selfShape, selfActive, md.Params, paramShapes, paramAct, nil)
 	if err != nil {
 		return nil, err
