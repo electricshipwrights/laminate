@@ -3,6 +3,8 @@ package lam
 import (
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -1325,5 +1327,195 @@ kernel fNeg: f32 x idx: i32 q -> f32 [
 				t.Fatalf("%s expected live Metal clamped result %g, got val=%v err=%v", tc.sel, tc.wantMtl, gotMtl, mErr)
 			}
 		}
+	}
+}
+
+func TestPR4ReReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	checkMode := "vm"
+	if HasCCompiler() {
+		checkMode = "both"
+	}
+	allMode := checkMode
+	if HasMetalDevice() {
+		allMode = "all"
+	}
+
+	// 1. Tuple- and shape-valued results of faulting-condition branches (`j8:`, `select:else:`, and `h6:idx:vjp:` under `lam grad`)
+	//    preserve the original fault (`%: modulo by zero`, `/: integer division by zero`) rather than falling back to float div-by-zero.
+	cJ8, err := ast.ParseCorpus(`
+module J8Mod
+shape Pair2 { f32 a. f32 b }
+kernel j8: f32 x idx: i32 q -> { f32. f32 } [
+    (q > 0) ifTrue: [ ((1 % 0) > q) ifTrue: [ { x. 3.0 } ] ifFalse: [ { x. 4.0 } ] ] ifFalse: [ { x. 1.0 } ]
+]
+kernel j8Sel: f32 x idx: i32 q -> Pair2 [
+    (q > 0) ifTrue: [ ((1 % 0) > q) select: (Pair2 a: x b: 3.0) else: (Pair2 a: x b: 4.0) ] ifFalse: [ Pair2 a: x b: 1.0 ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cJ8): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cJ8, []LamProblem{
+		{ID: "j8:idx:", Tests: []LamTestCase{{In: []any{7.0, 0.0}, Out: map[string]any{"pair": []any{7.0, 1.0}}}}},
+		{ID: "j8Sel:idx:", Tests: []LamTestCase{{In: []any{7.0, 0.0}, Out: map[string]any{"a": 7.0, "b": 1.0}}}},
+	}, true, allMode); err != nil {
+		t.Fatalf("Inline #1 untaken j8/j8Sel failed: %v", err)
+	}
+	for _, sel := range []string{"j8:idx:", "j8Sel:idx:"} {
+		kd := cJ8.KernelMap()[sel]
+		_, vmErr := NewVM(cJ8).EvalKernel(kd, []Value{FloatVal64(7.0), IntVal(1)})
+		if vmErr == nil || !strings.Contains(vmErr.Error(), "modulo by zero") {
+			t.Fatalf("%s expected VM '%%: modulo by zero', got %v", sel, vmErr)
+		}
+		if HasCCompiler() {
+			_, outSh, _ := SpecializeKernelDims(cJ8, kd, "")
+			_, cErr := EvalCompiledCKernel(cJ8, kd, []Value{FloatVal64(7.0), IntVal(1)}, outSh)
+			if cErr == nil || !strings.Contains(cErr.Error(), "modulo by zero") {
+				t.Fatalf("%s expected TargetC '%%: modulo by zero', got %v", sel, cErr)
+			}
+		}
+	}
+
+	h6Path := filepath.Join(t.TempDir(), "h6.lam")
+	if err := os.WriteFile(h6Path, []byte(`module Main
+kernel h6: f32 x idx: i32 q -> f32 [
+    (q > 0) ifTrue: [ ((1 / 0) > q) ifTrue: [ x * 3.0 ] ifFalse: [ x * 4.0 ] ] ifFalse: [ x * 2.0 ]
+]
+`), 0644); err != nil {
+		t.Fatalf("WriteFile(h6Path): %v", err)
+	}
+	cH6Init, err := ast.LoadCorpusFileForGrad(h6Path, "kernel.h6:idx:", "")
+	if err != nil {
+		t.Fatalf("LoadCorpusFileForGrad(h6): %v", err)
+	}
+	resH6, err := DifferentiateTarget(cH6Init, "kernel.h6:idx:", GradOptions{})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(h6): %v", err)
+	}
+	if _, err := WriteGradToFile(h6Path, resH6, false); err != nil {
+		t.Fatalf("WriteGradToFile(h6): %v", err)
+	}
+	cH6, err := ast.LoadCorpusFile(h6Path)
+	if err != nil {
+		t.Fatalf("LoadCorpusFile(h6): %v", err)
+	}
+	kdH6Vjp := cH6.KernelMap()["h6:idx:vjp:"]
+	_, vmH6Err := NewVM(cH6).EvalKernel(kdH6Vjp, []Value{FloatVal64(7.0), IntVal(1), FloatVal64(1.0)})
+	if vmH6Err == nil || !strings.Contains(vmH6Err.Error(), "integer division by zero") {
+		t.Fatalf("h6:idx:vjp: expected VM 'integer division by zero', got %v", vmH6Err)
+	}
+	if HasCCompiler() {
+		_, outShH6, _ := SpecializeKernelDims(cH6, kdH6Vjp, "")
+		_, cH6Err := EvalCompiledCKernel(cH6, kdH6Vjp, []Value{FloatVal64(7.0), IntVal(1), FloatVal64(1.0)}, outShH6)
+		if cH6Err == nil || !strings.Contains(cH6Err.Error(), "integer division by zero") {
+			t.Fatalf("h6:idx:vjp: expected TargetC 'integer division by zero', got %v", cH6Err)
+		}
+	}
+
+	// 2. `length` of a faulting constant array in a taken arm (`k33:`) traps consistently on VM, C, and `c-emu`.
+	cK33, err := ast.ParseCorpus(`
+module K33Mod
+kernel k33: f32 x idx: i32 q -> f32 [
+    (q > 0) ifTrue: [ ((4 iota) collect: [ :i | 1.0 / (i f32) ]) length f32 ] ifFalse: [ x ]
+]
+kernel k33Fold: f32 x idx: i32 q -> f32 [
+    (q > 0) ifTrue: [
+        | arr |
+        arr := (4 iota) collect: [ :i | 1.0 / (i f32) ].
+        (arr rotate: 1) length f32
+    ] ifFalse: [ x ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cK33): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cK33, []LamProblem{
+		{ID: "k33:idx:", Tests: []LamTestCase{{In: []any{7.0, 0.0}, Out: 7.0}}},
+		{ID: "k33Fold:idx:", Tests: []LamTestCase{{In: []any{7.0, 0.0}, Out: 7.0}}},
+	}, true, allMode); err != nil {
+		t.Fatalf("Inline #2 untaken k33 failed: %v", err)
+	}
+	for _, sel := range []string{"k33:idx:", "k33Fold:idx:"} {
+		kd := cK33.KernelMap()[sel]
+		if _, err := NewVM(cK33).EvalKernel(kd, []Value{FloatVal64(7.0), IntVal(1)}); err == nil || !strings.Contains(err.Error(), "float division by zero") {
+			t.Fatalf("%s expected VM 'float division by zero', got %v", sel, err)
+		}
+		if HasCCompiler() {
+			if _, err := EvalCompiledCKernel(cK33, kd, []Value{FloatVal64(7.0), IntVal(1)}, ScalarShape(KindFloat)); err == nil || !strings.Contains(err.Error(), "float division by zero") {
+				t.Fatalf("%s expected TargetC 'float division by zero', got %v", sel, err)
+			}
+			if _, err := EvalCompiledCEmuKernel(cK33, kd, []Value{FloatVal64(7.0), IntVal(1)}, ScalarShape(KindFloat)); err == nil || !strings.Contains(err.Error(), "float division by zero") {
+				t.Fatalf("%s expected TargetCEmu 'float division by zero', got %v", sel, err)
+			}
+		}
+	}
+
+	// 3. `rotate:` or `shift3d:by:` with a runtime offset on a faulting constant array (`n14:`) compiles cleanly
+	//    and succeeds when the arm is untaken, trapping at runtime only when taken.
+	cN14, err := ast.ParseCorpus(`
+module N14Mod
+kernel n14: f32[4] xs idx: i32 q -> f32[4] [
+    (q > 0) ifTrue: [ ((4 iota) collect: [ :i | 1.0 / (i f32) ]) rotate: q ] ifFalse: [ xs ]
+]
+kernel n14At: f32 x idx: i32 q -> f32 [
+    (q > 0) ifTrue: [ (((4 iota) collect: [ :i | 1.0 / (i f32) ]) rotate: q) at: 0 ] ifFalse: [ x ]
+]
+kernel n14Shift3d: f32[8] xs idx: i32 q -> f32[8] [
+    (q > 0) ifTrue: [ ((8 iota) collect: [ :i | 1.0 / (i f32) ]) shift3d: { 2. 2. 2 } by: { q. 0. 0 } ] ifFalse: [ xs ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cN14): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cN14, []LamProblem{
+		{ID: "n14:idx:", Tests: []LamTestCase{{In: []any{[]any{1.0, 2.0, 3.0, 4.0}, 0.0}, Out: []any{1.0, 2.0, 3.0, 4.0}}}},
+		{ID: "n14At:idx:", Tests: []LamTestCase{{In: []any{9.0, 0.0}, Out: 9.0}}},
+		{ID: "n14Shift3d:idx:", Tests: []LamTestCase{{In: []any{[]any{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}, 0.0}, Out: []any{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}}}},
+	}, true, allMode); err != nil {
+		t.Fatalf("Inline #3 untaken n14 failed: %v", err)
+	}
+	arr4, _ := ArrayVal([]Value{FloatVal64(1), FloatVal64(2), FloatVal64(3), FloatVal64(4)})
+	kdN14 := cN14.KernelMap()["n14:idx:"]
+	if _, err := NewVM(cN14).EvalKernel(kdN14, []Value{arr4, IntVal(1)}); err == nil || !strings.Contains(err.Error(), "float division by zero") {
+		t.Fatalf("n14: taken arm expected VM 'float division by zero', got %v", err)
+	}
+	if HasCCompiler() {
+		if _, err := EvalCompiledCKernel(cN14, kdN14, []Value{arr4, IntVal(1)}, ArrayShape(4, ScalarShape(KindFloat))); err == nil || !strings.Contains(err.Error(), "float division by zero") {
+			t.Fatalf("n14: taken arm expected TargetC 'float division by zero', got %v", err)
+		}
+	}
+
+	// 4. Folded float-literal arrays in `f64` kernels remain precision-polymorphic (`e1:`, `e2:`, `e4:`, `with:collect:`, `scan:into:`, and 64-element hoisted `0.1`).
+	cE64, err := ast.ParseCorpus(`
+module E64Mod
+kernel e1: f64 x idx: i32 q -> f64[4] [ (4 iota) collect: [ :i | 2.0 ] ]
+kernel e2: f64 x -> f64 [ ((4 iota) collect: [ :i | 2.0 ]) inject: x into: [ :s :e | s + e ] ]
+kernel e2Big: f64 x -> f64 [ ((64 iota) collect: [ :i | 0.1 ]) inject: x into: [ :s :e | s + e ] ]
+kernel e4: f64 x idx: i32 q -> f64[4] [
+    (q > 0) ifTrue: [ (4 iota) collect: [ :i | 2.0 ] ] ifFalse: [ (4 iota) collect: [ :i | x ] ]
+]
+kernel eZip: f64[4] xs -> f64[4] [
+    ((4 iota) with: (4 iota) collect: [ :i :j | 2.0 ]) with: xs collect: [ :a :b | a + b ]
+]
+kernel eScan: f64 x -> f64[4] [
+    ((4 iota) collect: [ :i | 2.0 ]) scan: x into: [ :s :e | s + e ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cE64): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cE64, []LamProblem{
+		{ID: "e1:idx:", Tests: []LamTestCase{{In: []any{3.0, 1.0}, Out: []any{2.0, 2.0, 2.0, 2.0}}}},
+		{ID: "e2:", Tests: []LamTestCase{{In: []any{1.5}, Out: 9.5}}},
+		{ID: "e2Big:", Tests: []LamTestCase{{In: []any{1.0}, Out: 7.4}}},
+		{ID: "e4:idx:", Tests: []LamTestCase{
+			{In: []any{5.0, 1.0}, Out: []any{2.0, 2.0, 2.0, 2.0}},
+			{In: []any{5.0, 0.0}, Out: []any{5.0, 5.0, 5.0, 5.0}},
+		}},
+		{ID: "eZip:", Tests: []LamTestCase{{In: []any{[]any{1.0, 2.0, 3.0, 4.0}}, Out: []any{3.0, 4.0, 5.0, 6.0}}}},
+		{ID: "eScan:", Tests: []LamTestCase{{In: []any{1.0}, Out: []any{3.0, 5.0, 7.0, 9.0}}}},
+	}, true, allMode); err != nil {
+		t.Fatalf("Inline #4 VerifyLamCorpus(cE64) failed: %v", err)
 	}
 }

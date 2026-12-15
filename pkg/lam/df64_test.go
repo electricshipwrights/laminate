@@ -1302,14 +1302,19 @@ func TestPR3ReReviewFixes(t *testing.T) {
 	InitLamPrimitives()
 
 	// 1. Out-of-domain `sin`/`cos` inside literal comparisons must NOT fold silently on compiled backends:
-	//    VM, C, and `c-emu` trap, while Metal uses its documented `0.0` fallback (`0.0 < 0.0` -> false -> `x + 1.0`).
+	//    unconditional top-level `1e10 sin` raises `CompileTimeFaultError(FAULT_DOMAIN)` in partial evaluation,
+	//    and inside a taken runtime branch arm VM, C, and `c-emu` trap while Metal uses its `0.0` fallback (`4.0`).
 	const srcCmpLit = `
 module CmpLit
-kernel cmpSin: f64 x -> f64 [ ((1e10 sin) < 0.0) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ]
-kernel cmpCos: f64 x -> f64 [ ((1e10 cos) > 0.5) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ]
+kernel cmpSinTop: f64 x -> f64 [ ((1e10 sin) < 0.0) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ]
+kernel cmpSinArm: f64 x -> f64 [ (x > 0.0) ifTrue: [ ((1e10 sin) < 0.0) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ] ifFalse: [ 0.0 ] ]
+kernel cmpCosArm: f64 x -> f64 [ (x > 0.0) ifTrue: [ ((1e10 cos) > 0.5) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ] ifFalse: [ 0.0 ] ]
 `
 	cCmp := parseTestCorpus(t, srcCmpLit)
-	for _, sel := range []string{"cmpSin:", "cmpCos:"} {
+	if _, err := NewVM(cCmp).EvalKernel(cCmp.KernelMap()["cmpSinTop:"], []Value{Float64Val(3.0)}); err == nil {
+		t.Fatalf("cmpSinTop:: expected compile-time fault on unconditional out-of-domain literal trig comparison")
+	}
+	for _, sel := range []string{"cmpSinArm:", "cmpCosArm:"} {
 		kd := cCmp.KernelMap()[sel]
 		if _, err := NewVM(cCmp).EvalKernel(kd, []Value{Float64Val(3.0)}); err == nil {
 			t.Fatalf("%s: expected VM trap on out-of-domain literal trig comparison", sel)

@@ -376,6 +376,208 @@ func peFaultWithShape(sh Shape, mask FaultMask, msg string) peVal {
 	}
 }
 
+// peAttachLazyExprToFaultVal attaches a memoized residual AST builder `buildWhole` to `v` AND recursively
+// attaches projected residual AST builders to all `KindPair` / `KindShape` / `KindArray` descendants so
+// both whole-value emission (`valToExpr`) and destructuring / slot projection (`{ a. b } := v`, `v slot`)
+// preserve the exact original faulting subexpression inside lazy runtime branch arms.
+func peAttachLazyExprToFaultVal(v peVal, buildWhole func(*peBuilder) (ast.Expr, error)) peVal {
+	if buildWhole == nil {
+		return v
+	}
+	isComposite := v.shape.Kind == KindPair || v.shape.Kind == KindShape || v.shape.Kind == KindArray
+	exprCache := map[*peBuilder]ast.Expr{}
+	memoExpr := func(fb *peBuilder) (ast.Expr, error) {
+		if e, ok := exprCache[fb]; ok {
+			return e, nil
+		}
+		raw, err := buildWhole(fb)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		if isComposite && raw.Kind != ast.ExprIdent && raw.Kind != ast.ExprSelf {
+			raw = fb.bind("flt", raw)
+		}
+		exprCache[fb] = raw
+		return raw, nil
+	}
+	v.faultLazyExpr = memoExpr
+	switch v.shape.Kind {
+	case KindPair:
+		if v.left != nil && v.right != nil {
+			unpackCache := map[*peBuilder][2]ast.Expr{}
+			memoUnpack := func(fb *peBuilder) (ast.Expr, ast.Expr, error) {
+				if p, ok := unpackCache[fb]; ok {
+					return p[0], p[1], nil
+				}
+				be, err := memoExpr(fb)
+				if err != nil {
+					return ast.Expr{}, ast.Expr{}, err
+				}
+				ln, rn := fb.freshName("fl"), fb.freshName("fr")
+				fb.temps = append(fb.temps, ln, rn)
+				fb.assigns = append(fb.assigns, ast.AssignStmt{TuplePat: []string{ln, rn}, Value: be})
+				pair := [2]ast.Expr{{Kind: ast.ExprIdent, Sym: ln}, {Kind: ast.ExprIdent, Sym: rn}}
+				unpackCache[fb] = pair
+				return pair[0], pair[1], nil
+			}
+			l := peAttachLazyExprToFaultVal(*v.left, func(fb *peBuilder) (ast.Expr, error) {
+				le, _, err := memoUnpack(fb)
+				return le, err
+			})
+			r := peAttachLazyExprToFaultVal(*v.right, func(fb *peBuilder) (ast.Expr, error) {
+				_, re, err := memoUnpack(fb)
+				return re, err
+			})
+			v.left = &l
+			v.right = &r
+		}
+	case KindShape:
+		if len(v.fields) == len(v.shape.SlotNames) {
+			fields := make([]peVal, len(v.fields))
+			for i := range v.fields {
+				sn := v.shape.SlotNames[i]
+				fields[i] = peAttachLazyExprToFaultVal(v.fields[i], func(fb *peBuilder) (ast.Expr, error) {
+					be, err := memoExpr(fb)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return astUnary(be, sn), nil
+				})
+			}
+			v.fields = fields
+		}
+	case KindArray:
+		if len(v.knownElems) > 0 {
+			elems := make([]peVal, len(v.knownElems))
+			for i := range v.knownElems {
+				idx := i
+				elems[i] = peAttachLazyExprToFaultVal(v.knownElems[i], func(fb *peBuilder) (ast.Expr, error) {
+					be, err := memoExpr(fb)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return astKw(be, []string{"at:"}, []ast.Expr{astInt(idx)}), nil
+				})
+			}
+			v.knownElems = elems
+		}
+	}
+	return v
+}
+
+func firstFaultScalarLeaf(v peVal) (peVal, bool) {
+	switch v.shape.Kind {
+	case KindInt, KindBool, KindFloat, KindFloat64, KindFloatLit:
+		if v.fault != FaultNone {
+			return v, true
+		}
+	case KindPair:
+		if v.left != nil {
+			if lf, ok := firstFaultScalarLeaf(*v.left); ok {
+				return lf, true
+			}
+		}
+		if v.right != nil {
+			if rf, ok := firstFaultScalarLeaf(*v.right); ok {
+				return rf, true
+			}
+		}
+	case KindShape:
+		for _, fv := range v.fields {
+			if lf, ok := firstFaultScalarLeaf(fv); ok {
+				return lf, true
+			}
+		}
+	case KindArray:
+		for _, el := range v.knownElems {
+			if lf, ok := firstFaultScalarLeaf(el); ok {
+				return lf, true
+			}
+		}
+	}
+	return peVal{}, false
+}
+
+func peProjectFirstScalarExpr(fb *peBuilder, expr ast.Expr, sh Shape) (ast.Expr, bool) {
+	switch sh.Kind {
+	case KindInt, KindBool, KindFloat, KindFloat64, KindFloatLit:
+		return expr, true
+	case KindPair:
+		bound := expr
+		if bound.Kind != ast.ExprIdent && bound.Kind != ast.ExprSelf {
+			bound = fb.bind("fp", bound)
+		}
+		ln, rn := fb.freshName("fpl"), fb.freshName("fpr")
+		fb.temps = append(fb.temps, ln, rn)
+		fb.assigns = append(fb.assigns, ast.AssignStmt{TuplePat: []string{ln, rn}, Value: bound})
+		if le, ok := peProjectFirstScalarExpr(fb, ast.Expr{Kind: ast.ExprIdent, Sym: ln}, *sh.Left); ok {
+			return le, true
+		}
+		return peProjectFirstScalarExpr(fb, ast.Expr{Kind: ast.ExprIdent, Sym: rn}, *sh.Right)
+	case KindShape:
+		bound := expr
+		if bound.Kind != ast.ExprIdent && bound.Kind != ast.ExprSelf {
+			bound = fb.bind("fs", bound)
+		}
+		for i, sl := range sh.SlotShapes {
+			if fe, ok := peProjectFirstScalarExpr(fb, astUnary(bound, sh.SlotNames[i]), sl); ok {
+				return fe, true
+			}
+		}
+	case KindArray:
+		return peProjectFirstScalarExpr(fb, astKw(expr, []string{"at:"}, []ast.Expr{astInt(0)}), *sh.Elem)
+	}
+	return ast.Expr{}, false
+}
+
+func peShapeHasFloat64(s Shape) bool {
+	switch s.Kind {
+	case KindFloat64:
+		return true
+	case KindPair:
+		return peShapeHasFloat64(*s.Left) || peShapeHasFloat64(*s.Right)
+	case KindShape:
+		for _, sl := range s.SlotShapes {
+			if peShapeHasFloat64(sl) {
+				return true
+			}
+		}
+	case KindArray:
+		return s.Elem != nil && peShapeHasFloat64(*s.Elem)
+	}
+	return false
+}
+
+func peShapesCompatibleAccStep(prev, nextUnified Shape) bool {
+	if prev.Equal(nextUnified) {
+		return true
+	}
+	if prev.Kind == KindFloatLit && IsFloatKind(nextUnified.Kind) {
+		return true
+	}
+	if prev.Kind != nextUnified.Kind {
+		return false
+	}
+	switch prev.Kind {
+	case KindPair:
+		return peShapesCompatibleAccStep(*prev.Left, *nextUnified.Left) && peShapesCompatibleAccStep(*prev.Right, *nextUnified.Right)
+	case KindShape:
+		if prev.ShapeName != nextUnified.ShapeName || len(prev.SlotShapes) != len(nextUnified.SlotShapes) {
+			return false
+		}
+		for i := range prev.SlotShapes {
+			if !peShapesCompatibleAccStep(prev.SlotShapes[i], nextUnified.SlotShapes[i]) {
+				return false
+			}
+		}
+		return true
+	case KindArray:
+		return prev.ArrayLen == nextUnified.ArrayLen && prev.DimSym == nextUnified.DimSym &&
+			peShapesCompatibleAccStep(*prev.Elem, *nextUnified.Elem)
+	}
+	return false
+}
+
 func firstFaultInVal(v peVal) (FaultMask, string) {
 	if v.fault != FaultNone {
 		return v.fault, v.faultMsg
@@ -1644,7 +1846,12 @@ func (pe *partialEvaluator) specializeValToReturnShape(b *peBuilder, v peVal, re
 			if err != nil {
 				return peVal{}, err
 			}
-			return peVal{shape: PairShape(l.shape, r.shape), left: &l, right: &r}, nil
+			newSh := PairShape(l.shape, r.shape)
+			out := peVal{shape: newSh, left: &l, right: &r}
+			if v.faultLazyExpr != nil && DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(newSh)) {
+				out.faultLazyExpr = v.faultLazyExpr
+			}
+			return out, nil
 		}
 	case KindShape:
 		if retSym.Kind == KindShape && v.shape.ShapeName == retSym.ShapeName && len(v.fields) == len(retSym.SlotShapes) {
@@ -1664,21 +1871,29 @@ func (pe *partialEvaluator) specializeValToReturnShape(b *peBuilder, v peVal, re
 				out.hasExpr = true
 				out.expr = v.expr
 			}
+			if v.faultLazyExpr != nil && DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(newSh)) {
+				out.faultLazyExpr = v.faultLazyExpr
+			}
 			return out, nil
 		}
 	case KindArray:
-		if retSym.Kind == KindArray && retSym.Elem != nil && len(v.knownElems) > 0 {
-			elems := make([]peVal, len(v.knownElems))
-			for i, el := range v.knownElems {
-				ce, err := pe.specializeValToReturnShape(b, el, *retSym.Elem)
-				if err != nil {
-					return peVal{}, err
+		if retSym.Kind == KindArray && retSym.Elem != nil {
+			if len(v.knownElems) > 0 {
+				elems := make([]peVal, len(v.knownElems))
+				for i, el := range v.knownElems {
+					ce, err := pe.specializeValToReturnShape(b, el, *retSym.Elem)
+					if err != nil {
+						return peVal{}, err
+					}
+					elems[i] = ce
 				}
-				elems[i] = ce
+				newElemSh := elems[0].shape
+				newSh := ArrayShape(len(elems), newElemSh)
+				return pe.coerceValToShape(b, v, newSh)
 			}
-			newElemSh := elems[0].shape
-			newSh := ArrayShape(len(elems), newElemSh)
-			return pe.coerceValToShape(b, v, newSh)
+			if shapeHasFloatLit(v.shape) && peShapeHasFloat64(retSym) {
+				return pe.coerceValToShape(b, v, promoteFloatLitsToF64Shape(v.shape))
+			}
 		}
 	}
 	return v, nil
@@ -1687,8 +1902,26 @@ func (pe *partialEvaluator) specializeValToReturnShape(b *peBuilder, v peVal, re
 func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape) (peVal, error) {
 	if v.fault != FaultNone {
 		out := peFaultWithShape(target, v.fault, v.faultMsg)
-		out.faultLazyExpr = v.faultLazyExpr
-		return out, nil
+		lazyFn := v.faultLazyExpr
+		if lazyFn != nil && !DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(target)) {
+			castOp := ""
+			if peShapeHasFloat64(target) && !peShapeHasFloat64(v.shape) {
+				castOp = "f64"
+			} else if !peShapeHasFloat64(target) && peShapeHasFloat64(v.shape) {
+				castOp = "f32"
+			}
+			if castOp != "" {
+				prevFn := lazyFn
+				lazyFn = func(fb *peBuilder) (ast.Expr, error) {
+					inner, err := prevFn(fb)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return astUnary(inner, castOp), nil
+				}
+			}
+		}
+		return peAttachLazyExprToFaultVal(out, lazyFn), nil
 	}
 	if v.shape.Kind == KindFloatLit && IsFloatKind(target.Kind) {
 		if target.Kind == KindFloatLit {
@@ -1729,7 +1962,11 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 		if err != nil {
 			return peVal{}, err
 		}
-		return peVal{shape: PairShape(l.shape, r.shape), left: &l, right: &r}, nil
+		out := peVal{shape: PairShape(l.shape, r.shape), left: &l, right: &r}
+		if v.faultLazyExpr != nil && DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(target)) {
+			out.faultLazyExpr = v.faultLazyExpr
+		}
+		return out, nil
 	case KindShape:
 		fields := make([]peVal, len(v.fields))
 		for i := range v.fields {
@@ -1743,6 +1980,9 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 		if v.hasExpr && v.shape.Equal(target) {
 			out.hasExpr = true
 			out.expr = v.expr
+		}
+		if v.faultLazyExpr != nil && DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(target)) {
+			out.faultLazyExpr = v.faultLazyExpr
 		}
 		return out, nil
 	case KindArray:
@@ -1789,6 +2029,9 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 		e, err := pe.valToExpr(b, v, false)
 		if err != nil {
 			return peVal{}, err
+		}
+		if !DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(target)) && peShapeHasFloat64(target) {
+			e = astUnary(e, "f64")
 		}
 		return peVal{shape: target, hasExpr: true, expr: e}, nil
 	}
@@ -2713,9 +2956,7 @@ func (pe *partialEvaluator) evalSelect(b *peBuilder, cond, tVal, fVal peVal) (pe
 	}
 	// If `cond` itself is tainted by `KnownFault`, taint propagates unconditionally (`cond.fault | ...`, §4.3 item 1 & §6.1).
 	if cond.fault != FaultNone {
-		out := peFaultWithShape(uShape, cond.fault, cond.faultMsg)
-		out.faultLazyExpr = makeLazySelectExpr(cond, tVal, fVal)
-		return out, nil
+		return peAttachLazyExprToFaultVal(peFaultWithShape(uShape, cond.fault, cond.faultMsg), makeLazySelectExpr(cond, tVal, fVal)), nil
 	}
 	// `Known(bool)` specialization: discard the unselected arm and any `KnownFault` inside it!
 	if cond.isKnown {
@@ -2736,14 +2977,10 @@ func (pe *partialEvaluator) evalSelect(b *peBuilder, cond, tVal, fVal peVal) (pe
 	// behind a dynamic `select:else:` condition (§4.3 item 1).
 	if mf, fmsg := firstFaultInVal(tv); mf != FaultNone {
 		mf2, _ := firstFaultInVal(fv)
-		out := peFaultWithShape(uShape, mf|mf2, fmsg)
-		out.faultLazyExpr = makeLazySelectExpr(cond, tVal, fVal)
-		return out, nil
+		return peAttachLazyExprToFaultVal(peFaultWithShape(uShape, mf|mf2, fmsg), makeLazySelectExpr(cond, tVal, fVal)), nil
 	}
 	if mf, fmsg := firstFaultInVal(fv); mf != FaultNone {
-		out := peFaultWithShape(uShape, mf, fmsg)
-		out.faultLazyExpr = makeLazySelectExpr(cond, tVal, fVal)
-		return out, nil
+		return peAttachLazyExprToFaultVal(peFaultWithShape(uShape, mf, fmsg), makeLazySelectExpr(cond, tVal, fVal)), nil
 	}
 	condExpr, err := pe.valToExpr(b, cond, false)
 	if err != nil {
@@ -2796,9 +3033,8 @@ func (pe *partialEvaluator) evalBranch(b *peBuilder, cond, tQ, fQ peVal) (peVal,
 		if !ok {
 			return peVal{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s", tv.shape.String(), fv.shape.String())
 		}
-		out := peFaultWithShape(uShape, cond.fault, cond.faultMsg)
 		origCond, origTQ, origFQ := cond, tQ, fQ
-		out.faultLazyExpr = func(lazyB *peBuilder) (ast.Expr, error) {
+		return peAttachLazyExprToFaultVal(peFaultWithShape(uShape, cond.fault, cond.faultMsg), func(lazyB *peBuilder) (ast.Expr, error) {
 			tb2 := newPEBuilder(&pe.nextVarID, pe.usedNames)
 			tv2, err := pe.execQuot(tb2, origTQ, nil, "ifTrue:ifFalse:")
 			if err != nil {
@@ -2834,8 +3070,7 @@ func (pe *partialEvaluator) evalBranch(b *peBuilder, cond, tQ, fQ peVal) (peVal,
 				astBlock(nil, tb2.finish(te)),
 				astBlock(nil, fb2.finish(fe)),
 			}), nil
-		}
-		return out, nil
+		}), nil
 	}
 
 	// `Known(bool)` specialization: evaluate only the chosen arm in `b` (type-checking the unchosen arm in a scratch builder)!
@@ -3074,7 +3309,61 @@ func (pe *partialEvaluator) staticIotaOrConstLen(e ast.Expr) (int, bool) {
 func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel string, args []peVal) (peVal, bool, error) {
 	switch sel {
 	case "length":
+		makeLenFault := func(fm FaultMask, fmsg string, origRecv peVal, faultIdx int) peVal {
+			arrLen := origRecv.shape.ArrayLen
+			if arrLen <= 0 {
+				if ctLen, ok := origRecv.compileTimeLen(); ok {
+					arrLen = ctLen
+				}
+			}
+			return peAttachLazyExprToFaultVal(peFaultWithShape(ScalarShape(KindInt), fm, fmsg), func(fb *peBuilder) (ast.Expr, error) {
+				if arrLen > 0 {
+					if faultIdx >= 0 {
+						elVal, err := pe.pullElemAt(fb, origRecv, faultIdx)
+						if err == nil {
+							if leaf, ok := firstFaultScalarLeaf(elVal); ok {
+								if le, lErr := pe.valToExpr(fb, leaf, true); lErr == nil {
+									lv := fb.bind("flen", le)
+									return astKw(astBin(lv, "=", lv), []string{"select:", "else:"}, []ast.Expr{astInt(arrLen), astInt(arrLen)}), nil
+								}
+							}
+						}
+					}
+					if leaf, ok := firstFaultScalarLeaf(origRecv); ok {
+						if le, lErr := pe.valToExpr(fb, leaf, true); lErr == nil {
+							lv := fb.bind("flen", le)
+							return astKw(astBin(lv, "=", lv), []string{"select:", "else:"}, []ast.Expr{astInt(arrLen), astInt(arrLen)}), nil
+						}
+					}
+					if origRecv.fault != FaultNone && origRecv.shape.Elem != nil {
+						if re, rErr := pe.valToExpr(fb, origRecv, true); rErr == nil {
+							if peExpr, ok := peProjectFirstScalarExpr(fb, astKw(re, []string{"at:"}, []ast.Expr{astInt(0)}), *origRecv.shape.Elem); ok {
+								lv := fb.bind("flen", peExpr)
+								return astKw(astBin(lv, "=", lv), []string{"select:", "else:"}, []ast.Expr{astInt(arrLen), astInt(arrLen)}), nil
+							}
+						}
+					}
+				}
+				return peLazyFaultTrapExpr(ScalarShape(KindInt), fm), nil
+			})
+		}
 		if recv.pull != nil {
+			if ctLen, ok := recv.compileTimeLen(); ok {
+				savedSteps, savedNextID := pe.steps, pe.nextVarID
+				for idx := 0; idx < ctLen; idx++ {
+					scratchB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+					elOut, pErr := pe.pullElemAt(scratchB, recv, idx)
+					scratchB.discarded = true
+					if pErr != nil {
+						break
+					}
+					if fm, fmsg := firstFaultInVal(elOut); fm != FaultNone {
+						pe.steps, pe.nextVarID = savedSteps, savedNextID
+						return makeLenFault(fm, fmsg, recv, idx), true, nil
+					}
+				}
+				pe.steps, pe.nextVarID = savedSteps, savedNextID
+			}
 			scratchB := newPEBuilder(&pe.nextVarID, pe.usedNames)
 			mv, err := pe.materializePullIfNeeded(scratchB, recv)
 			scratchB.discarded = true
@@ -3082,11 +3371,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				return peVal{}, true, err
 			}
 			if fm, fmsg := firstFaultInVal(mv); fm != FaultNone {
-				return pe.makeUnaryFault(ScalarShape(KindInt), fm, fmsg, recv, "length"), true, nil
+				return makeLenFault(fm, fmsg, recv, -1), true, nil
 			}
 		}
 		if fm, fmsg := firstFaultInVal(recv); fm != FaultNone {
-			return pe.makeUnaryFault(ScalarShape(KindInt), fm, fmsg, recv, "length"), true, nil
+			return makeLenFault(fm, fmsg, recv, -1), true, nil
 		}
 		if recv.shape.ArrayLen > 0 {
 			return peKnownInt(int32(recv.shape.ArrayLen)), true, nil
@@ -3104,9 +3393,8 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		}
 		elSh := *recv.shape.Elem
 		if idx.fault != FaultNone {
-			fv := peFaultWithShape(elSh, idx.fault, idx.faultMsg)
 			origRecv, origIdx := recv, idx
-			fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
+			fv := peAttachLazyExprToFaultVal(peFaultWithShape(elSh, idx.fault, idx.faultMsg), func(fb *peBuilder) (ast.Expr, error) {
 				re, err := pe.valToExpr(fb, origRecv, true)
 				if err != nil {
 					return ast.Expr{}, err
@@ -3116,22 +3404,21 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					return ast.Expr{}, err
 				}
 				return astKw(re, []string{"at:"}, []ast.Expr{ie}), nil
-			}
+			})
 			return fv, true, nil
 		}
 		if ctLen, hasCT := recv.compileTimeLen(); hasCT && idx.isKnown {
 			k := int(idx.i32)
 			if k < 0 || k >= ctLen {
-				fv := peFaultWithShape(elSh, FaultOOB, fmt.Sprintf("at: index %d out of bounds [0, %d)", k, ctLen))
 				origRecv := recv
 				badIdx := k
-				fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
+				fv := peAttachLazyExprToFaultVal(peFaultWithShape(elSh, FaultOOB, fmt.Sprintf("at: index %d out of bounds [0, %d)", k, ctLen)), func(fb *peBuilder) (ast.Expr, error) {
 					re, err := pe.valToExpr(fb, origRecv, true)
 					if err != nil {
 						return ast.Expr{}, err
 					}
 					return astKw(re, []string{"at:"}, []ast.Expr{astInt(badIdx)}), nil
-				}
+				})
 				return fv, true, nil
 			}
 			el, err := pe.pullElemAt(b, recv, k)
@@ -3145,9 +3432,8 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			recv = mv
 		}
 		if fm, fmsg := firstFaultInVal(recv); fm != FaultNone {
-			fv := peFaultWithShape(elSh, fm, fmsg)
 			origRecv, origIdx := recv, idx
-			fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
+			fv := peAttachLazyExprToFaultVal(peFaultWithShape(elSh, fm, fmsg), func(fb *peBuilder) (ast.Expr, error) {
 				re, err := pe.valToExpr(fb, origRecv, true)
 				if err != nil {
 					return ast.Expr{}, err
@@ -3157,7 +3443,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					return ast.Expr{}, err
 				}
 				return astKw(re, []string{"at:"}, []ast.Expr{ie}), nil
-			}
+			})
 			return fv, true, nil
 		}
 		re, err := pe.valToExpr(b, recv, false)
@@ -3181,26 +3467,6 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				return peVal{}, true, err
 			}
 			recv = mv
-		}
-		if recv.fault != FaultNone || k.fault != FaultNone {
-			msg := recv.faultMsg
-			if msg == "" {
-				msg = k.faultMsg
-			}
-			fv := peFaultWithShape(recv.shape, recv.fault|k.fault, msg)
-			origRecv, origK := recv, k
-			fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
-				re, err := pe.valToExpr(fb, origRecv, true)
-				if err != nil {
-					return ast.Expr{}, err
-				}
-				ke, err := pe.valToExpr(fb, origK, true)
-				if err != nil {
-					return ast.Expr{}, err
-				}
-				return astKw(re, []string{"rotate:"}, []ast.Expr{ke}), nil
-			}
-			return fv, true, nil
 		}
 		if len(recv.knownElems) > 0 && k.isKnown {
 			n := len(recv.knownElems)
@@ -3230,6 +3496,25 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					return astKw(re, []string{"rotate:"}, []ast.Expr{ke}), nil
 				}),
 			}, true, nil
+		}
+		if fmRecv, msgRecv := firstFaultInVal(recv); fmRecv != FaultNone || k.fault != FaultNone {
+			msg := msgRecv
+			if msg == "" {
+				msg = k.faultMsg
+			}
+			origRecv, origK := recv, k
+			fv := peAttachLazyExprToFaultVal(peFaultWithShape(recv.shape, fmRecv|k.fault, msg), func(fb *peBuilder) (ast.Expr, error) {
+				re, err := pe.valToExpr(fb, origRecv, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				ke, err := pe.valToExpr(fb, origK, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return astKw(re, []string{"rotate:"}, []ast.Expr{ke}), nil
+			})
+			return fv, true, nil
 		}
 		re, err := pe.valToExpr(b, recv, false)
 		if err != nil {
@@ -3279,18 +3564,6 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		} else {
 			newSh = SymbolicArrayShape(recv.shape.DimSym+"'", *recv.shape.Elem)
 		}
-		if recv.fault != FaultNone {
-			fv := peFaultWithShape(newSh, recv.fault, recv.faultMsg)
-			origRecv := recv
-			fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
-				re, err := pe.valToExpr(fb, origRecv, true)
-				if err != nil {
-					return ast.Expr{}, err
-				}
-				return astKw(re, []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(start), astInt(dropEnd)}), nil
-			}
-			return fv, true, nil
-		}
 		if len(recv.knownElems) > 0 {
 			sliced := append([]peVal(nil), recv.knownElems[start:len(recv.knownElems)-dropEnd]...)
 			origRecv := recv
@@ -3307,6 +3580,17 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					return astKw(re, []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(start), astInt(dropEnd)}), nil
 				}),
 			}, true, nil
+		}
+		if fmRecv, msgRecv := firstFaultInVal(recv); fmRecv != FaultNone {
+			origRecv := recv
+			fv := peAttachLazyExprToFaultVal(peFaultWithShape(newSh, fmRecv, msgRecv), func(fb *peBuilder) (ast.Expr, error) {
+				re, err := pe.valToExpr(fb, origRecv, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return astKw(re, []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(start), astInt(dropEnd)}), nil
+			})
+			return fv, true, nil
 		}
 		re, err := pe.valToExpr(b, recv, false)
 		if err != nil {
@@ -3369,34 +3653,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 			recv = mv
 		}
-		if fm := recv.fault | fmDims | fmDelta; fm != FaultNone {
-			msg := recv.faultMsg
-			if msg == "" {
-				msg = msgDims
-			}
-			if msg == "" {
-				msg = msgDelta
-			}
-			fv := peFaultWithShape(recv.shape, fm, msg)
-			origRecv, origDims, origDelta := recv, dims, delta
-			fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
-				re, err := pe.valToExpr(fb, origRecv, true)
-				if err != nil {
-					return ast.Expr{}, err
-				}
-				de, err := pe.valToExpr(fb, origDims, true)
-				if err != nil {
-					return ast.Expr{}, err
-				}
-				dle, err := pe.valToExpr(fb, origDelta, true)
-				if err != nil {
-					return ast.Expr{}, err
-				}
-				return astKw(re, []string{"shift3d:", "by:"}, []ast.Expr{de, dle}), nil
-			}
-			return fv, true, nil
-		}
-		if len(recv.knownElems) > 0 && dimsKnown && deltaKnown {
+		if len(recv.knownElems) > 0 && dimsKnown && deltaKnown && (fmDims|fmDelta) == FaultNone {
 			emod := func(a, m int) int {
 				r := a % m
 				if r < 0 {
@@ -3406,11 +3663,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 			out := make([]peVal, len(recv.knownElems))
 			for ix := 0; ix < nx; ix++ {
-				sx := emod(ix+dx, nx)
+				sx := emod(ix+(dx%nx), nx)
 				for iy := 0; iy < ny; iy++ {
-					sy := emod(iy+dy, ny)
+					sy := emod(iy+(dy%ny), ny)
 					for iz := 0; iz < nz; iz++ {
-						sz := emod(iz+dz, nz)
+						sz := emod(iz+(dz%nz), nz)
 						out[(ix*ny+iy)*nz+iz] = recv.knownElems[(sx*ny+sy)*nz+sz]
 					}
 				}
@@ -3437,6 +3694,32 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					return astKw(re, []string{"shift3d:", "by:"}, []ast.Expr{de, dle}), nil
 				}),
 			}, true, nil
+		}
+		if fmRecv, msgRecv := firstFaultInVal(recv); (fmRecv | fmDims | fmDelta) != FaultNone {
+			msg := msgRecv
+			if msg == "" {
+				msg = msgDims
+			}
+			if msg == "" {
+				msg = msgDelta
+			}
+			origRecv, origDims, origDelta := recv, dims, delta
+			fv := peAttachLazyExprToFaultVal(peFaultWithShape(recv.shape, fmRecv|fmDims|fmDelta, msg), func(fb *peBuilder) (ast.Expr, error) {
+				re, err := pe.valToExpr(fb, origRecv, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				de, err := pe.valToExpr(fb, origDims, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				dle, err := pe.valToExpr(fb, origDelta, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return astKw(re, []string{"shift3d:", "by:"}, []ast.Expr{de, dle}), nil
+			})
+			return fv, true, nil
 		}
 		re, err := pe.valToExpr(b, recv, false)
 		if err != nil {
@@ -3491,15 +3774,14 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				if fm != FaultNone {
 					subB.discarded = true
-					fv := peFaultWithShape(outSh, fm, fmsg)
 					origR := rVal
-					fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
+					fv := peAttachLazyExprToFaultVal(peFaultWithShape(outSh, fm, fmsg), func(fb *peBuilder) (ast.Expr, error) {
 						rv, lErr := emitResidualCollect(fb, origR, true)
 						if lErr != nil {
 							return ast.Expr{}, lErr
 						}
 						return rv.expr, nil
-					}
+					})
 					return fv, nil
 				}
 			}
@@ -3553,9 +3835,6 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 						}
 					}
 					outElems[i] = ev
-				}
-				if pe.opts.HoistInlineConstArrays {
-					uElem = DefaultConcreteShape(uElem)
 				}
 				for i := range outElems {
 					cv, err := pe.coerceValToShape(foldB, outElems[i], uElem)
@@ -3632,6 +3911,16 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		}
 		var emitResidualZip func(tb *peBuilder, rA, rB peVal, allowLazyFault bool) (peVal, error)
 		emitResidualZip = func(tb *peBuilder, rA, rB peVal, allowLazyFault bool) (peVal, error) {
+			if peShapeHasFloat64(rB.shape) && shapeHasFloatLit(rA.shape) {
+				if cA, cErr := pe.coerceValToShape(tb, rA, promoteFloatLitsToF64Shape(rA.shape)); cErr == nil {
+					rA = cA
+				}
+			}
+			if peShapeHasFloat64(rA.shape) && shapeHasFloatLit(rB.shape) {
+				if cB, cErr := pe.coerceValToShape(tb, rB, promoteFloatLitsToF64Shape(rB.shape)); cErr == nil {
+					rB = cB
+				}
+			}
 			pa, pb := tb.freshName("za"), tb.freshName("zb")
 			subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
 			va := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pa}, *rA.shape.Elem)
@@ -3671,15 +3960,14 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				if fm != FaultNone {
 					subB.discarded = true
-					fv := peFaultWithShape(outSh, fm, fmsg)
 					origA, origB := rA, rB
-					fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
+					fv := peAttachLazyExprToFaultVal(peFaultWithShape(outSh, fm, fmsg), func(fb *peBuilder) (ast.Expr, error) {
 						rv, lErr := emitResidualZip(fb, origA, origB, true)
 						if lErr != nil {
 							return ast.Expr{}, lErr
 						}
 						return rv.expr, nil
-					}
+					})
 					return fv, nil
 				}
 			}
@@ -3741,9 +4029,6 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 						}
 					}
 					outElems[i] = ev
-				}
-				if pe.opts.HoistInlineConstArrays {
-					uElem = DefaultConcreteShape(uElem)
 				}
 				for i := range outElems {
 					cv, err := pe.coerceValToShape(foldB, outElems[i], uElem)
@@ -3815,6 +4100,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				accShape = u
 			}
 			accShape = DefaultConcreteShape(accShape)
+			if peShapeHasFloat64(accShape) && shapeHasFloatLit(rVal.shape) {
+				if cR, cErr := pe.coerceValToShape(tb, rVal, promoteFloatLitsToF64Shape(rVal.shape)); cErr == nil {
+					rVal = cR
+				}
+			}
 
 			subB := newPEBuilder(&pe.nextVarID, pe.usedNames)
 			vAcc := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pAccName}, accShape)
@@ -3857,12 +4147,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				if fm != FaultNone {
 					subB.discarded = true
-					fv := peFaultWithShape(accShape, fm, fmsg)
 					origR, origI := rVal, iVal
-					fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
+					fv := peAttachLazyExprToFaultVal(peFaultWithShape(accShape, fm, fmsg), func(fb *peBuilder) (ast.Expr, error) {
 						_, fe, lErr := emitResidualInject(fb, origR, origI, true)
 						return fe, lErr
-					}
+					})
 					return fv, ast.Expr{}, nil
 				}
 			}
@@ -3909,7 +4198,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 						return peVal{}, err
 					}
 					u, ok := UnifyShapes(accShape, next.shape)
-					if !ok || (i > 0 && !u.Equal(accShape)) {
+					if !ok || (i > 0 && !peShapesCompatibleAccStep(accShape, u)) {
 						return peVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 							accShape.String(), next.shape.String())
 					}
@@ -3979,7 +4268,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 							return peVal{}, true, err
 						}
 						u, ok := UnifyShapes(accShape, next.shape)
-						if !ok || (i > 0 && !u.Equal(accShape)) {
+						if !ok || (i > 0 && !peShapesCompatibleAccStep(accShape, u)) {
 							pe.tripProduct = savedTrip
 							return peVal{}, true, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 								accShape.String(), next.shape.String())
@@ -4035,6 +4324,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				accShape = u
 			}
 			accShape = DefaultConcreteShape(accShape)
+			if peShapeHasFloat64(accShape) && shapeHasFloatLit(rVal.shape) {
+				if cR, cErr := pe.coerceValToShape(tb, rVal, promoteFloatLitsToF64Shape(rVal.shape)); cErr == nil {
+					rVal = cR
+				}
+			}
 			var outSh Shape
 			if rVal.shape.ArrayLen > 0 {
 				outSh = ArrayShape(rVal.shape.ArrayLen, accShape)
@@ -4083,15 +4377,14 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				if fm != FaultNone {
 					subB.discarded = true
-					fv := peFaultWithShape(outSh, fm, fmsg)
 					origR, origI := rVal, iVal
-					fv.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
+					fv := peAttachLazyExprToFaultVal(peFaultWithShape(outSh, fm, fmsg), func(fb *peBuilder) (ast.Expr, error) {
 						rv, lErr := emitResidualScan(fb, origR, origI, true)
 						if lErr != nil {
 							return ast.Expr{}, lErr
 						}
 						return rv.expr, nil
-					}
+					})
 					return fv, nil
 				}
 			}
@@ -4141,7 +4434,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 						return peVal{}, err
 					}
 					u, ok := UnifyShapes(accShape, next.shape)
-					if !ok || (i > 0 && !u.Equal(accShape)) {
+					if !ok || (i > 0 && !peShapesCompatibleAccStep(accShape, u)) {
 						return peVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
 							accShape.String(), next.shape.String())
 					}
