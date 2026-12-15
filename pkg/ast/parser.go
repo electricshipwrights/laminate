@@ -588,7 +588,7 @@ func (p *parser) parseBaseType(allowPolyFloat bool) (TypeExpr, error) {
 			return TypeExpr{Kind: TypeBuiltin, Name: "ZeroCot"}, nil
 		case "Float":
 			if !allowPolyFloat {
-				return TypeExpr{}, p.errAt(t, "polymorphic 'Float' is only valid inside 'shape' slot declarations; use concrete 'f32' (or a shape name) in 'kernel' signatures")
+				return TypeExpr{}, p.errAt(t, "polymorphic 'Float' is only valid inside 'shape' slot declarations; use concrete 'f32' or 'f64' (or a shape name) in 'kernel' signatures")
 			}
 			p.next()
 			return TypeExpr{Kind: TypeBuiltin, Name: "Float"}, nil
@@ -597,7 +597,7 @@ func (p *parser) parseBaseType(allowPolyFloat bool) (TypeExpr, error) {
 		case "Bool":
 			return TypeExpr{}, p.errAt(t, "receiver class 'Bool' cannot be used in a type annotation; write 'bool'")
 		case "Number", "Value":
-			return TypeExpr{}, p.errAt(t, "trait receiver %q cannot be used in a type annotation; write 'Float', 'f32', 'i32', or 'bool'", t.Text)
+			return TypeExpr{}, p.errAt(t, "trait receiver %q cannot be used in a type annotation; write 'Float', 'f32', 'f64', 'i32', or 'bool'", t.Text)
 		case "Tuple":
 			return TypeExpr{}, p.errAt(t, "receiver class 'Tuple' cannot be used in a type annotation; write '{ T1. T2 }'")
 		case "Array", "Buffer":

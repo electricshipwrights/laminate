@@ -512,6 +512,12 @@ func scanNumber(rem string, line, col, startByte int) (Token, int, error) {
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return Token{}, 0, fmt.Errorf("line %d:%d: invalid float literal %q", line, col, raw)
 		}
+		if f != 0.0 {
+			af := math.Abs(f)
+			if af < 1e-28 || af > 1e35 {
+				return Token{}, 0, fmt.Errorf("line %d:%d: nonzero float literal %q (|v| = %g) is outside [1e-28, 1e35] range required for Metal df64 low-limb precision", line, col, raw, af)
+			}
+		}
 		return Token{
 			Kind:      TokFloat,
 			Text:      raw,

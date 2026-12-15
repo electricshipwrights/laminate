@@ -415,22 +415,26 @@ kernel stageB: f32[N] state ctx: f32 unused -> f32[N] [
 	if cp.UniqueKernels != 2 || cp.DispatchesPerStep != 3 {
 		t.Fatalf("unexpected pipeline counts: %+v", cp)
 	}
-	inBin := tmpDir + "/in.bin"
+	inCBin := tmpDir + "/in_c.bin"
 	outC := tmpDir + "/out_c.bin"
-	if err := writeFloat32File(inBin, []float32{4, 4, 4, 4, 4, 4, 4, 4, 99}); err != nil {
-		t.Fatalf("writeFloat32File: %v", err)
+	if err := writeFloat64File(inCBin, []float64{4, 4, 4, 4, 4, 4, 4, 4, 99}); err != nil {
+		t.Fatalf("writeFloat64File: %v", err)
 	}
-	if out, err := exec.Command(tmpDir+"/pipe_c", inBin, outC, "2").CombinedOutput(); err != nil {
+	if out, err := exec.Command(tmpDir+"/pipe_c", inCBin, outC, "2").CombinedOutput(); err != nil {
 		t.Fatalf("pipe_c failed: %v (%s)", err, string(out))
 	}
-	gotC, err := readFloat32File(outC, 8)
+	gotC, err := readFloat64File(outC, 8)
 	if err != nil {
-		t.Fatalf("readFloat32File: %v", err)
+		t.Fatalf("readFloat64File: %v", err)
 	}
 	for i, v := range gotC {
-		if math.Abs(float64(v)-2.5) > 1e-5 {
+		if math.Abs(v-2.5) > 1e-13 {
 			t.Fatalf("pipe_c[%d] = %v, want 2.5", i, v)
 		}
+	}
+	inBin := tmpDir + "/in.bin"
+	if err := writeFloat32File(inBin, []float32{4, 4, 4, 4, 4, 4, 4, 4, 99}); err != nil {
+		t.Fatalf("writeFloat32File: %v", err)
 	}
 	outM := tmpDir + "/out_m.bin"
 	if out, err := exec.Command(tmpDir+"/pipe_metal", inBin, outM, "2").CombinedOutput(); err != nil {

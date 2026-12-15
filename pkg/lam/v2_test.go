@@ -136,7 +136,7 @@ kernel mappedEval: Pair2[2] pts weights: f32[2] ws bias: f32 bias -> f32 [
 	if err != nil {
 		t.Fatalf("VM mappedEval failed: %v", err)
 	}
-	probs[1].Tests[0].Out = float64(outV.F32)
+	probs[1].Tests[0].Out = outV.AsF64()
 
 	if _, err := VerifyLamCorpus(c, probs, true, "vm"); err != nil {
 		t.Fatalf("VerifyLamCorpus(vm) failed: %v", err)
@@ -263,7 +263,7 @@ kernel rad: f32[M] angles xs: f32[N] xs -> f32[N] [
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/lam failed: %v\n%s", err, string(out))
 	}
-	if out, err := exec.Command(binPath, "primitives").CombinedOutput(); err != nil || !strings.Contains(string(out), "34 total") {
+	if out, err := exec.Command(binPath, "primitives").CombinedOutput(); err != nil || !strings.Contains(string(out), "36 total") {
 		t.Fatalf("lam primitives failed: %v\n%s", err, string(out))
 	}
 
@@ -684,7 +684,7 @@ kernel badMesh: f32[N] xs -> f32 [
 		t.Fatalf("ParseCorpus(cBadSlot): %v", err)
 	}
 	_, err = CompileKernel(cBadSlot, cBadSlot.KernelMap()["badMesh:"], []Shape{ArrayShape(4, ScalarShape(KindFloat))}, ScalarShape(KindFloat), TargetC)
-	if err == nil || !strings.Contains(err.Error(), "expects Float (f32), got i32") {
+	if err == nil || !strings.Contains(err.Error(), `slot "vals" expects`) {
 		t.Fatalf("Comment #7 expected CompileKernel to reject i32[N] for f32[C] slot, got %v", err)
 	}
 
@@ -760,28 +760,13 @@ kernel f7: f32 x -> f32 [
 		t.Fatalf("Finding #2 sqrt VJP at y=0 failed: %v", err)
 	}
 
-	// 3. Float literal overflowing f32 (`1e39`) emits INFINITY rather than 0.0f.
-	cInfLit, err := ast.ParseCorpus(`
-kernel k2: f32 x -> f32 [
-    x + 1e39
-]
-`)
-	if err != nil {
-		t.Fatalf("ParseCorpus(cInfLit): %v", err)
+	// 3. Float literals outside [1e-28, 1e35] (`1e39`) are rejected at parse time in Step 2+,
+	// and `fmtF32Literal` emits `(INFINITY)` rather than `0.0f` for non-finite float32 values.
+	if _, err := ast.ParseCorpus(`kernel k2: f32 x -> f32 [ x + 1e39 ]`); err == nil {
+		t.Fatalf("Finding #3 expected Step 2+ lexer range guard to reject 1e39")
 	}
-	vmInf, err := NewVM(cInfLit).EvalKernel(cInfLit.KernelMap()["k2:"], []Value{FloatVal(1.0)})
-	var vmInfFlat []float32
-	FlattenValue(vmInf, &vmInfFlat)
-	if err != nil || len(vmInfFlat) != 1 || !math.IsInf(float64(vmInfFlat[0]), 1) {
-		t.Fatalf("Finding #3 expected VM +Inf, got %v (err=%v)", vmInf, err)
-	}
-	if backendMode == "both" {
-		cInf, err := EvalCompiledCKernel(cInfLit, cInfLit.KernelMap()["k2:"], []Value{FloatVal(1.0)}, ScalarShape(KindFloat))
-		var cInfFlat []float32
-		FlattenValue(cInf, &cInfFlat)
-		if err != nil || len(cInfFlat) != 1 || !math.IsInf(float64(cInfFlat[0]), 1) {
-			t.Fatalf("Finding #3 expected C +Inf, got %v (err=%v)", cInf, err)
-		}
+	if got := fmtF32Literal(float32(math.Inf(1))); got != "(INFINITY)" {
+		t.Fatalf("Finding #3 expected fmtF32Literal(+Inf) == (INFINITY), got %q", got)
 	}
 
 	// 4. Compile-time i32 arithmetic wraps at int32 just like the VM.
@@ -901,9 +886,13 @@ kernel bigDivB: f32[N] xs -> f32[N] [ xs collect: [ :x | 1.0 / x ] ]
 		if err != nil || st.Size() != 128*4 {
 			t.Fatalf("Finding #8 expected input.bin rewritten to 512 bytes, got size=%v err=%v", st, err)
 		}
-		outCmd, err := exec.Command(filepath.Join(tmpBuild, "bench_c"), filepath.Join(tmpBuild, "input.bin"), filepath.Join(tmpBuild, "out.bin"), "1").CombinedOutput()
+		stC, err := os.Stat(filepath.Join(tmpBuild, "input_c.bin"))
+		if err != nil || stC.Size() != 128*8 {
+			t.Fatalf("Finding #8 expected input_c.bin rewritten to 1024 bytes, got size=%v err=%v", stC, err)
+		}
+		outCmd, err := exec.Command(filepath.Join(tmpBuild, "bench_c"), filepath.Join(tmpBuild, "input_c.bin"), filepath.Join(tmpBuild, "out.bin"), "1").CombinedOutput()
 		if err != nil {
-			t.Fatalf("Finding #8 bench_c trapped on stale input.bin: %v (%s)", err, string(outCmd))
+			t.Fatalf("Finding #8 bench_c trapped on stale input_c.bin: %v (%s)", err, string(outCmd))
 		}
 	}
 }

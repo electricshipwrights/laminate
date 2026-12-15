@@ -193,7 +193,7 @@ kernel quadGauss9: Panel[N] panels gauss: GaussPt[9] gauss zFree: f32 zFree -> Q
             tEta := c01 + (c11 scale: gp xi).
             tXi := c10 + (c11 scale: gp eta).
             pos := c00 + (c10 scale: gp xi) + (tEta scale: gp eta).
-            jac := ((tXi cross: tEta) normSq + 1e-30) sqrt.
+            jac := ((tXi cross: tEta) normSq + 1e-24) sqrt.
             da := gp weight * jac.
             QuadSample x: pos x y: pos y z: pos z weight: da
         ].
