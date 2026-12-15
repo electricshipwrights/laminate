@@ -171,6 +171,18 @@ func IsBuiltinMethodOnReceiver(recv, sel string) bool {
 			"collect:", "with:collect:", "inject:into:", "scan:into:":
 			return true
 		}
+	case "Buffer":
+		switch sel {
+		case "length", "at:", "shift3d:by:halo:",
+			"collect:", "with:collect:", "with:collect2d:",
+			"inject:into:", "reduce2dWith:init:into:", "scatterAddFrom:using:",
+			"luSolve:",
+			"pcgFrom:tol:maxIters:operator:precond:",
+			"bicgstabFrom:tol:maxIters:operator:precond:",
+			"convergeTol:maxIters:step:",
+			"evolveSteps:checkpoints:step:":
+			return true
+		}
 	case "Tuple":
 		switch sel {
 		case "f32", "f64":
@@ -181,6 +193,24 @@ func IsBuiltinMethodOnReceiver(recv, sel string) bool {
 		case "=", "~=", "f32", "f64", "value", "value:", "value:value:":
 			return true
 		}
+	}
+	return false
+}
+
+// IsLayOnlySelector reports whether `sel` is one of `.lay`'s runtime `Buffer` / solver stage messages
+// that cannot appear inside `.lam` per-thread register plies (§4.1, §4.2).
+func IsLayOnlySelector(sel string) bool {
+	switch sel {
+	case "shift3d:by:halo:",
+		"with:collect2d:",
+		"reduce2dWith:init:into:",
+		"scatterAddFrom:using:",
+		"luSolve:",
+		"pcgFrom:tol:maxIters:operator:precond:",
+		"bicgstabFrom:tol:maxIters:operator:precond:",
+		"convergeTol:maxIters:step:",
+		"evolveSteps:checkpoints:step:":
+		return true
 	}
 	return false
 }
@@ -391,6 +421,7 @@ func (s SlotDecl) Clone() SlotDecl {
 type ShapeDecl struct {
 	Name         string
 	Module       string
+	IsLay        bool
 	DimParams    []string
 	Slots        []SlotDecl
 	ImportedFrom string
@@ -406,6 +437,7 @@ func (s ShapeDecl) Clone() ShapeDecl {
 	return ShapeDecl{
 		Name:         s.Name,
 		Module:       s.Module,
+		IsLay:        s.IsLay,
 		DimParams:    append([]string(nil), s.DimParams...),
 		Slots:        slots,
 		ImportedFrom: s.ImportedFrom,
@@ -428,6 +460,7 @@ func (s ShapeDecl) ConstructorSelector() string {
 type ConstDecl struct {
 	Name         string
 	Module       string
+	IsLay        bool
 	Value        Expr
 	ImportedFrom string
 	StartByte    int
@@ -438,6 +471,7 @@ func (c ConstDecl) Clone() ConstDecl {
 	return ConstDecl{
 		Name:         c.Name,
 		Module:       c.Module,
+		IsLay:        c.IsLay,
 		Value:        c.Value.Clone(),
 		ImportedFrom: c.ImportedFrom,
 		StartByte:    c.StartByte,
@@ -449,6 +483,7 @@ func (c ConstDecl) Clone() ConstDecl {
 // or a receiverless module-level helper ply `selector [ body ]` (`IsInstance == false`).
 type MethodDecl struct {
 	IsInstance   bool
+	IsLay        bool
 	Module       string
 	Receiver     string // non-empty iff IsInstance
 	Selector     string // e.g. "cis", "*", "fromPolarR:theta:"
@@ -473,6 +508,7 @@ func (m MethodDecl) Key() string {
 func (m MethodDecl) Clone() MethodDecl {
 	return MethodDecl{
 		IsInstance:   m.IsInstance,
+		IsLay:        m.IsLay,
 		Module:       m.Module,
 		Receiver:     m.Receiver,
 		Selector:     m.Selector,
@@ -499,6 +535,7 @@ func (p KernelParam) Clone() KernelParam {
 // KernelDecl represents `kernel selector -> ReturnType [ body ]`.
 type KernelDecl struct {
 	Module     string
+	IsLay      bool
 	Selector   string
 	Keywords   []string
 	Params     []KernelParam
@@ -515,6 +552,7 @@ func (k KernelDecl) Clone() KernelDecl {
 	}
 	return KernelDecl{
 		Module:     k.Module,
+		IsLay:      k.IsLay,
 		Selector:   k.Selector,
 		Keywords:   append([]string(nil), k.Keywords...),
 		Params:     params,

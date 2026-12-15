@@ -267,46 +267,57 @@ kernel rad: f32[M] angles xs: f32[N] xs -> f32[N] [
 		t.Fatalf("lam primitives failed: %v\n%s", err, string(out))
 	}
 
-	tmpCorpus := filepath.Join(tmpDir, "geometry_copy.lam")
-	geomSrc, err := os.ReadFile("../../examples/geometry/geometry.lam")
+	tmpLam := filepath.Join(tmpDir, "geometry.lam")
+	tmpCorpus := filepath.Join(tmpDir, "geometry.lay")
+	geomLamSrc, err := os.ReadFile("../../examples/geometry/geometry.lam")
 	if err != nil {
 		t.Fatalf("read geometry.lam: %v", err)
 	}
+	geomLaySrc, err := os.ReadFile("../../examples/geometry/geometry.lay")
+	if err != nil {
+		t.Fatalf("read geometry.lay: %v", err)
+	}
 	commentBanner := "\"Custom header comment that MUST survive idempotent lam grad -write\"\n"
-	withComment := commentBanner + string(geomSrc)
-	if err := os.WriteFile(tmpCorpus, []byte(withComment), 0644); err != nil {
-		t.Fatalf("write geometry_copy.lam: %v", err)
+	withComment := commentBanner + string(geomLamSrc)
+	if err := os.WriteFile(tmpLam, []byte(withComment), 0644); err != nil {
+		t.Fatalf("write geometry.lam: %v", err)
+	}
+	if err := os.WriteFile(tmpCorpus, geomLaySrc, 0644); err != nil {
+		t.Fatalf("write geometry.lay: %v", err)
 	}
 	geomProbs := "../../examples/geometry/problems.json"
-	if out, err := exec.Command(binPath, "check", "-all", "-corpus", tmpCorpus, "-problems", geomProbs).CombinedOutput(); err != nil {
-		t.Fatalf("lam check failed: %v\n%s", err, string(out))
+	if out, err := exec.Command(binPath, "check", "-all", "-grad", "-corpus", tmpCorpus, "-problems", geomProbs).CombinedOutput(); err != nil {
+		t.Fatalf("lam check -grad geometry.lay failed: %v\n%s", err, string(out))
 	}
 	statsOut, err := exec.Command(binPath, "stats", "-corpus", tmpCorpus, "-problems", geomProbs).CombinedOutput()
 	if err != nil {
 		t.Fatalf("lam stats -problems failed: %v\n%s", err, string(statsOut))
 	}
-	for _, wantSub := range []string{"L_compute:", "L_plumbing:", "L_static:", "W_dyn_total:", "Combined Score:", "[inst]", "[mod]"} {
+	for _, wantSub := range []string{"L_compute:", "L_plumbing:", "L_static:", "W_dyn_total:", "Combined Score:", ".lay Stage & Memory Ledger", "[inst]", "[mod]"} {
 		if !strings.Contains(string(statsOut), wantSub) {
 			t.Fatalf("stats output missing %q:\n%s", wantSub, string(statsOut))
 		}
 	}
 
-	// Standalone `lam compile -dims N=128` with ZERO `problems.json`!
+	// Standalone runtime-[N] `lam compile` on `.lay` with ZERO `-dims` and ZERO `problems.json`!
 	if HasMetalToolchain() {
 		compDir := filepath.Join(tmpDir, "comp_out")
-		if out, err := exec.Command(binPath, "compile", "-corpus", tmpCorpus, "-entry", "rotatePoints:by:", "-dims", "N=128", "-out", compDir).CombinedOutput(); err != nil {
-			t.Fatalf("lam compile -dims N=128 (without problems.json) failed: %v\n%s", err, string(out))
+		if out, err := exec.Command(binPath, "compile", "-corpus", tmpCorpus, "-entry", "rotatePoints:by:", "-out", compDir).CombinedOutput(); err != nil {
+			t.Fatalf("lam compile .lay (without -dims or problems.json) failed: %v\n%s", err, string(out))
 		}
-		if _, err := os.Stat(filepath.Join(compDir, "bench_c")); err != nil {
-			t.Fatalf("expected bench_c binary: %v", err)
+		for _, artifact := range []string{"kernel.h", "kernel.c", "kernel.metal", "bench_c"} {
+			if _, err := os.Stat(filepath.Join(compDir, artifact)); err != nil {
+				t.Fatalf("expected %s artifact: %v", artifact, err)
+			}
 		}
 	}
 
-	// Idempotent `lam grad -write` (run twice; second run must replace in place and yield identical file bytes!).
+	// Paired idempotent `lam grad -write`:
+	// 1. Differentiating `.lam` ply `Geometry.besselJ1RatioK:dz:` via `-corpus geometry.lay` lands in `geometry.lam`!
 	if out, err := exec.Command(binPath, "grad", "-corpus", tmpCorpus, "-word", "Geometry.besselJ1RatioK:dz:", "-in", "f32; f32", "-write").CombinedOutput(); err != nil {
 		t.Fatalf("first lam grad -write failed: %v\n%s", err, string(out))
 	}
-	afterFirstBytes, err := os.ReadFile(tmpCorpus)
+	afterFirstBytes, err := os.ReadFile(tmpLam)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,33 +326,55 @@ kernel rad: f32[M] angles xs: f32[N] xs -> f32[N] [
 		t.Fatalf("lam grad -write disturbed existing corpus comments or definitions")
 	}
 	if !strings.Contains(afterFirst, "shape Geometry_besselJ1RatioK_dz_2Grad") || !strings.Contains(afterFirst, "besselJ1RatioK: k dz: dz vjp: dOut") {
-		t.Fatalf("lam grad -write missing expected Grad shape or VJP method:\n%s", afterFirst)
+		t.Fatalf("lam grad -write missing expected Grad shape or VJP method in geometry.lam:\n%s", afterFirst)
 	}
 	if out, err := exec.Command(binPath, "grad", "-corpus", tmpCorpus, "-word", "Geometry.besselJ1RatioK:dz:", "-in", "f32; f32", "-write").CombinedOutput(); err != nil {
 		t.Fatalf("second (idempotent) lam grad -write failed: %v\n%s", err, string(out))
 	}
-	afterSecondBytes, err := os.ReadFile(tmpCorpus)
+	afterSecondBytes, err := os.ReadFile(tmpLam)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(afterSecondBytes) != afterFirst {
-		t.Fatalf("lam grad -write is NOT idempotent!\n--- First ---\n%s\n--- Second ---\n%s", afterFirst, string(afterSecondBytes))
+		t.Fatalf("lam grad -write on geometry.lam is NOT idempotent!\n--- First ---\n%s\n--- Second ---\n%s", afterFirst, string(afterSecondBytes))
+	}
+
+	// 2. Differentiating `.lay` kernel `kernel.rotatePoints:by:` lands idempotently in `geometry.lay`!
+	if out, err := exec.Command(binPath, "grad", "-corpus", tmpCorpus, "-word", "kernel.rotatePoints:by:", "-write").CombinedOutput(); err != nil {
+		t.Fatalf("first .lay kernel lam grad -write failed: %v\n%s", err, string(out))
+	}
+	layFirstBytes, err := os.ReadFile(tmpCorpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(binPath, "grad", "-corpus", tmpCorpus, "-word", "kernel.rotatePoints:by:", "-write").CombinedOutput(); err != nil {
+		t.Fatalf("second .lay kernel lam grad -write failed: %v\n%s", err, string(out))
+	}
+	laySecondBytes, err := os.ReadFile(tmpCorpus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(laySecondBytes) != string(layFirstBytes) {
+		t.Fatalf(".lay lam grad -write is NOT idempotent!")
 	}
 	if out, err := exec.Command(binPath, "check", "-all", "-corpus", tmpCorpus, "-problems", geomProbs).CombinedOutput(); err != nil {
 		t.Fatalf("lam check after idempotent grad -write failed: %v\n%s", err, string(out))
 	}
 
-	// Check `examples/stencil3d/heat3d.lam` + standalone `lam pipeline -schedule "...=1" -dims N=27`.
-	heatCorpus := "../../examples/stencil3d/heat3d.lam"
+	// Check `examples/stencil3d/heat3d.lay` + runtime-[N] `lam compile -entry heatStep:dims:dtAlpha:` + retired `lam pipeline`.
+	heatCorpus := "../../examples/stencil3d/heat3d.lay"
 	heatProbs := "../../examples/stencil3d/problems.json"
-	if out, err := exec.Command(binPath, "check", "-all", "-corpus", heatCorpus, "-problems", heatProbs).CombinedOutput(); err != nil {
-		t.Fatalf("lam check heat3d.lam failed: %v\n%s", err, string(out))
+	if out, err := exec.Command(binPath, "check", "-all", "-grad", "-corpus", heatCorpus, "-problems", heatProbs).CombinedOutput(); err != nil {
+		t.Fatalf("lam check -grad heat3d.lay failed: %v\n%s", err, string(out))
 	}
 	if HasMetalToolchain() {
-		pipeDir := filepath.Join(tmpDir, "pipe_out")
-		if out, err := exec.Command(binPath, "pipeline", "-corpus", heatCorpus, "-schedule", "laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=1", "-dims", "N=27", "-out", pipeDir).CombinedOutput(); err != nil {
-			t.Fatalf("lam pipeline -schedule -dims failed: %v\n%s", err, string(out))
+		heatOutDir := filepath.Join(tmpDir, "heat_out")
+		if out, err := exec.Command(binPath, "compile", "-corpus", heatCorpus, "-entry", "heatStep:dims:dtAlpha:", "-out", heatOutDir).CombinedOutput(); err != nil {
+			t.Fatalf("lam compile heat3d.lay heatStep:dims:dtAlpha: failed: %v\n%s", err, string(out))
 		}
+	}
+	if out, err := exec.Command(binPath, "pipeline", "-corpus", heatCorpus, "-schedule", "laplacian:dims:dtAlpha:=1").CombinedOutput(); err == nil || !strings.Contains(string(out), "retired in Phase 1 Step 5") {
+		t.Fatalf("expected retired lam pipeline error message, got err=%v out=%s", err, string(out))
 	}
 
 	// Multi-file `import '...'` + tree-shaking + `lam grad -write`.
@@ -705,9 +738,9 @@ kernel badMesh: f32[N] xs -> f32 [
 	}
 
 	// 7. PR #2 Comment #8: `SpecializeKernelDims` rejects unknown dimension names in `-dims`.
-	cGeom, err := ast.LoadCorpusFile("../../examples/geometry/geometry.lam")
+	cGeom, err := ast.LoadCorpusFile("../../examples/geometry/geometry.lay")
 	if err != nil {
-		t.Fatalf("LoadCorpusFile(geometry.lam): %v", err)
+		t.Fatalf("LoadCorpusFile(geometry.lay): %v", err)
 	}
 	kdQuad := cGeom.KernelMap()["quadGauss9:gauss:zFree:"]
 	if _, _, err := SpecializeKernelDims(cGeom, kdQuad, "P=64"); err == nil || !strings.Contains(err.Error(), `"P"`) {

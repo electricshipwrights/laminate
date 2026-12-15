@@ -328,6 +328,7 @@ type scopedSymVal struct {
 
 type SymArray struct {
 	Len        int
+	LenExpr    string // non-empty for runtime-sized `.lay` read-only captured Buffers (`at:` / `length` only)
 	ElemShape  Shape
 	IsComputed bool   // true if produced by collect:/with:collect: and not yet materialized
 	ArrFault   string // optional array-wide taint expression
@@ -3431,12 +3432,19 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 	}
 
 	if recv.Kind == KindArray {
+		if recv.Arr.LenExpr != "" && sel != "length" && sel != "at:" {
+			return true, SymVal{}, fmt.Errorf("cannot apply per-thread %q to runtime-sized .lay Buffer inside a .lam ply", sel)
+		}
 		switch sel {
 		case "length":
+			lenE := strconv.Itoa(recv.Arr.Len)
+			if recv.Arr.LenExpr != "" {
+				lenE = recv.Arr.LenExpr
+			}
 			return true, SymVal{
 				Kind:      KindInt,
 				Shape:     ScalarShape(KindInt),
-				Expr:      strconv.Itoa(recv.Arr.Len),
+				Expr:      lenE,
 				FaultExpr: c.orFaultExprs(recv.FaultExpr, recv.Arr.ArrFault),
 			}, nil
 
@@ -3447,14 +3455,21 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			}
 			idxBound := c.ensureScalarBound(idxV)
 			var oobFault string
-			if iv, convErr := strconv.Atoi(idxBound.Expr); convErr == nil {
-				if iv < 0 || iv >= recv.Arr.Len {
-					oobFault = c.letFault("LAM_FAULT_OOB")
-				}
+			var checkedIdx SymVal
+			if recv.Arr.LenExpr != "" {
+				oobFault = c.letFault(fmt.Sprintf("(((%s) < 0 || (%s) >= (%s)) ? LAM_FAULT_OOB : 0u)",
+					idxBound.Expr, idxBound.Expr, recv.Arr.LenExpr))
+				checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %s)", idxBound.Expr, recv.Arr.LenExpr))
 			} else {
-				oobFault = c.letFault(fmt.Sprintf("(((%s) < 0 || (%s) >= %d) ? LAM_FAULT_OOB : 0u)", idxBound.Expr, idxBound.Expr, recv.Arr.Len))
+				if iv, convErr := strconv.Atoi(idxBound.Expr); convErr == nil {
+					if iv < 0 || iv >= recv.Arr.Len {
+						oobFault = c.letFault("LAM_FAULT_OOB")
+					}
+				} else {
+					oobFault = c.letFault(fmt.Sprintf("(((%s) < 0 || (%s) >= %d) ? LAM_FAULT_OOB : 0u)", idxBound.Expr, idxBound.Expr, recv.Arr.Len))
+				}
+				checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxBound.Expr, recv.Arr.Len))
 			}
-			checkedIdx := c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxBound.Expr, recv.Arr.Len))
 			el, err := recv.Arr.ElemAt(c, checkedIdx.Expr)
 			if err != nil {
 				return true, SymVal{}, err
@@ -5118,6 +5133,9 @@ static inline int lam_clamp_at(int idx, int len) {
 `
 
 const cOracleRuntimeHelpers = cCommonSafeHelpers + `
+static inline bool lam_isfinite_f64(double x) {
+    return isfinite(x) != 0;
+}
 static inline double lam_fdiv64_safe(double a, double b) {
     if (__builtin_expect(b == 0.0, 0)) return a;
     return a / b;

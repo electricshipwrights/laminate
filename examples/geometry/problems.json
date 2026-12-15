@@ -442,7 +442,7 @@
   {
     "id": "clipLevelRoot:angle:targetArea:",
     "grad_skip": true,
-    "grad_skip_reason": "Phase 2 C4 IFT root-finder gate: unrolled 12-step Pegasus secant hits exact fb=0 nonZero guard discontinuity at symmetric root (docs/roadmap.md §1.7, §5)",
+    "grad_skip_reason": "Phase 2 C4 IFT root-finder gate: unrolled 12-step Pegasus secant hits exact fb=0 nonZero guard discontinuity at symmetric root (docs/roadmap.md \u00a71.7, \u00a75)",
     "tests": [
       {
         "in": [
@@ -509,6 +509,205 @@
           8.0
         ],
         "out": 1.9378248434212895
+      }
+    ]
+  },
+  {
+    "id": "waveSpectrumWeights:modes:sources:",
+    "tests": [
+      {
+        "in": [
+          [
+            0.6,
+            0.4
+          ],
+          [
+            {
+              "pair": [
+                1.2,
+                {
+                  "pair": [
+                    0.8,
+                    0.6
+                  ]
+                }
+              ]
+            },
+            {
+              "pair": [
+                2.1,
+                {
+                  "pair": [
+                    0.6,
+                    0.8
+                  ]
+                }
+              ]
+            }
+          ],
+          [
+            {
+              "pair": [
+                -0.5,
+                {
+                  "pair": [
+                    0.2,
+                    {
+                      "pair": [
+                        -0.3,
+                        1.1
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "pair": [
+                0.4,
+                {
+                  "pair": [
+                    -0.3,
+                    {
+                      "pair": [
+                        -0.25,
+                        -0.7
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "pair": [
+                0.9,
+                {
+                  "pair": [
+                    0.15,
+                    {
+                      "pair": [
+                        -0.4,
+                        0.85
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        ],
+        "out": 0.19417872679365658
+      },
+      {
+        "in": [
+          [
+            0.5,
+            0.3,
+            0.2
+          ],
+          [
+            {
+              "pair": [
+                0.9,
+                {
+                  "pair": [
+                    1.0,
+                    0.0
+                  ]
+                }
+              ]
+            },
+            {
+              "pair": [
+                1.7,
+                {
+                  "pair": [
+                    0.6,
+                    0.8
+                  ]
+                }
+              ]
+            },
+            {
+              "pair": [
+                2.4,
+                {
+                  "pair": [
+                    -0.6,
+                    0.8
+                  ]
+                }
+              ]
+            }
+          ],
+          [
+            {
+              "pair": [
+                -0.8,
+                {
+                  "pair": [
+                    0.1,
+                    {
+                      "pair": [
+                        -0.2,
+                        0.9
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "pair": [
+                -0.2,
+                {
+                  "pair": [
+                    -0.4,
+                    {
+                      "pair": [
+                        -0.35,
+                        -0.5
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "pair": [
+                0.3,
+                {
+                  "pair": [
+                    0.25,
+                    {
+                      "pair": [
+                        -0.15,
+                        0.75
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "pair": [
+                1.1,
+                {
+                  "pair": [
+                    -0.1,
+                    {
+                      "pair": [
+                        -0.45,
+                        -0.6
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        ],
+        "out": 0.6780961798616821
       }
     ]
   }

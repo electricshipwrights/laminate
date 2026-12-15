@@ -755,14 +755,19 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 				continue
 			}
 			cWork = c.Clone()
-			// Strip any pre-existing resident Grad shape or VJP kernel of the same name (e.g. when `grad_active`
+			// Strip any pre-existing resident AuxCot / Grad shape or VJP kernel of the same name (e.g. when `grad_active`
 			// re-synthesizes a masked VJP for a problem whose unmasked VJP already resides in the corpus).
+			replaceShapes := map[string]bool{gr.GradShapeDecl.Name: true}
+			for _, aux := range gr.AuxShapeDecls {
+				replaceShapes[aux.Name] = true
+			}
 			filteredShapes := cWork.Shapes[:0]
 			for _, sd := range cWork.Shapes {
-				if sd.Name != gr.GradShapeDecl.Name {
+				if !replaceShapes[sd.Name] {
 					filteredShapes = append(filteredShapes, sd)
 				}
 			}
+			filteredShapes = append(filteredShapes, gr.AuxShapeDecls...)
 			cWork.Shapes = append(filteredShapes, gr.GradShapeDecl)
 			filteredKernels := cWork.Kernels[:0]
 			for _, existingKD := range cWork.Kernels {
@@ -852,6 +857,17 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 			Tol:         tol,
 			IsG3:        isG3,
 			G3Budget:    budget,
+		}
+
+		if cWork.IsLay {
+			if fatalErr := verifyLayProblemGrad(cWork, kd, vjpKD, p, tol, runVM, runCEmu, runMetal, &res); fatalErr != nil {
+				return nil, fatalErr
+			}
+			if res.Error != "" && firstErr == nil {
+				firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+			}
+			results = append(results, res)
+			continue
 		}
 
 		for tIdx, tc := range p.Tests {

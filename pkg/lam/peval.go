@@ -88,6 +88,9 @@ type PEOptions struct {
 	// ReturnShape optionally supplies the declared return shape of a `kernel` entrypoint so polymorphic
 	// `KindFloatLit` leaves (including `Int` promoted across a `Known(bool)` branch) specialize to `f64`/`f32`.
 	ReturnShape *Shape
+	// ForbidRuntimeBufferLoops rejects per-thread SOACs/views (`collect:`, `inject:into:`, `rotate:`, etc.)
+	// on symbolic-length runtime `.lay` Buffers captured inside per-thread `.lam` plies (allowing only `at:` and `length`).
+	ForbidRuntimeBufferLoops bool
 }
 
 // PEResult holds the partially evaluated `ast.Body`, augmented `*ast.Corpus`, and pre-evaluated `Known` constant values.
@@ -3318,6 +3321,16 @@ func (pe *partialEvaluator) staticIotaOrConstLen(e ast.Expr) (int, bool) {
 }
 
 func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel string, args []peVal) (peVal, bool, error) {
+	if pe.opts.ForbidRuntimeBufferLoops {
+		if recv.shape.ArrayLen == 0 && recv.shape.DimSym != "" && sel != "length" && sel != "at:" {
+			return peVal{}, true, fmt.Errorf("cannot apply per-thread %q to runtime-sized .lay Buffer %s inside a .lam ply; only read-only 'at:' and 'length' are allowed",
+				sel, recv.shape.String())
+		}
+		if sel == "with:collect:" && len(args) >= 1 && args[0].shape.Kind == KindArray && args[0].shape.ArrayLen == 0 && args[0].shape.DimSym != "" {
+			return peVal{}, true, fmt.Errorf("cannot apply per-thread %q to runtime-sized .lay Buffer %s inside a .lam ply",
+				sel, args[0].shape.String())
+		}
+	}
 	switch sel {
 	case "length":
 		makeLenFault := func(fm FaultMask, fmsg string, origRecv peVal, faultIdx int) peVal {

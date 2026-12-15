@@ -759,6 +759,15 @@ func (vm *VM) evalBodyWithPEOverlay(body ast.Body, env *vmEnv, peRes *PEResult) 
 
 // EvalKernel executes a typed `kernel` entrypoint on `args` and specializes unconstrained literal constants to `kd.ReturnType`.
 func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
+	if vm.Corpus != nil && (vm.Corpus.IsLay || kd.IsLay) {
+		plan, err := LowerLayKernel(vm.Corpus, kd)
+		if err != nil {
+			return Value{}, err
+		}
+		val, stats, err := EvalLayKernelWithStats(plan, args)
+		vm.OpHalfUnits += int64(math.Round(stats.RawOps * 2.0))
+		return val, err
+	}
 	if len(args) != len(kd.Params) {
 		return Value{}, fmt.Errorf("kernel %s expects %d arguments, got %d", kd.Selector, len(kd.Params), len(args))
 	}

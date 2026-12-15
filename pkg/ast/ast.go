@@ -37,6 +37,18 @@ func ParseCorpus(src string) (*Corpus, error) {
 	return c, nil
 }
 
+// ParseCorpusLay parses an in-memory Value Smalltalk `.lay` stage source string (defaulting `<ModuleName>` to `Main`).
+func ParseCorpusLay(src string) (*Corpus, error) {
+	rf, err := parseRawFile(src, "Main", true)
+	if err != nil {
+		return nil, err
+	}
+	if len(rf.Imports) > 0 {
+		return nil, fmt.Errorf("cannot resolve import %q without a base directory (use LoadCorpusFile or ParseCorpusWithPath)", rf.Imports[0].Path)
+	}
+	return buildSingleFileCorpus(rf, "", nil, nil, false)
+}
+
 // LoadCorpusFile reads and parses a `.lam` or `.lay` file from disk, recursively resolving `import '...' [as Alias]`
 // declarations with diamond deduplication, cycle detection, sibling `.lam`+`.lay` module pairing, stem-collision checks,
 // and dead-definition tree-shaking of unused imported items.
@@ -287,10 +299,24 @@ func stripForeignGeneratedADDecls(c *Corpus, verifyShapes map[string]bool, extra
 	}
 	c.Methods = keptMethods
 	c.Kernels = keptKernels
+	candCotByForeign := map[string]bool{}
+	for _, s := range c.Shapes {
+		if foreignShapes[s.Name] {
+			for _, sl := range s.Slots {
+				for _, s2 := range c.Shapes {
+					if strings.HasSuffix(s2.Name, "Cot") && len(s2.Name) > 3 && !verifyShapes[s2.Name] {
+						if typeReferencesShapes(sl.Type, map[string]bool{s2.Name: true}) {
+							candCotByForeign[s2.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
 	linked := collectGradLinkedShapes(c)
 	var keptShapes []ShapeDecl
 	for _, s := range c.Shapes {
-		if foreignShapes[s.Name] && !linked[s.Name] {
+		if (foreignShapes[s.Name] || candCotByForeign[s.Name]) && !linked[s.Name] {
 			continue
 		}
 		keptShapes = append(keptShapes, s)
@@ -616,11 +642,24 @@ func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string, qual
 	}
 
 	var strippedSels []string
+	candCotShapes := map[string]bool{}
+	for _, s := range rf.Shapes {
+		if strings.HasSuffix(s.Name, "Cot") && len(s.Name) > 3 {
+			candCotShapes[s.Name] = true
+		}
+	}
+	referencedCotByDropped := map[string]bool{}
+
 	if len(dropMethodKeys) > 0 {
 		kept := rf.Methods[:0]
 		for _, m := range rf.Methods {
 			if dropMethodKeys[m.Key()] && MethodReferencesShapes(m, dropShapes) {
 				strippedSels = append(strippedSels, m.Selector)
+				for cs := range candCotShapes {
+					if MethodReferencesShapes(m, map[string]bool{cs: true}) {
+						referencedCotByDropped[cs] = true
+					}
+				}
 				continue
 			}
 			kept = append(kept, m)
@@ -632,11 +671,60 @@ func stripGradOwnedDeclsFromRaw(rf *rawFile, targetSpec, customName string, qual
 		for _, k := range rf.Kernels {
 			if dropKernels[k.Selector] && KernelReferencesShapes(k, dropShapes) {
 				strippedSels = append(strippedSels, k.Selector)
+				for cs := range candCotShapes {
+					if KernelReferencesShapes(k, map[string]bool{cs: true}) {
+						referencedCotByDropped[cs] = true
+					}
+				}
 				continue
 			}
 			kept = append(kept, k)
 		}
 		rf.Kernels = kept
+	}
+	for _, s := range rf.Shapes {
+		if dropShapes[s.Name] {
+			for _, sl := range s.Slots {
+				for cs := range candCotShapes {
+					if typeReferencesShapes(sl.Type, map[string]bool{cs: true}) {
+						referencedCotByDropped[cs] = true
+					}
+				}
+			}
+		}
+	}
+	for cs := range referencedCotByDropped {
+		stillUsed := false
+		csSet := map[string]bool{cs: true}
+		for _, m := range rf.Methods {
+			if MethodReferencesShapes(m, csSet) {
+				stillUsed = true
+				break
+			}
+		}
+		if !stillUsed {
+			for _, k := range rf.Kernels {
+				if KernelReferencesShapes(k, csSet) {
+					stillUsed = true
+					break
+				}
+			}
+		}
+		if !stillUsed {
+			for _, s := range rf.Shapes {
+				if !dropShapes[s.Name] && s.Name != cs {
+					for _, sl := range s.Slots {
+						if typeReferencesShapes(sl.Type, csSet) {
+							stillUsed = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !stillUsed {
+			dropShapes[cs] = true
+		}
 	}
 	if len(dropShapes) > 0 {
 		kept := rf.Shapes[:0]
@@ -1812,6 +1900,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 
 	for _, m := range c.Methods {
 		if m.IsInstance {
+			if !m.IsLay && m.Receiver == "Buffer" {
+				return fmt.Errorf("instance method 'Buffer >> %s' is a .lay stage method and cannot be defined in a .lam file", m.Selector)
+			}
 			if !BuiltinCapitalizedNames[m.Receiver] {
 				if _, isShape := shapeMap[m.Receiver]; !isShape {
 					return fmt.Errorf("instance method '%s >> %s' receiver %q is neither a built-in value type nor a declared shape",
@@ -1851,6 +1942,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 	kernelSet := map[string]bool{}
 	for i := range c.Kernels {
 		kd := &c.Kernels[i]
+		if c.IsLay {
+			kd.IsLay = true
+		}
 		if kd.Module == "" {
 			kd.Module = c.Module
 		}
@@ -1906,7 +2000,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 
 	// 3. Validate selector existence & acyclic call DAG over Consts and Methods.
 	isKnownValueSelector := func(sel string) bool {
-		if IsPrimitive(sel) || sel == "asTuple" || sel == "f32" || sel == "f64" || allSlotSels[sel] {
+		if IsPrimitive(sel) || IsLayOnlySelector(sel) || sel == "asTuple" || sel == "f32" || sel == "f64" || allSlotSels[sel] {
 			return true
 		}
 		return len(allInstSels[sel]) > 0
@@ -2042,10 +2136,10 @@ func (c *Corpus) ValidateAndSortDAG() error {
 	}
 
 	// inferBodyEdges performs local receiver & parameter type propagation (`self`, literals, constructors, slot reads,
-	// and speculative parameter bindings) so non-recursive overloaded operators (`Cx >> +`, `Du >> +` written `o re + self re`)
-	// and decorators (`Decorator >> run: inner [ inner run: 1.0 ]`) never trigger false cycles while genuine recursion
-	// through polymorphic parameters (`A >> down: o [ ... o down: (A v: ...) ]`) is caught statically at load time.
-	inferBodyEdges := func(b Body, selfType string, callerKey string, paramNames []string, paramTags []string, isSpeculative bool) (constDeps []string, specCalls []specMethodCall, unspecMethodDeps []string, retTag string, err error) {
+	// `.lay` stratification checks, and speculative parameter bindings) so non-recursive overloaded operators (`Cx >> +`,
+	// `Du >> +` written `o re + self re`) and decorators never trigger false cycles while genuine recursion through
+	// polymorphic parameters (`A >> down: o [ ... o down: (A v: ...) ]`) is caught statically at load time.
+	inferBodyEdges := func(b Body, selfType string, callerKey string, callerIsLay bool, paramNames []string, paramTags []string, isSpeculative bool) (constDeps []string, specCalls []specMethodCall, unspecMethodDeps []string, retTag string, err error) {
 		seenC := map[string]bool{}
 		seenUnspecM := map[string]bool{}
 		seenSpecM := map[string]bool{}
@@ -2212,13 +2306,13 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					}
 					return "", true
 				}
-			case "Array":
+			case "Array", "Buffer":
 				switch sel {
 				case "length":
 					return "Int", true
 				case "at:":
 					return arrayElemTag(fullRT), true
-				case "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "reversed":
+				case "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "reversed", "shift3d:by:halo:", "scatterAddFrom:using:":
 					return fullRT, true
 				case "zip:":
 					if len(argTags) == 1 {
@@ -2227,9 +2321,17 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					return "Array", true
 				case "collect:":
 					return makeArrayTag(argTags[0]), true
-				case "with:collect:":
+				case "with:collect:", "with:collect2d:":
 					if len(argTags) == 2 {
 						return makeArrayTag(argTags[1]), true
+					}
+					return "Array", true
+				case "reduce2dWith:init:into:":
+					if len(argTags) == 3 {
+						if argTags[1] != "" {
+							return makeArrayTag(argTags[1]), true
+						}
+						return makeArrayTag(argTags[2]), true
 					}
 					return "Array", true
 				case "inject:into:":
@@ -2264,6 +2366,8 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				return "Bool", nil
 			case ExprZeroCot:
 				return "ZeroCot", nil
+			case ExprSymbol:
+				return "Symbol", nil
 			case ExprSelf:
 				return selfType, nil
 			case ExprIdent:
@@ -2316,13 +2420,20 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						argTags[i] = t
 					}
 					mk := e.TargetModule + "." + e.Selector
-					if _, ok := modMethods[mk]; !ok {
+					targetMD, ok := modMethods[mk]
+					if !ok {
 						return "", fmt.Errorf("unknown module method %q", mk)
+					}
+					if !callerIsLay && targetMD.IsLay {
+						return "", fmt.Errorf(".lam ply cannot invoke .lay stage method %q (stratification violation)", mk)
 					}
 					addUnspecM(mk)
 					addSpecCall(mk, argTags)
 					return knownMethodRet[mk], nil
 				default:
+					if !callerIsLay && IsLayOnlySelector(e.Selector) {
+						return "", fmt.Errorf("selector %q is a .lay stage primitive and cannot be used inside a .lam ply", e.Selector)
+					}
 					rt, err := infer(*e.Receiver)
 					if err != nil {
 						return "", err
@@ -2351,7 +2462,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							argTags[0] = br
 						}
-					case "with:collect:":
+					case "with:collect:", "with:collect2d:":
 						if len(e.Args) == 2 {
 							ot, err := infer(e.Args[0])
 							if err != nil {
@@ -2366,6 +2477,34 @@ func (c *Corpus) ValidateAndSortDAG() error {
 								return "", err
 							}
 							argTags[1] = br
+						}
+					case "reduce2dWith:init:into:":
+						if len(e.Args) == 3 {
+							ot, err := infer(e.Args[0])
+							if err != nil {
+								return "", err
+							}
+							it, err := infer(e.Args[1])
+							if err != nil {
+								return "", err
+							}
+							br, err := inferBlock(e.Args[2], []string{arrayElemTag(rt), arrayElemTag(ot)})
+							if err != nil {
+								return "", err
+							}
+							argTags[0], argTags[1], argTags[2] = ot, it, br
+						}
+					case "scatterAddFrom:using:":
+						if len(e.Args) == 2 {
+							st, err := infer(e.Args[0])
+							if err != nil {
+								return "", err
+							}
+							br, err := inferBlock(e.Args[1], []string{arrayElemTag(st)})
+							if err != nil {
+								return "", err
+							}
+							argTags[0], argTags[1] = st, br
 						}
 					case "inject:into:", "scan:into:":
 						if len(e.Args) == 2 {
@@ -2412,9 +2551,19 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					}
 					if baseRT != "" && baseRT != "Block" {
 						if md, ok := c.LookupInstanceMethod(baseRT, e.Selector); ok {
+							if !callerIsLay && md.IsLay {
+								return "", fmt.Errorf(".lam ply cannot invoke .lay stage method %q (stratification violation)", md.Key())
+							}
 							addUnspecM(md.Key())
 							addSpecCall(md.Key(), argTags)
 							return knownMethodRet[md.Key()], nil
+						}
+						if callerIsLay && baseRT == "Array" {
+							if md, ok := c.LookupInstanceMethod("Buffer", e.Selector); ok {
+								addUnspecM(md.Key())
+								addSpecCall(md.Key(), argTags)
+								return knownMethodRet[md.Key()], nil
+							}
 						}
 						if bRet, ok := inferBuiltinOnBase(baseRT, rt, e.Selector, argTags); ok {
 							return bRet, nil
@@ -2521,7 +2670,12 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					}
 					impls := allInstSels[e.Selector]
 					if len(impls) == 1 && !IsPrimitive(e.Selector) && !allSlotSels[e.Selector] {
-						// Unique user-defined method selector: add edge unconditionally.
+						// Unique user-defined method selector: check stratification and add edge unconditionally.
+						for _, imd := range c.Methods {
+							if imd.Key() == impls[0] && !callerIsLay && imd.IsLay {
+								return "", fmt.Errorf(".lam ply cannot invoke .lay stage method %q (stratification violation)", impls[0])
+							}
+						}
 						addUnspecM(impls[0])
 						addSpecCall(impls[0], argTags)
 						return knownMethodRet[impls[0]], nil
@@ -2552,7 +2706,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			if md.IsInstance {
 				selfT = md.Receiver
 			}
-			if _, _, _, rTag, err := inferBodyEdges(md.Body, selfT, md.Key(), md.Params, nil, false); err == nil && rTag != "" && !strings.HasPrefix(rTag, "Union:") && rTag != "Invalid" {
+			if _, _, _, rTag, err := inferBodyEdges(md.Body, selfT, md.Key(), md.IsLay, md.Params, nil, false); err == nil && rTag != "" && !strings.HasPrefix(rTag, "Union:") && rTag != "Invalid" {
 				knownMethodRet[md.Key()] = rTag
 			}
 		}
@@ -2578,7 +2732,8 @@ func (c *Corpus) ValidateAndSortDAG() error {
 	}
 	constEdges := map[string]dagEdgeSet{}
 	for _, cd := range c.Consts {
-		cdC, cdSpec, cdUnspec, _, err := inferBodyEdges(Body{Result: cd.Value}, "", "", nil, nil, false)
+		// Top-level constants are compile-time `.lam` expressions even when declared inside a `.lay` file.
+		cdC, cdSpec, cdUnspec, _, err := inferBodyEdges(Body{Result: cd.Value}, "", "", false, nil, nil, false)
 		if err != nil {
 			return fmt.Errorf("in constant %s: %w", cd.Name, err)
 		}
@@ -2590,7 +2745,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 		if md.IsInstance {
 			selfT = md.Receiver
 		}
-		mdC, mdSpec, mdUnspec, _, err := inferBodyEdges(md.Body, selfT, md.Key(), md.Params, nil, false)
+		mdC, mdSpec, mdUnspec, _, err := inferBodyEdges(md.Body, selfT, md.Key(), md.IsLay, md.Params, nil, false)
 		if err != nil {
 			return fmt.Errorf("in %s: %w", md.Key(), err)
 		}
@@ -2604,10 +2759,10 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			pNames[i] = p.Name
 			pTags[i] = typeExprTag(p.Type)
 		}
-		if _, _, _, _, err := inferBodyEdges(kd.Body, "", "", nil, nil, false); err != nil {
+		if _, _, _, _, err := inferBodyEdges(kd.Body, "", "", kd.IsLay, nil, nil, false); err != nil {
 			return fmt.Errorf("in kernel %s: %w", kd.Selector, err)
 		}
-		if _, kSpec, _, _, err := inferBodyEdges(kd.Body, "", "", pNames, pTags, true); err == nil {
+		if _, kSpec, _, _, err := inferBodyEdges(kd.Body, "", "", kd.IsLay, pNames, pTags, true); err == nil {
 			kernelSpecCalls = append(kernelSpecCalls, kSpec...)
 		}
 	}
@@ -2681,7 +2836,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			if md.IsInstance {
 				selfT = md.Receiver
 			}
-			cd, sc, _, _, err := inferBodyEdges(md.Body, selfT, mk, md.Params, normTags, isSpec)
+			cd, sc, _, _, err := inferBodyEdges(md.Body, selfT, mk, md.IsLay, md.Params, normTags, isSpec)
 			if err != nil {
 				activeMethodDepth[mk]--
 				specMState[instKey] = 2

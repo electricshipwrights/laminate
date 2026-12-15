@@ -46,15 +46,14 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`lam — Laminate Value Smalltalk Pull-Array & Reverse-Mode AD Compiler (C99 SIMD + Apple Metal MSL)
+	fmt.Println(`lam — Laminate Value Smalltalk Ply (.lam) & Layup (.lay) Reverse-Mode AD Compiler (C99 SIMD + Apple Metal MSL)
 
 Commands:
-  primitives   List the 36 Value Smalltalk .lam primitives and their reverse-mode AD status
+  primitives   List the 36 Value Smalltalk .lam primitives + .lay stage primitives and their reverse-mode AD status
   check        Verify acyclic DAG, shape/kernel types, fault parity (G6), and optional -grad central FD (G4) (-backend vm|c|c-emu|metal|both|all)
-  stats        Report identifier-length-invariant static ledger (L_compute + L_plumbing) and dynamic op cost (W_dyn)
-  compile      Compile a typed kernel entrypoint (-dims N=1024) to standalone C99 (-O3) and Apple Metal
-  pipeline     Compile a multi-stage layup schedule (e.g. "stageA:=1,stageB:=4") into C99 & Metal runners
-  grad         Source-to-source Value Smalltalk reverse-mode AD (.lam -> nominal Grad/Tape shapes + VJP / Fwd+Bwd)`)
+  stats        Report static ledger (L_compute + L_plumbing), .lay stage dispatches/DRAM/peak RAM, and dynamic op cost (W_dyn)
+  compile      Compile a typed .lay (runtime-[N]) or .lam (-dims N=1024) kernel entrypoint to standalone C99 (-O3) and Apple Metal
+  grad         Source-to-source coupled .lay + .lam Value Smalltalk reverse-mode AD (Grad/Tape shapes + VJP / Fwd+Bwd)`)
 }
 
 func loadCorpus(path string) (*ast.Corpus, error) {
@@ -79,10 +78,16 @@ func cmdPrimitives() {
 	for _, p := range lam.LamPrimitives {
 		fmt.Printf("  %-20s %-7s %-6s %-44s %s\n", p.Name, p.Category, lam.GradSupport[p.Name].Status, p.Effect, p.Desc)
 	}
+	fmt.Printf("\nLaminate Value Smalltalk .lay Stage Primitives (%d total):\n\n", len(lam.LayPrimitives))
+	fmt.Printf("  %-24s %-7s %-6s %-48s %s\n", "SELECTOR", "KIND", "GRAD", "SIGNATURE", "DESCRIPTION")
+	fmt.Printf("  %-24s %-7s %-6s %-48s %s\n", "--------", "----", "----", "---------", "-----------")
+	for _, p := range lam.LayPrimitives {
+		fmt.Printf("  %-24s %-7s %-6s %-48s %s\n", p.Name, p.Category, "yes", p.Effect, p.Desc)
+	}
 	fmt.Printf("\nGRAD column (`lam grad` reverse-mode AD support):\n")
 	fmt.Printf("  yes      differentiated\n")
 	fmt.Printf("  zero     accepted; integer/bool result carries ZeroCot (0 bytes)\n")
-	fmt.Printf("  Every .lam primitive is differentiable; see `lam grad -h` for fold and target conventions.\n")
+	fmt.Printf("  Every .lam and .lay primitive is differentiable; see `lam grad -h` for fold and target conventions.\n")
 }
 
 func cmdCheck(args []string) error {
@@ -229,6 +234,34 @@ func cmdStats(args []string) error {
 		}
 	}
 
+	if c.IsLay && len(c.Kernels) > 0 {
+		fmt.Printf("\n=== .lay Stage & Memory Ledger ===\n")
+		for _, kd := range c.Kernels {
+			plan, pErr := lam.LowerLayKernel(c, kd)
+			if pErr != nil {
+				return fmt.Errorf("kernel %s: %w", kd.Selector, pErr)
+			}
+			st := lam.ComputeLayStaticKernelStats(plan)
+			dimsStr := "(none)"
+			if len(st.DimParams) > 0 {
+				dimsStr = strings.Join(st.DimParams, ", ")
+			}
+			interStr := "0 B (in-place / direct output)"
+			if len(st.IntermediateBuffers) > 0 {
+				interStr = strings.Join(st.IntermediateBuffers, ", ")
+			}
+			fmt.Printf("  %-28s dims=[%s] | max_dispatches=%d | intermediates: %s\n",
+				kd.Selector, dimsStr, st.MaxDispatches, interStr)
+			if dynRep != nil {
+				if ed, ok := dynRep.ByProblem[kd.Selector]; ok && ed.IsLay {
+					fmt.Printf("    %-26s dispatches/call=%.1f | DRAM read=%.0f B, write=%.0f B (total=%.0f B) | peak_scratch_ram=%d B\n",
+						"(dynamic)", ed.MeanDispatches, ed.MeanDRAMBytesRead, ed.MeanDRAMBytesWritten,
+						ed.MeanDRAMBytesRead+ed.MeanDRAMBytesWritten, ed.MaxPeakBufferBytes)
+				}
+			}
+		}
+	}
+
 	mStats := ast.ComputeMethodStats(c)
 	if len(mStats) > 0 {
 		fmt.Printf("\n=== Helper Methods ===\n")
@@ -280,6 +313,26 @@ func cmdCompile(args []string) error {
 	kd, ok := c.KernelMap()[sel]
 	if !ok {
 		return fmt.Errorf("kernel %q not found in %s", sel, *corpusPath)
+	}
+
+	if c.IsLay {
+		ck, mk, err := lam.BuildLayBenchmarkBinaries(c, kd, *dimsSpec, *outDir)
+		if err != nil {
+			return err
+		}
+		dimsLabel := "(host-only)"
+		if len(mk.DimParams) > 0 {
+			dimsLabel = strings.Join(mk.DimParams, ", ")
+		}
+		fmt.Printf("Compiled runtime-[N] .lay kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)
+		fmt.Printf("  Runtime Dims: [%s]  |  GPU Dispatches: %d  |  Inputs: %d  |  Outputs: %d\n",
+			dimsLabel, len(mk.StageNames), len(mk.Inputs), len(mk.Outputs))
+		fmt.Printf("  C99 header:   %s/kernel.h\n", *outDir)
+		fmt.Printf("  C99 source:   %s/kernel.c (%d lines) -> %s/bench_c\n",
+			*outDir, strings.Count(ck.Source, "\n"), *outDir)
+		fmt.Printf("  Metal source: %s/kernel.metal (%d lines) -> %s/bench_metal\n",
+			*outDir, strings.Count(mk.Source, "\n"), *outDir)
+		return nil
 	}
 
 	var ck, mk *lam.CompiledKernel
@@ -425,85 +478,6 @@ func cmdGrad(args []string) error {
 	return nil
 }
 
-func cmdPipeline(args []string) error {
-	fs := flag.NewFlagSet("pipeline", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lam", "path to .lam corpus")
-	schedSpec := fs.String("schedule", "", "comma-separated selector=repeats list, e.g. \"stageA:=1,stageB:=4\"")
-	dimsSpec := fs.String("dims", "", "symbolic dimension specialization, e.g. \"N=4096\"")
-	probsPath := fs.String("problems", "", "optional problems.json providing input tensor shape sample")
-	sampleEntry := fs.String("sample-entry", "", "optional kernel selector to read input shapes from (defaults to first stage)")
-	testIdx := fs.Int("test", 1, "1-based test index when -problems is provided")
-	resizeN := fs.Int("resize-arrays", 0, "optional new primary grid length N when -problems is provided")
-	outDir := fs.String("out", "/tmp/lam_pipeline", "output directory for pipeline.c, pipeline.metal, pipe_c, pipe_metal")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *schedSpec == "" {
-		return fmt.Errorf("-schedule <stage1=rep1,stage2=rep2,...> is required (e.g. \"stageA:=1,stageB:=4\")")
-	}
-	stages, err := lam.ParsePipelineSchedule(*schedSpec)
-	if err != nil {
-		return err
-	}
-	c, err := loadCorpus(*corpusPath)
-	if err != nil {
-		return err
-	}
-	targetID := *sampleEntry
-	if targetID == "" {
-		targetID = stages[0].EntryID
-	}
-	kd, ok := c.KernelMap()[targetID]
-	if !ok {
-		return fmt.Errorf("stage kernel %q not found in %s", targetID, *corpusPath)
-	}
-
-	var inShapes []lam.Shape
-	if *probsPath != "" && *dimsSpec == "" {
-		probs, err := lam.LoadLamProblems(*probsPath)
-		if err != nil {
-			return err
-		}
-		var prob *lam.LamProblem
-		for i := range probs {
-			if probs[i].ID == targetID {
-				prob = &probs[i]
-				break
-			}
-		}
-		if prob == nil || *testIdx < 1 || *testIdx > len(prob.Tests) {
-			return fmt.Errorf("problem %q or test #%d not found in %s", targetID, *testIdx, *probsPath)
-		}
-		tc := prob.Tests[*testIdx-1]
-		if *resizeN > 0 {
-			inShapes, _, err = lam.ResizeKernelFromJSON(c, kd, tc.In, *resizeN)
-			if err != nil {
-				return err
-			}
-		} else {
-			_, inShapes, _, _, err = lam.SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
-			if err != nil {
-				return err
-			}
-		}
-	} else {
-		inShapes, _, err = lam.SpecializeKernelDims(c, kd, *dimsSpec)
-		if err != nil {
-			return err
-		}
-	}
-
-	cp, err := lam.BuildPipelineBinariesFromShapes(c, stages, inShapes, *outDir)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Compiled %d-stage (%d dispatches/step) pipeline into %s:\n",
-		cp.UniqueKernels, cp.DispatchesPerStep, *outDir)
-	fmt.Printf("  Grid Threads: %d  |  StateFloats: %d  |  InFloats: %d\n",
-		cp.GridThreads, cp.StateFloats, cp.InFloats)
-	fmt.Printf("  C99 pipeline:   %s/pipeline.c (%d lines) -> %s/pipe_c\n",
-		*outDir, strings.Count(cp.CSource, "\n"), *outDir)
-	fmt.Printf("  Metal pipeline: %s/pipeline.metal (%d lines) -> %s/pipe_metal\n",
-		*outDir, strings.Count(cp.MetalSource, "\n"), *outDir)
-	return nil
+func cmdPipeline(_ []string) error {
+	return fmt.Errorf("`lam pipeline -schedule` has been retired in Phase 1 Step 5: express multi-stage pipelines directly as `.lay` kernels (e.g. `shift3d:by:halo:`, `collect:`, `inject:into:`, `reduce2dWith:init:into:`, `ifTrue:ifFalse:`) and compile them with `lam compile -corpus <file.lay> -entry <kernel>` (no -dims specialization needed)")
 }

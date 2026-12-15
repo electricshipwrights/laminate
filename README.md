@@ -1,8 +1,8 @@
-# Laminate — Agent-Native Value Smalltalk Array Language & Symbolic GPU Compiler
+# Laminate — Agent-Native Value Smalltalk Ply (`.lam`) & Layup (`.lay`) GPU Compiler
 
-**Laminate** (`.lam`, CLI `lam`) is a 36-primitive **Value Smalltalk** array language and symbolic pull-array compiler targeting **64-bit IEEE C99 (`clang -O3 -ffp-contract=off`)**, **CPU split-precision emulation (`c-emu`)**, and **Apple Metal GPU compute shaders (`MTLMathModeSafe`, `f32` + 2-limb `df64`)**, designed so engineers and LLM coding agents can author, verify, differentiate, and fuse numerical kernels with readable Smalltalk message sends, typed value `shape`s, and zero runtime object or closure overhead.
+**Laminate** (`.lam` + `.lay`, CLI `lam`) is a stratified **Value Smalltalk** array & multi-stage GPU pipeline language targeting **64-bit IEEE C99 (`clang -O3 -ffp-contract=off`)**, **CPU split-precision emulation (`c-emu`)**, and **Apple Metal GPU compute shaders (`MTLMathModeSafe`, `f32` + 2-limb `df64`)**, designed so engineers and LLM coding agents can author, verify, differentiate, and fuse numerical kernels with readable Smalltalk message sends, typed value and container `shape`s, runtime-sized `T[N]` multi-buffers, and zero runtime object or closure overhead.
 
-**Laminate** treats each acyclic helper method (`Type >> selector [ ... ]` or module ply) as a zero-cost combinator **ply** and each multi-stage iterative schedule (`lam pipeline -schedule ...`) as a **layup schedule**—unboxing every `shape`, tuple, lexical binding, and block at compile time into monolithic Metal compute shaders and vectorized C99 loops.
+**Laminate** stratifies per-thread combinator **plies** (`.lam`, 0-SSA-op `SymVal` SROA unboxing) from multi-stage runtime-`[N]` GPU **layups** (`.lay`, `collect:`, `with:collect:`, verified-associative 2-pass tree-reduced `inject:into:`, 2D tiled/split-K `reduce2dWith:init:into:`, zero-copy `#periodic`/`#zero` `shift3d:by:halo:`, and host-dispatched `ifTrue:ifFalse:`)—treating `foo.lam` and `foo.lay` as the two halves of a single module `Foo`.
 
 - **Interactive Language & Compiler Guide:** **[`docs/index.html`](docs/index.html)** *(rebuild via `python3 scripts/build_docs.py`)*
 - **Language Specification & v2 Roadmap:** **[`docs/value-smalltalk.md`](docs/value-smalltalk.md)** · **[`docs/roadmap.md`](docs/roadmap.md)**
@@ -52,8 +52,11 @@
   Eager `cond select: t else: f` propagates `cond.fault | (cond ? t.fault : f.fault)`—discarding faults from the unselected arm so branchless idioms like `(d = 0.0) select: 0.0 else: (n / d)` and `(x > 0.0) select: x sqrt else: 0.0` evaluate cleanly with `fault_bits == 0` across all four backends—while `arr at: idx` always merges `idx.fault` into the loaded value. When `TargetMetal` or `c-emu` faults on a valid fixture where 64-bit C succeeds, `lam check` emits a targeted hint to check for missing `f64` widening on cancellation or `f32` overflow.
 
 - **CPU L1 hoisting, Metal `constant` tables & GPU zero-spill streaming:** Ahead of `W_dyn`, `lam grad`, and codegen, a 64-bit partial-evaluation pass (`peval.go`) folds `Known` scalar/`shape`/tuple/table expressions with value-carried `KnownFault` tainting (`0` `W_dyn` cost; unselected `Known(bool)` `select:else:` and `ifTrue:ifFalse:` arms discard compile-time faults cleanly), hoists `Known` constant arrays into **file-scope Apple Metal `constant` address space** (`static const` in C99/`c-emu`, zero per-thread stack RAM or init loops), and unrolls literal-sized `inject:into:` folds within a cumulative trip-product (`<= 32`) and AST-op (`<= 512`) budget. For runtime captured arrays, `TargetC` materializes shared tables in CPU L1 cache while `TargetMetal` streams arrays `> 64` floats in registers with **0 bytes of per-thread DRAM spill**.
-- **Multi-kernel GPU layup schedules (`lam pipeline`):** Compiles multi-stage iterative schedules (`-schedule "laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=20"`) into persistent device-resident `MTLBuffer` ping-pong pipelines with zero host round-trips.
-- **Kernel buffer ABI:** `TargetC` marshals flattened buffers as 64-bit `double*` (`8` B/slot); `TargetCEmu` and `TargetMetal` marshal `f32`/`i32`/`bool` in 32-bit words (`4` B/slot, bit-exact `uint32` encoding for all 32-bit `i32` values) and `f64` as 8-byte IEEE-754 `double` (`2` little-endian 32-bit words).
+- **Runtime-`[N]` `.lay` stage language & native multi-buffer ABI (`C2`):**
+  - **Compiled once per kernel without `-dims` specialization:** `.lay` `kernel`s pass one `int32_t` dimension argument per distinct symbolic dimension (`N`, `M`, `P`, `C`) alongside native typed multi-buffer pointers (`int32_t*` / `device int*` for `i32[N]` lifting v1's `±2^24` `float32` cap; `uint8_t*` / `device uchar*` for `bool[N]`; `double*` / `device ulong*` for `f64[N]`; `@frozen`-compatible C99/MSL `typedef struct`s verified via `_Static_assert` / `static_assert`). `.lam` single-kernel entrypoints marshal `TargetC` buffers as 64-bit `double*` (`8` B/slot) and `TargetCEmu`/`TargetMetal` buffers as 32-bit words (`4` B/slot, bit-exact `uint32` encoding for all 32-bit `i32` values) and `f64` as 8-byte IEEE-754 `double`.
+  - **Parameterized container `shape`s:** `shape AMRMesh[C, F] { ... }` and `shape VOFState[C] { ... }` bundle heterogeneous runtime buffers; in `lam grad`, zero-float containers map to `ZeroCot` and mixed float+integer containers synthesize `shape <ShapeName>Cot[...]` replacing non-float buffer slots with `ZeroCot`.
+  - **Deterministic tree reductions & 2D contractions:** `.lay` `inject:into:` symbolically verifies associativity (`+`/`-`, `bool` `&`/`|`, and lower-index tie-broken `max`/`min` selection, rejecting non-associative folds at compile time) and lowers to a 2-pass `256`-thread tree reduction (`0` atomics, **G5** repeat bit-identity); `reduce2dWith:init:into:` runs a 2-pass split-K 2D tree reduction with `0` `M*P` DRAM spill and transposes automatically to `(P, M)` in `lam grad`.
+  - **Multi-stage GPU layups & stencil fusion:** `.lay` replaces `lam pipeline -schedule` directly in language syntax—chaining `shift3d:by:halo:` (`#periodic` or `#zero` halo), `{ ... }` zero-copy buffer zip-tuples, `collect:`, `inject:into:`, `reduce2dWith:init:into:`, and host-dispatched `ifTrue:ifFalse:` inside a single batched Metal command buffer, with `lam stats` reporting exact stage dispatches, DRAM read/write bytes, and peak scratch RAM.
 
 ### 3. ANF Source-to-Source Reverse-Mode AD (`lam grad`)
 - **Monomorphized ANF reverse-mode AD & structural-zero (`0_adj`) pruning:** `lam grad` runs 64-bit partial evaluation and lowers the target `kernel` or helper ply into Administrative Normal Form (ANF), intersecting forward activity with backward `0_adj` cotangent reachability so dead composite fields and inactive subexpressions occupy **0 tape slots and emit 0 backward ops**. During the reverse sweep, `lam grad` elides `dx + 0_adj -> dx` and `0_adj * y -> 0_adj`, halves `x * x` (`sq`) tape storage, and **gates `select:else:` arm adjoints behind the primal condition**—so guarded expressions like `(d = 0.0) select: 0.0 else: (n sin / d)` skip the unselected arm's divisions and SFUs in reverse mode without `0.0 * Inf = NaN` or divide-by-zero traps. Emits nominal cotangent shapes (`<Tag>_<words>_<k>Grad` with `ZeroCot` 0-byte slots) and, under `-split`, explicit forward/tape shapes (`<Tag>_<words>_<k>Tape`, `...Fwd...`, `Tape >> bwd:`, or `kernel ..._bwd:dOut:`).
@@ -92,24 +95,24 @@ go install github.com/electricshipwrights/laminate/cmd/lam@latest
 go test ./...
 go build -buildvcs=false -o lam ./cmd/lam
 
-# 1. List all 36 Value Smalltalk .lam primitives and their GRAD behavior
+# 1. List all 36 Value Smalltalk .lam primitives + .lay stage primitives and their GRAD behavior
 ./lam primitives
 
 # 2. Verify multi-backend parity, G5 repeat determinism, G6 fault_bits, and exhaustive G4 gradients (-grad)
-./lam check -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json -all -backend both
-./lam check -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json -all -grad -backend all
+./lam check -corpus examples/geometry/geometry.lay -problems examples/geometry/problems.json -all -backend both
+./lam check -corpus examples/geometry/geometry.lay -problems examples/geometry/problems.json -all -grad -backend all
+./lam check -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json -all -grad -backend all
 
-# 3. Profile static cost (L_compute + L_plumbing) and dynamic hardware ops/element (W_dyn)
-./lam stats -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json
+# 3. Profile static cost (L_static), .lay stage dispatches / DRAM / peak RAM, and dynamic hardware ops (W_dyn)
+./lam stats -corpus examples/geometry/geometry.lay -problems examples/geometry/problems.json
 
-# 4. Synthesize reverse-mode AD (.lam -> .lam VJP + Tape/Grad shapes) for a ply or typed kernel
-./lam grad -corpus examples/geometry/geometry.lam -word Float.cis -in "f32" -split
-./lam grad -corpus examples/geometry/geometry.lam -word rotatePoints:by: -split
+# 4. Synthesize coupled .lay + .lam reverse-mode AD (VJP + Tape/Grad/Cot shapes) for a ply or runtime-[N] kernel
+./lam grad -corpus examples/geometry/geometry.lay -word Float.cis -in "f32" -split
+./lam grad -corpus examples/geometry/geometry.lay -word kernel.waveSpectrumWeights:modes:sources: -split
 
-# 5. Compile a typed kernel (via -dims, zero problems.json required!) or a multi-stage GPU layup schedule
-./lam compile -corpus examples/geometry/geometry.lam -entry "quadGauss9:gauss:zFree:" -dims N=64 -out /tmp/quad_metal
-./lam pipeline -corpus examples/stencil3d/heat3d.lam -problems examples/stencil3d/problems.json \
-  -schedule "laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=4" -dims N=32768 -out /tmp/heat3d
+# 5. Compile a runtime-[N] .lay kernel or multi-stage layup to standalone C99 (-O3) and Apple Metal (no -dims required!)
+./lam compile -corpus examples/geometry/geometry.lay -entry "waveSpectrumWeights:modes:sources:" -out /tmp/wave_metal
+./lam compile -corpus examples/stencil3d/heat3d.lay -entry "heatStep:dims:dtAlpha:" -out /tmp/heat3d
 
 # 6. Rebuild the interactive language & compiler guide (docs/index.html)
 python3 scripts/build_docs.py
@@ -119,8 +122,8 @@ python3 scripts/build_docs.py
 
 ## Repository Layout
 
-- [`pkg/ast/`](pkg/ast/) — Value Smalltalk lexer, recursive-descent parser, multi-file module loader (`import '...' [as Alias]`, sibling `.lam`+`.lay` pairing), lexical scope & definite-assignment checker, acyclic DAG sorter, and identifier-length-invariant static cost ledger (`ast_test.go`).
-- [`pkg/lam/`](pkg/lam/) — Nominal `shape` & symbolic dimension resolver (`types.go`), value-carried `FaultMask` & `RuntimeFaultError` diagnostics (`fault.go`), 64-bit partial evaluator with `KnownFault` & budgeted fold unrolling (`peval.go`), 64-bit Value Smalltalk VM & `W_dyn` profiler (`vm.go`), shared C99/Metal `df64` double-float, non-trapping safe arithmetic & `fault_bits` runtime (`df64_runtime.go`), `SymVal` SROA pull-array C99/`c-emu`/Apple Metal codegen with `constant`/`static const` table hoisting (`compile.go`), multi-stage GPU layup pipeline builder & G2/G3/G5/G6 verifier (`bench.go`), `0_adj`-pruned ANF reverse-mode AD (`grad.go`, `grad_selfold.go`, `gradsupport.go`), and exhaustive 4-step central-FD G4 + multi-backend `vjp:` verifier (`grad_check.go`).
-- [`cmd/lam/`](cmd/lam/) — Unified `lam` CLI (`primitives`, `check`, `stats`, `compile`, `pipeline`, `grad`).
-- [`examples/`](examples/) — Self-contained domain-agnostic `.lam` corpora and test fixtures ([`examples/geometry/`](examples/geometry/) for 2D/3D quadrature, complex phasors & 12-step Pegasus root-finding; [`examples/stencil3d/`](examples/stencil3d/) for 3D periodic `shift3d:by:` heat diffusion pipelines).
+- [`pkg/ast/`](pkg/ast/) — Value Smalltalk `.lam`/`.lay` lexer, recursive-descent parser, multi-file module loader (`import '...' [as Alias]`, sibling `foo.lam`+`foo.lay` pairing, `.lam`/`.lay` stratification), lexical scope & definite-assignment checker, acyclic DAG sorter, and identifier-length-invariant static cost ledger (`ast_test.go`).
+- [`pkg/lam/`](pkg/lam/) — Nominal `shape` & symbolic dimension resolver (`types.go`), value-carried `FaultMask` & `RuntimeFaultError` diagnostics (`fault.go`), 64-bit partial evaluator with `KnownFault` & budgeted fold unrolling (`peval.go`), 64-bit Value Smalltalk VM & `W_dyn` profiler (`vm.go`), `.lay` stage IR, associativity analyzer, native struct/multi-buffer VM, runtime-`[N]` C99/`c-emu`/Metal compilers & coupled `.lay`+`.lam` AD (`lay.go`, `lay_assoc.go`, `lay_vm.go`, `lay_compile.go`, `lay_compile_reduce_metal.go`, `lay_grad.go`, `lay_grad_check.go`), shared C99/Metal `df64` double-float runtime (`df64_runtime.go`), `SymVal` SROA C99/`c-emu`/Apple Metal codegen (`compile.go`), G2/G3/G5/G6 verifier (`bench.go`), `0_adj`-pruned ANF reverse-mode AD (`grad.go`, `grad_selfold.go`, `gradsupport.go`), and exhaustive 4-step central-FD G4 verifier (`grad_check.go`).
+- [`cmd/lam/`](cmd/lam/) — Unified `lam` CLI (`primitives`, `check`, `stats`, `compile`, `grad`).
+- [`examples/`](examples/) — Self-contained domain-agnostic paired `.lam` + `.lay` corpora and test fixtures ([`examples/geometry/`](examples/geometry/) for 2D/3D quadrature, complex phasors, 2D `df64` `reduce2dWith:init:into:` wave spectra & 12-step Pegasus root-finding; [`examples/stencil3d/`](examples/stencil3d/) for 3D periodic `shift3d:by:halo:` multi-stage heat diffusion).
 - [`docs/`](docs/) — Value Smalltalk language specification ([`docs/value-smalltalk.md`](docs/value-smalltalk.md)), v2 compiler roadmap ([`docs/roadmap.md`](docs/roadmap.md)), and interactive compiler guide ([`docs/index.html`](docs/index.html), generated by [`scripts/build_docs.py`](scripts/build_docs.py)).

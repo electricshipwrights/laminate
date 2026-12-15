@@ -20,8 +20,9 @@ type GradOptions struct {
 
 // GradDeclResult holds the Value Smalltalk declarations synthesized by `DifferentiateTarget`.
 type GradDeclResult struct {
-	TargetFile    string // canonical path of the file owning the differentiated target ("" if root)
-	Stem          string // `<Tag>_<selectorWords>_<k>` (or custom `-name` stem)
+	TargetFile    string          // canonical path of the file owning the differentiated target ("" if root)
+	AuxShapeDecls []ast.ShapeDecl // synthesized `<ContainerShape>Cot[...]` shapes for mixed float+int `.lay` containers
+	Stem          string          // `<Tag>_<selectorWords>_<k>` (or custom `-name` stem)
 	OutShape      Shape
 	GradShape     Shape
 	TapeShape     Shape
@@ -39,6 +40,9 @@ type GradDeclResult struct {
 // FormatDecls formats the synthesized `shape` and VJP (plus Fwd/Bwd when `split` is true) declarations.
 func (r *GradDeclResult) FormatDecls(split bool) string {
 	var blocks []string
+	for _, aux := range r.AuxShapeDecls {
+		blocks = append(blocks, ast.FormatShapeDecl(aux))
+	}
 	if split && r.TapeShapeDecl != nil {
 		blocks = append(blocks, ast.FormatShapeDecl(*r.TapeShapeDecl))
 	}
@@ -4475,6 +4479,9 @@ func DifferentiateTarget(c *ast.Corpus, target string, opts GradOptions) (*GradD
 
 	if isKernel {
 		kd := km[key]
+		if c.IsLay || kd.IsLay {
+			return differentiateLayKernelDecl(c, kd, opts)
+		}
 		return differentiateKernelDecl(c, kd, opts)
 	}
 
@@ -4490,6 +4497,9 @@ func DifferentiateTarget(c *ast.Corpus, target string, opts GradOptions) (*GradD
 	}
 	if methodTakesBlockParam(md) {
 		return nil, fmt.Errorf("higher-order combinator %q takes a block parameter and cannot be differentiated standalone (differentiate its first-order callers instead)", md.Key())
+	}
+	if md.IsLay {
+		return differentiateLayMethodDecl(c, md, opts)
 	}
 	return differentiateMethodDecl(c, md, opts)
 }
@@ -5547,6 +5557,9 @@ func WriteGradToFile(corpusPath string, res *GradDeclResult, split bool) (string
 
 	ownedShapes := map[string]bool{
 		res.GradShapeDecl.Name: true,
+	}
+	for _, aux := range res.AuxShapeDecls {
+		ownedShapes[aux.Name] = true
 	}
 	if effectiveSplit && res.TapeShapeDecl != nil {
 		ownedShapes[res.TapeShapeDecl.Name] = true

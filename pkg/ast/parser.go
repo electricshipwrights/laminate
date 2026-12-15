@@ -126,6 +126,7 @@ func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error
 			if err != nil {
 				return nil, err
 			}
+			sh.IsLay = isLay
 			rf.Shapes = append(rf.Shapes, sh)
 			continue
 		}
@@ -136,6 +137,7 @@ func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error
 			if err != nil {
 				return nil, err
 			}
+			kd.IsLay = isLay
 			rf.Kernels = append(rf.Kernels, kd)
 			continue
 		}
@@ -147,6 +149,7 @@ func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error
 				if err != nil {
 					return nil, err
 				}
+				cd.IsLay = isLay
 				rf.Consts = append(rf.Consts, cd)
 				continue
 			}
@@ -155,6 +158,7 @@ func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error
 				if err != nil {
 					return nil, err
 				}
+				md.IsLay = isLay
 				rf.Methods = append(rf.Methods, md)
 				continue
 			}
@@ -167,6 +171,7 @@ func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error
 			if err != nil {
 				return nil, err
 			}
+			md.IsLay = isLay
 			rf.Methods = append(rf.Methods, md)
 			continue
 		}
