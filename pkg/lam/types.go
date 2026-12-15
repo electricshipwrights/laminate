@@ -205,36 +205,38 @@ func UnifyShapes(a, b Shape) (Shape, bool) {
 	return Shape{}, false
 }
 
+// TypeExprHasPolyFloat reports whether `t` (or any nested shape inside `t` without an explicit precision override)
+// contains at least one polymorphic `Float` leaf.
+func TypeExprHasPolyFloat(shapeMap map[string]ast.ShapeDecl, t ast.TypeExpr) bool {
+	switch t.Kind {
+	case ast.TypeBuiltin:
+		return t.Name == "Float"
+	case ast.TypeTuple:
+		for _, el := range t.Tuple {
+			if TypeExprHasPolyFloat(shapeMap, el) {
+				return true
+			}
+		}
+	case ast.TypeArray:
+		if t.Elem != nil {
+			return TypeExprHasPolyFloat(shapeMap, *t.Elem)
+		}
+	case ast.TypeNamed:
+		if t.Prec != "" {
+			return false
+		}
+		if sub, ok := shapeMap[t.Name]; ok {
+			return ShapeDeclHasPolyFloat(shapeMap, sub)
+		}
+	}
+	return false
+}
+
 // ShapeDeclHasPolyFloat reports whether `sd` (or any nested shape inside `sd` without an explicit precision override)
 // declares at least one polymorphic `Float` slot.
 func ShapeDeclHasPolyFloat(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl) bool {
-	var typeHasPoly func(t ast.TypeExpr) bool
-	typeHasPoly = func(t ast.TypeExpr) bool {
-		switch t.Kind {
-		case ast.TypeBuiltin:
-			return t.Name == "Float"
-		case ast.TypeTuple:
-			for _, el := range t.Tuple {
-				if typeHasPoly(el) {
-					return true
-				}
-			}
-		case ast.TypeArray:
-			if t.Elem != nil {
-				return typeHasPoly(*t.Elem)
-			}
-		case ast.TypeNamed:
-			if t.Prec != "" {
-				return false
-			}
-			if sub, ok := shapeMap[t.Name]; ok {
-				return ShapeDeclHasPolyFloat(shapeMap, sub)
-			}
-		}
-		return false
-	}
 	for _, sl := range sd.Slots {
-		if typeHasPoly(sl.Type) {
+		if TypeExprHasPolyFloat(shapeMap, sl.Type) {
 			return true
 		}
 	}
@@ -338,6 +340,18 @@ func inferShapeDimBindings(sd ast.ShapeDecl, argShapes []Shape) (map[string]stri
 					cur = *cur.Right
 				} else {
 					collectPairs(t.Tuple[i], cur)
+				}
+			}
+		case ast.TypeNamed:
+			if arg.Kind == KindShape && arg.ShapeName == t.Name && len(t.TypeArgs) == len(arg.TypeArgs) {
+				for k, ta := range t.TypeArgs {
+					if !ta.IsEmpty && len(ta.Atoms) > 0 {
+						if n, convErr := strconv.Atoi(arg.TypeArgs[k]); convErr == nil && n > 0 {
+							pairs = append(pairs, dimPair{atoms: ta.Atoms, arg: Shape{Kind: KindArray, ArrayLen: n}})
+						} else if arg.TypeArgs[k] != "" {
+							pairs = append(pairs, dimPair{atoms: ta.Atoms, arg: Shape{Kind: KindArray, DimSym: arg.TypeArgs[k]}})
+						}
+					}
 				}
 			}
 		}
@@ -583,7 +597,6 @@ func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, 
 				if !shapeHasFloat(s) {
 					return s, nil
 				}
-				// Check if all float leaves already match `targetKind`
 				slots := make([]Shape, len(s.SlotShapes))
 				for i, sl := range s.SlotShapes {
 					cs, err := CastShapeFloatPrec(shapeMap, sl, toF64, false)
@@ -598,6 +611,59 @@ func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, 
 				}
 				return s, nil
 			}
+			// `sd` has polymorphic `Float` slots: cast ONLY polymorphic `Float` leaves inside `sd.Slots`,
+			// leaving any fixed concrete `f32`/`f64` slots untouched!
+			var castSlotByType func(t ast.TypeExpr, sl Shape) (Shape, error)
+			castSlotByType = func(t ast.TypeExpr, sl Shape) (Shape, error) {
+				if !TypeExprHasPolyFloat(shapeMap, t) {
+					return sl, nil
+				}
+				switch t.Kind {
+				case ast.TypeTuple:
+					if len(t.Tuple) >= 2 && sl.Kind == KindPair {
+						curSh := sl
+						elems := make([]Shape, len(t.Tuple))
+						for k := 0; k < len(t.Tuple)-1; k++ {
+							if curSh.Kind != KindPair {
+								return CastShapeFloatPrec(shapeMap, sl, toF64, false)
+							}
+							ce, err := castSlotByType(t.Tuple[k], *curSh.Left)
+							if err != nil {
+								return Shape{}, err
+							}
+							elems[k] = ce
+							curSh = *curSh.Right
+						}
+						ceLast, err := castSlotByType(t.Tuple[len(t.Tuple)-1], curSh)
+						if err != nil {
+							return Shape{}, err
+						}
+						elems[len(t.Tuple)-1] = ceLast
+						return TupleShape(elems), nil
+					}
+				case ast.TypeArray:
+					if t.Elem != nil && sl.Kind == KindArray && sl.Elem != nil {
+						el, err := castSlotByType(*t.Elem, *sl.Elem)
+						if err != nil {
+							return Shape{}, err
+						}
+						if sl.ArrayLen > 0 {
+							return ArrayShape(sl.ArrayLen, el), nil
+						}
+						return SymbolicArrayShape(sl.DimSym, el), nil
+					}
+				}
+				return CastShapeFloatPrec(shapeMap, sl, toF64, false)
+			}
+			slots := make([]Shape, len(s.SlotShapes))
+			for i, sl := range s.SlotShapes {
+				cs, err := castSlotByType(sd.Slots[i].Type, sl)
+				if err != nil {
+					return Shape{}, err
+				}
+				slots[i] = cs
+			}
+			return NominalShapeWithPrec(s.ShapeName, shapePrec, s.TypeArgs, s.SlotNames, slots), nil
 		}
 		slots := make([]Shape, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {

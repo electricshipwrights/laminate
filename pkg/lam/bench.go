@@ -170,6 +170,7 @@ func cCompileCommand(binPath, srcPath string, fastMath bool) (*exec.Cmd, error) 
 }
 
 const metalSafeCompileOptionsObjC = `        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
             opts.mathMode = MTLMathModeSafe;
             opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
@@ -178,7 +179,10 @@ const metalSafeCompileOptionsObjC = `        MTLCompileOptions* opts = [[MTLComp
             #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             opts.fastMathEnabled = NO;
             #pragma clang diagnostic pop
-        }`
+        }
+#else
+        opts.fastMathEnabled = NO;
+#endif`
 
 func metalCompileCommand(binPath, srcPath string) (*exec.Cmd, error) {
 	if runtime.GOOS != "darwin" {
@@ -499,7 +503,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				}
 				break
 			}
-			oracleTol := math.Max(OracleVMvsCTol, tol)
+			oracleTol := math.Min(OracleVMvsCTol, tol)
 			if runVM && runC && !ValuesApproxEqual(cVal, vmVal, oracleTol, oracleTol) {
 				res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit oracle mismatch > %g): vm=%s, c=%s",
 					tIdx+1, oracleTol, vmVal.String(), cVal.String())
@@ -692,7 +696,11 @@ int main(int argc, char** argv) {
     double* out_buf = (double*)calloc(%d, sizeof(double));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
-    if (%d > 0) fread(in_buf, sizeof(double), %d, fi);
+    if (%d > 0 && (fread(in_buf, sizeof(double), %d, fi) != %d || fgetc(fi) != EOF)) {
+        fprintf(stderr, "C kernel input size mismatch (expected %d doubles)\n");
+        fclose(fi);
+        return 3;
+    }
     fclose(fi);
     %s(in_buf, out_buf);
     FILE* fo = fopen(argv[2], "wb");
@@ -701,7 +709,7 @@ int main(int argc, char** argv) {
     fclose(fo);
     return 0;
 }
-`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), ck.InFloats, ck.InFloats, ck.FnName, ck.OutFloats, ck.OutFloats)
+`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), ck.InFloats, ck.InFloats, ck.InFloats, ck.InFloats, ck.FnName, ck.OutFloats, ck.OutFloats)
 
 	cPath := filepath.Join(tmpDir, "kern.c")
 	binPath := filepath.Join(tmpDir, "kern")
@@ -752,7 +760,11 @@ int main(int argc, char** argv) {
     float* out_buf = (float*)calloc(%d, sizeof(float));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
-    if (%d > 0) fread(in_buf, sizeof(float), %d, fi);
+    if (%d > 0 && (fread(in_buf, sizeof(float), %d, fi) != %d || fgetc(fi) != EOF)) {
+        fprintf(stderr, "c-emu kernel input size mismatch (expected %d words)\n");
+        fclose(fi);
+        return 3;
+    }
     fclose(fi);
     %s(in_buf, out_buf);
     FILE* fo = fopen(argv[2], "wb");
@@ -761,7 +773,7 @@ int main(int argc, char** argv) {
     fclose(fo);
     return 0;
 }
-`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), ck.InFloats, ck.InFloats, ck.FnName, ck.OutFloats, ck.OutFloats)
+`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), ck.InFloats, ck.InFloats, ck.InFloats, ck.InFloats, ck.FnName, ck.OutFloats, ck.OutFloats)
 
 	cPath := filepath.Join(tmpDir, "kern_emu.c")
 	binPath := filepath.Join(tmpDir, "kern_emu")
@@ -836,7 +848,11 @@ int main(int argc, char** argv) {
         if (%d > 0) {
             FILE* fi = fopen(argv[1], "rb");
             if (!fi) return 4;
-            fread([bIn contents], sizeof(float), %d, fi);
+            if (fread([bIn contents], sizeof(float), %d, fi) != %d || fgetc(fi) != EOF) {
+                fprintf(stderr, "Metal kernel input size mismatch (expected %d words)\n");
+                fclose(fi);
+                return 4;
+            }
             fclose(fi);
         }
 
@@ -868,7 +884,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 }
-`, escapedMSL, metalSafeCompileOptionsObjC, mKern.FnName, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats), mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.OutFloats, mKern.OutFloats)
+`, escapedMSL, metalSafeCompileOptionsObjC, mKern.FnName, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats), mKern.InFloats, mKern.InFloats, mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.OutFloats, mKern.OutFloats)
 
 	mPath := filepath.Join(tmpDir, "run.m")
 	binPath := filepath.Join(tmpDir, "run_metal")
@@ -1267,20 +1283,17 @@ func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes [
 		metalInFloats += FlatCountForTarget(s, TargetMetal)
 	}
 	inBinPath := filepath.Join(outDir, "input.bin")
+	inCBinPath := filepath.Join(outDir, "input_c.bin")
 	needSynth := writeSynthInput
 	if !needSynth {
-		if st, statErr := os.Stat(inBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != maxInt(1, metalInFloats)*4) {
+		stM, errM := os.Stat(inBinPath)
+		stC, errC := os.Stat(inCBinPath)
+		if os.IsNotExist(errM) || (errM == nil && int(stM.Size()) != maxInt(1, metalInFloats)*4) ||
+			os.IsNotExist(errC) || (errC == nil && int(stC.Size()) != maxInt(1, cKern.InFloats)*8) {
 			needSynth = true
 		}
 	}
-	inCBinPath := filepath.Join(outDir, "input_c.bin")
-	needSynthC := writeSynthInput
-	if !needSynthC {
-		if st, statErr := os.Stat(inCBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != maxInt(1, cKern.InFloats)*8) {
-			needSynthC = true
-		}
-	}
-	if err := writeSynthesizedBenchInputs(inShapes, metalInFloats, cKern.InFloats, inBinPath, inCBinPath, needSynth, needSynthC); err != nil {
+	if err := writeSynthesizedBenchInputs(inShapes, metalInFloats, cKern.InFloats, inBinPath, inCBinPath, needSynth, needSynth); err != nil {
 		return nil, nil, err
 	}
 
@@ -1299,7 +1312,11 @@ int main(int argc, char** argv) {
     double* out_buf = (double*)calloc(%d, sizeof(double));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
-    if (%d > 0) fread(in_buf, sizeof(double), %d, fi);
+    if (%d > 0 && (fread(in_buf, sizeof(double), %d, fi) != %d || fgetc(fi) != EOF)) {
+        fprintf(stderr, "bench_c: input size mismatch (expected %d doubles)\n");
+        fclose(fi);
+        return 3;
+    }
     fclose(fi);
     %s(in_buf, out_buf);
     struct timespec t0, t1;
@@ -1317,7 +1334,7 @@ int main(int argc, char** argv) {
     fclose(fo);
     return 0;
 }
-`, maxInt(1, cKern.InFloats), maxInt(1, cKern.OutFloats), cKern.InFloats, cKern.InFloats,
+`, maxInt(1, cKern.InFloats), maxInt(1, cKern.OutFloats), cKern.InFloats, cKern.InFloats, cKern.InFloats, cKern.InFloats,
 		cKern.FnName, cKern.FnName, cKern.GridThreads, cKern.GridThreads, cKern.OutFloats, cKern.OutFloats)
 
 	cBenchPath := filepath.Join(outDir, "bench_c.c")
@@ -1373,7 +1390,11 @@ int main(int argc, char** argv) {
 
         FILE* fi = fopen(argv[1], "rb");
         if (!fi) return 4;
-        if (%d > 0) fread([bIn contents], sizeof(float), %d, fi);
+        if (%d > 0 && (fread([bIn contents], sizeof(float), %d, fi) != %d || fgetc(fi) != EOF)) {
+            fprintf(stderr, "bench_metal: input size mismatch (expected %d words)\n");
+            fclose(fi);
+            return 4;
+        }
         fclose(fi);
 
         NSUInteger nThreads = %d;
@@ -1424,7 +1445,7 @@ int main(int argc, char** argv) {
     }
 }
 `, escapedMSL, metalSafeCompileOptionsObjC, mKern.FnName, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats),
-		mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.GridThreads, mKern.GridThreads, mKern.OutFloats, mKern.OutFloats)
+		mKern.InFloats, mKern.InFloats, mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.GridThreads, mKern.GridThreads, mKern.OutFloats, mKern.OutFloats)
 
 	mBenchPath := filepath.Join(outDir, "bench_metal.m")
 	if err := os.WriteFile(mBenchPath, []byte(mBenchSrc), 0644); err != nil {
@@ -1459,7 +1480,11 @@ int main(int argc, char** argv) {
     double* buf_b = (double*)calloc(%d, sizeof(double));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
-    fread(buf_a, sizeof(double), %d, fi);
+    if (%d > 0 && (fread(buf_a, sizeof(double), %d, fi) != %d || fgetc(fi) != EOF)) {
+        fprintf(stderr, "sim_c: input size mismatch (expected %d doubles)\n");
+        fclose(fi);
+        return 3;
+    }
     fclose(fi);
     if (%d > 0) {
         memcpy(buf_b + %d, buf_a + %d, (size_t)%d * sizeof(double));
@@ -1483,7 +1508,7 @@ int main(int argc, char** argv) {
     fclose(fo);
     return 0;
 }
-`, cTotalFloats, cTotalFloats, cKern.InFloats, cStaticFloats, cStateFloats, cStateFloats, cStaticFloats,
+`, cTotalFloats, cTotalFloats, cKern.InFloats, cKern.InFloats, cKern.InFloats, cKern.InFloats, cStaticFloats, cStateFloats, cStateFloats, cStaticFloats,
 			cKern.FnName, cKern.GridThreads, cKern.GridThreads, cStateFloats)
 
 		cSimPath := filepath.Join(outDir, "sim_c.c")
@@ -1527,7 +1552,11 @@ int main(int argc, char** argv) {
 
         FILE* fi = fopen(argv[1], "rb");
         if (!fi) return 4;
-        fread([bA contents], sizeof(float), %d, fi);
+        if (%d > 0 && (fread([bA contents], sizeof(float), %d, fi) != %d || fgetc(fi) != EOF)) {
+            fprintf(stderr, "sim_metal: input size mismatch (expected %d words)\n");
+            fclose(fi);
+            return 4;
+        }
         fclose(fi);
         if (%d > 0) {
             memcpy(((float*)[bB contents]) + %d, ((const float*)[bA contents]) + %d, (size_t)%d * sizeof(float));
@@ -1588,7 +1617,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 }
-`, escapedMSL, metalSafeCompileOptionsObjC, mKern.FnName, mTotalFloats, mKern.InFloats, mStaticFloats, mStateFloats, mStateFloats, mStaticFloats,
+`, escapedMSL, metalSafeCompileOptionsObjC, mKern.FnName, mTotalFloats, mKern.InFloats, mKern.InFloats, mKern.InFloats, mKern.InFloats, mStaticFloats, mStateFloats, mStateFloats, mStaticFloats,
 			maxInt(1, mKern.GridThreads), mKern.GridThreads, mKern.GridThreads, mStateFloats)
 
 		mSimPath := filepath.Join(outDir, "sim_metal.m")
@@ -1746,16 +1775,15 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 	nUnique := len(uniqueEntries)
 
 	inBinPath := filepath.Join(outDir, "input.bin")
+	inCBinPath := filepath.Join(outDir, "input_c.bin")
 	needSynth := false
-	if st, statErr := os.Stat(inBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != mTotalFloats*4) {
+	stM, errM := os.Stat(inBinPath)
+	stC, errC := os.Stat(inCBinPath)
+	if os.IsNotExist(errM) || (errM == nil && int(stM.Size()) != mTotalFloats*4) ||
+		os.IsNotExist(errC) || (errC == nil && int(stC.Size()) != cTotalFloats*8) {
 		needSynth = true
 	}
-	inCBinPath := filepath.Join(outDir, "input_c.bin")
-	needSynthC := false
-	if st, statErr := os.Stat(inCBinPath); os.IsNotExist(statErr) || (statErr == nil && int(st.Size()) != cTotalFloats*8) {
-		needSynthC = true
-	}
-	if err := writeSynthesizedBenchInputs(inShapes, mInFloats, cInFloats, inBinPath, inCBinPath, needSynth, needSynthC); err != nil {
+	if err := writeSynthesizedBenchInputs(inShapes, mInFloats, cInFloats, inBinPath, inCBinPath, needSynth, needSynth); err != nil {
 		return nil, err
 	}
 
@@ -1786,7 +1814,11 @@ int main(int argc, char** argv) {
     double* buf_b = (double*)calloc(%d, sizeof(double));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
-    fread(buf_a, sizeof(double), %d, fi);
+    if (%d > 0 && (fread(buf_a, sizeof(double), %d, fi) != %d || fgetc(fi) != EOF)) {
+        fprintf(stderr, "pipe_c: input size mismatch (expected %d doubles)\n");
+        fclose(fi);
+        return 3;
+    }
     fclose(fi);
     if (%d > 0) {
         memcpy(buf_b + %d, buf_a + %d, (size_t)%d * sizeof(double));
@@ -1815,7 +1847,7 @@ int main(int argc, char** argv) {
 }
 `, nUnique, strings.Join(fnTableParts, ", "),
 		dispPerStep, strings.Join(schedParts, ", "),
-		cTotalFloats, cTotalFloats, cInFloats,
+		cTotalFloats, cTotalFloats, cInFloats, cInFloats, cInFloats, cInFloats,
 		cStaticFloats, cStateFloats, cStateFloats, cStaticFloats,
 		dispPerStep, gridThreads, dispPerStep, dispPerStep, gridThreads, cStateFloats)
 
@@ -1882,7 +1914,11 @@ int main(int argc, char** argv) {
 
         FILE* fi = fopen(argv[1], "rb");
         if (!fi) return 4;
-        fread([bA contents], sizeof(float), %d, fi);
+        if (%d > 0 && (fread([bA contents], sizeof(float), %d, fi) != %d || fgetc(fi) != EOF)) {
+            fprintf(stderr, "pipe_metal: input size mismatch (expected %d words)\n");
+            fclose(fi);
+            return 4;
+        }
         fclose(fi);
         if (%d > 0) {
             memcpy(((float*)[bB contents]) + %d, ((const float*)[bA contents]) + %d, (size_t)%d * sizeof(float));
@@ -1948,7 +1984,7 @@ int main(int argc, char** argv) {
 }
 `, escapedMSL, dispPerStep, strings.Join(schedParts, ", "), metalSafeCompileOptionsObjC,
 		strings.Join(fnNamesQuoted, ", "), nUnique, nUnique, maxInt(1, gridThreads), nUnique,
-		mTotalFloats, mInFloats, mStaticFloats, mStateFloats, mStateFloats, mStaticFloats,
+		mTotalFloats, mInFloats, mInFloats, mInFloats, mInFloats, mStaticFloats, mStateFloats, mStateFloats, mStaticFloats,
 		nUnique, chunkSteps, dispPerStep,
 		gridThreads, dispPerStep, dispPerStep, gridThreads, mStateFloats)
 

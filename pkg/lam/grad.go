@@ -554,6 +554,12 @@ func buildCastCotExpr(g *astGen, dv ast.Expr, fromCotSh, toCotSh Shape) ast.Expr
 		}
 		return astShapeCtor(toCotSh, flds)
 	}
+	if fromCotSh.Kind == KindArray && toCotSh.Kind == KindArray {
+		pe := g.freshParam("ce")
+		sg := g.subGen()
+		elExpr := buildCastCotExpr(sg, astIdent(pe), *fromCotSh.Elem, *toCotSh.Elem)
+		return astKw(dv, []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(elExpr))})
+	}
 	return dv
 }
 
@@ -745,11 +751,23 @@ func (l *anfLowerer) coerceANFVal(fn *anfFunc, ev anfEnvVal, target Shape) (anfE
 }
 
 func sanitizeANFShapes(fn *anfFunc) {
+	if fn == nil {
+		return
+	}
+	for i := range fn.Params {
+		fn.Params[i].Shape = DefaultConcreteShape(fn.Params[i].Shape)
+	}
 	for k, sh := range fn.VarShapes {
 		fn.VarShapes[k] = DefaultConcreteShape(sh)
 	}
 	for i := range fn.Stmts {
 		fn.Stmts[i].DstShape = DefaultConcreteShape(fn.Stmts[i].DstShape)
+		if fn.Stmts[i].SubFn1 != nil {
+			sanitizeANFShapes(fn.Stmts[i].SubFn1)
+		}
+		if fn.Stmts[i].SubFn2 != nil {
+			sanitizeANFShapes(fn.Stmts[i].SubFn2)
+		}
 	}
 	fn.OutShape = DefaultConcreteShape(fn.OutShape)
 }
@@ -1498,13 +1516,13 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				if err != nil {
 					return true, anfEnvVal{}, err
 				}
-				outSh = DefaultConcreteShape(ScalarShape(fk))
+				outSh = ScalarShape(fk)
 			} else {
 				u, ok := UnifyShapes(mergedQ1.OutShape, mergedQ2.OutShape)
 				if !ok {
 					return true, anfEnvVal{}, fmt.Errorf("ifTrue:ifFalse: arm type mismatch %s vs %s", mergedQ1.OutShape.String(), mergedQ2.OutShape.String())
 				}
-				outSh = DefaultConcreteShape(u)
+				outSh = u
 			}
 			if !mergedQ1.OutShape.Equal(outSh) && mergedQ1.OutShape.Kind != KindInt {
 				rc1, err := l.coerceANFVal(mergedQ1, anfEnvVal{varName: mergedQ1.Result, shape: mergedQ1.OutShape}, outSh)
@@ -1522,8 +1540,6 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				mergedQ2.Result = rc2.varName
 				mergedQ2.OutShape = outSh
 			}
-			sanitizeANFShapes(mergedQ1)
-			sanitizeANFShapes(mergedQ2)
 			return true, l.emitStmt(fn, "br", outSh, nil, anfStmt{
 				Op:       opBranch,
 				Args:     []string{recv.varName},
@@ -1596,33 +1612,15 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			}), nil
 
 		case "collect:":
-			elSh := DefaultConcreteShape(*recv.shape.Elem)
-			if !elSh.Equal(*recv.shape.Elem) {
-				var err error
-				recv, err = l.coerceANFVal(fn, recv, ArrayShape(recv.shape.ArrayLen, elSh))
-				if err != nil {
-					return true, anfEnvVal{}, err
-				}
-			}
-			elemFn, capVars, err := l.lowerClosureToSubFunc(fn, args[0], []Shape{elSh}, []bool{true}, "collect:")
+			elemFn, capVars, err := l.lowerClosureToSubFunc(fn, args[0], []Shape{*recv.shape.Elem}, []bool{true}, "collect:")
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
-			elemOutSh := DefaultConcreteShape(elemFn.OutShape)
-			if !elemFn.OutShape.Equal(elemOutSh) {
-				rc, err := l.coerceANFVal(elemFn, anfEnvVal{varName: elemFn.Result, shape: elemFn.OutShape}, elemOutSh)
-				if err != nil {
-					return true, anfEnvVal{}, err
-				}
-				elemFn.Result = rc.varName
-				elemFn.OutShape = elemOutSh
-			}
-			sanitizeANFShapes(elemFn)
 			var outSh Shape
 			if recv.shape.ArrayLen > 0 {
-				outSh = ArrayShape(recv.shape.ArrayLen, elemOutSh)
+				outSh = ArrayShape(recv.shape.ArrayLen, elemFn.OutShape)
 			} else {
-				outSh = SymbolicArrayShape(recv.shape.DimSym, elemOutSh)
+				outSh = SymbolicArrayShape(recv.shape.DimSym, elemFn.OutShape)
 			}
 			return true, l.emitStmt(fn, "mp", outSh, nil, anfStmt{
 				Op:       opMap,
@@ -1637,27 +1635,15 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				return true, anfEnvVal{}, fmt.Errorf("with:collect: expected two equal-length arrays, got %s and %s",
 					recv.shape.String(), other.shape.String())
 			}
-			elA := DefaultConcreteShape(*recv.shape.Elem)
-			elB := DefaultConcreteShape(*other.shape.Elem)
-			pairFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{elA, elB}, []bool{true, true}, "with:collect:")
+			pairFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{*recv.shape.Elem, *other.shape.Elem}, []bool{true, true}, "with:collect:")
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
-			pairOutSh := DefaultConcreteShape(pairFn.OutShape)
-			if !pairFn.OutShape.Equal(pairOutSh) {
-				rc, err := l.coerceANFVal(pairFn, anfEnvVal{varName: pairFn.Result, shape: pairFn.OutShape}, pairOutSh)
-				if err != nil {
-					return true, anfEnvVal{}, err
-				}
-				pairFn.Result = rc.varName
-				pairFn.OutShape = pairOutSh
-			}
-			sanitizeANFShapes(pairFn)
 			var outSh Shape
 			if recv.shape.ArrayLen > 0 {
-				outSh = ArrayShape(recv.shape.ArrayLen, pairOutSh)
+				outSh = ArrayShape(recv.shape.ArrayLen, pairFn.OutShape)
 			} else {
-				outSh = SymbolicArrayShape(recv.shape.DimSym, pairOutSh)
+				outSh = SymbolicArrayShape(recv.shape.DimSym, pairFn.OutShape)
 			}
 			return true, l.emitStmt(fn, "zp", outSh, nil, anfStmt{
 				Op:       opZip,
@@ -1671,7 +1657,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			if initV.isQuot {
 				return true, anfEnvVal{}, fmt.Errorf("inject:into: accumulator cannot be a block")
 			}
-			elSh := DefaultConcreteShape(*recv.shape.Elem)
+			elSh := *recv.shape.Elem
 			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, "inject:into:")
 			if err != nil {
 				return true, anfEnvVal{}, err
@@ -1718,7 +1704,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			if initV.isQuot {
 				return true, anfEnvVal{}, fmt.Errorf("scan:into: accumulator cannot be a block")
 			}
-			elSh := DefaultConcreteShape(*recv.shape.Elem)
+			elSh := *recv.shape.Elem
 			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, "scan:into:")
 			if err != nil {
 				return true, anfEnvVal{}, err
