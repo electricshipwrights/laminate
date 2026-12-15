@@ -1092,7 +1092,12 @@ kernel sumSq: f32 x -> f32 [ x * x ]
 		}
 	}
 
-	// 9. Also-Noticed #2: `lam check -backend both` accepts matching `vm=+Inf, c=+Inf` without reporting a mismatch.
+	// 9. Also-Noticed #2: `ValuesApproxEqual` matches `+Inf == +Inf` / `-Inf == -Inf`, and `makeInf:` raises unified `FAULT_NONFINITE`.
+	if !ValuesApproxEqual(FloatVal64(math.Inf(1)), FloatVal64(math.Inf(1)), 1e-13, 1e-13) ||
+		!ValuesApproxEqual(FloatVal64(math.Inf(-1)), FloatVal64(math.Inf(-1)), 1e-13, 1e-13) ||
+		ValuesApproxEqual(FloatVal64(math.Inf(1)), FloatVal64(math.Inf(-1)), 1e-13, 1e-13) {
+		t.Fatalf("Also-Noticed #2: expected ValuesApproxEqual to match identical signed infinities only")
+	}
 	cInf, err := ast.ParseCorpus(`
 kernel makeInf: f32 x -> f32 [ x exp ]
 `)
@@ -1101,9 +1106,9 @@ kernel makeInf: f32 x -> f32 [ x exp ]
 	}
 	if _, err := VerifyLamCorpus(cInf, []LamProblem{{
 		ID:    "makeInf:",
-		Tests: []LamTestCase{{In: []any{1000.0}, Out: []any{}}},
+		Tests: []LamTestCase{{In: []any{1000.0}, Fault: "FAULT_NONFINITE"}},
 	}}, true, checkMode); err != nil {
-		t.Fatalf("Also-Noticed #2: expected vm=+Inf, c=+Inf to match, got %v", err)
+		t.Fatalf("Also-Noticed #2: expected makeInf FAULT_NONFINITE parity across %s, got %v", checkMode, err)
 	}
 
 	// 10. Also-Noticed #3: `i32` inputs and results above `2^24` (`2082717209`, `-1`, `INT32_MAX`, `INT32_MIN`) preserve exact 32-bit values!

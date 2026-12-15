@@ -32,13 +32,13 @@ func describeFaultMask(m FaultMask) string {
 		parts = append(parts, "division by zero / modulo by zero")
 	}
 	if m&FaultDomain != 0 {
-		parts = append(parts, "sqrt: negative argument < -1e-6")
+		parts = append(parts, "sqrt: negative argument < -1e-6 or sin/cos outside [-2^33, 2^33] radian domain")
 	}
 	if m&FaultNonFinite != 0 {
 		parts = append(parts, "non-finite NaN or Inf value")
 	}
 	if m&FaultOOB != 0 {
-		parts = append(parts, "at: index out of bounds")
+		parts = append(parts, "out of bounds: at: index or shift3d:by: dims")
 	}
 	if m&FaultNoConverge != 0 {
 		parts = append(parts, "solver did not converge")

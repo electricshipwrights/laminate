@@ -411,8 +411,12 @@ func runExhaustiveC99CentralFD(
 	vIn := vjpCK.InFloats
 	vOut := vjpCK.OutFloats
 
+	fdPreamble := cOracleRuntimeHelpers
+	if primalCK.UsesDD64 || vjpCK.UsesDD64 {
+		fdPreamble += cOracleDD64Wrappers
+	}
 	driverSrc := "#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n" +
-		cOracleRuntimeHelpers + "\n" + primalCK.Source + "\n" + vjpCK.Source + fmt.Sprintf(`
+		fdPreamble + "\n" + primalCK.Source + "\n" + vjpCK.Source + fmt.Sprintf(`
 
 typedef struct {
     double ad;

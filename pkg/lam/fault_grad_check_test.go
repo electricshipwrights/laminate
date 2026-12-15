@@ -781,3 +781,245 @@ kernel nearLimitScratchAndFaultMat: f32[15750] big other: f32[1000] small -> f32
 		t.Fatalf("D.4 CompileKernel(TargetMetal, 31500 + 1000 + 1000 > 32768 fallback) failed: %v", err)
 	}
 }
+
+func TestPR5VerificationReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+
+	// 1. Metal scratch budget & live Apple Silicon GPU stack usage for `scanFault`, `branchFault`,
+	//    non-monotone `scanFaultReset`, and a 9000-element runtime constant `scan:into:`.
+	const srcScanBranch = `
+module MetalScanBranchFault
+
+BigConstScan := (9000 iota) scan: 0.0 into: [ :acc :i | acc + (1.0 / ((i + 1) f32)) ].
+
+kernel scanFault: f32[N] xs -> f32[N] [
+    xs scan: 0.0 into: [ :acc :x | acc + (1.0 / x) ]
+]
+
+kernel scanFaultAt: f32[4] xs idx: i32 q -> f32 [
+    (xs scan: 0.0 into: [ :acc :x | acc + (1.0 / x) ]) at: q
+]
+
+kernel scanFaultReset: f32[N] xs -> f32[N] [
+    xs scan: 0.0 into: [ :acc :x | (x < 0.0) select: 0.0 else: (acc + (1.0 / x)) ]
+]
+
+kernel branchFault: f32[N] xs flag: i32 q -> f32[N] [
+    (q > 0)
+        ifTrue: [ xs collect: [ :x | 1.0 / x ] ]
+        ifFalse: [ xs ]
+]
+
+kernel useBigConstScan: f32[4] xs -> f32[4] [
+    xs collect: [ :x | x + (BigConstScan at: 8999) ]
+]
+`
+	cSB, err := ast.ParseCorpus(srcScanBranch)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSB): %v", err)
+	}
+	km := cSB.KernelMap()
+
+	// Causal per-index fault propagation on monotone 5-scalar `sff` scan (`0.0` at index 3: q=2 clean, q=3 FAULT_DIV_ZERO):
+	probsCausal := []LamProblem{{
+		ID: "scanFaultAt:idx:",
+		Tests: []LamTestCase{
+			{In: []any{[]any{1.0, 2.0, 4.0, 0.0}, 2.0}, Out: 1.75},
+			{In: []any{[]any{1.0, 2.0, 4.0, 0.0}, 3.0}, Fault: "FAULT_DIV_ZERO"},
+		},
+	}}
+	if _, err := VerifyLamCorpus(cSB, probsCausal, false, "vm"); err != nil {
+		t.Fatalf("scanFaultAt causal VM failed: %v", err)
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpus(cSB, probsCausal, false, "both"); err != nil {
+			t.Fatalf("scanFaultAt causal both failed: %v", err)
+		}
+		if _, err := VerifyLamCorpus(cSB, probsCausal, false, "c-emu"); err != nil {
+			t.Fatalf("scanFaultAt causal c-emu failed: %v", err)
+		}
+	}
+	if HasMetalDevice() {
+		if _, err := VerifyLamCorpus(cSB, probsCausal, false, "all"); err != nil {
+			t.Fatalf("scanFaultAt causal all (live Metal) failed: %v", err)
+		}
+	}
+
+	// `scanFault` at N=9000, 12000, 16000 allocates 0 `scanoutf` buffers and runs cleanly on live Apple Metal GPU:
+	for _, n := range []int{9000, 12000, 16000} {
+		shN := ArrayShape(n, ScalarShape(KindFloat))
+		mkScan, err := CompileKernel(cSB, km["scanFault:"], []Shape{shN}, shN, TargetMetal)
+		if err != nil {
+			t.Fatalf("CompileKernel(scanFault, N=%d, TargetMetal) failed: %v", n, err)
+		}
+		if strings.Contains(mkScan.Source, "scanoutf") {
+			t.Fatalf("expected monotone scanFault at N=%d to emit 0 scanoutf buffers", n)
+		}
+		mkReset, err := CompileKernel(cSB, km["scanFaultReset:"], []Shape{shN}, shN, TargetMetal)
+		if err != nil {
+			t.Fatalf("CompileKernel(scanFaultReset, N=%d, TargetMetal) failed: %v", n, err)
+		}
+		_ = mkReset
+		if HasMetalDevice() {
+			ones := make([]Value, n)
+			for i := 0; i < n; i++ {
+				ones[i] = FloatVal(1.0)
+			}
+			inArr, _ := ArrayVal(ones)
+			got, err := EvalCompiledMetalKernel(cSB, km["scanFault:"], []Value{inArr}, shN)
+			if err != nil || math.Abs(got.Elems[n-1].AsF64()-float64(n)) > 1e-3 {
+				t.Fatalf("live Metal scanFault(N=%d) clean input failed: last=%v err=%v", n, got, err)
+			}
+			gotReset, err := EvalCompiledMetalKernel(cSB, km["scanFaultReset:"], []Value{inArr}, shN)
+			if err != nil || math.Abs(gotReset.Elems[n-1].AsF64()-float64(n)) > 1e-3 {
+				t.Fatalf("live Metal scanFaultReset(N=%d) clean input failed: last=%v err=%v", n, gotReset, err)
+			}
+			withZero := append([]Value(nil), ones...)
+			withZero[n-1] = FloatVal(0.0)
+			inZero, _ := ArrayVal(withZero)
+			_, zErr := EvalCompiledMetalKernel(cSB, km["scanFault:"], []Value{inZero}, shN)
+			if fm, ok := ExtractRuntimeFault(zErr); !ok || fm != FaultDivZero {
+				t.Fatalf("live Metal scanFault(N=%d) zero input expected FAULT_DIV_ZERO, got %v", n, zErr)
+			}
+		}
+	}
+
+	// `branchFault` streams lazily on Metal at N=9000, 12000, 16000, 18000, 31500 with 0 `phiarr`/`phiarrf` words:
+	for _, n := range []int{9000, 12000, 16000, 18000, 31500} {
+		shN := ArrayShape(n, ScalarShape(KindFloat))
+		mkBr, err := CompileKernel(cSB, km["branchFault:flag:"], []Shape{shN, ScalarShape(KindInt)}, shN, TargetMetal)
+		if err != nil {
+			t.Fatalf("CompileKernel(branchFault, N=%d, TargetMetal) failed: %v", n, err)
+		}
+		if strings.Contains(mkBr.Source, "phiarr") {
+			t.Fatalf("expected branchFault at N=%d to emit 0 phiarr/phiarrf buffers", n)
+		}
+		if HasMetalDevice() {
+			elems := make([]Value, n)
+			for i := 0; i < n; i++ {
+				elems[i] = FloatVal(2.0)
+			}
+			elems[n/2] = FloatVal(0.0)
+			inArr, _ := ArrayVal(elems)
+			// Untaken faulting arm (`q = 0`) succeeds with fault_bits == 0:
+			if _, err := EvalCompiledMetalKernel(cSB, km["branchFault:flag:"], []Value{inArr, IntVal(0)}, shN); err != nil {
+				t.Fatalf("live Metal branchFault(N=%d, q=0) failed: %v", n, err)
+			}
+			// Taken faulting arm (`q = 1`) reports FAULT_DIV_ZERO:
+			_, tErr := EvalCompiledMetalKernel(cSB, km["branchFault:flag:"], []Value{inArr, IntVal(1)}, shN)
+			if fm, ok := ExtractRuntimeFault(tErr); !ok || fm != FaultDivZero {
+				t.Fatalf("live Metal branchFault(N=%d, q=1) expected FAULT_DIV_ZERO, got %v", n, tErr)
+			}
+		}
+	}
+
+	// 9000-element runtime constant `scan:into:` (`BigConstScan`) emits 0 `cst_scanoutf` buffers and runs on live Metal:
+	sh4 := ArrayShape(4, ScalarShape(KindFloat))
+	mkConst, err := CompileKernel(cSB, km["useBigConstScan:"], []Shape{sh4}, sh4, TargetMetal)
+	if err != nil {
+		t.Fatalf("CompileKernel(useBigConstScan, TargetMetal) failed: %v", err)
+	}
+	if strings.Contains(mkConst.Source, "cst_scanoutf") {
+		t.Fatalf("expected 9000-element runtime constant scan to emit 0 cst_scanoutf buffers")
+	}
+	if HasMetalDevice() {
+		in4, _ := ArrayVal([]Value{FloatVal(1.0), FloatVal(2.0), FloatVal(3.0), FloatVal(4.0)})
+		if _, err := EvalCompiledMetalKernel(cSB, km["useBigConstScan:"], []Value{in4}, sh4); err != nil {
+			t.Fatalf("live Metal useBigConstScan(9000) failed: %v", err)
+		}
+	}
+
+	// 2. `f32` `sqrt` fed `-1.00000001e-6` (which rounds to `-1e-6f` in IEEE binary32) clamps cleanly to `0.0` across VM, C, c-emu, and Metal.
+	const srcSqrt32 = `
+module Sqrt32Threshold
+kernel sq32: f32 x -> f32 [ x sqrt ]
+kernel sq64: f64 x -> f64 [ x sqrt ]
+`
+	cSq, err := ast.ParseCorpus(srcSqrt32)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSq): %v", err)
+	}
+	probsSq := []LamProblem{
+		{
+			ID: "sq32:",
+			Tests: []LamTestCase{
+				{In: []any{-1.00000001e-6}, Out: 0.0, GradSkip: true, GradSkipReason: "non-smooth clamp boundary"},
+				{In: []any{-1.1e-6}, Fault: "FAULT_DOMAIN"},
+			},
+		},
+		{
+			ID: "sq64:",
+			Tests: []LamTestCase{
+				{In: []any{-1e-6}, Out: 0.0, GradSkip: true, GradSkipReason: "non-smooth clamp boundary"},
+				{In: []any{-1.01e-6}, Fault: "FAULT_DOMAIN"},
+			},
+		},
+	}
+	if _, err := VerifyLamCorpus(cSq, probsSq, true, "vm"); err != nil {
+		t.Fatalf("f32/f64 sqrt threshold VM failed: %v", err)
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpus(cSq, probsSq, true, "both"); err != nil {
+			t.Fatalf("f32/f64 sqrt threshold both failed: %v", err)
+		}
+		if _, err := VerifyLamCorpus(cSq, probsSq, true, "c-emu"); err != nil {
+			t.Fatalf("f32/f64 sqrt threshold c-emu failed: %v", err)
+		}
+	}
+	if HasMetalDevice() {
+		if _, err := VerifyLamCorpus(cSq, probsSq, true, "all"); err != nil {
+			t.Fatalf("f32/f64 sqrt threshold all (live Metal) failed: %v", err)
+		}
+	}
+
+	// 3. `shift3d:by:` with `dims` bound to a local tuple `{ 2. 2. 2 }` mismatching array length `4` yields `FAULT_OOB`
+	//    across VM, C, c-emu, and Metal (and is suppressed in an untaken `ifTrue:ifFalse:` arm) instead of failing compilation.
+	const srcLocalShiftDims = `
+module LocalShiftDims
+kernel badLocalShift: f32[4] xs -> f32[4] [
+    | d |
+    d := { 2. 2. 2 }.
+    xs shift3d: d by: { 1. 0. 0 }
+]
+kernel guardedLocalShift: f32[4] xs flag: i32 q -> f32[4] [
+    | d |
+    d := { 2. 2. 2 }.
+    (q > 0)
+        ifTrue: [ xs shift3d: d by: { 1. 0. 0 } ]
+        ifFalse: [ xs ]
+]
+`
+	cLS, err := ast.ParseCorpus(srcLocalShiftDims)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cLS): %v", err)
+	}
+	probsLS := []LamProblem{
+		{
+			ID:    "badLocalShift:",
+			Tests: []LamTestCase{{In: []any{[]any{1.0, 2.0, 3.0, 4.0}}, Fault: "FAULT_OOB"}},
+		},
+		{
+			ID: "guardedLocalShift:flag:",
+			Tests: []LamTestCase{
+				{In: []any{[]any{1.0, 2.0, 3.0, 4.0}, 0.0}, Out: []any{1.0, 2.0, 3.0, 4.0}},
+				{In: []any{[]any{1.0, 2.0, 3.0, 4.0}, 1.0}, Fault: "FAULT_OOB"},
+			},
+		},
+	}
+	if _, err := VerifyLamCorpus(cLS, probsLS, true, "vm"); err != nil {
+		t.Fatalf("local shift3d dims FAULT_OOB VM failed: %v", err)
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpus(cLS, probsLS, true, "both"); err != nil {
+			t.Fatalf("local shift3d dims FAULT_OOB both failed: %v", err)
+		}
+		if _, err := VerifyLamCorpus(cLS, probsLS, true, "c-emu"); err != nil {
+			t.Fatalf("local shift3d dims FAULT_OOB c-emu failed: %v", err)
+		}
+	}
+	if HasMetalDevice() {
+		if _, err := VerifyLamCorpus(cLS, probsLS, true, "all"); err != nil {
+			t.Fatalf("local shift3d dims FAULT_OOB all (live Metal) failed: %v", err)
+		}
+	}
+}

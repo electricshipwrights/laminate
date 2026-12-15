@@ -1251,25 +1251,25 @@ kernel dyn4Sqrt: f32 x idx: i32 q -> f32[4] [
 		if _, err := VerifyLamCorpus(cDyn, probsDynSafe, true, "all"); err != nil {
 			t.Fatalf("dyn4/dyn40/dyn4Sqrt safe arm all (live Metal) failed: %v", err)
 		}
-		// Taken faulting arm on Metal: `1.0 / 0.0` -> `+Inf`, `-4.0 sqrt` -> `0.0`.
-		mtl4, err := EvalCompiledMetalKernel(cDyn, cDyn.KernelMap()["dyn4:idx:"], []Value{FloatVal64(10.0), IntVal(1)}, ArrayShape(4, ScalarShape(KindFloat)))
-		if err != nil || len(mtl4.Elems) != 4 || !math.IsInf(mtl4.Elems[0].AsF64(), 1) {
-			t.Fatalf("expected Metal dyn4 taken arm -> [+Inf x 4], got val=%v err=%v", mtl4, err)
+		// Taken faulting arm on Metal sets FAULT_DIV_ZERO / FAULT_DOMAIN under the unified fault_bits ABI.
+		_, err4 := EvalCompiledMetalKernel(cDyn, cDyn.KernelMap()["dyn4:idx:"], []Value{FloatVal64(10.0), IntVal(1)}, ArrayShape(4, ScalarShape(KindFloat)))
+		if fm, ok := ExtractRuntimeFault(err4); !ok || fm&FaultDivZero == 0 {
+			t.Fatalf("expected Metal dyn4 taken arm -> FAULT_DIV_ZERO, got err=%v", err4)
 		}
-		mtlSq, err := EvalCompiledMetalKernel(cDyn, cDyn.KernelMap()["dyn4Sqrt:idx:"], []Value{FloatVal64(10.0), IntVal(1)}, ArrayShape(4, ScalarShape(KindFloat)))
-		if err != nil || len(mtlSq.Elems) != 4 || mtlSq.Elems[0].AsF64() != 0.0 {
-			t.Fatalf("expected Metal dyn4Sqrt taken arm -> [0.0 x 4], got val=%v err=%v", mtlSq, err)
+		_, errSq := EvalCompiledMetalKernel(cDyn, cDyn.KernelMap()["dyn4Sqrt:idx:"], []Value{FloatVal64(10.0), IntVal(1)}, ArrayShape(4, ScalarShape(KindFloat)))
+		if fm, ok := ExtractRuntimeFault(errSq); !ok || fm != FaultDomain {
+			t.Fatalf("expected Metal dyn4Sqrt taken arm -> FAULT_DOMAIN, got err=%v", errSq)
 		}
 	}
 	for _, sel := range []string{"dyn4:idx:", "dyn40:idx:", "dyn4Sqrt:idx:"} {
 		kd := cDyn.KernelMap()[sel]
 		if _, err := NewVM(cDyn).EvalKernel(kd, []Value{FloatVal64(10.0), IntVal(1)}); err == nil {
-			t.Fatalf("expected VM trap on taken faulting arm of %s", sel)
+			t.Fatalf("expected VM fault on taken faulting arm of %s", sel)
 		}
 	}
 
 	// 2. Constant-index out-of-bounds `at:` in a runtime arm feeding another op (`(G at: 9) + x` and `((G at: 9) negated) + x`):
-	//    VM reports exact `index 9 out of bounds [0, 4)`, C/c-emu trap, and Metal clamps `G[9]` -> `G[3] = 2.0` (`2.0 + 7.0 = 9.0` and `-2.0 + 7.0 = 5.0`).
+	//    preserves the hoisted `G` table read and surrounding ops in the residual AST and raises unified `FAULT_OOB` when taken.
 	cOOB, err := ast.ParseCorpus(`
 module LazyOOBOp
 
@@ -1287,45 +1287,44 @@ kernel fNeg: f32 x idx: i32 q -> f32 [
 		t.Fatalf("ParseCorpus(cOOB): %v", err)
 	}
 	probsOOBSafe := []LamProblem{
-		{ID: "f:idx:", Tests: []LamTestCase{{In: []any{7.0, 1.0}, Out: 7.0}}},
-		{ID: "fNeg:idx:", Tests: []LamTestCase{{In: []any{7.0, 1.0}, Out: 7.0}}},
+		{ID: "f:idx:", Tests: []LamTestCase{
+			{In: []any{7.0, 1.0}, Out: 7.0},
+			{In: []any{7.0, 3.0}, Fault: "FAULT_OOB"},
+		}},
+		{ID: "fNeg:idx:", Tests: []LamTestCase{
+			{In: []any{7.0, 1.0}, Out: 7.0},
+			{In: []any{7.0, 3.0}, Fault: "FAULT_OOB"},
+		}},
 	}
 	if _, err := VerifyLamCorpus(cOOB, probsOOBSafe, true, "vm"); err != nil {
-		t.Fatalf("LazyOOBOp untaken arm VM failed: %v", err)
+		t.Fatalf("LazyOOBOp VM failed: %v", err)
 	}
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpus(cOOB, probsOOBSafe, true, "both"); err != nil {
-			t.Fatalf("LazyOOBOp untaken arm both failed: %v", err)
+			t.Fatalf("LazyOOBOp both failed: %v", err)
 		}
 		if _, err := VerifyLamCorpus(cOOB, probsOOBSafe, true, "c-emu"); err != nil {
-			t.Fatalf("LazyOOBOp untaken arm c-emu failed: %v", err)
+			t.Fatalf("LazyOOBOp c-emu failed: %v", err)
+		}
+	}
+	if HasMetalDevice() {
+		if _, err := VerifyLamCorpus(cOOB, probsOOBSafe, true, "all"); err != nil {
+			t.Fatalf("LazyOOBOp all (live Metal) failed: %v", err)
 		}
 	}
 	for _, tc := range []struct {
-		sel     string
-		wantMtl float64
+		sel        string
+		wantSubstr string
 	}{
-		{"f:idx:", 9.0},
-		{"fNeg:idx:", 5.0},
+		{"f:idx:", "lam_clamp_at(9, 4)"},
+		{"fNeg:idx:", "lam_clamp_at(9, 4)"},
 	} {
-		kd := cOOB.KernelMap()[tc.sel]
-		_, vmErr := NewVM(cOOB).EvalKernel(kd, []Value{FloatVal64(7.0), IntVal(3)})
-		if vmErr == nil || !strings.Contains(vmErr.Error(), "index 9 out of bounds [0, 4)") {
-			t.Fatalf("%s expected VM error 'index 9 out of bounds [0, 4)', got: %v", tc.sel, vmErr)
+		mk, err := CompileKernel(cOOB, cOOB.KernelMap()[tc.sel], []Shape{ScalarShape(KindFloat), ScalarShape(KindInt)}, ScalarShape(KindFloat), TargetMetal)
+		if err != nil {
+			t.Fatalf("CompileKernel(%s, TargetMetal): %v", tc.sel, err)
 		}
-		if HasCCompiler() {
-			if _, cErr := EvalCompiledCKernel(cOOB, kd, []Value{FloatVal64(7.0), IntVal(3)}, ScalarShape(KindFloat)); cErr == nil {
-				t.Fatalf("%s expected TargetC trap on taken OOB arm", tc.sel)
-			}
-			if _, ceErr := EvalCompiledCEmuKernel(cOOB, kd, []Value{FloatVal64(7.0), IntVal(3)}, ScalarShape(KindFloat)); ceErr == nil {
-				t.Fatalf("%s expected TargetCEmu trap on taken OOB arm", tc.sel)
-			}
-		}
-		if HasMetalDevice() {
-			gotMtl, mErr := EvalCompiledMetalKernel(cOOB, kd, []Value{FloatVal64(7.0), IntVal(3)}, ScalarShape(KindFloat))
-			if mErr != nil || math.Abs(gotMtl.AsF64()-tc.wantMtl) > 1e-6 {
-				t.Fatalf("%s expected live Metal clamped result %g, got val=%v err=%v", tc.sel, tc.wantMtl, gotMtl, mErr)
-			}
+		if !strings.Contains(mk.Source, tc.wantSubstr) {
+			t.Fatalf("%s expected residual clamped G[9] read (%q) in Metal MSL, got:\n%s", tc.sel, tc.wantSubstr, mk.Source)
 		}
 	}
 }

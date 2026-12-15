@@ -384,7 +384,7 @@ const (
 	maxCStackScratchWords        = 8192
 	maxMetalMatArrayWords        = 2048
 	maxMetalOptionalScratchWords = 6144  // caps optional CSE pull-array materialization so mandatory buffers (e.g. `scan:into:`) keep budget
-	maxMetalTotalScratchWords    = 16000 // 62.5 KB (stays within Apple Silicon Metal's 64 KB per-thread stack limit)
+	maxMetalTotalScratchWords    = 16000 // 62.5 KB (fits within Apple M1/Silicon Metal's 64 KB per-thread stack limit while rejecting >= 16384)
 	maxCompiledSSATemps          = 65536
 )
 
@@ -417,6 +417,7 @@ type compiler struct {
 	pureIdxCSE        map[string][]scopedSymVal
 	nextPolyID        int
 	polyScopes        []map[polySpecKey]SymVal
+	faultOrInputs     map[string][]string
 }
 
 func newCompiler(c *ast.Corpus, target Target) *compiler {
@@ -435,8 +436,9 @@ func newCompiler(c *ast.Corpus, target Target) *compiler {
 		nextScopeID:  1,
 		scopeStack:   []int{0},
 		activeScopes: map[int]bool{0: true},
-		pureIdxCSE:   map[string][]scopedSymVal{},
-		polyScopes:   []map[polySpecKey]SymVal{{}},
+		pureIdxCSE:    map[string][]scopedSymVal{},
+		polyScopes:    []map[polySpecKey]SymVal{{}},
+		faultOrInputs: map[string][]string{},
 	}
 }
 
@@ -569,12 +571,17 @@ type compilerCheckpoint struct {
 	constCacheSnap    map[string]SymVal
 	fileConstDeclsLen int
 	nextTableID       int
+	faultOrInputsSnap map[string][]string
 }
 
 func (c *compiler) checkpoint() compilerCheckpoint {
 	ccSnap := make(map[string]SymVal, len(c.constCache))
 	for k, v := range c.constCache {
 		ccSnap[k] = v
+	}
+	foSnap := make(map[string][]string, len(c.faultOrInputs))
+	for k, v := range c.faultOrInputs {
+		foSnap[k] = v
 	}
 	heapLens := make([]int, len(c.heapScopes))
 	for i, hs := range c.heapScopes {
@@ -603,6 +610,7 @@ func (c *compiler) checkpoint() compilerCheckpoint {
 		constCacheSnap:    ccSnap,
 		fileConstDeclsLen: len(c.fileConstDecls),
 		nextTableID:       c.nextTableID,
+		faultOrInputsSnap: foSnap,
 	}
 }
 
@@ -636,34 +644,45 @@ func (c *compiler) restore(cp compilerCheckpoint) {
 		ccSnap[k] = v
 	}
 	c.constCache = ccSnap
+	foSnap := make(map[string][]string, len(cp.faultOrInputsSnap))
+	for k, v := range cp.faultOrInputsSnap {
+		foSnap[k] = v
+	}
+	c.faultOrInputs = foSnap
 	c.fileConstDecls = c.fileConstDecls[:cp.fileConstDeclsLen]
 	c.nextTableID = cp.nextTableID
 }
 
-func (c *compiler) allocLocalScratch(prefix string, elemCType string, totalWords int, caller string) (string, error) {
-	if totalWords <= 0 {
-		totalWords = 1
+func (c *compiler) allocLocalScratch(prefix string, elemCType string, totalElems int, caller string) (string, error) {
+	if totalElems <= 0 {
+		totalElems = 1
 	}
 	if c.target == TargetMetal {
-		if totalWords > maxMetalTotalScratchWords {
+		budgetWords := totalElems
+		if elemCType == "uchar" {
+			budgetWords = (totalElems + 3) / 4
+		} else if elemCType == "df64" {
+			budgetWords = totalElems * 2
+		}
+		if budgetWords > maxMetalTotalScratchWords {
 			return "", fmt.Errorf("%s: local buffer of %d words exceeds Metal per-thread memory limit (%d words)",
-				caller, totalWords, maxMetalTotalScratchWords)
+				caller, budgetWords, maxMetalTotalScratchWords)
 		}
-		if c.metalScratchWords+totalWords > maxMetalTotalScratchWords {
+		if c.metalScratchWords+budgetWords > maxMetalTotalScratchWords {
 			return "", fmt.Errorf("%s: local buffer of %d words pushes total scratch (%d words) past Metal per-thread memory limit (%d words)",
-				caller, totalWords, c.metalScratchWords+totalWords, maxMetalTotalScratchWords)
+				caller, budgetWords, c.metalScratchWords+budgetWords, maxMetalTotalScratchWords)
 		}
-		c.metalScratchWords += totalWords
+		c.metalScratchWords += budgetWords
 		buf := c.fresh(prefix)
-		c.emit("%s %s[%d];", elemCType, buf, totalWords)
+		c.emit("%s %s[%d];", elemCType, buf, totalElems)
 		return buf, nil
 	}
 	buf := c.fresh(prefix)
-	if totalWords <= maxCStackScratchWords {
-		c.emit("%s %s[%d];", elemCType, buf, totalWords)
+	if totalElems <= maxCStackScratchWords {
+		c.emit("%s %s[%d];", elemCType, buf, totalElems)
 		return buf, nil
 	}
-	c.emit("%s* %s = (%s*)calloc(%d, sizeof(%s));", elemCType, buf, elemCType, totalWords, elemCType)
+	c.emit("%s* %s = (%s*)calloc(%d, sizeof(%s));", elemCType, buf, elemCType, totalElems, elemCType)
 	c.emit("if (!%s) lam_trap(\"%s: out of memory\");", buf, caller)
 	if len(c.heapScopes) == 0 {
 		c.heapScopes = [][]string{nil}
@@ -738,6 +757,23 @@ func (c *compiler) faultUintType() string {
 	return "uint32_t"
 }
 
+func (c *compiler) faultScratchElemType() string {
+	if c.target == TargetMetal {
+		return "uchar"
+	}
+	return "uint32_t"
+}
+
+func (c *compiler) metalFaultWords(slots int) int {
+	if slots <= 0 {
+		return 0
+	}
+	if c.target == TargetMetal {
+		return (slots + 3) / 4
+	}
+	return slots
+}
+
 func (c *compiler) letFault(expr string) string {
 	if expr == "" || expr == "0u" {
 		return ""
@@ -767,7 +803,29 @@ func (c *compiler) orFaultExprs(exprs ...string) string {
 	for i, u := range uniq {
 		parts[i] = "(" + u + ")"
 	}
-	return c.letFault(strings.Join(parts, " | "))
+	v := c.letFault(strings.Join(parts, " | "))
+	if v != "" {
+		if c.faultOrInputs == nil {
+			c.faultOrInputs = map[string][]string{}
+		}
+		c.faultOrInputs[v] = uniq
+	}
+	return v
+}
+
+func (c *compiler) faultAlwaysIncludes(outFault, targetVar string) bool {
+	if targetVar == "" || outFault == "" {
+		return false
+	}
+	if outFault == targetVar {
+		return true
+	}
+	for _, ch := range c.faultOrInputs[outFault] {
+		if c.faultAlwaysIncludes(ch, targetVar) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *compiler) muxFaultExpr(condExpr, tFault, fFault string) string {
@@ -1039,7 +1097,7 @@ func (c *compiler) makePolyUnary(op string, a SymVal) SymVal {
 		case "exp":
 			res = libmExp(av)
 		case "sqrt":
-			if av < -1e-6 {
+			if av < -1e-6 || float32(av) < float32(-1e-6) {
 				canFold = false
 			} else if av < 0.0 {
 				res = 0.0
@@ -1306,7 +1364,12 @@ func (c *compiler) emitConcreteFloatUnary(fk Kind, op string, a SymVal) SymVal {
 	case "sqrt":
 		as = c.ensureScalarBound(as)
 		if c.target == TargetC {
-			df := c.letFault(fmt.Sprintf("((%s) < -1e-6 ? LAM_FAULT_DOMAIN : 0u)", as.Expr))
+			var df string
+			if fk == KindFloat {
+				df = c.letFault(fmt.Sprintf("(((float)(%s)) < -1e-6f ? LAM_FAULT_DOMAIN : 0u)", as.Expr))
+			} else {
+				df = c.letFault(fmt.Sprintf("((%s) < -1e-6 ? LAM_FAULT_DOMAIN : 0u)", as.Expr))
+			}
 			out := c.letScalar(fk, fmt.Sprintf("lam_sqrt64_safe(%s)", as.Expr))
 			out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
 			return out
@@ -1790,12 +1853,18 @@ func (c *compiler) readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase strin
 	if faultBuf == "" {
 		return c.readFromBuf(bufExpr, baseExpr, s)
 	}
+	readFaultSlot := func() string {
+		if c.target == TargetMetal {
+			return c.letFault(fmt.Sprintf("((uint)(%s[%s]))", faultBuf, faultBase))
+		}
+		return c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+	}
 	switch s.Kind {
 	case KindZeroCot:
 		return SymVal{Kind: KindZeroCot, Shape: s}
 	case KindFloat, KindFloatLit:
 		out := c.letScalar(KindFloat, fmt.Sprintf("%s[%s]", bufExpr, baseExpr))
-		out.FaultExpr = c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+		out.FaultExpr = readFaultSlot()
 		return out
 	case KindFloat64:
 		var out SymVal
@@ -1805,19 +1874,29 @@ func (c *compiler) readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase strin
 			c.usesDF64 = true
 			out = c.letScalar(KindFloat64, fmt.Sprintf("df64_make(%s[%s], %s[(%s) + 1])", bufExpr, baseExpr, bufExpr, baseExpr))
 		}
-		out.FaultExpr = c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+		out.FaultExpr = readFaultSlot()
 		return out
 	case KindInt:
-		out := c.letScalar(KindInt, fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr))
-		out.FaultExpr = c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+		var out SymVal
+		if c.target == TargetC {
+			out = c.letScalar(KindInt, fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr))
+		} else if c.target == TargetMetal {
+			out = c.letScalar(KindInt, fmt.Sprintf("((thread const int*)%s)[%s]", bufExpr, baseExpr))
+		} else {
+			out = c.letScalar(KindInt, fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr))
+		}
+		out.FaultExpr = readFaultSlot()
 		return out
 	case KindBool:
-		zeroLit := "0.0f"
+		var out SymVal
 		if c.target == TargetC {
-			zeroLit = "0.0"
+			out = c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != 0.0)", bufExpr, baseExpr))
+		} else if c.target == TargetMetal {
+			out = c.letScalar(KindBool, fmt.Sprintf("(((thread const uint*)%s)[%s] != 0u)", bufExpr, baseExpr))
+		} else {
+			out = c.letScalar(KindBool, fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr))
 		}
-		out := c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != %s)", bufExpr, baseExpr, zeroLit))
-		out.FaultExpr = c.letFault(fmt.Sprintf("%s[%s]", faultBuf, faultBase))
+		out.FaultExpr = readFaultSlot()
 		return out
 	case KindPair:
 		l := c.readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase, *s.Left)
@@ -1886,7 +1965,11 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 			if fe == "" {
 				fe = "0u"
 			}
-			c.emit("%s[%s] = %s;", faultBuf, faultBase, fe)
+			if c.target == TargetMetal {
+				c.emit("%s[%s] = (uchar)(%s);", faultBuf, faultBase, fe)
+			} else {
+				c.emit("%s[%s] = %s;", faultBuf, faultBase, fe)
+			}
 		}
 	}
 	switch v.Kind {
@@ -1909,13 +1992,21 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 		}
 		writeFaultSlot(v.FaultExpr)
 	case KindInt:
-		c.emit("%s[%s] = (%s)(%s);", bufExpr, baseExpr, c.bufElemType(), v.Expr)
+		if c.target == TargetC {
+			c.emit("%s[%s] = (double)(%s);", bufExpr, baseExpr, v.Expr)
+		} else if c.target == TargetMetal {
+			c.emit("((thread int*)%s)[%s] = (%s);", bufExpr, baseExpr, v.Expr)
+		} else {
+			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
+		}
 		writeFaultSlot(v.FaultExpr)
 	case KindBool:
 		if c.target == TargetC {
 			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
+		} else if c.target == TargetMetal {
+			c.emit("((thread uint*)%s)[%s] = (%s) ? 1u : 0u;", bufExpr, baseExpr, v.Expr)
 		} else {
-			c.emit("%s[%s] = (%s) ? 1.0f : 0.0f;", bufExpr, baseExpr, v.Expr)
+			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
 		}
 		writeFaultSlot(v.FaultExpr)
 	case KindPair:
@@ -2008,10 +2099,11 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 		return v, nil
 	}
 	totalWords := n * stride
-	faultWords := 0
+	faultElems := 0
 	if fStride > 0 {
-		faultWords = n * fStride
+		faultElems = n * fStride
 	}
+	faultWords := c.metalFaultWords(faultElems)
 	outerFault := c.orFaultExprs(v.FaultExpr, v.Arr.ArrFault)
 	needFault := outerFault != ""
 	if c.target == TargetMetal {
@@ -2033,7 +2125,7 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 		}
 		var fBuf string
 		if useFaultBuf && fStride > 0 {
-			fBuf, err = c.allocLocalScratch("arrf", c.faultUintType(), faultWords, "materializeArray")
+			fBuf, err = c.allocLocalScratch("arrf", c.faultScratchElemType(), faultElems, "materializeArray")
 			if err != nil {
 				return "", "", false, err
 			}
@@ -3477,9 +3569,11 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			var dimFault string
 			if errX == nil && errY == nil && errZ == nil {
 				if nxC <= 0 || nyC <= 0 || nzC <= 0 || nxC > src.Len || nyC > src.Len/nxC || nxC*nyC*nzC != src.Len {
-					return true, SymVal{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nxC, nyC, nzC, src.Len)
+					dimFault = "LAM_FAULT_OOB"
+					nxSafe, nySafe, nzSafe = strconv.Itoa(src.Len), "1", "1"
+				} else {
+					nxSafe, nySafe, nzSafe = nxE, nyE, nzE
 				}
-				nxSafe, nySafe, nzSafe = nxE, nyE, nzE
 			} else {
 				nxV := c.letScalar(KindInt, nxE)
 				nyV := c.letScalar(KindInt, nyE)
@@ -4071,7 +4165,7 @@ func (c *compiler) mergeEvaluatedBranch(
 			var fBuf string
 			if (afT || afF) && fStride > 0 {
 				c.restore(snap)
-				fBuf, err = c.allocLocalScratch("phiarrf", c.faultUintType(), tv.Arr.Len*fStride, "ifTrue:ifFalse:")
+				fBuf, err = c.allocLocalScratch("phiarrf", c.faultScratchElemType(), tv.Arr.Len*fStride, "ifTrue:ifFalse:")
 				if err != nil {
 					return SymVal{}, err
 				}
@@ -4234,7 +4328,7 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 			}
 			var accFBuf string
 			if useFault && fStride > 0 {
-				accFBuf, err = c.allocLocalScratch("accbuff", c.faultUintType(), fStride, "inject:into:")
+				accFBuf, err = c.allocLocalScratch("accbuff", c.faultScratchElemType(), fStride, "inject:into:")
 				if err != nil {
 					return SymVal{}, false, err
 				}
@@ -4282,7 +4376,7 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 			}
 			var nextFBuf string
 			if useFault && fStride > 0 {
-				nextFBuf, err = c.allocLocalScratch("accnextf", c.faultUintType(), fStride, "inject:into:")
+				nextFBuf, err = c.allocLocalScratch("accnextf", c.faultScratchElemType(), fStride, "inject:into:")
 				if err != nil {
 					c.popAndEmitHeapScope()
 					c.indent--
@@ -4477,20 +4571,21 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 	snap := c.checkpoint()
 	viaBuf := shapeHasArray(accShape)
 
-	emitScan := func(useFault bool) (string, string, bool, error) {
+	emitScan := func(useFault bool, useMonotoneIdx bool) (string, string, [][5]string, bool, bool, error) {
 		outBuf, err := c.allocLocalScratch("scanout", c.bufElemType(), n*stride, "scan:into:")
 		if err != nil {
-			return "", "", false, err
+			return "", "", nil, false, false, err
 		}
 		var outFBuf string
-		if useFault && fStride > 0 {
-			outFBuf, err = c.allocLocalScratch("scanoutf", c.faultUintType(), n*fStride, "scan:into:")
+		if useFault && !useMonotoneIdx && fStride > 0 {
+			outFBuf, err = c.allocLocalScratch("scanoutf", c.faultScratchElemType(), n*fStride, "scan:into:")
 			if err != nil {
-				return "", "", false, err
+				return "", "", nil, false, false, err
 			}
 		}
 		var accBuf, accFBuf string
 		var accVars, accFaultVars []string
+		var sffVars [][5]string
 		var accKinds []Kind
 		var accSym SymVal
 		sawFault := false
@@ -4498,17 +4593,17 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 		if viaBuf {
 			accBuf, err = c.allocLocalScratch("scanacc", c.bufElemType(), stride, "scan:into:")
 			if err != nil {
-				return "", "", false, err
+				return "", "", nil, false, false, err
 			}
 			if useFault && fStride > 0 {
-				accFBuf, err = c.allocLocalScratch("scanaccf", c.faultUintType(), fStride, "scan:into:")
+				accFBuf, err = c.allocLocalScratch("scanaccf", c.faultScratchElemType(), fStride, "scan:into:")
 				if err != nil {
-					return "", "", false, err
+					return "", "", nil, false, false, err
 				}
 			}
 			afInit, err := c.writeToLocalBuf(accBuf, accFBuf, "0", "0", acc)
 			if err != nil {
-				return "", "", false, err
+				return "", "", nil, false, false, err
 			}
 			if afInit {
 				sawFault = true
@@ -4519,6 +4614,9 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 			accVars = make([]string, len(initLeaves))
 			if useFault {
 				accFaultVars = make([]string, len(initLeaves))
+				if useMonotoneIdx {
+					sffVars = make([][5]string, len(initLeaves))
+				}
 			}
 			accKinds = make([]Kind, len(initLeaves))
 			for i, lf := range initLeaves {
@@ -4534,6 +4632,13 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 					}
 					c.emit("%s %s = %s;", c.faultUintType(), fv, initF)
 					accFaultVars[i] = fv
+					if useMonotoneIdx {
+						for b := 0; b < 5; b++ {
+							sv := c.fresh("sff")
+							c.emit("int %s = (((%s) & %du) != 0u) ? -1 : 2147483647;", sv, fv, uint(1)<<b)
+							sffVars[i][b] = sv
+						}
+					}
 				}
 			}
 			idx0 := 0
@@ -4543,6 +4648,7 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 		loopIdx := c.fresh("si")
 		c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, n, loopIdx)
 		c.indent++
+		c.pushLexicalScope()
 		c.pushHeapScope()
 		if viaBuf {
 			accSym = c.readFromLocalBuf(accBuf, accFBuf, "0", "0", accShape)
@@ -4550,35 +4656,40 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 		el, err := arrV.Arr.ElemAt(c, loopIdx)
 		if err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
-			return "", "", false, err
+			return "", "", nil, false, false, err
 		}
 		el = c.attachFaultToSym(el, arrFault)
 		nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "scan:into:")
 		if err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
-			return "", "", false, err
+			return "", "", nil, false, false, err
 		}
 		u, ok := UnifyShapes(accShape, nextVal.Shape)
 		if !ok || !u.Equal(accShape) {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
-			return "", "", false, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
+			return "", "", nil, false, false, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
 				accShape.String(), nextVal.Shape.String())
 		}
 		nextVal, err = c.coerceSymToShape(nextVal, accShape)
 		if err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
-			return "", "", false, err
+			return "", "", nil, false, false, err
 		}
 		if viaBuf {
 			afStep, err := c.writeToLocalBuf(outBuf, outFBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), fmt.Sprintf("(%s * %d)", loopIdx, maxInt(1, fStride)), nextVal)
 			if err != nil {
 				c.popAndEmitHeapScope()
+				c.popLexicalScope()
 				c.indent--
-				return "", "", false, err
+				return "", "", nil, false, false, err
 			}
 			if afStep {
 				sawFault = true
@@ -4597,6 +4708,16 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 			for _, nl := range nextLeaves {
 				if nl.FaultExpr != "" && nl.FaultExpr != "0u" {
 					sawFault = true
+				}
+			}
+			if useFault && useMonotoneIdx {
+				for i, nl := range nextLeaves {
+					if !c.faultAlwaysIncludes(nl.FaultExpr, accFaultVars[i]) {
+						c.popAndEmitHeapScope()
+						c.popLexicalScope()
+						c.indent--
+						return "", "", nil, sawFault, false, nil
+					}
 				}
 			}
 			nextTemps := make([]string, len(accVars))
@@ -4622,30 +4743,145 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 				c.emit("%s = %s;", av, nextTemps[i])
 				if useFault {
 					c.emit("%s = %s;", accFaultVars[i], nextFaultTemps[i])
+					if useMonotoneIdx {
+						for b := 0; b < 5; b++ {
+							c.emit("if (((%s) & %du) != 0u && %s < %s) { %s = %s; }",
+								accFaultVars[i], uint(1)<<b, loopIdx, sffVars[i][b], sffVars[i][b], loopIdx)
+						}
+					}
 				}
 			}
 			if _, err := c.writeToLocalBuf(outBuf, outFBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), fmt.Sprintf("(%s * %d)", loopIdx, maxInt(1, fStride)), accSym); err != nil {
 				c.popAndEmitHeapScope()
+				c.popLexicalScope()
 				c.indent--
-				return "", "", false, err
+				return "", "", nil, false, false, err
 			}
 		}
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		c.emit("}")
-		return outBuf, outFBuf, sawFault, nil
+		return outBuf, outFBuf, sffVars, sawFault, true, nil
+	}
+
+	buildLazyRegisterScan := func() SymVal {
+		srcArr := arrV.Arr
+		lazyScan := newComputedSymArray(n, accShape, func(cc *compiler, idxExpr string) (SymVal, error) {
+			var initLeaves []SymVal
+			flattenScalars(acc, &initLeaves)
+			aVars := make([]string, len(initLeaves))
+			fVars := make([]string, len(initLeaves))
+			aKinds := make([]Kind, len(initLeaves))
+			for i, lf := range initLeaves {
+				av := cc.fresh("sacc")
+				cc.emit("%s %s = %s;", cc.cType(lf.Kind), av, lf.Expr)
+				aVars[i] = av
+				aKinds[i] = lf.Kind
+				fv := cc.fresh("saccf")
+				initF := lf.FaultExpr
+				if initF == "" {
+					initF = "0u"
+				}
+				cc.emit("%s %s = %s;", cc.faultUintType(), fv, initF)
+				fVars[i] = fv
+			}
+			idx0 := 0
+			aSym := unflattenScalarsWithFaults(accShape, aVars, fVars, aKinds, &idx0)
+			tgt := cc.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxExpr, n))
+			si := cc.fresh("si")
+			cc.emit("for (int %s = 0; %s <= %s; %s++) {", si, si, tgt.Expr, si)
+			cc.indent++
+			cc.pushLexicalScope()
+			cc.pushHeapScope()
+			el, err := srcArr.ElemAt(cc, si)
+			if err != nil {
+				cc.popAndEmitHeapScope()
+				cc.popLexicalScope()
+				cc.indent--
+				return SymVal{}, err
+			}
+			el = cc.attachFaultToSym(el, arrFault)
+			nv, err := cc.execBlock(op, []SymVal{aSym, el}, "scan:into:")
+			if err != nil {
+				cc.popAndEmitHeapScope()
+				cc.popLexicalScope()
+				cc.indent--
+				return SymVal{}, err
+			}
+			nv, err = cc.coerceSymToShape(nv, accShape)
+			if err != nil {
+				cc.popAndEmitHeapScope()
+				cc.popLexicalScope()
+				cc.indent--
+				return SymVal{}, err
+			}
+			var nLeaves []SymVal
+			flattenScalars(nv, &nLeaves)
+			nTemps := make([]string, len(aVars))
+			nfTemps := make([]string, len(aVars))
+			for i := range aVars {
+				tmp := cc.fresh("snext")
+				cc.emit("const %s %s = %s;", cc.cType(aKinds[i]), tmp, nLeaves[i].Expr)
+				nTemps[i] = tmp
+				ftmp := cc.fresh("snextf")
+				nf := nLeaves[i].FaultExpr
+				if nf == "" {
+					nf = "0u"
+				}
+				cc.emit("const %s %s = %s;", cc.faultUintType(), ftmp, nf)
+				nfTemps[i] = ftmp
+			}
+			for i, av := range aVars {
+				cc.emit("%s = %s;", av, nTemps[i])
+				cc.emit("%s = %s;", fVars[i], nfTemps[i])
+			}
+			cc.popAndEmitHeapScope()
+			cc.popLexicalScope()
+			cc.indent--
+			cc.emit("}")
+			return cc.attachFaultToSym(aSym, arrFault), nil
+		})
+		lazyScan.ArrFault = arrFault
+		return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), FaultExpr: arrFault, Arr: lazyScan}
 	}
 
 	initHasFault := arrFault != "" || symHasAnyFault(acc)
-	outBuf, outFBuf, sawFault, err := emitScan(initHasFault)
+	if c.target == TargetMetal && !viaBuf && !c.inConst && n*stride <= maxMetalTotalScratchWords &&
+		c.metalScratchWords > 0 && c.metalScratchWords+n*stride > maxMetalTotalScratchWords {
+		return buildLazyRegisterScan(), nil
+	}
+	tryMonotone := !viaBuf && fStride > 0
+	outBuf, outFBuf, sffVars, sawFault, monoOK, err := emitScan(initHasFault, initHasFault && tryMonotone)
 	if err != nil {
 		return SymVal{}, err
 	}
-	if !initHasFault && sawFault && fStride > 0 {
+	if initHasFault && !monoOK {
 		c.restore(snap)
-		outBuf, outFBuf, _, err = emitScan(true)
+		if c.target == TargetMetal && !viaBuf && !c.inConst && n*stride <= maxMetalTotalScratchWords &&
+			c.metalScratchWords+n*stride+c.metalFaultWords(n*fStride) > maxMetalTotalScratchWords {
+			return buildLazyRegisterScan(), nil
+		}
+		outBuf, outFBuf, sffVars, _, _, err = emitScan(true, false)
 		if err != nil {
 			return SymVal{}, err
+		}
+	} else if !initHasFault && sawFault && fStride > 0 {
+		c.restore(snap)
+		outBuf, outFBuf, sffVars, _, monoOK, err = emitScan(true, tryMonotone)
+		if err != nil {
+			return SymVal{}, err
+		}
+		if !monoOK {
+			c.restore(snap)
+			if c.target == TargetMetal && !viaBuf && !c.inConst && n*stride <= maxMetalTotalScratchWords &&
+				c.metalScratchWords+n*stride+c.metalFaultWords(n*fStride) > maxMetalTotalScratchWords {
+				return buildLazyRegisterScan(), nil
+			}
+			outBuf, outFBuf, sffVars, _, _, err = emitScan(true, false)
+			if err != nil {
+				return SymVal{}, err
+			}
 		}
 	}
 
@@ -4655,11 +4891,56 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 		ArrFault:  arrFault,
 		ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 			off := fmt.Sprintf("((%s) * %d)", idxExpr, stride)
+			if len(sffVars) > 0 {
+				val := cc.readFromBuf(outBuf, off, accShape)
+				idxV := cc.letPureIndex(idxExpr)
+				leafFaults := make([]string, len(sffVars))
+				for i := range sffVars {
+					expr := fmt.Sprintf(
+						"(((%s >= %s) ? 1u : 0u) | ((%s >= %s) ? 2u : 0u) | ((%s >= %s) ? 4u : 0u) | ((%s >= %s) ? 8u : 0u) | ((%s >= %s) ? 16u : 0u))",
+						idxV.Expr, sffVars[i][0],
+						idxV.Expr, sffVars[i][1],
+						idxV.Expr, sffVars[i][2],
+						idxV.Expr, sffVars[i][3],
+						idxV.Expr, sffVars[i][4],
+					)
+					leafFaults[i] = cc.orFaultExprs(arrFault, cc.letFault(expr))
+				}
+				fIdx := 0
+				return attachLeafFaultsInOrder(val, leafFaults, &fIdx), nil
+			}
 			fOff := fmt.Sprintf("((%s) * %d)", idxExpr, maxInt(1, fStride))
-			return cc.readFromLocalBuf(outBuf, outFBuf, off, fOff, accShape), nil
+			return cc.attachFaultToSym(cc.readFromLocalBuf(outBuf, outFBuf, off, fOff, accShape), arrFault), nil
 		},
 	}
 	return SymVal{Kind: KindArray, Shape: ArrayShape(n, accShape), FaultExpr: arrFault, Arr: scanArr}, nil
+}
+
+func attachLeafFaultsInOrder(v SymVal, leafFaults []string, idx *int) SymVal {
+	switch v.Kind {
+	case KindZeroCot:
+		return v
+	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool:
+		if *idx < len(leafFaults) {
+			v.FaultExpr = leafFaults[*idx]
+			*idx++
+		}
+		return v
+	case KindPair:
+		l := attachLeafFaultsInOrder(*v.Left, leafFaults, idx)
+		r := attachLeafFaultsInOrder(*v.Right, leafFaults, idx)
+		v.Left = &l
+		v.Right = &r
+		return v
+	case KindShape:
+		fields := make([]SymVal, len(v.Fields))
+		for i, fv := range v.Fields {
+			fields[i] = attachLeafFaultsInOrder(fv, leafFaults, idx)
+		}
+		v.Fields = fields
+		return v
+	}
+	return v
 }
 
 func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string, v SymVal, faults *[]string) error {
@@ -4690,12 +4971,20 @@ func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string,
 			*faults = append(*faults, nf)
 		}
 	case KindInt:
-		c.emit("%s[%s] = (%s)(%s);", bufExpr, baseExpr, c.bufElemType(), v.Expr)
+		if c.target == TargetC {
+			c.emit("%s[%s] = (double)(%s);", bufExpr, baseExpr, v.Expr)
+		} else if c.target == TargetMetal {
+			c.emit("((device int*)%s)[%s] = (%s);", bufExpr, baseExpr, v.Expr)
+		} else {
+			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
+		}
 	case KindBool:
 		if c.target == TargetC {
 			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
+		} else if c.target == TargetMetal {
+			c.emit("((device uint*)%s)[%s] = (%s) ? 1u : 0u;", bufExpr, baseExpr, v.Expr)
 		} else {
-			c.emit("%s[%s] = (%s) ? 1.0f : 0.0f;", bufExpr, baseExpr, v.Expr)
+			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
 		}
 	case KindPair:
 		if err := c.writeToOutBufAndCollectFault(bufExpr, baseExpr, *v.Left, faults); err != nil {

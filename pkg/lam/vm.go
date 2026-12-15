@@ -1321,7 +1321,11 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			xf := recv.AsF64()
 			fMask := recv.Fault
 			if xf < 0 {
-				if xf < -1e-6 {
+				isDomainFault := xf < -1e-6
+				if fk == KindFloat {
+					isDomainFault = float32(xf) < float32(-1e-6)
+				}
+				if isDomainFault {
 					fMask |= FaultDomain
 				}
 				xf = 0
@@ -1602,10 +1606,6 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			n := len(recv.Elems)
 			if nx <= 0 || ny <= 0 || nz <= 0 || nx > n || ny > n/nx || nx*ny*nz != n {
-				if len(argASTs) >= 1 && argASTs[0].Kind == ast.ExprTuple && len(argASTs[0].Tuple) == 3 &&
-					argASTs[0].Tuple[0].Kind == ast.ExprInt && argASTs[0].Tuple[1].Kind == ast.ExprInt && argASTs[0].Tuple[2].Kind == ast.ExprInt {
-					return true, Value{}, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d", nx, ny, nz, n)
-				}
 				fmDims |= FaultOOB
 				nx, ny, nz = n, 1, 1
 			}
