@@ -649,6 +649,8 @@ type Corpus struct {
 	Methods   []MethodDecl
 	Kernels   []KernelDecl
 	AliasMap  map[string]string // root file's qualifier -> canonical `<ModuleName>`
+	// Grads are the root file's `grad '...'` directives: what `lam grad` writes into its `.grad.lam` sidecar.
+	Grads []GradDirective
 }
 
 func (c *Corpus) Clone() *Corpus {
@@ -661,6 +663,7 @@ func (c *Corpus) Clone() *Corpus {
 		Methods:  make([]MethodDecl, len(c.Methods)),
 		Kernels:  make([]KernelDecl, len(c.Kernels)),
 		AliasMap: make(map[string]string, len(c.AliasMap)),
+		Grads:    append([]GradDirective(nil), c.Grads...),
 	}
 	for k, v := range c.AliasMap {
 		out.AliasMap[k] = v

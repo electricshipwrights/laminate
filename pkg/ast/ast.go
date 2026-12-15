@@ -55,7 +55,7 @@ func LoadCorpusFileWithRoots(path string, extraRoots ...string) (*Corpus, error)
 	if err != nil {
 		return nil, err
 	}
-	return loadCorpusWithDir(string(data), filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots, "", "")
+	return loadCorpusWithDir(string(data), filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots, "", "", nil)
 }
 
 // LoadCorpusFileForGrad loads `path` for `lam grad -word <targetSpec> [-name <customName>]`, stripping any
@@ -70,7 +70,7 @@ func LoadCorpusFileForGrad(path, targetSpec, customName string) (*Corpus, error)
 	if err != nil {
 		return nil, err
 	}
-	return loadCorpusWithDir(string(data), filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), []string{targetSpec}, targetSpec, customName)
+	return loadCorpusWithDir(string(data), filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), []string{targetSpec}, targetSpec, customName, nil)
 }
 
 // ParseRawDeclsForWrite parses a single `.lam` or `.lay` file into raw top-level declarations (preserving exact
@@ -96,6 +96,7 @@ func ParseRawDeclsForWrite(path string) (*Corpus, error) {
 		Consts:  rf.Consts,
 		Methods: rf.Methods,
 		Kernels: rf.Kernels,
+		Grads:   rf.Grads,
 	}, nil
 }
 
@@ -108,7 +109,7 @@ func ParseCorpusWithDir(src string, baseDir string, extraRoots ...string) (*Corp
 	if resolved, err := filepath.EvalSymlinks(absDir); err == nil {
 		absDir = resolved
 	}
-	return loadCorpusWithDir(src, filepath.Clean(absDir), "", false, extraRoots, "", "")
+	return loadCorpusWithDir(src, filepath.Clean(absDir), "", false, extraRoots, "", "", nil)
 }
 
 // ParseCorpusWithPath parses in-memory `src` as if loaded from `filePath` (deriving default `<ModuleName>`,
@@ -118,7 +119,7 @@ func ParseCorpusWithPath(src string, filePath string, extraRoots ...string) (*Co
 	if err != nil {
 		return nil, err
 	}
-	return loadCorpusWithDir(src, filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots, "", "")
+	return loadCorpusWithDir(src, filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots, "", "", nil)
 }
 
 func buildSingleFileCorpus(rf *rawFile) (*Corpus, error) {
@@ -131,6 +132,7 @@ func buildSingleFileCorpus(rf *rawFile) (*Corpus, error) {
 		Methods:  rf.Methods,
 		Kernels:  rf.Kernels,
 		AliasMap: map[string]string{rf.Module: rf.Module},
+		Grads:    rf.Grads,
 	}
 	if err := checkLocalUniqueness(rf, "<memory>"); err != nil {
 		return nil, err
@@ -150,6 +152,8 @@ type loadedUnit struct {
 	aliasMap   map[string]string // local qualifier -> canonical `<ModuleName>`
 	pairedWith string            // canonical path of paired `.lam` half when `foo.lay` imports sibling `foo.lam`
 	deps       []string          // topological transitive canonical paths
+	src        string            // source text (imported units only)
+	sidecar    *sidecarState     // gradient sidecar merged into raw, if any
 }
 
 func checkLocalUniqueness(rf *rawFile, label string) error {
@@ -311,7 +315,10 @@ func gradTargetQualifier(targetSpec string) string {
 	return targetSpec[:dot]
 }
 
-func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoots []string, gradStripTarget, gradStripCustom string) (*Corpus, error) {
+func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoots []string, gradStripTarget, gradStripCustom string, opt *loadOpts) (*Corpus, error) {
+	if opt == nil {
+		opt = &loadOpts{}
+	}
 	defaultMod := "Main"
 	if selfCanon != "" {
 		defaultMod = PascalCaseStem(selfCanon)
@@ -343,7 +350,20 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 	if gradStripTarget != "" {
 		stripGradOwnedDeclsFromRaw(rootRaw, gradStripTarget, gradStripCustom, !gradQualIsAlias && rootRaw.Module == gradQual)
 	}
+	if opt.pendingSels != nil || opt.pendingNames != nil {
+		opt.pruned = pruneRawPending(rootRaw, opt.pendingSels, opt.pendingNames)
+	}
+	rootSidecar, err := attachSidecar(rootRaw, selfCanon, opt.rootSidecar)
+	if err != nil {
+		return nil, err
+	}
 	if len(rootRaw.Imports) == 0 {
+		opt.rootHash = gradSourceHash(src, nil)
+		if !opt.allowStaleRoot {
+			if err := rootSidecar.check(opt.rootHash); err != nil {
+				return nil, err
+			}
+		}
 		return buildSingleFileCorpus(rootRaw)
 	}
 
@@ -392,12 +412,19 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 			qualHere := gradAliasCanon[canon] || (!gradQualIsAlias && rf.Module == gradQual)
 			stripGradOwnedDeclsFromRaw(rf, gradStripTarget, gradStripCustom, qualHere)
 		}
+		sidecar, err := attachSidecar(rf, canon, nil)
+		if err != nil {
+			visiting[canon] = false
+			return nil, err
+		}
 		if err := checkLocalUniqueness(rf, modPath); err != nil {
 			visiting[canon] = false
 			return nil, err
 		}
 
 		u := &loadedUnit{
+			src:      string(data),
+			sidecar:  sidecar,
 			canon:    canon,
 			display:  canon,
 			dir:      filepath.Dir(canon),
@@ -501,6 +528,27 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 		}
 	}
 	units[rootKey] = rootUnit
+
+	// Every gradient sidecar must have been generated from the sources as they are now.
+	depSrcs := func(u *loadedUnit) []string {
+		var out []string
+		for _, d := range u.deps {
+			out = append(out, units[d].src)
+		}
+		return out
+	}
+	for _, k := range loadOrder {
+		u := units[k]
+		if err := u.sidecar.check(gradSourceHash(u.src, depSrcs(u))); err != nil {
+			return nil, err
+		}
+	}
+	opt.rootHash = gradSourceHash(src, depSrcs(rootUnit))
+	if !opt.allowStaleRoot {
+		if err := rootSidecar.check(opt.rootHash); err != nil {
+			return nil, err
+		}
+	}
 	allKeys := append(append([]string(nil), loadOrder...), rootKey)
 
 	// 1. Check `<ModuleName>` collisions across the transitive closure (allowing only paired sibling `.lay`+`.lam` halves).
@@ -630,6 +678,7 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 		Methods:  allMethods,
 		Kernels:  append([]KernelDecl(nil), rootRaw.Kernels...),
 		AliasMap: rootUnit.aliasMap,
+		Grads:    rootRaw.Grads,
 	}
 	shapeMap := full.ShapeMap()
 	constMap := full.ConstMap()
@@ -685,7 +734,7 @@ func loadCorpusWithDir(src, baseDir, selfCanon string, selfIsLay bool, extraRoot
 
 	// 4. Tree-shake unreachable imported shapes, constants, and methods (retaining root declarations + extraRoots;
 	//    for `lam grad`, retain all imported shapes so `-in` type annotations can reference shapes used only via slot readers).
-	treeShakeImported(full, extraRoots, gradStripTarget != "")
+	treeShakeImported(full, extraRoots, gradStripTarget != "" || opt.rootSidecar != nil)
 	return full, nil
 }
 

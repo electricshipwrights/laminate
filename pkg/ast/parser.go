@@ -50,6 +50,7 @@ type rawFile struct {
 	Consts     []ConstDecl
 	Methods    []MethodDecl
 	Kernels    []KernelDecl
+	Grads      []GradDirective
 }
 
 func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error) {
@@ -117,6 +118,16 @@ func parseRawFile(src string, defaultModule string, isLay bool) (*rawFile, error
 				p.next()
 			}
 			rf.Imports = append(rf.Imports, ImportDecl{Path: impPath, Alias: alias})
+			continue
+		}
+
+		// 1b. `grad 'target' (in 'types')? (as 'name')? (active 'mask')? split? keepPrimal? '.'`
+		if t.Kind == TokLowerIdent && t.Text == "grad" && p.peek(1).Kind == TokString {
+			gd, err := p.parseGradDirective()
+			if err != nil {
+				return nil, err
+			}
+			rf.Grads = append(rf.Grads, gd)
 			continue
 		}
 
@@ -1172,4 +1183,59 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 		}, nil
 	}
 	return Expr{}, p.errAt(t, "expected expression, got %q", t.Text)
+}
+
+// parseGradDirective parses `grad 'target' (in 'types')? (as 'name')? (active 'mask')? split? keepPrimal? '.'`.
+// The closing '.' is required: without it `split` could not be told from a unary module method that follows.
+func (p *parser) parseGradDirective() (GradDirective, error) {
+	start := p.next() // 'grad'
+	tgt := p.next()
+	gd := GradDirective{Target: strings.TrimSpace(tgt.Text), Line: start.Line}
+	if gd.Target == "" {
+		return gd, p.errAt(tgt, "grad directive target cannot be empty")
+	}
+	str := func(opt string) (string, error) {
+		p.next()
+		st := p.cur()
+		if st.Kind != TokString {
+			return "", p.errAt(st, "expected a single-quoted string after '%s' in grad directive, got %q", opt, st.Text)
+		}
+		p.next()
+		return strings.TrimSpace(st.Text), nil
+	}
+	seen := map[string]bool{}
+	for {
+		t := p.cur()
+		if t.Kind == TokDot {
+			p.next()
+			return gd, nil
+		}
+		if t.Kind != TokLowerIdent {
+			return gd, p.errAt(t, "grad directive for %q must end with '.' (options: in '...', as '...', active '...', split, keepPrimal)", gd.Target)
+		}
+		if seen[t.Text] {
+			return gd, p.errAt(t, "duplicate option %q in grad directive for %q", t.Text, gd.Target)
+		}
+		seen[t.Text] = true
+		var err error
+		switch t.Text {
+		case "in":
+			gd.In, err = str("in")
+		case "as":
+			gd.Name, err = str("as")
+		case "active":
+			gd.Active, err = str("active")
+		case "split":
+			gd.Split = true
+			p.next()
+		case "keepPrimal":
+			gd.KeepPrimal = true
+			p.next()
+		default:
+			return gd, p.errAt(t, "grad directive for %q must end with '.' before %q (options: in '...', as '...', active '...', split, keepPrimal)", gd.Target, t.Text)
+		}
+		if err != nil {
+			return gd, err
+		}
+	}
 }
