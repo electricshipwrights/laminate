@@ -431,27 +431,44 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				break
 			}
 
-			checkCompileOnly := func() string {
+			checkCompileOnly := func(allowExpectedCompileFault bool) string {
+				checkErr := func(bLabel string, cErr error) string {
+					if cErr == nil {
+						return ""
+					}
+					if allowExpectedCompileFault {
+						if fm, ok := ExtractRuntimeFault(cErr); ok && fm == wantFault {
+							return ""
+						}
+					}
+					return fmt.Sprintf("test #%d: %s compiler rejected shape: %v", tIdx+1, bLabel, cErr)
+				}
 				if !runC {
 					if _, cErr := CompileKernel(c, kd, inShapes, outShape, TargetC); cErr != nil {
-						return fmt.Sprintf("test #%d: C compiler rejected shape: %v", tIdx+1, cErr)
+						if msg := checkErr("C", cErr); msg != "" {
+							return msg
+						}
 					}
 				}
 				if !runCEmu {
 					if _, ceErr := CompileKernel(c, kd, inShapes, outShape, TargetCEmu); ceErr != nil {
-						return fmt.Sprintf("test #%d: c-emu compiler rejected shape: %v", tIdx+1, ceErr)
+						if msg := checkErr("c-emu", ceErr); msg != "" {
+							return msg
+						}
 					}
 				}
 				if !runMetal {
 					if _, mErr := CompileKernel(c, kd, inShapes, outShape, TargetMetal); mErr != nil {
-						return fmt.Sprintf("test #%d: Metal compiler rejected shape: %v", tIdx+1, mErr)
+						if msg := checkErr("Metal", mErr); msg != "" {
+							return msg
+						}
 					}
 				}
 				return ""
 			}
 
 			if expectFault {
-				if compMsg := checkCompileOnly(); compMsg != "" {
+				if compMsg := checkCompileOnly(true); compMsg != "" {
 					res.Error = compMsg
 					if firstErr == nil {
 						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
@@ -547,7 +564,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				}
 			}
 
-			if compMsg := checkCompileOnly(); compMsg != "" {
+			if compMsg := checkCompileOnly(false); compMsg != "" {
 				res.Error = compMsg
 				if firstErr == nil {
 					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)

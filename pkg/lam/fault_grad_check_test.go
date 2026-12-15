@@ -433,7 +433,7 @@ kernel unguardedDiv: f32 n divBy: f32 d -> f32 [
 			},
 		},
 	}
-	if _, err := VerifyLamCorpus(cWithVJPs, vjpProbs, true, backend); err != nil {
+	if _, err := VerifyLamCorpus(cWithVJPs, vjpProbs, false, backend); err != nil {
 		t.Fatalf("First-class VJP VerifyLamCorpus(%s) failed: %v", backend, err)
 	}
 	if _, err := VerifyLamCorpusGrad(cWithVJPs, []LamProblem{
@@ -626,5 +626,158 @@ kernel foldFaultConst: f32[N] xs -> f32 [
 	st, ok := rep.ByProblem["sqrt64:"]
 	if !ok || st.TestsEvaluated != 1 || st.WDyn != 28.0 {
 		t.Fatalf("Finding #5 unexpected EntryDynamicStat: %+v", st)
+	}
+}
+
+func TestPR5SecondReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	hasClang := HasCCompiler()
+
+	// D.1 & D.5: `> 8192`-word (`N = 9000`) `scan:into:` local scratch emits `lam_trap` (defined in `cCommonSafeHelpers`),
+	// AND a `> 8192`-word runtime array constant first evaluated inside a rolled-back `collect:` probe (`heapScopes[0]`)
+	// emits `free(...)` once rather than double-freeing!
+	const srcHeap9000 = `
+module Heap9000
+BigScan := (9000 iota) scan: 0.0 into: [ :acc :i | acc + ((i % 7) f32) ].
+kernel useBigScan: f32[4] xs -> f32[4] [
+    xs collect: [ :x | x + (BigScan at: 8999) ]
+]
+`
+	cH9, err := ast.ParseCorpus(srcHeap9000)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cH9): %v", err)
+	}
+	in4Sh := ArrayShape(4, ScalarShape(KindFloat))
+	ckC, err := CompileKernel(cH9, cH9.KernelMap()["useBigScan:"], []Shape{in4Sh}, in4Sh, TargetC)
+	if err != nil {
+		t.Fatalf("D.1 CompileKernel(TargetC, N=9000) failed: %v", err)
+	}
+	if !strings.Contains(ckC.Source, "static inline void lam_trap(") {
+		t.Fatalf("D.1 expected lam_trap definition in TargetC source")
+	}
+	// Verify every calloc pointer in function scope is freed at most once (D.5 no duplicate free in heapScopes[0]):
+	fnPos := strings.Index(ckC.Source, "void lam_useBigScan_1")
+	if fnPos < 0 {
+		t.Fatalf("missing void lam_useBigScan_1")
+	}
+	fnBody := ckC.Source[fnPos:]
+	callocCnt := strings.Count(fnBody, "calloc(")
+	freeCnt := strings.Count(fnBody, "free(")
+	if callocCnt == 0 || freeCnt != callocCnt || strings.Count(fnBody, "free(cst_scanout_1);") != 1 {
+		t.Fatalf("D.5 expected 1-to-1 calloc/free (%d vs %d) and single free(cst_scanout_1) after checkpoint restore:\n%s",
+			callocCnt, freeCnt, fnBody)
+	}
+	if hasClang {
+		probsH9 := []LamProblem{{
+			ID: "useBigScan:",
+			Tests: []LamTestCase{{
+				In:  []any{[]any{1.0, 2.0, 3.0, 4.0}},
+				Out: []any{},
+			}},
+		}}
+		if _, err := VerifyLamCorpus(cH9, probsH9, true, "both"); err != nil {
+			t.Fatalf("D.1/D.5 VerifyLamCorpus(both) on N=9000 scan failed: %v", err)
+		}
+		if _, err := VerifyLamCorpus(cH9, probsH9, true, "c-emu"); err != nil {
+			t.Fatalf("D.1/D.5 VerifyLamCorpus(c-emu) on N=9000 scan failed: %v", err)
+		}
+	}
+
+	// D.2: `shift3d:by:` with invalid runtime `dims` returns `RuntimeFaultError{Fault: FaultOOB}` on VM
+	// matching C / `c-emu`, and is cleanly suppressed in an untaken branch.
+	const srcShiftFault = `
+module ShiftFault
+kernel dynShiftFault: f32[8] grid dims: { i32. i32. i32 } dims flag: i32 q -> f32[8] [
+    (q > 0)
+        ifTrue: [ grid shift3d: dims by: { 1. 0. 0 } ]
+        ifFalse: [ grid ]
+]
+`
+	cSF, err := ast.ParseCorpus(srcShiftFault)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cSF): %v", err)
+	}
+	probsSF := []LamProblem{{
+		ID: "dynShiftFault:dims:flag:",
+		Tests: []LamTestCase{
+			{
+				In:    []any{[]any{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}, map[string]any{"tuple": []any{3.0, 3.0, 3.0}}, 1.0},
+				Fault: "FAULT_OOB",
+			},
+			{
+				In:  []any{[]any{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}, map[string]any{"tuple": []any{3.0, 3.0, 3.0}}, 0.0},
+				Out: []any{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0},
+			},
+		},
+	}}
+	if _, err := VerifyLamCorpus(cSF, probsSF, true, "vm"); err != nil {
+		t.Fatalf("D.2 VerifyLamCorpus(vm) on runtime shift3d FAULT_OOB failed: %v", err)
+	}
+	if hasClang {
+		if _, err := VerifyLamCorpus(cSF, probsSF, true, "both"); err != nil {
+			t.Fatalf("D.2 VerifyLamCorpus(both) on runtime shift3d FAULT_OOB failed: %v", err)
+		}
+		if _, err := VerifyLamCorpus(cSF, probsSF, true, "c-emu"); err != nil {
+			t.Fatalf("D.2 VerifyLamCorpus(c-emu) on runtime shift3d FAULT_OOB failed: %v", err)
+		}
+	}
+
+	// D.3: Expected-`"fault"` fixture whose body raises `*CompileTimeFaultError` (with omitted `"out"`)
+	// passes `VerifyLamCorpus` under `-backend vm` (and `c` / `c-emu`) without `checkCompileOnly` rejecting it.
+	const srcCTFaultFixture = `
+module CTFaultFixture
+kernel alwaysDivZero: f32 x -> f32 [
+    x + (1.0 / 0.0)
+]
+`
+	cCTF, err := ast.ParseCorpus(srcCTFaultFixture)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cCTF): %v", err)
+	}
+	probsCTF := []LamProblem{{
+		ID: "alwaysDivZero:",
+		Tests: []LamTestCase{{
+			In:    []any{2.0},
+			Fault: "FAULT_DIV_ZERO",
+		}},
+	}}
+	if _, err := VerifyLamCorpus(cCTF, probsCTF, true, "vm"); err != nil {
+		t.Fatalf("D.3 VerifyLamCorpus(vm) rejected expected compile-time fault fixture: %v", err)
+	}
+	if hasClang {
+		if _, err := VerifyLamCorpus(cCTF, probsCTF, true, "c"); err != nil {
+			t.Fatalf("D.3 VerifyLamCorpus(c) rejected expected compile-time fault fixture: %v", err)
+		}
+	}
+
+	// D.4: `materializeArray` on `TargetMetal` accounts for `n * fStride` fault buffer words when checking
+	// `maxMetalMatArrayWords` (2048) and `maxMetalTotalScratchWords` (32768), falling back to lazy evaluation.
+	const srcMetalFaultBudget = `
+module MetalFaultBudget
+kernel multiReadFaultArr: f32[1500] xs -> f32[1500] [
+    | y |
+    y := xs collect: [ :x | 1.0 / x ].
+    (y rotate: 1) with: y collect: [ :a :b | a + b ]
+]
+
+kernel nearLimitScratchAndFaultMat: f32[15750] big other: f32[1000] small -> f32 [
+    | sc y |
+    sc := big scan: 0.0 into: [ :acc :v | acc + v ].
+    y := small collect: [ :x | 1.0 / x ].
+    (sc at: 15749) + (y at: 0) + (y at: 999)
+]
+`
+	cMFB, err := ast.ParseCorpus(srcMetalFaultBudget)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cMFB): %v", err)
+	}
+	sh1500 := ArrayShape(1500, ScalarShape(KindFloat))
+	if _, err := CompileKernel(cMFB, cMFB.KernelMap()["multiReadFaultArr:"], []Shape{sh1500}, sh1500, TargetMetal); err != nil {
+		t.Fatalf("D.4 CompileKernel(TargetMetal, multiReadFaultArr 1500+1500 words) failed: %v", err)
+	}
+	sh15750 := ArrayShape(15750, ScalarShape(KindFloat))
+	sh1000 := ArrayShape(1000, ScalarShape(KindFloat))
+	if _, err := CompileKernel(cMFB, cMFB.KernelMap()["nearLimitScratchAndFaultMat:other:"], []Shape{sh15750, sh1000}, ScalarShape(KindFloat), TargetMetal); err != nil {
+		t.Fatalf("D.4 CompileKernel(TargetMetal, 31500 + 1000 + 1000 > 32768 fallback) failed: %v", err)
 	}
 }

@@ -1967,8 +1967,11 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 		idx := c.fresh("wi")
 		c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, v.Arr.Len, idx)
 		c.indent++
+		c.pushHeapScope()
 		el, err := v.Arr.ElemAt(c, idx)
 		if err != nil {
+			c.popHeapScope()
+			c.indent--
 			return false, err
 		}
 		el = c.attachFaultToSym(el, c.orFaultExprs(v.FaultExpr, v.Arr.ArrFault))
@@ -1979,11 +1982,14 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 		}
 		af, err := c.writeToLocalBuf(bufExpr, faultBuf, off, fOff, el)
 		if err != nil {
+			c.popHeapScope()
+			c.indent--
 			return false, err
 		}
 		if af {
 			anyFault = true
 		}
+		c.popAndEmitHeapScope()
 		c.indent--
 		c.emit("}")
 	}
@@ -2002,13 +2008,22 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 		return v, nil
 	}
 	totalWords := n * stride
+	faultWords := 0
+	if fStride > 0 {
+		faultWords = n * fStride
+	}
+	outerFault := c.orFaultExprs(v.FaultExpr, v.Arr.ArrFault)
+	needFault := outerFault != ""
 	if c.target == TargetMetal {
-		if totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalOptionalScratchWords {
+		initWords := totalWords
+		if needFault {
+			initWords += faultWords
+		}
+		if initWords > maxMetalMatArrayWords || c.metalScratchWords+initWords > maxMetalOptionalScratchWords {
 			return v, nil
 		}
 	}
 
-	outerFault := c.orFaultExprs(v.FaultExpr, v.Arr.ArrFault)
 	snap := c.checkpoint()
 
 	emitMat := func(useFaultBuf bool) (string, string, bool, error) {
@@ -2018,7 +2033,7 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 		}
 		var fBuf string
 		if useFaultBuf && fStride > 0 {
-			fBuf, err = c.allocLocalScratch("arrf", c.faultUintType(), n*fStride, "materializeArray")
+			fBuf, err = c.allocLocalScratch("arrf", c.faultUintType(), faultWords, "materializeArray")
 			if err != nil {
 				return "", "", false, err
 			}
@@ -2054,13 +2069,18 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 		return buf, fBuf, af, nil
 	}
 
-	needFault := outerFault != ""
 	buf, fBuf, sawFault, err := emitMat(needFault)
 	if err != nil {
 		return SymVal{}, err
 	}
 	if !needFault && sawFault && fStride > 0 {
 		c.restore(snap)
+		if c.target == TargetMetal {
+			withFaultWords := totalWords + faultWords
+			if withFaultWords > maxMetalMatArrayWords || c.metalScratchWords+withFaultWords > maxMetalOptionalScratchWords {
+				return v, nil
+			}
+		}
 		buf, fBuf, _, err = emitMat(true)
 		if err != nil {
 			return SymVal{}, err
@@ -4778,6 +4798,11 @@ const commonFaultMaskMacros = `
 const cCommonSafeHelpers = `
 #pragma STDC FP_CONTRACT OFF
 ` + commonFaultMaskMacros + `
+static inline void lam_trap(const char* msg) {
+    fprintf(stderr, "lam runtime error: %s\n", msg);
+    fflush(stderr);
+    _Exit(3);
+}
 static inline int euclid_div_safe(int a, int b) {
     if (__builtin_expect(b == 0, 0)) return 0;
     if (__builtin_expect(a == INT32_MIN && b == -1, 0)) return INT32_MIN;
