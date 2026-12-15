@@ -649,18 +649,26 @@ type Corpus struct {
 	Methods   []MethodDecl
 	Kernels   []KernelDecl
 	AliasMap  map[string]string // root file's qualifier -> canonical `<ModuleName>`
+
+	// Full unpruned declaration snapshots populated by LoadCorpusFileForGrad so collision checks see all sibling declarations.
+	AllRawShapes  []ShapeDecl
+	AllRawMethods []MethodDecl
+	AllRawKernels []KernelDecl
 }
 
 func (c *Corpus) Clone() *Corpus {
 	out := &Corpus{
-		Module:   c.Module,
-		IsLay:    c.IsLay,
-		Imports:  append([]ImportDecl(nil), c.Imports...),
-		Shapes:   make([]ShapeDecl, len(c.Shapes)),
-		Consts:   make([]ConstDecl, len(c.Consts)),
-		Methods:  make([]MethodDecl, len(c.Methods)),
-		Kernels:  make([]KernelDecl, len(c.Kernels)),
-		AliasMap: make(map[string]string, len(c.AliasMap)),
+		Module:        c.Module,
+		IsLay:         c.IsLay,
+		Imports:       append([]ImportDecl(nil), c.Imports...),
+		Shapes:        make([]ShapeDecl, len(c.Shapes)),
+		Consts:        make([]ConstDecl, len(c.Consts)),
+		Methods:       make([]MethodDecl, len(c.Methods)),
+		Kernels:       make([]KernelDecl, len(c.Kernels)),
+		AliasMap:      make(map[string]string, len(c.AliasMap)),
+		AllRawShapes:  make([]ShapeDecl, len(c.AllRawShapes)),
+		AllRawMethods: make([]MethodDecl, len(c.AllRawMethods)),
+		AllRawKernels: make([]KernelDecl, len(c.AllRawKernels)),
 	}
 	for k, v := range c.AliasMap {
 		out.AliasMap[k] = v
@@ -676,6 +684,15 @@ func (c *Corpus) Clone() *Corpus {
 	}
 	for i := range c.Kernels {
 		out.Kernels[i] = c.Kernels[i].Clone()
+	}
+	for i := range c.AllRawShapes {
+		out.AllRawShapes[i] = c.AllRawShapes[i].Clone()
+	}
+	for i := range c.AllRawMethods {
+		out.AllRawMethods[i] = c.AllRawMethods[i].Clone()
+	}
+	for i := range c.AllRawKernels {
+		out.AllRawKernels[i] = c.AllRawKernels[i].Clone()
 	}
 	return out
 }

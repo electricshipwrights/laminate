@@ -380,6 +380,69 @@ func buildNonFloatCotZeroExpr(g *astGen, s Shape, witness ast.Expr) ast.Expr {
 	return astZeroCot()
 }
 
+// coerceCotToSlotShape converts an expression of `CotShape(slotSh)` into an expression matching a nominal shape's
+// declared `slotSh` (replacing `ZeroCot` leaves inside mixed tuples/arrays with typed zeros like `0` or `false`,
+// since `.lam` shapes use `Cot(S) == S`).
+func coerceCotToSlotShape(g *astGen, expr ast.Expr, cotSh, slotSh Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
+	if cotSh.Equal(slotSh) {
+		return expr, nil
+	}
+	if !shapeHasFloat(slotSh) || cotSh.Kind == KindZeroCot {
+		return buildZeroExpr(g, slotSh, dimWitness)
+	}
+	switch slotSh.Kind {
+	case KindPair:
+		l, r := g.unpackPair(g.bind("csl", expr))
+		cl, err := coerceCotToSlotShape(g, l, *cotSh.Left, *slotSh.Left, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		cr, err := coerceCotToSlotShape(g, r, *cotSh.Right, *slotSh.Right, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		return astTuple2(cl, cr), nil
+	case KindArray:
+		pe := g.freshParam("cse")
+		sg := g.subGen()
+		ce, err := coerceCotToSlotShape(sg, astIdent(pe), *cotSh.Elem, *slotSh.Elem, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		return astKw(expr, []string{"collect:"}, []ast.Expr{
+			astBlock([]string{pe}, sg.finish(ce)),
+		}), nil
+	}
+	return expr, nil
+}
+
+// coerceSlotToCotShape converts an expression extracted from a nominal shape's declared `slotSh` into `CotShape(slotSh)`
+// (replacing non-float leaves inside mixed tuples/arrays with `ZeroCot`).
+func coerceSlotToCotShape(g *astGen, expr ast.Expr, slotSh, cotSh Shape) ast.Expr {
+	if slotSh.Equal(cotSh) {
+		return expr
+	}
+	if cotSh.Kind == KindZeroCot || !shapeHasFloat(slotSh) {
+		return astZeroCot()
+	}
+	switch slotSh.Kind {
+	case KindPair:
+		l, r := g.unpackPair(g.bind("scl", expr))
+		return astTuple2(
+			coerceSlotToCotShape(g, l, *slotSh.Left, *cotSh.Left),
+			coerceSlotToCotShape(g, r, *slotSh.Right, *cotSh.Right),
+		)
+	case KindArray:
+		pe := g.freshParam("sce")
+		sg := g.subGen()
+		ce := coerceSlotToCotShape(sg, astIdent(pe), *slotSh.Elem, *cotSh.Elem)
+		return astKw(expr, []string{"collect:"}, []ast.Expr{
+			astBlock([]string{pe}, sg.finish(ce)),
+		})
+	}
+	return expr
+}
+
 // buildAddCotExpr synthesizes leafwise cotangent addition `a + b` for cotangent shape `s`
 // (preserving typed zero values on non-float leaves of mixed shapes like `PegasusBracket` or `Cell`).
 func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
@@ -2431,8 +2494,10 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 			case opShapeMake:
 				for idx, fVar := range st.Args {
-					if act[fVar] && shapeHasFloat(fn.VarShapes[fVar]) {
-						addCot(fVar, astUnary(dv, st.DstShape.SlotNames[idx]))
+					fSh := fn.VarShapes[fVar]
+					if act[fVar] && shapeHasFloat(fSh) {
+						slotExpr := astUnary(dv, st.DstShape.SlotNames[idx])
+						addCot(fVar, coerceSlotToCotShape(g, slotExpr, st.DstShape.SlotShapes[idx], CotShape(fSh)))
 					}
 				}
 
@@ -2443,7 +2508,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					fields := make([]ast.Expr, len(sSh.SlotShapes))
 					for idx, sl := range sSh.SlotShapes {
 						if idx == st.SlotIdx {
-							fields[idx] = dv
+							coerced, err := coerceCotToSlotShape(g, dv, CotShape(sl), sl, dimWitness)
+							if err != nil {
+								return nil, err
+							}
+							fields[idx] = coerced
 						} else {
 							fz, err := buildZeroExpr(g, sl, dimWitness)
 							if err != nil {
@@ -4227,30 +4296,58 @@ func uniqueParamName(base string, existing []string) string {
 	}
 }
 
+func allCorpusShapesForCollision(c *ast.Corpus) []ast.ShapeDecl {
+	if len(c.AllRawShapes) > 0 {
+		return c.AllRawShapes
+	}
+	return c.Shapes
+}
+
+func allCorpusMethodsForCollision(c *ast.Corpus) []ast.MethodDecl {
+	if len(c.AllRawMethods) > 0 {
+		return c.AllRawMethods
+	}
+	return c.Methods
+}
+
+func allCorpusKernelsForCollision(c *ast.Corpus) []ast.KernelDecl {
+	if len(c.AllRawKernels) > 0 {
+		return c.AllRawKernels
+	}
+	return c.Kernels
+}
+
 // checkGradStemCollision rejects underscore stem collisions between two distinct methods in the same import closure
 // (e.g. `Foo_a >> b` vs `Foo >> a_b`, both producing `Foo_a_b_0Grad`), overridable via `-name`.
 func checkGradStemCollision(c *ast.Corpus, stem string, targetIdentity string, isKernel bool) error {
-	sm := c.ShapeMap()
-	if _, exists := sm[stem+"Grad"]; !exists {
+	exists := false
+	for _, s := range allCorpusShapesForCollision(c) {
+		if s.Name == stem+"Grad" {
+			exists = true
+			break
+		}
+	}
+	if !exists {
 		return nil
 	}
+	methods := allCorpusMethodsForCollision(c)
+	kernels := allCorpusKernelsForCollision(c)
 	// If `<stem>Grad` already exists, verify whether it belongs to THIS target (idempotent regeneration)
-	// or to a different colliding method!
+	// or to a different colliding method/kernel!
 	if isKernel {
-		// Check if any OTHER method/kernel in `c` also maps to `stem`:
-		for _, md := range c.Methods {
+		for _, md := range methods {
 			if methodDefaultStem(md) == stem {
 				return fmt.Errorf("cotangent shape stem collision %q with %s (pass -name to disambiguate)", stem+"Grad", md.Key())
 			}
 		}
-		for _, kd := range c.Kernels {
+		for _, kd := range kernels {
 			if kd.Selector != targetIdentity && kernelDefaultStem(kd) == stem {
 				return fmt.Errorf("cotangent shape stem collision %q with kernel %s (pass -name to disambiguate)", stem+"Grad", kd.Selector)
 			}
 		}
 		return nil
 	}
-	for _, md := range c.Methods {
+	for _, md := range methods {
 		if md.Key() != targetIdentity && methodDefaultStem(md) == stem {
 			return fmt.Errorf("cotangent shape stem collision %q between %s and %s (pass -name to disambiguate)",
 				stem+"Grad", targetIdentity, md.Key())
@@ -4283,9 +4380,11 @@ func checkGradSelectorCollision(c *ast.Corpus, module, receiver string, names as
 	if split {
 		sels[names.FwdSel] = "Fwd"
 	}
+	methods := allCorpusMethodsForCollision(c)
+	kernels := allCorpusKernelsForCollision(c)
 	hint := "pass a different -name"
 	if receiver != "" {
-		for _, md := range c.Methods {
+		for _, md := range methods {
 			if md.IsInstance && md.Receiver == receiver {
 				if what, ok := sels[md.Selector]; ok && !ast.MethodReferencesShapes(md, owned) {
 					return fmt.Errorf("generated %s selector %q collides with existing method '%s >> %s' that 'lam grad' did not generate for this target (%s)",
@@ -4299,7 +4398,7 @@ func checkGradSelectorCollision(c *ast.Corpus, module, receiver string, names as
 	if split && len(names.BwdKws) > 1 {
 		sels[names.BwdSel()] = "Bwd"
 	}
-	for _, md := range c.Methods {
+	for _, md := range methods {
 		if !md.IsInstance && md.Module == module {
 			if what, ok := sels[md.Selector]; ok && !ast.MethodReferencesShapes(md, owned) {
 				return fmt.Errorf("generated %s selector %q collides with existing module method '%s.%s' that 'lam grad' did not generate for this target (%s)",
@@ -4307,7 +4406,7 @@ func checkGradSelectorCollision(c *ast.Corpus, module, receiver string, names as
 			}
 		}
 	}
-	for _, kd := range c.Kernels {
+	for _, kd := range kernels {
 		if kd.Module == module {
 			if what, ok := sels[kd.Selector]; ok && !ast.KernelReferencesShapes(kd, owned) {
 				return fmt.Errorf("generated %s selector %q collides with existing kernel %q that 'lam grad' did not generate for this target (%s)",
@@ -4545,8 +4644,8 @@ func WriteGradToFile(corpusPath string, res *GradDeclResult, split bool) (string
 		}
 	}
 
-	// Validate the updated file (and full import closure) before touching disk!
-	if _, err := ast.ParseCorpusWithPath(updated, targetPath); err != nil {
+	// Validate the updated file (excluding unrelated foreign stale AD groups) before touching disk!
+	if _, err := ast.ParseCorpusForGradVerify(updated, targetPath, allVariantShapes); err != nil {
 		return "", fmt.Errorf("generated AD declarations failed validation: %w\nGenerated:\n%s", err, newBlock)
 	}
 	if err := os.WriteFile(targetPath, []byte(updated), 0644); err != nil {
@@ -4554,7 +4653,12 @@ func WriteGradToFile(corpusPath string, res *GradDeclResult, split bool) (string
 	}
 	// If `targetPath != corpusPath`, also verify root `corpusPath` loads cleanly!
 	if targetPath != corpusPath {
-		if _, err := ast.LoadCorpusFile(corpusPath); err != nil {
+		rootBytes, rErr := os.ReadFile(corpusPath)
+		if rErr != nil {
+			_ = os.WriteFile(targetPath, origBytes, 0644)
+			return "", rErr
+		}
+		if _, err := ast.ParseCorpusForGradVerify(string(rootBytes), corpusPath, allVariantShapes); err != nil {
 			_ = os.WriteFile(targetPath, origBytes, 0644)
 			return "", err
 		}

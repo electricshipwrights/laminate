@@ -109,6 +109,76 @@ func UnflattenValue(s Shape, src []float32, offset *int) Value {
 	return FloatVal(0)
 }
 
+// FlattenABIWords serializes any Laminate data Value into 32-bit ABI words (`uint32` bit-exact for `i32`,
+// IEEE-754 binary32 bits for `f32`, and `1`/`0` for `bool`), preserving all 32 bits of `i32` values above `2^24`.
+func FlattenABIWords(v Value, dst *[]uint32) {
+	switch v.Kind {
+	case KindZeroCot:
+		// 0 slots
+	case KindFloat:
+		*dst = append(*dst, math.Float32bits(v.F32))
+	case KindInt:
+		*dst = append(*dst, uint32(v.I32))
+	case KindBool:
+		if v.Bool {
+			*dst = append(*dst, 1)
+		} else {
+			*dst = append(*dst, 0)
+		}
+	case KindPair:
+		FlattenABIWords(*v.Left, dst)
+		FlattenABIWords(*v.Right, dst)
+	case KindShape:
+		for _, fv := range v.Fields {
+			FlattenABIWords(fv, dst)
+		}
+	case KindArray:
+		for _, el := range v.Elems {
+			FlattenABIWords(el, dst)
+		}
+	}
+}
+
+// UnflattenABIWords reconstructs a Laminate data Value from 32-bit ABI words produced by compiled C99 or Metal kernels.
+func UnflattenABIWords(s Shape, src []uint32, offset *int) Value {
+	switch s.Kind {
+	case KindZeroCot:
+		return ZeroCotVal()
+	case KindFloat:
+		v := math.Float32frombits(src[*offset])
+		*offset++
+		return FloatVal(v)
+	case KindInt:
+		v := int32(src[*offset])
+		*offset++
+		return IntVal(v)
+	case KindBool:
+		v := src[*offset] != 0
+		*offset++
+		return BoolVal(v)
+	case KindPair:
+		l := UnflattenABIWords(*s.Left, src, offset)
+		r := UnflattenABIWords(*s.Right, src, offset)
+		pv, _ := PairVal(l, r)
+		return pv
+	case KindShape:
+		fields := make([]Value, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fields[i] = UnflattenABIWords(sl, src, offset)
+		}
+		sv, _ := ShapeVal(s, fields)
+		return sv
+	case KindArray:
+		elems := make([]Value, s.ArrayLen)
+		for i := 0; i < s.ArrayLen; i++ {
+			elems[i] = UnflattenABIWords(*s.Elem, src, offset)
+		}
+		av, _ := ArrayVal(elems)
+		return av
+	}
+	return FloatVal(0)
+}
+
 // SymVal is a compile-time symbolic value during SROA + pull-array lowering.
 // Tuples, nominal `shape`s, `ZeroCot`, lexical bindings, `rotate:`, `sliceFrom:dropLast:`, and `shift3d:by:`
 // manipulate SymVal structures purely at compile time with zero runtime overhead.
@@ -129,11 +199,47 @@ type SymVal struct {
 	QuotSelf    *SymVal
 }
 
+type scopedSymVal struct {
+	scopeID int
+	val     SymVal
+}
+
 type SymArray struct {
 	Len        int
 	ElemShape  Shape
 	IsComputed bool // true if produced by collect:/with:collect: and not yet materialized
 	ElemAt     func(c *compiler, idxExpr string) (SymVal, error)
+	RotBase    *SymArray
+	RotConst   int
+	elemCache  map[string][]scopedSymVal
+}
+
+func newComputedSymArray(length int, elemShape Shape, compute func(cc *compiler, idxExpr string) (SymVal, error)) *SymArray {
+	arr := &SymArray{
+		Len:        length,
+		ElemShape:  elemShape,
+		IsComputed: true,
+		elemCache:  map[string][]scopedSymVal{},
+	}
+	arr.ElemAt = func(cc *compiler, idxExpr string) (SymVal, error) {
+		if entries := arr.elemCache[idxExpr]; len(entries) > 0 {
+			for i := len(entries) - 1; i >= 0; i-- {
+				if cc.isScopeActive(entries[i].scopeID) {
+					return entries[i].val, nil
+				}
+			}
+		}
+		v, err := compute(cc, idxExpr)
+		if err != nil {
+			return SymVal{}, err
+		}
+		arr.elemCache[idxExpr] = append(arr.elemCache[idxExpr], scopedSymVal{
+			scopeID: cc.currentScopeID(),
+			val:     v,
+		})
+		return v, nil
+	}
+	return arr
 }
 
 type symEnv struct {
@@ -149,7 +255,7 @@ const MaxArrayLen = math.MaxInt32
 const (
 	maxCStackScratchWords     = 8192
 	maxMetalMatArrayWords     = 2048
-	maxMetalTotalScratchWords = 32768
+	maxMetalTotalScratchWords = 12288 // 48 KB (stays within Apple Silicon Metal's 64 KB per-thread stack limit)
 	maxCompiledSSATemps       = 65536
 )
 
@@ -169,6 +275,10 @@ type compiler struct {
 	depth             int
 	metalScratchWords int
 	heapScopes        [][]string
+	nextScopeID       int
+	scopeStack        []int
+	activeScopes      map[int]bool
+	pureIdxCSE        map[string][]scopedSymVal
 }
 
 func newCompiler(c *ast.Corpus, target Target) *compiler {
@@ -176,15 +286,65 @@ func newCompiler(c *ast.Corpus, target Target) *compiler {
 		c = &ast.Corpus{Module: "Main"}
 	}
 	return &compiler{
-		target:     target,
-		corpus:     c,
-		shapes:     c.ShapeMap(),
-		consts:     c.ConstMap(),
-		constCache: map[string]SymVal{},
-		modMethods: c.ModuleMethodMap(),
-		indent:     1,
-		heapScopes: [][]string{nil},
+		target:       target,
+		corpus:       c,
+		shapes:       c.ShapeMap(),
+		consts:       c.ConstMap(),
+		constCache:   map[string]SymVal{},
+		modMethods:   c.ModuleMethodMap(),
+		indent:       1,
+		heapScopes:   [][]string{nil},
+		nextScopeID:  1,
+		scopeStack:   []int{0},
+		activeScopes: map[int]bool{0: true},
+		pureIdxCSE:   map[string][]scopedSymVal{},
 	}
+}
+
+func (c *compiler) currentScopeID() int {
+	if c.inConst || len(c.scopeStack) == 0 {
+		return 0
+	}
+	return c.scopeStack[len(c.scopeStack)-1]
+}
+
+func (c *compiler) isScopeActive(id int) bool {
+	if id == 0 {
+		return true
+	}
+	return !c.inConst && c.activeScopes[id]
+}
+
+func (c *compiler) pushLexicalScope() {
+	id := c.nextScopeID
+	c.nextScopeID++
+	c.scopeStack = append(c.scopeStack, id)
+	c.activeScopes[id] = true
+}
+
+func (c *compiler) popLexicalScope() {
+	if len(c.scopeStack) <= 1 {
+		return
+	}
+	top := c.scopeStack[len(c.scopeStack)-1]
+	c.scopeStack = c.scopeStack[:len(c.scopeStack)-1]
+	delete(c.activeScopes, top)
+}
+
+func (c *compiler) letPureIndex(expr string) SymVal {
+	if entries := c.pureIdxCSE[expr]; len(entries) > 0 {
+		for i := len(entries) - 1; i >= 0; i-- {
+			if c.isScopeActive(entries[i].scopeID) {
+				return entries[i].val
+			}
+		}
+	}
+	v := c.letScalar(KindInt, expr)
+	c.pureIdxCSE[expr] = append(c.pureIdxCSE[expr], scopedSymVal{
+		scopeID: c.currentScopeID(),
+		val:     v,
+	})
+	return v
 }
 
 func (c *compiler) pushHeapScope() {
@@ -318,9 +478,15 @@ func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape
 	case KindFloat:
 		return SymVal{Kind: KindFloat, Shape: s, Expr: fmt.Sprintf("%s[%s]", bufExpr, baseExpr)}
 	case KindInt:
-		return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr)}
+		if c.target == TargetMetal {
+			return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("((device const int*)%s)[%s]", bufExpr, baseExpr)}
+		}
+		return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr)}
 	case KindBool:
-		return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(%s[%s] != 0.0f)", bufExpr, baseExpr)}
+		if c.target == TargetMetal {
+			return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(((device const uint*)%s)[%s] != 0u)", bufExpr, baseExpr)}
+		}
+		return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr)}
 	case KindPair:
 		l := c.readFromImmutableBuf(bufExpr, baseExpr, *s.Left)
 		rOff := baseExpr
@@ -369,9 +535,15 @@ func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal 
 	case KindFloat:
 		return c.letScalar(KindFloat, fmt.Sprintf("%s[%s]", bufExpr, baseExpr))
 	case KindInt:
-		return c.letScalar(KindInt, fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr))
+		if c.target == TargetMetal {
+			return c.letScalar(KindInt, fmt.Sprintf("((thread const int*)%s)[%s]", bufExpr, baseExpr))
+		}
+		return c.letScalar(KindInt, fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr))
 	case KindBool:
-		return c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != 0.0f)", bufExpr, baseExpr))
+		if c.target == TargetMetal {
+			return c.letScalar(KindBool, fmt.Sprintf("(((thread const uint*)%s)[%s] != 0u)", bufExpr, baseExpr))
+		}
+		return c.letScalar(KindBool, fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr))
 	case KindPair:
 		l := c.readFromBuf(bufExpr, baseExpr, *s.Left)
 		rOff := baseExpr
@@ -420,9 +592,25 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 	case KindFloat:
 		c.emit("%s[%s] = %s;", bufExpr, baseExpr, v.Expr)
 	case KindInt:
-		c.emit("%s[%s] = (float)(%s);", bufExpr, baseExpr, v.Expr)
+		if c.target == TargetMetal {
+			addrSpace := "thread"
+			if bufExpr == "out_buf" {
+				addrSpace = "device"
+			}
+			c.emit("((%s int*)%s)[%s] = (%s);", addrSpace, bufExpr, baseExpr, v.Expr)
+		} else {
+			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
+		}
 	case KindBool:
-		c.emit("%s[%s] = (%s) ? 1.0f : 0.0f;", bufExpr, baseExpr, v.Expr)
+		if c.target == TargetMetal {
+			addrSpace := "thread"
+			if bufExpr == "out_buf" {
+				addrSpace = "device"
+			}
+			c.emit("((%s uint*)%s)[%s] = (%s) ? 1u : 0u;", addrSpace, bufExpr, baseExpr, v.Expr)
+		} else {
+			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
+		}
 	case KindPair:
 		if err := c.writeToBuf(bufExpr, baseExpr, *v.Left); err != nil {
 			return err
@@ -454,20 +642,24 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 		c.indent++
 		// Anything the element computation heap-allocates is declared inside
 		// this loop body, so it must be freed here and not by the caller.
+		c.pushLexicalScope()
 		c.pushHeapScope()
 		el, err := v.Arr.ElemAt(c, idx)
 		if err != nil {
 			c.popHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return err
 		}
 		off := fmt.Sprintf("(%s + %s * %d)", baseExpr, idx, stride)
 		if err := c.writeToBuf(bufExpr, off, el); err != nil {
 			c.popHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return err
 		}
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		c.emit("}")
 	}
@@ -497,19 +689,23 @@ func (c *compiler) materializeArray(v SymVal) (SymVal, error) {
 	idx := c.fresh("mi")
 	c.emit("for (int %s = 0; %s < %d; %s++) {", idx, idx, n, idx)
 	c.indent++
+	c.pushLexicalScope()
 	c.pushHeapScope()
 	el, err := v.Arr.ElemAt(c, idx)
 	if err != nil {
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		return SymVal{}, err
 	}
 	if err := c.writeToBuf(buf, fmt.Sprintf("(%s * %d)", idx, stride), el); err != nil {
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		return SymVal{}, err
 	}
 	c.popAndEmitHeapScope()
+	c.popLexicalScope()
 	c.indent--
 	c.emit("}")
 
@@ -661,6 +857,44 @@ func symTuple(elems []SymVal) (SymVal, error) {
 		}
 	}
 	return cur, nil
+}
+
+func countSelfReadsInExpr(e ast.Expr) int {
+	switch e.Kind {
+	case ast.ExprSelf:
+		return 1
+	case ast.ExprTuple:
+		n := 0
+		for _, el := range e.Tuple {
+			n += countSelfReadsInExpr(el)
+		}
+		return n
+	case ast.ExprBlock:
+		if e.BlockBody != nil {
+			inner := countSelfReadsInBody(*e.BlockBody)
+			if inner > 0 {
+				return 2
+			}
+		}
+	case ast.ExprSend:
+		n := 0
+		if e.SendKind == ast.SendValue && e.Receiver != nil {
+			n += countSelfReadsInExpr(*e.Receiver)
+		}
+		for _, arg := range e.Args {
+			n += countSelfReadsInExpr(arg)
+		}
+		return n
+	}
+	return 0
+}
+
+func countSelfReadsInBody(b ast.Body) int {
+	total := 0
+	for _, a := range b.Assigns {
+		total += countSelfReadsInExpr(a.Value)
+	}
+	return total + countSelfReadsInExpr(b.Result)
 }
 
 func countVarReadsInExpr(name string, e ast.Expr) int {
@@ -1071,7 +1305,15 @@ func (c *compiler) execBlock(q SymVal, args []SymVal, caller string) (SymVal, er
 		bVars[k] = v
 	}
 	for i, p := range q.QuotParams {
-		bVars[p] = args[i]
+		av := args[i]
+		if av.Kind != KindQuot && countVarReadsInRemaining(p, q.QuotBody.Assigns, q.QuotBody.Result) > 1 {
+			var err error
+			av, err = c.materializeData(av)
+			if err != nil {
+				return SymVal{}, err
+			}
+		}
+		bVars[p] = av
 	}
 	bEnv := &symEnv{
 		vars:    bVars,
@@ -1124,7 +1366,15 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 		}
 		mEnv := &symEnv{vars: make(map[string]SymVal, len(md.Params))}
 		for i, p := range md.Params {
-			mEnv.vars[p] = args[i]
+			av := args[i]
+			if av.Kind != KindQuot && countVarReadsInRemaining(p, md.Body.Assigns, md.Body.Result) > 1 {
+				var err error
+				av, err = c.materializeData(av)
+				if err != nil {
+					return SymVal{}, err
+				}
+			}
+			mEnv.vars[p] = av
 		}
 		return c.evalBody(md.Body, mEnv)
 	}
@@ -1152,13 +1402,29 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 	// 3. User `Type >> selector` instance methods via §3.1 trait lookup chain
 	recvType := recv.Shape.ReceiverTypeName()
 	if md, ok := c.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
+		selfVal := recv
+		if selfVal.Kind != KindQuot && countSelfReadsInBody(md.Body) > 1 {
+			var err error
+			selfVal, err = c.materializeData(selfVal)
+			if err != nil {
+				return SymVal{}, err
+			}
+		}
 		mEnv := &symEnv{
 			vars:    make(map[string]SymVal, len(md.Params)),
 			hasSelf: true,
-			self:    recv,
+			self:    selfVal,
 		}
 		for i, p := range md.Params {
-			mEnv.vars[p] = args[i]
+			av := args[i]
+			if av.Kind != KindQuot && countVarReadsInRemaining(p, md.Body.Assigns, md.Body.Result) > 1 {
+				var err error
+				av, err = c.materializeData(av)
+				if err != nil {
+					return SymVal{}, err
+				}
+			}
+			mEnv.vars[p] = av
 		}
 		return c.evalBody(md.Body, mEnv)
 	}
@@ -1340,16 +1606,39 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			if kV.Kind != KindInt {
 				return true, SymVal{}, fmt.Errorf("rotate: expected i32 offset, got %s", kV.Shape.String())
 			}
-			kBound := c.letScalar(KindInt, kV.Expr)
 			src := recv.Arr
 			n := src.Len
+			if kConst, isConst := parseConstI32Expr(kV.Expr); isConst && n > 0 {
+				base := src
+				totalK := ((int(kConst) % n) + n) % n
+				if src.RotBase != nil && src.RotBase.Len == n {
+					base = src.RotBase
+					totalK = ((src.RotConst + totalK) % n + n) % n
+				}
+				if totalK == 0 {
+					return true, SymVal{Kind: KindArray, Shape: recv.Shape, Arr: base}, nil
+				}
+				rot := &SymArray{
+					Len:        n,
+					ElemShape:  src.ElemShape,
+					IsComputed: base.IsComputed,
+					RotBase:    base,
+					RotConst:   totalK,
+					ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+						rVar := cc.letPureIndex(fmt.Sprintf("euclid_mod((%s) + %d, %d)", idxExpr, totalK, n))
+						return base.ElemAt(cc, rVar.Expr)
+					},
+				}
+				return true, SymVal{Kind: KindArray, Shape: recv.Shape, Arr: rot}, nil
+			}
+			kBound := c.letScalar(KindInt, kV.Expr)
 			rot := &SymArray{
 				Len:        n,
 				ElemShape:  src.ElemShape,
 				IsComputed: src.IsComputed,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-					rIdx := fmt.Sprintf("euclid_mod((%s) + (%s), %d)", idxExpr, kBound.Expr, n)
-					return src.ElemAt(cc, rIdx)
+					rVar := cc.letPureIndex(fmt.Sprintf("euclid_mod((%s) + (%s), %d)", idxExpr, kBound.Expr, n))
+					return src.ElemAt(cc, rVar.Expr)
 				},
 			}
 			return true, SymVal{Kind: KindArray, Shape: recv.Shape, Arr: rot}, nil
@@ -1468,14 +1757,17 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			savedLines := c.lines
 			savedID := c.nextID
 			savedScratch := c.metalScratchWords
+			c.pushLexicalScope()
 			c.pushHeapScope()
 			probeEl, err := srcArr.ElemAt(c, "0")
 			if err != nil {
 				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+				c.popLexicalScope()
 				return true, SymVal{}, err
 			}
 			probeOut, err := c.execBlock(q, []SymVal{probeEl}, "collect:")
 			c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+			c.popLexicalScope()
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -1487,18 +1779,13 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			c.nextID = savedID
 			c.metalScratchWords = savedScratch
 
-			mapped := &SymArray{
-				Len:        srcArr.Len,
-				ElemShape:  outElemShape,
-				IsComputed: true,
-				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-					el, err := srcArr.ElemAt(cc, idxExpr)
-					if err != nil {
-						return SymVal{}, err
-					}
-					return cc.execBlock(q, []SymVal{el}, "collect:")
-				},
-			}
+			mapped := newComputedSymArray(srcArr.Len, outElemShape, func(cc *compiler, idxExpr string) (SymVal, error) {
+				el, err := srcArr.ElemAt(cc, idxExpr)
+				if err != nil {
+					return SymVal{}, err
+				}
+				return cc.execBlock(q, []SymVal{el}, "collect:")
+			})
 			return true, SymVal{Kind: KindArray, Shape: ArrayShape(srcArr.Len, outElemShape), Arr: mapped}, nil
 
 		case "with:collect:":
@@ -1510,19 +1797,23 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			savedLines := c.lines
 			savedID := c.nextID
 			savedScratch := c.metalScratchWords
+			c.pushLexicalScope()
 			c.pushHeapScope()
 			pA, err := srcA.ElemAt(c, "0")
 			if err != nil {
 				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+				c.popLexicalScope()
 				return true, SymVal{}, err
 			}
 			pB, err := srcB.ElemAt(c, "0")
 			if err != nil {
 				c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+				c.popLexicalScope()
 				return true, SymVal{}, err
 			}
 			probeOut, err := c.execBlock(q, []SymVal{pA, pB}, "with:collect:")
 			c.heapScopes = c.heapScopes[:len(c.heapScopes)-1]
+			c.popLexicalScope()
 			if err != nil {
 				return true, SymVal{}, err
 			}
@@ -1534,22 +1825,17 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			c.nextID = savedID
 			c.metalScratchWords = savedScratch
 
-			zipped := &SymArray{
-				Len:        srcA.Len,
-				ElemShape:  outElemShape,
-				IsComputed: true,
-				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
-					ea, err := srcA.ElemAt(cc, idxExpr)
-					if err != nil {
-						return SymVal{}, err
-					}
-					eb, err := srcB.ElemAt(cc, idxExpr)
-					if err != nil {
-						return SymVal{}, err
-					}
-					return cc.execBlock(q, []SymVal{ea, eb}, "with:collect:")
-				},
-			}
+			zipped := newComputedSymArray(srcA.Len, outElemShape, func(cc *compiler, idxExpr string) (SymVal, error) {
+				ea, err := srcA.ElemAt(cc, idxExpr)
+				if err != nil {
+					return SymVal{}, err
+				}
+				eb, err := srcB.ElemAt(cc, idxExpr)
+				if err != nil {
+					return SymVal{}, err
+				}
+				return cc.execBlock(q, []SymVal{ea, eb}, "with:collect:")
+			})
 			return true, SymVal{Kind: KindArray, Shape: ArrayShape(srcA.Len, outElemShape), Arr: zipped}, nil
 
 		case "inject:into:":
@@ -1573,10 +1859,12 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	savedLines := c.lines
 	c.lines = nil
 	c.indent++
+	c.pushLexicalScope()
 	c.pushHeapScope()
 	tVal, err := c.execBlock(tQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
 		c.popHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		c.lines = savedLines
 		return SymVal{}, err
@@ -1584,23 +1872,39 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	// The arm's result may be backed by its heap buffers, and the phi
 	// assignments below read it, so the frees go after those assignments.
 	tHeap := c.popHeapScope()
+	c.popLexicalScope()
 	tLines := c.lines
 
 	c.lines = nil
+	c.pushLexicalScope()
 	c.pushHeapScope()
 	fVal, err := c.execBlock(fQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
 		c.popHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		c.lines = savedLines
 		return SymVal{}, err
 	}
 	fHeap := c.popHeapScope()
+	c.popLexicalScope()
 	fLines := c.lines
 	c.indent--
 	c.lines = savedLines
 
+	canStreamLazyArray := c.target == TargetMetal && len(tLines) == 0 && len(fLines) == 0 && len(tHeap) == 0 && len(fHeap) == 0
+	return c.mergeEvaluatedBranch(cond.Expr, tVal, tLines, tHeap, fVal, fLines, fHeap, canStreamLazyArray)
+}
+
+func (c *compiler) mergeEvaluatedBranch(
+	condExpr string,
+	tVal SymVal, tLines []string, tHeap []string,
+	fVal SymVal, fLines []string, fHeap []string,
+	canStreamLazyArray bool,
+) (SymVal, error) {
+	var condBound string
 	var tAssigns, fAssigns []string
+	usedLazyStream := false
 	var mergeSym func(tv, fv SymVal, allowPromote bool) (SymVal, error)
 	mergeSym = func(tv, fv SymVal, allowPromote bool) (SymVal, error) {
 		if tv.Kind == KindQuot || fv.Kind == KindQuot {
@@ -1627,16 +1931,64 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 			if stride == 0 {
 				return tv, nil
 			}
-			buf, err := c.allocLocalScratch("phiarr", "float", tv.Arr.Len*stride, "ifTrue:ifFalse:")
+			totalWords := tv.Arr.Len * stride
+			if canStreamLazyArray && (totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords) {
+				if condBound == "" {
+					condBound = c.letScalar(KindBool, condExpr).Expr
+				}
+				usedLazyStream = true
+				tArr, fArr := tv.Arr, fv.Arr
+				cb := condBound
+				lazyArr := newComputedSymArray(tArr.Len, tArr.ElemShape, func(cc *compiler, idxExpr string) (SymVal, error) {
+					savedL := cc.lines
+					cc.lines = nil
+					cc.indent++
+					cc.pushLexicalScope()
+					cc.pushHeapScope()
+					te, err := tArr.ElemAt(cc, idxExpr)
+					if err != nil {
+						cc.popHeapScope()
+						cc.popLexicalScope()
+						cc.indent--
+						cc.lines = savedL
+						return SymVal{}, err
+					}
+					th := cc.popHeapScope()
+					cc.popLexicalScope()
+					tl := cc.lines
+
+					cc.lines = nil
+					cc.pushLexicalScope()
+					cc.pushHeapScope()
+					fe, err := fArr.ElemAt(cc, idxExpr)
+					if err != nil {
+						cc.popHeapScope()
+						cc.popLexicalScope()
+						cc.indent--
+						cc.lines = savedL
+						return SymVal{}, err
+					}
+					fh := cc.popHeapScope()
+					cc.popLexicalScope()
+					fl := cc.lines
+					cc.indent--
+					cc.lines = savedL
+					return cc.mergeEvaluatedBranch(cb, te, tl, th, fe, fl, fh, true)
+				})
+				return SymVal{Kind: KindArray, Shape: tv.Shape, Arr: lazyArr}, nil
+			}
+			buf, err := c.allocLocalScratch("phiarr", "float", totalWords, "ifTrue:ifFalse:")
 			if err != nil {
 				return SymVal{}, err
 			}
 			fill := func(v SymVal) ([]string, error) {
 				saved, savedIndent := c.lines, c.indent
 				c.lines, c.indent = nil, 0
+				c.pushLexicalScope()
 				c.pushHeapScope()
 				err := c.writeToBuf(buf, "0", v)
 				c.popAndEmitHeapScope()
+				c.popLexicalScope()
 				lines := c.lines
 				c.lines, c.indent = saved, savedIndent
 				return lines, err
@@ -1688,7 +2040,13 @@ func (c *compiler) compileBranch(cond, tQ, fQ SymVal) (SymVal, error) {
 	if err != nil {
 		return SymVal{}, err
 	}
-	c.emit("if (%s) {", cond.Expr)
+	if usedLazyStream && len(tLines) == 0 && len(fLines) == 0 && len(tAssigns) == 0 && len(fAssigns) == 0 && len(tHeap) == 0 && len(fHeap) == 0 {
+		return out, nil
+	}
+	if condBound != "" {
+		condExpr = condBound
+	}
+	c.emit("if (%s) {", condExpr)
 	c.lines = append(c.lines, tLines...)
 	c.indent++
 	for _, asgn := range tAssigns {
@@ -1731,22 +2089,26 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 		loopIdx := c.fresh("ri")
 		c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
 		c.indent++
+		c.pushLexicalScope()
 		c.pushHeapScope()
 		accSym := c.readFromBuf(accBuf, "0", acc.Shape)
 		el, err := arrV.Arr.ElemAt(c, loopIdx)
 		if err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return SymVal{}, err
 		}
 		nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
 		if err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return SymVal{}, err
 		}
 		if !nextVal.Shape.Equal(acc.Shape) {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return SymVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 				acc.Shape.String(), nextVal.Shape.String())
@@ -1754,11 +2116,13 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 		nextBuf, err := c.allocLocalScratch("accnext", "float", stride, "inject:into:")
 		if err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return SymVal{}, err
 		}
 		if err := c.writeToBuf(nextBuf, "0", nextVal); err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return SymVal{}, err
 		}
@@ -1766,6 +2130,7 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 		c.emit("for (int %s = 0; %s < %d; %s++) { %s[%s] = %s[%s]; }",
 			cpIdx, cpIdx, stride, cpIdx, accBuf, cpIdx, nextBuf, cpIdx)
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		c.emit("}")
 		return c.readFromBuf(accBuf, "0", acc.Shape), nil
@@ -1787,21 +2152,25 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 	loopIdx := c.fresh("ri")
 	c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, arrV.Arr.Len, loopIdx)
 	c.indent++
+	c.pushLexicalScope()
 	c.pushHeapScope()
 	el, err := arrV.Arr.ElemAt(c, loopIdx)
 	if err != nil {
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		return SymVal{}, err
 	}
 	nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "inject:into:")
 	if err != nil {
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		return SymVal{}, err
 	}
 	if !nextVal.Shape.Equal(acc.Shape) {
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		return SymVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 			acc.Shape.String(), nextVal.Shape.String())
@@ -1818,6 +2187,7 @@ func (c *compiler) compileReduce(arrV, acc, op SymVal) (SymVal, error) {
 		c.emit("%s = %s;", av, nextTemps[i])
 	}
 	c.popAndEmitHeapScope()
+	c.popLexicalScope()
 	c.indent--
 	c.emit("}")
 	return accSym, nil
@@ -1875,6 +2245,7 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 	loopIdx := c.fresh("si")
 	c.emit("for (int %s = 0; %s < %d; %s++) {", loopIdx, loopIdx, n, loopIdx)
 	c.indent++
+	c.pushLexicalScope()
 	c.pushHeapScope()
 	if viaBuf {
 		accSym = c.readFromBuf(accBuf, "0", accShape)
@@ -1882,17 +2253,20 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 	el, err := arrV.Arr.ElemAt(c, loopIdx)
 	if err != nil {
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		return SymVal{}, err
 	}
 	nextVal, err := c.execBlock(op, []SymVal{accSym, el}, "scan:into:")
 	if err != nil {
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		return SymVal{}, err
 	}
 	if !nextVal.Shape.Equal(accShape) {
 		c.popAndEmitHeapScope()
+		c.popLexicalScope()
 		c.indent--
 		return SymVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
 			accShape.String(), nextVal.Shape.String())
@@ -1900,6 +2274,7 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 	if viaBuf {
 		if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), nextVal); err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return SymVal{}, err
 		}
@@ -1920,11 +2295,13 @@ func (c *compiler) compileScan(arrV, acc, op SymVal) (SymVal, error) {
 		}
 		if err := c.writeToBuf(outBuf, fmt.Sprintf("(%s * %d)", loopIdx, stride), accSym); err != nil {
 			c.popAndEmitHeapScope()
+			c.popLexicalScope()
 			c.indent--
 			return SymVal{}, err
 		}
 	}
 	c.popAndEmitHeapScope()
+	c.popLexicalScope()
 	c.indent--
 	c.emit("}")
 
@@ -1951,6 +2328,14 @@ type CompiledKernel struct {
 }
 
 const cRuntimeHelpers = `
+static inline int lam_read_i32(const float* buf, int idx) {
+    int v;
+    memcpy(&v, &buf[idx], sizeof(int));
+    return v;
+}
+static inline void lam_write_i32(float* buf, int idx, int v) {
+    memcpy(&buf[idx], &v, sizeof(int));
+}
 static inline void lam_trap(const char* msg) {
     fprintf(stderr, "lam runtime error: %s\n", msg);
     fflush(stderr);
@@ -2140,7 +2525,7 @@ func compileBodyInternal(
 		sb.WriteString("}\n")
 	} else {
 		if includePreamble {
-			sb.WriteString("#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n")
+			sb.WriteString("#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
 			sb.WriteString(cRuntimeHelpers)
 		}
 		fmt.Fprintf(&sb, "\nvoid %s(const float* restrict in_buf, float* restrict out_buf) {\n", fnName)
@@ -2149,6 +2534,7 @@ func compileBodyInternal(
 			elemStride := FlatCount(res.Arr.ElemShape)
 			comp.emit("for (int gid = 0; gid < %d; gid++) {", gridThreads)
 			comp.indent++
+			comp.pushLexicalScope()
 			comp.pushHeapScope()
 			el, err := res.Arr.ElemAt(comp, "gid")
 			if err != nil {
@@ -2160,6 +2546,7 @@ func compileBodyInternal(
 				}
 			}
 			comp.popAndEmitHeapScope()
+			comp.popLexicalScope()
 			comp.indent--
 			comp.emit("}")
 		} else {

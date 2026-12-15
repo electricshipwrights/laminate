@@ -63,8 +63,9 @@ func fwdKeywordsFrom(kws []string) []string {
 }
 
 // applyGradCustomName renames a variant: the VJP takes the custom selector, and the forward and backward
-// passes are derived from it so that two `-name` variants of one target never share a declaration.
-func applyGradCustomName(n *GradNames, tag string, arity int, custom, targetDesc string, kernelBwd bool) error {
+// passes are derived from it so that two `-name` variants of one target never share a declaration, while
+// `origWords` remains in `Stem` so two different targets given the same `-name` never share reserved shapes.
+func applyGradCustomName(n *GradNames, tag, origWords string, arity int, custom, targetDesc string, kernelBwd bool) error {
 	clean, err := SanitizeGradCustomStem(custom)
 	if err != nil {
 		return err
@@ -84,7 +85,7 @@ func applyGradCustomName(n *GradNames, tag string, arity int, custom, targetDesc
 		return fmt.Errorf("-name %q must end in 'vjp:' or 'Vjp:' so the generated declaration is recognizable as a VJP (e.g. %q)",
 			custom, strings.TrimSuffix(strings.TrimSuffix(custom, ":"), "Vjp")+"Vjp:")
 	}
-	n.Stem = fmt.Sprintf("%s_%s_%d", tag, clean, arity)
+	n.Stem = fmt.Sprintf("%s_%s__%s_%d", tag, origWords, clean, arity)
 	n.VJPKws = customKws
 	if base := customKws[:len(customKws)-1]; len(base) > 0 {
 		n.FwdKws = fwdKeywordsFrom(base)
@@ -117,7 +118,7 @@ func GradNamesForKernel(module, selector string, keywords []string, custom strin
 		n.FwdSel = strings.Join(n.FwdKws, "")
 	}
 	if custom != "" {
-		if err := applyGradCustomName(&n, tag, arity, custom, "kernel "+selector, true); err != nil {
+		if err := applyGradCustomName(&n, tag, wj, arity, custom, "kernel "+selector, true); err != nil {
 			return GradNames{}, err
 		}
 	}
@@ -127,12 +128,13 @@ func GradNamesForKernel(module, selector string, keywords []string, custom strin
 // GradNamesForMethod computes the names generated for an instance or module method.
 func GradNamesForMethod(md MethodDecl, custom string) (GradNames, error) {
 	words, arity := SelectorWordsAndArity(md.Selector)
+	wj := strings.Join(words, "_")
 	tag := md.Module
 	if md.IsInstance {
 		tag = md.Receiver
 	}
 	n := GradNames{
-		Stem:   fmt.Sprintf("%s_%s_%d", tag, strings.Join(words, "_"), arity),
+		Stem:   fmt.Sprintf("%s_%s_%d", tag, wj, arity),
 		BwdKws: []string{"bwd:"},
 	}
 	switch {
@@ -150,7 +152,7 @@ func GradNamesForMethod(md MethodDecl, custom string) (GradNames, error) {
 		n.FwdSel = strings.Join(n.FwdKws, "")
 	}
 	if custom != "" {
-		if err := applyGradCustomName(&n, tag, arity, custom, md.Key(), false); err != nil {
+		if err := applyGradCustomName(&n, tag, wj, arity, custom, md.Key(), false); err != nil {
 			return GradNames{}, err
 		}
 	}

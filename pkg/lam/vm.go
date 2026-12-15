@@ -183,8 +183,11 @@ func ValuesApproxEqual(got, want Value, absTol, relTol float64) bool {
 		}
 		gf := float64(got.AsF32())
 		wf := float64(want.AsF32())
-		if math.IsNaN(gf) || math.IsInf(gf, 0) {
+		if math.IsNaN(gf) || math.IsNaN(wf) {
 			return false
+		}
+		if math.IsInf(gf, 0) || math.IsInf(wf, 0) {
+			return (math.IsInf(gf, 1) && math.IsInf(wf, 1)) || (math.IsInf(gf, -1) && math.IsInf(wf, -1))
 		}
 		return math.Abs(gf-wf) <= absTol+relTol*math.Abs(wf)
 	}

@@ -319,12 +319,10 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 	for _, p := range probs {
 		kd, hasKern := kernMap[p.ID]
 		if !hasKern {
-			if requireAll {
-				msg := fmt.Sprintf("missing kernel %s", p.ID)
-				results = append(results, LamResult{ProblemID: p.ID, Total: len(p.Tests), Error: msg})
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s", msg)
-				}
+			msg := fmt.Sprintf("missing kernel %s", p.ID)
+			results = append(results, LamResult{ProblemID: p.ID, Total: len(p.Tests), Error: msg})
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s", msg)
 			}
 			continue
 		}
@@ -334,6 +332,14 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 			ProblemID: p.ID,
 			Total:     len(p.Tests),
 			LStatic:   ast.UnitsToScore(led.EntryUnitsByID[p.ID]),
+		}
+		if len(p.Tests) == 0 {
+			res.Error = "problem has no test fixtures (empty \"tests\": [])"
+			if firstErr == nil {
+				firstErr = fmt.Errorf("kernel %s: %s", p.ID, res.Error)
+			}
+			results = append(results, res)
+			continue
 		}
 
 		for tIdx, tc := range p.Tests {
@@ -514,10 +520,36 @@ func readFloat32File(path string, count int) ([]float32, error) {
 	return out, nil
 }
 
+func writeUint32File(path string, data []uint32) error {
+	buf := make([]byte, len(data)*4)
+	for i, w := range data {
+		binary.LittleEndian.PutUint32(buf[i*4:], w)
+	}
+	return os.WriteFile(path, buf, 0644)
+}
+
+func readUint32File(path string, count int) ([]uint32, error) {
+	if count == 0 {
+		return nil, nil
+	}
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(buf) != count*4 {
+		return nil, fmt.Errorf("expected %d bytes, got %d", count*4, len(buf))
+	}
+	out := make([]uint32, count)
+	for i := 0; i < count; i++ {
+		out[i] = binary.LittleEndian.Uint32(buf[i*4:])
+	}
+	return out, nil
+}
+
 func runCompiledCKernel(ck *CompiledKernel, inVals []Value) (Value, error) {
-	var inFlat []float32
+	var inWords []uint32
 	for _, v := range inVals {
-		FlattenValue(v, &inFlat)
+		FlattenABIWords(v, &inWords)
 	}
 	tmpDir, err := os.MkdirTemp("", "lam_c_*")
 	if err != nil {
@@ -527,7 +559,7 @@ func runCompiledCKernel(ck *CompiledKernel, inVals []Value) (Value, error) {
 
 	inPath := filepath.Join(tmpDir, "in.bin")
 	outPath := filepath.Join(tmpDir, "out.bin")
-	if err := writeFloat32File(inPath, inFlat); err != nil {
+	if err := writeUint32File(inPath, inWords); err != nil {
 		return Value{}, err
 	}
 
@@ -566,18 +598,18 @@ int main(int argc, char** argv) {
 	if out, err := runCmd.CombinedOutput(); err != nil {
 		return Value{}, fmt.Errorf("C kernel execution failed: %v (%s)", err, string(out))
 	}
-	outFlat, err := readFloat32File(outPath, ck.OutFloats)
+	outWords, err := readUint32File(outPath, ck.OutFloats)
 	if err != nil {
 		return Value{}, err
 	}
 	off := 0
-	return UnflattenValue(ck.OutShape, outFlat, &off), nil
+	return UnflattenABIWords(ck.OutShape, outWords, &off), nil
 }
 
 func runCompiledMetalKernel(mKern *CompiledKernel, inVals []Value) (Value, error) {
-	var inFlat []float32
+	var inWords []uint32
 	for _, v := range inVals {
-		FlattenValue(v, &inFlat)
+		FlattenABIWords(v, &inWords)
 	}
 	tmpDir, err := os.MkdirTemp("", "lam_mtl_*")
 	if err != nil {
@@ -587,7 +619,7 @@ func runCompiledMetalKernel(mKern *CompiledKernel, inVals []Value) (Value, error
 
 	inPath := filepath.Join(tmpDir, "in.bin")
 	outPath := filepath.Join(tmpDir, "out.bin")
-	if err := writeFloat32File(inPath, inFlat); err != nil {
+	if err := writeUint32File(inPath, inWords); err != nil {
 		return Value{}, err
 	}
 
@@ -674,12 +706,12 @@ int main(int argc, char** argv) {
 	if out, err := runCmd.CombinedOutput(); err != nil {
 		return Value{}, fmt.Errorf("Metal kernel execution failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	outFlat, err := readFloat32File(outPath, mKern.OutFloats)
+	outWords, err := readUint32File(outPath, mKern.OutFloats)
 	if err != nil {
 		return Value{}, err
 	}
 	off := 0
-	return UnflattenValue(mKern.OutShape, outFlat, &off), nil
+	return UnflattenABIWords(mKern.OutShape, outWords, &off), nil
 }
 
 // EvalCompiledCKernel compiles `kd` to C99 (-O3), runs it on `inVals`, and returns the unflattened output Value.
@@ -740,12 +772,12 @@ func BuildBenchmarkBinaries(c *ast.Corpus, kd ast.KernelDecl, inVals []Value, ou
 		return nil, nil, err
 	}
 	inShapes := make([]Shape, len(inVals))
-	var inFlat []float32
+	var inWords []uint32
 	for i, v := range inVals {
 		inShapes[i] = v.Shape
-		FlattenValue(v, &inFlat)
+		FlattenABIWords(v, &inWords)
 	}
-	if err := writeFloat32File(filepath.Join(outDir, "input.bin"), inFlat); err != nil {
+	if err := writeUint32File(filepath.Join(outDir, "input.bin"), inWords); err != nil {
 		return nil, nil, err
 	}
 	return buildBenchmarkBinariesInternal(c, kd, inShapes, outShape, outDir, false)
@@ -768,6 +800,129 @@ func SynthBenchInput(inShapes []Shape) []float32 {
 		case KindFloat:
 			out = append(out, float32((len(out)%17)+1)*0.125)
 		case KindInt, KindBool:
+			out = append(out, 1)
+		case KindPair:
+			fill(*s.Left)
+			fill(*s.Right)
+		case KindShape:
+			for _, sl := range s.SlotShapes {
+				fill(sl)
+			}
+		case KindArray:
+			for i := 0; i < s.ArrayLen; i++ {
+				fill(*s.Elem)
+			}
+		}
+	}
+	for _, s := range inShapes {
+		fill(s)
+	}
+	return out
+}
+
+// factor3DLattice factors `n >= 1` into balanced positive integers `(nx, ny, nz)` with `nx * ny * nz == n`
+// so synthetic `-dims` benchmark inputs satisfy 3D stencil `shift3d:by:` dimension checks without trapping.
+func factor3DLattice(n int) (int32, int32, int32) {
+	if n <= 1 {
+		return 1, 1, 1
+	}
+	bestX, bestY, bestZ := n, 1, 1
+	bestSpan := n - 1
+	cbrt := int(math.Round(math.Cbrt(float64(n))))
+	if cbrt < 1 {
+		cbrt = 1
+	}
+	limitX := cbrt * 4
+	if limitX > n {
+		limitX = n
+	}
+	for x := 1; x <= limitX; x++ {
+		if n%x != 0 {
+			continue
+		}
+		rem := n / x
+		sqrtR := int(math.Sqrt(float64(rem)))
+		for y := sqrtR; y >= 1; y-- {
+			if rem%y == 0 {
+				z := rem / y
+				mn, mx := x, x
+				if y < mn {
+					mn = y
+				}
+				if z < mn {
+					mn = z
+				}
+				if y > mx {
+					mx = y
+				}
+				if z > mx {
+					mx = z
+				}
+				if mx-mn < bestSpan {
+					bestSpan = mx - mn
+					bestX, bestY, bestZ = x, y, z
+				}
+				break
+			}
+		}
+	}
+	return int32(bestX), int32(bestY), int32(bestZ)
+}
+
+func isI32TripleShape(s Shape) bool {
+	return s.Kind == KindPair && s.Left.Kind == KindInt &&
+		s.Right.Kind == KindPair && s.Right.Left.Kind == KindInt && s.Right.Right.Kind == KindInt
+}
+
+// SynthBenchInputWords builds bit-exact 32-bit ABI words for synthetic `-dims` / `-resize-arrays` benchmark runs,
+// populating `{ i32. i32. i32 }` lattice dimension tuples with balanced factors `(nx, ny, nz)` of the primary array
+// length `N` (`nx * ny * nz == N`) and keeping scalar `i32` indices within `[0, minArrayLen)`.
+func SynthBenchInputWords(inShapes []Shape) []uint32 {
+	primaryN := 0
+	minArrLen := 0
+	var scan func(s Shape)
+	scan = func(s Shape) {
+		switch s.Kind {
+		case KindArray:
+			if primaryN == 0 && s.ArrayLen > 0 {
+				primaryN = s.ArrayLen
+			}
+			if s.ArrayLen > 0 && (minArrLen == 0 || s.ArrayLen < minArrLen) {
+				minArrLen = s.ArrayLen
+			}
+			scan(*s.Elem)
+		case KindPair:
+			scan(*s.Left)
+			scan(*s.Right)
+		case KindShape:
+			for _, sl := range s.SlotShapes {
+				scan(sl)
+			}
+		}
+	}
+	for _, s := range inShapes {
+		scan(s)
+	}
+	defaultI32 := uint32(1)
+	if minArrLen == 1 {
+		defaultI32 = 0
+	}
+
+	var out []uint32
+	var fill func(s Shape)
+	fill = func(s Shape) {
+		if primaryN > 0 && isI32TripleShape(s) {
+			nx, ny, nz := factor3DLattice(primaryN)
+			out = append(out, uint32(nx), uint32(ny), uint32(nz))
+			return
+		}
+		switch s.Kind {
+		case KindFloat:
+			f := float32((len(out)%17)+1) * 0.125
+			out = append(out, math.Float32bits(f))
+		case KindInt:
+			out = append(out, defaultI32)
+		case KindBool:
 			out = append(out, 1)
 		case KindPair:
 			fill(*s.Left)
@@ -841,11 +996,11 @@ func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes [
 		}
 	}
 	if needSynth {
-		synth := SynthBenchInput(cKern.InShapes)
+		synth := SynthBenchInputWords(cKern.InShapes)
 		if len(synth) == 0 {
-			synth = []float32{0}
+			synth = []uint32{0}
 		}
-		if err := writeFloat32File(inBinPath, synth); err != nil {
+		if err := writeUint32File(inBinPath, synth); err != nil {
 			return nil, nil, err
 		}
 	}

@@ -1,7 +1,9 @@
 package lam
 
 import (
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -766,5 +768,385 @@ kernel scalePts: f32[N][3] pts by: f32 s -> f32[N][3] [
 	}
 	if _, err := CompileKernel(cPts, kdPts, resizedIns, resizedOut, TargetC); err != nil {
 		t.Fatalf("Finding #9 CompileKernel(scalePts:by: 1024x3): %v", err)
+	}
+}
+
+func TestPR2VerificationReviewFixes(t *testing.T) {
+	InitLamPrimitives()
+	checkMode := "vm"
+	if HasCCompiler() {
+		checkMode = "both"
+	}
+
+	// 1. Self-recursion through unknown receiver with 2 implementors is rejected statically at load time.
+	_, err := ast.ParseCorpus(`
+shape A { f32 v }
+shape B { f32 v }
+A >> down: o [ self v <= 0.0 ifTrue: [ 0.0 ] ifFalse: [ o down: (A v: self v - 1.0) ] ]
+B >> down: o [ 1.0 ]
+kernel k: f32 x -> f32 [ (A v: x) down: (A v: x) ]
+`)
+	if err == nil || !strings.Contains(err.Error(), "cyclic method definition") {
+		t.Fatalf("Item #1: expected cyclic method definition error on A >> down: o, got %v", err)
+	}
+
+	// 2. Two shapes Cx and Du whose `re` slots have different types (`f32` vs `Cx`), both defining `+` written `o re + self re`, load without false cycle.
+	cCxDu, err := ast.ParseCorpus(`
+shape Cx { f32 re. f32 im }
+shape Du { Cx re. Cx eps }
+Cx >> + o [ Cx re: (o re + self re) im: (o im + self im) ]
+Du >> + o [ Du re: (o re + self re) eps: (o eps + self eps) ]
+kernel addDu: f32 x -> f32 [
+    | a b s |
+    a := Du re: (Cx re: x im: 1.0) eps: (Cx re: 2.0 im: 3.0).
+    b := Du re: (Cx re: 4.0 im: 5.0) eps: (Cx re: 6.0 im: 7.0).
+    s := a + b.
+    (s re re) + (s eps im)
+]
+`)
+	if err != nil {
+		t.Fatalf("Item #2: false cycle on Cx/Du 'o re + self re': %v", err)
+	}
+	if _, err := VerifyLamCorpus(cCxDu, []LamProblem{{
+		ID:    "addDu:",
+		Tests: []LamTestCase{{In: []any{3.5}, Out: 17.5}},
+	}}, true, checkMode); err != nil {
+		t.Fatalf("Item #2 VerifyLamCorpus(addDu:): %v", err)
+	}
+
+	// 3. Destructuring a mixed `{ f32. i32 }` slot of a nominal value shape never emits `ZeroCot` into the `i32` slot leaf.
+	srcCell5 := `module Cell5Mod
+
+shape Cell5 { f32 v. { f32. i32 } mix }
+
+Cell5 >> twice [
+    | p q |
+    { p. q } := self mix.
+    self v * self v + p
+]
+
+kernel runCell5: Cell5 c -> f32 [ c twice ]
+`
+	cCell5, err := ast.ParseCorpus(srcCell5)
+	if err != nil {
+		t.Fatalf("ParseCorpus(Cell5): %v", err)
+	}
+	grCell5, err := DifferentiateTarget(cCell5, "kernel.runCell5:", GradOptions{Split: true})
+	if err != nil {
+		t.Fatalf("Item #3 DifferentiateTarget(runCell5:): %v", err)
+	}
+	cCell5Aug, err := ast.ParseCorpus(srcCell5 + "\n" + grCell5.FormatDecls(true))
+	if err != nil {
+		t.Fatalf("Item #3 ParseCorpus(Cell5 + VJP): %v\n%s", err, grCell5.FormatDecls(true))
+	}
+	// runCell5(Cell5(v=3.0, mix={5.0, 9})) = 9 + 5 = 14; d/dv = 6.0, d/dmix = {1.0, 0}.
+	if _, err := VerifyLamCorpus(cCell5Aug, []LamProblem{
+		{
+			ID: "runCell5:",
+			Tests: []LamTestCase{{
+				In:  []any{map[string]any{"v": 3.0, "mix": map[string]any{"pair": []any{5.0, 9.0}}}},
+				Out: 14.0,
+			}},
+		},
+		{
+			ID: "runCell5:vjp:",
+			Tests: []LamTestCase{{
+				In: []any{
+					map[string]any{"v": 3.0, "mix": map[string]any{"pair": []any{5.0, 9.0}}},
+					2.0,
+				},
+				Out: map[string]any{
+					"dC": map[string]any{
+						"v":   12.0,
+						"mix": map[string]any{"pair": []any{2.0, 0.0}},
+					},
+				},
+			}},
+		},
+	}, false, checkMode); err != nil {
+		t.Fatalf("Item #3 VerifyLamCorpus(runCell5:vjp:): %v", err)
+	}
+
+	// 4. Metal scratch buffer cap: N=12000 scan fits within 12288-word (48 KB) Metal stack budget, while N=16384 and N=32768 scan reject cleanly;
+	//    meanwhile lazy pull-array `ifTrue:ifFalse:` streams on Metal at N=16384 and N=32768 with 0 stack words!
+	cMetalCap, err := ast.ParseCorpus(`
+kernel bigScan: f32[N] xs -> f32[N] [ xs scan: 0.0 into: [ :a :x | a + x ] ]
+kernel bigLazyBranch: f32[N] xs flag: i32 q -> f32[N] [
+    (q > 0) ifTrue: [ xs collect: [ :x | x * 2.0 ] ] ifFalse: [ xs collect: [ :x | x + 1.0 ] ]
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cMetalCap): %v", err)
+	}
+	kdBigScan := cMetalCap.KernelMap()["bigScan:"]
+	kdBigBr := cMetalCap.KernelMap()["bigLazyBranch:flag:"]
+	if _, err := CompileKernel(cMetalCap, kdBigScan, []Shape{ArrayShape(12000, ScalarShape(KindFloat))}, ArrayShape(12000, ScalarShape(KindFloat)), TargetMetal); err != nil {
+		t.Fatalf("Item #4: expected N=12000 scan to compile on Metal, got %v", err)
+	}
+	if HasMetalDevice() {
+		in12k := floatArrayVal(t, 12000, func(i int) float32 { return 1.0 })
+		got12k, err := EvalCompiledMetalKernel(cMetalCap, kdBigScan, []Value{in12k}, ArrayShape(12000, ScalarShape(KindFloat)))
+		if err != nil {
+			t.Fatalf("Item #4: live Metal execution of N=12000 scan failed: %v", err)
+		}
+		if got12k.Elems[11999].F32 != 12000.0 {
+			t.Fatalf("Item #4: live Metal N=12000 scan last elem = %v, want 12000", got12k.Elems[11999].F32)
+		}
+		in16k := floatArrayVal(t, 16384, func(i int) float32 { return 3.0 })
+		gotBr16k, err := EvalCompiledMetalKernel(cMetalCap, kdBigBr, []Value{in16k, IntVal(1)}, ArrayShape(16384, ScalarShape(KindFloat)))
+		if err != nil {
+			t.Fatalf("Item #4: live Metal execution of N=16384 lazy branch failed: %v", err)
+		}
+		if gotBr16k.Elems[16383].F32 != 6.0 {
+			t.Fatalf("Item #4: live Metal N=16384 lazy branch last elem = %v, want 6", gotBr16k.Elems[16383].F32)
+		}
+	}
+	for _, overN := range []int{16384, 32768} {
+		sh := ArrayShape(overN, ScalarShape(KindFloat))
+		if _, err := CompileKernel(cMetalCap, kdBigScan, []Shape{sh}, sh, TargetMetal); err == nil || !strings.Contains(err.Error(), "exceeds Metal per-thread memory limit") {
+			t.Fatalf("Item #4: expected N=%d scan to fail CompileKernel(TargetMetal) with memory limit, got %v", overN, err)
+		}
+		mkBr, err := CompileKernel(cMetalCap, kdBigBr, []Shape{sh, ScalarShape(KindInt)}, sh, TargetMetal)
+		if err != nil {
+			t.Fatalf("Item #4: expected N=%d lazy branch to stream cleanly on Metal, got %v", overN, err)
+		}
+		if strings.Contains(mkBr.Source, "phiarr") {
+			t.Fatalf("Item #4: expected N=%d lazy branch on Metal to use 0 phiarr stack arrays", overN)
+		}
+	}
+
+	// 5. Linear/polynomial code size on multi-read `self` (`Array >> twiceSelf`) and above-cap Metal shift chains.
+	var sbTwice strings.Builder
+	sbTwice.WriteString("Array >> twiceSelf [ self with: self collect: [ :a :b | a * 0.5 + b ] ]\n")
+	sbTwice.WriteString("kernel chain12: f32[N] xs -> f32[N] [\n    xs")
+	for i := 0; i < 12; i++ {
+		sbTwice.WriteString(" twiceSelf")
+	}
+	sbTwice.WriteString("\n]\n")
+	sbTwice.WriteString("kernel shift16: f32[N] xs -> f32[N] [\n    | x |\n    x := xs.\n")
+	for i := 0; i < 16; i++ {
+		sbTwice.WriteString("    x := x with: (x rotate: 1) collect: [ :a :b | (a + b) * 0.5 ].\n")
+	}
+	sbTwice.WriteString("    x\n]\n")
+	cChains, err := ast.ParseCorpus(sbTwice.String())
+	if err != nil {
+		t.Fatalf("ParseCorpus(cChains): %v", err)
+	}
+	for _, n := range []int{8, 4096} {
+		sh := ArrayShape(n, ScalarShape(KindFloat))
+		ck12, err := CompileKernel(cChains, cChains.KernelMap()["chain12:"], []Shape{sh}, sh, TargetC)
+		if err != nil {
+			t.Fatalf("Item #5 CompileKernel(chain12: C N=%d): %v", n, err)
+		}
+		mk12, err := CompileKernel(cChains, cChains.KernelMap()["chain12:"], []Shape{sh}, sh, TargetMetal)
+		if err != nil {
+			t.Fatalf("Item #5 CompileKernel(chain12: Metal N=%d): %v", n, err)
+		}
+		if lines := strings.Count(mk12.Source, "\n"); lines > 250 {
+			t.Fatalf("Item #5: expected linear Metal codegen for 12x twiceSelf at N=%d, got %d lines (<250 expected)", n, lines)
+		}
+		if lines := strings.Count(ck12.Source, "\n"); lines > 350 {
+			t.Fatalf("Item #5: expected linear C codegen for 12x twiceSelf at N=%d, got %d lines (<350 expected)", n, lines)
+		}
+	}
+	sh4096 := ArrayShape(4096, ScalarShape(KindFloat))
+	mkShift16, err := CompileKernel(cChains, cChains.KernelMap()["shift16:"], []Shape{sh4096}, sh4096, TargetMetal)
+	if err != nil {
+		t.Fatalf("Item #5 CompileKernel(shift16: Metal N=4096): %v", err)
+	}
+	if lines := strings.Count(mkShift16.Source, "\n"); lines > 800 {
+		t.Fatalf("Item #5: expected polynomial O(stages^2) Metal codegen for 16x shift chain at N=4096, got %d lines", lines)
+	}
+	// Verify numerical correctness of 12x twiceSelf (`(1.5)^12 * 2.0 = 259.4926758`).
+	want12 := float64(2.0 * math.Pow(1.5, 12))
+	if _, err := VerifyLamCorpus(cChains, []LamProblem{{
+		ID:    "chain12:",
+		Tests: []LamTestCase{{In: []any{[]any{2.0, 2.0, 2.0, 2.0}}, Out: []any{want12, want12, want12, want12}}},
+	}}, false, checkMode); err != nil {
+		t.Fatalf("Item #5 VerifyLamCorpus(chain12:): %v", err)
+	}
+
+	// 6 & Also-Noticed #1. Regenerating stale `lam grad -write` with TWO stale generated groups AND when a caller already invokes the VJP.
+	tmpDir := t.TempDir()
+	gradWriteHelper := func(path, target, custom string, inSpecs []string) error {
+		c, lErr := ast.LoadCorpusFileForGrad(path, target, custom)
+		if lErr != nil {
+			return lErr
+		}
+		var inSh []Shape
+		for _, sp := range inSpecs {
+			s, sErr := ParseShapeSpecWithCorpus(c, sp)
+			if sErr != nil {
+				return sErr
+			}
+			inSh = append(inSh, s)
+		}
+		res, dErr := DifferentiateTarget(c, target, GradOptions{InShapes: inSh, CustomName: custom})
+		if dErr != nil {
+			return dErr
+		}
+		_, wErr := WriteGradToFile(path, res, false)
+		return wErr
+	}
+
+	twoStalePath := filepath.Join(tmpDir, "two_stale.lam")
+	if err := os.WriteFile(twoStalePath, []byte(`module TwoStale
+
+shape Foo { f32 x. f32 y }
+Foo >> norm2 [ self x * self x + (self y * self y) ]
+Foo >> sum [ self x + self y ]
+`), 0644); err != nil {
+		t.Fatalf("WriteFile(twoStalePath): %v", err)
+	}
+	if err := gradWriteHelper(twoStalePath, "Foo.norm2", "", []string{"Foo"}); err != nil {
+		t.Fatalf("Item #6 initial Foo.norm2 grad: %v", err)
+	}
+	if err := gradWriteHelper(twoStalePath, "Foo.sum", "", []string{"Foo"}); err != nil {
+		t.Fatalf("Item #6 initial Foo.sum grad: %v", err)
+	}
+	// Add a third slot `f32 z` to `Foo` while keeping both stale VJPs in the file:
+	oldBytes, _ := os.ReadFile(twoStalePath)
+	staleSrc := strings.Replace(string(oldBytes), "shape Foo { f32 x. f32 y }", "shape Foo { f32 x. f32 y. f32 z }", 1)
+	staleSrc = strings.Replace(staleSrc, "Foo >> sum [ self x + self y ]", "Foo >> sum [ self x + self y + self z ]", 1)
+	if err := os.WriteFile(twoStalePath, []byte(staleSrc), 0644); err != nil {
+		t.Fatalf("WriteFile(staleSrc): %v", err)
+	}
+	if err := gradWriteHelper(twoStalePath, "Foo.norm2", "", []string{"Foo"}); err != nil {
+		t.Fatalf("Item #6 regenerate Foo.norm2 while Foo.sumVjp: is stale: %v", err)
+	}
+	if err := gradWriteHelper(twoStalePath, "Foo.sum", "", []string{"Foo"}); err != nil {
+		t.Fatalf("Item #6 regenerate Foo.sum second: %v", err)
+	}
+	if _, err := ast.LoadCorpusFile(twoStalePath); err != nil {
+		t.Fatalf("Item #6 full LoadCorpusFile after regenerating both stale VJPs: %v", err)
+	}
+
+	// Caller already calling `Main norm: x vjp: 1.0`:
+	callerPath := filepath.Join(tmpDir, "caller_vjp.lam")
+	if err := os.WriteFile(callerPath, []byte(`module Main
+
+norm: x [ x * x ]
+`), 0644); err != nil {
+		t.Fatalf("WriteFile(callerPath): %v", err)
+	}
+	if err := gradWriteHelper(callerPath, "Main.norm:", "", []string{"f32"}); err != nil {
+		t.Fatalf("Also-Noticed #1 initial Main.norm: grad: %v", err)
+	}
+	cbBytes, _ := os.ReadFile(callerPath)
+	withCaller := string(cbBytes) + "\nkernel k: f32 x -> f32 [ (Main norm: x vjp: 1.0) dX ]\n"
+	if err := os.WriteFile(callerPath, []byte(withCaller), 0644); err != nil {
+		t.Fatalf("WriteFile(withCaller): %v", err)
+	}
+	if err := gradWriteHelper(callerPath, "Main.norm:", "", []string{"f32"}); err != nil {
+		t.Fatalf("Also-Noticed #1 re-running lam grad -write when kernel k calls Main norm:vjp:: %v", err)
+	}
+	if _, err := ast.LoadCorpusFile(callerPath); err != nil {
+		t.Fatalf("Also-Noticed #1 LoadCorpusFile after re-write: %v", err)
+	}
+
+	// 7. Cross-target `-name` collision: `-word kernel.fooFwd: -name s:vjp:` then `-word kernel.sumSq: -name s:vjp:` is refused!
+	crossPath := filepath.Join(tmpDir, "cross_name.lam")
+	if err := os.WriteFile(crossPath, []byte(`module Main
+
+kernel fooFwd: f32 x -> f32 [ x * 3.0 ]
+kernel sumSq: f32 x -> f32 [ x * x ]
+`), 0644); err != nil {
+		t.Fatalf("WriteFile(crossPath): %v", err)
+	}
+	if err := gradWriteHelper(crossPath, "kernel.fooFwd:", "s:vjp:", nil); err != nil {
+		t.Fatalf("Item #7 first -name s:vjp: write: %v", err)
+	}
+	savedCross, _ := os.ReadFile(crossPath)
+	if err := gradWriteHelper(crossPath, "kernel.sumSq:", "s:vjp:", nil); err == nil || !strings.Contains(err.Error(), "s:vjp:") {
+		t.Fatalf("Item #7: expected cross-target -name s:vjp: collision error, got %v", err)
+	}
+	afterCross, _ := os.ReadFile(crossPath)
+	if string(afterCross) != string(savedCross) {
+		t.Fatalf("Item #7: crossPath modified after rejected cross-target -name overwrite")
+	}
+
+	// 8. Synthetic benchmark input on `examples/stencil3d/heat3d.lam` `laplacian:dims:dtAlpha:` with `N=4096` builds a `bench_c` that runs cleanly!
+	if HasCCompiler() {
+		cHeat, err := ast.LoadCorpusFile("../../examples/stencil3d/heat3d.lam")
+		if err != nil {
+			t.Fatalf("Item #8 LoadCorpusFile(heat3d.lam): %v", err)
+		}
+		kdLap := cHeat.KernelMap()["laplacian:dims:dtAlpha:"]
+		inSh, outSh, err := SpecializeKernelDims(cHeat, kdLap, "N=4096")
+		if err != nil {
+			t.Fatalf("Item #8 SpecializeKernelDims: %v", err)
+		}
+		benchDir := filepath.Join(tmpDir, "heat_bench")
+		if _, _, err := BuildBenchmarkBinariesFromShapes(cHeat, kdLap, inSh, outSh, benchDir); err != nil {
+			t.Fatalf("Item #8 BuildBenchmarkBinariesFromShapes: %v", err)
+		}
+		outCmd, err := exec.Command(filepath.Join(benchDir, "bench_c"), filepath.Join(benchDir, "input.bin"), filepath.Join(benchDir, "output.bin"), "2").CombinedOutput()
+		if err != nil {
+			t.Fatalf("Item #8 bench_c failed on synthetic N=4096 dims input: %v (%s)", err, string(outCmd))
+		}
+		if HasMetalDevice() {
+			outMtl, err := exec.Command(filepath.Join(benchDir, "bench_metal"), filepath.Join(benchDir, "input.bin"), filepath.Join(benchDir, "output_mtl.bin"), "2").CombinedOutput()
+			if err != nil {
+				t.Fatalf("Item #8 bench_metal failed on synthetic N=4096 dims input: %v (%s)", err, string(outMtl))
+			}
+		}
+	}
+
+	// 9. Also-Noticed #2: `lam check -backend both` accepts matching `vm=+Inf, c=+Inf` without reporting a mismatch.
+	cInf, err := ast.ParseCorpus(`
+kernel makeInf: f32 x -> f32 [ x + 1e39 ]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cInf): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cInf, []LamProblem{{
+		ID:    "makeInf:",
+		Tests: []LamTestCase{{In: []any{1.0}, Out: []any{}}},
+	}}, true, checkMode); err != nil {
+		t.Fatalf("Also-Noticed #2: expected vm=+Inf, c=+Inf to match, got %v", err)
+	}
+
+	// 10. Also-Noticed #3: `i32` inputs and results above `2^24` (`2082717209`, `-1`, `INT32_MAX`, `INT32_MIN`) preserve exact 32-bit values!
+	cBigI32, err := ast.ParseCorpus(`
+kernel bigHash: i32 x -> { i32. { i32. i32 } } [
+    | a |
+    a := x + 1082717209.
+    { a. { -1. 2147483647 } }
+]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cBigI32): %v", err)
+	}
+	bigHashMode := checkMode
+	if HasMetalDevice() {
+		bigHashMode = "all"
+	}
+	if _, err := VerifyLamCorpus(cBigI32, []LamProblem{{
+		ID: "bigHash:",
+		Tests: []LamTestCase{{
+			In:  []any{1000000000.0},
+			Out: map[string]any{"pair": []any{2082717209.0, map[string]any{"pair": []any{-1.0, 2147483647.0}}}},
+		}},
+	}}, true, bigHashMode); err != nil {
+		t.Fatalf("Also-Noticed #3 VerifyLamCorpus(bigHash:): %v", err)
+	}
+
+	// 11. Also-Noticed #4: Unmatched problem ID fails even without `-all` when another problem matches, and `"tests": []` fails!
+	cTwo, err := ast.ParseCorpus(`
+kernel first: f32 x -> f32 [ x + 1.0 ]
+`)
+	if err != nil {
+		t.Fatalf("ParseCorpus(cTwo): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cTwo, []LamProblem{
+		{ID: "first:", Tests: []LamTestCase{{In: []any{2.0}, Out: 3.0}}},
+		{ID: "nonExistent:", Tests: []LamTestCase{{In: []any{2.0}, Out: 3.0}}},
+	}, false, "vm"); err == nil || !strings.Contains(err.Error(), "missing kernel nonExistent:") {
+		t.Fatalf("Also-Noticed #4: expected missing kernel error even with requireAll=false, got %v", err)
+	}
+	if _, err := VerifyLamCorpus(cTwo, []LamProblem{
+		{ID: "first:", Tests: []LamTestCase{}},
+	}, false, "vm"); err == nil || !strings.Contains(err.Error(), "no test fixtures") {
+		t.Fatalf("Also-Noticed #4: expected empty tests:[] to fail VerifyLamCorpus, got %v", err)
 	}
 }
