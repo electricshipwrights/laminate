@@ -1071,11 +1071,19 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 		case "sin":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, libmSin(recv.AsF64())), nil
+			xf := recv.AsF64()
+			if !(xf >= -MaxTrigDomainRad && xf <= MaxTrigDomainRad) {
+				return true, Value{}, fmt.Errorf("sin: argument %g outside supported radian domain [-2^33, 2^33]", xf)
+			}
+			return true, makeTypedFloatVal(fk, libmSin(xf)), nil
 		case "cos":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
-			return true, makeTypedFloatVal(fk, libmCos(recv.AsF64())), nil
+			xf := recv.AsF64()
+			if !(xf >= -MaxTrigDomainRad && xf <= MaxTrigDomainRad) {
+				return true, Value{}, fmt.Errorf("cos: argument %g outside supported radian domain [-2^33, 2^33]", xf)
+			}
+			return true, makeTypedFloatVal(fk, libmCos(xf)), nil
 		case "exp":
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf

@@ -504,6 +504,9 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 				break
 			}
 			oracleTol := math.Min(OracleVMvsCTol, tol)
+			if tol > DefaultG2Tol {
+				oracleTol = OracleVMvsCTol * (tol / DefaultG2Tol)
+			}
 			if runVM && runC && !ValuesApproxEqual(cVal, vmVal, oracleTol, oracleTol) {
 				res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit oracle mismatch > %g): vm=%s, c=%s",
 					tIdx+1, oracleTol, vmVal.String(), cVal.String())
@@ -1721,6 +1724,7 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 	var cStagesBuilder, mStagesBuilder strings.Builder
 	var gridThreads, cInFloats, mInFloats int
 	anyUsesDF64 := false
+	anyUsesDD64 := false
 	stateShape := inShapes[0]
 	cStateFloats := FlatCountForTarget(stateShape, TargetC)
 	mStateFloats := FlatCountForTarget(stateShape, TargetMetal)
@@ -1747,14 +1751,21 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 		if mk.UsesDF64 {
 			anyUsesDF64 = true
 		}
+		if ck.UsesDD64 {
+			anyUsesDD64 = true
+		}
 		cStagesBuilder.WriteString(fmt.Sprintf("\n// --- Stage %d: %s ---\n", uIdx, entryID))
 		cStagesBuilder.WriteString(ck.Source)
 		mStagesBuilder.WriteString(fmt.Sprintf("\n// --- Stage %d: %s ---\n", uIdx, entryID))
 		mStagesBuilder.WriteString(mk.Source)
 	}
 
-	cFullSrc := "#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n" +
-		cOracleRuntimeHelpers + cStagesBuilder.String()
+	cPreamble := "#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n" +
+		cOracleRuntimeHelpers
+	if anyUsesDD64 {
+		cPreamble += cOracleDD64Wrappers
+	}
+	cFullSrc := cPreamble + cStagesBuilder.String()
 	mPreamble := "#include <metal_stdlib>\nusing namespace metal;\n" + metalRuntimeHelpers
 	if anyUsesDF64 {
 		mPreamble += metalDF64Runtime

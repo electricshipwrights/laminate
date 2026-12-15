@@ -139,14 +139,16 @@ inline df64 df64_sqrt(df64 a) {
     return df64_sqrt_nonneg(a);
 }
 inline df64 df64_load_ieee64(device const float* buf, int off) {
-    uint32_t lo = lam_f32_to_u32(buf[off]);
-    uint32_t hi = lam_f32_to_u32(buf[off + 1]);
+    device const uint32_t* ubuf = (device const uint32_t*)buf;
+    uint32_t lo = ubuf[off];
+    uint32_t hi = ubuf[off + 1];
     return df64_unpack_ieee64(((uint64_t)hi << 32) | (uint64_t)lo);
 }
 inline void df64_store_ieee64(device float* buf, int off, df64 v) {
     uint64_t bits = df64_pack_ieee64(v);
-    buf[off] = lam_u32_to_f32((uint32_t)(bits & 0xFFFFFFFFUL));
-    buf[off + 1] = lam_u32_to_f32((uint32_t)(bits >> 32));
+    device uint32_t* ubuf = (device uint32_t*)buf;
+    ubuf[off] = (uint32_t)(bits & 0xFFFFFFFFUL);
+    ubuf[off + 1] = (uint32_t)(bits >> 32);
 }
 `
 
@@ -370,12 +372,21 @@ LAM_INLINE df64_pio2_red df64_payne_hanek_pio2(df64 x, float pio2_0, float pio2_
     return out;
 }
 
+// df64_trig_in_domain enforces the documented [-2^33, 2^33] (+/- 8,589,934,592 rad) domain for sin/cos,
+// within which 49-bit df64 retains at least 16 fractional radian bits (< 7.6e-6 rad load quantization).
+LAM_INLINE bool df64_trig_in_domain(df64 x) {
+    if (!lam_isfinite32(x.hi)) return false;
+    if (x.hi > -8589934592.0f && x.hi < 8589934592.0f) return true;
+    if (x.hi == 8589934592.0f) return x.lo <= 0.0f;
+    if (x.hi == -8589934592.0f) return x.lo >= 0.0f;
+    return false;
+}
+
 LAM_INLINE df64_pair df64_sincos_eval(df64 x) {
     df64_pair res;
-    if (!lam_isfinite32(x.hi)) {
-        float nanv = x.hi - x.hi;
-        res.s = df64_make(nanv, 0.0f);
-        res.c = df64_make(nanv, 0.0f);
+    if (!df64_trig_in_domain(x)) {
+        res.s = df64_make(0.0f, 0.0f);
+        res.c = df64_make(0.0f, 0.0f);
         return res;
     }
     // 122-bit 5-limb expansion of pi/2 and 48-bit 2-limb expansion of 2/pi (plus 288-bit Payne-Hanek for |x| > 2^20):
@@ -645,7 +656,14 @@ LAM_INLINE df64 df64_unpack_ieee64(uint64_t bits) {
 
 // df64 (float hi, float lo) -> IEEE-754 binary64 (uint64_t) using exact round-to-nearest-even integer bit-ops.
 LAM_INLINE uint64_t df64_pack_ieee64(df64 x) {
-    if ((lam_f32_to_u32(x.lo) & 0x7FFFFFFFu) != 0u && lam_isfinite32(x.hi) && lam_isfinite32(x.lo)) {
+    // Only re-normalize via FP32 df64_two_sum when BOTH x.hi and x.lo have normal non-zero IEEE binary32
+    // exponents (1 <= exp < 255): Apple Metal GPUs run FP32 arithmetic with Denormals-Are-Zero (FTZ/DAZ), which
+    // would flush a subnormal x.lo limb (e.g. |x| ~ 1e-31 .. 1e-36) to 0.0f if passed through x.hi + x.lo.
+    uint32_t hb0 = lam_f32_to_u32(x.hi);
+    uint32_t lb0 = lam_f32_to_u32(x.lo);
+    uint32_t he0 = (hb0 >> 23) & 0xFFu;
+    uint32_t le0 = (lb0 >> 23) & 0xFFu;
+    if (he0 >= 1u && he0 < 0xFFu && le0 >= 1u && le0 < 0xFFu) {
         x = df64_two_sum(x.hi, x.lo);
     }
     uint32_t hb = lam_f32_to_u32(x.hi);
@@ -673,7 +691,7 @@ LAM_INLINE uint64_t df64_pack_ieee64(df64 x) {
     }
 
     uint32_t lb = lam_f32_to_u32(x.lo);
-    if ((lb & 0x7FFFFFFFu) == 0u || !lam_isfinite32(x.lo)) {
+    if ((lb & 0x7FFFFFFFu) == 0u || ((lb & 0x7F800000u) == 0x7F800000u)) {
         uint64_t e64 = (uint64_t)(E_hi + 1023);
         return ((uint64_t)hs << 63) | (e64 << 52) | (sig_hi & ((uint64_t)0x000FFFFFFFFFFFFFu));
     }

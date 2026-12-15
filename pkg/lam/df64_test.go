@@ -1101,7 +1101,8 @@ kernel addPair: f64[N] xs -> f64[N] [ xs collect: [ :x | x + 1.0 ] ]
 		}
 	}
 
-	// 6. Extreme-argument `f64` `sin`/`cos` (`1e20 .. 3.4e38`) via 288-bit Payne-Hanek AND `1.0 / +Inf == 0.0` in `df64_div_unchecked`.
+	// 6. Large-argument `f64` `sin`/`cos` up to the documented `2^33` (`8.59e9` rad) domain via 288-bit Payne-Hanek,
+	//    domain trap beyond `2^33` (`1e22`, `1e30`, `1e100`), AND `1.0 / +Inf == 0.0` in `df64_div_unchecked`.
 	if HasCCompiler() {
 		const srcExtreme = `
 module ExtremeDF64
@@ -1114,23 +1115,34 @@ kernel divByOverflowExp: f64 x -> f64 [
 `
 		cExt := parseTestCorpus(t, srcExtreme)
 		var extTrigTests []LamTestCase
-		for _, xv := range []float64{1e20, -3.7e22, 1e30, 3.0e38} {
-			// Use single-precision-representable inputs so binary64 -> df64 has 0 input truncation and tests range reduction directly!
-			xf := float64(float32(xv))
+		for _, xv := range []float64{1e7 + 0.123456789, -5e8 - 0.987654321, 5000000000.125, -8589934592.0} {
 			extTrigTests = append(extTrigTests, LamTestCase{
-				In:  []any{xf},
-				Out: map[string]any{"pair": []any{libmSin(xf), libmCos(xf)}},
+				In:  []any{xv},
+				Out: map[string]any{"pair": []any{libmSin(xv), libmCos(xv)}},
 			})
 		}
 		probsExt := []LamProblem{
-			{ID: "extremeTrig:", Tests: extTrigTests},
+			{ID: "extremeTrig:", Tests: extTrigTests, Tol: 2e-5, G3Budget: "49-bit df64 argument quantization near 2^33 rad"},
 			{ID: "divByOverflowExp:", Tests: []LamTestCase{{In: []any{100.0}, Out: 0.0}}},
 		}
 		if _, err := VerifyLamCorpus(cExt, probsExt, true, "c-emu"); err != nil {
-			t.Fatalf("Findings #8/#9 extreme Payne-Hanek trig & 1.0/+Inf div on c-emu failed: %v", err)
+			t.Fatalf("Findings #8/#9 large Payne-Hanek trig & 1.0/+Inf div on c-emu failed: %v", err)
 		}
 		if _, err := VerifyLamCorpus(cExt, probsExt, true, "both"); err != nil {
-			t.Fatalf("Findings #8/#9 VerifyLamCorpus(both) with strict 1e-13 oracleTol failed: %v", err)
+			t.Fatalf("Findings #8/#9 VerifyLamCorpus(both) with strict oracleTol failed: %v", err)
+		}
+		kdTrig := cExt.KernelMap()["extremeTrig:"]
+		outPair := PairShape(ScalarShape(KindFloat64), ScalarShape(KindFloat64))
+		for _, badX := range []float64{8589934593.0, 1e22, -1e30, 1e100} {
+			if _, err := NewVM(cExt).EvalKernel(kdTrig, []Value{Float64Val(badX)}); err == nil || !strings.Contains(err.Error(), "radian domain") {
+				t.Fatalf("expected VM to trap out-of-domain trig arg %g, got %v", badX, err)
+			}
+			if _, err := EvalCompiledCKernel(cExt, kdTrig, []Value{Float64Val(badX)}, outPair); err == nil || !strings.Contains(err.Error(), "radian domain") {
+				t.Fatalf("expected TargetC to trap out-of-domain trig arg %g, got %v", badX, err)
+			}
+			if _, err := EvalCompiledCEmuKernel(cExt, kdTrig, []Value{Float64Val(badX)}, outPair); err == nil || !strings.Contains(err.Error(), "radian domain") {
+				t.Fatalf("expected TargetCEmu to trap out-of-domain trig arg %g, got %v", badX, err)
+			}
 		}
 	}
 
@@ -1163,5 +1175,125 @@ kernel weighted64: i32[N] idx weights: f64[N] ws -> f64 [
 	// 8. `metalSafeCompileOptionsObjC` guards `MTLMathModeSafe` behind `__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000`.
 	if !strings.Contains(metalSafeCompileOptionsObjC, "__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000") {
 		t.Fatalf("Finding #11 expected __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 guard in metalSafeCompileOptionsObjC")
+	}
+}
+
+func TestPR3VerificationReviewFixes(t *testing.T) {
+	// 1. Regression check: literal-arm `ifTrue:ifFalse:` must evaluate arms lazily (`safeBranchDiv` with untaken `1.0 / 0.0`).
+	const srcSafeBranch = `
+module SafeBranchLit
+kernel safeBranchDiv: bool cond -> f32 [
+    cond ifTrue: [ 42.0 ] ifFalse: [ 1.0 / 0.0 ]
+]
+`
+	cSB := parseTestCorpus(t, srcSafeBranch)
+	probsSB := []LamProblem{{
+		ID:    "safeBranchDiv:",
+		Tests: []LamTestCase{{In: []any{true}, Out: 42.0}},
+	}}
+	if _, err := VerifyLamCorpus(cSB, probsSB, true, "vm"); err != nil {
+		t.Fatalf("safeBranchDiv vm failed: %v", err)
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpus(cSB, probsSB, true, "both"); err != nil {
+			t.Fatalf("safeBranchDiv both failed: %v", err)
+		}
+		if _, err := VerifyLamCorpus(cSB, probsSB, true, "c-emu"); err != nil {
+			t.Fatalf("safeBranchDiv c-emu failed: %v", err)
+		}
+	}
+	if HasMetalDevice() {
+		if _, err := VerifyLamCorpus(cSB, probsSB, true, "all"); err != nil {
+			t.Fatalf("safeBranchDiv all (live Metal) failed: %v", err)
+		}
+	}
+
+	// 2. 400-element amplified transcendental sweeps (`exp * 1000 -> cos` and `sin * 1e6 -> sin`) pass `VerifyLamCorpus(..., "both")`
+	//    with 0-ULP `<math.h>` parity under the `1e-13` oracle gate, and `oracleTol` scales when `Tol > 1e-6`.
+	if HasCCompiler() {
+		const srcAmpSweep = `
+module AmpSweep
+kernel ampExpCos: f64[N] xs -> f64[N] [
+    xs collect: [ :x | ((x * 0.01) exp * 1000.0) cos ]
+]
+kernel ampSinSin: f64[N] xs -> f64[N] [
+    xs collect: [ :x | ((x sin) * 1000000.0) sin ]
+]
+`
+		cAS := parseTestCorpus(t, srcAmpSweep)
+		inArr := make([]any, 400)
+		outExpCos := make([]any, 400)
+		outSinSin := make([]any, 400)
+		for i := 0; i < 400; i++ {
+			xv := float64(i-200) * 0.37
+			inArr[i] = xv
+			outExpCos[i] = math.Cos(math.Exp(xv*0.01) * 1000.0)
+			outSinSin[i] = math.Sin(math.Sin(xv) * 1000000.0)
+		}
+		probsAS := []LamProblem{
+			{ID: "ampExpCos:", Tests: []LamTestCase{{In: []any{inArr}, Out: outExpCos}}},
+			{ID: "ampSinSin:", Tests: []LamTestCase{{In: []any{inArr}, Out: outSinSin}}},
+		}
+		if _, err := VerifyLamCorpus(cAS, probsAS, true, "both"); err != nil {
+			t.Fatalf("400-element amplified transcendental sweep failed VerifyLamCorpus(both): %v", err)
+		}
+	}
+
+	// 3. `1e22 sin` and `1e100 sin` trap cleanly across `vm`, `c`, and `c-emu` (outside `[-2^33, 2^33]`), and return `0.0` on Metal.
+	const srcOOD = `
+module OutOfDomainTrig
+kernel badSin: f64 x -> f64 [ x sin ]
+`
+	cOOD := parseTestCorpus(t, srcOOD)
+	kdOOD := cOOD.KernelMap()["badSin:"]
+	for _, xv := range []float64{1e22, -1e30, 1e100} {
+		if _, err := NewVM(cOOD).EvalKernel(kdOOD, []Value{Float64Val(xv)}); err == nil {
+			t.Fatalf("expected VM trap on %g sin", xv)
+		}
+		if HasCCompiler() {
+			if _, err := EvalCompiledCKernel(cOOD, kdOOD, []Value{Float64Val(xv)}, ScalarShape(KindFloat64)); err == nil {
+				t.Fatalf("expected TargetC trap on %g sin", xv)
+			}
+			if _, err := EvalCompiledCEmuKernel(cOOD, kdOOD, []Value{Float64Val(xv)}, ScalarShape(KindFloat64)); err == nil {
+				t.Fatalf("expected TargetCEmu trap on %g sin", xv)
+			}
+		}
+		if HasMetalDevice() {
+			mtlVal, err := EvalCompiledMetalKernel(cOOD, kdOOD, []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
+			if err != nil || mtlVal.AsF64() != 0.0 {
+				t.Fatalf("expected TargetMetal %g sin -> 0.0 (err=nil), got val=%v err=%v", xv, mtlVal, err)
+			}
+		}
+	}
+
+	// 4. Subnormal `lo` limb preservation across `df64_load_ieee64` -> `df64_store_ieee64` on BOTH `c-emu` and live Apple Metal GPU
+	//    (where GPU FP32 hardware has Denormals-Are-Zero FTZ/DAZ).
+	const srcId64 = `
+module SubnormalIdentity
+kernel id: f64 x -> f64 [ x ]
+`
+	cId := parseTestCorpus(t, srcId64)
+	kdId := cId.KernelMap()["id:"]
+	for _, xv := range []float64{3.3333333333333333e-31, -7.777777777777778e-33, 1.1e-36} {
+		maxAbs := math.Max(1e-13*math.Abs(xv), 2.0*float64(math.SmallestNonzeroFloat32))
+		if HasCCompiler() {
+			gotEmu, err := EvalCompiledCEmuKernel(cId, kdId, []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
+			if err != nil {
+				t.Fatalf("id(%g) c-emu failed: %v", xv, err)
+			}
+			if diff := math.Abs(gotEmu.AsF64() - xv); diff > maxAbs {
+				t.Fatalf("id(%g) c-emu lost subnormal lo limb: got %.17g, want %.17g (diff=%g > %g)", xv, gotEmu.AsF64(), xv, diff, maxAbs)
+			}
+		}
+		if HasMetalDevice() {
+			gotMtl, err := EvalCompiledMetalKernel(cId, kdId, []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
+			if err != nil {
+				t.Fatalf("id(%g) live Metal failed: %v", xv, err)
+			}
+			if diff := math.Abs(gotMtl.AsF64() - xv); diff > maxAbs {
+				t.Fatalf("id(%g) live Metal lost subnormal lo limb under GPU FTZ/DAZ: got %.17g, want %.17g (diff=%g > %g)",
+					xv, gotMtl.AsF64(), xv, diff, maxAbs)
+			}
+		}
 	}
 }

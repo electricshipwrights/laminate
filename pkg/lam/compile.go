@@ -368,6 +368,11 @@ type symEnv struct {
 	self    SymVal
 }
 
+// MaxTrigDomainRad (`2^33 = 8,589,934,592` rad) is the maximum supported `|x|` for `sin` and `cos`:
+// within `[-2^33, 2^33]`, 49-bit `df64` on `c-emu` and Metal retains >= 16 fractional radian bits (`< 7.6e-6` rad);
+// outside this domain (or on non-finite inputs), VM, C, and `c-emu` trap rather than returning truncated phase or NaN.
+const MaxTrigDomainRad = 8589934592.0
+
 // MaxArrayLen is the largest array length (and flat ABI buffer size) Laminate accepts: generated C and Metal
 // index arrays and buffers with 32-bit `int`.
 const MaxArrayLen = math.MaxInt32
@@ -395,6 +400,7 @@ type compiler struct {
 	nextID            int
 	depth             int
 	usesDF64          bool
+	usesDD64          bool
 	metalScratchWords int
 	heapScopes        [][]string
 	nextScopeID       int
@@ -764,9 +770,17 @@ func (c *compiler) makePolyUnary(op string, a SymVal) SymVal {
 		case "negated":
 			res = -av
 		case "sin":
-			res = libmSin(av)
+			if !(av >= -MaxTrigDomainRad && av <= MaxTrigDomainRad) {
+				canFold = false
+			} else {
+				res = libmSin(av)
+			}
 		case "cos":
-			res = libmCos(av)
+			if !(av >= -MaxTrigDomainRad && av <= MaxTrigDomainRad) {
+				canFold = false
+			} else {
+				res = libmCos(av)
+			}
 		case "exp":
 			res = libmExp(av)
 		case "sqrt":
@@ -944,17 +958,33 @@ func (c *compiler) emitConcreteFloatUnary(fk Kind, op string, a SymVal) SymVal {
 			return c.letScalar(KindFloat64, fmt.Sprintf("df64_neg(%s)", as.Expr))
 		}
 		return c.letScalar(fk, fmt.Sprintf("(-(%s))", as.Expr))
-	case "sin", "cos", "exp":
+	case "sin", "cos":
 		if c.target == TargetC {
-			return c.letScalar(fk, fmt.Sprintf("%s(%s)", op, as.Expr))
+			c.usesDD64 = true
+			return c.letScalar(fk, fmt.Sprintf("lam_%s64(%s)", op, as.Expr))
 		}
 		if fk == KindFloat64 {
+			if c.target == TargetCEmu {
+				return c.letScalar(KindFloat64, fmt.Sprintf("lam_df64_%s(%s)", op, as.Expr))
+			}
 			return c.letScalar(KindFloat64, fmt.Sprintf("df64_%s(%s)", op, as.Expr))
 		}
 		if c.target == TargetMetal {
-			return c.letScalar(KindFloat, fmt.Sprintf("%s(%s)", op, as.Expr))
+			return c.letScalar(KindFloat, fmt.Sprintf("lam_%s32(%s)", op, as.Expr))
 		}
-		return c.letScalar(KindFloat, fmt.Sprintf("%sf(%s)", op, as.Expr))
+		return c.letScalar(KindFloat, fmt.Sprintf("lam_%s32(%s)", op, as.Expr))
+	case "exp":
+		if c.target == TargetC {
+			c.usesDD64 = true
+			return c.letScalar(fk, fmt.Sprintf("lam_exp64(%s)", as.Expr))
+		}
+		if fk == KindFloat64 {
+			return c.letScalar(KindFloat64, fmt.Sprintf("df64_exp(%s)", as.Expr))
+		}
+		if c.target == TargetMetal {
+			return c.letScalar(KindFloat, fmt.Sprintf("exp(%s)", as.Expr))
+		}
+		return c.letScalar(KindFloat, fmt.Sprintf("expf(%s)", as.Expr))
 	case "sqrt":
 		if c.target == TargetC {
 			return c.letScalar(fk, fmt.Sprintf("lam_sqrt64(%s)", as.Expr))
@@ -3402,6 +3432,7 @@ type CompiledKernel struct {
 	OutFloats   int // number of buffer elements (`double` slots on TargetC; 32-bit `float` words on TargetCEmu/TargetMetal)
 	GridThreads int // N if parallel top-level array output, else 1
 	UsesDF64    bool
+	UsesDD64    bool
 }
 
 const cCommonTrapHelpers = `
@@ -3443,6 +3474,20 @@ static inline double lam_sqrt64(double x) {
 }
 `
 
+const cOracleDD64Wrappers = cDD64MathHelpers + `
+static inline double lam_sin64(double x) {
+    if (__builtin_expect(!(x >= -8589934592.0 && x <= 8589934592.0), 0)) lam_trap("sin: argument outside supported radian domain [-2^33, 2^33]");
+    return lam_dd_sin64(x);
+}
+static inline double lam_cos64(double x) {
+    if (__builtin_expect(!(x >= -8589934592.0 && x <= 8589934592.0), 0)) lam_trap("cos: argument outside supported radian domain [-2^33, 2^33]");
+    return lam_dd_cos64(x);
+}
+static inline double lam_exp64(double x) {
+    return lam_dd_exp64(x);
+}
+`
+
 const cEmuRuntimeHelpers = cCommonTrapHelpers + `
 static inline int lam_read_i32(const float* buf, int idx) {
     int v;
@@ -3460,6 +3505,14 @@ static inline float lam_sqrt32(float x) {
     if (__builtin_expect(x < -1e-6f, 0)) lam_trap("sqrt: negative argument");
     return sqrtf(x < 0.0f ? 0.0f : x);
 }
+static inline float lam_sin32(float x) {
+    if (__builtin_expect(!(x >= -8589934592.0f && x <= 8589934592.0f), 0)) lam_trap("sin: argument outside supported radian domain [-2^33, 2^33]");
+    return sinf(x);
+}
+static inline float lam_cos32(float x) {
+    if (__builtin_expect(!(x >= -8589934592.0f && x <= 8589934592.0f), 0)) lam_trap("cos: argument outside supported radian domain [-2^33, 2^33]");
+    return cosf(x);
+}
 `
 
 const cEmuDF64TrapHelpers = `
@@ -3470,6 +3523,14 @@ static inline df64 lam_df64_div(df64 a, df64 b) {
 static inline df64 lam_df64_sqrt(df64 x) {
     if (__builtin_expect(x.hi < -1e-6f, 0)) lam_trap("sqrt: negative argument");
     return df64_sqrt(x);
+}
+static inline df64 lam_df64_sin(df64 x) {
+    if (__builtin_expect(!df64_trig_in_domain(x), 0)) lam_trap("sin: argument outside supported radian domain [-2^33, 2^33]");
+    return df64_sin(x);
+}
+static inline df64 lam_df64_cos(df64 x) {
+    if (__builtin_expect(!df64_trig_in_domain(x), 0)) lam_trap("cos: argument outside supported radian domain [-2^33, 2^33]");
+    return df64_cos(x);
 }
 `
 
@@ -3493,6 +3554,12 @@ inline int euclid_mod(int a, int b) {
 }
 inline int lam_clamp_at(int idx, int len) {
     return idx < 0 ? 0 : (idx >= len ? len - 1 : idx);
+}
+inline float lam_sin32(float x) {
+    return (x >= -8589934592.0f && x <= 8589934592.0f) ? sin(x) : 0.0f;
+}
+inline float lam_cos32(float x) {
+    return (x >= -8589934592.0f && x <= 8589934592.0f) ? cos(x) : 0.0f;
 }
 `
 
@@ -3706,6 +3773,9 @@ func compileBodyInternal(
 		} else {
 			sb.WriteString("#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
 			sb.WriteString(cOracleRuntimeHelpers)
+			if comp.usesDD64 {
+				sb.WriteString(cOracleDD64Wrappers)
+			}
 		}
 	}
 	sb.WriteString(fnBody.String())
@@ -3720,5 +3790,6 @@ func compileBodyInternal(
 		OutFloats:   outFloats,
 		GridThreads: gridThreads,
 		UsesDF64:    comp.usesDF64,
+		UsesDD64:    comp.usesDD64,
 	}, nil
 }
