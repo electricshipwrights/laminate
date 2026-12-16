@@ -28,6 +28,7 @@ const (
 	OpToF64
 	OpAsTuple
 	OpTupleProj // 1-based tuple projection (`._1`, `._2`, ...) stored in Expr.TupleIdx
+	OpCopy      // `.copy(f1 = v1, ...)` on a `case class` (`Keywords = fieldNames`, `Args = newVals`)
 
 	// Scalar arithmetic & transcendentals
 	OpAdd
@@ -369,6 +370,8 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 		return "asTuple"
 	case OpTupleProj:
 		return "._"
+	case OpCopy:
+		return "copy"
 	case OpAdd:
 		return "+"
 	case OpSub:
@@ -542,6 +545,145 @@ func MakeTupleProj(recv Expr, idx int) Expr {
 		TupleIdx: idx,
 		Receiver: &r,
 	}
+}
+
+// MakeCopySend constructs a `case class` `.copy(f1 = v1, ...)` expression.
+func MakeCopySend(recv Expr, fields []string, vals []Expr) Expr {
+	r := recv.Clone()
+	kws := append([]string(nil), fields...)
+	args := make([]Expr, len(vals))
+	for i := range vals {
+		args[i] = vals[i].Clone()
+	}
+	return Expr{
+		Kind:     ExprSend,
+		Op:       OpCopy,
+		Receiver: &r,
+		Keywords: kws,
+		Args:     args,
+	}
+}
+
+// ScalaMethodName returns the Scala method/operator identifier corresponding to `op` when `op`
+// can also resolve to a user-defined `case class` / `extension` method or field read.
+func (op PrimOp) ScalaMethodName() string {
+	switch op {
+	case OpAdd:
+		return "+"
+	case OpSub:
+		return "-"
+	case OpMul:
+		return "*"
+	case OpDiv:
+		return "/"
+	case OpMod:
+		return "%"
+	case OpNeg:
+		return "unary_-"
+	case OpEq:
+		return "=="
+	case OpNe:
+		return "!="
+	case OpLt:
+		return "<"
+	case OpGt:
+		return ">"
+	case OpLe:
+		return "<="
+	case OpGe:
+		return ">="
+	case OpSin:
+		return "sin"
+	case OpCos:
+		return "cos"
+	case OpExp:
+		return "exp"
+	case OpSqrt:
+		return "sqrt"
+	case OpSize:
+		return "size"
+	case OpRotate:
+		return "rotate"
+	case OpSlice:
+		return "slice"
+	case OpMap:
+		return "map"
+	case OpZip:
+		return "zip"
+	case OpFoldLeft:
+		return "foldLeft"
+	case OpScan:
+		return "scan"
+	}
+	return ""
+}
+
+// EffectiveSelector returns `e.Selector` when populated, or `e.Op.ScalaMethodName()` in `DialectScala`
+// so overloaded operators (`+`, `unary_-`), methods (`Complex.exp`), and field names (`box.size`) resolve cleanly.
+func (e Expr) EffectiveSelector(dialect SyntaxDialect) string {
+	if e.Selector != "" {
+		return e.Selector
+	}
+	if dialect == DialectScala && e.Op != OpNone {
+		return e.Op.ScalaMethodName()
+	}
+	return ""
+}
+
+// IsScalaOverloadableOperator reports whether `sel` is one of the 12 overloadable Scala operators (§4.3).
+func IsScalaOverloadableOperator(sel string) bool {
+	switch sel {
+	case "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "unary_-":
+		return true
+	}
+	return false
+}
+
+// IsScalaBuiltinMethodOnReceiver reports whether defining `(recv, sel)` in Scala `.lam`/`.lay`
+// would shadow a non-overloadable built-in primitive (§4.3).
+func IsScalaBuiltinMethodOnReceiver(recv, sel string) bool {
+	switch sel {
+	case "toF32", "toF64", "solves", "copy":
+		return true
+	}
+	switch recv {
+	case "Float":
+		switch sel {
+		case "+", "-", "*", "/", "unary_-", "sin", "cos", "exp", "sqrt",
+			"==", "!=", "<", ">", "<=", ">=":
+			return true
+		}
+	case "Int":
+		switch sel {
+		case "+", "-", "*", "/", "%", "unary_-", "sin", "cos", "exp", "sqrt",
+			"==", "!=", "<", ">", "<=", ">=", "until":
+			return true
+		}
+	case "Number":
+		switch sel {
+		case "+", "-", "*", "/", "%", "unary_-", "sin", "cos", "exp", "sqrt",
+			"==", "!=", "<", ">", "<=", ">=":
+			return true
+		}
+	case "Bool":
+		switch sel {
+		case "==", "!=", "!", "&&", "||":
+			return true
+		}
+	case "Array":
+		switch sel {
+		case "==", "!=", "size", "apply", "rotate", "slice", "shift3d",
+			"map", "zip", "foldLeft", "scan":
+			return true
+		}
+	case "Buffer":
+		switch sel {
+		case "size", "rows", "cols", "apply", "view", "toBuf", "unzipToBuf",
+			"shift3d", "map", "zip", "tabulate2d", "fold", "sum", "reduce2d", "scatterAdd":
+			return true
+		}
+	}
+	return false
 }
 
 // MakeArrLit constructs a fixed-size per-thread array literal expression `Arr(e0, e1, ...)`.

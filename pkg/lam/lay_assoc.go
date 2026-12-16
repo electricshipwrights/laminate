@@ -987,9 +987,11 @@ func AnalyzeLayAssociativeFold(
 				args[i] = av
 			}
 
+			effSel := ex.EffectiveSelector(dialect)
+
 			// Block unquoting:
 			if recv.shape.Kind == KindQuot {
-				if op == ast.OpApplyQuot {
+				if op == ast.OpApplyQuot || op == ast.OpAt {
 					if len(recv.quotPars) != len(args) {
 						return layAssocVal{}, fmt.Errorf("%s expects %d block parameters", ast.FormatSendLabel(dialect, ex), len(args))
 					}
@@ -1001,10 +1003,34 @@ func AnalyzeLayAssociativeFold(
 				}
 			}
 
-			// Shape slot read & tuple conversion:
+			// Shape slot read, `.copy(...)`, & tuple conversion:
 			if recv.shape.Kind == KindShape {
-				if ex.Selector != "" {
-					if idx := recv.shape.SlotIndex(ex.Selector); idx >= 0 && len(args) == 0 {
+				if op == ast.OpCopy {
+					sd, ok := shapeMap[recv.shape.ShapeName]
+					if !ok {
+						return layAssocVal{}, fmt.Errorf("unknown shape %q", recv.shape.ShapeName)
+					}
+					nextFields := make([]layAssocVal, len(sd.Slots))
+					copy(nextFields, recv.fields)
+					for k, kw := range ex.Keywords {
+						idx := recv.shape.SlotIndex(kw)
+						if idx < 0 {
+							return layAssocVal{}, fmt.Errorf("case class %s has no field %q in .copy(...)", sd.Name, kw)
+						}
+						nextFields[idx] = args[k]
+					}
+					argShapes := make([]Shape, len(sd.Slots))
+					for i := range nextFields {
+						argShapes[i] = nextFields[i].shape
+					}
+					sh, err := ConstructNominalShape(shapeMap, sd, argShapes)
+					if err != nil {
+						return layAssocVal{}, err
+					}
+					return layAssocVal{shape: sh, fields: nextFields}, nil
+				}
+				if effSel != "" && op != ast.OpToF32 && op != ast.OpToF64 && op != ast.OpSolves {
+					if idx := recv.shape.SlotIndex(effSel); idx >= 0 && len(args) == 0 {
 						return recv.fields[idx], nil
 					}
 				}
@@ -1021,10 +1047,14 @@ func AnalyzeLayAssociativeFold(
 			}
 
 			// User instance method dispatch:
-			if ex.Selector != "" {
-				if md, ok := c.LookupInstanceMethod(recv.shape.ReceiverTypeName(), ex.Selector); ok {
+			if effSel != "" {
+				if md, ok := c.LookupInstanceMethod(recv.shape.ReceiverTypeName(), effSel); ok {
 					if md.IsLay {
 						return layAssocVal{}, fmt.Errorf("per-thread .lay %s block cannot invoke .lay stage method %q", foldName, md.Key())
+					}
+					callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, ex.ArgNames, md.Key())
+					if rErr != nil {
+						return layAssocVal{}, rErr
 					}
 					callee := &layAssocEnv{
 						vars:    make(map[string]layAssocVal, len(md.Params)),
@@ -1032,7 +1062,7 @@ func AnalyzeLayAssociativeFold(
 						self:    recv,
 					}
 					for i, p := range md.Params {
-						callee.vars[p] = args[i]
+						callee.vars[p] = callArgs[i]
 					}
 					return evalBody(md.Body, callee)
 				}

@@ -417,11 +417,12 @@ func (s SlotDecl) Clone() SlotDecl {
 	return SlotDecl{Type: s.Type.Clone(), Name: s.Name}
 }
 
-// ShapeDecl represents `shape Name[Dims?] { Type slot. ... }`.
+// ShapeDecl represents `shape Name[Dims?] { Type slot. ... }` or Scala `case class Name(f1, ...)`.
 type ShapeDecl struct {
 	Name         string
 	Module       string
 	IsLay        bool
+	Untyped      bool // true for Scala `.lam` `case class`es without a companion `.lay` layout refinement
 	DimParams    []string
 	Slots        []SlotDecl
 	ImportedFrom string
@@ -438,6 +439,7 @@ func (s ShapeDecl) Clone() ShapeDecl {
 		Name:         s.Name,
 		Module:       s.Module,
 		IsLay:        s.IsLay,
+		Untyped:      s.Untyped,
 		DimParams:    append([]string(nil), s.DimParams...),
 		Slots:        slots,
 		ImportedFrom: s.ImportedFrom,
@@ -490,6 +492,7 @@ type MethodDecl struct {
 	IsBinary     bool
 	Keywords     []string
 	Params       []string
+	ParamClauses [][]string // Scala parameter clauses (e.g. `def f(a, b)(c)` -> `[["a","b"], ["c"]]`)
 	Body         Body
 	ImportedFrom string
 	StartByte    int
@@ -506,6 +509,13 @@ func (m MethodDecl) Key() string {
 }
 
 func (m MethodDecl) Clone() MethodDecl {
+	var clauses [][]string
+	if len(m.ParamClauses) > 0 {
+		clauses = make([][]string, len(m.ParamClauses))
+		for i := range m.ParamClauses {
+			clauses[i] = append([]string(nil), m.ParamClauses[i]...)
+		}
+	}
 	return MethodDecl{
 		IsInstance:   m.IsInstance,
 		IsLay:        m.IsLay,
@@ -515,6 +525,7 @@ func (m MethodDecl) Clone() MethodDecl {
 		IsBinary:     m.IsBinary,
 		Keywords:     append([]string(nil), m.Keywords...),
 		Params:       append([]string(nil), m.Params...),
+		ParamClauses: clauses,
 		Body:         m.Body.Clone(),
 		ImportedFrom: m.ImportedFrom,
 		StartByte:    m.StartByte,
@@ -636,16 +647,18 @@ type Expr struct {
 	BlockBody *Body
 
 	// ExprSend fields:
-	Op           PrimOp // typed built-in primitive opcode (OpNone for user sends / slot reads / constructors)
-	TupleIdx     int    // 1-based tuple projection index when Op == OpTupleProj
-	Receiver     *Expr
-	Selector     string
-	IsBinary     bool
-	Keywords     []string
-	Args         []Expr
-	SendKind     StaticSendKind
-	TargetShape  string // non-empty for SendShapeCtor / SendShapeFromTuple
-	TargetModule string // canonical `<ModuleName>` for SendModuleMethod
+	Op            PrimOp // typed built-in primitive opcode (OpNone for user sends / slot reads / constructors)
+	TupleIdx      int    // 1-based tuple projection index when Op == OpTupleProj
+	Receiver      *Expr
+	Selector      string
+	IsBinary      bool
+	Keywords      []string
+	Args          []Expr
+	ArgNames      []string // optional per-arg `paramName` (`""` for positional) when named args await method dispatch
+	NamedArgCount int      // count of `name = expr` slots at this call site for `L_static` (§8.2)
+	SendKind      StaticSendKind
+	TargetShape   string // non-empty for SendShapeCtor / SendShapeFromTuple
+	TargetModule  string // canonical `<ModuleName>` for SendModuleMethod
 }
 
 func (e Expr) Clone() Expr {
@@ -670,6 +683,9 @@ func (e Expr) Clone() Expr {
 	if len(e.Keywords) > 0 {
 		out.Keywords = append([]string(nil), e.Keywords...)
 	}
+	if len(e.ArgNames) > 0 {
+		out.ArgNames = append([]string(nil), e.ArgNames...)
+	}
 	if len(e.Args) > 0 {
 		out.Args = make([]Expr, len(e.Args))
 		for i := range e.Args {
@@ -679,9 +695,71 @@ func (e Expr) Clone() Expr {
 	return out
 }
 
+// ReorderNamedArgs validates and reorders positional-then-named arguments (`argNames[i] == ""` for positional)
+// into `paramNames` declaration order (§3.2).
+func ReorderNamedArgs[T any](paramNames []string, args []T, argNames []string, calleeLabel string) ([]T, error) {
+	if len(args) != len(paramNames) {
+		return nil, fmt.Errorf("%s expects %d arguments (%s), got %d",
+			calleeLabel, len(paramNames), strings.Join(paramNames, ", "), len(args))
+	}
+	if len(argNames) == 0 {
+		return args, nil
+	}
+	hasNamed := false
+	for _, n := range argNames {
+		if n != "" {
+			hasNamed = true
+			break
+		}
+	}
+	if !hasNamed {
+		return args, nil
+	}
+	paramIdx := make(map[string]int, len(paramNames))
+	for i, p := range paramNames {
+		paramIdx[p] = i
+	}
+	out := make([]T, len(paramNames))
+	filled := make([]bool, len(paramNames))
+	seenNamed := false
+	for i, arg := range args {
+		name := ""
+		if i < len(argNames) {
+			name = argNames[i]
+		}
+		if name == "" {
+			if seenNamed {
+				return nil, fmt.Errorf("%s: positional argument cannot follow named arguments", calleeLabel)
+			}
+			out[i] = arg
+			filled[i] = true
+			continue
+		}
+		seenNamed = true
+		idx, ok := paramIdx[name]
+		if !ok {
+			return nil, fmt.Errorf("%s has no parameter named %q (expected %s)",
+				calleeLabel, name, strings.Join(paramNames, ", "))
+		}
+		if filled[idx] {
+			return nil, fmt.Errorf("%s: parameter %q specified more than once", calleeLabel, name)
+		}
+		out[idx] = arg
+		filled[idx] = true
+	}
+	return out, nil
+}
+
+// ManglePackageName converts a dotted Scala package name (`hydro.kochin`) into its injective
+// dot-free module identifier (`hydro__kochin`) per §8.1.
+func ManglePackageName(pkg string) string {
+	return strings.ReplaceAll(pkg, ".", "__")
+}
+
 // Corpus holds a parsed, import-resolved, and DAG-sorted Value Smalltalk program.
 type Corpus struct {
 	Dialect   SyntaxDialect
+	Package   string // dotted Scala package name (e.g. "stdlib.complex", "hydro.kochin")
 	Module    string
 	IsLay     bool
 	Imports   []ImportDecl
@@ -700,6 +778,7 @@ type Corpus struct {
 func (c *Corpus) Clone() *Corpus {
 	out := &Corpus{
 		Dialect:       c.Dialect,
+		Package:       c.Package,
 		Module:        c.Module,
 		IsLay:         c.IsLay,
 		Imports:       append([]ImportDecl(nil), c.Imports...),
@@ -873,7 +952,7 @@ func FormatExpr(e Expr) string {
 		sb.WriteString(" ]")
 		return sb.String()
 	case ExprSend:
-		if e.Selector == "" && e.Op != OpNone {
+		if (e.Selector == "" && e.Op != OpNone) || e.Op == OpCopy {
 			return formatScalaPrimExpr(e)
 		}
 		tier := exprPrecTier(e)
@@ -936,6 +1015,17 @@ func formatScalaPrimExpr(e Expr) string {
 	}
 	if e.Op == OpTupleProj {
 		return fmt.Sprintf("(%s)._%d", recvStr, e.TupleIdx)
+	}
+	if e.Op == OpCopy {
+		parts := make([]string, len(e.Args))
+		for i, a := range e.Args {
+			kw := "?"
+			if i < len(e.Keywords) {
+				kw = e.Keywords[i]
+			}
+			parts[i] = kw + " = " + FormatExpr(a)
+		}
+		return fmt.Sprintf("(%s).copy(%s)", recvStr, strings.Join(parts, ", "))
 	}
 	switch e.Op {
 	case OpNeg:

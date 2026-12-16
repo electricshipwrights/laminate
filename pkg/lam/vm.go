@@ -1118,15 +1118,35 @@ func (vm *VM) evalSend(e ast.Expr, env *vmEnv) (Value, error) {
 		return projectTupleValue(recv, e.TupleIdx)
 	}
 
-	// 1. Synthesized shape slot readers & tuple conversion
+	effSel := e.EffectiveSelector(dialect)
+
+	// 1. Synthesized shape slot readers, `.copy(...)`, & tuple conversion
 	if recv.Kind == KindShape {
-		if e.Selector != "" {
-			if idx := recv.Shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
+		if op == ast.OpCopy {
+			return vm.evalShapeCopy(recv, e.Keywords, args)
+		}
+		if effSel != "" && op != ast.OpToF32 && op != ast.OpToF64 && op != ast.OpSolves {
+			if idx := recv.Shape.SlotIndex(effSel); idx >= 0 && len(args) == 0 {
 				return recv.Fields[idx], nil
 			}
 		}
 		if op == ast.OpAsTuple && len(args) == 0 && len(recv.Fields) >= 2 {
 			return TupleVal(recv.Fields)
+		}
+		// Allow user-overloaded `==` / `!=` on a `case class` before synthesized structural equality.
+		if (op == ast.OpEq || op == ast.OpNe) && effSel != "" {
+			recvType := recv.Shape.ReceiverTypeName()
+			if md, ok := vm.Corpus.LookupInstanceMethod(recvType, effSel); ok {
+				callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+				if rErr != nil {
+					return Value{}, rErr
+				}
+				mEnv := &vmEnv{vars: make(map[string]Value, len(md.Params)), hasSelf: true, self: recv}
+				for i, p := range md.Params {
+					mEnv.vars[p] = callArgs[i]
+				}
+				return vm.EvalBody(md.Body, mEnv)
+			}
 		}
 	}
 
@@ -1139,15 +1159,19 @@ func (vm *VM) evalSend(e ast.Expr, env *vmEnv) (Value, error) {
 
 	// 3. User instance methods via trait lookup chain
 	recvType := recv.Shape.ReceiverTypeName()
-	if e.Selector != "" {
-		if md, ok := vm.Corpus.LookupInstanceMethod(recvType, e.Selector); ok {
+	if effSel != "" {
+		if md, ok := vm.Corpus.LookupInstanceMethod(recvType, effSel); ok {
+			callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+			if rErr != nil {
+				return Value{}, rErr
+			}
 			mEnv := &vmEnv{
 				vars:    make(map[string]Value, len(md.Params)),
 				hasSelf: true,
 				self:    recv,
 			}
 			for i, p := range md.Params {
-				mEnv.vars[p] = args[i]
+				mEnv.vars[p] = callArgs[i]
 			}
 			return vm.EvalBody(md.Body, mEnv)
 		}
@@ -1195,12 +1219,18 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 		return true, res, err
 	}
 
-	// Block / lambda closure application
+	// Block / lambda closure application (`f(...)` parses as `OpAt` or `OpApplyQuot`)
 	if recv.Kind == KindQuot {
-		if op == ast.OpApplyQuot {
+		if op == ast.OpApplyQuot || op == ast.OpAt {
 			res, err := vm.evalBlock(recv, args, opName)
 			return true, res, err
 		}
+	}
+
+	// Implicit equation AD & residual verifier: `x.solves(resTol) { s => r(s) }` (§5.1)
+	if op == ast.OpSolves && len(args) == 2 {
+		res, err := vm.evalSolves(dialect, recv, args[0], args[1], opName)
+		return true, res, err
 	}
 
 	// Numeric receivers (`Float`, `Int`)
@@ -1503,7 +1533,15 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			}
 			vm.OpHalfUnits += 2 // 1.0
 			out := BoolVal(recv.Bool && args[0].Bool)
-			out.Fault = recv.Fault | args[0].Fault
+			if dialect == ast.DialectScala {
+				// Per-thread `a && b` lowers to `select(a, b, false)` (§3.3, §6.2), masking `b`'s fault taint when `a` is false.
+				out.Fault = recv.Fault
+				if recv.Bool {
+					out.Fault |= args[0].Fault
+				}
+			} else {
+				out.Fault = recv.Fault | args[0].Fault
+			}
 			return true, out, nil
 		case ast.OpOr:
 			if args[0].Kind != KindBool {
@@ -1511,7 +1549,15 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			}
 			vm.OpHalfUnits += 2 // 1.0
 			out := BoolVal(recv.Bool || args[0].Bool)
-			out.Fault = recv.Fault | args[0].Fault
+			if dialect == ast.DialectScala {
+				// Per-thread `a || b` lowers to `select(a, true, b)` (§3.3, §6.2), masking `b`'s fault taint when `a` is true.
+				out.Fault = recv.Fault
+				if !recv.Bool {
+					out.Fault |= args[0].Fault
+				}
+			} else {
+				out.Fault = recv.Fault | args[0].Fault
+			}
 			return true, out, nil
 		case ast.OpSelect:
 			out, err := selectVal(dialect, recv, args[0], args[1])
@@ -1816,7 +1862,215 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 		}
 	}
 
+	// Structural leafwise `==` and `!=` on tuples (`KindPair`) and value `case class`es (`KindShape`) (§3.3 Tier 7, §4.1)
+	if (op == ast.OpEq || op == ast.OpNe) && len(args) == 1 && (recv.Kind == KindPair || recv.Kind == KindShape) {
+		res, err := vm.evalStructuralEq(dialect, recv, args[0], op == ast.OpNe, opName)
+		return true, res, err
+	}
+
 	return false, Value{}, nil
+}
+
+func (vm *VM) evalShapeCopy(recv Value, fields []string, vals []Value) (Value, error) {
+	sd, ok := vm.Shapes[recv.Shape.ShapeName]
+	if !ok {
+		return Value{}, fmt.Errorf("unknown shape %q", recv.Shape.ShapeName)
+	}
+	nextFields := make([]Value, len(sd.Slots))
+	copy(nextFields, recv.Fields)
+	for i, kw := range fields {
+		idx := recv.Shape.SlotIndex(kw)
+		if idx < 0 {
+			return Value{}, fmt.Errorf("case class %s has no field %q in .copy(...)", sd.Name, kw)
+		}
+		nextFields[idx] = vals[i]
+	}
+	res, err := vm.constructShapeValue(sd.Name, nextFields)
+	if err != nil {
+		return Value{}, err
+	}
+	return attachFaultToValue(res, recv.Fault), nil
+}
+
+func collectAllValueFaults(v Value) FaultMask {
+	fm := v.Fault
+	switch v.Kind {
+	case KindPair:
+		if v.Left != nil {
+			fm |= collectAllValueFaults(*v.Left)
+		}
+		if v.Right != nil {
+			fm |= collectAllValueFaults(*v.Right)
+		}
+	case KindShape:
+		for _, f := range v.Fields {
+			fm |= collectAllValueFaults(f)
+		}
+	case KindArray:
+		for _, e := range v.Elems {
+			fm |= collectAllValueFaults(e)
+		}
+	}
+	return fm
+}
+
+func collectPureFloatLeaves(v Value, out *[]float64) {
+	switch v.Kind {
+	case KindFloat, KindFloat64, KindFloatLit:
+		*out = append(*out, v.AsF64())
+	case KindPair:
+		collectPureFloatLeaves(*v.Left, out)
+		collectPureFloatLeaves(*v.Right, out)
+	case KindShape:
+		for _, f := range v.Fields {
+			collectPureFloatLeaves(f, out)
+		}
+	case KindArray:
+		for _, e := range v.Elems {
+			collectPureFloatLeaves(e, out)
+		}
+	}
+}
+
+func (vm *VM) evalSolves(dialect ast.SyntaxDialect, xVal, tolVal, closureVal Value, opName string) (Value, error) {
+	var capShapes []Shape
+	for _, cv := range closureVal.QuotCapt {
+		capShapes = append(capShapes, cv.Shape)
+	}
+	if closureVal.QuotHasSelf && closureVal.QuotSelf != nil {
+		capShapes = append(capShapes, closureVal.QuotSelf.Shape)
+	}
+	fk, numLeaves, unifiedX, err := ValidateSolvesShape(dialect, xVal.Shape, tolVal.Shape, true, capShapes...)
+	if err != nil {
+		return Value{}, err
+	}
+	xCoerced, err := CoerceValueToShape(xVal, unifiedX)
+	if err != nil {
+		return Value{}, err
+	}
+	tolCoerced, err := CoerceValueToShape(tolVal, ScalarShape(fk))
+	if err != nil {
+		return Value{}, err
+	}
+	resVal, err := vm.evalBlock(closureVal, []Value{xCoerced}, opName)
+	if err != nil {
+		return Value{}, err
+	}
+	if err := CheckSolvesResidualShape(dialect, unifiedX, resVal.Shape); err != nil {
+		return Value{}, err
+	}
+	resCoerced, err := CoerceValueToShape(resVal, unifiedX)
+	if err != nil {
+		return Value{}, err
+	}
+
+	// Charge K threshold comparisons (§8.2): 1.0 W_dyn (2 half-units) per F32 leaf, 6.0 W_dyn (12 half-units) per F64 leaf.
+	cmpHalf := int64(2)
+	if fk == KindFloat64 {
+		cmpHalf = 12
+	}
+	vm.OpHalfUnits += int64(numLeaves) * cmpHalf
+
+	fm := collectAllValueFaults(xCoerced) | tolCoerced.Fault | collectAllValueFaults(resCoerced)
+	tolF := tolCoerced.AsF64()
+	if math.IsNaN(tolF) || math.IsInf(tolF, 0) {
+		fm |= FaultNonFinite | FaultNoConverge
+	}
+	var rLeaves []float64
+	collectPureFloatLeaves(resCoerced, &rLeaves)
+	converged := !math.IsNaN(tolF) && tolF >= 0.0
+	for _, ri := range rLeaves {
+		if math.IsNaN(ri) || math.IsInf(ri, 0) {
+			fm |= FaultNonFinite | FaultNoConverge
+			converged = false
+		} else if !(math.Abs(ri) <= tolF) {
+			converged = false
+		}
+	}
+	if !converged {
+		fm |= FaultNoConverge
+	}
+	return attachFaultToValue(xCoerced, fm), nil
+}
+
+func (vm *VM) evalStructuralEq(dialect ast.SyntaxDialect, a, b Value, isNe bool, opName string) (Value, error) {
+	u, ok := UnifyShapes(a.Shape, b.Shape)
+	if !ok {
+		return Value{}, fmt.Errorf("%s: incompatible types %s and %s", opName, a.Shape.String(), b.Shape.String())
+	}
+	u = DefaultConcreteShape(u)
+	ac, err := CoerceValueToShape(a, u)
+	if err != nil {
+		return Value{}, err
+	}
+	bc, err := CoerceValueToShape(b, u)
+	if err != nil {
+		return Value{}, err
+	}
+	var eqRec func(x, y Value) (bool, FaultMask, error)
+	eqRec = func(x, y Value) (bool, FaultMask, error) {
+		switch x.Kind {
+		case KindInt:
+			vm.OpHalfUnits += 2
+			return x.I32 == y.I32, x.Fault | y.Fault, nil
+		case KindBool:
+			vm.OpHalfUnits += 2
+			return x.Bool == y.Bool, x.Fault | y.Fault, nil
+		case KindFloat, KindFloat64, KindFloatLit:
+			if x.Kind == KindFloat64 {
+				vm.OpHalfUnits += 12
+			} else {
+				vm.OpHalfUnits += 2
+			}
+			fm := x.Fault | y.Fault
+			xf, yf := x.AsF64(), y.AsF64()
+			if math.IsNaN(xf) || math.IsInf(xf, 0) || math.IsNaN(yf) || math.IsInf(yf, 0) {
+				fm |= FaultNonFinite
+			}
+			return xf == yf, fm, nil
+		case KindPair:
+			lEq, lFm, err := eqRec(*x.Left, *y.Left)
+			if err != nil {
+				return false, 0, err
+			}
+			rEq, rFm, err := eqRec(*x.Right, *y.Right)
+			if err != nil {
+				return false, 0, err
+			}
+			if lEq != rEq || true {
+				// Combine leaf comparisons via `&` (1.0 W_dyn)
+				vm.OpHalfUnits += 2
+			}
+			return lEq && rEq, x.Fault | y.Fault | lFm | rFm, nil
+		case KindShape:
+			allEq := true
+			fm := x.Fault | y.Fault
+			for i := range x.Fields {
+				fEq, fFm, err := eqRec(x.Fields[i], y.Fields[i])
+				if err != nil {
+					return false, 0, err
+				}
+				if i > 0 {
+					vm.OpHalfUnits += 2
+				}
+				allEq = allEq && fEq
+				fm |= fFm
+			}
+			return allEq, fm, nil
+		default:
+			return false, 0, fmt.Errorf("%s is not supported on %s", opName, x.Shape.String())
+		}
+	}
+	eq, fm, err := eqRec(ac, bc)
+	if err != nil {
+		return Value{}, err
+	}
+	if isNe {
+		eq = !eq
+	}
+	out := BoolVal(eq)
+	out.Fault = fm
+	return out, nil
 }
 
 func (vm *VM) inferUnchosenBranchShape(q Value) (Shape, error) {

@@ -439,22 +439,23 @@ func pruneCorpusToGradTarget(c *Corpus, aliasByImp func(string) map[string]strin
 			}
 			if e.Receiver != nil && e.Receiver.Kind == ExprIdent && isASCIIUpper(e.Receiver.Sym[0]) {
 				qual := e.Receiver.Sym
+				effSel := e.EffectiveSelector(c.Dialect)
 				if _, isConst := constMap[qual]; isConst {
 					enqConst(qual)
-					for _, mk := range instBySel[e.Selector] {
+					for _, mk := range instBySel[effSel] {
 						enqMethod(mk)
 					}
 					return
 				}
 				if targetMod, isMod := am[qual]; isMod {
-					enqMethod(targetMod + "." + e.Selector)
+					enqMethod(targetMod + "." + effSel)
 				}
 				return
 			}
 			if e.Receiver != nil {
 				walkExpr(*e.Receiver, am)
 			}
-			for _, mk := range instBySel[e.Selector] {
+			for _, mk := range instBySel[e.EffectiveSelector(c.Dialect)] {
 				enqMethod(mk)
 			}
 		}
@@ -1283,7 +1284,7 @@ func treeShakeImported(c *Corpus, extraRoots []string, keepAllShapes bool) {
 				if e.Receiver != nil {
 					walkExpr(*e.Receiver)
 				}
-				for _, k := range methodsBySel[e.Selector] {
+				for _, k := range methodsBySel[e.EffectiveSelector(c.Dialect)] {
 					enqMethod(k)
 				}
 			}
@@ -1842,14 +1843,16 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			return nil
 		}
 
-		for j := range s.Slots {
-			nt, err := normalizeTypeExprWithShapes(s.Slots[j].Type, shapeMap, false)
-			if err != nil {
-				return fmt.Errorf("in shape %s slot %q: %w", s.Name, s.Slots[j].Name, err)
-			}
-			s.Slots[j].Type = nt
-			if err := checkSlotType(nt); err != nil {
-				return err
+		if !s.Untyped {
+			for j := range s.Slots {
+				nt, err := normalizeTypeExprWithShapes(s.Slots[j].Type, shapeMap, false)
+				if err != nil {
+					return fmt.Errorf("in shape %s slot %q: %w", s.Name, s.Slots[j].Name, err)
+				}
+				s.Slots[j].Type = nt
+				if err := checkSlotType(nt); err != nil {
+					return err
+				}
 			}
 		}
 		shapeMap[s.Name] = *s
@@ -1912,7 +1915,11 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						m.Receiver, m.Selector, m.Receiver)
 				}
 			}
-			if IsBuiltinMethodOnReceiver(m.Receiver, m.Selector) {
+			if c.Dialect == DialectScala {
+				if IsScalaBuiltinMethodOnReceiver(m.Receiver, m.Selector) {
+					return fmt.Errorf("cannot redefine built-in primitive '%s.%s'", m.Receiver, m.Selector)
+				}
+			} else if IsBuiltinMethodOnReceiver(m.Receiver, m.Selector) {
 				return fmt.Errorf("cannot redefine built-in primitive '%s >> %s'", m.Receiver, m.Selector)
 			}
 			if sh, isShape := shapeMap[m.Receiver]; isShape {
@@ -1921,7 +1928,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						return fmt.Errorf("instance method '%s >> %s' collides with shape slot reader %q", sh.Name, m.Selector, sl.Name)
 					}
 				}
-				if m.Selector == "asTuple" && len(sh.Slots) >= 2 {
+				if c.Dialect != DialectScala && m.Selector == "asTuple" && len(sh.Slots) >= 2 {
 					return fmt.Errorf("instance method '%s >> asTuple' collides with synthesized tuple conversion", sh.Name)
 				}
 			}
@@ -2115,6 +2122,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 	// resolve to their exact slot type (when unique) or narrow candidate set instead of unknown `""`.
 	slotPossibleTypes := map[string][]string{}
 	for _, s := range c.Shapes {
+		if s.Untyped {
+			continue
+		}
 		for _, sl := range s.Slots {
 			st := typeExprTag(sl.Type)
 			if st != "" {
@@ -2228,6 +2238,11 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					}
 				}
 				if len(a.TuplePat) > 0 {
+					if rt != "" {
+						if _, isSh := shapeMap[rt]; isSh {
+							return "", fmt.Errorf("cannot destructure case class %s with tuple pattern; access fields by name", rt)
+						}
+					}
 					if rt == "Invalid" {
 						for _, p := range a.TuplePat {
 							localTypes[p] = "Invalid"
@@ -2544,6 +2559,22 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							argTags[1] = br
 						}
+					case OpSolves:
+						if len(e.Args) == 2 {
+							tt, err := infer(e.Args[0])
+							if err != nil {
+								return "", err
+							}
+							if isSpeculative && tt == "Invalid" {
+								return "Invalid", nil
+							}
+							argTags[0] = tt
+							br, err := inferBlock(e.Args[1], []string{rt})
+							if err != nil {
+								return "", err
+							}
+							argTags[1] = br
+						}
 					case OpIf:
 						if len(e.Args) == 2 {
 							tTag, err := inferBlock(e.Args[0], nil)
@@ -2569,25 +2600,86 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						}
 					}
 					if e.Op == OpTupleProj {
+						if rt != "" {
+							if _, isSh := shapeMap[baseRT]; isSh {
+								if isSpeculative {
+									return "Invalid", nil
+								}
+								return "", fmt.Errorf("cannot project tuple field ._%d on case class %s", e.TupleIdx, baseRT)
+							}
+						}
 						return "", nil
+					}
+					if e.Op == OpCopy {
+						for _, kw := range e.Keywords {
+							if !allSlotSels[kw] {
+								return "", fmt.Errorf("unknown field %q in .copy(...)", kw)
+							}
+						}
+						if sh, isSh := shapeMap[baseRT]; isSh {
+							for _, kw := range e.Keywords {
+								hasField := false
+								for _, sl := range sh.Slots {
+									if sl.Name == kw {
+										hasField = true
+										break
+									}
+								}
+								if !hasField {
+									if isSpeculative {
+										return "Invalid", nil
+									}
+									return "", fmt.Errorf("case class %s has no field %q in .copy(...)", baseRT, kw)
+								}
+							}
+							return baseRT, nil
+						}
+						if baseRT != "" && baseRT != "Value" {
+							if isSpeculative {
+								return "Invalid", nil
+							}
+							return "", fmt.Errorf(".copy(...) requires a case class receiver, got %s", baseRT)
+						}
+						return "", nil
+					}
+					if e.Op == OpSolves {
+						return rt, nil
 					}
 					if e.Op == OpZip {
 						return "Array:Tuple", nil
 					}
-					if e.Op == OpNone && !isKnownValueSelector(e.Selector) {
-						return "", fmt.Errorf("unknown selector %q", e.Selector)
-					}
-					effSel := e.Selector
-					if effSel == "" && e.Op != OpNone {
+					effSel := e.EffectiveSelector(c.Dialect)
+					if effSel == "" && e.Op != OpNone && c.Dialect == DialectSmalltalk {
 						effSel, _, _ = e.Op.SmalltalkSelector(len(e.Args))
 					}
+					if e.Op == OpNone && !isKnownValueSelector(effSel) {
+						return "", fmt.Errorf("unknown selector %q", effSel)
+					}
 					if baseRT != "" && baseRT != "Block" {
+						if sh, isSh := shapeMap[baseRT]; isSh && len(e.Args) == 0 && e.Op != OpToF32 && e.Op != OpToF64 {
+							for _, sl := range sh.Slots {
+								if sl.Name == effSel {
+									if sh.Untyped {
+										return "", nil
+									}
+									return typeExprTag(sl.Type), nil
+								}
+							}
+						}
 						if md, ok := c.LookupInstanceMethod(baseRT, effSel); ok {
 							if !callerIsLay && md.IsLay {
 								return "", fmt.Errorf(".lam ply cannot invoke .lay stage method %q (stratification violation)", md.Key())
 							}
+							reorderedTags := argTags
+							if len(e.ArgNames) > 0 {
+								if rt2, rErr := ReorderNamedArgs(md.Params, argTags, e.ArgNames, md.Key()); rErr == nil {
+									reorderedTags = rt2
+								} else if !isSpeculative {
+									return "", rErr
+								}
+							}
 							addUnspecM(md.Key())
-							addSpecCall(md.Key(), argTags)
+							addSpecCall(md.Key(), reorderedTags)
 							return knownMethodRet[md.Key()], nil
 						}
 						if callerIsLay && baseRT == "Array" {
@@ -2597,16 +2689,23 @@ func (c *Corpus) ValidateAndSortDAG() error {
 								return knownMethodRet[md.Key()], nil
 							}
 						}
-						if bRet, ok := inferBuiltinOnBase(baseRT, rt, effSel, argTags); ok {
+						smSel := effSel
+						if c.Dialect == DialectScala && e.Op != OpNone {
+							smSel, _, _ = e.Op.SmalltalkSelector(len(e.Args))
+						}
+						if bRet, ok := inferBuiltinOnBase(baseRT, rt, smSel, argTags); ok {
 							return bRet, nil
 						}
 						if sh, isSh := shapeMap[baseRT]; isSh {
 							if e.Op == OpToF32 || e.Op == OpToF64 {
 								return baseRT, nil
 							}
+							if e.Op == OpEq || e.Op == OpNe {
+								return "Bool", nil
+							}
 							foundSlot := (e.Op == OpAsTuple && len(sh.Slots) >= 2)
 							var slotRet string
-							if e.Op == OpAsTuple && len(sh.Slots) >= 2 {
+							if e.Op == OpAsTuple && len(sh.Slots) >= 2 && !sh.Untyped {
 								sts := make([]string, len(sh.Slots))
 								for si, sl := range sh.Slots {
 									sts[si] = typeExprTag(sl.Type)
@@ -2614,18 +2713,23 @@ func (c *Corpus) ValidateAndSortDAG() error {
 								slotRet = makeTupleTag(sts)
 							}
 							for _, sl := range sh.Slots {
-								if sl.Name == e.Selector {
+								if sl.Name == effSel && len(e.Args) == 0 {
 									foundSlot = true
-									slotRet = typeExprTag(sl.Type)
+									if !sh.Untyped {
+										slotRet = typeExprTag(sl.Type)
+									}
 								}
 							}
-							if !foundSlot && !IsBuiltinMethodOnReceiver("Value", effSel) {
+							if !foundSlot && !IsBuiltinMethodOnReceiver("Value", smSel) {
 								if isSpeculative {
 									return "Invalid", nil
 								}
 								return "", fmt.Errorf("shape %s does not understand %q", baseRT, FormatSendLabel(c.Dialect, e))
 							}
 							return slotRet, nil
+						}
+						if baseRT == "Tuple" && (e.Op == OpEq || e.Op == OpNe) {
+							return "Bool", nil
 						}
 						if baseRT != "Value" && baseRT != "Number" {
 							if isSpeculative {
@@ -2690,8 +2794,8 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						return "", nil
 					}
 					// Receiver type is an unannotated parameter or polymorphic result:
-					if allSlotSels[e.Selector] && len(allInstSels[e.Selector]) == 0 {
-						pts := slotPossibleTypes[e.Selector]
+					if effSel != "" && allSlotSels[effSel] && len(allInstSels[effSel]) == 0 && e.Op == OpNone {
+						pts := slotPossibleTypes[effSel]
 						if len(pts) == 1 {
 							return pts[0], nil
 						}
@@ -2700,8 +2804,8 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						}
 						return "", nil
 					}
-					impls := allInstSels[e.Selector]
-					if len(impls) == 1 && !IsPrimitive(e.Selector) && !allSlotSels[e.Selector] {
+					impls := allInstSels[effSel]
+					if len(impls) == 1 && e.Op == OpNone && !IsPrimitive(effSel) && !allSlotSels[effSel] {
 						// Unique user-defined method selector: check stratification and add edge unconditionally.
 						for _, imd := range c.Methods {
 							if imd.Key() == impls[0] && !callerIsLay && imd.IsLay {
@@ -2716,7 +2820,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						if k == callerKey {
 							continue
 						}
-						if !IsPrimitive(e.Selector) {
+						if e.Op == OpNone && !IsPrimitive(effSel) {
 							addUnspecM(k)
 							addSpecCall(k, nil)
 						}

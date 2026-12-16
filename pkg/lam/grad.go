@@ -627,6 +627,7 @@ const (
 	opZip
 	opReduce
 	opScan
+	opSolves
 )
 
 type anfParam struct {
@@ -1337,9 +1338,11 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		return l.lowerTupleProj(fn, recv, e.TupleIdx)
 	}
 
+	effSel := e.EffectiveSelector(dialect)
+
 	// 1. Block unquoting — inlined directly at compile time!
 	if recv.isQuot {
-		if op == ast.OpApplyQuot {
+		if op == ast.OpApplyQuot || op == ast.OpAt {
 			if len(args) != len(recv.quotParams) {
 				return anfEnvVal{}, fmt.Errorf("grad %s: block expects %d args, got %d",
 					ast.FormatSendLabel(dialect, e), len(recv.quotParams), len(args))
@@ -1360,10 +1363,13 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		return anfEnvVal{}, fmt.Errorf("grad: block does not understand %q", ast.FormatSendLabel(dialect, e))
 	}
 
-	// 2. Shape slot readers & tuple conversion
+	// 2. Shape slot readers, `.copy(...)`, & tuple conversion
 	if recv.shape.Kind == KindShape {
-		if e.Selector != "" {
-			if idx := recv.shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
+		if op == ast.OpCopy {
+			return l.lowerShapeCopy(fn, recv, e.Keywords, args)
+		}
+		if effSel != "" && op != ast.OpToF32 && op != ast.OpToF64 && op != ast.OpSolves {
+			if idx := recv.shape.SlotIndex(effSel); idx >= 0 && len(args) == 0 {
 				outSh := recv.shape.SlotShapes[idx]
 				var cInt *int
 				// Propagate ConstInt through ShapeMake -> ShapeGet if available:
@@ -1397,6 +1403,20 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 			}
 			return cur, nil
 		}
+		if (op == ast.OpEq || op == ast.OpNe) && effSel != "" {
+			recvType := recv.shape.ReceiverTypeName()
+			if md, ok := l.corpus.LookupInstanceMethod(recvType, effSel); ok {
+				callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+				if rErr != nil {
+					return anfEnvVal{}, rErr
+				}
+				mEnv := make(map[string]anfEnvVal, len(md.Params))
+				for i, p := range md.Params {
+					mEnv[p] = callArgs[i]
+				}
+				return l.lowerBody(fn, md.Body, mEnv, true, recv)
+			}
+		}
 	}
 
 	// 3. Built-in `.lam` primitives
@@ -1408,11 +1428,15 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 
 	// 4. User instance methods — inlined directly!
 	recvType := recv.shape.ReceiverTypeName()
-	if e.Selector != "" {
-		if md, ok := l.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
+	if effSel != "" {
+		if md, ok := l.corpus.LookupInstanceMethod(recvType, effSel); ok {
+			callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+			if rErr != nil {
+				return anfEnvVal{}, rErr
+			}
 			mEnv := make(map[string]anfEnvVal, len(md.Params))
 			for i, p := range md.Params {
-				mEnv[p] = args[i]
+				mEnv[p] = callArgs[i]
 			}
 			return l.lowerBody(fn, md.Body, mEnv, true, recv)
 		}
@@ -2015,7 +2039,161 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, op ast.PrimO
 		}
 	}
 
+	if op == ast.OpSolves && len(args) == 2 {
+		res, err := l.lowerSolves(fn, recv, args[0], args[1])
+		return true, res, err
+	}
+
+	if (op == ast.OpEq || op == ast.OpNe) && len(args) == 1 && (recv.shape.Kind == KindPair || recv.shape.Kind == KindShape) {
+		res, err := l.lowerStructuralEq(fn, recv, args[0], op == ast.OpNe)
+		return true, res, err
+	}
+
 	return false, anfEnvVal{}, nil
+}
+
+func (l *anfLowerer) lowerShapeCopy(fn *anfFunc, recv anfEnvVal, fields []string, vals []anfEnvVal) (anfEnvVal, error) {
+	sd, ok := l.shapes[recv.shape.ShapeName]
+	if !ok {
+		return anfEnvVal{}, fmt.Errorf("grad: unknown shape %q", recv.shape.ShapeName)
+	}
+	nextFields := make([]anfEnvVal, len(sd.Slots))
+	for i := range sd.Slots {
+		nextFields[i] = l.emitStmt(fn, "sg", recv.shape.SlotShapes[i], nil, anfStmt{
+			Op:      opShapeGet,
+			SlotIdx: i,
+			Args:    []string{recv.varName},
+		})
+	}
+	for i, kw := range fields {
+		idx := recv.shape.SlotIndex(kw)
+		if idx < 0 {
+			return anfEnvVal{}, fmt.Errorf("case class %s has no field %q in .copy(...)", sd.Name, kw)
+		}
+		nextFields[idx] = vals[i]
+	}
+	return l.lowerShapeMake(fn, sd.Name, nextFields)
+}
+
+func (l *anfLowerer) lowerSolves(fn *anfFunc, xVal, tolVal, qVal anfEnvVal) (anfEnvVal, error) {
+	dialect := corpusDialect(l.corpus)
+	opName := ast.OpSolves.Format(dialect)
+	var capShapes []Shape
+	for _, cv := range qVal.quotCapt {
+		capShapes = append(capShapes, cv.shape)
+	}
+	if qVal.quotHasSelf && qVal.quotSelf != nil {
+		capShapes = append(capShapes, qVal.quotSelf.shape)
+	}
+	fk, _, unifiedX, err := ValidateSolvesShape(dialect, xVal.shape, tolVal.shape, true, capShapes...)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	xCoerced, err := l.coerceANFVal(fn, xVal, unifiedX)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	tolCoerced, err := l.coerceANFVal(fn, tolVal, ScalarShape(fk))
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	resFn, capVars, err := l.lowerClosureToSubFunc(fn, qVal, []Shape{unifiedX}, []bool{true}, opName)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	if err := CheckSolvesResidualShape(dialect, unifiedX, resFn.OutShape); err != nil {
+		return anfEnvVal{}, err
+	}
+	if !resFn.OutShape.Equal(unifiedX) {
+		rc, err := l.coerceANFVal(resFn, anfEnvVal{varName: resFn.Result, shape: resFn.OutShape}, unifiedX)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		resFn.Result = rc.varName
+		resFn.OutShape = unifiedX
+	}
+	sanitizeANFShapes(resFn)
+	return l.emitStmt(fn, "slv", unifiedX, nil, anfStmt{
+		Op:       opSolves,
+		Args:     []string{xCoerced.varName, tolCoerced.varName},
+		Captures: capVars,
+		SubFn1:   resFn,
+	}), nil
+}
+
+func (l *anfLowerer) lowerStructuralEq(fn *anfFunc, lhs, rhs anfEnvVal, isNe bool) (anfEnvVal, error) {
+	dialect := corpusDialect(l.corpus)
+	op := ast.OpEq
+	if isNe {
+		op = ast.OpNe
+	}
+	opName := op.Format(dialect)
+	u, ok := UnifyShapes(lhs.shape, rhs.shape)
+	if !ok {
+		return anfEnvVal{}, fmt.Errorf("%s: incompatible types %s and %s", opName, lhs.shape.String(), rhs.shape.String())
+	}
+	u = DefaultConcreteShape(u)
+	lc, err := l.coerceANFVal(fn, lhs, u)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	rc, err := l.coerceANFVal(fn, rhs, u)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	var eqRec func(x, y anfEnvVal) (anfEnvVal, error)
+	eqRec = func(x, y anfEnvVal) (anfEnvVal, error) {
+		switch x.shape.Kind {
+		case KindInt, KindBool, KindFloat, KindFloat64:
+			_, res, err := l.tryLowerPrimitive(fn, x, ast.OpEq, []anfEnvVal{y})
+			return res, err
+		case KindPair:
+			xl := l.emitStmt(fn, "pl", *x.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{x.varName}})
+			xr := l.emitStmt(fn, "pr", *x.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{x.varName}})
+			yl := l.emitStmt(fn, "pl", *y.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{y.varName}})
+			yr := l.emitStmt(fn, "pr", *y.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{y.varName}})
+			lEq, err := eqRec(xl, yl)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			rEq, err := eqRec(xr, yr)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			_, both, err := l.tryLowerPrimitive(fn, lEq, ast.OpAnd, []anfEnvVal{rEq})
+			return both, err
+		case KindShape:
+			var cur anfEnvVal
+			for i, slSh := range x.shape.SlotShapes {
+				xf := l.emitStmt(fn, "sg", slSh, nil, anfStmt{Op: opShapeGet, SlotIdx: i, Args: []string{x.varName}})
+				yf := l.emitStmt(fn, "sg", slSh, nil, anfStmt{Op: opShapeGet, SlotIdx: i, Args: []string{y.varName}})
+				fEq, err := eqRec(xf, yf)
+				if err != nil {
+					return anfEnvVal{}, err
+				}
+				if i == 0 {
+					cur = fEq
+				} else {
+					_, cur, err = l.tryLowerPrimitive(fn, cur, ast.OpAnd, []anfEnvVal{fEq})
+					if err != nil {
+						return anfEnvVal{}, err
+					}
+				}
+			}
+			return cur, nil
+		default:
+			return anfEnvVal{}, fmt.Errorf("%s is not supported on %s", opName, x.shape.String())
+		}
+	}
+	eqEv, err := eqRec(lc, rc)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	if isNe {
+		_, neEv, err := l.tryLowerPrimitive(fn, eqEv, ast.OpNot, nil)
+		return neEv, err
+	}
+	return eqEv, nil
 }
 
 func (l *anfLowerer) lowerBranchArms(parentFn *anfFunc, tQ, fQ anfEnvVal) (*anfFunc, *anfFunc, []string, error) {
@@ -2252,6 +2430,15 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			sg := g.subGen()
 			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
 			expr = g.prim(ast.OpScan, env[st.Args[0]], env[st.Args[1]], astBlock([]string{pacc, pel}, sg.finish(subOut)))
+		case opSolves:
+			ps := g.freshParam("s")
+			inExprs := []ast.Expr{astIdent(ps)}
+			for _, c := range st.Captures {
+				inExprs = append(inExprs, env[c])
+			}
+			sg := g.subGen()
+			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+			expr = g.prim(ast.OpSolves, env[st.Args[0]], env[st.Args[1]], astBlock([]string{ps}, sg.finish(subOut)))
 		}
 		env[st.Dst] = g.bind("v", expr)
 	}
@@ -2318,6 +2505,13 @@ func computeActivity(fn *anfFunc) map[string]bool {
 			if act[st.Args[0]] || act[st.Args[1]] {
 				act[st.Dst] = true
 			}
+			for _, c := range st.Captures {
+				if act[c] {
+					act[st.Dst] = true
+				}
+			}
+		case opSolves:
+			// `x*` defined by `r(x*, captures) = 0` depends differentiably only on `captures` (`xRaw` and `resTol` have 0 adjoint, §5.1).
 			for _, c := range st.Captures {
 				if act[c] {
 					act[st.Dst] = true
@@ -2478,6 +2672,12 @@ func computeEffectiveActivity(fn *anfFunc) map[string]bool {
 					markFull(sVar)
 				}
 			}
+		case opSolves:
+			// Do NOT mark `st.Args[0]` (`xRaw`) or `st.Args[1]` (`resTol`) reverse-live so the primal solver loop
+			// saves 0 tape slots and emits 0 backward instructions (§5.1).
+			for _, c := range st.Captures {
+				markFull(c)
+			}
 		default:
 			for _, a := range st.Args {
 				markFull(a)
@@ -2546,6 +2746,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 	}
 
 	for i, st := range fn.Stmts {
+		if !act[st.Dst] {
+			continue
+		}
 		switch st.Op {
 		case opUnary:
 			if !act[st.Args[0]] {
@@ -2772,6 +2975,28 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				ts = append(ts, fn.VarShapes[c])
 			}
 			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+
+		case opSolves:
+			// SubAD1 differentiates `r(s, caps...)` wrt `s` ONLY (for the K x K Jacobian J_s);
+			// SubAD2 differentiates `r(s, caps...)` wrt active `caps...` ONLY (for parameter pullback J_cap^T * lambda).
+			sOnlyFn := cloneANFFuncForSolves(st.SubFn1, st.Captures, act, true)
+			sAD, err := diffANFFunc(sOnlyFn)
+			if err != nil {
+				return nil, err
+			}
+			capOnlyFn := cloneANFFuncForSolves(st.SubFn1, st.Captures, act, false)
+			capAD, err := diffANFFunc(capOnlyFn)
+			if err != nil {
+				return nil, err
+			}
+			plans[i].subAD1 = sAD
+			plans[i].subAD2 = capAD
+			// Tape `x*` (K <= 4 floats) plus captured values needed to evaluate `r` at `x*` in `bwd` (`0` solver steps taped!).
+			ts := []Shape{st.DstShape}
+			for _, c := range st.Captures {
+				ts = append(ts, fn.VarShapes[c])
+			}
+			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
 		}
 	}
 
@@ -2976,6 +3201,21 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				}
 
 			case opBranch:
+				if !act[st.Dst] {
+					caps := make([]ast.Expr, len(st.Captures))
+					for j, c := range st.Captures {
+						caps[j] = env[c]
+					}
+					tg := g.subGen()
+					tOut := emitPrimalOnly(tg, st.SubFn1, caps)
+					fg := g.subGen()
+					fOut := emitPrimalOnly(fg, st.SubFn2, caps)
+					dstExpr = g.bind("br", g.prim(ast.OpIf, env[st.Args[0]],
+						astBlock(nil, tg.finish(tOut)),
+						astBlock(nil, fg.finish(fOut)),
+					))
+					break
+				}
 				caps := make([]ast.Expr, len(st.Captures))
 				wMap := collectExprDimWitnesses(g.dialect, fn.VarShapes, env)
 				for j, c := range st.Captures {
@@ -3036,6 +3276,17 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				tapeOut[pl.tapeStart+1] = brTape
 
 			case opMap:
+				if !act[st.Dst] {
+					pe := g.freshParam("el")
+					inExprs := []ast.Expr{astIdent(pe)}
+					for _, c := range st.Captures {
+						inExprs = append(inExprs, env[c])
+					}
+					sg := g.subGen()
+					subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+					dstExpr = g.bind("mp", g.prim(ast.OpMap, env[st.Args[0]], astBlock([]string{pe}, sg.finish(subOut))))
+					break
+				}
 				arrExpr := env[st.Args[0]]
 				elTapeSh := packTapeTupleShape(pl.subAD1.TapeShapes)
 				pe := g.freshParam("el")
@@ -3071,6 +3322,17 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				}
 
 			case opZip:
+				if !act[st.Dst] {
+					pa, pb := g.freshParam("ea"), g.freshParam("eb")
+					inExprs := []ast.Expr{astIdent(pa), astIdent(pb)}
+					for _, c := range st.Captures {
+						inExprs = append(inExprs, env[c])
+					}
+					sg := g.subGen()
+					subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+					dstExpr = g.bind("zp", g.zipMap(env[st.Args[0]], env[st.Args[1]], pa, pb, sg.finish(subOut)))
+					break
+				}
 				aExpr, bExpr := env[st.Args[0]], env[st.Args[1]]
 				elTapeSh := packTapeTupleShape(pl.subAD1.TapeShapes)
 				pa, pb := g.freshParam("ea"), g.freshParam("eb")
@@ -3104,6 +3366,19 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				}
 
 			case opReduce:
+				if !act[st.Dst] {
+					pacc, pel := g.freshParam("acc"), g.freshParam("el")
+					inPrimal := []ast.Expr{astIdent(pacc), astIdent(pel)}
+					for _, c := range st.Captures {
+						inPrimal = append(inPrimal, env[c])
+					}
+					pg := g.subGen()
+					stepOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
+					dstExpr = g.bind("red", g.prim(ast.OpFoldLeft, env[st.Args[0]], env[st.Args[1]],
+						astBlock([]string{pacc, pel}, pg.finish(stepOut)),
+					))
+					break
+				}
 				arrExpr, initExpr := env[st.Args[0]], env[st.Args[1]]
 				switch pl.redKind {
 				case 1: // Additive parallel reduction
@@ -3189,11 +3464,33 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				dstExpr = g.bind("sc", g.prim(ast.OpScan, arrExpr, initExpr,
 					astBlock([]string{pacc, pel}, pg.finish(stepOut)),
 				))
-				tapeOut[pl.tapeStart] = arrExpr
-				tapeOut[pl.tapeStart+1] = initExpr
-				tapeOut[pl.tapeStart+2] = dstExpr
-				for j, c := range st.Captures {
-					tapeOut[pl.tapeStart+3+j] = env[c]
+				if act[st.Dst] {
+					tapeOut[pl.tapeStart] = arrExpr
+					tapeOut[pl.tapeStart+1] = initExpr
+					tapeOut[pl.tapeStart+2] = dstExpr
+					for j, c := range st.Captures {
+						tapeOut[pl.tapeStart+3+j] = env[c]
+					}
+				}
+
+			case opSolves:
+				xRawExpr, tolExpr := env[st.Args[0]], env[st.Args[1]]
+				ps := g.freshParam("s")
+				inPrimal := []ast.Expr{astIdent(ps)}
+				for _, c := range st.Captures {
+					inPrimal = append(inPrimal, env[c])
+				}
+				pg := g.subGen()
+				resOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
+				// Retain `.solves` on `x*` in `fwd` so primal `FAULT_NOCONVERGE` checks run AND higher-order AD differentiates via IFT (§5.1)!
+				dstExpr = g.bind("xs", g.prim(ast.OpSolves, xRawExpr, tolExpr,
+					astBlock([]string{ps}, pg.finish(resOut)),
+				))
+				if act[st.Dst] {
+					tapeOut[pl.tapeStart] = dstExpr
+					for j, c := range st.Captures {
+						tapeOut[pl.tapeStart+1+j] = env[c]
+					}
 				}
 			}
 
@@ -3687,6 +3984,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 					case opScan:
 						return emitScanOrGeneralReduceBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, false)
+
+					case opSolves:
+						return emitSolvesIFTBwd(eg, fn, st, pl.subAD1, pl.subAD2, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd)
 					}
 					return nil
 				})

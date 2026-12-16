@@ -1386,9 +1386,11 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 		args[i] = av
 	}
 
+	effSel := e.EffectiveSelector(dialect)
+
 	// Block unquoting:
 	if recv.Kind == LayValQuot {
-		if op == ast.OpApplyQuot {
+		if op == ast.OpApplyQuot || op == ast.OpAt {
 			if len(recv.BlockPars) != len(args) {
 				return LayVal{}, fmt.Errorf("%s expects %d block arguments, got %d",
 					ast.FormatSendLabel(dialect, e), len(recv.BlockPars), len(args))
@@ -1404,20 +1406,43 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 
 	// Container `shape` slot readers & instance methods:
 	if recv.Kind == LayValContainer {
-		if e.Selector != "" {
+		if op == ast.OpCopy {
+			nextFields := make([]LayVal, len(recv.Fields))
+			copy(nextFields, recv.Fields)
+			for k, kw := range e.Keywords {
+				found := false
+				for i, sn := range recv.SlotNames {
+					if sn == kw {
+						nextFields[i] = args[k]
+						found = true
+						break
+					}
+				}
+				if !found {
+					return LayVal{}, fmt.Errorf("container case class %s has no field %q in .copy(...)", recv.ShapeName, kw)
+				}
+			}
+			sd := l.shapeMap[recv.ShapeName]
+			return l.constructContainerShape(sd, nextFields)
+		}
+		if effSel != "" {
 			for i, sn := range recv.SlotNames {
-				if e.Selector == sn && len(args) == 0 {
+				if effSel == sn && len(args) == 0 {
 					return recv.Fields[i], nil
 				}
 			}
-			if md, ok := l.corpus.LookupInstanceMethod(recv.ShapeName, e.Selector); ok {
+			if md, ok := l.corpus.LookupInstanceMethod(recv.ShapeName, effSel); ok {
+				callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+				if rErr != nil {
+					return LayVal{}, rErr
+				}
 				callee := &layEnv{
 					vars:    make(map[string]LayVal, len(md.Params)),
 					hasSelf: true,
 					self:    recv,
 				}
 				for i, p := range md.Params {
-					callee.vars[p] = args[i]
+					callee.vars[p] = callArgs[i]
 				}
 				return l.evalBody(md.Body, callee)
 			}
@@ -1427,15 +1452,19 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 
 	// User `Buffer` instance method or stage primitive on runtime `.lay` Buffers:
 	if recv.IsBufferOrZip() {
-		if e.Selector != "" {
-			if md, ok := l.corpus.LookupInstanceMethod("Buffer", e.Selector); ok {
+		if effSel != "" {
+			if md, ok := l.corpus.LookupInstanceMethod("Buffer", effSel); ok {
+				callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+				if rErr != nil {
+					return LayVal{}, rErr
+				}
 				callee := &layEnv{
 					vars:    make(map[string]LayVal, len(md.Params)),
 					hasSelf: true,
 					self:    recv,
 				}
 				for i, p := range md.Params {
-					callee.vars[p] = args[i]
+					callee.vars[p] = callArgs[i]
 				}
 				return l.evalBody(md.Body, callee)
 			}
@@ -1477,16 +1506,20 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 	}
 
 	// User `.lam` / `.lay` instance method on host value or Tuple:
-	if e.Selector != "" {
-		if md, ok := l.corpus.LookupInstanceMethod(recv.ReceiverTypeName(), e.Selector); ok {
+	if effSel != "" {
+		if md, ok := l.corpus.LookupInstanceMethod(recv.ReceiverTypeName(), effSel); ok {
+			callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+			if rErr != nil {
+				return LayVal{}, rErr
+			}
 			allHost := !md.IsLay && (recv.Kind == LayValHost || recv.Kind == LayValPair)
-			for _, av := range args {
+			for _, av := range callArgs {
 				if av.IsBufferOrZip() || av.Kind == LayValContainer || av.Kind == LayValQuot || av.Kind == LayValSymbol {
 					allHost = false
 				}
 			}
 			if allHost {
-				if okHost, hv, err := l.tryCallPureLamMethod(md, true, recv, args); okHost || err != nil {
+				if okHost, hv, err := l.tryCallPureLamMethod(md, true, recv, callArgs); okHost || err != nil {
 					return hv, err
 				}
 			}
@@ -1496,7 +1529,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 				self:    recv,
 			}
 			for i, p := range md.Params {
-				callee.vars[p] = args[i]
+				callee.vars[p] = callArgs[i]
 			}
 			return l.evalBody(md.Body, callee)
 		}

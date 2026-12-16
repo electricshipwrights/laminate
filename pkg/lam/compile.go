@@ -3144,15 +3144,30 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 		return c.projectTupleSym(recv, e.TupleIdx)
 	}
 
-	// 1. Synthesized shape slot readers & tuple conversion (0 SSA ops!)
+	effSel := e.EffectiveSelector(dialect)
+
+	// 1. Synthesized shape slot readers, `.copy(...)`, & tuple conversion (0 SSA ops!)
 	if recv.Kind == KindShape {
-		if e.Selector != "" {
-			if idx := recv.Shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
+		if op == ast.OpCopy {
+			return c.compileShapeCopy(recv, e.Keywords, args)
+		}
+		if effSel != "" && op != ast.OpToF32 && op != ast.OpToF64 && op != ast.OpSolves {
+			if idx := recv.Shape.SlotIndex(effSel); idx >= 0 && len(args) == 0 {
 				return recv.Fields[idx], nil
 			}
 		}
 		if op == ast.OpAsTuple && len(args) == 0 && len(recv.Fields) >= 2 {
 			return symTuple(recv.Fields)
+		}
+		if (op == ast.OpEq || op == ast.OpNe) && effSel != "" {
+			recvType := recv.Shape.ReceiverTypeName()
+			if md, ok := c.corpus.LookupInstanceMethod(recvType, effSel); ok {
+				callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+				if rErr != nil {
+					return SymVal{}, rErr
+				}
+				return c.compileInstanceMethodCall(md, recv, callArgs)
+			}
 		}
 	}
 
@@ -3165,33 +3180,13 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 
 	// 3. User instance methods via trait lookup chain
 	recvType := recv.Shape.ReceiverTypeName()
-	if e.Selector != "" {
-		if md, ok := c.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
-			selfVal := recv
-			if selfVal.Kind != KindQuot && countSelfReadsInBody(md.Body) > 1 {
-				var err error
-				selfVal, err = c.materializeData(selfVal)
-				if err != nil {
-					return SymVal{}, err
-				}
+	if effSel != "" {
+		if md, ok := c.corpus.LookupInstanceMethod(recvType, effSel); ok {
+			callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+			if rErr != nil {
+				return SymVal{}, rErr
 			}
-			mEnv := &symEnv{
-				vars:    make(map[string]SymVal, len(md.Params)),
-				hasSelf: true,
-				self:    selfVal,
-			}
-			for i, p := range md.Params {
-				av := args[i]
-				if av.Kind != KindQuot && countVarReadsInRemaining(p, md.Body.Assigns, md.Body.Result) > 1 {
-					var err error
-					av, err = c.materializeData(av)
-					if err != nil {
-						return SymVal{}, err
-					}
-				}
-				mEnv.vars[p] = av
-			}
-			return c.evalBody(md.Body, mEnv)
+			return c.compileInstanceMethodCall(md, recv, callArgs)
 		}
 	}
 
@@ -3449,10 +3444,15 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 	}
 
 	if recv.Kind == KindQuot {
-		if op == ast.OpApplyQuot {
+		if op == ast.OpApplyQuot || op == ast.OpAt {
 			res, err := c.execBlock(recv, args, opName)
 			return true, res, err
 		}
+	}
+
+	if op == ast.OpSolves && len(args) == 2 {
+		res, err := c.compileSolves(dialect, recv, args[0], args[1], opName)
+		return true, res, err
 	}
 
 	if IsFloatKind(recv.Kind) || recv.Kind == KindInt {
@@ -3617,12 +3617,22 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 			if args[0].Kind != KindBool {
 				return true, SymVal{}, fmt.Errorf("%s expects Bool, got %s", opName, args[0].Shape.String())
 			}
+			if dialect == ast.DialectScala {
+				// Per-thread `a && b` lowers to `select(a, b, false)` (§3.3, §6.2), masking `b`'s fault taint when `a` is false.
+				res, err := c.symSelect(recv, args[0], SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: "0"})
+				return true, res, err
+			}
 			out := c.letScalar(KindBool, fmt.Sprintf("((%s) && (%s))", recv.Expr, args[0].Expr))
 			out.FaultExpr = c.orFaultExprs(recv.FaultExpr, args[0].FaultExpr)
 			return true, out, nil
 		case ast.OpOr:
 			if args[0].Kind != KindBool {
 				return true, SymVal{}, fmt.Errorf("%s expects Bool, got %s", opName, args[0].Shape.String())
+			}
+			if dialect == ast.DialectScala {
+				// Per-thread `a || b` lowers to `select(a, true, b)` (§3.3, §6.2), masking `b`'s fault taint when `a` is true.
+				res, err := c.symSelect(recv, SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: "1"}, args[0])
+				return true, res, err
 			}
 			out := c.letScalar(KindBool, fmt.Sprintf("((%s) || (%s))", recv.Expr, args[0].Expr))
 			out.FaultExpr = c.orFaultExprs(recv.FaultExpr, args[0].FaultExpr)
@@ -3983,7 +3993,275 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 		}
 	}
 
+	if (op == ast.OpEq || op == ast.OpNe) && len(args) == 1 && (recv.Kind == KindPair || recv.Kind == KindShape) {
+		res, err := c.compileStructuralEq(recv, args[0], op == ast.OpNe, opName)
+		return true, res, err
+	}
+
 	return false, SymVal{}, nil
+}
+
+func (c *compiler) compileInstanceMethodCall(md ast.MethodDecl, recv SymVal, callArgs []SymVal) (SymVal, error) {
+	selfVal := recv
+	if selfVal.Kind != KindQuot && countSelfReadsInBody(md.Body) > 1 {
+		var err error
+		selfVal, err = c.materializeData(selfVal)
+		if err != nil {
+			return SymVal{}, err
+		}
+	}
+	mEnv := &symEnv{
+		vars:    make(map[string]SymVal, len(md.Params)),
+		hasSelf: true,
+		self:    selfVal,
+	}
+	for i, p := range md.Params {
+		av := callArgs[i]
+		if av.Kind != KindQuot && countVarReadsInRemaining(p, md.Body.Assigns, md.Body.Result) > 1 {
+			var err error
+			av, err = c.materializeData(av)
+			if err != nil {
+				return SymVal{}, err
+			}
+		}
+		mEnv.vars[p] = av
+	}
+	return c.evalBody(md.Body, mEnv)
+}
+
+func (c *compiler) compileShapeCopy(recv SymVal, fields []string, vals []SymVal) (SymVal, error) {
+	sd, ok := c.shapes[recv.Shape.ShapeName]
+	if !ok {
+		return SymVal{}, fmt.Errorf("compile: unknown shape %q", recv.Shape.ShapeName)
+	}
+	nextFields := make([]SymVal, len(sd.Slots))
+	copy(nextFields, recv.Fields)
+	for i, kw := range fields {
+		idx := recv.Shape.SlotIndex(kw)
+		if idx < 0 {
+			return SymVal{}, fmt.Errorf("case class %s has no field %q in .copy(...)", sd.Name, kw)
+		}
+		nextFields[idx] = vals[i]
+	}
+	res, err := c.constructShapeSym(sd.Name, nextFields)
+	if err != nil {
+		return SymVal{}, err
+	}
+	return c.attachFaultToSym(res, recv.FaultExpr), nil
+}
+
+func (c *compiler) collectPureFloatSymLeaves(v SymVal, leaves *[]SymVal, faults *string) error {
+	*faults = c.orFaultExprs(*faults, v.FaultExpr)
+	switch v.Kind {
+	case KindFloat, KindFloat64, KindFloatLit:
+		b := c.ensureScalarBound(v)
+		*faults = c.orFaultExprs(*faults, b.FaultExpr)
+		*faults = c.orFaultExprs(*faults, c.floatNonFiniteFaultExpr(b))
+		*leaves = append(*leaves, b)
+	case KindPair:
+		if err := c.collectPureFloatSymLeaves(*v.Left, leaves, faults); err != nil {
+			return err
+		}
+		return c.collectPureFloatSymLeaves(*v.Right, leaves, faults)
+	case KindShape:
+		for _, f := range v.Fields {
+			if err := c.collectPureFloatSymLeaves(f, leaves, faults); err != nil {
+				return err
+			}
+		}
+	case KindArray:
+		*faults = c.orFaultExprs(*faults, v.Arr.ArrFault)
+		for i := 0; i < v.Arr.Len; i++ {
+			el, err := v.Arr.ElemAt(c, strconv.Itoa(i))
+			if err != nil {
+				return err
+			}
+			if err := c.collectPureFloatSymLeaves(el, leaves, faults); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *compiler) compileSolves(dialect ast.SyntaxDialect, xVal, tolVal, closureVal SymVal, opName string) (SymVal, error) {
+	var capShapes []Shape
+	for _, cv := range closureVal.QuotCapt {
+		capShapes = append(capShapes, cv.Shape)
+	}
+	if closureVal.QuotHasSelf && closureVal.QuotSelf != nil {
+		capShapes = append(capShapes, closureVal.QuotSelf.Shape)
+	}
+	fk, _, unifiedX, err := ValidateSolvesShape(dialect, xVal.Shape, tolVal.Shape, true, capShapes...)
+	if err != nil {
+		return SymVal{}, err
+	}
+	xCoerced, err := c.coerceSymToShape(xVal, unifiedX)
+	if err != nil {
+		return SymVal{}, err
+	}
+	xMat, err := c.materializeData(xCoerced)
+	if err != nil {
+		return SymVal{}, err
+	}
+	tolCoerced, err := c.coerceSymToShape(tolVal, ScalarShape(fk))
+	if err != nil {
+		return SymVal{}, err
+	}
+	tolBound := c.ensureScalarBound(tolCoerced)
+
+	resSym, err := c.execBlock(closureVal, []SymVal{xMat}, opName)
+	if err != nil {
+		return SymVal{}, err
+	}
+	if err := CheckSolvesResidualShape(dialect, unifiedX, resSym.Shape); err != nil {
+		return SymVal{}, err
+	}
+	resCoerced, err := c.coerceSymToShape(resSym, unifiedX)
+	if err != nil {
+		return SymVal{}, err
+	}
+
+	var xLeaves, rLeaves []SymVal
+	var allFaults string
+	if err := c.collectPureFloatSymLeaves(xMat, &xLeaves, &allFaults); err != nil {
+		return SymVal{}, err
+	}
+	allFaults = c.orFaultExprs(allFaults, tolBound.FaultExpr)
+	allFaults = c.orFaultExprs(allFaults, c.floatNonFiniteFaultExpr(tolBound))
+	if err := c.collectPureFloatSymLeaves(resCoerced, &rLeaves, &allFaults); err != nil {
+		return SymVal{}, err
+	}
+
+	zeroLit := c.specializeFloatSym(SymVal{
+		Kind:     KindFloatLit,
+		Shape:    ScalarShape(KindFloatLit),
+		ConstF64: 0.0,
+		Expr:     fmtF64Literal(0.0),
+	}, fk)
+	_, tolGe0, err := c.tryCompilePrimitive(tolBound, ast.OpGe, []SymVal{zeroLit})
+	if err != nil {
+		return SymVal{}, err
+	}
+	condParts := []string{fmt.Sprintf("(%s)", tolGe0.Expr)}
+	for _, rl := range rLeaves {
+		_, lePos, err := c.tryCompilePrimitive(rl, ast.OpLe, []SymVal{tolBound})
+		if err != nil {
+			return SymVal{}, err
+		}
+		negRl := c.emitConcreteFloatUnary(fk, ast.OpNeg, rl)
+		_, leNeg, err := c.tryCompilePrimitive(negRl, ast.OpLe, []SymVal{tolBound})
+		if err != nil {
+			return SymVal{}, err
+		}
+		condParts = append(condParts, fmt.Sprintf("(%s)", lePos.Expr), fmt.Sprintf("(%s)", leNeg.Expr))
+	}
+	noConvFault := c.letFault(fmt.Sprintf("((%s) ? 0u : LAM_FAULT_NOCONVERGE)", strings.Join(condParts, " && ")))
+	mergedFault := c.orFaultExprs(allFaults, noConvFault)
+	return c.attachFaultToAllLeaves(xMat, mergedFault), nil
+}
+
+func (c *compiler) attachFaultToAllLeaves(v SymVal, fault string) SymVal {
+	if fault == "" {
+		return v
+	}
+	v.FaultExpr = c.orFaultExprs(v.FaultExpr, fault)
+	switch v.Kind {
+	case KindPair:
+		l := c.attachFaultToAllLeaves(*v.Left, fault)
+		r := c.attachFaultToAllLeaves(*v.Right, fault)
+		v.Left = &l
+		v.Right = &r
+	case KindShape:
+		flds := make([]SymVal, len(v.Fields))
+		for i, f := range v.Fields {
+			flds[i] = c.attachFaultToAllLeaves(f, fault)
+		}
+		v.Fields = flds
+	case KindArray:
+		src := v.Arr
+		comb := c.orFaultExprs(src.ArrFault, fault)
+		wrapped := &SymArray{
+			Len:        src.Len,
+			LenExpr:    src.LenExpr,
+			ElemShape:  src.ElemShape,
+			IsComputed: src.IsComputed,
+			ArrFault:   comb,
+			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				el, err := src.ElemAt(cc, idxExpr)
+				if err != nil {
+					return SymVal{}, err
+				}
+				return cc.attachFaultToAllLeaves(el, comb), nil
+			},
+		}
+		v.Arr = wrapped
+	}
+	return v
+}
+
+func (c *compiler) compileStructuralEq(lhs, rhs SymVal, isNe bool, opName string) (SymVal, error) {
+	u, ok := UnifyShapes(lhs.Shape, rhs.Shape)
+	if !ok {
+		return SymVal{}, fmt.Errorf("%s: incompatible types %s and %s", opName, lhs.Shape.String(), rhs.Shape.String())
+	}
+	u = DefaultConcreteShape(u)
+	lc, err := c.coerceSymToShape(lhs, u)
+	if err != nil {
+		return SymVal{}, err
+	}
+	rc, err := c.coerceSymToShape(rhs, u)
+	if err != nil {
+		return SymVal{}, err
+	}
+	var eqRec func(x, y SymVal) (SymVal, error)
+	eqRec = func(x, y SymVal) (SymVal, error) {
+		switch x.Kind {
+		case KindInt, KindBool, KindFloat, KindFloat64:
+			_, res, err := c.tryCompilePrimitive(x, ast.OpEq, []SymVal{y})
+			return res, err
+		case KindPair:
+			lEq, err := eqRec(*x.Left, *y.Left)
+			if err != nil {
+				return SymVal{}, err
+			}
+			rEq, err := eqRec(*x.Right, *y.Right)
+			if err != nil {
+				return SymVal{}, err
+			}
+			out := c.letScalar(KindBool, fmt.Sprintf("((%s) && (%s))", lEq.Expr, rEq.Expr))
+			out.FaultExpr = c.orFaultExprs(c.orFaultExprs(x.FaultExpr, y.FaultExpr), c.orFaultExprs(lEq.FaultExpr, rEq.FaultExpr))
+			return out, nil
+		case KindShape:
+			cur := SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: "1", FaultExpr: c.orFaultExprs(x.FaultExpr, y.FaultExpr)}
+			for i := range x.Fields {
+				fEq, err := eqRec(x.Fields[i], y.Fields[i])
+				if err != nil {
+					return SymVal{}, err
+				}
+				if i == 0 {
+					cur.Expr = fEq.Expr
+					cur.FaultExpr = c.orFaultExprs(cur.FaultExpr, fEq.FaultExpr)
+				} else {
+					next := c.letScalar(KindBool, fmt.Sprintf("((%s) && (%s))", cur.Expr, fEq.Expr))
+					next.FaultExpr = c.orFaultExprs(cur.FaultExpr, fEq.FaultExpr)
+					cur = next
+				}
+			}
+			return cur, nil
+		default:
+			return SymVal{}, fmt.Errorf("%s is not supported on %s", opName, x.Shape.String())
+		}
+	}
+	eqSym, err := eqRec(lc, rc)
+	if err != nil {
+		return SymVal{}, err
+	}
+	if isNe {
+		_, neSym, err := c.tryCompilePrimitive(eqSym, ast.OpNot, nil)
+		return neSym, err
+	}
+	return eqSym, nil
 }
 
 func (c *compiler) floatNonFiniteFaultExpr(v SymVal) string {
