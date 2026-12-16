@@ -1,0 +1,3233 @@
+package lam
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/electricshipwrights/laminate/pkg/ast"
+)
+
+// CompileSwiftOptions configures `lam compile -target swift` code generation (`docs/language.md` §8.1, `C8`, `G1`, `G7`).
+type CompileSwiftOptions struct {
+	ModuleStructName string // optional override for top-level runner struct (defaults to `<PascalPkg>Kernels`)
+	EntryFilter      string // optional single primal kernel name filter ("" => all user `kernel def`s in package)
+}
+
+// CompiledSwiftModule holds the generated standalone Swift 6 bindings, shared runtime support, companion Metal shader library, and G1 provenance.
+type CompiledSwiftModule struct {
+	ModuleStructName string
+	RuntimeFileName  string
+	MetalFileName    string
+	SwiftFileName    string
+	RuntimeSource    string
+	SwiftSource      string
+	MetalSource      string
+	Provenance       ProvenanceInfo
+	KernelNames      []string
+	StageNames       []string
+}
+
+const sharedRuntimeMaxArrLen = 16
+
+var swiftReservedKeywords = map[string]bool{
+	"Any": true, "Protocol": true, "Self": true, "Type": true,
+	"as": true, "associatedtype": true, "associativity": true, "borrowing": true,
+	"break": true, "case": true, "catch": true, "class": true,
+	"consume": true, "consuming": true, "continue": true, "convenience": true,
+	"default": true, "defer": true, "deinit": true, "didSet": true,
+	"do": true, "dynamic": true, "else": true, "enum": true,
+	"extension": true, "fallthrough": true, "false": true, "fileprivate": true,
+	"final": true, "for": true, "func": true, "get": true,
+	"guard": true, "if": true, "import": true, "in": true,
+	"indirect": true, "infix": true, "init": true, "inout": true,
+	"internal": true, "is": true, "isolated": true, "lazy": true,
+	"left": true, "let": true, "mutating": true, "nil": true,
+	"none": true, "nonisolated": true, "nonmutating": true, "open": true,
+	"operator": true, "optional": true, "override": true, "postfix": true,
+	"precedence": true, "precedencegroup": true, "prefix": true, "private": true,
+	"protocol": true, "public": true, "repeat": true, "required": true,
+	"rethrows": true, "return": true, "right": true, "self": true,
+	"set": true, "some": true, "static": true, "struct": true,
+	"subscript": true, "super": true, "switch": true, "throw": true,
+	"throws": true, "true": true, "try": true, "typealias": true,
+	"unowned": true, "var": true, "weak": true, "where": true,
+	"while": true, "willSet": true,
+}
+
+var swiftForbiddenTypeNames = map[string]bool{
+	"LaminateFault": true, "LaminateRuntimeError": true, "LaminateBuf2D": true,
+	"_LamTapeLeaf": true,
+	"Bool": true, "Int": true, "Int8": true, "Int16": true, "Int32": true, "Int64": true,
+	"UInt": true, "UInt8": true, "UInt16": true, "UInt32": true, "UInt64": true,
+	"Float": true, "Double": true, "String": true, "Character": true,
+	"Void": true, "Never": true, "Any": true, "AnyObject": true,
+	"Array": true, "Dictionary": true, "Set": true, "Optional": true, "Result": true,
+	"Error": true, "Equatable": true, "Hashable": true, "Sendable": true,
+	"OptionSet": true, "CustomStringConvertible": true, "RandomAccessCollection": true,
+	"MemoryLayout": true, "UnsafeRawPointer": true, "UnsafeMutableRawPointer": true,
+	"SIMD2": true, "SIMD3": true, "SIMD4": true,
+	"MTLDevice": true, "MTLBuffer": true, "MTLCommandQueue": true, "MTLCommandBuffer": true,
+	"MTLCommandBufferStatus": true, "MTLComputeCommandEncoder": true, "MTLBlitCommandEncoder": true,
+	"MTLComputePipelineState": true, "MTLLibrary": true, "MTLCompileOptions": true, "MTLSize": true,
+}
+
+var swiftReservedNestedGradNames = map[string]bool{
+	"Grad": true, "Tape": true, "Fwd": true, "Bwd": true, "Vjp": true, "PendingResult": true,
+}
+
+func isValidSwiftIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+		} else if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func isReservedLaminateArrName(s string) bool {
+	if !strings.HasPrefix(s, "LaminateArr") {
+		return false
+	}
+	rest := strings.TrimPrefix(s, "LaminateArr")
+	if rest == "" {
+		return true
+	}
+	_, err := strconv.Atoi(rest)
+	return err == nil
+}
+
+func validateSwiftModuleTypeName(name string) error {
+	if !isValidSwiftIdentifier(name) {
+		return fmt.Errorf("invalid -swift-type %q: must be a valid Swift ASCII type identifier ([A-Za-z_][A-Za-z0-9_]*)", name)
+	}
+	if swiftReservedKeywords[name] {
+		return fmt.Errorf("invalid -swift-type %q: %q is a reserved Swift keyword", name, name)
+	}
+	if swiftForbiddenTypeNames[name] || isReservedLaminateArrName(name) {
+		return fmt.Errorf("invalid -swift-type %q: collides with a built-in Swift, Metal, or Laminate runtime type", name)
+	}
+	return nil
+}
+
+func swiftIdent(name string) string {
+	if swiftReservedKeywords[name] {
+		return "`" + name + "`"
+	}
+	return name
+}
+
+func swiftParamDecl(label, internalName, ty string) string {
+	if label == "_" {
+		return fmt.Sprintf("_ %s: %s", swiftIdent(internalName), ty)
+	}
+	if label == internalName {
+		return fmt.Sprintf("%s: %s", swiftIdent(label), ty)
+	}
+	return fmt.Sprintf("%s %s: %s", swiftIdent(label), swiftIdent(internalName), ty)
+}
+
+func uniqueSwiftLabel(base string, used map[string]bool) string {
+	cand := base
+	if cand == "" {
+		cand = "arg"
+	}
+	if !used[cand] {
+		used[cand] = true
+		return cand
+	}
+	for idx := 2; ; idx++ {
+		next := fmt.Sprintf("%s_%d", cand, idx)
+		if !used[next] {
+			used[next] = true
+			return next
+		}
+	}
+}
+
+func pascalSwiftIdent(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "Laminate"
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == '.' || r == '_' || r == '-'
+	})
+	var sb strings.Builder
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		sb.WriteString(strings.ToUpper(p[:1]) + p[1:])
+	}
+	if sb.Len() == 0 {
+		return "Laminate"
+	}
+	out := sb.String()
+	if out[0] >= '0' && out[0] <= '9' {
+		out = "M" + out
+	}
+	return out
+}
+
+func kernelRunnerStructName(selector string) string {
+	return pascalSwiftIdent(selector) + "Kernel"
+}
+
+func defaultSwiftModuleStructName(pkg string) string {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return "MainKernels"
+	}
+	segs := strings.Split(pkg, ".")
+	last := segs[len(segs)-1]
+	return pascalSwiftIdent(last) + "Kernels"
+}
+
+func defaultMetalFileStem(pkg string) string {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return "kernels"
+	}
+	segs := strings.Split(pkg, ".")
+	return sanitizeABIIdent(segs[len(segs)-1])
+}
+
+type swiftTupleABI struct {
+	StructName string
+	Decl       string
+	LeftShape  Shape
+	RightShape Shape
+	LeftBytes  int
+	RightBytes int
+	TotalBytes int
+}
+
+type swiftGenCtx struct {
+	corpus           *ast.Corpus
+	moduleStructName string
+	shapeMap         map[string]ast.ShapeDecl
+	gradByKern       map[string]ast.ScalaGradSpec
+	cotOfStruct      map[string]ast.ShapeDecl // `<BaseStruct>` -> `<BaseStruct>__Cot`
+	arrLengths       map[int]bool
+	tupByKey         map[string]swiftTupleABI
+	tupOrder         []swiftTupleABI
+	nextTupID        int
+
+	// Map internal synthesized shape name -> public Swift type name:
+	synthSwiftName map[string]string
+}
+
+func newSwiftGenCtx(c *ast.Corpus, moduleStructName string) *swiftGenCtx {
+	sm := c.ShapeMap()
+	cotMap := map[string]ast.ShapeDecl{}
+	synthNames := map[string]string{}
+	for _, sd := range c.Shapes {
+		if sd.IsSynthesized && strings.HasSuffix(sd.Name, "__Cot") {
+			base := strings.TrimSuffix(sd.Name, "__Cot")
+			cotMap[base] = sd
+			synthNames[sd.Name] = swiftPublicStructBaseName(base) + ".Cot"
+		}
+	}
+	gradMap := map[string]ast.ScalaGradSpec{}
+	for _, sp := range c.ScalaGradSpecs {
+		if sp.IsKernel && sp.IsRootPkg {
+			gradMap[sp.OrigName] = sp
+			kStruct := moduleStructName + "." + kernelRunnerStructName(sp.OrigName)
+			synthNames[sp.GradShapeName] = kStruct + ".Grad"
+			synthNames[sp.TapeShapeName] = kStruct + ".Tape"
+		}
+	}
+	return &swiftGenCtx{
+		corpus:           c,
+		moduleStructName: moduleStructName,
+		shapeMap:         sm,
+		gradByKern:       gradMap,
+		cotOfStruct:      cotMap,
+		arrLengths:       map[int]bool{},
+		tupByKey:         map[string]swiftTupleABI{},
+		synthSwiftName:   synthNames,
+	}
+}
+
+func (g *swiftGenCtx) swiftArrTypeName(k int) string {
+	if k <= sharedRuntimeMaxArrLen {
+		return fmt.Sprintf("LaminateArr%d", k)
+	}
+	return fmt.Sprintf("%s.LaminateArr%d", g.moduleStructName, k)
+}
+
+func swiftPublicStructBaseName(rawName string) string {
+	if idx := strings.Index(rawName, "_lay_"); idx >= 0 {
+		base := rawName[:idx]
+		suffix := rawName[idx+5:]
+		return pascalSwiftIdent(base) + "_" + strings.ReplaceAll(suffix, "_", "")
+	}
+	return rawName
+}
+
+func isRuntimeLayArrayType(t ast.TypeExpr) bool {
+	if t.Kind != ast.TypeArray {
+		return false
+	}
+	if t.IsLayBuf || t.IsBuf2D || t.Dim.IsEmpty {
+		return true
+	}
+	for _, a := range t.Dim.Atoms {
+		if _, err := strconv.Atoi(a); err != nil && a != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func fixedArrayLenOfType(t ast.TypeExpr) (int, bool) {
+	if t.Kind != ast.TypeArray || isRuntimeLayArrayType(t) || len(t.Dim.Atoms) != 1 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(t.Dim.Atoms[0])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (g *swiftGenCtx) collectFixedArrLengthsInShape(s Shape) {
+	s = DefaultConcreteShape(s)
+	switch s.Kind {
+	case KindArray:
+		if s.ArrayLen > 0 {
+			g.arrLengths[s.ArrayLen] = true
+		}
+		if s.Elem != nil {
+			g.collectFixedArrLengthsInShape(*s.Elem)
+		}
+	case KindPair:
+		if s.Left != nil {
+			g.collectFixedArrLengthsInShape(*s.Left)
+		}
+		if s.Right != nil {
+			g.collectFixedArrLengthsInShape(*s.Right)
+		}
+	case KindShape:
+		for _, sl := range s.SlotShapes {
+			g.collectFixedArrLengthsInShape(sl)
+		}
+	}
+}
+
+func (g *swiftGenCtx) collectTypesInTypeExpr(t ast.TypeExpr) {
+	switch t.Kind {
+	case ast.TypeTuple:
+		for _, el := range t.Tuple {
+			g.collectTypesInTypeExpr(el)
+		}
+		anon := 0
+		if sh, err := ResolveTypeExpr(g.corpus, t, nil, &anon, true); err == nil {
+			g.ensureTupleABIStruct(sh)
+			g.collectFixedArrLengthsInShape(sh)
+		}
+	case ast.TypeArray:
+		if k, ok := fixedArrayLenOfType(t); ok {
+			g.arrLengths[k] = true
+		}
+		if t.Elem != nil {
+			g.collectTypesInTypeExpr(*t.Elem)
+		}
+	case ast.TypeNamed:
+		for _, va := range t.ValTypeArgs {
+			g.collectTypesInTypeExpr(va)
+		}
+		if sd, ok := g.shapeMap[t.Name]; ok && !sd.Untyped {
+			for _, sl := range sd.Slots {
+				g.collectTypesInTypeExpr(sl.Type)
+			}
+		}
+	}
+}
+
+// swiftAPIType returns the public idiomatic Swift type for a `.lay` `TypeExpr` (e.g. `Float`, `Double`, `Bool`,
+// `[Complex<Float>]`, `LaminateBuf2D<Double>`, `LaminateArr9<QuadSample<Float>>`, `(Float, Double)`, `FacePair.Cot`).
+func (g *swiftGenCtx) swiftAPIType(t ast.TypeExpr) string {
+	switch t.Kind {
+	case ast.TypeBuiltin:
+		switch t.Name {
+		case "f32", "Float":
+			return "Float"
+		case "f64":
+			return "Double"
+		case "i32":
+			return "Int32"
+		case "bool":
+			return "Bool"
+		case "ZeroCot":
+			return "Void"
+		}
+	case ast.TypeTuple:
+		parts := make([]string, len(t.Tuple))
+		for i, el := range t.Tuple {
+			parts[i] = g.swiftAPIType(el)
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
+	case ast.TypeArray:
+		el := g.swiftAPIType(*t.Elem)
+		if t.IsBuf2D {
+			return fmt.Sprintf("LaminateBuf2D<%s>", el)
+		}
+		if k, ok := fixedArrayLenOfType(t); ok {
+			g.arrLengths[k] = true
+			return fmt.Sprintf("%s<%s>", g.swiftArrTypeName(k), el)
+		}
+		return "[" + el + "]"
+	case ast.TypeNamed:
+		if mapped, ok := g.synthSwiftName[t.Name]; ok {
+			return mapped
+		}
+		sd, hasSD := g.shapeMap[t.Name]
+		base := swiftPublicStructBaseName(t.Name)
+		if hasSD && sd.Untyped {
+			argTy := "Float"
+			if len(t.ValTypeArgs) > 0 {
+				argTy = g.swiftAPIType(t.ValTypeArgs[0])
+			} else if t.Prec == "f64" {
+				argTy = "Double"
+			}
+			return fmt.Sprintf("%s<%s>", base, argTy)
+		}
+		return base
+	}
+	return "UInt8"
+}
+
+// isValueBitwiseIdentical reports whether `swiftAPIType(t)` has the exact same C/Metal memory layout
+// as `swiftABIType(sh)` (allowing zero-copy `MTLBuffer` marshaling).
+func (g *swiftGenCtx) isValueBitwiseIdentical(t ast.TypeExpr) bool {
+	switch t.Kind {
+	case ast.TypeBuiltin:
+		switch t.Name {
+		case "f32", "Float", "f64", "i32":
+			return true
+		default:
+			return false // `Bool` uses `UInt8` in ABI memory; `ZeroCot` is 0 bytes
+		}
+	case ast.TypeTuple:
+		return false // Swift tuples do not guarantee C struct alignment/padding; bridged via `_LamTup_<id>`
+	case ast.TypeArray:
+		if isRuntimeLayArrayType(t) {
+			return false
+		}
+		return t.Elem != nil && g.isValueBitwiseIdentical(*t.Elem)
+	case ast.TypeNamed:
+		sd, ok := g.shapeMap[t.Name]
+		if !ok {
+			return false
+		}
+		if shapeDeclIsLayContainer(sd) {
+			return false // runtime buffer container
+		}
+		if sd.Untyped {
+			if len(t.ValTypeArgs) > 0 {
+				return g.isValueBitwiseIdentical(t.ValTypeArgs[0])
+			}
+			return true // `Float` or `Double`
+		}
+		anon := 0
+		sh, err := ResolveTypeExpr(g.corpus, t, nil, &anon, true)
+		if err != nil {
+			return false
+		}
+		sz, _ := LayElemLayout(sh, TargetMetal)
+		return sz > 0
+	}
+	return false
+}
+
+func (g *swiftGenCtx) typeExprSupportsEquatable(t ast.TypeExpr, visiting map[string]bool) bool {
+	switch t.Kind {
+	case ast.TypeBuiltin:
+		return true
+	case ast.TypeTuple:
+		return false
+	case ast.TypeArray:
+		return t.Elem != nil && g.typeExprSupportsEquatable(*t.Elem, visiting)
+	case ast.TypeNamed:
+		for _, va := range t.ValTypeArgs {
+			if !g.typeExprSupportsEquatable(va, visiting) {
+				return false
+			}
+		}
+		sd, ok := g.shapeMap[t.Name]
+		if !ok || sd.Untyped {
+			return true
+		}
+		return g.shapeDeclSupportsEquatableRec(sd, visiting)
+	}
+	return false
+}
+
+func (g *swiftGenCtx) shapeDeclSupportsEquatableRec(sd ast.ShapeDecl, visiting map[string]bool) bool {
+	if visiting[sd.Name] {
+		return true
+	}
+	visiting[sd.Name] = true
+	defer delete(visiting, sd.Name)
+	for _, sl := range sd.Slots {
+		if sl.Type.Kind == ast.TypeBuiltin && sl.Type.Name == "ZeroCot" {
+			continue
+		}
+		if !g.typeExprSupportsEquatable(sl.Type, visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *swiftGenCtx) shapeDeclSupportsEquatable(sd ast.ShapeDecl) bool {
+	return g.shapeDeclSupportsEquatableRec(sd, map[string]bool{})
+}
+
+func (g *swiftGenCtx) shapeABISupportsEquatable(s Shape) bool {
+	s = DefaultConcreteShape(s)
+	sz, _ := LayElemLayout(s, TargetMetal)
+	if sz == 0 {
+		return true
+	}
+	switch s.Kind {
+	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool, KindZeroCot:
+		return true
+	case KindPair:
+		lOK := s.Left == nil || g.shapeABISupportsEquatable(*s.Left)
+		rOK := s.Right == nil || g.shapeABISupportsEquatable(*s.Right)
+		return lOK && rOK
+	case KindArray:
+		return s.Elem != nil && g.shapeABISupportsEquatable(*s.Elem)
+	case KindShape:
+		sd, ok := g.shapeMap[s.ShapeName]
+		if !ok {
+			return true
+		}
+		if sd.Untyped {
+			return len(s.SlotShapes) == 0 || g.shapeABISupportsEquatable(s.SlotShapes[0])
+		}
+		return g.shapeDeclSupportsEquatable(sd)
+	}
+	return false
+}
+
+func (g *swiftGenCtx) ensureTupleABIStruct(s Shape) swiftTupleABI {
+	s = DefaultConcreteShape(s)
+	key := layShapeCTypeKey(s)
+	if ex, ok := g.tupByKey[key]; ok {
+		return ex
+	}
+	if s.Left != nil && s.Left.Kind == KindPair {
+		g.ensureTupleABIStruct(*s.Left)
+	}
+	if s.Right != nil && s.Right.Kind == KindPair {
+		g.ensureTupleABIStruct(*s.Right)
+	}
+	lSz, lAl := LayElemLayout(*s.Left, TargetMetal)
+	rSz, rAl := LayElemLayout(*s.Right, TargetMetal)
+	totSz, _ := LayElemLayout(s, TargetMetal)
+
+	g.nextTupID++
+	name := fmt.Sprintf("_%s_Tup_%d", g.moduleStructName, g.nextTupID)
+	protos := "Sendable"
+	if g.shapeABISupportsEquatable(*s.Left) && g.shapeABISupportsEquatable(*s.Right) {
+		protos = "Equatable, Sendable"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "@frozen @usableFromInline internal struct %s: %s {\n", name, protos)
+	off := 0
+	padIdx := 0
+	if lSz > 0 {
+		lABI := g.swiftABITypeForShape(*s.Left)
+		sb.WriteString(fmt.Sprintf("    @usableFromInline internal var f0: %s\n", lABI))
+		off = lSz
+	}
+	if rSz > 0 {
+		alignedR := alignUpInt(off, rAl)
+		for off < alignedR {
+			sb.WriteString(fmt.Sprintf("    @usableFromInline internal var _pad%d: UInt8 = 0\n", padIdx))
+			padIdx++
+			off++
+		}
+		rABI := g.swiftABITypeForShape(*s.Right)
+		sb.WriteString(fmt.Sprintf("    @usableFromInline internal var f1: %s\n", rABI))
+		off = alignedR + rSz
+	}
+	_ = lAl
+	for off < totSz {
+		sb.WriteString(fmt.Sprintf("    @usableFromInline internal var _pad%d: UInt8 = 0\n", padIdx))
+		padIdx++
+		off++
+	}
+	var initParams []string
+	var initBody []string
+	if lSz > 0 {
+		initParams = append(initParams, fmt.Sprintf("f0: %s", g.swiftABITypeForShape(*s.Left)))
+		initBody = append(initBody, "        self.f0 = f0")
+	}
+	if rSz > 0 {
+		initParams = append(initParams, fmt.Sprintf("f1: %s", g.swiftABITypeForShape(*s.Right)))
+		initBody = append(initBody, "        self.f1 = f1")
+	}
+	fmt.Fprintf(&sb, "    @usableFromInline internal init(%s) {\n%s\n    }\n}", strings.Join(initParams, ", "), strings.Join(initBody, "\n"))
+
+	info := swiftTupleABI{
+		StructName: name,
+		Decl:       sb.String(),
+		LeftShape:  *s.Left,
+		RightShape: *s.Right,
+		LeftBytes:  lSz,
+		RightBytes: rSz,
+		TotalBytes: totSz,
+	}
+	g.tupByKey[key] = info
+	g.tupOrder = append(g.tupOrder, info)
+	return info
+}
+
+func (g *swiftGenCtx) swiftABITypeForShape(s Shape) string {
+	s = DefaultConcreteShape(s)
+	sz, _ := LayElemLayout(s, TargetMetal)
+	if sz == 0 {
+		return "UInt8"
+	}
+	switch s.Kind {
+	case KindFloat, KindFloatLit:
+		return "Float"
+	case KindFloat64:
+		return "Double"
+	case KindInt:
+		return "Int32"
+	case KindBool:
+		return "UInt8"
+	case KindPair:
+		return g.ensureTupleABIStruct(s).StructName
+	case KindArray:
+		g.arrLengths[s.ArrayLen] = true
+		return fmt.Sprintf("%s<%s>", g.swiftArrTypeName(s.ArrayLen), g.swiftABITypeForShape(*s.Elem))
+	case KindShape:
+		if mapped, ok := g.synthSwiftName[s.ShapeName]; ok {
+			return mapped
+		}
+		sd, hasSD := g.shapeMap[s.ShapeName]
+		base := swiftPublicStructBaseName(s.ShapeName)
+		if hasSD && sd.Untyped && len(s.SlotShapes) > 0 {
+			slotABI := g.swiftABITypeForShape(s.SlotShapes[0])
+			return fmt.Sprintf("%s<%s>", base, slotABI)
+		}
+		return base
+	}
+	return "UInt8"
+}
+
+func (g *swiftGenCtx) emitPackAPIToABIExpr(t ast.TypeExpr, s Shape, apiExpr string) string {
+	s = DefaultConcreteShape(s)
+	if g.isValueBitwiseIdentical(t) {
+		return apiExpr
+	}
+	switch t.Kind {
+	case ast.TypeBuiltin:
+		if t.Name == "bool" {
+			return fmt.Sprintf("((%s) ? UInt8(1) : UInt8(0))", apiExpr)
+		}
+		return "UInt8(0)"
+	case ast.TypeArray:
+		if k, ok := fixedArrayLenOfType(t); ok {
+			var els []string
+			for i := 0; i < k; i++ {
+				els = append(els, g.emitPackAPIToABIExpr(*t.Elem, *s.Elem, fmt.Sprintf("(%s).e%d", apiExpr, i)))
+			}
+			return fmt.Sprintf("%s([%s])", g.swiftArrTypeName(k), strings.Join(els, ", "))
+		}
+	case ast.TypeTuple:
+		elemExprs := make([]string, len(t.Tuple))
+		for i := range t.Tuple {
+			elemExprs[i] = fmt.Sprintf("(%s).%d", apiExpr, i)
+		}
+		return g.emitPackTupleElems(t.Tuple, s, elemExprs)
+	case ast.TypeNamed:
+		sd, ok := g.shapeMap[t.Name]
+		if ok && sd.Untyped && len(t.ValTypeArgs) > 0 {
+			var args []string
+			for i, sl := range sd.Slots {
+				packed := g.emitPackAPIToABIExpr(t.ValTypeArgs[0], s.SlotShapes[i], fmt.Sprintf("(%s).%s", apiExpr, swiftIdent(sl.Name)))
+				args = append(args, fmt.Sprintf("%s: %s", swiftIdent(sl.Name), packed))
+			}
+			return fmt.Sprintf("%s(%s)", swiftPublicStructBaseName(t.Name), strings.Join(args, ", "))
+		}
+	}
+	return apiExpr
+}
+
+func (g *swiftGenCtx) emitPackTupleElems(types []ast.TypeExpr, s Shape, exprs []string) string {
+	s = DefaultConcreteShape(s)
+	info := g.ensureTupleABIStruct(s)
+	var args []string
+	if info.LeftBytes > 0 {
+		args = append(args, "f0: "+g.emitPackAPIToABIExpr(types[0], *s.Left, exprs[0]))
+	}
+	if info.RightBytes > 0 {
+		var rStr string
+		if len(types) == 2 {
+			rStr = g.emitPackAPIToABIExpr(types[1], *s.Right, exprs[1])
+		} else {
+			rStr = g.emitPackTupleElems(types[1:], *s.Right, exprs[1:])
+		}
+		args = append(args, "f1: "+rStr)
+	}
+	return fmt.Sprintf("%s(%s)", info.StructName, strings.Join(args, ", "))
+}
+
+func (g *swiftGenCtx) emitUnpackABIToAPIExpr(t ast.TypeExpr, s Shape, abiExpr string) string {
+	s = DefaultConcreteShape(s)
+	if g.isValueBitwiseIdentical(t) {
+		return abiExpr
+	}
+	switch t.Kind {
+	case ast.TypeBuiltin:
+		if t.Name == "bool" {
+			return fmt.Sprintf("((%s) != 0)", abiExpr)
+		}
+		return "()"
+	case ast.TypeArray:
+		if k, ok := fixedArrayLenOfType(t); ok {
+			var els []string
+			for i := 0; i < k; i++ {
+				els = append(els, g.emitUnpackABIToAPIExpr(*t.Elem, *s.Elem, fmt.Sprintf("(%s).e%d", abiExpr, i)))
+			}
+			return fmt.Sprintf("%s([%s])", g.swiftArrTypeName(k), strings.Join(els, ", "))
+		}
+	case ast.TypeTuple:
+		parts := g.emitUnpackTupleElems(t.Tuple, s, abiExpr)
+		return "(" + strings.Join(parts, ", ") + ")"
+	case ast.TypeNamed:
+		sd, ok := g.shapeMap[t.Name]
+		if ok && sd.Untyped && len(t.ValTypeArgs) > 0 {
+			var args []string
+			for i, sl := range sd.Slots {
+				unp := g.emitUnpackABIToAPIExpr(t.ValTypeArgs[0], s.SlotShapes[i], fmt.Sprintf("(%s).%s", abiExpr, swiftIdent(sl.Name)))
+				args = append(args, fmt.Sprintf("%s: %s", swiftIdent(sl.Name), unp))
+			}
+			return fmt.Sprintf("%s(%s)", swiftPublicStructBaseName(t.Name), strings.Join(args, ", "))
+		}
+	}
+	return abiExpr
+}
+
+func (g *swiftGenCtx) emitUnpackTupleElems(types []ast.TypeExpr, s Shape, abiExpr string) []string {
+	s = DefaultConcreteShape(s)
+	info := g.ensureTupleABIStruct(s)
+	var out []string
+	if info.LeftBytes > 0 {
+		out = append(out, g.emitUnpackABIToAPIExpr(types[0], *s.Left, fmt.Sprintf("(%s).f0", abiExpr)))
+	} else {
+		out = append(out, "()")
+	}
+	if len(types) == 2 {
+		if info.RightBytes > 0 {
+			out = append(out, g.emitUnpackABIToAPIExpr(types[1], *s.Right, fmt.Sprintf("(%s).f1", abiExpr)))
+		} else {
+			out = append(out, "()")
+		}
+	} else {
+		out = append(out, g.emitUnpackTupleElems(types[1:], *s.Right, fmt.Sprintf("(%s).f1", abiExpr))...)
+	}
+	return out
+}
+
+// emitFrozenValueStruct emits a layout-exact `@frozen public struct` matching Metal's `LayElemLayout(sh, TargetMetal)` byte-for-byte.
+func (g *swiftGenCtx) emitFrozenValueStruct(sb *strings.Builder, structIdent string, sd ast.ShapeDecl, indent string, nestedExtra func(sub *strings.Builder)) error {
+	anon := 0
+	sh, err := ResolveTypeExpr(g.corpus, ast.TypeExpr{Kind: ast.TypeNamed, Name: sd.Name}, nil, &anon, true)
+	if err != nil {
+		return err
+	}
+	totSz, _ := LayElemLayout(sh, TargetMetal)
+	g.collectFixedArrLengthsInShape(sh)
+
+	isEq := g.shapeDeclSupportsEquatable(sd)
+	protos := "Equatable, Sendable"
+	if !isEq {
+		protos = "Sendable"
+	}
+	fmt.Fprintf(sb, "%s@frozen public struct %s: %s {\n", indent, structIdent, protos)
+	off := 0
+	padIdx := 0
+	var initParams []string
+	var initLines []string
+	var computedProps []string
+
+	for i, sl := range sd.Slots {
+		g.collectTypesInTypeExpr(sl.Type)
+		slSh := sh.SlotShapes[i]
+		fSz, fAl := LayElemLayout(slSh, TargetMetal)
+		apiTy := g.swiftAPIType(sl.Type)
+		fName := swiftIdent(sl.Name)
+		if fSz == 0 {
+			continue
+		}
+		aligned := alignUpInt(off, fAl)
+		for off < aligned {
+			fmt.Fprintf(sb, "%s    private var _pad%d: UInt8 = 0\n", indent, padIdx)
+			padIdx++
+			off++
+		}
+		if g.isValueBitwiseIdentical(sl.Type) {
+			fmt.Fprintf(sb, "%s    public var %s: %s\n", indent, fName, apiTy)
+			initParams = append(initParams, fmt.Sprintf("%s: %s", fName, apiTy))
+			initLines = append(initLines, fmt.Sprintf("%s        self.%s = %s", indent, fName, fName))
+		} else {
+			abiTy := g.swiftABITypeForShape(slSh)
+			rawField := "_abi_" + sl.Name
+			fmt.Fprintf(sb, "%s    fileprivate var %s: %s\n", indent, rawField, abiTy)
+			initParams = append(initParams, fmt.Sprintf("%s: %s", fName, apiTy))
+			initLines = append(initLines, fmt.Sprintf("%s        self.%s = %s", indent, rawField, g.emitPackAPIToABIExpr(sl.Type, slSh, fName)))
+			var prop strings.Builder
+			fmt.Fprintf(&prop, "%s    public var %s: %s {\n", indent, fName, apiTy)
+			fmt.Fprintf(&prop, "%s        get { %s }\n", indent, g.emitUnpackABIToAPIExpr(sl.Type, slSh, "self."+rawField))
+			fmt.Fprintf(&prop, "%s        set { self.%s = %s }\n", indent, rawField, g.emitPackAPIToABIExpr(sl.Type, slSh, "newValue"))
+			fmt.Fprintf(&prop, "%s    }", indent)
+			computedProps = append(computedProps, prop.String())
+		}
+		off = aligned + fSz
+	}
+	for off < totSz {
+		fmt.Fprintf(sb, "%s    private var _pad%d: UInt8 = 0\n", indent, padIdx)
+		padIdx++
+		off++
+	}
+	if totSz > 0 {
+		fmt.Fprintf(sb, "%s    public static let abiByteSize: Int = %d\n", indent, totSz)
+	}
+	for _, cp := range computedProps {
+		sb.WriteString("\n" + cp + "\n")
+	}
+	fmt.Fprintf(sb, "\n%s    public init(%s) {\n", indent, strings.Join(initParams, ", "))
+	for _, il := range initLines {
+		sb.WriteString(il + "\n")
+	}
+	fmt.Fprintf(sb, "%s    }\n", indent)
+	if (padIdx > 0 || len(computedProps) > 0) && isEq {
+		var eqTerms []string
+		for i, sl := range sd.Slots {
+			fSz, _ := LayElemLayout(sh.SlotShapes[i], TargetMetal)
+			if fSz == 0 {
+				continue
+			}
+			fName := swiftIdent(sl.Name)
+			eqTerms = append(eqTerms, fmt.Sprintf("lhs.%s == rhs.%s", fName, fName))
+		}
+		eqExpr := "true"
+		if len(eqTerms) > 0 {
+			eqExpr = strings.Join(eqTerms, " && ")
+		}
+		fmt.Fprintf(sb, "\n%s    public static func == (lhs: Self, rhs: Self) -> Bool {\n%s        return %s\n%s    }\n",
+			indent, indent, eqExpr, indent)
+	}
+
+	if nestedExtra != nil {
+		nestedExtra(sb)
+	}
+	fmt.Fprintf(sb, "%s}\n", indent)
+	return nil
+}
+
+func (g *swiftGenCtx) emitContainerStruct(sb *strings.Builder, structIdent string, sd ast.ShapeDecl, indent string, nestedExtra func(sub *strings.Builder)) {
+	protos := "Equatable, Sendable"
+	if !g.shapeDeclSupportsEquatable(sd) {
+		protos = "Sendable"
+	}
+	fmt.Fprintf(sb, "%spublic struct %s: %s {\n", indent, structIdent, protos)
+	var initParams []string
+	var initLines []string
+	for _, sl := range sd.Slots {
+		g.collectTypesInTypeExpr(sl.Type)
+		if sl.Type.Kind == ast.TypeBuiltin && sl.Type.Name == "ZeroCot" {
+			continue
+		}
+		apiTy := g.swiftAPIType(sl.Type)
+		fName := swiftIdent(sl.Name)
+		fmt.Fprintf(sb, "%s    public var %s: %s\n", indent, fName, apiTy)
+		initParams = append(initParams, fmt.Sprintf("%s: %s", fName, apiTy))
+		initLines = append(initLines, fmt.Sprintf("%s        self.%s = %s", indent, fName, fName))
+	}
+	fmt.Fprintf(sb, "\n%s    public init(%s) {\n", indent, strings.Join(initParams, ", "))
+	for _, il := range initLines {
+		sb.WriteString(il + "\n")
+	}
+	fmt.Fprintf(sb, "%s    }\n", indent)
+	if nestedExtra != nil {
+		nestedExtra(sb)
+	}
+	fmt.Fprintf(sb, "%s}\n", indent)
+}
+
+func emitSwiftArrStructDecl(sb *strings.Builder, k int, indent string) {
+	fmt.Fprintf(sb, "\n%s@frozen public struct LaminateArr%d<T: Sendable>: Sendable, RandomAccessCollection {\n", indent, k)
+	var arrLit []string
+	for i := 0; i < k; i++ {
+		fmt.Fprintf(sb, "%s    public var e%d: T\n", indent, i)
+		arrLit = append(arrLit, fmt.Sprintf("e%d", i))
+	}
+	fmt.Fprintf(sb, "%s    @inlinable public var startIndex: Int { 0 }\n", indent)
+	fmt.Fprintf(sb, "%s    @inlinable public var endIndex: Int { %d }\n", indent, k)
+	fmt.Fprintf(sb, "%s    @inlinable public var array: [T] { [%s] }\n", indent, strings.Join(arrLit, ", "))
+	fmt.Fprintf(sb, "%s    @inlinable public init(_ elements: [T]) {\n", indent)
+	fmt.Fprintf(sb, "%s        precondition(elements.count == %d, \"LaminateArr%d requires %d elements\")\n", indent, k, k, k)
+	for i := 0; i < k; i++ {
+		fmt.Fprintf(sb, "%s        self.e%d = elements[%d]\n", indent, i, i)
+	}
+	fmt.Fprintf(sb, "%s    }\n", indent)
+	fmt.Fprintf(sb, "%s    @inlinable public subscript(position: Int) -> T {\n%s        get {\n%s            switch position {\n", indent, indent, indent)
+	for i := 0; i < k; i++ {
+		fmt.Fprintf(sb, "%s            case %d: return e%d\n", indent, i, i)
+	}
+	fmt.Fprintf(sb, "%s            default: preconditionFailure(\"LaminateArr index out of range\")\n%s            }\n%s        }\n%s        set {\n%s            switch position {\n",
+		indent, indent, indent, indent, indent)
+	for i := 0; i < k; i++ {
+		fmt.Fprintf(sb, "%s            case %d: e%d = newValue\n", indent, i, i)
+	}
+	fmt.Fprintf(sb, "%s            default: preconditionFailure(\"LaminateArr index out of range\")\n%s            }\n%s        }\n%s    }\n%s}\n",
+		indent, indent, indent, indent, indent)
+}
+
+// GenerateSwiftRuntimeSource emits the corpus-independent shared `LaminateRuntime.swift` support file
+// so multiple generated `<ModuleKernels>.swift` files can share a single Swift module target without duplicate symbol errors.
+func GenerateSwiftRuntimeSource() string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "// Generated by Laminate (lam %s) — DO NOT EDIT.\n", CompilerVersionString())
+	sb.WriteString("// Shared Laminate Swift 6 Metal runtime support (include once per Swift target).\n")
+	sb.WriteString(`import Foundation
+import Metal
+import simd
+
+// MARK: - Unified Fault & Runtime Error ABI (G6)
+
+public struct LaminateFault: Error, OptionSet, Equatable, Sendable, CustomStringConvertible {
+    public let rawValue: UInt32
+    @inlinable
+    public init(rawValue: UInt32) {
+        self.rawValue = rawValue
+    }
+
+    public static let divZero    = LaminateFault(rawValue: 1 << 0) // FAULT_DIV_ZERO
+    public static let domain     = LaminateFault(rawValue: 1 << 1) // FAULT_DOMAIN
+    public static let nonfinite  = LaminateFault(rawValue: 1 << 2) // FAULT_NONFINITE
+    public static let oob        = LaminateFault(rawValue: 1 << 3) // FAULT_OOB
+    public static let noConverge = LaminateFault(rawValue: 1 << 4) // FAULT_NOCONVERGE
+
+    public var description: String {
+        if rawValue == 0 { return "FAULT_NONE" }
+        var parts: [String] = []
+        if contains(.divZero)    { parts.append("FAULT_DIV_ZERO") }
+        if contains(.domain)     { parts.append("FAULT_DOMAIN") }
+        if contains(.nonfinite)  { parts.append("FAULT_NONFINITE") }
+        if contains(.oob)        { parts.append("FAULT_OOB") }
+        if contains(.noConverge) { parts.append("FAULT_NOCONVERGE") }
+        if parts.isEmpty { return String(format: "FAULT_0x%x", rawValue) }
+        return parts.joined(separator: "|")
+    }
+}
+
+public enum LaminateRuntimeError: Error, Equatable, Sendable, CustomStringConvertible {
+    case commandBufferNotCommitted
+    case commandBufferFailed(String)
+    case metalAllocationFailed(String)
+
+    public var description: String {
+        switch self {
+        case .commandBufferNotCommitted:
+            return "MTLCommandBuffer has not been committed (call commandBuffer.commit() before resolve() or bwd())"
+        case .commandBufferFailed(let msg):
+            return "MTLCommandBuffer execution failed: \(msg)"
+        case .metalAllocationFailed(let msg):
+            return "Metal resource allocation failed: \(msg)"
+        }
+    }
+}
+
+// MARK: - 2D Runtime Buffer Wrapper (Buf2D[T, M, N])
+
+public struct LaminateBuf2D<Element: Sendable>: Sendable {
+    public let rows: Int
+    public let cols: Int
+    public var elements: [Element]
+
+    @inlinable
+    public init(rows: Int, cols: Int, elements: [Element]) throws {
+        let (prod, overflow) = rows.multipliedReportingOverflow(by: cols)
+        if rows < 0 || cols < 0 || overflow || elements.count != prod {
+            throw LaminateFault.oob
+        }
+        self.rows = rows
+        self.cols = cols
+        self.elements = elements
+    }
+
+    @inlinable
+    public subscript(row: Int, col: Int) -> Element {
+        get { elements[row * cols + col] }
+        set { elements[row * cols + col] = newValue }
+    }
+}
+
+extension LaminateBuf2D: Equatable where Element: Equatable {}
+
+// MARK: - Fixed-Size Register Arrays (Arr[T, 1..16])
+`)
+	for k := 1; k <= sharedRuntimeMaxArrLen; k++ {
+		emitSwiftArrStructDecl(&sb, k, "")
+		fmt.Fprintf(&sb, "extension LaminateArr%d: Equatable where T: Equatable {}\n", k)
+	}
+
+	sb.WriteString(`
+// MARK: - Internal Metal Buffer Marshaling & Command-Buffer Safety Helpers
+
+@inline(__always)
+internal func _lamAllocBuffer(device: MTLDevice, byteCount: Int) throws -> MTLBuffer {
+    if byteCount < 0 {
+        throw LaminateFault.oob
+    }
+    let len = Swift.max(4, byteCount)
+    guard let buf = device.makeBuffer(length: len, options: .storageModeShared) else {
+        throw LaminateRuntimeError.metalAllocationFailed("makeBuffer(\(len) bytes)")
+    }
+    memset(buf.contents(), 0, len)
+    return buf
+}
+
+@inline(__always)
+internal func _lamMakeBuffer<T>(device: MTLDevice, array: [T]) throws -> MTLBuffer {
+    let stride = MemoryLayout<T>.stride
+    let (byteCount, overflow) = array.count.multipliedReportingOverflow(by: stride)
+    if overflow || byteCount < 0 {
+        throw LaminateFault.oob
+    }
+    let allocLen = Swift.max(4, byteCount)
+    guard let buf = device.makeBuffer(length: allocLen, options: .storageModeShared) else {
+        throw LaminateRuntimeError.metalAllocationFailed("makeBuffer(\(allocLen) bytes)")
+    }
+    let dst = buf.contents()
+    if byteCount > 0 {
+        // Explicit "throws -> Void" avoids Swift 6.1 arm64 non-WMO -O throws(Never) closure thunk x21 (swifterror) clobber.
+        try array.withUnsafeBytes { (raw: UnsafeRawBufferPointer) throws -> Void in
+            if let base = raw.baseAddress {
+                memcpy(dst, base, byteCount)
+            }
+        }
+    } else {
+        memset(dst, 0, allocLen)
+    }
+    return buf
+}
+
+@inline(__always)
+internal func _lamReadBuffer<T>(_ buffer: MTLBuffer, count: Int, as _: T.Type) -> [T] {
+    if count <= 0 { return [] }
+    let byteCount = count * MemoryLayout<T>.stride
+    let src = buffer.contents()
+    return Array<T>(unsafeUninitializedCapacity: count) { dst, initializedCount in
+        if let base = dst.baseAddress {
+            memcpy(base, src, byteCount)
+        }
+        initializedCount = count
+    }
+}
+
+@inline(__always)
+internal func _lamStoreHost<T>(_ buffer: MTLBuffer, offset: Int, value: T) {
+    let dst = buffer.contents().advanced(by: offset)
+    var copy = value
+    try! withUnsafeBytes(of: &copy) { (raw: UnsafeRawBufferPointer) throws -> Void in
+        if let base = raw.baseAddress {
+            memcpy(dst, base, raw.count)
+        }
+    }
+}
+
+@inline(__always)
+internal func _lamLoadHost<T>(_ buffer: MTLBuffer, offset: Int, as _: T.Type) -> T {
+    let ptr = UnsafeRawPointer(buffer.contents().advanced(by: offset))
+    return ptr.loadUnaligned(as: T.self)
+}
+
+@inline(__always)
+internal func _lamCheckBufferBytes(_ buffer: MTLBuffer, elementCount: Int, elementStride: Int) throws {
+    if elementCount < 0 {
+        throw LaminateFault.oob
+    }
+    let (reqBytes, overflow) = Int64(elementCount).multipliedReportingOverflow(by: Int64(elementStride))
+    if overflow || Int64(buffer.length) < reqBytes {
+        throw LaminateFault.oob
+    }
+}
+
+@inline(__always)
+internal func _lamCheckFault(_ faultBuffer: MTLBuffer, commandBuffer: MTLCommandBuffer) throws {
+    switch commandBuffer.status {
+    case .notEnqueued, .enqueued:
+        throw LaminateRuntimeError.commandBufferNotCommitted
+    case .committed, .scheduled:
+        commandBuffer.waitUntilCompleted()
+    case .completed, .error:
+        break
+    @unknown default:
+        commandBuffer.waitUntilCompleted()
+    }
+    if commandBuffer.status == .error {
+        throw LaminateRuntimeError.commandBufferFailed(commandBuffer.error?.localizedDescription ?? "MTLCommandBuffer error")
+    }
+    let bits = _lamLoadHost(faultBuffer, offset: 0, as: UInt32.self)
+    if bits != 0 {
+        throw LaminateFault(rawValue: bits)
+    }
+}
+
+internal struct _LamTapeLeaf: @unchecked Sendable {
+    internal let buffer: MTLBuffer
+    internal let offset: Int
+    internal let byteCount: Int
+}
+`)
+	return sb.String()
+}
+
+func swiftDimExpr(d LayDim, dimVar func(dp string) string) string {
+	if d.Concrete > 0 {
+		return strconv.Itoa(d.Concrete)
+	}
+	if len(d.Atoms) == 0 {
+		return "0"
+	}
+	parts := make([]string, len(d.Atoms))
+	for i, a := range d.Atoms {
+		if _, err := strconv.Atoi(a); err == nil {
+			parts[i] = a
+		} else {
+			parts[i] = dimVar(a)
+		}
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return "(" + strings.Join(parts, " * ") + ")"
+}
+
+func (g *swiftGenCtx) buildInputLeafBindings(
+	params []ast.KernelParam,
+	dimParams []string,
+	abiInputs []LayLeafABI,
+	paramExprFn func(i int, p ast.KernelParam) string,
+) (unboundDims []string, lines []string, inBufVars map[string]string, hostWriteLines []string, err error) {
+	inBufVars = map[string]string{}
+	boundDimExpr := map[string]string{}
+	leafIdx := 0
+
+	var bindRec func(ty ast.TypeExpr, expr string, label string) error
+	bindRec = func(ty ast.TypeExpr, expr string, label string) error {
+		switch ty.Kind {
+		case ast.TypeBuiltin:
+			if ty.Name == "ZeroCot" {
+				return nil
+			}
+			in := abiInputs[leafIdx]
+			leafIdx++
+			abiVal := g.emitPackAPIToABIExpr(ty, in.HostShape, expr)
+			hostWriteLines = append(hostWriteLines, fmt.Sprintf("_lamStoreHost(_hostBuf, offset: %d, value: %s)", -leafIdx, abiVal))
+			return nil
+
+		case ast.TypeArray:
+			if isRuntimeLayArrayType(ty) {
+				in := abiInputs[leafIdx]
+				leafIdx++
+				bufVar := fmt.Sprintf("_inBuf_%d", leafIdx)
+				inBufVars[in.Name] = bufVar
+				if ty.IsBuf2D {
+					if len(ty.RowsDim.Atoms) == 1 {
+						a := ty.RowsDim.Atoms[0]
+						if n, cErr := strconv.Atoi(a); cErr == nil {
+							lines = append(lines, fmt.Sprintf("if (%s).rows != %d { throw LaminateFault.oob }", expr, n))
+						} else if prev, seen := boundDimExpr[a]; seen {
+							lines = append(lines, fmt.Sprintf("if (%s).rows != %s { throw LaminateFault.oob }", expr, prev))
+						} else {
+							dv := "_dim_" + sanitizeABIIdent(a)
+							lines = append(lines, fmt.Sprintf("let %s: Int = (%s).rows", dv, expr))
+							boundDimExpr[a] = dv
+						}
+					}
+					if len(ty.ColsDim.Atoms) == 1 {
+						a := ty.ColsDim.Atoms[0]
+						if n, cErr := strconv.Atoi(a); cErr == nil {
+							lines = append(lines, fmt.Sprintf("if (%s).cols != %d { throw LaminateFault.oob }", expr, n))
+						} else if prev, seen := boundDimExpr[a]; seen {
+							lines = append(lines, fmt.Sprintf("if (%s).cols != %s { throw LaminateFault.oob }", expr, prev))
+						} else {
+							dv := "_dim_" + sanitizeABIIdent(a)
+							lines = append(lines, fmt.Sprintf("let %s: Int = (%s).cols", dv, expr))
+							boundDimExpr[a] = dv
+						}
+					}
+					lines = append(lines, fmt.Sprintf("do {\n            let (_p, _ov) = (%s).rows.multipliedReportingOverflow(by: (%s).cols)\n            if (%s).rows < 0 || (%s).cols < 0 || _ov || (%s).elements.count != _p { throw LaminateFault.oob }\n        }",
+						expr, expr, expr, expr, expr))
+					lines = append(lines, g.emitMakeMTLBufferFromArray(*ty.Elem, in.ElemShape, fmt.Sprintf("(%s).elements", expr), bufVar))
+				} else {
+					if len(ty.Dim.Atoms) == 1 {
+						a := ty.Dim.Atoms[0]
+						if n, cErr := strconv.Atoi(a); cErr == nil {
+							lines = append(lines, fmt.Sprintf("if (%s).count != %d { throw LaminateFault.oob }", expr, n))
+						} else if prev, seen := boundDimExpr[a]; seen {
+							lines = append(lines, fmt.Sprintf("if (%s).count != %s { throw LaminateFault.oob }", expr, prev))
+						} else {
+							dv := "_dim_" + sanitizeABIIdent(a)
+							lines = append(lines, fmt.Sprintf("let %s: Int = (%s).count", dv, expr))
+							boundDimExpr[a] = dv
+						}
+					}
+					lines = append(lines, g.emitMakeMTLBufferFromArray(*ty.Elem, in.ElemShape, expr, bufVar))
+				}
+				return nil
+			}
+			in := abiInputs[leafIdx]
+			leafIdx++
+			abiVal := g.emitPackAPIToABIExpr(ty, in.HostShape, expr)
+			hostWriteLines = append(hostWriteLines, fmt.Sprintf("_lamStoreHost(_hostBuf, offset: %d, value: %s)", -leafIdx, abiVal))
+			return nil
+
+		case ast.TypeTuple:
+			if g.typeHasRuntimeBuf(ty) {
+				for i, el := range ty.Tuple {
+					if err := bindRec(el, fmt.Sprintf("(%s).%d", expr, i), fmt.Sprintf("%s.%d", label, i)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			anon := 0
+			sh, rErr := ResolveTypeExpr(g.corpus, ty, nil, &anon, true)
+			if rErr != nil {
+				return rErr
+			}
+			sh = DefaultConcreteShape(sh)
+			if sh.Kind == KindZeroCot {
+				return nil
+			}
+			in := abiInputs[leafIdx]
+			leafIdx++
+			if sz, _ := LayElemLayout(sh, TargetMetal); sz == 0 {
+				return nil
+			}
+			abiVal := g.emitPackAPIToABIExpr(ty, in.HostShape, expr)
+			hostWriteLines = append(hostWriteLines, fmt.Sprintf("_lamStoreHost(_hostBuf, offset: %d, value: %s)", -leafIdx, abiVal))
+			return nil
+
+		case ast.TypeNamed:
+			sd, ok := g.shapeMap[ty.Name]
+			if ok && shapeDeclIsLayContainer(sd) {
+				dimSub := map[string]ast.DimSpec{}
+				for i, dp := range sd.DimParams {
+					if i < len(ty.TypeArgs) {
+						dimSub[dp] = ty.TypeArgs[i]
+					}
+				}
+				for _, sl := range sd.Slots {
+					slTy := substituteDimSpecInType(sl.Type, dimSub)
+					if err := bindRec(slTy, fmt.Sprintf("(%s).%s", expr, swiftIdent(sl.Name)), label+"."+sl.Name); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			anon := 0
+			sh, rErr := ResolveTypeExpr(g.corpus, ty, nil, &anon, true)
+			if rErr != nil {
+				return rErr
+			}
+			sh = DefaultConcreteShape(sh)
+			if sh.Kind == KindZeroCot {
+				return nil
+			}
+			in := abiInputs[leafIdx]
+			leafIdx++
+			if sz, _ := LayElemLayout(sh, TargetMetal); sz == 0 {
+				return nil
+			}
+			abiVal := g.emitPackAPIToABIExpr(ty, in.HostShape, expr)
+			hostWriteLines = append(hostWriteLines, fmt.Sprintf("_lamStoreHost(_hostBuf, offset: %d, value: %s)", -leafIdx, abiVal))
+			return nil
+		}
+		return fmt.Errorf("unsupported Swift parameter type %s", ast.FormatTypeExpr(ty))
+	}
+
+	for i, p := range params {
+		if err := bindRec(p.Type, paramExprFn(i, p), p.Name); err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+	for _, dp := range dimParams {
+		if _, ok := boundDimExpr[dp]; !ok {
+			unboundDims = append(unboundDims, dp)
+		}
+	}
+	return unboundDims, lines, inBufVars, hostWriteLines, nil
+}
+
+func substituteDimSpecInType(t ast.TypeExpr, sub map[string]ast.DimSpec) ast.TypeExpr {
+	if len(sub) == 0 {
+		return t
+	}
+	out := t.Clone()
+	mapDS := func(ds ast.DimSpec) ast.DimSpec {
+		if ds.IsEmpty {
+			return ds
+		}
+		var atoms []string
+		for _, a := range ds.Atoms {
+			if rep, ok := sub[a]; ok && !rep.IsEmpty {
+				atoms = append(atoms, rep.Atoms...)
+			} else {
+				atoms = append(atoms, a)
+			}
+		}
+		return ast.DimSpec{Atoms: atoms}
+	}
+	switch out.Kind {
+	case ast.TypeArray:
+		out.Dim = mapDS(out.Dim)
+		out.RowsDim = mapDS(out.RowsDim)
+		out.ColsDim = mapDS(out.ColsDim)
+		if out.Elem != nil {
+			el := substituteDimSpecInType(*out.Elem, sub)
+			out.Elem = &el
+		}
+	case ast.TypeTuple:
+		for i := range out.Tuple {
+			out.Tuple[i] = substituteDimSpecInType(out.Tuple[i], sub)
+		}
+	case ast.TypeNamed:
+		for i := range out.TypeArgs {
+			out.TypeArgs[i] = mapDS(out.TypeArgs[i])
+		}
+	}
+	return out
+}
+
+func (g *swiftGenCtx) typeHasRuntimeBuf(t ast.TypeExpr) bool {
+	switch t.Kind {
+	case ast.TypeArray:
+		return isRuntimeLayArrayType(t)
+	case ast.TypeTuple:
+		for _, el := range t.Tuple {
+			if g.typeHasRuntimeBuf(el) {
+				return true
+			}
+		}
+	case ast.TypeNamed:
+		if sd, ok := g.shapeMap[t.Name]; ok && shapeDeclIsLayContainer(sd) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *swiftGenCtx) emitMakeMTLBufferFromArray(elemTy ast.TypeExpr, elemShape Shape, arrExpr string, dstVar string) string {
+	elemShape = DefaultConcreteShape(elemShape)
+	if g.isValueBitwiseIdentical(elemTy) {
+		return fmt.Sprintf("let %s = try _lamMakeBuffer(device: self.device, array: %s)", dstVar, arrExpr)
+	}
+	packedExpr := fmt.Sprintf("(%s).map { _el in %s }", arrExpr, g.emitPackAPIToABIExpr(elemTy, elemShape, "_el"))
+	return fmt.Sprintf("let %s = try _lamMakeBuffer(device: self.device, array: %s)", dstVar, packedExpr)
+}
+
+func (g *swiftGenCtx) emitReadArrayFromMTLBuffer(elemTy ast.TypeExpr, elemShape Shape, bufExpr string, countExpr string) string {
+	elemShape = DefaultConcreteShape(elemShape)
+	abiTy := g.swiftABITypeForShape(elemShape)
+	if g.isValueBitwiseIdentical(elemTy) {
+		return fmt.Sprintf("_lamReadBuffer(%s, count: %s, as: %s.self)", bufExpr, countExpr, g.swiftAPIType(elemTy))
+	}
+	unp := g.emitUnpackABIToAPIExpr(elemTy, elemShape, "_raw")
+	return fmt.Sprintf("_lamReadBuffer(%s, count: %s, as: %s.self).map { _raw in %s }", bufExpr, countExpr, abiTy, unp)
+}
+
+func (g *swiftGenCtx) buildOutputUnpackExpr(
+	ty ast.TypeExpr,
+	km *swiftKernelMetalPlan,
+	outLeafIdx *int,
+	dimExpr func(dp string) string,
+) (string, error) {
+	dimSpecExpr := func(ds ast.DimSpec) string {
+		if ds.IsEmpty || len(ds.Atoms) == 0 {
+			return "0"
+		}
+		parts := make([]string, len(ds.Atoms))
+		for i, a := range ds.Atoms {
+			if _, err := strconv.Atoi(a); err == nil {
+				parts[i] = a
+			} else {
+				parts[i] = dimExpr(a)
+			}
+		}
+		if len(parts) == 1 {
+			return parts[0]
+		}
+		return "(" + strings.Join(parts, " * ") + ")"
+	}
+
+	switch ty.Kind {
+	case ast.TypeBuiltin:
+		if ty.Name == "ZeroCot" {
+			return "()", nil
+		}
+		idx := *outLeafIdx
+		*outLeafIdx++
+		outABI := km.Plan.Outputs[idx]
+		hv := km.OutHostByIndex[idx]
+		off := km.ValOffsets[hv]
+		abiTy := g.swiftABITypeForShape(outABI.HostShape)
+		rawRead := fmt.Sprintf("_lamLoadHost(_hostBuf, offset: %d, as: %s.self)", off, abiTy)
+		return g.emitUnpackABIToAPIExpr(ty, outABI.HostShape, rawRead), nil
+
+	case ast.TypeArray:
+		if isRuntimeLayArrayType(ty) {
+			idx := *outLeafIdx
+			*outLeafIdx++
+			outABI := km.Plan.Outputs[idx]
+			bufVar := fmt.Sprintf("_outBuf_%d", idx)
+			cntExpr := swiftDimExpr(outABI.Dim, dimExpr)
+			arrRead := g.emitReadArrayFromMTLBuffer(*ty.Elem, outABI.ElemShape, bufVar, cntExpr)
+			if ty.IsBuf2D {
+				rExpr := dimSpecExpr(ty.RowsDim)
+				cExpr := dimSpecExpr(ty.ColsDim)
+				return fmt.Sprintf("try LaminateBuf2D(rows: %s, cols: %s, elements: %s)", rExpr, cExpr, arrRead), nil
+			}
+			return arrRead, nil
+		}
+		idx := *outLeafIdx
+		*outLeafIdx++
+		outABI := km.Plan.Outputs[idx]
+		hv := km.OutHostByIndex[idx]
+		off := km.ValOffsets[hv]
+		abiTy := g.swiftABITypeForShape(outABI.HostShape)
+		rawRead := fmt.Sprintf("_lamLoadHost(_hostBuf, offset: %d, as: %s.self)", off, abiTy)
+		return g.emitUnpackABIToAPIExpr(ty, outABI.HostShape, rawRead), nil
+
+	case ast.TypeTuple:
+		if g.typeHasRuntimeBuf(ty) {
+			parts := make([]string, len(ty.Tuple))
+			for i, el := range ty.Tuple {
+				p, err := g.buildOutputUnpackExpr(el, km, outLeafIdx, dimExpr)
+				if err != nil {
+					return "", err
+				}
+				parts[i] = p
+			}
+			return "(" + strings.Join(parts, ", ") + ")", nil
+		}
+		anon := 0
+		sh, err := ResolveTypeExpr(g.corpus, ty, nil, &anon, true)
+		if err != nil {
+			return "", err
+		}
+		sh = DefaultConcreteShape(sh)
+		if sh.Kind == KindZeroCot {
+			return "()", nil
+		}
+		idx := *outLeafIdx
+		*outLeafIdx++
+		if sz, _ := LayElemLayout(sh, TargetMetal); sz == 0 {
+			return "()", nil
+		}
+		outABI := km.Plan.Outputs[idx]
+		hv := km.OutHostByIndex[idx]
+		off := km.ValOffsets[hv]
+		abiTy := g.swiftABITypeForShape(outABI.HostShape)
+		rawRead := fmt.Sprintf("_lamLoadHost(_hostBuf, offset: %d, as: %s.self)", off, abiTy)
+		return g.emitUnpackABIToAPIExpr(ty, outABI.HostShape, rawRead), nil
+
+	case ast.TypeNamed:
+		sd, ok := g.shapeMap[ty.Name]
+		if ok && shapeDeclIsLayContainer(sd) {
+			dimSub := map[string]ast.DimSpec{}
+			for i, dp := range sd.DimParams {
+				if i < len(ty.TypeArgs) {
+					dimSub[dp] = ty.TypeArgs[i]
+				}
+			}
+			var args []string
+			for _, sl := range sd.Slots {
+				if sl.Type.Kind == ast.TypeBuiltin && sl.Type.Name == "ZeroCot" {
+					continue
+				}
+				slTy := substituteDimSpecInType(sl.Type, dimSub)
+				valStr, err := g.buildOutputUnpackExpr(slTy, km, outLeafIdx, dimExpr)
+				if err != nil {
+					return "", err
+				}
+				args = append(args, fmt.Sprintf("%s: %s", swiftIdent(sl.Name), valStr))
+			}
+			ctor := g.swiftAPIType(ty)
+			return fmt.Sprintf("%s(%s)", ctor, strings.Join(args, ", ")), nil
+		}
+		anon := 0
+		sh, err := ResolveTypeExpr(g.corpus, ty, nil, &anon, true)
+		if err != nil {
+			return "", err
+		}
+		sh = DefaultConcreteShape(sh)
+		if sh.Kind == KindZeroCot {
+			return "()", nil
+		}
+		idx := *outLeafIdx
+		*outLeafIdx++
+		if sz, _ := LayElemLayout(sh, TargetMetal); sz == 0 {
+			ctor := g.swiftAPIType(ty)
+			return ctor + "()", nil
+		}
+		outABI := km.Plan.Outputs[idx]
+		hv := km.OutHostByIndex[idx]
+		off := km.ValOffsets[hv]
+		abiTy := g.swiftABITypeForShape(outABI.HostShape)
+		rawRead := fmt.Sprintf("_lamLoadHost(_hostBuf, offset: %d, as: %s.self)", off, abiTy)
+		return g.emitUnpackABIToAPIExpr(ty, outABI.HostShape, rawRead), nil
+	}
+	return "", fmt.Errorf("unsupported Swift output type %s", ast.FormatTypeExpr(ty))
+}
+
+func (g *swiftGenCtx) emitStageEncodeLines(
+	sb *strings.Builder,
+	km *swiftKernelMetalPlan,
+	psoIdxByName map[string]int,
+	bufExprByID func(bid string) string,
+	dimI32Expr func(dp string) string,
+	cmdBufVar string,
+	indent string,
+) {
+	for _, sc := range km.ScratchBufs {
+		cntE := swiftDimExpr(sc.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) })
+		fmt.Fprintf(sb, "%slet _scr_%s = try _lamAllocBuffer(device: self.device, byteCount: Swift.max(1, (%s)) * %d)\n",
+			indent, sc.ID, cntE, sc.ElemBytes)
+	}
+	resolveBuf := func(bid string) string {
+		for _, sc := range km.ScratchBufs {
+			if sc.ID == bid {
+				return "_scr_" + bid
+			}
+		}
+		return bufExprByID(bid)
+	}
+
+	if len(km.Dispatches) == 0 {
+		return
+	}
+	fmt.Fprintf(sb, "%sguard let _enc = %s.makeComputeCommandEncoder() else { throw LaminateRuntimeError.metalAllocationFailed(\"makeComputeCommandEncoder\") }\n", indent, cmdBufVar)
+	for di, st := range km.Dispatches {
+		psoIdx := psoIdxByName[st.PSOName]
+		switch st.Kind {
+		case swiftStageHost1Thread:
+			fmt.Fprintf(sb, "%s_enc.setComputePipelineState(self.pipelines[%d])\n", indent, psoIdx)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_hostBuf, offset: 0, index: 0)\n", indent)
+			bIdx := 1
+			for _, bid := range st.BufIDs {
+				fmt.Fprintf(sb, "%s_enc.setBuffer(%s, offset: 0, index: %d)\n", indent, resolveBuf(bid), bIdx)
+				bIdx++
+			}
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_faultBuf, offset: 0, index: %d)\n", indent, bIdx)
+			fmt.Fprintf(sb, "%s_enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))\n", indent)
+
+		case swiftStage1D, swiftStageIfMuxBuf1D:
+			nVar := fmt.Sprintf("_sn_%d", di)
+			nExpr := swiftDimExpr(st.Dim, dimI32Expr)
+			fmt.Fprintf(sb, "%svar %s: Int32 = %s\n", indent, nVar, nExpr)
+			if st.Kind == swiftStageIfMuxBuf1D {
+				fmt.Fprintf(sb, "%sif %s > 0 {\n", indent, nVar)
+				subInd := indent + "    "
+				fmt.Fprintf(sb, "%s_enc.setComputePipelineState(self.pipelines[%d])\n", subInd, psoIdx)
+				bIdx := 0
+				for _, bid := range st.BufIDs {
+					fmt.Fprintf(sb, "%s_enc.setBuffer(%s, offset: 0, index: %d)\n", subInd, resolveBuf(bid), bIdx)
+					bIdx++
+				}
+				for _, bid := range st.OutBufIDs {
+					fmt.Fprintf(sb, "%s_enc.setBuffer(%s, offset: 0, index: %d)\n", subInd, resolveBuf(bid), bIdx)
+					bIdx++
+				}
+				fmt.Fprintf(sb, "%s_enc.setBuffer(_hostBuf, offset: 0, index: %d)\n", subInd, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s_enc.setBytes(&%s, length: MemoryLayout<Int32>.size, index: %d)\n", subInd, nVar, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s_enc.setBuffer(_faultBuf, offset: 0, index: %d)\n", subInd, bIdx)
+				fmt.Fprintf(sb, "%slet _tg_%d = Swift.max(1, Swift.min(256, self.pipelines[%d].maxTotalThreadsPerThreadgroup))\n", subInd, di, psoIdx)
+				fmt.Fprintf(sb, "%s_enc.dispatchThreads(MTLSize(width: Int(%s), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: _tg_%d, height: 1, depth: 1))\n", subInd, nVar, di)
+				fmt.Fprintf(sb, "%s}\n", indent)
+			} else {
+				fmt.Fprintf(sb, "%s_enc.setComputePipelineState(self.pipelines[%d])\n", indent, psoIdx)
+				bIdx := 0
+				for _, bid := range st.BufIDs {
+					fmt.Fprintf(sb, "%s_enc.setBuffer(%s, offset: 0, index: %d)\n", indent, resolveBuf(bid), bIdx)
+					bIdx++
+				}
+				for _, bid := range st.OutBufIDs {
+					fmt.Fprintf(sb, "%s_enc.setBuffer(%s, offset: 0, index: %d)\n", indent, resolveBuf(bid), bIdx)
+					bIdx++
+				}
+				fmt.Fprintf(sb, "%s_enc.setBuffer(_hostBuf, offset: 0, index: %d)\n", indent, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s_enc.setBytes(&%s, length: MemoryLayout<Int32>.size, index: %d)\n", indent, nVar, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s_enc.setBuffer(_faultBuf, offset: 0, index: %d)\n", indent, bIdx)
+				fmt.Fprintf(sb, "%slet _tg_%d = Swift.max(1, Swift.min(256, self.pipelines[%d].maxTotalThreadsPerThreadgroup))\n", indent, di, psoIdx)
+				fmt.Fprintf(sb, "%s_enc.dispatchThreads(MTLSize(width: Swift.max(1, Int(%s)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: _tg_%d, height: 1, depth: 1))\n", indent, nVar, di)
+			}
+
+		case swiftStageInject2Pass:
+			pso2Idx := psoIdxByName[st.PSO2Name]
+			nExpr := swiftDimExpr(st.Dim, dimI32Expr)
+			fmt.Fprintf(sb, "%sdo {\n", indent)
+			sub := indent + "    "
+			fmt.Fprintf(sb, "%slet _n: Int32 = %s\n", sub, nExpr)
+			fmt.Fprintf(sb, "%slet _ng: Int32 = _n > 0 ? Swift.min(%d, (_n + %d - 1) / %d) : 1\n", sub, st.MaxGroups, st.TGSize, st.TGSize)
+			fmt.Fprintf(sb, "%svar _rargs = SIMD2<Int32>(_n, _ng)\n", sub)
+			fmt.Fprintf(sb, "%slet _pAcc = try _lamAllocBuffer(device: self.device, byteCount: Int(_ng) * %d)\n", sub, st.StateBytes)
+			fmt.Fprintf(sb, "%slet _pAct = try _lamAllocBuffer(device: self.device, byteCount: Int(_ng))\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setComputePipelineState(self.pipelines[%d])\n", sub, psoIdx)
+			bIdx := 0
+			for _, bid := range st.BufIDs {
+				fmt.Fprintf(sb, "%s_enc.setBuffer(%s, offset: 0, index: %d)\n", sub, resolveBuf(bid), bIdx)
+				bIdx++
+			}
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_pAcc, offset: 0, index: %d)\n", sub, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_pAct, offset: 0, index: %d)\n", sub, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_hostBuf, offset: 0, index: %d)\n", sub, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s_enc.setBytes(&_rargs, length: MemoryLayout<SIMD2<Int32>>.size, index: %d)\n", sub, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub, bIdx)
+			fmt.Fprintf(sb, "%s_enc.dispatchThreadgroups(MTLSize(width: Int(_ng), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, st.TGSize)
+			fmt.Fprintf(sb, "%s_enc.setComputePipelineState(self.pipelines[%d])\n", sub, pso2Idx)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_pAcc, offset: 0, index: 0)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_pAct, offset: 0, index: 1)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_hostBuf, offset: 0, index: 2)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setBytes(&_rargs, length: MemoryLayout<SIMD2<Int32>>.size, index: 3)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_faultBuf, offset: 0, index: 4)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, st.MaxGroups)
+			fmt.Fprintf(sb, "%s}\n", indent)
+
+		case swiftStageReduce2D:
+			pso2Idx := psoIdxByName[st.PSO2Name]
+			mExpr := swiftDimExpr(st.Dim, dimI32Expr)
+			pExpr := swiftDimExpr(st.InnerDim, dimI32Expr)
+			fmt.Fprintf(sb, "%sdo {\n", indent)
+			sub := indent + "    "
+			fmt.Fprintf(sb, "%slet _mLen: Int32 = %s\n", sub, mExpr)
+			fmt.Fprintf(sb, "%slet _pLen: Int32 = %s\n", sub, pExpr)
+			fmt.Fprintf(sb, "%slet _splitK: Int32 = _pLen > 0 ? Swift.min(%d, (_pLen + %d - 1) / %d) : 1\n", sub, st.MaxGroups, st.TGSize, st.TGSize)
+			fmt.Fprintf(sb, "%svar _rargs = SIMD3<Int32>(_mLen, _pLen, _splitK)\n", sub)
+			fmt.Fprintf(sb, "%slet _nGroups = Swift.max(1, Int(_mLen) * Int(_splitK))\n", sub)
+			fmt.Fprintf(sb, "%slet _pAcc = try _lamAllocBuffer(device: self.device, byteCount: _nGroups * %d)\n", sub, st.StateBytes)
+			fmt.Fprintf(sb, "%slet _pAct = try _lamAllocBuffer(device: self.device, byteCount: _nGroups)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setComputePipelineState(self.pipelines[%d])\n", sub, psoIdx)
+			bIdx := 0
+			for _, bid := range st.BufIDs {
+				fmt.Fprintf(sb, "%s_enc.setBuffer(%s, offset: 0, index: %d)\n", sub, resolveBuf(bid), bIdx)
+				bIdx++
+			}
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_pAcc, offset: 0, index: %d)\n", sub, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_pAct, offset: 0, index: %d)\n", sub, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_hostBuf, offset: 0, index: %d)\n", sub, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s_enc.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: %d)\n", sub, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub, bIdx)
+			fmt.Fprintf(sb, "%sif _mLen > 0 && _pLen > 0 {\n", sub)
+			fmt.Fprintf(sb, "%s    _enc.dispatchThreadgroups(MTLSize(width: _nGroups, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, st.TGSize)
+			fmt.Fprintf(sb, "%s}\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setComputePipelineState(self.pipelines[%d])\n", sub, pso2Idx)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_pAcc, offset: 0, index: 0)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_pAct, offset: 0, index: 1)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(%s, offset: 0, index: 2)\n", sub, resolveBuf(st.OutBufIDs[0]))
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_hostBuf, offset: 0, index: 3)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: 4)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.setBuffer(_faultBuf, offset: 0, index: 5)\n", sub)
+			fmt.Fprintf(sb, "%s_enc.dispatchThreadgroups(MTLSize(width: Swift.max(1, Int(_mLen)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, st.MaxGroups)
+			fmt.Fprintf(sb, "%s}\n", indent)
+		}
+	}
+	fmt.Fprintf(sb, "%s_enc.endEncoding()\n", indent)
+}
+
+func patchHostStoreOffsets(lines []string, km *swiftKernelMetalPlan) []string {
+	out := make([]string, len(lines))
+	for i, ln := range lines {
+		patched := ln
+		for idx, in := range km.Plan.Inputs {
+			if !in.IsBuf {
+				needle := fmt.Sprintf("offset: %d,", -(idx + 1))
+				if strings.Contains(patched, needle) {
+					patched = strings.Replace(patched, needle, fmt.Sprintf("offset: %d,", km.ValOffsets[in.Name]), 1)
+					break
+				}
+			}
+		}
+		out[i] = patched
+	}
+	return out
+}
+
+func emitSwiftDimValidation(sb *strings.Builder, plan *LayKernelPlan, km *swiftKernelMetalPlan, indent string) {
+	for _, dp := range plan.DimParams {
+		dv := "_dim_" + sanitizeABIIdent(dp)
+		fmt.Fprintf(sb, "%sif %s < 0 || %s > Int(Int32.max) { throw LaminateFault.oob }\n", indent, dv, dv)
+		if km != nil {
+			fmt.Fprintf(sb, "%slet %s_i32 = Int32(%s)\n", indent, dv, dv)
+			fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: %s_i32)\n", indent, km.DimOffsets[dp], dv)
+		}
+	}
+	for _, bid := range plan.BufOrder {
+		meta := plan.Bufs[bid]
+		if len(meta.Dim.Atoms) > 1 {
+			fmt.Fprintf(sb, "%sdo {\n%s    var _prod: Int64 = 1\n", indent, indent)
+			for _, a := range meta.Dim.Atoms {
+				aExpr := a
+				if _, err := strconv.Atoi(a); err != nil {
+					aExpr = "Int64(_dim_" + sanitizeABIIdent(a) + ")"
+				}
+				fmt.Fprintf(sb, "%s    _prod *= %s\n%s    if _prod < 0 || _prod > Int64(Int32.max) { throw LaminateFault.oob }\n", indent, aExpr, indent)
+			}
+			fmt.Fprintf(sb, "%s}\n", indent)
+		}
+	}
+}
+
+func collectNamedTypeRefs(t ast.TypeExpr, out map[string]bool) {
+	switch t.Kind {
+	case ast.TypeTuple:
+		for _, el := range t.Tuple {
+			collectNamedTypeRefs(el, out)
+		}
+	case ast.TypeArray:
+		if t.Elem != nil {
+			collectNamedTypeRefs(*t.Elem, out)
+		}
+	case ast.TypeNamed:
+		out[swiftPublicStructBaseName(t.Name)] = true
+		for _, va := range t.ValTypeArgs {
+			collectNamedTypeRefs(va, out)
+		}
+	}
+}
+
+// CompileSwiftModule compiles all exported `kernel def`s (or `opts.EntryFilter`) of a Scala `.lay` `*ast.Corpus`
+// into a standalone Swift 6 module (`<ModuleKernels>.swift` + `LaminateRuntime.swift`) + unified Metal shader source (`<pkg>.metal`),
+// preserving G1 provenance, `@frozen` struct ABI parity, nested `Struct.Cot` types, `.fwd`/`.bwd`/`.vjp` AD
+// (`fwd` + `bwd` shaders compiled once!), and `encode(into:)` / `encodeBuffers(into:)` GPU batching (`G7`).
+func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwiftModule, error) {
+	if c == nil || c.Dialect != ast.DialectScala {
+		return nil, fmt.Errorf("-target swift requires a Scala .lay package")
+	}
+	if !c.IsLay {
+		return nil, fmt.Errorf("-target swift requires a typed .lay package (in Laminate v2, kernel def declarations live in .lay files)")
+	}
+	if err := SynthesizeScalaCorpusGrads(c); err != nil {
+		return nil, err
+	}
+
+	modStruct := strings.TrimSpace(opts.ModuleStructName)
+	if modStruct == "" {
+		modStruct = defaultSwiftModuleStructName(c.Package)
+	} else {
+		if err := validateSwiftModuleTypeName(modStruct); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateSwiftModuleTypeName(modStruct); err != nil {
+		return nil, err
+	}
+
+	entryFilter := strings.TrimPrefix(strings.TrimSpace(opts.EntryFilter), "kernel.")
+	if strings.HasSuffix(entryFilter, ".vjp") || strings.HasSuffix(entryFilter, ".fwd") || strings.HasSuffix(entryFilter, ".bwd") {
+		entryFilter = entryFilter[:strings.LastIndex(entryFilter, ".")]
+	}
+
+	// Skip both synthesized AD kernels AND custom `grad` override member kernels (`cus.fwd`, `cus.bwd`, `cus.vjp`)!
+	gradMemberKernels := map[string]bool{}
+	gradOrTapeShapes := map[string]bool{}
+	for _, sp := range c.ScalaGradSpecs {
+		gradOrTapeShapes[sp.GradShapeName] = true
+		gradOrTapeShapes[sp.TapeShapeName] = true
+		if sp.IsKernel {
+			if sp.FwdKernelSel != "" {
+				gradMemberKernels[sp.FwdKernelSel] = true
+			}
+			if sp.BwdKernelSel != "" {
+				gradMemberKernels[sp.BwdKernelSel] = true
+			}
+			if sp.VJPKernelSel != "" {
+				gradMemberKernels[sp.VJPKernelSel] = true
+			}
+		}
+	}
+
+	var userKernels []ast.KernelDecl
+	kernMap := c.KernelMap()
+	for _, kd := range c.Kernels {
+		if kd.IsSynthesized || gradMemberKernels[kd.Selector] {
+			continue
+		}
+		if entryFilter != "" && kd.Selector != entryFilter {
+			continue
+		}
+		userKernels = append(userKernels, kd)
+	}
+	if len(userKernels) == 0 {
+		if entryFilter != "" {
+			return nil, fmt.Errorf("kernel %q not found in package %s", entryFilter, c.Package)
+		}
+		return nil, fmt.Errorf("package %s defines no exported 'kernel def' entrypoints", c.Package)
+	}
+
+	// Validate user struct names against Swift/Metal/Laminate reserved names and `modStruct`:
+	userStructNames := map[string]string{} // pubName -> raw sd.Name
+	for _, sd := range c.Shapes {
+		if sd.IsSynthesized || gradOrTapeShapes[sd.Name] {
+			continue
+		}
+		pubName := swiftPublicStructBaseName(sd.Name)
+		if swiftReservedKeywords[pubName] || swiftForbiddenTypeNames[pubName] || isReservedLaminateArrName(pubName) {
+			return nil, fmt.Errorf("case class %q collides with reserved Swift/Metal/Laminate type %q under -target swift", sd.Name, pubName)
+		}
+		if pubName == modStruct {
+			return nil, fmt.Errorf("case class %q collides with Swift module runner struct name %q (pass -swift-type <DistinctName>)", sd.Name, modStruct)
+		}
+		userStructNames[pubName] = sd.Name
+	}
+
+	// Validate kernel property names, runner struct collisions (`fooBar` vs `foo_bar`), and `@grad` nested-name collisions:
+	seenRunnerTypes := map[string]string{}
+	for _, kd := range userKernels {
+		switch kd.Selector {
+		case "device", "commandQueue", "pipelines", "compilerVersion", "packageName", "sourceSHA256", "metalShaderSource":
+			return nil, fmt.Errorf("kernel %q collides with reserved %s property %q under -target swift", kd.Selector, modStruct, kd.Selector)
+		}
+		runnerName := kernelRunnerStructName(kd.Selector)
+		if prevSel, dup := seenRunnerTypes[runnerName]; dup {
+			return nil, fmt.Errorf("kernels %q and %q both map to Swift runner struct %q under -target swift", prevSel, kd.Selector, runnerName)
+		}
+		seenRunnerTypes[runnerName] = kd.Selector
+		if origSD, clash := userStructNames[runnerName]; clash {
+			return nil, fmt.Errorf("kernel %q Swift runner struct %q collides with case class %q under -target swift", kd.Selector, runnerName, origSD)
+		}
+	}
+
+	g := newSwiftGenCtx(c, modStruct)
+	mb := newSwiftMetalModuleBuilder()
+
+	type compiledEntry struct {
+		kd       ast.KernelDecl
+		primalKM *swiftKernelMetalPlan
+		hasGrad  bool
+		gradSpec ast.ScalaGradSpec
+		fwdKD    ast.KernelDecl
+		bwdKD    ast.KernelDecl
+		fwdKM    *swiftKernelMetalPlan
+		bwdKM    *swiftKernelMetalPlan
+	}
+	entries := make([]compiledEntry, 0, len(userKernels))
+	var exportedNames []string
+
+	for _, kd := range userKernels {
+		exportedNames = append(exportedNames, kd.Selector)
+		for _, p := range kd.Params {
+			g.collectTypesInTypeExpr(p.Type)
+		}
+		g.collectTypesInTypeExpr(kd.ReturnType)
+
+		pPlan, err := LowerLayKernel(c, kd)
+		if err != nil {
+			return nil, fmt.Errorf("kernel %s: %w", kd.Selector, err)
+		}
+		pKM, err := mb.compileKernelPlan(pPlan, defaultLayKernelSymbol(c, kd))
+		if err != nil {
+			return nil, fmt.Errorf("kernel %s Metal codegen: %w", kd.Selector, err)
+		}
+		ce := compiledEntry{
+			kd:       kd,
+			primalKM: pKM,
+		}
+		if sp, ok := g.gradByKern[kd.Selector]; ok {
+			// Check that no parameter/return type of an `@grad` kernel references a user struct named `Grad`, `Tape`, `Fwd`, `Bwd`, `Vjp`, or `PendingResult`
+			// (which would be shadowed inside `<Runner>Kernel`):
+			refNames := map[string]bool{}
+			for _, p := range kd.Params {
+				if p.Name == "dOut" {
+					return nil, fmt.Errorf("@grad kernel %q parameter name \"dOut\" is reserved for .vjp(..., dOut:) under -target swift", kd.Selector)
+				}
+				collectNamedTypeRefs(p.Type, refNames)
+			}
+			collectNamedTypeRefs(kd.ReturnType, refNames)
+			for rn := range swiftReservedNestedGradNames {
+				if refNames[rn] {
+					if _, isUser := userStructNames[rn]; isUser {
+						return nil, fmt.Errorf("@grad kernel %q references user case class %q, which collides with nested AD member %s.%s",
+							kd.Selector, rn, kernelRunnerStructName(kd.Selector), rn)
+					}
+				}
+			}
+
+			fwdKD, okF := kernMap[sp.FwdKernelSel]
+			bwdKD, okB := kernMap[sp.BwdKernelSel]
+			if !okF || !okB {
+				return nil, fmt.Errorf("@grad kernel %s missing synthesized .fwd/.bwd kernels", kd.Selector, )
+			}
+			for _, p := range sp.ParamCotTypes {
+				g.collectTypesInTypeExpr(p)
+			}
+			g.collectTypesInTypeExpr(sp.OutCotType)
+			if gradSD, okG := g.shapeMap[sp.GradShapeName]; okG {
+				for _, sl := range gradSD.Slots {
+					g.collectTypesInTypeExpr(sl.Type)
+				}
+			}
+			fwdPlan, err := LowerLayKernel(c, fwdKD)
+			if err != nil {
+				return nil, fmt.Errorf("kernel %s.fwd: %w", kd.Selector, err)
+			}
+			bwdPlan, err := LowerLayKernel(c, bwdKD)
+			if err != nil {
+				return nil, fmt.Errorf("kernel %s.bwd: %w", kd.Selector, err)
+			}
+			fwdKM, err := mb.compileKernelPlan(fwdPlan, defaultLayKernelSymbol(c, fwdKD))
+			if err != nil {
+				return nil, fmt.Errorf("kernel %s.fwd Metal codegen: %w", kd.Selector, err)
+			}
+			bwdKM, err := mb.compileKernelPlan(bwdPlan, defaultLayKernelSymbol(c, bwdKD))
+			if err != nil {
+				return nil, fmt.Errorf("kernel %s.bwd Metal codegen: %w", kd.Selector, err)
+			}
+			ce.hasGrad = true
+			ce.gradSpec = sp
+			ce.fwdKD = fwdKD
+			ce.bwdKD = bwdKD
+			ce.fwdKM = fwdKM
+			ce.bwdKM = bwdKM
+		}
+		entries = append(entries, ce)
+	}
+
+	// Collect all fixed-size `Arr` and tuple ABI types referenced across user shapes & cotangent shapes in deterministic sorted order (G1):
+	for _, sd := range c.Shapes {
+		if sd.IsSynthesized || gradOrTapeShapes[sd.Name] {
+			continue
+		}
+		if !sd.Untyped {
+			for _, sl := range sd.Slots {
+				g.collectTypesInTypeExpr(sl.Type)
+			}
+		}
+	}
+	sortedCotKeys := make([]string, 0, len(g.cotOfStruct))
+	for k := range g.cotOfStruct {
+		sortedCotKeys = append(sortedCotKeys, k)
+	}
+	sort.Strings(sortedCotKeys)
+	for _, k := range sortedCotKeys {
+		cotSD := g.cotOfStruct[k]
+		for _, sl := range cotSD.Slots {
+			g.collectTypesInTypeExpr(sl.Type)
+		}
+	}
+
+	metalSrc := mb.finishMetalSource(c)
+	prov := ComputeProvenance(c)
+	runtimeSrc := GenerateSwiftRuntimeSource()
+
+	var sw strings.Builder
+	sw.WriteString(FormatProvenanceHeader(c))
+	sw.WriteString("import Foundation\nimport Metal\nimport simd\n")
+
+	// Emit user shapes (auto-lifted `.lam` generic `@frozen` structs, concrete `.lay` `@frozen` structs + nested `.Cot`,
+	// and `.lay` runtime buffer containers + nested `.Cot`):
+	var shapeBuf strings.Builder
+	emittedShape := map[string]bool{}
+	for _, sd := range c.Shapes {
+		if sd.IsSynthesized || gradOrTapeShapes[sd.Name] || emittedShape[sd.Name] {
+			continue
+		}
+		emittedShape[sd.Name] = true
+		pubName := swiftPublicStructBaseName(sd.Name)
+		shapeBuf.WriteByte('\n')
+		if sd.Untyped {
+			fmt.Fprintf(&shapeBuf, "@frozen public struct %s<T: Sendable>: Sendable {\n", pubName)
+			var initParams, initLines []string
+			for _, sl := range sd.Slots {
+				fn := swiftIdent(sl.Name)
+				fmt.Fprintf(&shapeBuf, "    public var %s: T\n", fn)
+				initParams = append(initParams, fmt.Sprintf("%s: T", fn))
+				initLines = append(initLines, fmt.Sprintf("        self.%s = %s", fn, fn))
+			}
+			fmt.Fprintf(&shapeBuf, "\n    @inlinable\n    public init(%s) {\n%s\n    }\n}\n",
+				strings.Join(initParams, ", "), strings.Join(initLines, "\n"))
+			fmt.Fprintf(&shapeBuf, "extension %s: Equatable where T: Equatable {}\n", pubName)
+		} else if shapeDeclIsLayContainer(sd) {
+			cotSD, hasCot := g.cotOfStruct[sd.Name]
+			g.emitContainerStruct(&shapeBuf, pubName, sd, "", func(sub *strings.Builder) {
+				if hasCot {
+					sub.WriteByte('\n')
+					g.emitContainerStruct(sub, "Cot", cotSD, "    ", nil)
+				}
+			})
+		} else {
+			cotSD, hasCot := g.cotOfStruct[sd.Name]
+			var nestedErr error
+			if err := g.emitFrozenValueStruct(&shapeBuf, pubName, sd, "", func(sub *strings.Builder) {
+				if hasCot {
+					sub.WriteByte('\n')
+					nestedErr = g.emitFrozenValueStruct(sub, "Cot", cotSD, "    ", nil)
+				}
+			}); err != nil {
+				return nil, err
+			}
+			if nestedErr != nil {
+				return nil, nestedErr
+			}
+		}
+	}
+
+	// Build kernel runner structs into `kernelsBuf` so any tuple ABI structs or `Arr` lengths > 16 discovered inside `Grad`/outputs
+	// get registered before we emit `_LamTup_*` and large nested `LaminateArr<K>` structs!
+	var kernelsBuf strings.Builder
+	for _, ce := range entries {
+		if err := g.emitOneKernelRunnerStruct(&kernelsBuf, ce.kd, ce.primalKM, ce.hasGrad, ce.gradSpec, ce.fwdKD, ce.bwdKD, ce.fwdKM, ce.bwdKM, mb.psoIdxByName); err != nil {
+			return nil, err
+		}
+	}
+
+	var largeArrLens []int
+	for k := range g.arrLengths {
+		if k > sharedRuntimeMaxArrLen {
+			largeArrLens = append(largeArrLens, k)
+		}
+	}
+	sort.Ints(largeArrLens)
+
+	if shapeBuf.Len() > 0 {
+		sw.WriteString("\n// MARK: - Value & Container Shapes (C8)\n")
+		sw.WriteString(shapeBuf.String())
+	}
+
+	if len(g.tupOrder) > 0 {
+		sw.WriteString("\n// MARK: - File-Private C/Metal ABI Tuple Layout Bridges\n\n")
+		for _, ti := range g.tupOrder {
+			sw.WriteString(ti.Decl + "\n\n")
+		}
+	}
+
+	// Emit top-level `<ModuleKernels>` struct:
+	fmt.Fprintf(&sw, "\n// MARK: - Module Kernel Runner (%s)\n\n", modStruct)
+	fmt.Fprintf(&sw, "public struct %s: @unchecked Sendable {\n", modStruct)
+	fmt.Fprintf(&sw, "    public static let compilerVersion: String = %q\n", prov.CompilerVersion)
+	fmt.Fprintf(&sw, "    public static let packageName: String = %q\n", prov.Package)
+	fmt.Fprintf(&sw, "    public static let sourceSHA256: String = %q\n", prov.SourceSHA256)
+	fmt.Fprintf(&sw, "    public static let metalShaderSource: String = %s\n\n", swiftMultilineStringLiteral(metalSrc))
+	sw.WriteString("    public let device: MTLDevice\n")
+	sw.WriteString("    public let commandQueue: MTLCommandQueue\n")
+	sw.WriteString("    internal let pipelines: [MTLComputePipelineState]\n\n")
+
+	for _, ce := range entries {
+		kProp := swiftIdent(ce.kd.Selector)
+		kTy := kernelRunnerStructName(ce.kd.Selector)
+		fmt.Fprintf(&sw, "    public let %s: %s\n", kProp, kTy)
+		// Emit ergonomic `public typealias <PascalName> = <PascalName>Kernel` whenever `<PascalName>` cannot shadow
+		// any user struct, Swift/Metal/Laminate type, or `modStruct`!
+		shortAlias := pascalSwiftIdent(ce.kd.Selector)
+		if shortAlias != kTy &&
+			shortAlias != modStruct &&
+			!swiftReservedKeywords[shortAlias] &&
+			!swiftForbiddenTypeNames[shortAlias] &&
+			!swiftReservedNestedGradNames[shortAlias] &&
+			!isReservedLaminateArrName(shortAlias) {
+			if _, clashesUserStruct := userStructNames[shortAlias]; !clashesUserStruct {
+				if _, clashesRunner := seenRunnerTypes[shortAlias]; !clashesRunner {
+					fmt.Fprintf(&sw, "    public typealias %s = %s\n", shortAlias, kTy)
+				}
+			}
+		}
+	}
+
+	sw.WriteString("\n    public init(\n        device: MTLDevice? = MTLCreateSystemDefaultDevice(),\n        commandQueue: MTLCommandQueue? = nil,\n        library: MTLLibrary? = nil\n    ) throws {\n")
+	sw.WriteString("        guard let dev = device else { throw LaminateRuntimeError.metalAllocationFailed(\"MTLCreateSystemDefaultDevice\") }\n")
+	sw.WriteString("        guard let queue = commandQueue ?? dev.makeCommandQueue() else { throw LaminateRuntimeError.metalAllocationFailed(\"makeCommandQueue\") }\n")
+	sw.WriteString("        let lib: MTLLibrary\n")
+	sw.WriteString("        if let provided = library {\n")
+	sw.WriteString("            lib = provided\n")
+	sw.WriteString("        } else {\n")
+	sw.WriteString("            let opts = MTLCompileOptions()\n")
+	sw.WriteString("            if #available(macOS 15.0, iOS 18.0, *) {\n")
+	sw.WriteString("                opts.mathMode = .safe\n")
+	sw.WriteString("                opts.mathFloatingPointFunctions = .precise\n")
+	sw.WriteString("            }\n")
+	sw.WriteString("            lib = try dev.makeLibrary(source: Self.metalShaderSource, options: opts)\n")
+	sw.WriteString("        }\n")
+	if len(mb.allStageNames) == 0 {
+		sw.WriteString("        let psos: [MTLComputePipelineState] = []\n")
+	} else {
+		var quotedNames []string
+		for _, sn := range mb.allStageNames {
+			quotedNames = append(quotedNames, fmt.Sprintf("%q", sn))
+		}
+		fmt.Fprintf(&sw, "        let stageNames: [String] = [%s]\n", strings.Join(quotedNames, ", "))
+		sw.WriteString("        var psos: [MTLComputePipelineState] = []\n")
+		sw.WriteString("        psos.reserveCapacity(stageNames.count)\n")
+		sw.WriteString("        for name in stageNames {\n")
+		sw.WriteString("            guard let fn = lib.makeFunction(name: name) else { throw LaminateRuntimeError.metalAllocationFailed(\"makeFunction(\\(name))\") }\n")
+		sw.WriteString("            psos.append(try dev.makeComputePipelineState(function: fn))\n")
+		sw.WriteString("        }\n")
+	}
+	sw.WriteString("        self.device = dev\n")
+	sw.WriteString("        self.commandQueue = queue\n")
+	sw.WriteString("        self.pipelines = psos\n")
+	for _, ce := range entries {
+		kProp := swiftIdent(ce.kd.Selector)
+		kTy := kernelRunnerStructName(ce.kd.Selector)
+		fmt.Fprintf(&sw, "        self.%s = %s(device: dev, commandQueue: queue, pipelines: psos)\n", kProp, kTy)
+	}
+	sw.WriteString("    }\n")
+
+	for _, k := range largeArrLens {
+		emitSwiftArrStructDecl(&sw, k, "    ")
+	}
+
+	sw.WriteString(kernelsBuf.String())
+	sw.WriteString("}\n")
+	for _, k := range largeArrLens {
+		fmt.Fprintf(&sw, "extension %s.LaminateArr%d: Equatable where T: Equatable {}\n", modStruct, k)
+	}
+
+	metalFile := defaultMetalFileStem(c.Package) + ".metal"
+	swiftFile := modStruct + ".swift"
+	return &CompiledSwiftModule{
+		ModuleStructName: modStruct,
+		RuntimeFileName:  "LaminateRuntime.swift",
+		MetalFileName:    metalFile,
+		SwiftFileName:    swiftFile,
+		RuntimeSource:    runtimeSrc,
+		SwiftSource:      sw.String(),
+		MetalSource:      metalSrc,
+		Provenance:       prov,
+		KernelNames:      exportedNames,
+		StageNames:       mb.allStageNames,
+	}, nil
+}
+
+// WriteSwiftModule compiles `c` to Swift 6 + Metal and writes `LaminateRuntime.swift`, `<ModuleKernels>.swift`, and `<pkg>.metal` into `outDir`.
+func WriteSwiftModule(c *ast.Corpus, opts CompileSwiftOptions, outDir string) (*CompiledSwiftModule, error) {
+	mod, err := CompileSwiftModule(c, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(outDir, mod.RuntimeFileName), []byte(mod.RuntimeSource), 0644); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(outDir, mod.SwiftFileName), []byte(mod.SwiftSource), 0644); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(outDir, mod.MetalFileName), []byte(mod.MetalSource), 0644); err != nil {
+		return nil, err
+	}
+	return mod, nil
+}
+
+func swiftMultilineStringLiteral(s string) string {
+	hashes := "#"
+	for strings.Contains(s, `"""`+hashes) || strings.Contains(s, `\`+hashes) {
+		hashes += "#"
+	}
+	trimmed := strings.TrimRight(s, "\n")
+	return hashes + "\"\"\"\n" + trimmed + "\n\"\"\"" + hashes
+}
+
+func (g *swiftGenCtx) emitOneKernelRunnerStruct(
+	sb *strings.Builder,
+	kd ast.KernelDecl,
+	primalKM *swiftKernelMetalPlan,
+	hasGrad bool,
+	sp ast.ScalaGradSpec,
+	fwdKD, bwdKD ast.KernelDecl,
+	fwdKM, bwdKM *swiftKernelMetalPlan,
+	psoIdxByName map[string]int,
+) error {
+	kStruct := kernelRunnerStructName(kd.Selector)
+	fmt.Fprintf(sb, "\n    public struct %s: @unchecked Sendable {\n", kStruct)
+	sb.WriteString("        internal let device: MTLDevice\n")
+	sb.WriteString("        internal let commandQueue: MTLCommandQueue\n")
+	sb.WriteString("        internal let pipelines: [MTLComputePipelineState]\n")
+	if hasGrad {
+		sb.WriteString("        public let fwd: Fwd\n")
+		sb.WriteString("        public let bwd: Bwd\n")
+		sb.WriteString("        public let vjp: Vjp\n")
+	}
+	sb.WriteString("\n        internal init(device: MTLDevice, commandQueue: MTLCommandQueue, pipelines: [MTLComputePipelineState]) {\n")
+	sb.WriteString("            self.device = device\n")
+	sb.WriteString("            self.commandQueue = commandQueue\n")
+	sb.WriteString("            self.pipelines = pipelines\n")
+	if hasGrad {
+		sb.WriteString("            let _f = Fwd(device: device, commandQueue: commandQueue, pipelines: pipelines)\n")
+		sb.WriteString("            let _b = Bwd(device: device, commandQueue: commandQueue, pipelines: pipelines)\n")
+		sb.WriteString("            self.fwd = _f\n")
+		sb.WriteString("            self.bwd = _b\n")
+		sb.WriteString("            self.vjp = Vjp(device: device, commandQueue: commandQueue, fwd: _f, bwd: _b)\n")
+	}
+	sb.WriteString("        }\n")
+
+	if err := g.emitStandardPlanMethods(sb, kd.Selector, kd.Params, kd.ReturnType, primalKM, psoIdxByName, "        "); err != nil {
+		return err
+	}
+
+	if hasGrad {
+		gradSD, okG := g.shapeMap[sp.GradShapeName]
+		if !okG {
+			return fmt.Errorf("missing Grad shape %q for kernel %s", sp.GradShapeName, kd.Selector)
+		}
+		sb.WriteByte('\n')
+		if shapeDeclIsLayContainer(gradSD) {
+			g.emitContainerStruct(sb, "Grad", gradSD, "        ", nil)
+		} else {
+			if err := g.emitFrozenValueStruct(sb, "Grad", gradSD, "        ", nil); err != nil {
+				return err
+			}
+		}
+		sb.WriteString("\n        public struct Tape: @unchecked Sendable {\n")
+		sb.WriteString("            internal let dims: [String: Int]\n")
+		sb.WriteString("            internal let leaves: [_LamTapeLeaf]\n")
+		sb.WriteString("            fileprivate let _commandBuffer: MTLCommandBuffer\n")
+		sb.WriteString("            fileprivate let _faultBuffer: MTLBuffer\n")
+		sb.WriteString("        }\n")
+
+		if err := g.emitGradFwdStruct(sb, kd, fwdKD, primalKM, fwdKM, psoIdxByName, "        "); err != nil {
+			return err
+		}
+		if err := g.emitGradBwdStruct(sb, sp, bwdKD, bwdKM, psoIdxByName, "        "); err != nil {
+			return err
+		}
+		if err := g.emitGradVjpStruct(sb, kd, fwdKD, sp, primalKM, fwdKM, bwdKM, "        "); err != nil {
+			return err
+		}
+	}
+
+	sb.WriteString("    }\n")
+	return nil
+}
+
+func (g *swiftGenCtx) buildSwiftMethodParams(
+	kernName string,
+	params []ast.KernelParam,
+	unboundDims []string,
+) (sigParams []string, forwardCallArgs []string, err error) {
+	seenLabels := map[string]bool{}
+	for _, p := range params {
+		if p.Type.Kind == ast.TypeBuiltin && p.Type.Name == "ZeroCot" {
+			continue
+		}
+		seenLabels[p.Name] = true
+	}
+	for _, dp := range unboundDims {
+		pName := strings.ToLower(dp[:1]) + dp[1:]
+		if pName == dp {
+			pName = "dim" + dp
+		}
+		if seenLabels[pName] {
+			return nil, nil, fmt.Errorf("kernel %q unbound dimension parameter %q collides with parameter %q under -target swift", kernName, dp, pName)
+		}
+		seenLabels[pName] = true
+		sigParams = append(sigParams, swiftParamDecl(pName, "_dim_"+sanitizeABIIdent(dp), "Int"))
+		forwardCallArgs = append(forwardCallArgs, fmt.Sprintf("%s: _dim_%s", swiftIdent(pName), sanitizeABIIdent(dp)))
+	}
+	for _, p := range params {
+		if p.Type.Kind == ast.TypeBuiltin && p.Type.Name == "ZeroCot" {
+			continue
+		}
+		apiTy := g.swiftAPIType(p.Type)
+		intVar := "_p_" + sanitizeABIIdent(p.Name)
+		sigParams = append(sigParams, swiftParamDecl(p.Name, intVar, apiTy))
+		forwardCallArgs = append(forwardCallArgs, fmt.Sprintf("%s: %s", swiftIdent(p.Name), intVar))
+	}
+	return sigParams, forwardCallArgs, nil
+}
+
+func (g *swiftGenCtx) emitStandardPlanMethods(
+	sb *strings.Builder,
+	kernName string,
+	params []ast.KernelParam,
+	retType ast.TypeExpr,
+	km *swiftKernelMetalPlan,
+	psoIdxByName map[string]int,
+	indent string,
+) error {
+	plan := km.Plan
+	unboundDims, bindLines, inBufVars, rawHostWrites, err := g.buildInputLeafBindings(
+		params, plan.DimParams, plan.Inputs,
+		func(_ int, p ast.KernelParam) string { return "_p_" + sanitizeABIIdent(p.Name) },
+	)
+	if err != nil {
+		return err
+	}
+	hostWrites := patchHostStoreOffsets(rawHostWrites, km)
+	sigParams, fwdArgs, err := g.buildSwiftMethodParams(kernName, params, unboundDims)
+	if err != nil {
+		return err
+	}
+	retAPI := g.swiftAPIType(retType)
+
+	// `PendingResult`:
+	fmt.Fprintf(sb, "\n%spublic struct PendingResult: @unchecked Sendable {\n", indent)
+	fmt.Fprintf(sb, "%s    public let faultBuffer: MTLBuffer\n", indent)
+	fmt.Fprintf(sb, "%s    public let outputBuffers: [MTLBuffer]\n", indent)
+	fmt.Fprintf(sb, "%s    internal let resolveBlock: () throws -> %s\n", indent, retAPI)
+	fmt.Fprintf(sb, "%s    public func resolve() throws -> %s { try resolveBlock() }\n", indent, retAPI)
+	fmt.Fprintf(sb, "%s}\n", indent)
+
+	// `encode(into _commandBuffer: MTLCommandBuffer, ...)`:
+	encSig := append([]string{"into _commandBuffer: MTLCommandBuffer"}, sigParams...)
+	fmt.Fprintf(sb, "\n%spublic func encode(%s) throws -> PendingResult {\n", indent, strings.Join(encSig, ", "))
+	bodyInd := indent + "    "
+	for _, ln := range bindLines {
+		fmt.Fprintf(sb, "%s%s\n", bodyInd, ln)
+	}
+	fmt.Fprintf(sb, "%slet _hostBuf = try _lamAllocBuffer(device: self.device, byteCount: %d)\n", bodyInd, km.HostStructBytes)
+	fmt.Fprintf(sb, "%slet _faultBuf = try _lamAllocBuffer(device: self.device, byteCount: 4)\n", bodyInd)
+	emitSwiftDimValidation(sb, plan, km, bodyInd)
+	for _, hw := range hostWrites {
+		fmt.Fprintf(sb, "%s%s\n", bodyInd, hw)
+	}
+	outBufVars := map[string]string{}
+	var outBufExprList []string
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			eSz, _ := LayElemLayout(out.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(out.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			bv := fmt.Sprintf("_outBuf_%d", oi)
+			outBufVars[out.Name] = bv
+			outBufExprList = append(outBufExprList, bv)
+			fmt.Fprintf(sb, "%slet %s = try _lamAllocBuffer(device: self.device, byteCount: Swift.max(1, (%s)) * %d)\n",
+				bodyInd, bv, cntE, eSz)
+		}
+	}
+	bufLookup := func(bid string) string {
+		if v, ok := inBufVars[bid]; ok {
+			return v
+		}
+		if oi, ok := km.OutBufByID[bid]; ok {
+			return fmt.Sprintf("_outBuf_%d", oi)
+		}
+		return outBufVars[bid]
+	}
+	g.emitStageEncodeLines(sb, km, psoIdxByName, bufLookup, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
+	}, "_commandBuffer", bodyInd)
+
+	outIdx := 0
+	unpackExpr, err := g.buildOutputUnpackExpr(retType, km, &outIdx, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp)
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(sb, "%sreturn PendingResult(faultBuffer: _faultBuf, outputBuffers: [%s]) {\n", bodyInd, strings.Join(outBufExprList, ", "))
+	fmt.Fprintf(sb, "%s    try _lamCheckFault(_faultBuf, commandBuffer: _commandBuffer)\n", bodyInd)
+	fmt.Fprintf(sb, "%s    return %s\n", bodyInd, unpackExpr)
+	fmt.Fprintf(sb, "%s}\n", bodyInd)
+	fmt.Fprintf(sb, "%s}\n", indent)
+
+	// `encodeBuffers(into _commandBuffer: MTLCommandBuffer, ...)` low-level zero-copy `MTLBuffer` overload returning `PendingResult`:
+	leafTypes := g.flattenParamLeafTypes(params)
+	usedLowLabels := map[string]bool{}
+	var lowParams []string
+	lowParams = append(lowParams, "into _commandBuffer: MTLCommandBuffer")
+	for _, dp := range plan.DimParams {
+		lbl := uniqueSwiftLabel("dim"+dp, usedLowLabels)
+		lowParams = append(lowParams, swiftParamDecl(lbl, "_dim_"+sanitizeABIIdent(dp), "Int"))
+	}
+	for ii, in := range plan.Inputs {
+		lbl := uniqueSwiftLabel(strings.TrimPrefix(in.Name, "in_"), usedLowLabels)
+		if in.IsBuf {
+			lowParams = append(lowParams, swiftParamDecl(lbl, fmt.Sprintf("_rawIn_%d", ii), "MTLBuffer"))
+		} else if ii < len(leafTypes) {
+			apiTy := g.swiftAPIType(leafTypes[ii])
+			lowParams = append(lowParams, swiftParamDecl(lbl, fmt.Sprintf("_rawIn_%d", ii), apiTy))
+		} else {
+			abiTy := g.swiftABITypeForShape(in.HostShape)
+			lowParams = append(lowParams, swiftParamDecl(lbl, fmt.Sprintf("_rawIn_%d", ii), abiTy))
+		}
+	}
+	var rawOutList []string
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			lbl := uniqueSwiftLabel(out.Name, usedLowLabels)
+			vName := fmt.Sprintf("_rawOut_%d", oi)
+			lowParams = append(lowParams, swiftParamDecl(lbl, vName, "MTLBuffer"))
+			rawOutList = append(rawOutList, vName)
+		}
+	}
+	fmt.Fprintf(sb, "\n%spublic func encodeBuffers(%s) throws -> PendingResult {\n", indent, strings.Join(lowParams, ", "))
+	fmt.Fprintf(sb, "%slet _hostBuf = try _lamAllocBuffer(device: self.device, byteCount: %d)\n", bodyInd, km.HostStructBytes)
+	fmt.Fprintf(sb, "%slet _faultBuf = try _lamAllocBuffer(device: self.device, byteCount: 4)\n", bodyInd)
+	emitSwiftDimValidation(sb, plan, km, bodyInd)
+	rawBufLookup := map[string]string{}
+	for ii, in := range plan.Inputs {
+		if in.IsBuf {
+			eSz, _ := LayElemLayout(in.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(in.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			fmt.Fprintf(sb, "%stry _lamCheckBufferBytes(_rawIn_%d, elementCount: %s, elementStride: %d)\n", bodyInd, ii, cntE, eSz)
+			rawBufLookup[in.Name] = fmt.Sprintf("_rawIn_%d", ii)
+		} else if km.ValBytes[in.Name] > 0 {
+			valExpr := fmt.Sprintf("_rawIn_%d", ii)
+			if ii < len(leafTypes) {
+				valExpr = g.emitPackAPIToABIExpr(leafTypes[ii], in.HostShape, valExpr)
+			}
+			fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: %s)\n", bodyInd, km.ValOffsets[in.Name], valExpr)
+		}
+	}
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			eSz, _ := LayElemLayout(out.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(out.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			fmt.Fprintf(sb, "%stry _lamCheckBufferBytes(_rawOut_%d, elementCount: %s, elementStride: %d)\n", bodyInd, oi, cntE, eSz)
+			fmt.Fprintf(sb, "%slet _outBuf_%d = _rawOut_%d\n", bodyInd, oi, oi)
+		}
+	}
+	for _, bid := range plan.BufOrder {
+		if oi, ok := km.OutBufByID[bid]; ok {
+			rawBufLookup[bid] = fmt.Sprintf("_outBuf_%d", oi)
+		}
+	}
+	g.emitStageEncodeLines(sb, km, psoIdxByName, func(bid string) string {
+		return rawBufLookup[bid]
+	}, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
+	}, "_commandBuffer", bodyInd)
+	fmt.Fprintf(sb, "%sreturn PendingResult(faultBuffer: _faultBuf, outputBuffers: [%s]) {\n", bodyInd, strings.Join(rawOutList, ", "))
+	fmt.Fprintf(sb, "%s    try _lamCheckFault(_faultBuf, commandBuffer: _commandBuffer)\n", bodyInd)
+	fmt.Fprintf(sb, "%s    return %s\n", bodyInd, unpackExpr)
+	fmt.Fprintf(sb, "%s}\n", bodyInd)
+	fmt.Fprintf(sb, "%s}\n", indent)
+
+	// `callAsFunction(...)`:
+	fmt.Fprintf(sb, "\n%spublic func callAsFunction(%s) throws -> %s {\n", indent, strings.Join(sigParams, ", "), retAPI)
+	fmt.Fprintf(sb, "%sguard let _cb = self.commandQueue.makeCommandBuffer() else { throw LaminateRuntimeError.metalAllocationFailed(\"makeCommandBuffer\") }\n", bodyInd)
+	encCallArgs := append([]string{"into: _cb"}, fwdArgs...)
+	fmt.Fprintf(sb, "%slet _pending = try self.encode(%s)\n", bodyInd, strings.Join(encCallArgs, ", "))
+	fmt.Fprintf(sb, "%s_cb.commit()\n%s_cb.waitUntilCompleted()\n", bodyInd, bodyInd)
+	fmt.Fprintf(sb, "%sreturn try _pending.resolve()\n", bodyInd)
+	fmt.Fprintf(sb, "%s}\n", indent)
+	return nil
+}
+
+func (g *swiftGenCtx) emitGradFwdStruct(
+	sb *strings.Builder,
+	primalKD, fwdKD ast.KernelDecl,
+	primalKM, fwdKM *swiftKernelMetalPlan,
+	psoIdxByName map[string]int,
+	indent string,
+) error {
+	plan := fwdKM.Plan
+	unboundDims, bindLines, inBufVars, rawHostWrites, err := g.buildInputLeafBindings(
+		primalKD.Params, plan.DimParams, plan.Inputs,
+		func(_ int, p ast.KernelParam) string { return "_p_" + sanitizeABIIdent(p.Name) },
+	)
+	if err != nil {
+		return err
+	}
+	hostWrites := patchHostStoreOffsets(rawHostWrites, fwdKM)
+	sigParams, fwdArgs, err := g.buildSwiftMethodParams(primalKD.Selector+".fwd", primalKD.Params, unboundDims)
+	if err != nil {
+		return err
+	}
+	primalRetAPI := g.swiftAPIType(primalKD.ReturnType)
+
+	// Determine primal output leaf boundary (`0 .. primalOutCount-1` = primal outputs; `primalOutCount ..` = tape outputs):
+	var primalUnpack string
+	var tapeLeafParts []string
+	primalOutCount := 0
+	if g.typeHasRuntimeBuf(fwdKD.ReturnType) {
+		var uErr error
+		primalUnpack, uErr = g.buildOutputUnpackExpr(primalKD.ReturnType, fwdKM, &primalOutCount, func(dp string) string {
+			return "_dim_" + sanitizeABIIdent(dp)
+		})
+		if uErr != nil {
+			return uErr
+		}
+		for oi := primalOutCount; oi < len(plan.Outputs); oi++ {
+			out := plan.Outputs[oi]
+			if out.IsBuf {
+				eSz, _ := LayElemLayout(out.ElemShape, TargetMetal)
+				cntE := swiftDimExpr(out.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+				tapeLeafParts = append(tapeLeafParts, fmt.Sprintf("_LamTapeLeaf(buffer: _outBuf_%d, offset: 0, byteCount: Swift.max(0, (%s)) * %d)", oi, cntE, eSz))
+			} else {
+				hv := fwdKM.OutHostByIndex[oi]
+				off := fwdKM.ValOffsets[hv]
+				sz := fwdKM.ValBytes[hv]
+				tapeLeafParts = append(tapeLeafParts, fmt.Sprintf("_LamTapeLeaf(buffer: _hostBuf, offset: %d, byteCount: %d)", off, sz))
+			}
+		}
+	} else {
+		if len(plan.Outputs) != 1 || plan.Outputs[0].IsBuf || plan.Outputs[0].HostShape.Kind != KindPair {
+			return fmt.Errorf("internal error: expected packed scalar (primal, tape) output for %s, got %d outputs", fwdKD.Selector, len(plan.Outputs))
+		}
+		pairABI := plan.Outputs[0]
+		hv := fwdKM.OutHostByIndex[0]
+		pairOff := fwdKM.ValOffsets[hv]
+		lSh := DefaultConcreteShape(*pairABI.HostShape.Left)
+		rSh := DefaultConcreteShape(*pairABI.HostShape.Right)
+		lSz, _ := LayElemLayout(lSh, TargetMetal)
+		rSz, rAl := LayElemLayout(rSh, TargetMetal)
+		if lSz == 0 {
+			if primalKD.ReturnType.Kind == ast.TypeNamed {
+				primalUnpack = g.swiftAPIType(primalKD.ReturnType) + "()"
+			} else {
+				primalUnpack = "()"
+			}
+		} else {
+			abiTy := g.swiftABITypeForShape(lSh)
+			rawRead := fmt.Sprintf("_lamLoadHost(_hostBuf, offset: %d, as: %s.self)", pairOff, abiTy)
+			primalUnpack = g.emitUnpackABIToAPIExpr(primalKD.ReturnType, lSh, rawRead)
+		}
+		tapeOff := pairOff
+		if rSz > 0 {
+			tapeOff = pairOff + alignUpInt(lSz, rAl)
+		}
+		if rSh.Kind != KindZeroCot {
+			tapeLeafParts = append(tapeLeafParts, fmt.Sprintf("_LamTapeLeaf(buffer: _hostBuf, offset: %d, byteCount: %d)", tapeOff, rSz))
+		}
+	}
+	_ = primalKM
+
+	var dimDictParts []string
+	for _, dp := range plan.DimParams {
+		dimDictParts = append(dimDictParts, fmt.Sprintf("%q: _dim_%s", dp, sanitizeABIIdent(dp)))
+	}
+	dimDictExpr := "[:]"
+	if len(dimDictParts) > 0 {
+		dimDictExpr = "[" + strings.Join(dimDictParts, ", ") + "]"
+	}
+
+	fmt.Fprintf(sb, "\n%spublic struct Fwd: @unchecked Sendable {\n", indent)
+	sub := indent + "    "
+	fmt.Fprintf(sb, "%sinternal let device: MTLDevice\n%sinternal let commandQueue: MTLCommandQueue\n%sinternal let pipelines: [MTLComputePipelineState]\n", sub, sub, sub)
+
+	fmt.Fprintf(sb, "\n%spublic struct PendingResult: @unchecked Sendable {\n", sub)
+	fmt.Fprintf(sb, "%s    public let tape: Tape\n", sub)
+	fmt.Fprintf(sb, "%s    public let faultBuffer: MTLBuffer\n", sub)
+	fmt.Fprintf(sb, "%s    public let outputBuffers: [MTLBuffer]\n", sub)
+	fmt.Fprintf(sb, "%s    internal let resolveBlock: () throws -> (%s, Tape)\n", sub, primalRetAPI)
+	fmt.Fprintf(sb, "%s    public func resolve() throws -> (%s, Tape) { try resolveBlock() }\n", sub, primalRetAPI)
+	fmt.Fprintf(sb, "%s}\n", sub)
+
+	encSig := append([]string{"into _commandBuffer: MTLCommandBuffer"}, sigParams...)
+	fmt.Fprintf(sb, "\n%spublic func encode(%s) throws -> PendingResult {\n", sub, strings.Join(encSig, ", "))
+	bInd := sub + "    "
+	for _, ln := range bindLines {
+		fmt.Fprintf(sb, "%s%s\n", bInd, ln)
+	}
+	fmt.Fprintf(sb, "%slet _hostBuf = try _lamAllocBuffer(device: self.device, byteCount: %d)\n", bInd, fwdKM.HostStructBytes)
+	fmt.Fprintf(sb, "%slet _faultBuf = try _lamAllocBuffer(device: self.device, byteCount: 4)\n", bInd)
+	emitSwiftDimValidation(sb, plan, fwdKM, bInd)
+	for _, hw := range hostWrites {
+		fmt.Fprintf(sb, "%s%s\n", bInd, hw)
+	}
+	var primalOutBufVars []string
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			eSz, _ := LayElemLayout(out.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(out.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			bv := fmt.Sprintf("_outBuf_%d", oi)
+			if oi < primalOutCount {
+				primalOutBufVars = append(primalOutBufVars, bv)
+			}
+			fmt.Fprintf(sb, "%slet %s = try _lamAllocBuffer(device: self.device, byteCount: Swift.max(1, (%s)) * %d)\n",
+				bInd, bv, cntE, eSz)
+		}
+	}
+	bufLookup := func(bid string) string {
+		if v, ok := inBufVars[bid]; ok {
+			return v
+		}
+		if oi, ok := fwdKM.OutBufByID[bid]; ok {
+			return fmt.Sprintf("_outBuf_%d", oi)
+		}
+		return "_hostBuf"
+	}
+	g.emitStageEncodeLines(sb, fwdKM, psoIdxByName, bufLookup, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
+	}, "_commandBuffer", bInd)
+
+	fmt.Fprintf(sb, "%slet _tape = Tape(dims: %s, leaves: [%s], _commandBuffer: _commandBuffer, _faultBuffer: _faultBuf)\n", bInd, dimDictExpr, strings.Join(tapeLeafParts, ", "))
+	fmt.Fprintf(sb, "%sreturn PendingResult(tape: _tape, faultBuffer: _faultBuf, outputBuffers: [%s]) {\n", bInd, strings.Join(primalOutBufVars, ", "))
+	fmt.Fprintf(sb, "%s    try _lamCheckFault(_faultBuf, commandBuffer: _commandBuffer)\n", bInd)
+	fmt.Fprintf(sb, "%s    return (%s, _tape)\n", bInd, primalUnpack)
+	fmt.Fprintf(sb, "%s}\n", bInd)
+	fmt.Fprintf(sb, "%s}\n", sub)
+
+	// `Fwd.encodeBuffers(into _commandBuffer: MTLCommandBuffer, ...)`:
+	leafTypes := g.flattenParamLeafTypes(primalKD.Params)
+	usedLow := map[string]bool{}
+	var lowParams []string
+	lowParams = append(lowParams, "into _commandBuffer: MTLCommandBuffer")
+	for _, dp := range plan.DimParams {
+		lbl := uniqueSwiftLabel("dim"+dp, usedLow)
+		lowParams = append(lowParams, swiftParamDecl(lbl, "_dim_"+sanitizeABIIdent(dp), "Int"))
+	}
+	for ii, in := range plan.Inputs {
+		lbl := uniqueSwiftLabel(strings.TrimPrefix(in.Name, "in_"), usedLow)
+		if in.IsBuf {
+			lowParams = append(lowParams, swiftParamDecl(lbl, fmt.Sprintf("_rawIn_%d", ii), "MTLBuffer"))
+		} else if ii < len(leafTypes) {
+			apiTy := g.swiftAPIType(leafTypes[ii])
+			lowParams = append(lowParams, swiftParamDecl(lbl, fmt.Sprintf("_rawIn_%d", ii), apiTy))
+		} else {
+			abiTy := g.swiftABITypeForShape(in.HostShape)
+			lowParams = append(lowParams, swiftParamDecl(lbl, fmt.Sprintf("_rawIn_%d", ii), abiTy))
+		}
+	}
+	var rawPrimalOutVars []string
+	for oi := 0; oi < primalOutCount; oi++ {
+		out := plan.Outputs[oi]
+		if out.IsBuf {
+			lbl := uniqueSwiftLabel(out.Name, usedLow)
+			vn := fmt.Sprintf("_rawOut_%d", oi)
+			lowParams = append(lowParams, swiftParamDecl(lbl, vn, "MTLBuffer"))
+			rawPrimalOutVars = append(rawPrimalOutVars, vn)
+		}
+	}
+	fmt.Fprintf(sb, "\n%spublic func encodeBuffers(%s) throws -> PendingResult {\n", sub, strings.Join(lowParams, ", "))
+	fmt.Fprintf(sb, "%slet _hostBuf = try _lamAllocBuffer(device: self.device, byteCount: %d)\n", bInd, fwdKM.HostStructBytes)
+	fmt.Fprintf(sb, "%slet _faultBuf = try _lamAllocBuffer(device: self.device, byteCount: 4)\n", bInd)
+	emitSwiftDimValidation(sb, plan, fwdKM, bInd)
+	rawBufLookup := map[string]string{}
+	for ii, in := range plan.Inputs {
+		if in.IsBuf {
+			eSz, _ := LayElemLayout(in.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(in.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			fmt.Fprintf(sb, "%stry _lamCheckBufferBytes(_rawIn_%d, elementCount: %s, elementStride: %d)\n", bInd, ii, cntE, eSz)
+			rawBufLookup[in.Name] = fmt.Sprintf("_rawIn_%d", ii)
+		} else if fwdKM.ValBytes[in.Name] > 0 {
+			valExpr := fmt.Sprintf("_rawIn_%d", ii)
+			if ii < len(leafTypes) {
+				valExpr = g.emitPackAPIToABIExpr(leafTypes[ii], in.HostShape, valExpr)
+			}
+			fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: %s)\n", bInd, fwdKM.ValOffsets[in.Name], valExpr)
+		}
+	}
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			eSz, _ := LayElemLayout(out.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(out.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			if oi < primalOutCount {
+				fmt.Fprintf(sb, "%stry _lamCheckBufferBytes(_rawOut_%d, elementCount: %s, elementStride: %d)\n", bInd, oi, cntE, eSz)
+				fmt.Fprintf(sb, "%slet _outBuf_%d = _rawOut_%d\n", bInd, oi, oi)
+			} else {
+				fmt.Fprintf(sb, "%slet _outBuf_%d = try _lamAllocBuffer(device: self.device, byteCount: Swift.max(1, (%s)) * %d)\n", bInd, oi, cntE, eSz)
+			}
+		}
+	}
+	for _, bid := range plan.BufOrder {
+		if oi, ok := fwdKM.OutBufByID[bid]; ok {
+			rawBufLookup[bid] = fmt.Sprintf("_outBuf_%d", oi)
+		}
+	}
+	g.emitStageEncodeLines(sb, fwdKM, psoIdxByName, func(bid string) string {
+		return rawBufLookup[bid]
+	}, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
+	}, "_commandBuffer", bInd)
+	fmt.Fprintf(sb, "%slet _tape = Tape(dims: %s, leaves: [%s], _commandBuffer: _commandBuffer, _faultBuffer: _faultBuf)\n", bInd, dimDictExpr, strings.Join(tapeLeafParts, ", "))
+	fmt.Fprintf(sb, "%sreturn PendingResult(tape: _tape, faultBuffer: _faultBuf, outputBuffers: [%s]) {\n", bInd, strings.Join(rawPrimalOutVars, ", "))
+	fmt.Fprintf(sb, "%s    try _lamCheckFault(_faultBuf, commandBuffer: _commandBuffer)\n", bInd)
+	fmt.Fprintf(sb, "%s    return (%s, _tape)\n", bInd, primalUnpack)
+	fmt.Fprintf(sb, "%s}\n", bInd)
+	fmt.Fprintf(sb, "%s}\n", sub)
+
+	fmt.Fprintf(sb, "\n%spublic func callAsFunction(%s) throws -> (%s, Tape) {\n", sub, strings.Join(sigParams, ", "), primalRetAPI)
+	fmt.Fprintf(sb, "%sguard let _cb = self.commandQueue.makeCommandBuffer() else { throw LaminateRuntimeError.metalAllocationFailed(\"makeCommandBuffer\") }\n", bInd)
+	encCallArgs := append([]string{"into: _cb"}, fwdArgs...)
+	fmt.Fprintf(sb, "%slet _pending = try self.encode(%s)\n", bInd, strings.Join(encCallArgs, ", "))
+	fmt.Fprintf(sb, "%s_cb.commit()\n%s_cb.waitUntilCompleted()\n", bInd, bInd)
+	fmt.Fprintf(sb, "%sreturn try _pending.resolve()\n", bInd)
+	fmt.Fprintf(sb, "%s}\n", sub)
+	fmt.Fprintf(sb, "%s}\n", indent)
+	return nil
+}
+
+func (g *swiftGenCtx) emitGradBwdStruct(
+	sb *strings.Builder,
+	sp ast.ScalaGradSpec,
+	bwdKD ast.KernelDecl,
+	bwdKM *swiftKernelMetalPlan,
+	psoIdxByName map[string]int,
+	indent string,
+) error {
+	_ = bwdKD
+	plan := bwdKM.Plan
+	dOutAPI := g.swiftAPIType(sp.OutCotType)
+
+	dOutSingleParams := []ast.KernelParam{{Name: "dOut", Type: sp.OutCotType}}
+	numDOutLeaves, err := g.countNonZeroABILeaves(sp.OutCotType)
+	if err != nil {
+		return err
+	}
+	numTapeLeaves := len(plan.Inputs) - numDOutLeaves
+	if numTapeLeaves < 0 {
+		return fmt.Errorf("internal error: bwd ABI inputs (%d) < dOut leaves (%d)", len(plan.Inputs), numDOutLeaves)
+	}
+	dOutABIInputs := plan.Inputs[numTapeLeaves:]
+
+	_, dOutBindLines, dOutBufVars, dOutRawHostWrites, err := g.buildInputLeafBindings(
+		dOutSingleParams, nil, dOutABIInputs,
+		func(_ int, _ ast.KernelParam) string { return "_dOut" },
+	)
+	if err != nil {
+		return err
+	}
+	dOutHostWrites := make([]string, len(dOutRawHostWrites))
+	for i, ln := range dOutRawHostWrites {
+		patched := ln
+		for j, in := range dOutABIInputs {
+			if !in.IsBuf {
+				needle := fmt.Sprintf("offset: %d,", -(j + 1))
+				if strings.Contains(patched, needle) {
+					patched = strings.Replace(patched, needle, fmt.Sprintf("offset: %d,", bwdKM.ValOffsets[in.Name]), 1)
+					break
+				}
+			}
+		}
+		dOutHostWrites[i] = patched
+	}
+
+	outIdx := 0
+	gradRetTy := ast.TypeExpr{Kind: ast.TypeNamed, Name: sp.GradShapeName}
+	if len(sp.DimParams) > 0 {
+		targs := make([]ast.DimSpec, len(sp.DimParams))
+		for i, dp := range sp.DimParams {
+			targs[i] = ast.DimSpec{Atoms: []string{dp}}
+		}
+		gradRetTy.TypeArgs = targs
+	}
+	gradUnpack, err := g.buildOutputUnpackExpr(gradRetTy, bwdKM, &outIdx, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp)
+	})
+	if err != nil {
+		return err
+	}
+
+	var hostTapeCopies []int
+	for ti := 0; ti < numTapeLeaves; ti++ {
+		in := plan.Inputs[ti]
+		if !in.IsBuf && bwdKM.ValBytes[in.Name] > 0 {
+			hostTapeCopies = append(hostTapeCopies, ti)
+		}
+	}
+
+	fmt.Fprintf(sb, "\n%spublic struct Bwd: @unchecked Sendable {\n", indent)
+	sub := indent + "    "
+	fmt.Fprintf(sb, "%sinternal let device: MTLDevice\n%sinternal let commandQueue: MTLCommandQueue\n%sinternal let pipelines: [MTLComputePipelineState]\n", sub, sub, sub)
+
+	fmt.Fprintf(sb, "\n%spublic struct PendingResult: @unchecked Sendable {\n", sub)
+	fmt.Fprintf(sb, "%s    public let faultBuffer: MTLBuffer\n", sub)
+	fmt.Fprintf(sb, "%s    public let outputBuffers: [MTLBuffer]\n", sub)
+	fmt.Fprintf(sb, "%s    internal let resolveBlock: () throws -> Grad\n", sub)
+	fmt.Fprintf(sb, "%s    public func resolve() throws -> Grad { try resolveBlock() }\n", sub)
+	fmt.Fprintf(sb, "%s}\n", sub)
+
+	fmt.Fprintf(sb, "\n%spublic func encode(into _commandBuffer: MTLCommandBuffer, _ _tape: Tape, dOut _dOut: %s) throws -> PendingResult {\n", sub, dOutAPI)
+	bInd := sub + "    "
+	fmt.Fprintf(sb, "%sif _commandBuffer !== _tape._commandBuffer {\n%s    try _lamCheckFault(_tape._faultBuffer, commandBuffer: _tape._commandBuffer)\n%s}\n", bInd, bInd, bInd)
+	fmt.Fprintf(sb, "%sif _tape.leaves.count != %d { throw LaminateFault.oob }\n", bInd, numTapeLeaves)
+	for _, dp := range plan.DimParams {
+		dv := "_dim_" + sanitizeABIIdent(dp)
+		fmt.Fprintf(sb, "%sguard let %s = _tape.dims[%q] else { throw LaminateFault.oob }\n", bInd, dv, dp)
+	}
+	for _, ln := range dOutBindLines {
+		rebound := false
+		for _, dp := range plan.DimParams {
+			prefix := "let _dim_" + sanitizeABIIdent(dp) + ": Int = "
+			if strings.HasPrefix(ln, prefix) {
+				rhs := strings.TrimPrefix(ln, prefix)
+				fmt.Fprintf(sb, "%sif (%s) != _dim_%s { throw LaminateFault.oob }\n", bInd, rhs, sanitizeABIIdent(dp))
+				rebound = true
+				break
+			}
+		}
+		if !rebound {
+			fmt.Fprintf(sb, "%s%s\n", bInd, ln)
+		}
+	}
+
+	fmt.Fprintf(sb, "%slet _hostBuf = try _lamAllocBuffer(device: self.device, byteCount: %d)\n", bInd, bwdKM.HostStructBytes)
+	fmt.Fprintf(sb, "%slet _faultBuf = try _lamAllocBuffer(device: self.device, byteCount: 4)\n", bInd)
+	emitSwiftDimValidation(sb, plan, bwdKM, bInd)
+	for _, hw := range dOutHostWrites {
+		fmt.Fprintf(sb, "%s%s\n", bInd, hw)
+	}
+
+	inBufVars := map[string]string{}
+	for k, v := range dOutBufVars {
+		inBufVars[k] = v
+	}
+	for ti := 0; ti < numTapeLeaves; ti++ {
+		in := plan.Inputs[ti]
+		if in.IsBuf {
+			inBufVars[in.Name] = fmt.Sprintf("_tape.leaves[%d].buffer", ti)
+		}
+	}
+	if len(hostTapeCopies) > 0 {
+		fmt.Fprintf(sb, "%sguard let _blit = _commandBuffer.makeBlitCommandEncoder() else { throw LaminateRuntimeError.metalAllocationFailed(\"makeBlitCommandEncoder\") }\n", bInd)
+		for _, ti := range hostTapeCopies {
+			in := plan.Inputs[ti]
+			dstOff := bwdKM.ValOffsets[in.Name]
+			sz := bwdKM.ValBytes[in.Name]
+			fmt.Fprintf(sb, "%s_blit.copy(from: _tape.leaves[%d].buffer, sourceOffset: _tape.leaves[%d].offset, to: _hostBuf, destinationOffset: %d, size: %d)\n",
+				bInd, ti, ti, dstOff, sz)
+		}
+		fmt.Fprintf(sb, "%s_blit.endEncoding()\n", bInd)
+	}
+
+	var bwdOutBufList []string
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			eSz, _ := LayElemLayout(out.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(out.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			bv := fmt.Sprintf("_outBuf_%d", oi)
+			bwdOutBufList = append(bwdOutBufList, bv)
+			fmt.Fprintf(sb, "%slet %s = try _lamAllocBuffer(device: self.device, byteCount: Swift.max(1, (%s)) * %d)\n",
+				bInd, bv, cntE, eSz)
+		}
+	}
+	bufLookup := func(bid string) string {
+		if v, ok := inBufVars[bid]; ok {
+			return v
+		}
+		if oi, ok := bwdKM.OutBufByID[bid]; ok {
+			return fmt.Sprintf("_outBuf_%d", oi)
+		}
+		return "_hostBuf"
+	}
+	g.emitStageEncodeLines(sb, bwdKM, psoIdxByName, bufLookup, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
+	}, "_commandBuffer", bInd)
+
+	fmt.Fprintf(sb, "%sreturn PendingResult(faultBuffer: _faultBuf, outputBuffers: [%s]) {\n", bInd, strings.Join(bwdOutBufList, ", "))
+	fmt.Fprintf(sb, "%s    if _commandBuffer === _tape._commandBuffer {\n%s        try _lamCheckFault(_tape._faultBuffer, commandBuffer: _tape._commandBuffer)\n%s    }\n", bInd, bInd, bInd)
+	fmt.Fprintf(sb, "%s    try _lamCheckFault(_faultBuf, commandBuffer: _commandBuffer)\n", bInd)
+	fmt.Fprintf(sb, "%s    return %s\n", bInd, gradUnpack)
+	fmt.Fprintf(sb, "%s}\n", bInd)
+	fmt.Fprintf(sb, "%s}\n", sub)
+
+	// `Bwd.encodeBuffers(into _commandBuffer: MTLCommandBuffer, _ _tape: Tape, ...)`:
+	dOutLeafTypes := g.flattenParamLeafTypes(dOutSingleParams)
+	usedLow := map[string]bool{}
+	var lowParams []string
+	lowParams = append(lowParams, "into _commandBuffer: MTLCommandBuffer", "_ _tape: Tape")
+	for di, in := range dOutABIInputs {
+		baseLbl := "dOut"
+		if len(dOutABIInputs) > 1 {
+			baseLbl = fmt.Sprintf("dOut_%d", di)
+		}
+		lbl := uniqueSwiftLabel(baseLbl, usedLow)
+		vn := fmt.Sprintf("_rawDOut_%d", di)
+		if in.IsBuf {
+			lowParams = append(lowParams, swiftParamDecl(lbl, vn, "MTLBuffer"))
+		} else if di < len(dOutLeafTypes) {
+			lowParams = append(lowParams, swiftParamDecl(lbl, vn, g.swiftAPIType(dOutLeafTypes[di])))
+		} else {
+			lowParams = append(lowParams, swiftParamDecl(lbl, vn, g.swiftABITypeForShape(in.HostShape)))
+		}
+	}
+	var rawGradOutVars []string
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			lbl := uniqueSwiftLabel(out.Name, usedLow)
+			vn := fmt.Sprintf("_rawOut_%d", oi)
+			lowParams = append(lowParams, swiftParamDecl(lbl, vn, "MTLBuffer"))
+			rawGradOutVars = append(rawGradOutVars, vn)
+		}
+	}
+	fmt.Fprintf(sb, "\n%spublic func encodeBuffers(%s) throws -> PendingResult {\n", sub, strings.Join(lowParams, ", "))
+	fmt.Fprintf(sb, "%sif _commandBuffer !== _tape._commandBuffer {\n%s    try _lamCheckFault(_tape._faultBuffer, commandBuffer: _tape._commandBuffer)\n%s}\n", bInd, bInd, bInd)
+	fmt.Fprintf(sb, "%sif _tape.leaves.count != %d { throw LaminateFault.oob }\n", bInd, numTapeLeaves)
+	for _, dp := range plan.DimParams {
+		dv := "_dim_" + sanitizeABIIdent(dp)
+		fmt.Fprintf(sb, "%sguard let %s = _tape.dims[%q] else { throw LaminateFault.oob }\n", bInd, dv, dp)
+	}
+	fmt.Fprintf(sb, "%slet _hostBuf = try _lamAllocBuffer(device: self.device, byteCount: %d)\n", bInd, bwdKM.HostStructBytes)
+	fmt.Fprintf(sb, "%slet _faultBuf = try _lamAllocBuffer(device: self.device, byteCount: 4)\n", bInd)
+	emitSwiftDimValidation(sb, plan, bwdKM, bInd)
+	rawBufLookup := map[string]string{}
+	for ti := 0; ti < numTapeLeaves; ti++ {
+		in := plan.Inputs[ti]
+		if in.IsBuf {
+			rawBufLookup[in.Name] = fmt.Sprintf("_tape.leaves[%d].buffer", ti)
+		}
+	}
+	for di, in := range dOutABIInputs {
+		if in.IsBuf {
+			eSz, _ := LayElemLayout(in.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(in.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			fmt.Fprintf(sb, "%stry _lamCheckBufferBytes(_rawDOut_%d, elementCount: %s, elementStride: %d)\n", bInd, di, cntE, eSz)
+			rawBufLookup[in.Name] = fmt.Sprintf("_rawDOut_%d", di)
+		} else if bwdKM.ValBytes[in.Name] > 0 {
+			valExpr := fmt.Sprintf("_rawDOut_%d", di)
+			if di < len(dOutLeafTypes) {
+				valExpr = g.emitPackAPIToABIExpr(dOutLeafTypes[di], in.HostShape, valExpr)
+			}
+			fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: %s)\n", bInd, bwdKM.ValOffsets[in.Name], valExpr)
+		}
+	}
+	if len(hostTapeCopies) > 0 {
+		fmt.Fprintf(sb, "%sguard let _blit = _commandBuffer.makeBlitCommandEncoder() else { throw LaminateRuntimeError.metalAllocationFailed(\"makeBlitCommandEncoder\") }\n", bInd)
+		for _, ti := range hostTapeCopies {
+			in := plan.Inputs[ti]
+			dstOff := bwdKM.ValOffsets[in.Name]
+			sz := bwdKM.ValBytes[in.Name]
+			fmt.Fprintf(sb, "%s_blit.copy(from: _tape.leaves[%d].buffer, sourceOffset: _tape.leaves[%d].offset, to: _hostBuf, destinationOffset: %d, size: %d)\n",
+				bInd, ti, ti, dstOff, sz)
+		}
+		fmt.Fprintf(sb, "%s_blit.endEncoding()\n", bInd)
+	}
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			eSz, _ := LayElemLayout(out.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(out.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			fmt.Fprintf(sb, "%stry _lamCheckBufferBytes(_rawOut_%d, elementCount: %s, elementStride: %d)\n", bInd, oi, cntE, eSz)
+			fmt.Fprintf(sb, "%slet _outBuf_%d = _rawOut_%d\n", bInd, oi, oi)
+		}
+	}
+	for _, bid := range plan.BufOrder {
+		if oi, ok := bwdKM.OutBufByID[bid]; ok {
+			rawBufLookup[bid] = fmt.Sprintf("_outBuf_%d", oi)
+		}
+	}
+	g.emitStageEncodeLines(sb, bwdKM, psoIdxByName, func(bid string) string {
+		return rawBufLookup[bid]
+	}, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
+	}, "_commandBuffer", bInd)
+	fmt.Fprintf(sb, "%sreturn PendingResult(faultBuffer: _faultBuf, outputBuffers: [%s]) {\n", bInd, strings.Join(rawGradOutVars, ", "))
+	fmt.Fprintf(sb, "%s    if _commandBuffer === _tape._commandBuffer {\n%s        try _lamCheckFault(_tape._faultBuffer, commandBuffer: _tape._commandBuffer)\n%s    }\n", bInd, bInd, bInd)
+	fmt.Fprintf(sb, "%s    try _lamCheckFault(_faultBuf, commandBuffer: _commandBuffer)\n", bInd)
+	fmt.Fprintf(sb, "%s    return %s\n", bInd, gradUnpack)
+	fmt.Fprintf(sb, "%s}\n", bInd)
+	fmt.Fprintf(sb, "%s}\n", sub)
+
+	fmt.Fprintf(sb, "\n%spublic func callAsFunction(_ _tape: Tape, dOut _dOut: %s) throws -> Grad {\n", sub, dOutAPI)
+	fmt.Fprintf(sb, "%sguard let _cb = self.commandQueue.makeCommandBuffer() else { throw LaminateRuntimeError.metalAllocationFailed(\"makeCommandBuffer\") }\n", bInd)
+	fmt.Fprintf(sb, "%slet _pending = try self.encode(into: _cb, _tape, dOut: _dOut)\n", bInd)
+	fmt.Fprintf(sb, "%s_cb.commit()\n%s_cb.waitUntilCompleted()\n", bInd, bInd)
+	fmt.Fprintf(sb, "%sreturn try _pending.resolve()\n", bInd)
+	fmt.Fprintf(sb, "%s}\n", sub)
+	fmt.Fprintf(sb, "%s}\n", indent)
+	return nil
+}
+
+func (g *swiftGenCtx) emitGradVjpStruct(
+	sb *strings.Builder,
+	primalKD, fwdKD ast.KernelDecl,
+	sp ast.ScalaGradSpec,
+	primalKM, fwdKM, bwdKM *swiftKernelMetalPlan,
+	indent string,
+) error {
+	_ = primalKM
+	unboundDims, _, _, _, err := g.buildInputLeafBindings(
+		primalKD.Params, fwdKM.Plan.DimParams, fwdKM.Plan.Inputs,
+		func(_ int, p ast.KernelParam) string { return "_p_" + sanitizeABIIdent(p.Name) },
+	)
+	if err != nil {
+		return err
+	}
+	sigParams, fwdArgs, err := g.buildSwiftMethodParams(primalKD.Selector+".vjp", primalKD.Params, unboundDims)
+	if err != nil {
+		return err
+	}
+	dOutAPI := g.swiftAPIType(sp.OutCotType)
+	vjpSigParams := append(append([]string(nil), sigParams...), swiftParamDecl("dOut", "_dOut", dOutAPI))
+
+	fmt.Fprintf(sb, "\n%spublic struct Vjp: @unchecked Sendable {\n", indent)
+	sub := indent + "    "
+	fmt.Fprintf(sb, "%sinternal let device: MTLDevice\n%sinternal let commandQueue: MTLCommandQueue\n%sinternal let fwd: Fwd\n%sinternal let bwd: Bwd\n", sub, sub, sub, sub)
+
+	encSig := append([]string{"into _commandBuffer: MTLCommandBuffer"}, vjpSigParams...)
+	fmt.Fprintf(sb, "\n%spublic func encode(%s) throws -> Bwd.PendingResult {\n", sub, strings.Join(encSig, ", "))
+	bInd := sub + "    "
+	fwdEncArgs := append([]string{"into: _commandBuffer"}, fwdArgs...)
+	fmt.Fprintf(sb, "%slet _fwdPending = try self.fwd.encode(%s)\n", bInd, strings.Join(fwdEncArgs, ", "))
+	fmt.Fprintf(sb, "%sreturn try self.bwd.encode(into: _commandBuffer, _fwdPending.tape, dOut: _dOut)\n", bInd)
+	fmt.Fprintf(sb, "%s}\n", sub)
+
+	// `Vjp.encodeBuffers(into _commandBuffer: MTLCommandBuffer, ...)`:
+	primalOutCount := 0
+	if g.typeHasRuntimeBuf(fwdKD.ReturnType) {
+		if _, err := g.buildOutputUnpackExpr(primalKD.ReturnType, fwdKM, &primalOutCount, func(dp string) string { return dp }); err != nil {
+			return err
+		}
+	}
+	primalLeafTypes := g.flattenParamLeafTypes(primalKD.Params)
+	dOutSingleParams := []ast.KernelParam{{Name: "dOut", Type: sp.OutCotType}}
+	dOutLeafTypes := g.flattenParamLeafTypes(dOutSingleParams)
+	numDOutLeaves, err := g.countNonZeroABILeaves(sp.OutCotType)
+	if err != nil {
+		return err
+	}
+	numTapeLeaves := len(bwdKM.Plan.Inputs) - numDOutLeaves
+	dOutABIInputs := bwdKM.Plan.Inputs[numTapeLeaves:]
+
+	usedLow := map[string]bool{}
+	usedFwdOnly := map[string]bool{}
+	usedBwdOnly := map[string]bool{}
+	var lowParams []string
+	var fwdCallArgs []string
+	var bwdCallArgs []string
+	lowParams = append(lowParams, "into _commandBuffer: MTLCommandBuffer")
+	fwdCallArgs = append(fwdCallArgs, "into: _commandBuffer")
+	bwdCallArgs = append(bwdCallArgs, "into: _commandBuffer", "_fwdPending.tape")
+
+	for _, dp := range fwdKM.Plan.DimParams {
+		vjpLbl := uniqueSwiftLabel("dim"+dp, usedLow)
+		fwdLbl := uniqueSwiftLabel("dim"+dp, usedFwdOnly)
+		dv := "_dim_" + sanitizeABIIdent(dp)
+		lowParams = append(lowParams, swiftParamDecl(vjpLbl, dv, "Int"))
+		fwdCallArgs = append(fwdCallArgs, fmt.Sprintf("%s: %s", swiftIdent(fwdLbl), dv))
+	}
+	for ii, in := range fwdKM.Plan.Inputs {
+		clean := strings.TrimPrefix(in.Name, "in_")
+		vjpLbl := uniqueSwiftLabel(clean, usedLow)
+		fwdLbl := uniqueSwiftLabel(clean, usedFwdOnly)
+		vn := fmt.Sprintf("_rawIn_%d", ii)
+		if in.IsBuf {
+			lowParams = append(lowParams, swiftParamDecl(vjpLbl, vn, "MTLBuffer"))
+		} else if ii < len(primalLeafTypes) {
+			lowParams = append(lowParams, swiftParamDecl(vjpLbl, vn, g.swiftAPIType(primalLeafTypes[ii])))
+		} else {
+			lowParams = append(lowParams, swiftParamDecl(vjpLbl, vn, g.swiftABITypeForShape(in.HostShape)))
+		}
+		fwdCallArgs = append(fwdCallArgs, fmt.Sprintf("%s: %s", swiftIdent(fwdLbl), vn))
+	}
+	for oi := 0; oi < primalOutCount; oi++ {
+		out := fwdKM.Plan.Outputs[oi]
+		if out.IsBuf {
+			fwdLbl := uniqueSwiftLabel(out.Name, usedFwdOnly)
+			fwdCallArgs = append(fwdCallArgs, fmt.Sprintf("%s: _tmpPrimalOut_%d", swiftIdent(fwdLbl), oi))
+		}
+	}
+	for di, in := range dOutABIInputs {
+		baseLbl := "dOut"
+		if len(dOutABIInputs) > 1 {
+			baseLbl = fmt.Sprintf("dOut_%d", di)
+		}
+		vjpLbl := uniqueSwiftLabel(baseLbl, usedLow)
+		bwdLbl := uniqueSwiftLabel(baseLbl, usedBwdOnly)
+		vn := fmt.Sprintf("_rawDOut_%d", di)
+		if in.IsBuf {
+			lowParams = append(lowParams, swiftParamDecl(vjpLbl, vn, "MTLBuffer"))
+		} else if di < len(dOutLeafTypes) {
+			lowParams = append(lowParams, swiftParamDecl(vjpLbl, vn, g.swiftAPIType(dOutLeafTypes[di])))
+		} else {
+			lowParams = append(lowParams, swiftParamDecl(vjpLbl, vn, g.swiftABITypeForShape(in.HostShape)))
+		}
+		bwdCallArgs = append(bwdCallArgs, fmt.Sprintf("%s: %s", swiftIdent(bwdLbl), vn))
+	}
+	for oi, out := range bwdKM.Plan.Outputs {
+		if out.IsBuf {
+			vjpLbl := uniqueSwiftLabel(out.Name, usedLow)
+			bwdLbl := uniqueSwiftLabel(out.Name, usedBwdOnly)
+			vn := fmt.Sprintf("_rawGradOut_%d", oi)
+			lowParams = append(lowParams, swiftParamDecl(vjpLbl, vn, "MTLBuffer"))
+			bwdCallArgs = append(bwdCallArgs, fmt.Sprintf("%s: %s", swiftIdent(bwdLbl), vn))
+		}
+	}
+
+	fmt.Fprintf(sb, "\n%spublic func encodeBuffers(%s) throws -> Bwd.PendingResult {\n", sub, strings.Join(lowParams, ", "))
+	emitSwiftDimValidation(sb, fwdKM.Plan, nil, bInd)
+	for oi := 0; oi < primalOutCount; oi++ {
+		out := fwdKM.Plan.Outputs[oi]
+		if out.IsBuf {
+			eSz, _ := LayElemLayout(out.ElemShape, TargetMetal)
+			cntE := swiftDimExpr(out.Dim, func(dp string) string { return "_dim_" + sanitizeABIIdent(dp) })
+			fmt.Fprintf(sb, "%slet _tmpPrimalOut_%d = try _lamAllocBuffer(device: self.device, byteCount: Swift.max(1, (%s)) * %d)\n", bInd, oi, cntE, eSz)
+		}
+	}
+	fmt.Fprintf(sb, "%slet _fwdPending = try self.fwd.encodeBuffers(%s)\n", bInd, strings.Join(fwdCallArgs, ", "))
+	fmt.Fprintf(sb, "%sreturn try self.bwd.encodeBuffers(%s)\n", bInd, strings.Join(bwdCallArgs, ", "))
+	fmt.Fprintf(sb, "%s}\n", sub)
+
+	fmt.Fprintf(sb, "\n%spublic func callAsFunction(%s) throws -> Grad {\n", sub, strings.Join(vjpSigParams, ", "))
+	fmt.Fprintf(sb, "%sguard let _cb = self.commandQueue.makeCommandBuffer() else { throw LaminateRuntimeError.metalAllocationFailed(\"makeCommandBuffer\") }\n", bInd)
+	vjpEncArgs := append(append([]string{"into: _cb"}, fwdArgs...), "dOut: _dOut")
+	fmt.Fprintf(sb, "%slet _pending = try self.encode(%s)\n", bInd, strings.Join(vjpEncArgs, ", "))
+	fmt.Fprintf(sb, "%s_cb.commit()\n%s_cb.waitUntilCompleted()\n", bInd, bInd)
+	fmt.Fprintf(sb, "%sreturn try _pending.resolve()\n", bInd)
+	fmt.Fprintf(sb, "%s}\n", sub)
+	fmt.Fprintf(sb, "%s}\n", indent)
+	return nil
+}
+
+func (g *swiftGenCtx) flattenParamLeafTypes(params []ast.KernelParam) []ast.TypeExpr {
+	var out []ast.TypeExpr
+	var visit func(ty ast.TypeExpr)
+	visit = func(ty ast.TypeExpr) {
+		switch ty.Kind {
+		case ast.TypeBuiltin:
+			if ty.Name == "ZeroCot" {
+				return
+			}
+			out = append(out, ty)
+		case ast.TypeArray:
+			if isRuntimeLayArrayType(ty) {
+				anon := 0
+				if sh, err := ResolveTypeExpr(g.corpus, *ty.Elem, nil, &anon, true); err == nil && DefaultConcreteShape(sh).Kind == KindZeroCot {
+					return
+				}
+				out = append(out, ty)
+				return
+			}
+			anon := 0
+			if sh, err := ResolveTypeExpr(g.corpus, ty, nil, &anon, true); err == nil && DefaultConcreteShape(sh).Kind == KindZeroCot {
+				return
+			}
+			out = append(out, ty)
+		case ast.TypeTuple:
+			if g.typeHasRuntimeBuf(ty) {
+				for _, el := range ty.Tuple {
+					visit(el)
+				}
+				return
+			}
+			anon := 0
+			if sh, err := ResolveTypeExpr(g.corpus, ty, nil, &anon, true); err == nil && DefaultConcreteShape(sh).Kind == KindZeroCot {
+				return
+			}
+			out = append(out, ty)
+		case ast.TypeNamed:
+			if sd, ok := g.shapeMap[ty.Name]; ok && shapeDeclIsLayContainer(sd) {
+				dimSub := map[string]ast.DimSpec{}
+				for i, dp := range sd.DimParams {
+					if i < len(ty.TypeArgs) {
+						dimSub[dp] = ty.TypeArgs[i]
+					}
+				}
+				for _, sl := range sd.Slots {
+					visit(substituteDimSpecInType(sl.Type, dimSub))
+				}
+				return
+			}
+			anon := 0
+			if sh, err := ResolveTypeExpr(g.corpus, ty, nil, &anon, true); err == nil && DefaultConcreteShape(sh).Kind == KindZeroCot {
+				return
+			}
+			out = append(out, ty)
+		}
+	}
+	for _, p := range params {
+		visit(p.Type)
+	}
+	return out
+}
+
+func (g *swiftGenCtx) countNonZeroABILeaves(ty ast.TypeExpr) (int, error) {
+	switch ty.Kind {
+	case ast.TypeBuiltin:
+		if ty.Name == "ZeroCot" {
+			return 0, nil
+		}
+		return 1, nil
+	case ast.TypeArray:
+		if isRuntimeLayArrayType(ty) {
+			anon := 0
+			sh, err := ResolveTypeExpr(g.corpus, *ty.Elem, nil, &anon, true)
+			if err != nil {
+				return 0, err
+			}
+			if DefaultConcreteShape(sh).Kind == KindZeroCot {
+				return 0, nil
+			}
+			return 1, nil
+		}
+		anon := 0
+		sh, err := ResolveTypeExpr(g.corpus, ty, nil, &anon, true)
+		if err != nil {
+			return 0, err
+		}
+		if DefaultConcreteShape(sh).Kind == KindZeroCot {
+			return 0, nil
+		}
+		return 1, nil
+	case ast.TypeTuple:
+		if g.typeHasRuntimeBuf(ty) {
+			sum := 0
+			for _, el := range ty.Tuple {
+				c, err := g.countNonZeroABILeaves(el)
+				if err != nil {
+					return 0, err
+				}
+				sum += c
+			}
+			return sum, nil
+		}
+		anon := 0
+		sh, err := ResolveTypeExpr(g.corpus, ty, nil, &anon, true)
+		if err != nil {
+			return 0, err
+		}
+		if DefaultConcreteShape(sh).Kind == KindZeroCot {
+			return 0, nil
+		}
+		return 1, nil
+	case ast.TypeNamed:
+		sd, ok := g.shapeMap[ty.Name]
+		if ok && shapeDeclIsLayContainer(sd) {
+			dimSub := map[string]ast.DimSpec{}
+			for i, dp := range sd.DimParams {
+				if i < len(ty.TypeArgs) {
+					dimSub[dp] = ty.TypeArgs[i]
+				}
+			}
+			sum := 0
+			for _, sl := range sd.Slots {
+				c, err := g.countNonZeroABILeaves(substituteDimSpecInType(sl.Type, dimSub))
+				if err != nil {
+					return 0, err
+				}
+				sum += c
+			}
+			return sum, nil
+		}
+		anon := 0
+		sh, err := ResolveTypeExpr(g.corpus, ty, nil, &anon, true)
+		if err != nil {
+			return 0, err
+		}
+		if DefaultConcreteShape(sh).Kind == KindZeroCot {
+			return 0, nil
+		}
+		return 1, nil
+	}
+	return 0, fmt.Errorf("unsupported type %s", ast.FormatTypeExpr(ty))
+}

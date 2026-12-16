@@ -540,6 +540,23 @@ func loadScalaLayRoot(
 		return nil, err
 	}
 
+	var srcEntries []SourceFileEntry
+	for _, lp := range allPkgs {
+		for _, lf := range lp.lamFiles {
+			srcEntries = append(srcEntries, SourceFileEntry{
+				Key:    BuildSourceFileKey(lp.pkgName, lf.Label, ".lam"),
+				SHA256: ComputeSourceSHA256Hex(lf.Source),
+			})
+		}
+		for _, yf := range lp.layFiles {
+			srcEntries = append(srcEntries, SourceFileEntry{
+				Key:    BuildSourceFileKey(lp.pkgName, yf.Label, ".lay"),
+				SHA256: ComputeSourceSHA256Hex(yf.Source),
+			})
+		}
+	}
+	corpus.SourceFiles = NormalizeSourceFiles(srcEntries)
+
 	if err := corpus.ValidateAndSortDAG(); err != nil {
 		return nil, err
 	}

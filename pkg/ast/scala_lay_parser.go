@@ -34,7 +34,12 @@ func parseRawScalaLayFile(src string, label string) (*rawScalaLayFile, error) {
 		toks:       toks,
 		pkgAliases: map[string]bool{},
 	}
-	return p.parseFile()
+	rf, err := p.parseFile()
+	if err != nil {
+		return nil, err
+	}
+	rf.Source = src
+	return rf, nil
 }
 
 func (p *scalaLayParser) cur() scalaToken {

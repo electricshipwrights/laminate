@@ -627,16 +627,27 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 		}
 	}
 
+	var srcEntries []SourceFileEntry
+	for _, lp := range allPkgs {
+		for _, rf := range lp.files {
+			srcEntries = append(srcEntries, SourceFileEntry{
+				Key:    BuildSourceFileKey(lp.pkgName, rf.Label, ".lam"),
+				SHA256: ComputeSourceSHA256Hex(rf.Source),
+			})
+		}
+	}
+
 	corpus := &Corpus{
-		Dialect:  DialectScala,
-		Package:  rootPkg.pkgName,
-		Module:   rootPkg.modName,
-		IsLay:    false,
-		Imports:  corpusImports,
-		Shapes:   allShapes,
-		Consts:   allConsts,
-		Methods:  allMethods,
-		AliasMap: aliasMap,
+		Dialect:     DialectScala,
+		Package:     rootPkg.pkgName,
+		Module:      rootPkg.modName,
+		IsLay:       false,
+		Imports:     corpusImports,
+		SourceFiles: NormalizeSourceFiles(srcEntries),
+		Shapes:      allShapes,
+		Consts:      allConsts,
+		Methods:     allMethods,
+		AliasMap:    aliasMap,
 	}
 
 	if err := corpus.ValidateAndSortDAG(); err != nil {

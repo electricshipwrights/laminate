@@ -1384,7 +1384,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	emitHost(1, "*fault_bits |= *(const uint32_t*)[fault_buf contents];")
 
 	// Assemble `.metal` shader source:
+	provHdr := FormatProvenanceHeader(plan.Corpus)
 	var msl strings.Builder
+	msl.WriteString(provHdr)
 	msl.WriteString("#include <metal_stdlib>\nusing namespace metal;\n")
 	msl.WriteString(metalRuntimeHelpers)
 	if mslUsesDF64 {

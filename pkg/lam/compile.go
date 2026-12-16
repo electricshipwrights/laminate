@@ -6015,6 +6015,7 @@ func compileBodyInternal(
 	}
 	var sb strings.Builder
 	if includePreamble {
+		sb.WriteString(FormatProvenanceHeader(corpus))
 		if target == TargetMetal {
 			sb.WriteString("#include <metal_stdlib>\nusing namespace metal;\n")
 			sb.WriteString(metalRuntimeHelpers)
