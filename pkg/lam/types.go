@@ -1583,22 +1583,6 @@ func resolveTypeExprRec(shapeMap map[string]ast.ShapeDecl, ty ast.TypeExpr, dims
 	return Shape{}, fmt.Errorf("unsupported TypeExpr %+v", ty)
 }
 
-// ParseShapeSpecWithCorpus parses a Value Smalltalk type annotation string (e.g. `Complex[4]`, `{ f32. f32 }`, `f32`)
-// against `c`'s declared shapes.
-func ParseShapeSpecWithCorpus(c *ast.Corpus, spec string) (Shape, error) {
-	ty, err := ast.ParseTypeExprString(strings.TrimSpace(spec), true)
-	if err != nil {
-		return Shape{}, err
-	}
-	anon := 0
-	return ResolveTypeExpr(c, ty, nil, &anon, false)
-}
-
-// ParseShapeSpec parses a standalone Value Smalltalk type string without custom shapes.
-func ParseShapeSpec(spec string) (Shape, error) {
-	return ParseShapeSpecWithCorpus(nil, spec)
-}
-
 // ParseDimsFlag parses `-dims` specifications like `"N=1024,M=64"` or `"1024"`.
 func ParseDimsFlag(spec string) (named map[string]int, positional []int, err error) {
 	named = map[string]int{}

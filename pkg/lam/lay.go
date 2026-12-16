@@ -10,7 +10,7 @@ import (
 )
 
 // LayPrimitives documents the `.lay` runtime-buffer stage primitives for `lam primitives`.
-var LayPrimitives = ast.DefaultSmalltalkLayPrimitives
+var LayPrimitives = ast.DefaultScalaLayPrimitives
 
 // LayDim represents a runtime or compile-time buffer length in `.lay` (`N`, `M`, `N*M`, `9`, or a host `i32` variable).
 type LayDim struct {
@@ -1239,6 +1239,9 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 	}
 	if v.Kind == LayValBuf && v.View != nil && v.View.Dim.Concrete > 0 && (l.dialect() != ast.DialectScala || v.IsLazyView) {
 		n := v.View.Dim.Concrete
+		if v.View.Kind == LayViewIota {
+			return l.emitHostExpr(l.prim(ast.OpIota, astInt(n)), nil, nil, nil, ArrayShape(n, ScalarShape(KindInt))), nil
+		}
 		elemSh := DefaultConcreteShape(v.View.ElemShape)
 		physID := l.materializeViewToPhysical(v.View)
 		capVar := "hbuf_" + physID
@@ -2176,7 +2179,7 @@ func (l *layLowerer) evalPureHostPrimitive(recv LayVal, e ast.Expr, op ast.PrimO
 		if err != nil {
 			return LayVal{}, fmt.Errorf("argument %d to %q expects host value, got %s", i+1, label, av.TypeString())
 		}
-		if ah.ConstExpr != nil && ah.HostShape.Kind == KindFloatLit {
+		if ah.ConstExpr != nil && (ah.HostShape.Kind == KindFloatLit || (op == ast.OpSlice && ah.ConstExpr.Kind == ast.ExprInt)) {
 			argExprs[i] = *ah.ConstExpr
 		} else {
 			ac := DefaultConcreteShape(ah.HostShape)
@@ -2446,12 +2449,21 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		if len(args) != 2 || args[1].Kind != LayValQuot || len(args[1].BlockPars) != 2 {
 			return LayVal{}, fmt.Errorf("%s expects an initial host value and a 2-parameter block", ast.FormatReceiverOp(dialect, "Buffer", op))
 		}
+		if dialect == ast.DialectScala && op == ast.OpFoldLeft && recv.IsLazyView && view.Kind == LayViewIota && view.Dim.Concrete > 0 {
+			return l.evalPureHostPrimitive(recv, e, op, args)
+		}
 		res, injErr := l.lowerLayInject(view, args[0], args[1])
 		if injErr != nil && op == ast.OpFoldLeft && view.Dim.Concrete > 0 && view.Dim.Concrete <= 32 {
 			// Literal-length `<= 32` unrolled sequential fold runs on the host!
 			return l.evalPureHostPrimitive(recv, e, op, args)
 		}
 		return res, injErr
+
+	case ast.OpScan:
+		if dialect == ast.DialectScala && recv.IsLazyView && view.Kind == LayViewIota && view.Dim.Concrete > 0 {
+			return l.evalPureHostPrimitive(recv, e, op, args)
+		}
+		return LayVal{}, fmt.Errorf("%s is only valid on fixed-size register Arr[T, K]", ast.FormatReceiverOp(dialect, "Buffer", op))
 
 	case ast.OpReduce2D:
 		opName := ast.OpReduce2D.Format(dialect)

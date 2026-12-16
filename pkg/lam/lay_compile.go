@@ -189,10 +189,11 @@ func (r *layCTypeReg) cType(s Shape) string {
 }
 
 func defaultLayKernelSymbol(corpus *ast.Corpus, kd ast.KernelDecl) string {
-	if corpus != nil && corpus.Dialect == ast.DialectScala {
-		return ast.ScalaKernelSymbolName(corpus.Package, kd.Selector)
+	pkgName := ""
+	if corpus != nil {
+		pkgName = corpus.Package
 	}
-	return ast.KernelSymbolName(kd.Selector)
+	return ast.ScalaKernelSymbolName(pkgName, kd.Selector)
 }
 
 // CompileLayKernel compiles a `.lay` `KernelDecl` with symbolic runtime `int32_t` dimension parameters (`C2`)

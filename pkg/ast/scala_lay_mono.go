@@ -420,7 +420,7 @@ func (bc *layBodyChecker) inferLamMethodAtSite(
 			outTy = u
 		}
 	}
-	// §2.2 line 53: if any `FloatLit` leaves remain unconstrained on the return value, fall back to the call's ambient float precision if all float inputs agree!
+	// §2.2 line 53: if any `FloatLit` leaves remain unconstrained on the return value or internal .lam bindings, fall back to the call's ambient float precision if all float inputs agree!
 	var ambientInputs []LayType
 	if hasSelf {
 		ambientInputs = append(ambientInputs, selfTy)

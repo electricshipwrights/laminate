@@ -549,13 +549,11 @@ func ValuesApproxEqual(got, want Value, absTol, relTol float64) bool {
 // DefaultMaxSteps is the default execution step / loop-iteration budget shared by the VM and compiled backends.
 const DefaultMaxSteps = 25_000_000
 
-// LamPrimitives aliases DefaultSmalltalkLamPrimitives for CLI documentation and validation.
-var LamPrimitives = ast.DefaultSmalltalkLamPrimitives
+// LamPrimitives aliases DefaultScalaLamPrimitives for CLI documentation and validation.
+var LamPrimitives = ast.DefaultScalaLamPrimitives
 
-// InitLamPrimitives activates LamPrimitives in pkg/ast so ParseCorpus and DAG validation use Laminate's vocabulary.
-func InitLamPrimitives() {
-	ast.SetActivePrimitives(LamPrimitives)
-}
+// InitLamPrimitives is retained as a no-op hook; Scala `.lam`/`.lay` primitives are initialized statically in `pkg/ast`.
+func InitLamPrimitives() {}
 
 type vmEnv struct {
 	vars    map[string]Value
