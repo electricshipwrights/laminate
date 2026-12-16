@@ -276,6 +276,15 @@ func TestGradThroughPegasusRootSolver(t *testing.T) {
 	}
 	origKD := c.KernelMap()["clipLevelRoot"]
 	vjpKD := c.KernelMap()["clipLevelRoot.vjp"]
+	bwdKD := c.KernelMap()["clipLevelRoot.bwd"]
+	tapeAnon := 0
+	tapeShape, err := ResolveTypeExpr(c, bwdKD.Params[0].Type, nil, &tapeAnon, true)
+	if err != nil {
+		t.Fatalf("ResolveTypeExpr(clipLevelRoot.Tape): %v", err)
+	}
+	if FlatCount(tapeShape) > 48 {
+		t.Fatalf("expected O(1)-register IFT Tape for clipLevelRoot (0 Pegasus iterations taped), got %d scalar slots", FlatCount(tapeShape))
+	}
 	var poly Value
 	var shapes []Shape
 	for _, p := range probs {

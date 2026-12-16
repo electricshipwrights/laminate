@@ -441,8 +441,6 @@
   },
   {
     "id": "clipLevelRoot",
-    "grad_skip": true,
-    "grad_skip_reason": "Phase 2 C4 IFT root-finder gate: unrolled 12-step Pegasus secant hits exact fb=0 nonZero guard discontinuity at symmetric root (docs/roadmap.md \u00a71.7, \u00a75)",
     "tests": [
       {
         "in": [

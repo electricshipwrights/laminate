@@ -84,7 +84,8 @@ def clippedPolyArea(poly, angle, h) = {
   clippedAreaOf(rotPoly, h)
 }
 
-// 12-step Pegasus bracketed secant root-finder over `(0 until 12)`.
+// 12-step Pegasus bracketed secant root-finder certified via `x.solves(1e-5)`
+// for O(1)-register Implicit-Function-Theorem reverse-mode AD (0 solver steps taped).
 def clipLevelRootOf(poly, angle, targetArea) = {
   val cs = angle.cis
   val rotPoly = poly.map { p => p.rotateCwBy(cs) }
@@ -101,5 +102,5 @@ def clipLevelRootOf(poly, angle, targetArea) = {
     val fNew = clippedAreaOf(rotPoly, xNew) - targetArea
     br.updateAt(xNew, fNew)
   }
-  finalBracket.b
+  finalBracket.b.solves(1e-5) { h => clippedAreaOf(rotPoly, h) - targetArea }
 }
