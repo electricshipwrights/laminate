@@ -474,6 +474,28 @@ func verifyLayProblemGrad(
 					tIdx+1, vjpOracleTol, vmGradVal.String(), cGradVal.String())
 				return nil
 			}
+			if numOutFloats > 0 {
+				const linScale = -1.75
+				scaledDOut := scaleFloatLeavesValue(dOutVal, linScale)
+				var scaledInVals []Value
+				if len(kd.Keywords) == 0 {
+					scaledInVals = []Value{scaledDOut}
+				} else {
+					scaledInVals = append(append([]Value(nil), inVals...), scaledDOut)
+				}
+				vmScaledGrad, sErr := vm.EvalKernel(vjpKD, scaledInVals)
+				if sErr != nil {
+					res.Error = fmt.Sprintf("test #%d (vm VJP linearity probe %s): %v", tIdx+1, vjpKD.Selector, sErr)
+					return nil
+				}
+				wantScaled := scaleFloatLeavesValue(vmGradVal, linScale)
+				linTol := math.Max(vjpOracleTol, 1e-6)
+				if !ValuesApproxEqual(vmScaledGrad, wantScaled, linTol, linTol) {
+					res.Error = fmt.Sprintf("test #%d (VJP non-linear in dOut at scale %g): got=%s, expected=%s",
+						tIdx+1, linScale, vmScaledGrad.String(), wantScaled.String())
+					return nil
+				}
+			}
 		}
 
 		validCases = append(validCases, gradCaseRecord{

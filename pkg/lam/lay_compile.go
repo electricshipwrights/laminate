@@ -140,7 +140,7 @@ func (r *layCTypeReg) cType(s Shape) string {
 		sb.WriteString("typedef struct {\n")
 		for i, sn := range s.SlotNames {
 			if fieldSzs[i] > 0 {
-				fmt.Fprintf(&sb, "    %s %s;\n", fieldTys[i], sn)
+				fmt.Fprintf(&sb, "    %s f_%s;\n", fieldTys[i], sanitizeABIIdent(sn))
 			}
 		}
 		fmt.Fprintf(&sb, "} %s;\n%s", name, r.staticAssertLine(name, sz))
@@ -225,7 +225,7 @@ func readTypedLValToSym(comp *compiler, lval string, s Shape) SymVal {
 		for i, sl := range s.SlotShapes {
 			fSz, _ := LayElemLayout(sl, comp.target)
 			if fSz > 0 {
-				fields[i] = readTypedLValToSym(comp, fmt.Sprintf("(%s).%s", lval, s.SlotNames[i]), sl)
+				fields[i] = readTypedLValToSym(comp, fmt.Sprintf("(%s).f_%s", lval, sanitizeABIIdent(s.SlotNames[i])), sl)
 			} else {
 				fields[i] = readTypedLValToSym(comp, "", sl)
 			}
@@ -321,7 +321,7 @@ func writeSymToTypedLVal(comp *compiler, lval string, v SymVal, s Shape, faults 
 		for i, sl := range s.SlotShapes {
 			fSz, _ := LayElemLayout(sl, comp.target)
 			if fSz > 0 {
-				if err := writeSymToTypedLVal(comp, fmt.Sprintf("(%s).%s", lval, s.SlotNames[i]), v.Fields[i], sl, faults); err != nil {
+				if err := writeSymToTypedLVal(comp, fmt.Sprintf("(%s).f_%s", lval, sanitizeABIIdent(s.SlotNames[i])), v.Fields[i], sl, faults); err != nil {
 					return err
 				}
 			} else if v.Fields[i].FaultExpr != "" {
@@ -434,11 +434,10 @@ func readLayViewElemSym(
 			return SymVal{}, err
 		}
 		return SymVal{
-			Kind:      KindPair,
-			Shape:     PairShape(lv.Shape, rv.Shape),
-			Left:      &lv,
-			Right:     &rv,
-			FaultExpr: comp.orFaultExprs(lv.FaultExpr, rv.FaultExpr),
+			Kind:  KindPair,
+			Shape: PairShape(lv.Shape, rv.Shape),
+			Left:  &lv,
+			Right: &rv,
 		}, nil
 
 	case LayViewShift3D:
@@ -682,14 +681,14 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	}
 	// Map output physical `BufID`s directly to ABI output pointers (`out_0`, `out_1`, ...):
 	outPtrByBufID := map[string]string{}
-	outPtrByHostVar := map[string]string{}
+	outPtrByHostVar := map[string][]string{}
 	outIdx := 0
 	var mapResultOutputs func(v LayVal)
 	mapResultOutputs = func(v LayVal) {
 		switch v.Kind {
 		case LayValHost:
 			if sz, _ := LayElemLayout(v.HostShape, target); sz > 0 {
-				outPtrByHostVar[v.HostVar] = plan.Outputs[outIdx].Name
+				outPtrByHostVar[v.HostVar] = append(outPtrByHostVar[v.HostVar], plan.Outputs[outIdx].Name)
 				outIdx++
 			}
 		case LayValBuf:
@@ -826,6 +825,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				stageCounter++
 				comp := newCompiler(plan.Corpus, target)
 				comp.fnName = fmt.Sprintf("%s_mv_%d", fnName, stageCounter)
+				comp.pushHeapScope()
 				elSym, err := readLayViewElemSym(comp, st.SrcView, "_gid", nExpr, hostExprC)
 				if err != nil {
 					return err
@@ -840,6 +840,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 					faults = append(faults, elSym.FaultExpr)
 				}
 				comp.emitThreadFaultCommit(faults)
+				comp.popAndEmitHeapScope()
 				addConstDecls(comp)
 				emitBody(indent+1, "for (int _gid = 0; _gid < (%s); _gid++) {", nExpr)
 				for _, cl := range comp.constLines {
@@ -1025,8 +1026,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	}
 	sort.Strings(outHostKeys)
 	for _, hv := range outHostKeys {
-		outPtr := outPtrByHostVar[hv]
-		emitBody(1, "*%s = %s;", outPtr, hv)
+		for _, outPtr := range outPtrByHostVar[hv] {
+			emitBody(1, "*%s = %s;", outPtr, hv)
+		}
 		emitBody(1, "*fault_bits |= %s_flt;", hv)
 	}
 	// Also commit fault mask if result is a ZeroCot host value (`outSz == 0` so not in `outPtrByHostVar`!):

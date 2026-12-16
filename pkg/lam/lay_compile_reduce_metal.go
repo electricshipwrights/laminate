@@ -149,7 +149,8 @@ func rebuildSymFromFlatScalars(leaves []SymVal, idx *int, s Shape) SymVal {
 						}
 						cur = sel
 					}
-					return cur, nil
+					oobFlt := cc.letFault(fmt.Sprintf("(((%s) >= 0 && (%s) < %d) ? 0u : LAM_FAULT_OOB)", idxE, idxE, len(els)))
+					return cc.attachFaultToSym(cur, oobFlt), nil
 				},
 			},
 		}
@@ -161,10 +162,12 @@ func emitFoldStateStructAndCombiner(fp *LayFoldPlan, target Target, prefix strin
 	structName = prefix + "_state_t"
 	combineFnName = prefix + "_combine"
 	i32Ty := "int32_t"
+	u32Ty := "uint32_t"
 	u8Ty := "uint8_t"
 	inlineQual := "static inline"
 	if target == TargetMetal {
 		i32Ty = "int"
+		u32Ty = "uint"
 		u8Ty = "uchar"
 		inlineQual = "inline"
 	}
@@ -197,6 +200,9 @@ func emitFoldStateStructAndCombiner(fp *LayFoldPlan, target Target, prefix strin
 		}
 		if r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin {
 			fmt.Fprintf(&sb, "    %s idx%d;\n", i32Ty, k)
+			if k != r.KeyLeaf {
+				fmt.Fprintf(&sb, "    %s flt%d;\n", u32Ty, k)
+			}
 		}
 	}
 	for k, r := range fp.Rules {
@@ -246,8 +252,14 @@ func emitFoldStateStructAndCombiner(fp *LayFoldPlan, target Target, prefix strin
 		case LayFoldSelectMax, LayFoldSelectMin:
 			key := r.KeyLeaf
 			keyKind := fp.LeafKinds[key]
-			fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; out.idx%d = b.idx%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; out.idx%d = a.idx%d; } else {\n",
-				key, k, k, k, k, k, k, key, k, k, k, k, k, k)
+			isPayload := k != key
+			if isPayload {
+				fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; out.idx%d = b.idx%d; out.flt%d = b.flt%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; out.idx%d = a.idx%d; out.flt%d = a.flt%d; } else {\n",
+					key, k, k, k, k, k, k, k, k, key, k, k, k, k, k, k, k, k)
+			} else {
+				fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; out.idx%d = b.idx%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; out.idx%d = a.idx%d; } else {\n",
+					key, k, k, k, k, k, k, key, k, k, k, k, k, k)
+			}
 			var gtCmp, eqCmp string
 			if keyKind == KindFloat64 && target != TargetC {
 				usesDF64 = true
@@ -265,9 +277,18 @@ func emitFoldStateStructAndCombiner(fp *LayFoldPlan, target Target, prefix strin
 				}
 				eqCmp = fmt.Sprintf("(b.v%d == a.v%d)", key, key)
 			}
-			fmt.Fprintf(&sb, "        bool _takeB = %s || (%s && (b.idx%d < a.idx%d));\n", gtCmp, eqCmp, key, key)
-			fmt.Fprintf(&sb, "        out.v%d = _takeB ? b.v%d : a.v%d; out.ok%d = 1u; out.idx%d = _takeB ? b.idx%d : a.idx%d;\n    }\n",
-				k, k, k, k, k, k, k)
+			idxCmp := "<"
+			if fp.Rules[key].TieHigh {
+				idxCmp = ">"
+			}
+			fmt.Fprintf(&sb, "        bool _takeB = %s || (%s && (b.idx%d %s a.idx%d));\n", gtCmp, eqCmp, key, idxCmp, key)
+			if isPayload {
+				fmt.Fprintf(&sb, "        out.v%d = _takeB ? b.v%d : a.v%d; out.ok%d = 1u; out.idx%d = _takeB ? b.idx%d : a.idx%d; out.flt%d = _takeB ? b.flt%d : a.flt%d;\n    }\n",
+					k, k, k, k, k, k, k, k, k, k)
+			} else {
+				fmt.Fprintf(&sb, "        out.v%d = _takeB ? b.v%d : a.v%d; out.ok%d = 1u; out.idx%d = _takeB ? b.idx%d : a.idx%d;\n    }\n",
+					k, k, k, k, k, k, k)
+			}
 		}
 	}
 	sb.WriteString("    return out;\n}")
@@ -398,22 +419,23 @@ func emitLayInjectHelperC(
 			continue
 		}
 		sv := comp.ensureScalarBound(slots[r.MapSlot])
+		var leafFaults []string
 		if sv.FaultExpr != "" {
-			elemFaults = append(elemFaults, sv.FaultExpr)
+			leafFaults = append(leafFaults, sv.FaultExpr)
 		}
 		if r.LeafKind == KindFloat {
 			if target == TargetC {
-				elemFaults = append(elemFaults, fmt.Sprintf("(lam_isfinite_f64(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
+				leafFaults = append(leafFaults, fmt.Sprintf("(lam_isfinite_f64(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
 			} else {
-				elemFaults = append(elemFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
+				leafFaults = append(leafFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
 			}
 			comp.emit("_el.v%d = %s;", k, sv.Expr)
 		} else if r.LeafKind == KindFloat64 {
 			if target == TargetC {
-				elemFaults = append(elemFaults, fmt.Sprintf("(lam_isfinite_f64(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
+				leafFaults = append(leafFaults, fmt.Sprintf("(lam_isfinite_f64(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
 			} else {
 				usesDF64 = true
-				elemFaults = append(elemFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
+				leafFaults = append(leafFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
 			}
 			comp.emit("_el.v%d = %s;", k, sv.Expr)
 		} else if r.LeafKind == KindBool {
@@ -421,14 +443,26 @@ func emitLayInjectHelperC(
 		} else {
 			comp.emit("_el.v%d = %s;", k, sv.Expr)
 		}
+		lfExpr := comp.orFaultExprs(leafFaults...)
 		if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && r.HasFilter {
 			fv := comp.ensureScalarBound(slots[r.FilterSlot])
 			if fv.FaultExpr != "" {
 				elemFaults = append(elemFaults, fv.FaultExpr)
 			}
 			comp.emit("_el.ok%d = (%s) ? 1u : 0u;", k, fv.Expr)
+			if lfExpr != "" {
+				lfExpr = fmt.Sprintf("((%s) ? (%s) : 0u)", fv.Expr, lfExpr)
+			}
 		} else {
 			comp.emit("_el.ok%d = 1u;", k)
+		}
+		isSelPayload := (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf
+		if isSelPayload {
+			if lfExpr != "" {
+				comp.emit("_el.flt%d = %s;", k, lfExpr)
+			}
+		} else if lfExpr != "" {
+			elemFaults = append(elemFaults, lfExpr)
 		}
 		if r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin {
 			comp.emit("_el.idx%d = _i;", k)
@@ -487,6 +521,11 @@ func emitLayInjectHelperC(
 	finalSym := rebuildSymFromFlatScalars(finalLeaves, &rIdx, st.AccShape)
 	var endFaults []string
 	endFaults = append(endFaults, "_tf", st.InitHostVar+"_flt")
+	for k, r := range fp.Rules {
+		if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf && r.LeafKind != KindZeroCot {
+			endFaults = append(endFaults, fmt.Sprintf("_final_st.flt%d", k))
+		}
+	}
 	if outSz > 0 {
 		if err := writeSymToTypedLVal(compEnd, "(*out_val)", finalSym, st.AccShape, &endFaults); err != nil {
 			return "", "", false, nil, err
@@ -511,9 +550,9 @@ func emitLayInjectHelperC(
 		sb.WriteString("    " + strings.TrimSpace(cl) + "\n")
 	}
 	tgSize, maxGroups := LayFoldTreeDims(fp)
-	fmt.Fprintf(&sb, "    int _ng = (_n + %d - 1) / %d;\n", tgSize, tgSize)
+	fmt.Fprintf(&sb, "    int _ng = (int)(((uint32_t)_n + %du - 1u) / %du);\n", tgSize, tgSize)
 	fmt.Fprintf(&sb, "    if (_ng > %d) _ng = %d;\n", maxGroups, maxGroups)
-	fmt.Fprintf(&sb, "    const int _stride = _ng * %d;\n", tgSize)
+	fmt.Fprintf(&sb, "    const uint32_t _stride = (uint32_t)_ng * %du;\n", tgSize)
 	fmt.Fprintf(&sb, "    %s _p2_acc[%d];\n    uint8_t _p2_act[%d];\n", stateTy, maxGroups, maxGroups)
 	sb.WriteString("    memset(_p2_acc, 0, sizeof(_p2_acc));\n    memset(_p2_act, 0, sizeof(_p2_act));\n")
 	sb.WriteString("    uint32_t _tf = 0u;\n")
@@ -525,7 +564,7 @@ func emitLayInjectHelperC(
 	sb.WriteString("            if (_gIdx >= _n) continue;\n")
 	sb.WriteString("            uint8_t _has = 0u;\n")
 	fmt.Fprintf(&sb, "            %s _cur;\n            memset(&_cur, 0, sizeof(_cur));\n", stateTy)
-	sb.WriteString("            for (int _i = _gIdx; _i < _n; _i += _stride) {\n")
+	sb.WriteString("            for (uint32_t _ui = (uint32_t)_gIdx; _ui < (uint32_t)_n; _ui += _stride) {\n                const int _i = (int)_ui;\n")
 	for _, ln := range comp.lines {
 		sb.WriteString("                " + strings.TrimLeft(ln, " ") + "\n")
 	}
@@ -814,7 +853,7 @@ func emitLayReduce2DHelperC(
 	sb.WriteString("                if (_pStart >= _pLen) continue;\n")
 	sb.WriteString("                uint8_t _has = 0u;\n")
 	fmt.Fprintf(&sb, "                %s _cur;\n                memset(&_cur, 0, sizeof(_cur));\n", stateTy)
-	sb.WriteString("                for (int _p = _pStart; _p < _pLen; _p += _pStride) {\n")
+	sb.WriteString("                for (uint32_t _up = (uint32_t)_pStart; _up < (uint32_t)_pLen; _up += (uint32_t)_pStride) {\n                    const int _p = (int)_up;\n")
 	for _, ln := range comp.lines {
 		sb.WriteString("                    " + strings.TrimLeft(ln, " ") + "\n")
 	}
@@ -911,14 +950,14 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	}
 
 	outPtrByBufID := map[string]string{}
-	outPtrByHostVar := map[string]string{}
+	outPtrByHostVar := map[string][]string{}
 	outIdx := 0
 	var mapResultOutputs func(v LayVal)
 	mapResultOutputs = func(v LayVal) {
 		switch v.Kind {
 		case LayValHost:
 			if sz, _ := LayElemLayout(v.HostShape, TargetMetal); sz > 0 {
-				outPtrByHostVar[v.HostVar] = plan.Outputs[outIdx].Name
+				outPtrByHostVar[v.HostVar] = append(outPtrByHostVar[v.HostVar], plan.Outputs[outIdx].Name)
 				outIdx++
 			}
 		case LayValBuf:
@@ -1200,8 +1239,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	}
 	sort.Strings(outHostKeys)
 	for _, hv := range outHostKeys {
-		outPtr := outPtrByHostVar[hv]
-		emitHost(1, "*%s = %s;", outPtr, hv)
+		for _, outPtr := range outPtrByHostVar[hv] {
+			emitHost(1, "*%s = %s;", outPtr, hv)
+		}
 		emitHost(1, "*fault_bits |= %s_flt;", hv)
 	}
 	var commitZeroSizeFaults func(v LayVal)
@@ -1284,6 +1324,14 @@ static inline void lam_ensure_gpu(id<MTLCommandQueue> queue, id<MTLCommandBuffer
 static inline void lam_flush_gpu(id<MTLCommandBuffer>* cb, id<MTLComputeCommandEncoder>* enc) {
     if (*enc != nil) { [*enc endEncoding]; *enc = nil; }
     if (*cb != nil) { [*cb commit]; [*cb waitUntilCompleted]; *cb = nil; }
+}
+static inline void lam_bind_args(id<MTLComputeCommandEncoder> enc, id<MTLDevice> dev, const void* ptr, NSUInteger len, NSUInteger idx) {
+    if (len <= 4096) {
+        [enc setBytes:ptr length:len atIndex:idx];
+    } else {
+        id<MTLBuffer> _ab = [dev newBufferWithBytes:ptr length:len options:MTLResourceStorageModeShared];
+        [enc setBuffer:_ab offset:0 atIndex:idx];
+    }
 }
 `)
 
@@ -1547,7 +1595,7 @@ func buildMetal1DStage(
 	for _, bl := range bindLines {
 		hostLines = append(hostLines, "    "+bl)
 	}
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setBytes:&_a length:sizeof(_a) atIndex:%d];", argsSlot))
+	hostLines = append(hostLines, fmt.Sprintf("    lam_bind_args(enc, dev, &_a, sizeof(_a), %d);", argsSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:fault_buf offset:0 atIndex:%d];", fltSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    NSUInteger _tg = psos[%d].maxTotalThreadsPerThreadgroup; if (_tg > 256) _tg = 256; if (_tg == 0) _tg = 1;", psoIdx))
 	hostLines = append(hostLines, "    [enc dispatchThreads:MTLSizeMake((NSUInteger)_a._stage_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(_tg, 1, 1)];")
@@ -1598,7 +1646,7 @@ func buildMetalInjectStage(
 	tgSize, maxGroups := LayFoldTreeDims(fp)
 	hostAssigns = append(hostAssigns,
 		fmt.Sprintf("_a._n = (%s);", nExprHost),
-		fmt.Sprintf("_a._ng = (_a._n + %d - 1) / %d; if (_a._ng > %d) _a._ng = %d;",
+		fmt.Sprintf("_a._ng = (int32_t)(((uint32_t)_a._n + %du - 1u) / %du); if (_a._ng > %d) _a._ng = %d;",
 			tgSize, tgSize, maxGroups, maxGroups),
 	)
 
@@ -1692,29 +1740,42 @@ func buildMetalInjectStage(
 			continue
 		}
 		sv := comp.ensureScalarBound(slots[r.MapSlot])
+		var leafFaults []string
 		if sv.FaultExpr != "" {
-			elemFaults = append(elemFaults, sv.FaultExpr)
+			leafFaults = append(leafFaults, sv.FaultExpr)
 		}
 		if r.LeafKind == KindFloat {
-			elemFaults = append(elemFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
+			leafFaults = append(leafFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
 			comp.emit("_el.v%d = %s;", k, sv.Expr)
 		} else if r.LeafKind == KindFloat64 {
 			mslUsesDF64 = true
-			elemFaults = append(elemFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
+			leafFaults = append(leafFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", sv.Expr))
 			comp.emit("_el.v%d = %s;", k, sv.Expr)
 		} else if r.LeafKind == KindBool {
 			comp.emit("_el.v%d = (%s) ? 1u : 0u;", k, sv.Expr)
 		} else {
 			comp.emit("_el.v%d = %s;", k, sv.Expr)
 		}
+		lfExpr := comp.orFaultExprs(leafFaults...)
 		if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && r.HasFilter {
 			fv := comp.ensureScalarBound(slots[r.FilterSlot])
 			if fv.FaultExpr != "" {
 				elemFaults = append(elemFaults, fv.FaultExpr)
 			}
 			comp.emit("_el.ok%d = (%s) ? 1u : 0u;", k, fv.Expr)
+			if lfExpr != "" {
+				lfExpr = fmt.Sprintf("((%s) ? (%s) : 0u)", fv.Expr, lfExpr)
+			}
 		} else {
 			comp.emit("_el.ok%d = 1u;", k)
+		}
+		isSelPayload := (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf
+		if isSelPayload {
+			if lfExpr != "" {
+				comp.emit("_el.flt%d = %s;", k, lfExpr)
+			}
+		} else if lfExpr != "" {
+			elemFaults = append(elemFaults, lfExpr)
 		}
 		if r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin {
 			comp.emit("_el.idx%d = _i;", k)
@@ -1776,6 +1837,11 @@ func buildMetalInjectStage(
 	finalSym := rebuildSymFromFlatScalars(finalLeaves, &rIdx, st.AccShape)
 	var p2Faults []string
 	p2Faults = append(p2Faults, fmt.Sprintf("_args.%s_flt", st.InitHostVar))
+	for k, r := range fp.Rules {
+		if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf && r.LeafKind != KindZeroCot {
+			p2Faults = append(p2Faults, fmt.Sprintf("_final_st.flt%d", k))
+		}
+	}
 	if outSz > 0 {
 		if err := writeSymToTypedLVal(compP2, "out_buf[0]", finalSym, st.AccShape, &p2Faults); err != nil {
 			return nil, false, false, nil, err
@@ -1824,10 +1890,10 @@ func buildMetalInjectStage(
 	for _, cl := range comp.constLines {
 		p1.WriteString(cl + "\n")
 	}
-	fmt.Fprintf(&p1, "    int _gIdx = (int)(gid_g * %du + tid);\n", tgSize)
-	fmt.Fprintf(&p1, "    int _stride = _args._ng * %d;\n", tgSize)
+	fmt.Fprintf(&p1, "    uint _gIdx = gid_g * %du + tid;\n", tgSize)
+	fmt.Fprintf(&p1, "    uint _stride = (uint)_args._ng * %du;\n", tgSize)
 	fmt.Fprintf(&p1, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
-	p1.WriteString("    for (int _i = _gIdx; _i < _args._n; _i += _stride) {\n")
+	p1.WriteString("    for (uint _ui = _gIdx; _ui < (uint)_args._n; _ui += _stride) {\n        int _i = (int)_ui;\n")
 	for _, ln := range comp.lines {
 		p1.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
 	}
@@ -1880,8 +1946,8 @@ func buildMetalInjectStage(
 	pso1 := registerStage(p1Name, p1.String())
 	pso2 := registerStage(p2Name, p2.String())
 
-	// Estimate generous byte size of `stateTy` on host (<= 16 bytes * max(1, len(fp.Rules))):
-	estStateBytes := 16 * (len(fp.Rules) + 1)
+	// Estimate generous byte size of `stateTy` on host (<= 32 bytes * max(1, len(fp.Rules))):
+	estStateBytes := 32 * (len(fp.Rules) + 1)
 	outBufBytes := outSz
 	if outBufBytes <= 0 {
 		outBufBytes = 4
@@ -1903,14 +1969,14 @@ func buildMetalInjectStage(
 	}
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:_pAcc offset:0 atIndex:%d];", partAccSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:_pAct offset:0 atIndex:%d];", partActSlot))
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setBytes:&_a length:sizeof(_a) atIndex:%d];", argsSlot))
+	hostLines = append(hostLines, fmt.Sprintf("    lam_bind_args(enc, dev, &_a, sizeof(_a), %d);", argsSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:fault_buf offset:0 atIndex:%d];", fltSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_a._ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", tgSize))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setComputePipelineState:psos[%d]];", pso2))
 	hostLines = append(hostLines, "    [enc setBuffer:_pAcc offset:0 atIndex:0];")
 	hostLines = append(hostLines, "    [enc setBuffer:_pAct offset:0 atIndex:1];")
 	hostLines = append(hostLines, "    [enc setBuffer:_outB offset:0 atIndex:2];")
-	hostLines = append(hostLines, "    [enc setBytes:&_a length:sizeof(_a) atIndex:3];")
+	hostLines = append(hostLines, "    lam_bind_args(enc, dev, &_a, sizeof(_a), 3);")
 	hostLines = append(hostLines, "    [enc setBuffer:fault_buf offset:0 atIndex:4];")
 	hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", maxGroups))
 	hostLines = append(hostLines, "    lam_flush_gpu(&cb, &enc);")
@@ -2159,9 +2225,9 @@ func buildMetalReduce2DStage(
 		p1.WriteString(cl + "\n")
 	}
 	p1.WriteString("    int _m = (int)(gid_g / (uint)_args._splitK);\n    int _tile = (int)(gid_g % (uint)_args._splitK);\n")
-	fmt.Fprintf(&p1, "    int _pStart = _tile * %d + (int)tid;\n    int _pStride = _args._splitK * %d;\n", tgSize, tgSize)
+	fmt.Fprintf(&p1, "    uint _pStart = (uint)_tile * %du + tid;\n    uint _pStride = (uint)_args._splitK * %du;\n", tgSize, tgSize)
 	fmt.Fprintf(&p1, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
-	p1.WriteString("    for (int _p = _pStart; _p < _args._pLen; _p += _pStride) {\n")
+	p1.WriteString("    for (uint _up = _pStart; _up < (uint)_args._pLen; _up += _pStride) {\n        int _p = (int)_up;\n")
 	for _, ln := range comp.lines {
 		p1.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
 	}
@@ -2229,14 +2295,14 @@ func buildMetalReduce2DStage(
 	}
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:_pAcc offset:0 atIndex:%d];", partAccSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:_pAct offset:0 atIndex:%d];", partActSlot))
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setBytes:&_a length:sizeof(_a) atIndex:%d];", argsSlot))
+	hostLines = append(hostLines, fmt.Sprintf("    lam_bind_args(enc, dev, &_a, sizeof(_a), %d);", argsSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:fault_buf offset:0 atIndex:%d];", fltSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake(_nGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", tgSize))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setComputePipelineState:psos[%d]];", pso2))
 	hostLines = append(hostLines, "    [enc setBuffer:_pAcc offset:0 atIndex:0];")
 	hostLines = append(hostLines, "    [enc setBuffer:_pAct offset:0 atIndex:1];")
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:%s offset:0 atIndex:2];", st.OutBufID))
-	hostLines = append(hostLines, "    [enc setBytes:&_a length:sizeof(_a) atIndex:3];")
+	hostLines = append(hostLines, "    lam_bind_args(enc, dev, &_a, sizeof(_a), 3);")
 	hostLines = append(hostLines, "    [enc setBuffer:fault_buf offset:0 atIndex:4];")
 	hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_a._mLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", maxSplitK))
 	hostLines = append(hostLines, "}")

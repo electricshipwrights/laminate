@@ -91,6 +91,9 @@ type PEOptions struct {
 	// ForbidRuntimeBufferLoops rejects per-thread SOACs/views (`collect:`, `inject:into:`, `rotate:`, etc.)
 	// on symbolic-length runtime `.lay` Buffers captured inside per-thread `.lam` plies (allowing only `at:` and `length`).
 	ForbidRuntimeBufferLoops bool
+	// UnrollDynamicFixedArrays populates element handles `p at: 0 .. n-1` on fixed-length (`<= MaxUnrollTripProduct`)
+	// input array parameters so host-side `Arr` folds/maps reading active `.lay` buffers unroll before AD gather extraction.
+	UnrollDynamicFixedArrays bool
 }
 
 // PEResult holds the partially evaluated `ast.Body`, augmented `*ast.Corpus`, and pre-evaluated `Known` constant values.
@@ -296,7 +299,17 @@ func PartialEvalBody(
 		env.self = peMakeDynamicParam(ast.Expr{Kind: ast.ExprSelf}, selfShape)
 	}
 	for i, p := range paramNames {
-		env.vars[p] = peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: p}, paramShapes[i])
+		pv := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: p}, paramShapes[i])
+		if opts.UnrollDynamicFixedArrays && paramShapes[i].Kind == KindArray && paramShapes[i].ArrayLen > 0 && paramShapes[i].ArrayLen <= MaxUnrollTripProduct {
+			n := paramShapes[i].ArrayLen
+			elSh := *paramShapes[i].Elem
+			elems := make([]peVal, n)
+			for k := 0; k < n; k++ {
+				elems[k] = peMakeDynamicParam(astKw(ast.Expr{Kind: ast.ExprIdent, Sym: p}, []string{"at:"}, []ast.Expr{astInt(k)}), elSh)
+			}
+			pv.knownElems = elems
+		}
+		env.vars[p] = pv
 	}
 
 	resVal, err := pe.evalBody(rootB, body, env)
@@ -1486,6 +1499,9 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 				if le, err := v.lazyExpr(b, allowLazyFault); err == nil {
 					return le, nil
 				}
+			}
+			if v.hasExpr && (v.expr.Kind == ast.ExprIdent || v.expr.Kind == ast.ExprSelf) {
+				return v.expr, nil
 			}
 			// Reconstruct small constant/mixed register array via `(N iota) collect:` if needed in grad source mode:
 			return pe.buildSelectChainArrayExpr(b, v, allowLazyFault)

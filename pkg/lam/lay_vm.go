@@ -450,6 +450,7 @@ func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
 	dimMap = map[string]int{}
 	hostEnv = map[string]Value{}
 	bufEnv = map[string]*layRuntimeBuf{}
+	usedABINames := map[string]bool{}
 	shapeMap := plan.Corpus.ShapeMap()
 	anonIn := 0
 
@@ -519,7 +520,8 @@ func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
 		}
 		if !hasBuf {
 			if pass == 1 {
-				hostEnv["in_"+sanitizeABIIdent(cPrefix)] = v
+				inName := allocUniqueLayInputName(usedABINames, cPrefix)
+				hostEnv[inName] = v
 			}
 			return nil
 		}
@@ -564,7 +566,7 @@ func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
 				return fmt.Errorf("buffer %s length mismatch: expected %s = %d, got %d",
 					cPrefix, d.Display(), wantLen, len(v.Elems))
 			}
-			bufID := "in_" + sanitizeABIIdent(cPrefix)
+			bufID := allocUniqueLayInputName(usedABINames, cPrefix)
 			meta := plan.Bufs[bufID]
 			bufEnv[bufID] = &layRuntimeBuf{
 				elems:     v.Elems,
@@ -727,8 +729,8 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 			if !ok {
 				return Value{}, FaultNone, fmt.Errorf("internal error: missing runtime buffer %s", v.BufID)
 			}
-			el := rb.elems[idx]
-			return el, rb.fault | collectValueFaultBits(el), nil
+			el := attachFaultToValue(rb.elems[idx], rb.fault)
+			return el, FaultNone, nil
 
 		case LayViewIota:
 			return IntVal(int32(idx)), FaultNone, nil
@@ -1071,6 +1073,7 @@ type vmFoldLeafState struct {
 	b      bool
 	valid  bool
 	winIdx int
+	fault  FaultMask
 }
 
 func combineVMFoldAcc(plan *LayFoldPlan, left, right []vmFoldLeafState) []vmFoldLeafState {
@@ -1118,18 +1121,23 @@ func combineVMFoldAcc(plan *LayFoldPlan, left, right []vmFoldLeafState) []vmFold
 				out[k] = lv
 				continue
 			}
+			tieHigh := plan.Rules[r.KeyLeaf].TieHigh
+			tieTakeRight := rk.winIdx < lk.winIdx
+			if tieHigh {
+				tieTakeRight = rk.winIdx > lk.winIdx
+			}
 			takeRight := false
 			if plan.LeafKinds[r.KeyLeaf] == KindInt {
 				if r.Op == LayFoldSelectMax {
-					takeRight = rk.i32 > lk.i32 || (rk.i32 == lk.i32 && rk.winIdx < lk.winIdx)
+					takeRight = rk.i32 > lk.i32 || (rk.i32 == lk.i32 && tieTakeRight)
 				} else {
-					takeRight = rk.i32 < lk.i32 || (rk.i32 == lk.i32 && rk.winIdx < lk.winIdx)
+					takeRight = rk.i32 < lk.i32 || (rk.i32 == lk.i32 && tieTakeRight)
 				}
 			} else {
 				if r.Op == LayFoldSelectMax {
-					takeRight = rk.f64 > lk.f64 || (rk.f64 == lk.f64 && rk.winIdx < lk.winIdx)
+					takeRight = rk.f64 > lk.f64 || (rk.f64 == lk.f64 && tieTakeRight)
 				} else {
-					takeRight = rk.f64 < lk.f64 || (rk.f64 == lk.f64 && rk.winIdx < lk.winIdx)
+					takeRight = rk.f64 < lk.f64 || (rk.f64 == lk.f64 && tieTakeRight)
 				}
 			}
 			if takeRight {
@@ -1205,7 +1213,9 @@ func execLayVMInject(
 		if err != nil {
 			return Value{}, err
 		}
-		totalFault |= collectValueFaultBits(mv) | checkValueNonFiniteFault(mv)
+		if mv.Kind != KindPair {
+			// Single-slot MapOutShape: handled per rule below so selection payload faults are gated cleanly.
+		}
 		slots := unpackTupleSlotsVM(mv, len(fp.MapSlotShapes))
 		stLeaves := make([]vmFoldLeafState, len(fp.Rules))
 		for k, r := range fp.Rules {
@@ -1215,7 +1225,18 @@ func execLayVMInject(
 			sv := slots[r.MapSlot]
 			valid := true
 			if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && r.HasFilter {
-				valid = slots[r.FilterSlot].Bool
+				fv := slots[r.FilterSlot]
+				totalFault |= collectValueFaultBits(fv)
+				valid = fv.Bool
+			}
+			var svFault FaultMask
+			if valid {
+				svFault = collectValueFaultBits(sv) | checkValueNonFiniteFault(sv)
+			}
+			isSelPayload := (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf
+			if !isSelPayload {
+				totalFault |= svFault
+				svFault = FaultNone
 			}
 			stLeaves[k] = vmFoldLeafState{
 				kind:   r.LeafKind,
@@ -1224,6 +1245,7 @@ func execLayVMInject(
 				b:      sv.Bool,
 				valid:  valid,
 				winIdx: i,
+				fault:  svFault,
 			}
 		}
 		elemStates[i] = stLeaves
@@ -1310,6 +1332,9 @@ func execLayVMInject(
 	finalLeaves := initLeaves
 	if partialActive[0] {
 		finalLeaves = combineVMFoldAcc(fp, initLeaves, partials[0])
+	}
+	for _, fl := range finalLeaves {
+		totalFault |= fl.fault
 	}
 	outVal := unflattenFoldStatesToValue(finalLeaves, st.AccShape)
 	totalFault |= checkValueNonFiniteFault(outVal)

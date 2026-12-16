@@ -2114,10 +2114,11 @@ func (s *layADScope) emitBackwardStmts(g *astGen, stmts []LayStmt) error {
 // --- Rule A: `LayStmtHost` (`.lam` host expression, including optional active `buf at: idx`) ---
 
 type hostExtractedBufAt struct {
-	tempParam string
-	bufID     string
-	elemShape Shape
-	idxExpr   ast.Expr
+	tempParam  string
+	bufID      string
+	elemShape  Shape
+	idxExpr    ast.Expr
+	guardExprs []ast.Expr
 }
 
 func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
@@ -2126,7 +2127,35 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		return err
 	}
 
-	// Check if `st.HostExpr` reads `bc.VarName at: idxExpr` on any active `bc.BufID`:
+	// Pre-partially-evaluate `st.HostExpr` so bounded compile-time `Arr` / `iota` folds and maps
+	// (such as `Arr(0, 1, 2).foldLeft(0.0) { (a, i) => a + x(i) * x(i) }`) unroll before we extract
+	// active `buf at: idx` reads, and so we always operate on a fresh cloned AST rather than mutating `st.HostExpr`.
+	retSh := DefaultConcreteShape(st.OutHostShape)
+	var preNames []string
+	var preShapes []Shape
+	for i, hv := range st.HostInVars {
+		preNames = append(preNames, hv)
+		preShapes = append(preShapes, DefaultConcreteShape(st.HostInShapes[i]))
+	}
+	for _, bc := range st.HostBufCaps {
+		preNames = append(preNames, bc.VarName)
+		if bc.Dim.Concrete > 0 {
+			preShapes = append(preShapes, ArrayShape(bc.Dim.Concrete, DefaultConcreteShape(bc.ElemShape)))
+		} else {
+			preShapes = append(preShapes, SymbolicArrayShape("N_cap", DefaultConcreteShape(bc.ElemShape)))
+		}
+	}
+	peRes, err := PartialEvalBody(s.c, ast.Body{Result: st.HostExpr.Clone()}, false, Shape{}, preNames, preShapes, PEOptions{
+		HoistInlineConstArrays:   false,
+		ReturnShape:              &retSh,
+		ForbidRuntimeBufferLoops: true,
+		UnrollDynamicFixedArrays: true,
+	})
+	if err != nil {
+		return err
+	}
+
+	// Check if `peRes.Body` reads `bc.VarName at: idxExpr` on any active `bc.BufID`:
 	activeBufByVar := map[string]LayCapturedBuf{}
 	for _, bc := range st.HostBufCaps {
 		if s.actBuf[bc.BufID] && shapeHasFloat(bc.ElemShape) {
@@ -2134,39 +2163,81 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		}
 	}
 
-	hostExpr := st.HostExpr
+	hostBody := peRes.Body.Clone()
 	var extracted []hostExtractedBufAt
 	if len(activeBufByVar) > 0 {
 		seq := 0
-		var rewrite func(e ast.Expr) ast.Expr
-		rewrite = func(e ast.Expr) ast.Expr {
+		var rewriteBody func(b ast.Body, guards []ast.Expr, localSubst map[string]ast.Expr) ast.Body
+		var rewrite func(e ast.Expr, guards []ast.Expr, localSubst map[string]ast.Expr) ast.Expr
+		rewriteBody = func(b ast.Body, guards []ast.Expr, parentSubst map[string]ast.Expr) ast.Body {
+			out := b.Clone()
+			localSubst := make(map[string]ast.Expr, len(parentSubst)+len(out.Assigns))
+			for k, v := range parentSubst {
+				localSubst[k] = v
+			}
+			for i := range out.Assigns {
+				// Record pure pre-rewrite binding resolved against earlier local temps so integer index/guard expressions never reference local temps.
+				if out.Assigns[i].Var != "" && len(out.Assigns[i].TuplePat) == 0 {
+					localSubst[out.Assigns[i].Var] = substIdentsInExpr(out.Assigns[i].Value, localSubst)
+				}
+				out.Assigns[i].Value = rewrite(out.Assigns[i].Value, guards, localSubst)
+			}
+			out.Result = rewrite(out.Result, guards, localSubst)
+			return out
+		}
+		rewrite = func(e ast.Expr, guards []ast.Expr, localSubst map[string]ast.Expr) ast.Expr {
 			switch e.Kind {
 			case ast.ExprTuple:
 				els := make([]ast.Expr, len(e.Tuple))
 				for i, el := range e.Tuple {
-					els[i] = rewrite(el)
+					els[i] = rewrite(el, guards, localSubst)
 				}
 				e.Tuple = els
 				return e
 			case ast.ExprBlock:
 				if e.BlockBody != nil {
-					cp := *e.BlockBody
-					for i := range cp.Assigns {
-						cp.Assigns[i].Value = rewrite(cp.Assigns[i].Value)
+					childSubst := make(map[string]ast.Expr, len(localSubst))
+					for k, v := range localSubst {
+						childSubst[k] = v
 					}
-					cp.Result = rewrite(cp.Result)
-					e.BlockBody = &cp
+					for _, bp := range e.BlockPars {
+						delete(childSubst, bp)
+					}
+					nb := rewriteBody(*e.BlockBody, guards, childSubst)
+					e.BlockBody = &nb
 				}
 				return e
 			case ast.ExprSend:
+				if e.SendKind == ast.SendValue && e.Selector == "ifTrue:ifFalse:" && len(e.Args) == 2 && e.Receiver != nil {
+					cond := rewrite(*e.Receiver, guards, localSubst)
+					guardCond := substIdentsInExpr(cond, localSubst)
+					e.Receiver = &cond
+					tArg := e.Args[0]
+					if tArg.Kind == ast.ExprBlock && tArg.BlockBody != nil {
+						tb := rewriteBody(*tArg.BlockBody, append(append([]ast.Expr(nil), guards...), guardCond), localSubst)
+						tArg.BlockBody = &tb
+					} else {
+						tArg = rewrite(tArg, append(append([]ast.Expr(nil), guards...), guardCond), localSubst)
+					}
+					fArg := e.Args[1]
+					notCond := astUnary(guardCond, "not")
+					if fArg.Kind == ast.ExprBlock && fArg.BlockBody != nil {
+						fb := rewriteBody(*fArg.BlockBody, append(append([]ast.Expr(nil), guards...), notCond), localSubst)
+						fArg.BlockBody = &fb
+					} else {
+						fArg = rewrite(fArg, append(append([]ast.Expr(nil), guards...), notCond), localSubst)
+					}
+					e.Args = []ast.Expr{tArg, fArg}
+					return e
+				}
 				var recv ast.Expr
 				if e.Receiver != nil {
-					recv = rewrite(*e.Receiver)
+					recv = rewrite(*e.Receiver, guards, localSubst)
 					e.Receiver = &recv
 				}
 				args := make([]ast.Expr, len(e.Args))
 				for i, a := range e.Args {
-					args[i] = rewrite(a)
+					args[i] = rewrite(a, guards, localSubst)
 				}
 				e.Args = args
 				if e.SendKind == ast.SendValue && e.Selector == "at:" && len(e.Args) == 1 && e.Receiver != nil && e.Receiver.Kind == ast.ExprIdent {
@@ -2174,10 +2245,11 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 						seq++
 						tp := fmt.Sprintf("__hat_%d", seq)
 						extracted = append(extracted, hostExtractedBufAt{
-							tempParam: tp,
-							bufID:     bc.BufID,
-							elemShape: DefaultConcreteShape(bc.ElemShape),
-							idxExpr:   e.Args[0],
+							tempParam:  tp,
+							bufID:      bc.BufID,
+							elemShape:  DefaultConcreteShape(bc.ElemShape),
+							idxExpr:    substIdentsInExpr(e.Args[0], localSubst),
+							guardExprs: append([]ast.Expr(nil), guards...),
 						})
 						return astIdent(tp)
 					}
@@ -2186,7 +2258,7 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 			}
 			return e
 		}
-		hostExpr = rewrite(hostExpr)
+		hostBody = rewriteBody(hostBody, nil, nil)
 	}
 
 	var pNames []string
@@ -2215,18 +2287,47 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		inSubst[bc.VarName] = s.fwdBuf[bc.BufID]
 	}
 	extractedIdxBound := make([]ast.Expr, len(extracted))
+	extractedGuardBound := make([]*ast.Expr, len(extracted))
 	for i, ex := range extracted {
 		pNames = append(pNames, ex.tempParam)
 		pShapes = append(pShapes, ex.elemShape)
 		pAct = append(pAct, true)
-		idxBound := g.bind("hidx", substIdentsInExpr(ex.idxExpr, inSubst))
+		var guardBound *ast.Expr
+		if len(ex.guardExprs) > 0 {
+			gExpr := substIdentsInExpr(ex.guardExprs[0], inSubst)
+			for _, ge := range ex.guardExprs[1:] {
+				gExpr = astBin(gExpr, "&", substIdentsInExpr(ge, inSubst))
+			}
+			gb := g.bind("hgrd", gExpr)
+			guardBound = &gb
+			extractedGuardBound[i] = guardBound
+		}
+		var idxBound ast.Expr
+		var valExpr ast.Expr
+		if guardBound != nil {
+			idxBound = g.bind("hidx", astKw(*guardBound, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+				astBlock(nil, ast.Body{Result: substIdentsInExpr(ex.idxExpr, inSubst)}),
+				astBlock(nil, ast.Body{Result: astInt(0)}),
+			}))
+			zg := g.subGen()
+			zPrimal, zErr := buildZeroExpr(zg, ex.elemShape, nil)
+			if zErr != nil {
+				return zErr
+			}
+			valExpr = astKw(*guardBound, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+				astBlock(nil, ast.Body{Result: astKw(s.fwdBuf[ex.bufID], []string{"at:"}, []ast.Expr{idxBound})}),
+				astBlock(nil, zg.finish(zPrimal)),
+			})
+		} else {
+			idxBound = g.bind("hidx", substIdentsInExpr(ex.idxExpr, inSubst))
+			valExpr = astKw(s.fwdBuf[ex.bufID], []string{"at:"}, []ast.Expr{idxBound})
+		}
 		extractedIdxBound[i] = idxBound
-		inExprs = append(inExprs, astKw(s.fwdBuf[ex.bufID], []string{"at:"}, []ast.Expr{idxBound}))
+		inExprs = append(inExprs, valExpr)
 	}
 
-	retSh := DefaultConcreteShape(st.OutHostShape)
-	lowerer := newANFLowerer(s.c)
-	fn, err := lowerer.lowerEntry(ast.Body{Result: hostExpr}, false, Shape{}, false, pNames, pShapes, pAct, &retSh)
+	lowerer := newANFLowerer(peRes.Corpus)
+	fn, err := lowerer.lowerEntry(hostBody, false, Shape{}, false, pNames, pShapes, pAct, &retSh)
 	if err != nil {
 		return err
 	}
@@ -2267,9 +2368,22 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		}
 		pi := g.freshParam("ai")
 		iotaExpr := astUnary(astUnary(s.fwdBuf[ex.bufID], "length"), "iota")
+		matchCond := astBin(astIdent(pi), "=", extractedIdxBound[i])
+		if extractedGuardBound[i] != nil {
+			matchCond = astBin(*extractedGuardBound[i], "&", matchCond)
+		}
+		var selResult ast.Expr
+		if shapeHasArray(cotElem) {
+			selResult = astKw(matchCond, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+				astBlock(nil, ast.Body{Result: dAt}),
+				astBlock(nil, ast.Body{Result: zBound}),
+			})
+		} else {
+			selResult = astKw(matchCond, []string{"select:", "else:"}, []ast.Expr{dAt, zBound})
+		}
 		oneHot := g.bind("dhat", astKw(iotaExpr, []string{"collect:"}, []ast.Expr{
 			astBlock([]string{pi}, ast.Body{
-				Result: astKw(astBin(astIdent(pi), "=", extractedIdxBound[i]), []string{"select:", "else:"}, []ast.Expr{dAt, zBound}),
+				Result: selResult,
 			}),
 		}))
 		s.cotBuf[ex.bufID] = append(s.cotBuf[ex.bufID], layBufCotContrib{srcBufExpr: oneHot})
@@ -2748,6 +2862,9 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 		if kr.Op == LayFoldSelectMin {
 			cmpOp = "<"
 		}
+		if kr.TieHigh {
+			cmpOp += "="
+		}
 		selStep := astKw(astBin(candKey, cmpOp, bestK), []string{"select:", "else:"}, []ast.Expr{
 			astTuple2(candKey, idxE),
 			astTuple2(bestK, bestI),
@@ -2798,7 +2915,14 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 	anyElemFloat := false
 	for k, r := range fp.Rules {
 		if IsFloatKind(r.LeafKind) && (r.Op == LayFoldAdd || r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) {
-			candLeafExprs[k] = r.Expr
+			candExpr := r.Expr
+			if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && r.HasFilter {
+				candExpr = astKw(r.FilterExpr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+					astBlock(nil, ast.Body{Result: r.Expr}),
+					astBlock(nil, ast.Body{Result: assocScalarZeroExpr(r.LeafKind)}),
+				})
+			}
+			candLeafExprs[k] = candExpr
 			anyElemFloat = true
 		} else {
 			candLeafExprs[k] = assocScalarZeroExpr(r.LeafKind)

@@ -178,7 +178,7 @@ func buildDeterministicCotangentSeed(outShape Shape) (dOutVal Value, weights []f
 		case KindFloat, KindFloatLit:
 			var w float64
 			if totalFloats == 1 {
-				w = 1.0
+				w = 0.734375 // exact dyadic 47/64 != 1.0 so dropped/squared dOut cannot pass undetected
 			} else {
 				sign := 1.0
 				if floatIdx%2 == 1 {
@@ -194,7 +194,7 @@ func buildDeterministicCotangentSeed(outShape Shape) (dOutVal Value, weights []f
 		case KindFloat64:
 			var w float64
 			if totalFloats == 1 {
-				w = 1.0
+				w = 0.734375 // exact dyadic 47/64 != 1.0 so dropped/squared dOut cannot pass undetected
 			} else {
 				sign := 1.0
 				if floatIdx%2 == 1 {
@@ -236,6 +236,37 @@ func buildDeterministicCotangentSeed(outShape Shape) (dOutVal Value, weights []f
 	}
 	dOutVal = build(outShape)
 	return dOutVal, weights, numFloatLeaves
+}
+
+func scaleFloatLeavesValue(v Value, factor float64) Value {
+	switch v.Kind {
+	case KindFloat, KindFloatLit:
+		return FloatVal64(v.AsF64() * factor)
+	case KindFloat64:
+		return Float64Val(v.AsF64() * factor)
+	case KindPair:
+		l := scaleFloatLeavesValue(*v.Left, factor)
+		r := scaleFloatLeavesValue(*v.Right, factor)
+		pv, _ := PairVal(l, r)
+		pv.Shape = v.Shape
+		return pv
+	case KindShape:
+		fields := make([]Value, len(v.Fields))
+		for i, fv := range v.Fields {
+			fields[i] = scaleFloatLeavesValue(fv, factor)
+		}
+		sv, _ := ShapeVal(v.Shape, fields)
+		return sv
+	case KindArray:
+		elems := make([]Value, len(v.Elems))
+		for i, ev := range v.Elems {
+			elems[i] = scaleFloatLeavesValue(ev, factor)
+		}
+		av, _ := ArrayVal(elems)
+		av.Shape = v.Shape
+		return av
+	}
+	return v
 }
 
 func countTotalFloatLeaves(s Shape) int {
@@ -1018,6 +1049,34 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
 					break
+				}
+				if numOutFloats > 0 {
+					const linScale = -1.75
+					scaledDOut := scaleFloatLeavesValue(dOutVal, linScale)
+					var scaledInVals []Value
+					if len(kd.Keywords) == 0 {
+						scaledInVals = []Value{scaledDOut}
+					} else {
+						scaledInVals = append(append([]Value(nil), inVals...), scaledDOut)
+					}
+					vmScaledGrad, sErr := vm.EvalKernel(vjpKD, scaledInVals)
+					if sErr != nil {
+						res.Error = fmt.Sprintf("test #%d (vm VJP linearity probe %s): %v", tIdx+1, vjpSel, sErr)
+						if firstErr == nil {
+							firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+						}
+						break
+					}
+					wantScaled := scaleFloatLeavesValue(vmGradVal, linScale)
+					linTol := math.Max(vjpOracleTol, 1e-6)
+					if !ValuesApproxEqual(vmScaledGrad, wantScaled, linTol, linTol) {
+						res.Error = fmt.Sprintf("test #%d (VJP non-linear in dOut at scale %g): got=%s, expected=%s",
+							tIdx+1, linScale, vmScaledGrad.String(), wantScaled.String())
+						if firstErr == nil {
+							firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+						}
+						break
+					}
 				}
 			}
 

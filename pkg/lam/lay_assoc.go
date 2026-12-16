@@ -27,6 +27,7 @@ type LayFoldLeafRule struct {
 	Expr       ast.Expr // per-element `delta(a)`, `pred(a)`, or `cand_k(a)` (independent of `acc`)
 	LazyGuard  bool     // true when `Expr` / `FilterExpr` came from lazy `ifTrue:ifFalse:`
 	KeyLeaf    int      // controlling key leaf index for LayFoldSelectMax / LayFoldSelectMin
+	TieHigh    bool     // true when equal-key ties prefer the higher index (candidate replaces accumulator on tie)
 	HasFilter  bool     // true when selection only considers elements satisfying `FilterExpr`
 	FilterExpr ast.Expr // optional `bool` filter predicate `keep(a)` (independent of `acc`)
 	MapSlot    int      // index into `LayFoldPlan.MapSlotShapes` (-1 for LayFoldNoop)
@@ -173,11 +174,13 @@ type layAssocVal struct {
 	tag         assocNodeTag
 	expr        ast.Expr // for assocElemOnly, assocAdd (delta), assocBoolAnd/Or (pred), assocSelect (cand)
 	leafIdx     int      // for assocAccLeaf, assocAdd, assocBoolAnd, assocBoolOr, assocSelect
-	keyLeaf     int      // for assocCmpAccCand & assocSelect
-	candKeyExpr ast.Expr // for assocCmpAccCand & assocSelect
-	cmpDir      assocCmpDir
-	selOp       LayFoldOpKind // LayFoldSelectMax or LayFoldSelectMin
-	hasFilter   bool
+	keyLeaf       int      // for assocCmpAccCand & assocSelect
+	candKeyExpr   ast.Expr // for assocCmpAccCand & assocSelect
+	cmpDir        assocCmpDir
+	cmpTrueOnTie  bool          // true when comparison operator is `<=` or `>=`
+	selOp         LayFoldOpKind // LayFoldSelectMax or LayFoldSelectMin
+	tieHigh       bool          // true when equal-key ties select the candidate (higher index)
+	hasFilter     bool
 	filterExpr  ast.Expr
 	lazyGuard   bool
 	taintReason string
@@ -561,6 +564,7 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 					keyLeaf:     cond.keyLeaf,
 					candKeyExpr: cond.candKeyExpr,
 					selOp:       op,
+					tieHigh:     !cond.cmpTrueOnTie,
 					expr:        fv.expr,
 					lazyGuard:   lazy,
 				}
@@ -577,6 +581,7 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 					keyLeaf:     cond.keyLeaf,
 					candKeyExpr: cond.candKeyExpr,
 					selOp:       op,
+					tieHigh:     cond.cmpTrueOnTie,
 					expr:        tv.expr,
 					lazyGuard:   lazy,
 				}
@@ -1039,6 +1044,7 @@ func AnalyzeLayAssociativeFold(
 				Expr:       lv.expr,
 				LazyGuard:  lv.lazyGuard,
 				KeyLeaf:    lv.keyLeaf,
+				TieHigh:    lv.tieHigh,
 				HasFilter:  lv.hasFilter,
 				FilterExpr: lv.filterExpr,
 				MapSlot:    -1,
@@ -1068,8 +1074,8 @@ func AnalyzeLayAssociativeFold(
 			return nil, fmt.Errorf(".lay inject:into: invalid selection key on %s", r.Label)
 		}
 		kr := rules[keyIdx]
-		if kr.Op != r.Op || kr.KeyLeaf != keyIdx {
-			return nil, fmt.Errorf(".lay inject:into: non-associative selection on %s (key leaf %s does not update with matching max/min comparator)",
+		if kr.Op != r.Op || kr.KeyLeaf != keyIdx || (k != keyIdx && kr.TieHigh != r.TieHigh) {
+			return nil, fmt.Errorf(".lay inject:into: non-associative selection on %s (key leaf %s does not update with matching max/min comparator and tie-breaking)",
 				r.Label, leafLabels[keyIdx])
 		}
 		if ast.FormatExpr(kr.Expr) != ast.FormatExpr(leaves[k].candKeyExpr) {
@@ -1193,12 +1199,18 @@ func evalAssocArrayPrim(
 		if !allElemOnly {
 			return makeAssocTaintedVal(*recv.shape.Elem, "dynamic 'at:' on accumulator-dependent array"), nil
 		}
-		// Build select chain for dynamic index:
+		// Build bounds-checked select chain for dynamic index so out-of-range indices raise FAULT_OOB:
 		cur := elemExprs[n-1]
 		for i := n - 2; i >= 0; i-- {
 			cur = astKw(astBin(args[0].expr, "=", astInt(i)), []string{"select:", "else:"}, []ast.Expr{elemExprs[i], cur})
 		}
-		return makeAssocElemVal(*recv.shape.Elem, cur), nil
+		oobTrap := peLazyFaultTrapExpr(DefaultConcreteShape(*recv.shape.Elem), FaultOOB)
+		inBounds := astBin(astBin(args[0].expr, ">=", astInt(0)), "&", astBin(args[0].expr, "<", astInt(n)))
+		guarded := astKw(inBounds, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+			astBlock(nil, ast.Body{Result: cur}),
+			astBlock(nil, ast.Body{Result: oobTrap}),
+		})
+		return makeAssocElemVal(*recv.shape.Elem, guarded), nil
 
 	case "rotate:":
 		if ex.Args[0].Kind != ast.ExprInt {
@@ -1494,17 +1506,19 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 				return layAssocVal{shape: outSh, tag: assocElemOnly, expr: astBin(recv.expr, sel, rhs.expr)}, nil
 			}
 			if sel == "<" || sel == "<=" || sel == ">" || sel == ">=" {
+				trueOnTie := sel == "<=" || sel == ">="
 				if recv.tag == assocAccLeaf && rhs.tag == assocElemOnly {
 					dir := assocCmpAccGtCand
 					if sel == "<" || sel == "<=" {
 						dir = assocCmpAccLtCand
 					}
 					return layAssocVal{
-						shape:       outSh,
-						tag:         assocCmpAccCand,
-						keyLeaf:     recv.leafIdx,
-						candKeyExpr: coerceCandKeyExpr(rhs.expr, rhs.shape.Kind, recv.shape.Kind),
-						cmpDir:      dir,
+						shape:        outSh,
+						tag:          assocCmpAccCand,
+						keyLeaf:      recv.leafIdx,
+						candKeyExpr:  coerceCandKeyExpr(rhs.expr, rhs.shape.Kind, recv.shape.Kind),
+						cmpDir:       dir,
+						cmpTrueOnTie: trueOnTie,
 					}, nil
 				}
 				if recv.tag == assocElemOnly && rhs.tag == assocAccLeaf {
@@ -1514,11 +1528,12 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 						dir = assocCmpAccGtCand
 					}
 					return layAssocVal{
-						shape:       outSh,
-						tag:         assocCmpAccCand,
-						keyLeaf:     rhs.leafIdx,
-						candKeyExpr: coerceCandKeyExpr(recv.expr, recv.shape.Kind, rhs.shape.Kind),
-						cmpDir:      dir,
+						shape:        outSh,
+						tag:          assocCmpAccCand,
+						keyLeaf:      rhs.leafIdx,
+						candKeyExpr:  coerceCandKeyExpr(recv.expr, recv.shape.Kind, rhs.shape.Kind),
+						cmpDir:       dir,
+						cmpTrueOnTie: trueOnTie,
 					}, nil
 				}
 			}

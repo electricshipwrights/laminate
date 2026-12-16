@@ -407,27 +407,39 @@ type LayKernelPlan struct {
 }
 
 type layLowerer struct {
-	corpus     *ast.Corpus
-	shapeMap   map[string]ast.ShapeDecl
-	constMap   map[string]ast.ConstDecl
-	modMethods map[string]ast.MethodDecl
-	nextHostID int
-	nextBufID  int
-	bufs       map[string]LayBufMeta
-	bufOrder   []string
-	hostShapes map[string]Shape
-	stmts      []LayStmt
+	corpus       *ast.Corpus
+	shapeMap     map[string]ast.ShapeDecl
+	constMap     map[string]ast.ConstDecl
+	modMethods   map[string]ast.MethodDecl
+	usedABINames map[string]bool
+	nextHostID   int
+	nextBufID    int
+	bufs         map[string]LayBufMeta
+	bufOrder     []string
+	hostShapes   map[string]Shape
+	stmts        []LayStmt
 }
 
 func newLayLowerer(c *ast.Corpus) *layLowerer {
 	return &layLowerer{
-		corpus:     c,
-		shapeMap:   c.ShapeMap(),
-		constMap:   c.ConstMap(),
-		modMethods: c.ModuleMethodMap(),
-		bufs:       map[string]LayBufMeta{},
-		hostShapes: map[string]Shape{},
+		corpus:       c,
+		shapeMap:     c.ShapeMap(),
+		constMap:     c.ConstMap(),
+		modMethods:   c.ModuleMethodMap(),
+		usedABINames: map[string]bool{},
+		bufs:         map[string]LayBufMeta{},
+		hostShapes:   map[string]Shape{},
 	}
+}
+
+func allocUniqueLayInputName(used map[string]bool, cPrefix string) string {
+	base := "in_" + sanitizeABIIdent(cPrefix)
+	cand := base
+	for k := 2; used[cand]; k++ {
+		cand = fmt.Sprintf("%s_%d", base, k)
+	}
+	used[cand] = true
+	return cand
 }
 
 func (l *layLowerer) freshHostVar(sh Shape) string {
@@ -517,6 +529,24 @@ func shapeHasF64Leaf(s Shape) bool {
 		return s.Elem != nil && shapeHasF64Leaf(*s.Elem)
 	}
 	return false
+}
+
+func firstPhysicalLeafOfView(v *LayBufView) *LayBufView {
+	if v == nil {
+		return nil
+	}
+	switch v.Kind {
+	case LayViewPhysical:
+		return v
+	case LayViewShift3D:
+		return firstPhysicalLeafOfView(v.Base)
+	case LayViewZip:
+		if l := firstPhysicalLeafOfView(v.Left); l != nil {
+			return l
+		}
+		return firstPhysicalLeafOfView(v.Right)
+	}
+	return nil
 }
 
 func (l *layLowerer) materializeViewToPhysical(view *LayBufView) string {
@@ -731,25 +761,26 @@ func (l *layLowerer) bindParamType(
 			return LayVal{}, err
 		}
 		sh = DefaultConcreteShape(sh)
+		inName := allocUniqueLayInputName(l.usedABINames, cPrefix)
 		hv := l.freshHostVar(sh)
 		if sh.Kind != KindZeroCot {
 			*abiOut = append(*abiOut, LayLeafABI{
-				Name:      "in_" + sanitizeABIIdent(cPrefix),
+				Name:      inName,
 				Label:     label,
 				IsBuf:     false,
 				HostShape: sh,
 			})
 		}
-		// Record initial binding of `hv` to ABI input `in_<cPrefix>`:
+		// Record initial binding of `hv` to ABI input `inName`:
 		l.stmts = append(l.stmts, LayStmt{
 			Kind:         LayStmtHost,
-			HostExpr:     astIdent("in_" + sanitizeABIIdent(cPrefix)),
-			HostInVars:   []string{"in_" + sanitizeABIIdent(cPrefix)},
+			HostExpr:     astIdent(inName),
+			HostInVars:   []string{inName},
 			HostInShapes: []Shape{sh},
 			OutHostVar:   hv,
 			OutHostShape: sh,
 		})
-		l.hostShapes["in_"+sanitizeABIIdent(cPrefix)] = sh
+		l.hostShapes[inName] = sh
 		return LayVal{Kind: LayValHost, HostVar: hv, HostShape: sh}, nil
 	}
 
@@ -781,7 +812,7 @@ func (l *layLowerer) bindParamType(
 			return LayVal{}, err
 		}
 		elemSh = DefaultConcreteShape(elemSh)
-		bufID := "in_" + sanitizeABIIdent(cPrefix)
+		bufID := allocUniqueLayInputName(l.usedABINames, cPrefix)
 		l.bufs[bufID] = LayBufMeta{
 			BufID:     bufID,
 			ElemShape: elemSh,
@@ -1766,10 +1797,15 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, args []LayVal)
 			d := view.Dim
 			return LayVal{Kind: LayValHost, HostVar: view.Dim.HostVar, HostShape: ScalarShape(KindInt), DimWitness: &d}, nil
 		}
-		// Symbolic dimension (`N` or `N*M`): emit a host expression referencing a physical buffer's `.length`
-		// or product of `dim_<Atom>` host dimension scalars!
-		physID := l.materializeViewToPhysical(view)
-		capBuf := LayCapturedBuf{VarName: "_len_buf", BufID: physID, ElemShape: view.ElemShape, Dim: view.Dim}
+		// Symbolic dimension (`N` or `N*M`): read the underlying physical leaf buffer's `.length` directly
+		// without materializing any lazy view transformations (avoiding extra dispatches and spurious faults).
+		var capBuf LayCapturedBuf
+		if physLeaf := firstPhysicalLeafOfView(view); physLeaf != nil {
+			capBuf = LayCapturedBuf{VarName: "_len_buf", BufID: physLeaf.BufID, ElemShape: physLeaf.ElemShape, Dim: physLeaf.Dim}
+		} else {
+			physID := l.materializeViewToPhysical(view)
+			capBuf = LayCapturedBuf{VarName: "_len_buf", BufID: physID, ElemShape: view.ElemShape, Dim: view.Dim}
+		}
 		v := l.emitHostExpr(astUnary(astIdent("_len_buf"), "length"), nil, nil, []LayCapturedBuf{capBuf}, ScalarShape(KindInt))
 		d := view.Dim
 		v.DimWitness = &d
