@@ -43,17 +43,35 @@ type layGenericCallRecord struct {
 	dimSubst  map[string]LayDimArg
 }
 
+type closureLayCallSite struct {
+	site   Expr
+	callee *scalaLayDefSig
+}
+
+type lamCallSpecRecord struct {
+	md       MethodDecl
+	hasSelf  bool
+	selfTy   LayType
+	argTypes []LayType
+	retTy    LayType
+}
+
 type layBodyChecker struct {
-	chk           *scalaLayChecker
-	pkg           *scalaLayPkg
-	scope         *scalaLayFileScope
-	tEnv          layTypeParamEnv
-	defaultFile   string
-	metas         []*layFloatMeta
-	litMetaByExpr map[*Expr]*layFloatMeta
-	genericCalls  map[*Expr]*layGenericCallRecord
-	sumElemTypes  map[*Expr]LayType
-	lamCallStack  map[string]bool
+	chk             *scalaLayChecker
+	pkg             *scalaLayPkg
+	scope           *scalaLayFileScope
+	tEnv            layTypeParamEnv
+	defaultFile     string
+	sawStageOp      bool
+	closureLayCalls []closureLayCallSite
+	metas           []*layFloatMeta
+	litMetaByExpr   map[*Expr]*layFloatMeta
+	genericCalls    map[*Expr]*layGenericCallRecord
+	sumElemTypes    map[*Expr]LayType
+	lamConstSites   map[*Expr]LayType
+	lamCallSites    map[*Expr]lamCallSpecRecord
+	castResultTypes map[*Expr]LayType
+	lamCallStack    map[string]bool
 }
 
 func (c *scalaLayChecker) newBodyChecker(pkg *scalaLayPkg, sc *scalaLayFileScope, tps []ScalaTypeParam, file string) *layBodyChecker {
@@ -61,15 +79,18 @@ func (c *scalaLayChecker) newBodyChecker(pkg *scalaLayPkg, sc *scalaLayFileScope
 		sc = c.pkgDefScopes[pkg]
 	}
 	return &layBodyChecker{
-		chk:           c,
-		pkg:           pkg,
-		scope:         sc,
-		tEnv:          makeTypeParamEnv(tps),
-		defaultFile:   file,
-		litMetaByExpr: map[*Expr]*layFloatMeta{},
-		genericCalls:  map[*Expr]*layGenericCallRecord{},
-		sumElemTypes:  map[*Expr]LayType{},
-		lamCallStack:  map[string]bool{},
+		chk:             c,
+		pkg:             pkg,
+		scope:           sc,
+		tEnv:            makeTypeParamEnv(tps),
+		defaultFile:     file,
+		litMetaByExpr:   map[*Expr]*layFloatMeta{},
+		genericCalls:    map[*Expr]*layGenericCallRecord{},
+		sumElemTypes:    map[*Expr]LayType{},
+		lamConstSites:   map[*Expr]LayType{},
+		lamCallSites:    map[*Expr]lamCallSpecRecord{},
+		castResultTypes: map[*Expr]LayType{},
+		lamCallStack:    map[string]bool{},
 	}
 }
 
@@ -93,10 +114,11 @@ func (bc *layBodyChecker) errAtExpr(e Expr, format string, args ...any) error {
 	if f == "" {
 		f = bc.defaultFile
 	}
+	msg := fmt.Errorf(format, args...).Error()
 	if e.Line > 0 {
-		return fmt.Errorf("%s:%d:%d: %s", f, e.Line, e.Col, fmt.Sprintf(format, args...))
+		return fmt.Errorf("%s:%d:%d: %s", f, e.Line, e.Col, msg)
 	}
-	return fmt.Errorf("in %s: %s", f, fmt.Sprintf(format, args...))
+	return fmt.Errorf("in %s: %s", f, msg)
 }
 
 func (c *scalaLayChecker) runPass1AndMonomorphize() error {
@@ -182,6 +204,10 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 		}
 	}
 
+	if err := c.verifyNoLayRecursionAndStageClosureCalls(checkedDefs); err != nil {
+		return err
+	}
+
 	// 3. Monomorphize concrete `.lay` `val` constants, non-generic `.lay` `def`s / `extension`s, and `kernel def`s
 	// (plus all transitively referenced generic `[T: Float]` / `[T: Val]` `.lay` functions, extensions, and structs!).
 	for ci, bc := range checkedConst {
@@ -236,7 +262,12 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 		}
 	}
 
+	monoJobsRun := 0
 	for len(c.monoQueue) > 0 {
+		monoJobsRun++
+		if monoJobsRun > 4096 {
+			return fmt.Errorf("monomorphization instantiation limit (4096) exceeded")
+		}
 		job := c.monoQueue[0]
 		c.monoQueue = c.monoQueue[1:]
 		if err := job(); err != nil {
@@ -244,6 +275,137 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 		}
 	}
 
+	return nil
+}
+
+func (c *scalaLayChecker) verifyNoLayRecursionAndStageClosureCalls(checkedDefs map[*scalaLayDefSig]*layBodyChecker) error {
+	type callEdge struct {
+		site   Expr
+		callee *scalaLayDefSig
+	}
+	var allSigs []*scalaLayDefSig
+	for _, lp := range c.allPkgs {
+		for _, yf := range lp.layFiles {
+			for i := range yf.Defs {
+				sig := c.pkgLayDefs[lp][yf.Defs[i].Name]
+				if _, ok := checkedDefs[sig]; ok {
+					allSigs = append(allSigs, sig)
+				}
+			}
+		}
+	}
+	var instKeys []string
+	for k := range c.layInstMethods {
+		instKeys = append(instKeys, k)
+	}
+	sort.Strings(instKeys)
+	seenInst := map[*scalaLayDefSig]bool{}
+	for _, k := range instKeys {
+		sig := c.layInstMethods[k]
+		if !seenInst[sig] {
+			seenInst[sig] = true
+			if _, ok := checkedDefs[sig]; ok {
+				allSigs = append(allSigs, sig)
+			}
+		}
+	}
+
+	edgesOf := func(sig *scalaLayDefSig) []callEdge {
+		bc := checkedDefs[sig]
+		if bc == nil {
+			return nil
+		}
+		var edges []callEdge
+		for callPtr, rec := range bc.genericCalls {
+			if rec != nil && rec.sig != nil {
+				edges = append(edges, callEdge{site: *callPtr, callee: rec.sig})
+			}
+		}
+		var scanSumStruct func(t LayType, site Expr)
+		scanSumStruct = func(t LayType, site Expr) {
+			t = t.Deref()
+			switch t.Kind {
+			case LayTuple:
+				for _, el := range t.Elems {
+					scanSumStruct(el, site)
+				}
+			case LayStruct:
+				if addSig, ok := c.layInstMethods[t.StructName+">>+"]; ok {
+					edges = append(edges, callEdge{site: site, callee: addSig})
+				}
+			}
+		}
+		for sumPtr, st := range bc.sumElemTypes {
+			scanSumStruct(st, *sumPtr)
+		}
+		sort.Slice(edges, func(i, j int) bool {
+			if edges[i].site.File != edges[j].site.File {
+				return edges[i].site.File < edges[j].site.File
+			}
+			if edges[i].site.Line != edges[j].site.Line {
+				return edges[i].site.Line < edges[j].site.Line
+			}
+			if edges[i].site.Col != edges[j].site.Col {
+				return edges[i].site.Col < edges[j].site.Col
+			}
+			return edges[i].callee.decl.Name < edges[j].callee.decl.Name
+		})
+		return edges
+	}
+
+	// 1. Reject direct, mutual, and polymorphic recursion across `.lay` definitions before monomorphization:
+	color := map[*scalaLayDefSig]int{} // 0 = unvisited, 1 = visiting, 2 = visited
+	hasStage := map[*scalaLayDefSig]bool{}
+	var dfs func(sig *scalaLayDefSig) error
+	dfs = func(sig *scalaLayDefSig) error {
+		color[sig] = 1
+		bc := checkedDefs[sig]
+		stageHere := bc != nil && bc.sawStageOp
+		if !sig.retType.IsValueType() || (sig.isInstance && !sig.recvType.IsValueType()) {
+			stageHere = true
+		}
+		for _, p := range sig.params {
+			if !p.Type.IsValueType() {
+				stageHere = true
+			}
+		}
+		for _, ed := range edgesOf(sig) {
+			switch color[ed.callee] {
+			case 1:
+				return bc.errAtExpr(ed.site, "recursive .lay call cycle involving %q is not supported in Laminate; use bounded '(0 until K).foldLeft' or 'x.solves'", ed.callee.decl.Name)
+			case 0:
+				if err := dfs(ed.callee); err != nil {
+					return err
+				}
+			}
+			if hasStage[ed.callee] {
+				stageHere = true
+			}
+		}
+		hasStage[sig] = stageHere
+		color[sig] = 2
+		return nil
+	}
+	for _, sig := range allSigs {
+		if color[sig] == 0 {
+			if err := dfs(sig); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 2. Reject per-thread closures invoking any `.lay` function/method that directly or transitively runs stage ops:
+	for _, sig := range allSigs {
+		bc := checkedDefs[sig]
+		if bc == nil {
+			continue
+		}
+		for _, cs := range bc.closureLayCalls {
+			if hasStage[cs.callee] {
+				return bc.errAtExpr(cs.site, "per-thread closure cannot invoke .lay stage function %q (stratification violation)", cs.callee.decl.Name)
+			}
+		}
+	}
 	return nil
 }
 
@@ -478,7 +640,7 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 		}
 		if inClosure {
 			vt := v.ty.Deref()
-			if vt.Kind == LayView {
+			if vt.Kind == LayView || vt.HasView() {
 				return layTypedVal{}, bc.errAtExpr(*e, "cannot capture lazy 'View' %q ('%s') inside a per-thread closure; materialize to 'Buf' with '.toBuf' first, or fuse via '.zip'", e.Sym, vt.String())
 			}
 			if vt.Kind == LayContainer {
@@ -540,6 +702,7 @@ func (bc *layBodyChecker) resolveUnboundIdentExpr(e *Expr, ub string, expected *
 			if err != nil {
 				return layTypedVal{}, err
 			}
+			bc.lamConstSites[e] = ty
 			return layTypedVal{ty: ty}, nil
 		}
 		if !sym.cnst.checked {
@@ -569,12 +732,11 @@ func (bc *layBodyChecker) resolveUnboundIdentExpr(e *Expr, ub string, expected *
 		if err != nil {
 			return layTypedVal{}, err
 		}
+		bc.lamCallSites[e] = lamCallSpecRecord{md: sym.lamDef, retTy: ty}
 		return layTypedVal{ty: ty}, nil
 
 	case laySymLayDef:
 		if inClosure {
-			// A `.lay` scalar `def` can be called inside a closure ONLY if its return type & body are pure value math;
-			// check signature first:
 			if !sym.layDef.retType.IsValueType() {
 				return layTypedVal{}, bc.errAtExpr(*e, "per-thread closure cannot invoke .lay stage function %q", sym.layDef.decl.Name)
 			}
@@ -582,7 +744,7 @@ func (bc *layBodyChecker) resolveUnboundIdentExpr(e *Expr, ub string, expected *
 		if len(sym.layDef.clauses) > 0 {
 			return layTypedVal{}, bc.errAtExpr(*e, "function %q requires %d argument clause(s)", sym.layDef.decl.Name, len(sym.layDef.clauses))
 		}
-		return bc.checkAndRecordLayCall(e, sym.layDef, false, layTypedVal{}, nil, nil, expected)
+		return bc.checkAndRecordLayCall(e, sym.layDef, false, layTypedVal{}, nil, nil, expected, inClosure)
 
 	case laySymClass, laySymTypeAlias:
 		return layTypedVal{}, bc.errAtExpr(*e, "type %q cannot be used as a standalone value (construct with '%s(...)')", ub, ub)
@@ -829,10 +991,10 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 		if len(base.CallTypeArgs) > 0 {
 			return layTypedVal{}, bc.errAtExpr(base, "val constant %q does not take '[...]' type arguments", name)
 		}
-		var constE Expr
+		constPtr := new(Expr)
 		var constTy LayType
 		if sym.cnst.isLam {
-			constE = Expr{Kind: ExprIdent, Sym: sym.cnst.lamDecl.Name, IsConst: true, File: base.File, Line: base.Line, Col: base.Col}
+			*constPtr = Expr{Kind: ExprIdent, Sym: sym.cnst.lamDecl.Name, IsConst: true, File: base.File, Line: base.Line, Col: base.Col}
 			var err error
 			var expForConst *LayType
 			if len(clauses) == 0 {
@@ -842,16 +1004,25 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			if err != nil {
 				return layTypedVal{}, err
 			}
+			bc.lamConstSites[constPtr] = constTy
 		} else {
 			if !sym.cnst.checked {
 				if _, err := bc.chk.checkLayConst(sym.pkg, bc.chk.fileScopes[sym.cnst.layDecl.File], sym.cnst); err != nil {
 					return layTypedVal{}, err
 				}
 			}
-			constE = Expr{Kind: ExprIdent, Sym: bc.layConstSymbolName(sym.cnst), IsConst: true, File: base.File, Line: base.Line, Col: base.Col}
+			*constPtr = Expr{Kind: ExprIdent, Sym: bc.layConstSymbolName(sym.cnst), IsConst: true, File: base.File, Line: base.Line, Col: base.Col}
 			constTy = sym.cnst.valType
 		}
-		resE, resV, err := bc.applyIndexingChain(constE, layTypedVal{ty: constTy}, clauses, env, expected, inClosure)
+		if len(clauses) == 0 {
+			*fullExpr = *constPtr
+			if ct, ok := bc.lamConstSites[constPtr]; ok {
+				delete(bc.lamConstSites, constPtr)
+				bc.lamConstSites[fullExpr] = ct
+			}
+			return layTypedVal{ty: constTy}, nil
+		}
+		resE, resV, err := bc.applyIndexingChainWithPtr(constPtr, layTypedVal{ty: constTy}, clauses, env, expected, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -870,8 +1041,11 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 		if len(clauses) < needClauses {
 			return layTypedVal{}, bc.errAtExpr(base, "function %q expects %d argument clause(s), got %d", md.Selector, needClauses, len(clauses))
 		}
-		var allArgs []Expr
-		var argTypes []LayType
+		totalArgs := 0
+		for ci := 0; ci < needClauses; ci++ {
+			totalArgs += len(md.ParamClauses[ci])
+		}
+		allArgs := make([]Expr, 0, totalArgs)
 		totalNamed := 0
 		for ci := 0; ci < needClauses; ci++ {
 			cl := clauses[ci]
@@ -879,26 +1053,28 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			if err != nil {
 				return layTypedVal{}, bc.errAtExpr(base, "%s", err.Error())
 			}
-			for i := range reordered {
-				av, err := bc.checkExpr(&reordered[i], env, nil, inClosure)
-				if err != nil {
-					return layTypedVal{}, err
-				}
-				if !av.ty.IsValueType() {
-					return layTypedVal{}, bc.errAtExpr(reordered[i], "argument #%d to .lam function %q must be a per-thread value type, got '%s'",
-						len(argTypes)+1, md.Selector, av.ty.String())
-				}
-				allArgs = append(allArgs, reordered[i])
-				argTypes = append(argTypes, av.ty)
-			}
+			allArgs = append(allArgs, reordered...)
 			totalNamed += cl.namedCount
+		}
+		argTypes := make([]LayType, len(allArgs))
+		for i := range allArgs {
+			av, err := bc.checkExpr(&allArgs[i], env, nil, inClosure)
+			if err != nil {
+				return layTypedVal{}, err
+			}
+			if !av.ty.IsValueType() {
+				return layTypedVal{}, bc.errAtExpr(allArgs[i], "argument #%d to .lam function %q must be a per-thread value type, got '%s'",
+					i+1, md.Selector, av.ty.String())
+			}
+			argTypes[i] = av.ty
 		}
 		var callExp *LayType
 		if len(clauses) == needClauses {
 			callExp = expected
 		}
 		r := Expr{Kind: ExprIdent, Sym: md.Module}
-		callE := Expr{
+		callPtr := new(Expr)
+		*callPtr = Expr{
 			Kind:          ExprSend,
 			Receiver:      &r,
 			Selector:      md.Selector,
@@ -910,11 +1086,18 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			Line:          base.Line,
 			Col:           base.Col,
 		}
-		retTy, err := bc.inferLamMethodAtSite(sym.pkg, md, false, LayType{}, argTypes, callExp, callE)
+		retTy, err := bc.inferLamMethodAtSite(sym.pkg, md, false, LayType{}, argTypes, callExp, *callPtr)
 		if err != nil {
 			return layTypedVal{}, err
 		}
-		resE, resV, err := bc.applyIndexingChain(callE, layTypedVal{ty: retTy}, clauses[needClauses:], env, expected, inClosure)
+		rec := lamCallSpecRecord{md: md, argTypes: argTypes, retTy: retTy}
+		if len(clauses) == needClauses {
+			*fullExpr = *callPtr
+			bc.lamCallSites[fullExpr] = rec
+			return layTypedVal{ty: retTy}, nil
+		}
+		bc.lamCallSites[callPtr] = rec
+		resE, resV, err := bc.applyIndexingChainWithPtr(callPtr, layTypedVal{ty: retTy}, clauses[needClauses:], env, expected, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -938,7 +1121,7 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			callExp = expected
 		}
 		callNode := base
-		callVal, err := bc.checkAndRecordLayCall(&callNode, sig, false, layTypedVal{}, clauses[:needClauses], env, callExp)
+		callVal, err := bc.checkAndRecordLayCall(&callNode, sig, false, layTypedVal{}, clauses[:needClauses], env, callExp, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -1050,11 +1233,6 @@ func (bc *layBodyChecker) checkClassCtorCall(
 		if err != nil {
 			return layTypedVal{}, bc.errAtExpr(base, "%w", err)
 		}
-	} else if expected != nil && len(clauses) == 1 {
-		ed := expected.Deref()
-		if (ed.Kind == LayStruct || ed.Kind == LayContainer) && ed.StructName == ci.name {
-			_ = matchPatternAgainstActual(bc.makePatternClassType(ci), ed, ci.typeParams, typeSubst, dimSubst)
-		}
 	}
 
 	for i := range reordered {
@@ -1069,6 +1247,13 @@ func (bc *layBodyChecker) checkClassCtorCall(
 		}
 		if err := matchPatternAgainstActual(fieldPatterns[i], av.ty, ci.typeParams, typeSubst, dimSubst); err != nil {
 			return layTypedVal{}, bc.errAtExpr(reordered[i], "in %s(%s = ...): %w", ci.name, fieldNames[i], err)
+		}
+	}
+
+	if expected != nil && len(clauses) == 1 {
+		ed := expected.Deref()
+		if (ed.Kind == LayStruct || ed.Kind == LayContainer) && ed.StructName == ci.name {
+			_ = matchPatternAgainstActual(bc.makePatternClassType(ci), ed, ci.typeParams, typeSubst, dimSubst)
 		}
 	}
 
@@ -1164,7 +1349,13 @@ func (bc *layBodyChecker) checkAndRecordLayCall(
 	clauses []pendingClause,
 	env *layVarEnv,
 	expected *LayType,
+	inClosure bool,
 ) (layTypedVal, error) {
+	if inClosure {
+		if !sig.retType.IsValueType() || (isInst && !recvVal.ty.IsValueType()) {
+			return layTypedVal{}, bc.errAtExpr(*callExpr, "per-thread closure cannot invoke .lay stage function %q (stratification violation)", sig.decl.Name)
+		}
+	}
 	typeSubst := map[string]LayType{}
 	dimSubst := map[string]LayDimArg{}
 
@@ -1194,37 +1385,56 @@ func (bc *layBodyChecker) checkAndRecordLayCall(
 				recvVal.ty.String(), sig.recvHead, sig.decl.Name, sig.recvType.String(), err)
 		}
 	}
-	if expected != nil {
-		_ = matchPatternAgainstActual(sig.retType, *expected, sig.typeParams, typeSubst, dimSubst)
-	}
 
-	var allArgs []Expr
+	allArgs := make([]Expr, 0, len(sig.params))
 	totalNamed := 0
-	paramIdx := 0
 	for ci, clauseNames := range sig.clauses {
 		cl := clauses[ci]
 		reordered, err := ReorderNamedArgs(clauseNames, cl.args, cl.argNames, sig.decl.Name)
 		if err != nil {
 			return layTypedVal{}, bc.errAtExpr(*callExpr, "%s", err.Error())
 		}
-		for i := range reordered {
-			formalPar := sig.params[paramIdx]
-			paramIdx++
-			var argExp *LayType
-			if patternFullyBound(formalPar.Type, typeSubst, dimSubst) {
-				st := substituteLayType(formalPar.Type, typeSubst, dimSubst)
-				argExp = &st
-			}
-			av, err := bc.checkExpr(&reordered[i], env, argExp, false)
-			if err != nil {
-				return layTypedVal{}, err
-			}
-			if err := matchPatternAgainstActual(formalPar.Type, av.ty, sig.typeParams, typeSubst, dimSubst); err != nil {
-				return layTypedVal{}, bc.errAtExpr(reordered[i], "in call to %q parameter %q: %w", sig.decl.Name, formalPar.Name, err)
-			}
-			allArgs = append(allArgs, reordered[i])
-		}
+		allArgs = append(allArgs, reordered...)
 		totalNamed += cl.namedCount
+	}
+	for paramIdx := range allArgs {
+		formalPar := sig.params[paramIdx]
+		var argExp *LayType
+		if patternFullyBound(formalPar.Type, typeSubst, dimSubst) {
+			st := substituteLayType(formalPar.Type, typeSubst, dimSubst)
+			argExp = &st
+		}
+		av, err := bc.checkExpr(&allArgs[paramIdx], env, argExp, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if inClosure && !av.ty.IsValueType() {
+			return layTypedVal{}, bc.errAtExpr(allArgs[paramIdx], "per-thread closure cannot pass non-value '%s' to .lay function %q (stratification violation)",
+				av.ty.String(), sig.decl.Name)
+		}
+		if err := matchPatternAgainstActual(formalPar.Type, av.ty, sig.typeParams, typeSubst, dimSubst); err != nil {
+			return layTypedVal{}, bc.errAtExpr(allArgs[paramIdx], "in call to %q parameter %q: %w", sig.decl.Name, formalPar.Name, err)
+		}
+	}
+
+	if expected != nil {
+		hasUnbound := false
+		for _, tp := range sig.typeParams {
+			if tp.Bound == ScalaBoundDim {
+				if _, ok := dimSubst[tp.Name]; !ok {
+					hasUnbound = true
+					break
+				}
+			} else {
+				if _, ok := typeSubst[tp.Name]; !ok {
+					hasUnbound = true
+					break
+				}
+			}
+		}
+		if hasUnbound {
+			_ = matchPatternAgainstActual(sig.retType, *expected, sig.typeParams, typeSubst, dimSubst)
+		}
 	}
 
 	for _, tp := range sig.typeParams {
@@ -1244,6 +1454,9 @@ func (bc *layBodyChecker) checkAndRecordLayCall(
 		if u, err := unifyLayTypes(retTy, *expected); err == nil {
 			retTy = u
 		}
+	}
+	if inClosure {
+		bc.closureLayCalls = append(bc.closureLayCalls, closureLayCallSite{site: *callExpr, callee: sig})
 	}
 
 	if isInst {
@@ -1486,14 +1699,28 @@ func (bc *layBodyChecker) checkMemberMethodOrField(
 	expected *LayType,
 	inClosure bool,
 ) (layTypedVal, error) {
+	return bc.checkMemberMethodOrFieldWithRecv(fullExpr, base, extra, nil, env, expected, inClosure)
+}
+
+func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
+	fullExpr *Expr,
+	base Expr,
+	extra []pendingClause,
+	precheckedRecv *layTypedVal,
+	env *layVarEnv,
+	expected *LayType,
+	inClosure bool,
+) (layTypedVal, error) {
 	isZeroProp := len(base.Keywords) == 0 && len(base.Args) == 0 && len(base.CallTypeArgs) == 0 && len(extra) == 0
-	// Wait: how do we distinguish zero-arg `z.re` (field or 0-clause `z.normSq`) vs 1-clause `z.foo()` (`len(base.Args) == 0`)?
-	// Look at `scala_lay_parser.go`: when `clauses` was empty (`z.re`), `buildMemberSend` built `ExprSend{Receiver: &r, Selector: mName}`!
-	// Wait: when `z.foo()` had 1 empty clause `[[]]`, `buildUserMethodCallChain` ALSO built `ExprSend{Receiver: &r, Selector: mName, Args: []}`!
-	// If `z` is a `LayStruct` or `LayContainer` and `mName` is a field name on `z`, `z.field` is a field read (followed by any `extra` indexing like `mesh.cells(i)`!).
-	recvVal, err := bc.checkExpr(base.Receiver, env, nil, inClosure)
-	if err != nil {
-		return layTypedVal{}, err
+	var recvVal layTypedVal
+	if precheckedRecv != nil {
+		recvVal = *precheckedRecv
+	} else {
+		var err error
+		recvVal, err = bc.checkExpr(base.Receiver, env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
 	}
 	rt := recvVal.ty.Deref()
 	mName := base.Selector
@@ -1546,7 +1773,7 @@ func (bc *layBodyChecker) checkMemberMethodOrField(
 			callExp = expected
 		}
 		callNode := base
-		callVal, err := bc.checkAndRecordLayCall(&callNode, sig, true, recvVal, allClauses[:len(sig.clauses)], env, callExp)
+		callVal, err := bc.checkAndRecordLayCall(&callNode, sig, true, recvVal, allClauses[:len(sig.clauses)], env, callExp, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -1589,8 +1816,11 @@ func (bc *layBodyChecker) checkMemberMethodOrField(
 			return layTypedVal{}, bc.errAtExpr(base, "method '%s.%s' expects %d argument clause(s), got %d",
 				rt.String(), mName, len(md.ParamClauses), len(allClauses))
 		}
-		var allArgs []Expr
-		var argTypes []LayType
+		totalArgs := 0
+		for ci := 0; ci < len(md.ParamClauses); ci++ {
+			totalArgs += len(md.ParamClauses[ci])
+		}
+		allArgs := make([]Expr, 0, totalArgs)
 		totalNamed := 0
 		for ci := 0; ci < len(md.ParamClauses); ci++ {
 			cl := allClauses[ci]
@@ -1598,25 +1828,27 @@ func (bc *layBodyChecker) checkMemberMethodOrField(
 			if err != nil {
 				return layTypedVal{}, bc.errAtExpr(base, "%s", err.Error())
 			}
-			for i := range reordered {
-				av, err := bc.checkExpr(&reordered[i], env, nil, inClosure)
-				if err != nil {
-					return layTypedVal{}, err
-				}
-				if !av.ty.IsValueType() {
-					return layTypedVal{}, bc.errAtExpr(reordered[i], "argument #%d to .lam method '%s.%s' must be a value type, got '%s'",
-						len(argTypes)+1, rt.String(), mName, av.ty.String())
-				}
-				allArgs = append(allArgs, reordered[i])
-				argTypes = append(argTypes, av.ty)
-			}
+			allArgs = append(allArgs, reordered...)
 			totalNamed += cl.namedCount
+		}
+		argTypes := make([]LayType, len(allArgs))
+		for i := range allArgs {
+			av, err := bc.checkExpr(&allArgs[i], env, nil, inClosure)
+			if err != nil {
+				return layTypedVal{}, err
+			}
+			if !av.ty.IsValueType() {
+				return layTypedVal{}, bc.errAtExpr(allArgs[i], "argument #%d to .lam method '%s.%s' must be a value type, got '%s'",
+					i+1, rt.String(), mName, av.ty.String())
+			}
+			argTypes[i] = av.ty
 		}
 		var callExp *LayType
 		if len(allClauses) == len(md.ParamClauses) {
 			callExp = expected
 		}
-		callE := Expr{
+		callPtr := new(Expr)
+		*callPtr = Expr{
 			Kind:          ExprSend,
 			Receiver:      base.Receiver,
 			Selector:      mName,
@@ -1628,11 +1860,18 @@ func (bc *layBodyChecker) checkMemberMethodOrField(
 			Col:           base.Col,
 		}
 		ownerPkg := bc.chk.findPkgByModName(md.Module)
-		retTy, err := bc.inferLamMethodAtSite(ownerPkg, md, true, rt, argTypes, callExp, callE)
+		retTy, err := bc.inferLamMethodAtSite(ownerPkg, md, true, rt, argTypes, callExp, *callPtr)
 		if err != nil {
 			return layTypedVal{}, err
 		}
-		resE, resV, err := bc.applyIndexingChain(callE, layTypedVal{ty: retTy}, allClauses[len(md.ParamClauses):], env, expected, inClosure)
+		rec := lamCallSpecRecord{md: md, hasSelf: true, selfTy: rt, argTypes: argTypes, retTy: retTy}
+		if len(allClauses) == len(md.ParamClauses) {
+			*fullExpr = *callPtr
+			bc.lamCallSites[fullExpr] = rec
+			return layTypedVal{ty: retTy}, nil
+		}
+		bc.lamCallSites[callPtr] = rec
+		resE, resV, err := bc.applyIndexingChainWithPtr(callPtr, layTypedVal{ty: retTy}, allClauses[len(md.ParamClauses):], env, expected, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -1686,8 +1925,11 @@ func (bc *layBodyChecker) checkPrimSend(
 	expected *LayType,
 	inClosure bool,
 ) (layTypedVal, error) {
-	if inClosure && op.IsLayOnly() && op != OpRows && op != OpCols {
-		return layTypedVal{}, bc.errAtExpr(*e, "per-thread closure cannot invoke .lay stage primitive %q (stratification violation)", op.Format(DialectScala))
+	if op.IsLayOnly() && op != OpRows && op != OpCols {
+		if inClosure {
+			return layTypedVal{}, bc.errAtExpr(*e, "per-thread closure cannot invoke .lay stage primitive %q (stratification violation)", op.Format(DialectScala))
+		}
+		bc.sawStageOp = true
 	}
 
 	switch op {
@@ -1984,6 +2226,7 @@ func (bc *layBodyChecker) checkPrimSend(
 			return layTypedVal{ty: LayType{Kind: LayArr, Elem: &tup, ArrLen: rt.ArrLen}}, nil
 		}
 		if (rt.Kind == LayView || rt.Kind == LayBuf) && (at.Kind == LayView || at.Kind == LayBuf) && !inClosure {
+			bc.sawStageOp = true
 			if !rt.Dim.Equal(at.Dim) {
 				return layTypedVal{}, bc.errAtExpr(*e, "'.zip' dimension mismatch ('%s' vs '%s')", rt.String(), at.String())
 			}
@@ -2056,6 +2299,10 @@ func (bc *layBodyChecker) checkPrimSend(
 			return layTypedVal{ty: LayType{Kind: LayArr, Elem: &outEl, ArrLen: rt.ArrLen}}, nil
 
 		case LayView:
+			if inClosure {
+				return layTypedVal{}, bc.errAtExpr(*e, "per-thread closure cannot invoke '.map' on lazy 'View' ('%s')", rt.String())
+			}
+			bc.sawStageOp = true
 			outEl, err := bc.checkLambdaExpr(&e.Args[0], []LayType{rt.Elem.Deref()}, env, expOutElem, true)
 			if err != nil {
 				return layTypedVal{}, err
@@ -2069,6 +2316,7 @@ func (bc *layBodyChecker) checkPrimSend(
 			if inClosure {
 				return layTypedVal{}, bc.errAtExpr(*e, "captured 'Buf' inside a per-thread closure only supports '.size' and random gather 'buf(i)', not '.map'")
 			}
+			bc.sawStageOp = true
 			outEl, err := bc.checkLambdaExpr(&e.Args[0], []LayType{rt.Elem.Deref()}, env, expOutElem, true)
 			if err != nil {
 				return layTypedVal{}, err
@@ -2522,6 +2770,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		if err != nil {
 			return layTypedVal{}, bc.errAtExpr(*e, "%s", err.Error())
 		}
+		bc.castResultTypes[e] = outTy
 		return layTypedVal{ty: outTy}, nil
 
 	case OpSin, OpCos, OpExp, OpSqrt:
@@ -2534,7 +2783,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		mName := strings.TrimPrefix(op.Format(DialectScala), ".")
 		if rt.Kind == LayStruct || rt.Kind == LayContainer {
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: mName, File: e.File, Line: e.Line, Col: e.Col}
-			return bc.checkMemberMethodOrField(e, base, nil, env, expected, inClosure)
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &rv, env, expected, inClosure)
 		}
 		if !rt.IsFloatScalar() {
 			return layTypedVal{}, bc.errAtExpr(*e, "'%s' expects a float scalar (F32, F64, or T: Float), got '%s'", op.Format(DialectScala), rt.String())
@@ -2549,7 +2798,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		rt := rv.ty.Deref()
 		if rt.Kind == LayStruct || rt.Kind == LayContainer {
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: "unary_-", File: e.File, Line: e.Line, Col: e.Col}
-			return bc.checkMemberMethodOrField(e, base, nil, env, expected, inClosure)
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &rv, env, expected, inClosure)
 		}
 		if rt.Kind == LayI32 || rt.IsFloatScalar() {
 			return layTypedVal{ty: rt}, nil
@@ -2595,7 +2844,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		if lt.Kind == LayStruct || lt.Kind == LayContainer {
 			opSym := op.Format(DialectScala)
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: opSym, IsBinary: true, Args: e.Args, File: e.File, Line: e.Line, Col: e.Col}
-			return bc.checkMemberMethodOrField(e, base, nil, env, expected, inClosure)
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &lv, env, expected, inClosure)
 		}
 		var rhsExp *LayType
 		if lt.IsFloatScalar() {
@@ -2633,7 +2882,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		if lt.Kind == LayStruct || lt.Kind == LayContainer {
 			opSym := op.Format(DialectScala)
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: opSym, IsBinary: true, Args: e.Args, File: e.File, Line: e.Line, Col: e.Col}
-			return bc.checkMemberMethodOrField(e, base, nil, env, expected, inClosure)
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &lv, env, expected, inClosure)
 		}
 		var rhsExp *LayType
 		if lt.IsFloatScalar() {
@@ -2660,11 +2909,11 @@ func (bc *layBodyChecker) checkPrimSend(
 			// Check custom `def ==` / `def !=` first; otherwise structural leafwise equality (§3.3 line 182)!
 			if _, hasLay := bc.chk.layInstMethods[lt.StructName+">>"+opSym]; hasLay {
 				base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: opSym, IsBinary: true, Args: e.Args, File: e.File, Line: e.Line, Col: e.Col}
-				return bc.checkMemberMethodOrField(e, base, nil, env, expected, inClosure)
+				return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &lv, env, expected, inClosure)
 			}
 			if _, hasLam := bc.chk.lamInstMethods[lt.StructName+">>"+opSym]; hasLam {
 				base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: opSym, IsBinary: true, Args: e.Args, File: e.File, Line: e.Line, Col: e.Col}
-				return bc.checkMemberMethodOrField(e, base, nil, env, expected, inClosure)
+				return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &lv, env, expected, inClosure)
 			}
 		}
 		rv, err := bc.checkExpr(&e.Args[0], env, &lt, inClosure)

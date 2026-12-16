@@ -452,8 +452,9 @@ type ShapeDecl struct {
 	Name         string
 	Module       string
 	IsLay        bool
-	Untyped      bool // true for Scala `.lam` `case class`es without a companion `.lay` layout refinement
-	DimParams    []string
+	Untyped          bool // true for Scala `.lam` `case class`es without a companion `.lay` layout refinement
+	ScalaValueStruct bool // true for Scala `.lay` concrete-layout value `case class`es (supporting recursive `.toF64`/`.toF32` in registers per §5.1)
+	DimParams        []string
 	Slots        []SlotDecl
 	ImportedFrom string
 	StartByte    int
@@ -468,9 +469,10 @@ func (s ShapeDecl) Clone() ShapeDecl {
 	return ShapeDecl{
 		Name:         s.Name,
 		Module:       s.Module,
-		IsLay:        s.IsLay,
-		Untyped:      s.Untyped,
-		DimParams:    append([]string(nil), s.DimParams...),
+		IsLay:            s.IsLay,
+		Untyped:          s.Untyped,
+		ScalaValueStruct: s.ScalaValueStruct,
+		DimParams:        append([]string(nil), s.DimParams...),
 		Slots:        slots,
 		ImportedFrom: s.ImportedFrom,
 		StartByte:    s.StartByte,

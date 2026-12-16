@@ -2420,16 +2420,26 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 			res.View.ColsDim = colsView.Dim
 			return res, nil
 		}
-		return LayVal{}, fmt.Errorf(".lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", label)
+		return LayVal{}, fmt.Errorf("%s.lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
 
 	case ast.OpLuSolve, ast.OpPcg, ast.OpBicgstab, ast.OpConverge, ast.OpEvolve:
-		return LayVal{}, fmt.Errorf(".lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", label)
+		return LayVal{}, fmt.Errorf("%s.lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
 
 	case ast.OpScatterAdd:
-		return LayVal{}, fmt.Errorf(".lay irregular scatter primitive %q lands in Phase 3 (see docs/roadmap.md §8)", label)
+		return LayVal{}, fmt.Errorf("%s.lay irregular scatter primitive %q lands in Phase 3 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
 	}
 
 	return LayVal{}, fmt.Errorf("Buffer (%s) does not understand %q", recv.TypeString(), label)
+}
+
+func formatLayExprPos(e ast.Expr) string {
+	if e.Line > 0 {
+		if e.File != "" {
+			return fmt.Sprintf("%s:%d:%d: ", e.File, e.Line, e.Col)
+		}
+		return fmt.Sprintf("line %d:%d: ", e.Line, e.Col)
+	}
+	return ""
 }
 
 func layHostCapParam(hostVar string) string {
@@ -2564,6 +2574,25 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 		}, nil
 	}
 
+	var resolveOuterCapturedPath func(expr ast.Expr, localBound map[string]bool) (LayVal, string, bool)
+	resolveOuterCapturedPath = func(expr ast.Expr, localBound map[string]bool) (LayVal, string, bool) {
+		if expr.Kind == ast.ExprIdent && !expr.IsConst && !localBound[expr.Sym] {
+			ov, ok := q.BlockEnv.vars[expr.Sym]
+			return ov, expr.Sym, ok
+		}
+		if expr.Kind == ast.ExprSend && expr.Receiver != nil && len(expr.Args) == 0 {
+			eOp := expr.EffectiveOp()
+			if eOp == ast.OpTupleProj {
+				if parentVal, label, ok := resolveOuterCapturedPath(*expr.Receiver, localBound); ok && parentVal.Kind == LayValPair {
+					if sub, err := l.projectLayTuple(parentVal, expr.TupleIdx); err == nil {
+						return sub, fmt.Sprintf("%s._%d", label, expr.TupleIdx), true
+					}
+				}
+			}
+		}
+		return LayVal{}, "", false
+	}
+
 	rewriteExpr = func(e ast.Expr, localBound map[string]bool) (ast.Expr, error) {
 		switch e.Kind {
 		case ast.ExprSelf:
@@ -2617,12 +2646,19 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 
 		case ast.ExprSend:
 			eOp := e.EffectiveOp()
+			if ovSelf, labelSelf, okSelf := resolveOuterCapturedPath(e, localBound); okSelf && !l.isBufferVal(ovSelf) {
+				mapped, err := bindOuterVal(labelSelf, ovSelf)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return astIdent(mapped), nil
+			}
 			// Handle read-only `mat.rows`, `mat.cols`, and 2D gather `mat(i, j)` on captured outer `Buf2D`s!
-			if e.SendKind == ast.SendValue && e.Receiver != nil && e.Receiver.Kind == ast.ExprIdent && !localBound[e.Receiver.Sym] && !e.Receiver.IsConst {
-				if ov, ok := q.BlockEnv.vars[e.Receiver.Sym]; ok && ov.Kind == LayValBuf && ov.View != nil && ov.View.Is2D {
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				if ov, recvLabel, ok := resolveOuterCapturedPath(*e.Receiver, localBound); ok && ov.Kind == LayValBuf && ov.View != nil && ov.View.Is2D {
 					if eOp == ast.OpRows && len(e.Args) == 0 {
 						rhv := l.emitLayDimHostVal(ov.View.RowsDim)
-						mapped, err := bindOuterVal(e.Receiver.Sym+".rows", rhv)
+						mapped, err := bindOuterVal(recvLabel+".rows", rhv)
 						if err != nil {
 							return ast.Expr{}, err
 						}
@@ -2630,7 +2666,7 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 					}
 					if eOp == ast.OpCols && len(e.Args) == 0 {
 						chv := l.emitLayDimHostVal(ov.View.ColsDim)
-						mapped, err := bindOuterVal(e.Receiver.Sym+".cols", chv)
+						mapped, err := bindOuterVal(recvLabel+".cols", chv)
 						if err != nil {
 							return ast.Expr{}, err
 						}
@@ -2645,15 +2681,15 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 						if err != nil {
 							return ast.Expr{}, err
 						}
-						bufVar, err := bindOuterVal(e.Receiver.Sym, ov)
+						bufVar, err := bindOuterVal(recvLabel, ov)
 						if err != nil {
 							return ast.Expr{}, err
 						}
-						rowsVar, err := bindOuterVal(e.Receiver.Sym+".rows", l.emitLayDimHostVal(ov.View.RowsDim))
+						rowsVar, err := bindOuterVal(recvLabel+".rows", l.emitLayDimHostVal(ov.View.RowsDim))
 						if err != nil {
 							return ast.Expr{}, err
 						}
-						colsVar, err := bindOuterVal(e.Receiver.Sym+".cols", l.emitLayDimHostVal(ov.View.ColsDim))
+						colsVar, err := bindOuterVal(recvLabel+".cols", l.emitLayDimHostVal(ov.View.ColsDim))
 						if err != nil {
 							return ast.Expr{}, err
 						}
@@ -2688,20 +2724,25 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 			}
 			out := e.Clone()
 			if out.SendKind == ast.SendValue && out.Receiver != nil {
-				// Reject `.lay` stage dispatches on captured outer `.lay` buffers!
-				if out.Receiver.Kind == ast.ExprIdent && !localBound[out.Receiver.Sym] && !out.Receiver.IsConst {
-					if ov, ok := q.BlockEnv.vars[out.Receiver.Sym]; ok && l.isBufferVal(ov) {
-						if eOp != ast.OpAt && eOp != ast.OpSize {
-							return ast.Expr{}, fmt.Errorf("captured .lay Buffer %q inside a per-thread block only supports read-only %q and %q (got %q)",
-								out.Receiver.Sym, ast.OpAt.Format(l.dialect()), ast.OpSize.Format(l.dialect()), ast.FormatSendLabel(l.dialect(), out))
-						}
+				// Reject `.lay` stage dispatches on captured outer `.lay` buffers, and support `t._1(i)` / `mesh.cells(i)`!
+				if ov, recvLabel, ok := resolveOuterCapturedPath(*out.Receiver, localBound); ok && l.isBufferVal(ov) {
+					if eOp != ast.OpAt && eOp != ast.OpSize {
+						return ast.Expr{}, fmt.Errorf("captured .lay Buffer %q inside a per-thread block only supports read-only %q and %q (got %q)",
+							recvLabel, ast.OpAt.Format(l.dialect()), ast.OpSize.Format(l.dialect()), ast.FormatSendLabel(l.dialect(), out))
 					}
+					mapped, err := bindOuterVal(recvLabel, ov)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					rr := astIdent(mapped)
+					out.Receiver = &rr
+				} else {
+					rr, err := rewriteExpr(*out.Receiver, localBound)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					out.Receiver = &rr
 				}
-				rr, err := rewriteExpr(*out.Receiver, localBound)
-				if err != nil {
-					return ast.Expr{}, err
-				}
-				out.Receiver = &rr
 			}
 			for i := range out.Args {
 				ra, err := rewriteExpr(out.Args[i], localBound)

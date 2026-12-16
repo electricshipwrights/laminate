@@ -690,21 +690,61 @@ func ConstructNominalShape(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl, 
 	if !hasPoly {
 		slotNames := make([]string, len(sd.Slots))
 		slotShapes := make([]Shape, len(sd.Slots))
+		expectedShapes := make([]Shape, len(sd.Slots))
+		directMatch := true
 		for i, sl := range sd.Slots {
 			anon := 0
 			expected, err := resolveTypeExprRec(shapeMap, sl.Type, nil, dimValues, KindFloat, &anon, true)
 			if err != nil {
 				return Shape{}, err
 			}
+			expectedShapes[i] = expected
 			u, ok := UnifyShapes(argShapes[i], expected)
 			if !ok {
-				return Shape{}, fmt.Errorf("shape %s slot %q expects %s, got %s",
-					sd.Name, sl.Name, expected.String(), argShapes[i].String())
+				if sd.ScalaValueStruct && !sd.IsLay && len(sd.DimParams) == 0 {
+					directMatch = false
+				} else {
+					return Shape{}, fmt.Errorf("shape %s slot %q expects %s, got %s",
+						sd.Name, sl.Name, expected.String(), argShapes[i].String())
+				}
+			} else {
+				slotShapes[i] = u
 			}
 			slotNames[i] = sl.Name
-			slotShapes[i] = u
 		}
-		return NominalShapeWithPrec(sd.Name, "", typeArgs, slotNames, slotShapes), nil
+		if directMatch {
+			return NominalShapeWithPrec(sd.Name, "", typeArgs, slotNames, slotShapes), nil
+		}
+		for _, toF64 := range []bool{true, false} {
+			okCast := true
+			castSlots := make([]Shape, len(sd.Slots))
+			for i := range sd.Slots {
+				castExp, err := CastShapeFloatPrecDialect(ast.DialectScala, shapeMap, expectedShapes[i], toF64, false)
+				if err != nil {
+					okCast = false
+					break
+				}
+				u, ok := UnifyShapes(argShapes[i], castExp)
+				if !ok {
+					okCast = false
+					break
+				}
+				castSlots[i] = u
+			}
+			if okCast {
+				pt := ""
+				if toF64 {
+					pt = "f64"
+				}
+				return NominalShapeWithPrec(sd.Name, pt, typeArgs, slotNames, castSlots), nil
+			}
+		}
+		for i, sl := range sd.Slots {
+			if _, ok := UnifyShapes(argShapes[i], expectedShapes[i]); !ok {
+				return Shape{}, fmt.Errorf("shape %s slot %q expects %s, got %s",
+					sd.Name, sl.Name, expectedShapes[i].String(), argShapes[i].String())
+			}
+		}
 	}
 
 	// `sd` has polymorphic `Float` leaves: try matching against `KindFloatLit` (all poly), `KindFloat` (f32), and `KindFloat64` (f64)!
@@ -798,8 +838,39 @@ func CastShapeFloatPrecDialect(dialect ast.SyntaxDialect, shapeMap map[string]as
 		return out, nil
 	case KindShape:
 		if sd, ok := shapeMap[s.ShapeName]; ok && !sd.Untyped {
-			if len(sd.DimParams) > 0 {
+			if len(sd.DimParams) > 0 || sd.IsLay {
 				return Shape{}, fmt.Errorf("cannot apply precision cast %q to parameterized container shape %s", precName, s.ShapeName)
+			}
+			if dialect == ast.DialectScala && sd.ScalaValueStruct {
+				slots := make([]Shape, len(s.SlotShapes))
+				for i, sl := range s.SlotShapes {
+					cs, err := CastShapeFloatPrecDialect(dialect, shapeMap, sl, toF64, false)
+					if err != nil {
+						return Shape{}, err
+					}
+					slots[i] = cs
+				}
+				targetName := s.ShapeName
+				targetPrec := shapePrec
+				if idx := strings.Index(s.ShapeName, "_lay_"); idx >= 0 {
+					prefix := s.ShapeName[:idx+5]
+					toks := strings.Split(s.ShapeName[idx+5:], "_")
+					for i := range toks {
+						if toF64 && toks[i] == "F32" {
+							toks[i] = "F64"
+						} else if !toF64 && toks[i] == "F64" {
+							toks[i] = "F32"
+						}
+					}
+					candName := prefix + strings.Join(toks, "_")
+					if _, hasCand := shapeMap[candName]; hasCand {
+						targetName = candName
+						if candName != s.ShapeName {
+							targetPrec = ""
+						}
+					}
+				}
+				return NominalShapeWithPrec(targetName, targetPrec, s.TypeArgs, s.SlotNames, slots), nil
 			}
 			if !ShapeDeclHasPolyFloat(shapeMap, sd) {
 				// If the shape has no float leaves at all (pure i32/bool/ZeroCot), return unchanged; if it has fixed concrete f32/f64 slots that differ, reject!

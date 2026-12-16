@@ -2630,6 +2630,13 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 					}
 					elems[i] = ce
 				}
+				if isDeeplyKnown(cur) {
+					return peVal{
+						shape:          sh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, nil
+				}
 				origCur := cur
 				fmCur, _ := firstFaultInVal(origCur)
 				return peVal{

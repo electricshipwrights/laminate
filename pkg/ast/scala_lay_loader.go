@@ -428,7 +428,6 @@ func loadScalaLayRoot(
 		var parsedLams []*rawScalaLamFile
 		var parsedLays []*rawScalaLayFile
 		effectivePkgName := pkgPath
-		gotPkg := false
 		for _, fp := range lamPaths {
 			data, rErr := os.ReadFile(fp)
 			if rErr != nil {
@@ -439,10 +438,6 @@ func loadScalaLayRoot(
 			if pErr != nil {
 				visiting[pkgKey] = false
 				return nil, pErr
-			}
-			if !gotPkg && lf.HasPackage {
-				effectivePkgName = lf.Package
-				gotPkg = true
 			}
 			parsedLams = append(parsedLams, lf)
 		}
@@ -456,10 +451,6 @@ func loadScalaLayRoot(
 			if pErr != nil {
 				visiting[pkgKey] = false
 				return nil, pErr
-			}
-			if !gotPkg && yf.HasPackage {
-				effectivePkgName = yf.Package
-				gotPkg = true
 			}
 			parsedLays = append(parsedLays, yf)
 		}
@@ -569,19 +560,27 @@ func resolveLamHalvesStrictly(allPkgs []*scalaLayPkg, resolvedImpTarget map[stri
 		lamImpTarget[k] = lamProj[v]
 	}
 
-	// Disambiguate colliding `.lam` `val` constant names across distinct packages internally (`pkg_Const`).
-	constOwners := map[string][]*scalaLoadedPkg{}
-	for _, lp := range lamList {
-		for origName := range lp.consts {
-			constOwners[origName] = append(constOwners[origName], lp)
+	// Disambiguate colliding `.lam` / `.lay` `val` constant names across distinct packages internally (`pkg_Const`).
+	constOwnerCount := map[string]int{}
+	for _, fullLP := range allPkgs {
+		seenInPkg := map[string]bool{}
+		for origName := range fullLP.lamConsts {
+			seenInPkg[origName] = true
+		}
+		for origName := range fullLP.layConsts {
+			seenInPkg[origName] = true
+		}
+		for origName := range seenInPkg {
+			constOwnerCount[origName]++
 		}
 	}
-	for origName, owners := range constOwners {
-		if len(owners) > 1 {
-			for _, lp := range owners {
-				if !lp.isRoot {
-					lp.consts[origName].Name = lp.modName + "_" + origName
-				}
+	for _, lp := range lamList {
+		if lp.isRoot {
+			continue
+		}
+		for origName, cd := range lp.consts {
+			if constOwnerCount[origName] > 1 {
+				cd.Name = lp.modName + "_" + origName
 			}
 		}
 	}

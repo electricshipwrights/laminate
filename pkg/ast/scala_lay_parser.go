@@ -742,7 +742,7 @@ func (p *scalaLayParser) parseCaseClassDecl(allowEmptyGrad bool) (scalaLayClassD
 		return scalaLayClassDecl{}, err
 	}
 	for _, f := range fields {
-		if IsScalaBuiltinMethodOnReceiver(nameTok.Text, f.Name) {
+		if IsScalaBuiltinMethodOnReceiver(nameTok.Text, f.Name) || IsReservedScalaSlotName(f.Name) {
 			return scalaLayClassDecl{}, fmt.Errorf("%s:%d:%d: case class field name %q is reserved", p.label, f.Line, f.Col, f.Name)
 		}
 	}
@@ -1515,7 +1515,7 @@ func (p *scalaLayParser) bindPatternIntoBody(body *Body, pat scalaPat, rhs Expr,
 			nested = append(nested, nestedWork{pat: el, tempVar: tmp})
 		}
 	}
-	body.Assigns = append(body.Assigns, AssignStmt{TuplePat: names, Value: rhs, LayTypeAnn: typeAnn})
+	body.Assigns = append(body.Assigns, AssignStmt{TuplePat: names, StrictTupleArity: true, Value: rhs, LayTypeAnn: typeAnn})
 	for _, nw := range nested {
 		p.bindPatternIntoBody(body, nw.pat, Expr{Kind: ExprIdent, Sym: nw.tempVar, File: p.label, Line: nw.pat.Line, Col: nw.pat.Col}, nil, scope, used)
 	}
@@ -1795,9 +1795,10 @@ func (p *scalaLayParser) untupleLambdaForUnaryCombinator(lam Expr) Expr {
 		}
 	}
 	destructure := AssignStmt{
-		TuplePat:   append([]string(nil), lam.BlockPars...),
-		Value:      Expr{Kind: ExprIdent, Sym: tupPar, File: lam.File, Line: lam.Line, Col: lam.Col},
-		LayTypeAnn: tupAnn,
+		TuplePat:         append([]string(nil), lam.BlockPars...),
+		StrictTupleArity: true,
+		Value:            Expr{Kind: ExprIdent, Sym: tupPar, File: lam.File, Line: lam.Line, Col: lam.Col},
+		LayTypeAnn:       tupAnn,
 	}
 	newAssigns := make([]AssignStmt, 0, 1+len(lam.BlockBody.Assigns))
 	newAssigns = append(newAssigns, destructure)

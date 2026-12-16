@@ -783,6 +783,37 @@ func evalLayDimConcreteMode(d LayDim, dimMap map[string]int, hostEnv map[string]
 	return prod, nil
 }
 
+func attachOwnNonFiniteFaults(v Value) Value {
+	switch v.Kind {
+	case KindFloat, KindFloat64, KindFloatLit:
+		if math.IsNaN(v.AsF64()) || math.IsInf(v.AsF64(), 0) {
+			v.Fault |= FaultNonFinite
+		}
+		return v
+	case KindPair:
+		l := attachOwnNonFiniteFaults(*v.Left)
+		r := attachOwnNonFiniteFaults(*v.Right)
+		v.Left = &l
+		v.Right = &r
+		return v
+	case KindShape:
+		flds := make([]Value, len(v.Fields))
+		for i, f := range v.Fields {
+			flds[i] = attachOwnNonFiniteFaults(f)
+		}
+		v.Fields = flds
+		return v
+	case KindArray:
+		els := make([]Value, len(v.Elems))
+		for i, e := range v.Elems {
+			els[i] = attachOwnNonFiniteFaults(e)
+		}
+		v.Elems = els
+		return v
+	}
+	return v
+}
+
 // EvalLayKernel evaluates a lowered `.lay` `LayKernelPlan` on the 64-bit VM, returning the result Value or `RuntimeFaultError`.
 func EvalLayKernel(plan *LayKernelPlan, inVals []Value) (Value, error) {
 	v, _, err := EvalLayKernelWithStats(plan, inVals)
@@ -992,8 +1023,8 @@ func EvalLayKernelWithStatsAndDims(plan *LayKernelPlan, explicitDims map[string]
 			}
 			stats.RawOps += mapVM.DynamicOpCost()
 			mv = coerceRuntimeValueToShape(mv, v.ElemShape)
-			fm := bf | collectValueFaultBits(mv) | checkValueNonFiniteFault(mv)
-			return attachFaultToValue(mv, fm), fm, nil
+			mv = attachOwnNonFiniteFaults(attachFaultToValue(mv, bf))
+			return mv, bf, nil
 
 		case LayViewGrid2DRow:
 			colsN, err := evalLayDimConcreteMode(v.ColsDim, dimMap, hostEnv, allowZero)
