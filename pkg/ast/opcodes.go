@@ -639,6 +639,25 @@ func IsScalaOverloadableOperator(sel string) bool {
 	return false
 }
 
+// IsLayOnlyStageMethodName reports whether `name` is one of `.lay`'s buffer/view stage methods.
+func IsLayOnlyStageMethodName(name string) bool {
+	switch name {
+	case "rows", "cols", "view", "toBuf", "unzipToBuf", "tabulate2d", "fold", "sum", "reduce2d", "scatterAdd", "shift3d":
+		return true
+	}
+	return false
+}
+
+// IsReservedScalaSlotName reports whether a `case class` field name would collide with a built-in
+// unary/reserved member primitive (`sin`, `cos`, `exp`, `sqrt`, `size`, `toF32`, `toF64`, `solves`, `copy`).
+func IsReservedScalaSlotName(name string) bool {
+	switch name {
+	case "sin", "cos", "exp", "sqrt", "size", "toF32", "toF64", "solves", "copy":
+		return true
+	}
+	return false
+}
+
 // IsScalaBuiltinMethodOnReceiver reports whether defining `(recv, sel)` in Scala `.lam`/`.lay`
 // would shadow a non-overloadable built-in primitive (§4.3).
 func IsScalaBuiltinMethodOnReceiver(recv, sel string) bool {

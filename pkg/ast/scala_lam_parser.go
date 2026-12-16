@@ -85,7 +85,7 @@ type scalaLamParser struct {
 }
 
 func parseRawScalaLamFile(src string, label string) (*rawScalaLamFile, error) {
-	toks, err := tokenizeScala(src, label)
+	toks, err := tokenizeScalaWithMode(src, label, false)
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +188,7 @@ func (p *scalaLamParser) freshSSAName(base string, used map[string]bool) string 
 	if clean == "" {
 		clean = "_tmp"
 	}
-	if !used[base] && base != "" && !strings.Contains(base, "__") && !isReservedScalaIdent(base) {
+	if !used[base] && base != "" && !strings.Contains(base, "__") && !isReservedScalaLamIdent(base) {
 		used[base] = true
 		return base
 	}
@@ -210,7 +210,16 @@ func isReservedScalaIdent(name string) bool {
 	case "_", "self", "this", "true", "false", "select", "Arr", "Solver", "Halo":
 		return true
 	}
-	_, isKw := scalaKeywordKind(name)
+	_, isKw := scalaKeywordKindForMode(name, true)
+	return isKw
+}
+
+func isReservedScalaLamIdent(name string) bool {
+	switch name {
+	case "_", "self", "this", "true", "false", "select", "Arr", "Solver", "Halo":
+		return true
+	}
+	_, isKw := scalaKeywordKindForMode(name, false)
 	return isKw
 }
 
@@ -287,6 +296,16 @@ func (p *scalaLamParser) parseFile() (*rawScalaLamFile, error) {
 			}
 			rf.Methods = append(rf.Methods, md)
 		default:
+			if tok.Kind == sTokIdent {
+				switch tok.Text {
+				case "kernel":
+					return nil, p.errAt(tok, "'kernel def' entrypoints are only allowed in typed .lay files, not untyped .lam files")
+				case "type", "opaque":
+					return nil, p.errAt(tok, "'type' / 'opaque type' declarations are only allowed in typed .lay files, not untyped .lam files")
+				case "grad":
+					return nil, p.errAt(tok, "'grad' override blocks are only allowed in typed .lay files, not untyped .lam files")
+				}
+			}
 			if err := p.checkTargetedTokenDiag(tok); err != nil {
 				return nil, err
 			}
@@ -493,7 +512,7 @@ func (p *scalaLamParser) parseCaseClassDecl() (ShapeDecl, []MethodDecl, error) {
 		if !isASCIILower(fTok.Text[0]) {
 			return ShapeDecl{}, nil, p.errAt(fTok, "case class field %q must use lowerCamelCase", fTok.Text)
 		}
-		if isReservedScalaIdent(fTok.Text) || IsScalaBuiltinMethodOnReceiver(nameTok.Text, fTok.Text) {
+		if isReservedScalaLamIdent(fTok.Text) || IsReservedScalaSlotName(fTok.Text) || IsScalaBuiltinMethodOnReceiver(nameTok.Text, fTok.Text) {
 			return ShapeDecl{}, nil, p.errAt(fTok, "case class field name %q is reserved", fTok.Text)
 		}
 		if p.cur().Kind == sTokColon {
@@ -675,7 +694,7 @@ func (p *scalaLamParser) parseExtensionDecl() ([]MethodDecl, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !isASCIILower(recvVarTok.Text[0]) || isReservedScalaIdent(recvVarTok.Text) {
+	if !isASCIILower(recvVarTok.Text[0]) || isReservedScalaLamIdent(recvVarTok.Text) {
 		return nil, p.errAt(recvVarTok, "extension receiver parameter %q must be a lowerCamelCase variable name", recvVarTok.Text)
 	}
 	if p.cur().Kind != sTokColon {
@@ -813,7 +832,7 @@ func (p *scalaLamParser) parseDefName() (string, scalaToken, error) {
 		if !isASCIILower(tok.Text[0]) {
 			return "", tok, p.errAt(tok, "function/method name %q must use lowerCamelCase", tok.Text)
 		}
-		if isReservedScalaIdent(tok.Text) {
+		if isReservedScalaLamIdent(tok.Text) {
 			return "", tok, p.errAt(tok, "function/method name %q is reserved", tok.Text)
 		}
 		p.next()
@@ -856,7 +875,7 @@ func (p *scalaLamParser) parseDefDecl(isInstance bool, receiver string) (MethodD
 			if err != nil {
 				return MethodDecl{}, err
 			}
-			if !isASCIILower(pTok.Text[0]) || isReservedScalaIdent(pTok.Text) {
+			if !isASCIILower(pTok.Text[0]) || isReservedScalaLamIdent(pTok.Text) {
 				return MethodDecl{}, p.errAt(pTok, "parameter name %q must be a non-reserved lowerCamelCase identifier", pTok.Text)
 			}
 			if p.cur().Kind == sTokColon {
@@ -1057,7 +1076,7 @@ func (p *scalaLamParser) parsePattern() (scalaPat, error) {
 		p.next()
 		return scalaPat{IsWild: true, Line: tok.Line, Col: tok.Col}, nil
 	case sTokIdent:
-		if !isASCIILower(tok.Text[0]) || isReservedScalaIdent(tok.Text) {
+		if !isASCIILower(tok.Text[0]) || isReservedScalaLamIdent(tok.Text) {
 			return scalaPat{}, p.errAt(tok, "bound variable %q must use lowerCamelCase", tok.Text)
 		}
 		p.next()
@@ -1160,7 +1179,7 @@ func (p *scalaLamParser) bindPatternIntoBody(body *Body, pat scalaPat, rhs Expr,
 			nested = append(nested, nestedWork{pat: el, tempVar: tmp})
 		}
 	}
-	body.Assigns = append(body.Assigns, AssignStmt{TuplePat: names, Value: rhs})
+	body.Assigns = append(body.Assigns, AssignStmt{TuplePat: names, StrictTupleArity: true, Value: rhs})
 	for _, nw := range nested {
 		p.bindPatternIntoBody(body, nw.pat, Expr{Kind: ExprIdent, Sym: nw.tempVar}, scope, used)
 	}
@@ -1403,8 +1422,9 @@ func (p *scalaLamParser) untupleLambdaForUnaryCombinator(lam Expr) Expr {
 	newTemps = append(newTemps, lam.BlockPars...)
 	newTemps = append(newTemps, lam.BlockBody.Temps...)
 	destructure := AssignStmt{
-		TuplePat: append([]string(nil), lam.BlockPars...),
-		Value:    Expr{Kind: ExprIdent, Sym: tupPar},
+		TuplePat:         append([]string(nil), lam.BlockPars...),
+		StrictTupleArity: true,
+		Value:            Expr{Kind: ExprIdent, Sym: tupPar},
 	}
 	newAssigns := make([]AssignStmt, 0, 1+len(lam.BlockBody.Assigns))
 	newAssigns = append(newAssigns, destructure)
@@ -1938,12 +1958,6 @@ func (p *scalaLamParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 		if ub == "Halo" {
 			return Expr{}, p.errAt(tok, "'Halo.%s' is a .lay stencil halo mode and cannot be used inside an untyped .lam file", mName)
 		}
-	}
-
-	// Reject `.lay`-only stage methods called inside `.lam`
-	switch mName {
-	case "rows", "cols", "view", "toBuf", "unzipToBuf", "tabulate2d", "fold", "sum", "reduce2d", "scatterAdd", "shift3d":
-		return Expr{}, p.errAt(tok, "'.%s' is a .lay buffer/view stage operation and cannot be used inside an untyped .lam file", mName)
 	}
 
 	// Zero-clause property / method access `recv.mName`

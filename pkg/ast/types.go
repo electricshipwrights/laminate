@@ -576,16 +576,18 @@ func (k KernelDecl) Clone() KernelDecl {
 
 // AssignStmt represents `(LowerIdent | TuplePat) := Expr`.
 type AssignStmt struct {
-	Var      string   // single variable binding
-	TuplePat []string // tuple destructuring `{ a. b. ... } :=` (len >= 2)
-	Value    Expr
+	Var              string   // single variable binding
+	TuplePat         []string // tuple destructuring `{ a. b. ... } :=` or `val (a, b, ...) =` (len >= 2)
+	StrictTupleArity bool     // true for user-written Scala tuple patterns requiring exact TupleArity match
+	Value            Expr
 }
 
 func (a AssignStmt) Clone() AssignStmt {
 	return AssignStmt{
-		Var:      a.Var,
-		TuplePat: append([]string(nil), a.TuplePat...),
-		Value:    a.Value.Clone(),
+		Var:              a.Var,
+		TuplePat:         append([]string(nil), a.TuplePat...),
+		StrictTupleArity: a.StrictTupleArity,
+		Value:            a.Value.Clone(),
 	}
 }
 

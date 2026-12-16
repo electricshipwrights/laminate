@@ -372,8 +372,7 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 		}
 		visiting[pkgKey] = true
 		var parsedFiles []*rawScalaLamFile
-		effectivePkgName := pkgPath
-		for idx, fp := range filePaths {
+		for _, fp := range filePaths {
 			data, rErr := os.ReadFile(fp)
 			if rErr != nil {
 				visiting[pkgKey] = false
@@ -383,9 +382,6 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 			if pErr != nil {
 				visiting[pkgKey] = false
 				return nil, pErr
-			}
-			if idx == 0 && rf.HasPackage {
-				effectivePkgName = rf.Package
 			}
 			parsedFiles = append(parsedFiles, rf)
 		}
@@ -398,7 +394,7 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 				}
 			}
 		}
-		lp, bErr := buildPkgStruct(effectivePkgName, parsedFiles, false)
+		lp, bErr := buildPkgStruct(pkgPath, parsedFiles, false)
 		if bErr != nil {
 			visiting[pkgKey] = false
 			return nil, bErr
@@ -527,10 +523,20 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 		}
 	}
 
-	// Index all instance/extension methods by selector for curried-clause & named-argument resolution.
+	// Index all instance/extension methods by selector and all case class slot names across loaded packages.
 	instBySelector := map[string][]MethodDecl{}
 	for _, md := range allInstMethods {
 		instBySelector[md.Selector] = append(instBySelector[md.Selector], md)
+	}
+	allSlotNames := map[string]bool{}
+	for _, lp := range allPkgs {
+		for _, rf := range lp.files {
+			for _, sh := range rf.Shapes {
+				for _, sl := range sh.Slots {
+					allSlotNames[sl.Name] = true
+				}
+			}
+		}
 	}
 
 	// Resolve imports, static calls, curried calls, and named arguments inside every file of every loaded package.
@@ -540,6 +546,7 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 			if err != nil {
 				return nil, err
 			}
+			scope.allSlotNames = allSlotNames
 			// Verify all `extension (x: Tag)` receivers in `rf` name either a built-in `.lam` tag or an in-scope `case class`.
 			for i := range rf.Methods {
 				md := &rf.Methods[i]
@@ -641,12 +648,13 @@ type scalaBoundSym struct {
 }
 
 type scalaFileScope struct {
-	label       string
-	ownPkg      *scalaLoadedPkg
-	pkgAliases  map[string]*scalaLoadedPkg
-	explicitSym map[string]scalaBoundSym
-	wildcardSym map[string]scalaBoundSym
-	ambigWild   map[string][]string // name -> conflicting package names
+	label        string
+	ownPkg       *scalaLoadedPkg
+	pkgAliases   map[string]*scalaLoadedPkg
+	explicitSym  map[string]scalaBoundSym
+	wildcardSym  map[string]scalaBoundSym
+	ambigWild    map[string][]string // name -> conflicting package names
+	allSlotNames map[string]bool
 }
 
 func buildScalaFileScope(ownPkg *scalaLoadedPkg, rf *rawScalaLamFile, resolvedImpTarget map[string]*scalaLoadedPkg) (*scalaFileScope, error) {
@@ -1099,6 +1107,9 @@ func (sc *scalaFileScope) resolveExpr(e *Expr, instBySel map[string][]MethodDecl
 		}
 		if base.SendKind == SendValue && base.Op == OpNone && base.Selector != "" {
 			cands := instBySel[base.Selector]
+			if len(cands) == 0 && !(len(base.Args) == 0 && len(extra) == 0 && sc.allSlotNames[base.Selector]) && IsLayOnlyStageMethodName(base.Selector) {
+				return fmt.Errorf("'.%s' is a .lay buffer/view stage operation and cannot be used inside an untyped .lam file", base.Selector)
+			}
 			// Merge curried clauses if all candidate instance methods for `base.Selector` expect >1 parameter clauses.
 			if len(cands) > 0 && len(extra) > 0 {
 				wantClauses := len(cands[0].ParamClauses)

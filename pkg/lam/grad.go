@@ -937,6 +937,11 @@ func (l *anfLowerer) lowerBody(fn *anfFunc, body ast.Body, env map[string]anfEnv
 			if val.shape.Kind == KindShape {
 				return anfEnvVal{}, fmt.Errorf("%s", formatNominalDestructureDiag(corpusDialect(l.corpus), val.shape.String()))
 			}
+			if asgn.StrictTupleArity {
+				if err := checkStrictTuplePatArity(asgn.TuplePat, val.shape); err != nil {
+					return anfEnvVal{}, err
+				}
+			}
 			cur := val
 			for i := 0; i < len(asgn.TuplePat)-1; i++ {
 				if cur.shape.Kind != KindPair {
@@ -1442,8 +1447,7 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		}
 	}
 
-	return anfEnvVal{}, fmt.Errorf("grad: receiver %s (%s) does not understand %q",
-		recvType, recv.shape.String(), ast.FormatSendLabel(dialect, e))
+	return anfEnvVal{}, formatUnknownMemberDiag("grad", dialect, l.corpus != nil && l.corpus.IsLay, recvType, recv.shape.String(), e)
 }
 
 func (l *anfLowerer) lowerTupleProj(fn *anfFunc, recv anfEnvVal, idx int) (anfEnvVal, error) {

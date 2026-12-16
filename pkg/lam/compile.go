@@ -2629,6 +2629,11 @@ func (c *compiler) evalBody(body ast.Body, env *symEnv) (SymVal, error) {
 			if val.Kind == KindShape {
 				return SymVal{}, fmt.Errorf("%s", formatNominalDestructureDiag(corpusDialect(c.corpus), val.Shape.ShapeName))
 			}
+			if asgn.StrictTupleArity {
+				if err := checkStrictTuplePatArity(asgn.TuplePat, val.Shape); err != nil {
+					return SymVal{}, err
+				}
+			}
 			cur := val
 			for i := 0; i < len(asgn.TuplePat)-1; i++ {
 				if cur.Kind != KindPair {
@@ -3190,8 +3195,7 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 		}
 	}
 
-	return SymVal{}, fmt.Errorf("compile: receiver %s (%s) does not understand %q",
-		recvType, recv.Shape.String(), ast.FormatSendLabel(dialect, e))
+	return SymVal{}, formatUnknownMemberDiag("compile", dialect, c.corpus != nil && c.corpus.IsLay, recvType, recv.Shape.String(), e)
 }
 
 func (c *compiler) projectTupleSym(recv SymVal, idx int) (SymVal, error) {

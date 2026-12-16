@@ -93,6 +93,10 @@ func (t scalaToken) posStr(label string) string {
 }
 
 func scalaKeywordKind(s string) (scalaTokKind, bool) {
+	return scalaKeywordKindForMode(s, true)
+}
+
+func scalaKeywordKindForMode(s string, isLay bool) (scalaTokKind, bool) {
 	switch s {
 	case "_":
 		return sTokUnderscore, true
@@ -123,13 +127,21 @@ func scalaKeywordKind(s string) (scalaTokKind, bool) {
 	case "false":
 		return sTokFalse, true
 	case "kernel":
-		return sTokKernel, true
+		if isLay {
+			return sTokKernel, true
+		}
 	case "type":
-		return sTokType, true
+		if isLay {
+			return sTokType, true
+		}
 	case "grad":
-		return sTokGrad, true
+		if isLay {
+			return sTokGrad, true
+		}
 	case "opaque":
-		return sTokOpaque, true
+		if isLay {
+			return sTokOpaque, true
+		}
 	case "var":
 		return sTokVar, true
 	case "while":
@@ -173,6 +185,10 @@ func isScalaTupleProjIdent(s string) (int, bool, bool) {
 
 // tokenizeScala lexes braced Scala-lite `.lam` / typed `.lay` source and applies §3.2 newline elision.
 func tokenizeScala(src string, label string) ([]scalaToken, error) {
+	return tokenizeScalaWithMode(src, label, true)
+}
+
+func tokenizeScalaWithMode(src string, label string, isLay bool) ([]scalaToken, error) {
 	var raw []scalaToken
 	i := 0
 	n := len(src)
@@ -295,7 +311,7 @@ func tokenizeScala(src string, label string) ([]scalaToken, error) {
 				return nil, errAt(tLn, tCl, "identifier %q cannot contain double underscore '__' (reserved for C99/Metal ABI mangling)", text)
 			}
 			kind := sTokIdent
-			if kw, isKw := scalaKeywordKind(text); isKw {
+			if kw, isKw := scalaKeywordKindForMode(text, isLay); isKw {
 				kind = kw
 			}
 			raw = append(raw, scalaToken{

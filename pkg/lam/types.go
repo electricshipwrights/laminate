@@ -92,6 +92,31 @@ func formatNominalDestructureDiag(dialect ast.SyntaxDialect, shapeName string) s
 		shapeName, ast.OpAsTuple.Format(dialect))
 }
 
+func checkStrictTuplePatArity(pat []string, valSh Shape) error {
+	if valSh.Kind != KindPair {
+		return fmt.Errorf("tuple pattern 'val (%s) =' expected tuple, got %s",
+			strings.Join(pat, ", "), valSh.String())
+	}
+	arity := EffectiveTupleArity(valSh)
+	if arity != len(pat) {
+		return fmt.Errorf("tuple pattern 'val (%s) =' has arity %d, cannot destructure %d-tuple %s",
+			strings.Join(pat, ", "), len(pat), arity, valSh.String())
+	}
+	return nil
+}
+
+func formatUnknownMemberDiag(prefix string, dialect ast.SyntaxDialect, isLay bool, recvType, recvShapeStr string, e ast.Expr) error {
+	label := ast.FormatSendLabel(dialect, e)
+	base := fmt.Sprintf("receiver %s (%s) does not understand %q", recvType, recvShapeStr, label)
+	if prefix != "" {
+		base = prefix + ": " + base
+	}
+	if dialect == ast.DialectScala && !isLay && e.Selector != "" && ast.IsLayOnlyStageMethodName(e.Selector) {
+		return fmt.Errorf("%s ('.%s' is a .lay buffer/view stage operation and cannot be used inside an untyped .lam file)", base, e.Selector)
+	}
+	return fmt.Errorf("%s", base)
+}
+
 func corpusDialect(c *ast.Corpus) ast.SyntaxDialect {
 	if c != nil {
 		return c.Dialect
@@ -154,6 +179,9 @@ func (s Shape) Equal(o Shape) bool {
 	case KindFloat, KindFloat64, KindFloatLit, KindInt, KindBool, KindZeroCot:
 		return true
 	case KindPair:
+		if s.TupleArity > 0 && o.TupleArity > 0 && s.TupleArity != o.TupleArity {
+			return false
+		}
 		return s.Left.Equal(*o.Left) && s.Right.Equal(*o.Right)
 	case KindShape:
 		if s.ShapeName != o.ShapeName || len(s.SlotShapes) != len(o.SlotShapes) {
@@ -223,6 +251,9 @@ func UnifyShapes(a, b Shape) (Shape, bool) {
 	case KindFloat, KindFloat64, KindInt, KindBool, KindZeroCot:
 		return a, true
 	case KindPair:
+		if a.TupleArity > 0 && b.TupleArity > 0 && a.TupleArity != b.TupleArity {
+			return Shape{}, false
+		}
 		l, okL := UnifyShapes(*a.Left, *b.Left)
 		r, okR := UnifyShapes(*a.Right, *b.Right)
 		if !okL || !okR {
@@ -988,14 +1019,73 @@ func ValidateSolvesShape(dialect ast.SyntaxDialect, xShape, tolShape Shape, conc
 	return targetKind, leaves, specialize(xShape), nil
 }
 
+func formatSolvesShapeLabel(sh Shape) string {
+	if shapeHasFloatLit(sh) {
+		return sh.String() + " (polymorphic literal)"
+	}
+	return sh.String()
+}
+
+// UnifySolvesResidualShape unifies a potentially polymorphic `unifiedX` with the residual closure's
+// output `resShape` and enforces uniform float precision across all leaves of the unified shape.
+func UnifySolvesResidualShape(dialect ast.SyntaxDialect, unifiedX, resShape Shape) (Shape, Kind, error) {
+	opName := ast.OpSolves.Format(dialect)
+	u, ok := UnifyShapes(unifiedX, resShape)
+	if !ok {
+		return Shape{}, 0, fmt.Errorf("%s: residual closure must return the same shape and precision as x (%s), got %s",
+			opName, formatSolvesShapeLabel(unifiedX), formatSolvesShapeLabel(resShape))
+	}
+	hasF32, hasF64, hasPoly := false, false, false
+	var scan func(sh Shape)
+	scan = func(sh Shape) {
+		switch sh.Kind {
+		case KindFloat:
+			hasF32 = true
+		case KindFloat64:
+			hasF64 = true
+		case KindFloatLit:
+			hasPoly = true
+		case KindPair:
+			scan(*sh.Left)
+			scan(*sh.Right)
+		case KindShape:
+			for _, sl := range sh.SlotShapes {
+				scan(sl)
+			}
+		case KindArray:
+			if sh.Elem != nil {
+				scan(*sh.Elem)
+			}
+		}
+	}
+	scan(u)
+	if hasF32 && hasF64 {
+		return Shape{}, 0, fmt.Errorf("%s: residual closure returned mixed float precisions (%s) for x (%s)",
+			opName, u.String(), formatSolvesShapeLabel(unifiedX))
+	}
+	fk := KindFloat
+	switch {
+	case hasF64:
+		fk = KindFloat64
+	case hasF32:
+		fk = KindFloat
+	case hasPoly:
+		fk = KindFloatLit
+	}
+	return u, fk, nil
+}
+
 // CheckSolvesResidualShape verifies that the residual closure output `resShape` matches `unifiedX`
 // (allowing `FloatLit` leaves in `resShape` to unify to `unifiedX`'s precision).
 func CheckSolvesResidualShape(dialect ast.SyntaxDialect, unifiedX, resShape Shape) error {
 	opName := ast.OpSolves.Format(dialect)
-	u, ok := UnifyShapes(unifiedX, resShape)
-	if !ok || !u.Equal(unifiedX) {
+	u, _, err := UnifySolvesResidualShape(dialect, unifiedX, resShape)
+	if err != nil {
+		return err
+	}
+	if !u.Equal(unifiedX) {
 		return fmt.Errorf("%s: residual closure must return the same shape and precision as x (%s), got %s",
-			opName, unifiedX.String(), resShape.String())
+			opName, formatSolvesShapeLabel(unifiedX), formatSolvesShapeLabel(resShape))
 	}
 	return nil
 }

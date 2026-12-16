@@ -745,6 +745,11 @@ func AnalyzeLayAssociativeFold(
 			if a.Var != "" {
 				scope.vars[a.Var] = v
 			} else {
+				if a.StrictTupleArity {
+					if err := checkStrictTuplePatArity(a.TuplePat, v.shape); err != nil {
+						return layAssocVal{}, err
+					}
+				}
 				cur := v
 				for i := 0; i < len(a.TuplePat); i++ {
 					if i < len(a.TuplePat)-1 {

@@ -911,6 +911,11 @@ func (vm *VM) EvalBody(body ast.Body, env *vmEnv) (Value, error) {
 			if val.Kind == KindShape {
 				return Value{}, fmt.Errorf("%s", formatNominalDestructureDiag(corpusDialect(vm.Corpus), val.Shape.ShapeName))
 			}
+			if asgn.StrictTupleArity {
+				if err := checkStrictTuplePatArity(asgn.TuplePat, val.Shape); err != nil {
+					return Value{}, err
+				}
+			}
 			cur := val
 			for i := 0; i < len(asgn.TuplePat)-1; i++ {
 				if cur.Kind != KindPair {
@@ -1177,8 +1182,7 @@ func (vm *VM) evalSend(e ast.Expr, env *vmEnv) (Value, error) {
 		}
 	}
 
-	return Value{}, fmt.Errorf("receiver %s (%s) does not understand %q",
-		recvType, recv.Shape.String(), ast.FormatSendLabel(dialect, e))
+	return Value{}, formatUnknownMemberDiag("", dialect, vm.Corpus != nil && vm.Corpus.IsLay, recvType, recv.Shape.String(), e)
 }
 
 func projectTupleValue(recv Value, idx int) (Value, error) {
@@ -1940,7 +1944,7 @@ func (vm *VM) evalSolves(dialect ast.SyntaxDialect, xVal, tolVal, closureVal Val
 	if closureVal.QuotHasSelf && closureVal.QuotSelf != nil {
 		capShapes = append(capShapes, closureVal.QuotSelf.Shape)
 	}
-	fk, numLeaves, unifiedX, err := ValidateSolvesShape(dialect, xVal.Shape, tolVal.Shape, true, capShapes...)
+	fk, numLeaves, unifiedX, err := ValidateSolvesShape(dialect, xVal.Shape, tolVal.Shape, false, capShapes...)
 	if err != nil {
 		return Value{}, err
 	}
@@ -1956,8 +1960,25 @@ func (vm *VM) evalSolves(dialect ast.SyntaxDialect, xVal, tolVal, closureVal Val
 	if err != nil {
 		return Value{}, err
 	}
-	if err := CheckSolvesResidualShape(dialect, unifiedX, resVal.Shape); err != nil {
-		return Value{}, err
+	if shapeHasFloatLit(unifiedX) {
+		u, uFK, uErr := UnifySolvesResidualShape(dialect, unifiedX, resVal.Shape)
+		if uErr != nil {
+			return Value{}, uErr
+		}
+		unifiedX = u
+		fk = uFK
+		xCoerced, err = CoerceValueToShape(xVal, unifiedX)
+		if err != nil {
+			return Value{}, err
+		}
+		tolCoerced, err = CoerceValueToShape(tolVal, ScalarShape(fk))
+		if err != nil {
+			return Value{}, err
+		}
+	} else {
+		if err := CheckSolvesResidualShape(dialect, unifiedX, resVal.Shape); err != nil {
+			return Value{}, err
+		}
 	}
 	resCoerced, err := CoerceValueToShape(resVal, unifiedX)
 	if err != nil {
@@ -1974,16 +1995,16 @@ func (vm *VM) evalSolves(dialect ast.SyntaxDialect, xVal, tolVal, closureVal Val
 	fm := collectAllValueFaults(xCoerced) | tolCoerced.Fault | collectAllValueFaults(resCoerced)
 	tolF := tolCoerced.AsF64()
 	if math.IsNaN(tolF) || math.IsInf(tolF, 0) {
-		fm |= FaultNonFinite | FaultNoConverge
+		fm |= FaultNonFinite
 	}
 	var rLeaves []float64
 	collectPureFloatLeaves(resCoerced, &rLeaves)
-	converged := !math.IsNaN(tolF) && tolF >= 0.0
+	converged := tolF >= 0.0
 	for _, ri := range rLeaves {
 		if math.IsNaN(ri) || math.IsInf(ri, 0) {
-			fm |= FaultNonFinite | FaultNoConverge
-			converged = false
-		} else if !(math.Abs(ri) <= tolF) {
+			fm |= FaultNonFinite
+		}
+		if !(math.Abs(ri) <= tolF) {
 			converged = false
 		}
 	}
