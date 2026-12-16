@@ -1249,6 +1249,17 @@ func ShapeToTypeExprWithMap(shapeMap map[string]ast.ShapeDecl, s Shape) ast.Type
 			elems[s.TupleArity-1] = ShapeToTypeExprWithMap(shapeMap, *cur)
 			return ast.TypeExpr{Kind: ast.TypeTuple, Tuple: elems}
 		}
+		if shapeMap != nil {
+			// Preserve nested 2-tuples built by `PairShape` (`astTuple2` / `packExprTupleRight` in AD tapes)
+			// so strict Scala tuple arity (`(a, (b, c))` vs `(a, b, c)`) matches the runtime `Tape` constructor 1-for-1.
+			return ast.TypeExpr{
+				Kind: ast.TypeTuple,
+				Tuple: []ast.TypeExpr{
+					ShapeToTypeExprWithMap(shapeMap, *s.Left),
+					ShapeToTypeExprWithMap(shapeMap, *s.Right),
+				},
+			}
+		}
 		// Flatten right-nested raw PairShape spine `{ a. { b. c } }` -> `{ a. b. c }` for clean formatting.
 		var elems []ast.TypeExpr
 		cur := &s

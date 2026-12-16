@@ -84,7 +84,9 @@ def clippedPolyArea(poly, angle, h) = {
   clippedAreaOf(rotPoly, h)
 }
 
-// 12-step Pegasus bracketed secant root-finder certified via `x.solves(1e-5)`
+// 12-step Pegasus bracketed secant root-finder certified via `x.solves(resTol)`
+// (with `resTol` scaled to `totalArea` so F32 area rounding never false-faults on large
+// polygons and unreachable targets still fault on sub-millimeter polygons)
 // for O(1)-register Implicit-Function-Theorem reverse-mode AD (0 solver steps taped).
 def clipLevelRootOf(poly, angle, targetArea) = {
   val cs = angle.cis
@@ -94,13 +96,15 @@ def clipLevelRootOf(poly, angle, targetArea) = {
     val (lo, hi) = bounds
     (lo.min(p.im), hi.max(p.im))
   }
+  val totalArea = clippedAreaOf(rotPoly, yMax)
   val fa0 = clippedAreaOf(rotPoly, yMin) - targetArea
-  val fb0 = clippedAreaOf(rotPoly, yMax) - targetArea
+  val fb0 = totalArea - targetArea
   val initBracket = PegasusBracket(yMin, fa0, yMax, fb0, 12)
   val finalBracket = (0 until 12).foldLeft(initBracket) { (br, _) =>
     val xNew = br.nextCandidate
     val fNew = clippedAreaOf(rotPoly, xNew) - targetArea
     br.updateAt(xNew, fNew)
   }
-  finalBracket.b.solves(1e-5) { h => clippedAreaOf(rotPoly, h) - targetArea }
+  val resTol = totalArea * 1e-4
+  finalBracket.b.solves(resTol) { h => clippedAreaOf(rotPoly, h) - targetArea }
 }
