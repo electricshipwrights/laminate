@@ -200,9 +200,9 @@ func emitFoldStateStructAndCombiner(fp *LayFoldPlan, target Target, prefix strin
 		}
 		if r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin {
 			fmt.Fprintf(&sb, "    %s idx%d;\n", i32Ty, k)
-			if k != r.KeyLeaf {
-				fmt.Fprintf(&sb, "    %s flt%d;\n", u32Ty, k)
-			}
+		}
+		if r.CarriesCandidateFault(k) {
+			fmt.Fprintf(&sb, "    %s flt%d;\n", u32Ty, k)
 		}
 	}
 	for k, r := range fp.Rules {
@@ -242,13 +242,27 @@ func emitFoldStateStructAndCombiner(fp *LayFoldPlan, target Target, prefix strin
 				fmt.Fprintf(&sb, "        out.v%d = a.v%d + b.v%d; out.ok%d = 1u;\n    }\n", k, k, k, k)
 			}
 		case LayFoldBoolAnd:
-			fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; } else {\n",
-				k, k, k, k, k, k, k, k, k, k)
-			fmt.Fprintf(&sb, "        out.v%d = (a.v%d != 0 && b.v%d != 0) ? 1u : 0u; out.ok%d = 1u;\n    }\n", k, k, k, k)
+			if r.CarriesCandidateFault(k) {
+				fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; out.flt%d = b.flt%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; out.flt%d = a.flt%d; } else if (a.v%d == 0) {\n",
+					k, k, k, k, k, k, k, k, k, k, k, k, k, k, k)
+				fmt.Fprintf(&sb, "        out.v%d = 0u; out.ok%d = 1u; out.flt%d = a.flt%d;\n    } else {\n", k, k, k, k)
+				fmt.Fprintf(&sb, "        out.v%d = (b.v%d != 0) ? 1u : 0u; out.ok%d = 1u; out.flt%d = a.flt%d | b.flt%d;\n    }\n", k, k, k, k, k, k)
+			} else {
+				fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; } else {\n",
+					k, k, k, k, k, k, k, k, k, k)
+				fmt.Fprintf(&sb, "        out.v%d = (a.v%d != 0 && b.v%d != 0) ? 1u : 0u; out.ok%d = 1u;\n    }\n", k, k, k, k)
+			}
 		case LayFoldBoolOr:
-			fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; } else {\n",
-				k, k, k, k, k, k, k, k, k, k)
-			fmt.Fprintf(&sb, "        out.v%d = (a.v%d != 0 || b.v%d != 0) ? 1u : 0u; out.ok%d = 1u;\n    }\n", k, k, k, k)
+			if r.CarriesCandidateFault(k) {
+				fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; out.flt%d = b.flt%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; out.flt%d = a.flt%d; } else if (a.v%d != 0) {\n",
+					k, k, k, k, k, k, k, k, k, k, k, k, k, k, k)
+				fmt.Fprintf(&sb, "        out.v%d = 1u; out.ok%d = 1u; out.flt%d = a.flt%d;\n    } else {\n", k, k, k, k)
+				fmt.Fprintf(&sb, "        out.v%d = (b.v%d != 0) ? 1u : 0u; out.ok%d = 1u; out.flt%d = a.flt%d | b.flt%d;\n    }\n", k, k, k, k, k, k)
+			} else {
+				fmt.Fprintf(&sb, "    if (!a.ok%d) { out.v%d = b.v%d; out.ok%d = b.ok%d; } else if (!b.ok%d) { out.v%d = a.v%d; out.ok%d = a.ok%d; } else {\n",
+					k, k, k, k, k, k, k, k, k, k)
+				fmt.Fprintf(&sb, "        out.v%d = (a.v%d != 0 || b.v%d != 0) ? 1u : 0u; out.ok%d = 1u;\n    }\n", k, k, k, k)
+			}
 		case LayFoldSelectMax, LayFoldSelectMin:
 			key := r.KeyLeaf
 			keyKind := fp.LeafKinds[key]
@@ -388,6 +402,7 @@ func emitLayInjectHelperC(
 			Kind:  KindArray,
 			Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
 			Arr: &SymArray{
+				Len:       bc.Dim.Concrete,
 				LenExpr:   bLen,
 				ElemShape: elSh,
 				ElemAt: func(cc *compiler, idx string) (SymVal, error) {
@@ -406,10 +421,11 @@ func emitLayInjectHelperC(
 	}
 	slots := unpackSymTupleSlots(mapRes, len(fp.MapSlotShapes))
 	var elemFaults []string
+	elemFaults = append(elemFaults, comp.viewFaults...)
 	if elSym.FaultExpr != "" {
 		elemFaults = append(elemFaults, elSym.FaultExpr)
 	}
-	if mapRes.FaultExpr != "" {
+	if len(fp.MapSlotShapes) > 1 && mapRes.FaultExpr != "" {
 		elemFaults = append(elemFaults, mapRes.FaultExpr)
 	}
 	comp.emit("%s _el;", stateTy)
@@ -456,8 +472,7 @@ func emitLayInjectHelperC(
 		} else {
 			comp.emit("_el.ok%d = 1u;", k)
 		}
-		isSelPayload := (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf
-		if isSelPayload {
+		if r.CarriesCandidateFault(k) {
 			if lfExpr != "" {
 				comp.emit("_el.flt%d = %s;", k, lfExpr)
 			}
@@ -522,7 +537,7 @@ func emitLayInjectHelperC(
 	var endFaults []string
 	endFaults = append(endFaults, "_tf", st.InitHostVar+"_flt")
 	for k, r := range fp.Rules {
-		if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf && r.LeafKind != KindZeroCot {
+		if r.CarriesCandidateFault(k) {
 			endFaults = append(endFaults, fmt.Sprintf("_final_st.flt%d", k))
 		}
 	}
@@ -555,16 +570,25 @@ func emitLayInjectHelperC(
 	fmt.Fprintf(&sb, "    const uint32_t _stride = (uint32_t)_ng * %du;\n", tgSize)
 	fmt.Fprintf(&sb, "    %s _p2_acc[%d];\n    uint8_t _p2_act[%d];\n", stateTy, maxGroups, maxGroups)
 	sb.WriteString("    memset(_p2_acc, 0, sizeof(_p2_acc));\n    memset(_p2_act, 0, sizeof(_p2_act));\n")
+	if fp.HasShortCircuitBool() {
+		sb.WriteString("    const uint32_t _chunk = ((uint32_t)_n + _stride - 1u) / _stride;\n")
+	}
 	sb.WriteString("    uint32_t _tf = 0u;\n")
 	sb.WriteString("    for (int _g = 0; _g < _ng; _g++) {\n")
 	fmt.Fprintf(&sb, "        %s _tg_acc[%d];\n        uint8_t _tg_act[%d];\n", stateTy, tgSize, tgSize)
 	sb.WriteString("        memset(_tg_act, 0, sizeof(_tg_act));\n")
 	fmt.Fprintf(&sb, "        for (int _tid = 0; _tid < %d; _tid++) {\n", tgSize)
 	fmt.Fprintf(&sb, "            int _gIdx = _g * %d + _tid;\n", tgSize)
-	sb.WriteString("            if (_gIdx >= _n) continue;\n")
 	sb.WriteString("            uint8_t _has = 0u;\n")
 	fmt.Fprintf(&sb, "            %s _cur;\n            memset(&_cur, 0, sizeof(_cur));\n", stateTy)
-	sb.WriteString("            for (uint32_t _ui = (uint32_t)_gIdx; _ui < (uint32_t)_n; _ui += _stride) {\n                const int _i = (int)_ui;\n")
+	if fp.HasShortCircuitBool() {
+		sb.WriteString("            uint32_t _uStart = (uint32_t)_gIdx * _chunk;\n            if (_uStart >= (uint32_t)_n) continue;\n")
+		sb.WriteString("            uint32_t _uEnd = _uStart + _chunk; if (_uEnd > (uint32_t)_n) _uEnd = (uint32_t)_n;\n")
+		sb.WriteString("            for (uint32_t _ui = _uStart; _ui < _uEnd; _ui++) {\n                const int _i = (int)_ui;\n")
+	} else {
+		sb.WriteString("            if (_gIdx >= _n) continue;\n")
+		sb.WriteString("            for (uint32_t _ui = (uint32_t)_gIdx; _ui < (uint32_t)_n; _ui += _stride) {\n                const int _i = (int)_ui;\n")
+	}
 	for _, ln := range comp.lines {
 		sb.WriteString("                " + strings.TrimLeft(ln, " ") + "\n")
 	}
@@ -572,18 +596,34 @@ func emitLayInjectHelperC(
 	sb.WriteString("            }\n")
 	sb.WriteString("            _tg_acc[_tid] = _cur;\n            _tg_act[_tid] = _has;\n")
 	sb.WriteString("        }\n")
-	fmt.Fprintf(&sb, "        for (int _half = %d; _half >= 1; _half >>= 1) {\n", tgSize/2)
-	sb.WriteString("            for (int _tid = 0; _tid < _half; _tid++) {\n")
-	fmt.Fprintf(&sb, "                if (_tg_act[_tid] && _tg_act[_tid + _half]) { _tg_acc[_tid] = %s(_tg_acc[_tid], _tg_acc[_tid + _half]); }\n", combineFn)
-	sb.WriteString("                else if (!_tg_act[_tid] && _tg_act[_tid + _half]) { _tg_acc[_tid] = _tg_acc[_tid + _half]; _tg_act[_tid] = 1u; }\n")
-	sb.WriteString("            }\n        }\n")
+	if fp.HasShortCircuitBool() {
+		fmt.Fprintf(&sb, "        for (int _step = 1; _step < %d; _step <<= 1) {\n", tgSize)
+		fmt.Fprintf(&sb, "            for (int _tid = 0; _tid + _step < %d; _tid += (_step << 1)) {\n", tgSize)
+		fmt.Fprintf(&sb, "                if (_tg_act[_tid] && _tg_act[_tid + _step]) { _tg_acc[_tid] = %s(_tg_acc[_tid], _tg_acc[_tid + _step]); }\n", combineFn)
+		sb.WriteString("                else if (!_tg_act[_tid] && _tg_act[_tid + _step]) { _tg_acc[_tid] = _tg_acc[_tid + _step]; _tg_act[_tid] = 1u; }\n")
+		sb.WriteString("            }\n        }\n")
+	} else {
+		fmt.Fprintf(&sb, "        for (int _half = %d; _half >= 1; _half >>= 1) {\n", tgSize/2)
+		sb.WriteString("            for (int _tid = 0; _tid < _half; _tid++) {\n")
+		fmt.Fprintf(&sb, "                if (_tg_act[_tid] && _tg_act[_tid + _half]) { _tg_acc[_tid] = %s(_tg_acc[_tid], _tg_acc[_tid + _half]); }\n", combineFn)
+		sb.WriteString("                else if (!_tg_act[_tid] && _tg_act[_tid + _half]) { _tg_acc[_tid] = _tg_acc[_tid + _half]; _tg_act[_tid] = 1u; }\n")
+		sb.WriteString("            }\n        }\n")
+	}
 	sb.WriteString("        if (_tg_act[0]) { _p2_acc[_g] = _tg_acc[0]; _p2_act[_g] = 1u; }\n")
 	sb.WriteString("    }\n")
-	fmt.Fprintf(&sb, "    for (int _half = %d; _half >= 1; _half >>= 1) {\n", maxGroups/2)
-	sb.WriteString("        for (int _tid = 0; _tid < _half; _tid++) {\n")
-	fmt.Fprintf(&sb, "            if (_p2_act[_tid] && _p2_act[_tid + _half]) { _p2_acc[_tid] = %s(_p2_acc[_tid], _p2_acc[_tid + _half]); }\n", combineFn)
-	sb.WriteString("            else if (!_p2_act[_tid] && _p2_act[_tid + _half]) { _p2_acc[_tid] = _p2_acc[_tid + _half]; _p2_act[_tid] = 1u; }\n")
-	sb.WriteString("        }\n    }\n")
+	if fp.HasShortCircuitBool() {
+		fmt.Fprintf(&sb, "    for (int _step = 1; _step < %d; _step <<= 1) {\n", maxGroups)
+		fmt.Fprintf(&sb, "        for (int _tid = 0; _tid + _step < %d; _tid += (_step << 1)) {\n", maxGroups)
+		fmt.Fprintf(&sb, "            if (_p2_act[_tid] && _p2_act[_tid + _step]) { _p2_acc[_tid] = %s(_p2_acc[_tid], _p2_acc[_tid + _step]); }\n", combineFn)
+		sb.WriteString("            else if (!_p2_act[_tid] && _p2_act[_tid + _step]) { _p2_acc[_tid] = _p2_acc[_tid + _step]; _p2_act[_tid] = 1u; }\n")
+		sb.WriteString("        }\n    }\n")
+	} else {
+		fmt.Fprintf(&sb, "    for (int _half = %d; _half >= 1; _half >>= 1) {\n", maxGroups/2)
+		sb.WriteString("        for (int _tid = 0; _tid < _half; _tid++) {\n")
+		fmt.Fprintf(&sb, "            if (_p2_act[_tid] && _p2_act[_tid + _half]) { _p2_acc[_tid] = %s(_p2_acc[_tid], _p2_acc[_tid + _half]); }\n", combineFn)
+		sb.WriteString("            else if (!_p2_act[_tid] && _p2_act[_tid + _half]) { _p2_acc[_tid] = _p2_acc[_tid + _half]; _p2_act[_tid] = 1u; }\n")
+		sb.WriteString("        }\n    }\n")
+	}
 	for _, cl := range compEnd.constLines {
 		sb.WriteString("    " + strings.TrimSpace(cl) + "\n")
 	}
@@ -737,6 +777,7 @@ func emitLayReduce2DHelperC(
 			Kind:  KindArray,
 			Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
 			Arr: &SymArray{
+				Len:       bc.Dim.Concrete,
 				LenExpr:   bLen,
 				ElemShape: elSh,
 				ElemAt: func(cc *compiler, idx string) (SymVal, error) {
@@ -754,6 +795,7 @@ func emitLayReduce2DHelperC(
 		return "", "", false, nil, err
 	}
 	var pairFaults []string
+	pairFaults = append(pairFaults, comp.viewFaults...)
 	if mSym.FaultExpr != "" {
 		pairFaults = append(pairFaults, mSym.FaultExpr)
 	}
@@ -1061,6 +1103,7 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 						Kind:  KindArray,
 						Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
 						Arr: &SymArray{
+							Len:       bc.Dim.Concrete,
 							LenExpr:   bLen,
 							ElemShape: elSh,
 							ElemAt: func(cc *compiler, idx string) (SymVal, error) {
@@ -1519,6 +1562,7 @@ func buildMetal1DStage(
 				Kind:  KindArray,
 				Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
 				Arr: &SymArray{
+					Len:       bc.Dim.Concrete,
 					LenExpr:   bLen,
 					ElemShape: elSh,
 					ElemAt: func(cc *compiler, idx string) (SymVal, error) {
@@ -1534,6 +1578,7 @@ func buildMetal1DStage(
 	}
 
 	var faults []string
+	faults = append(faults, comp.viewFaults...)
 	outSz, _ := LayElemLayout(st.OutElemShape, TargetMetal)
 	if outSz > 0 {
 		if err := writeSymToTypedLVal(comp, "out_buf[gid]", resSym, st.OutElemShape, &faults); err != nil {
@@ -1710,6 +1755,7 @@ func buildMetalInjectStage(
 			Kind:  KindArray,
 			Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
 			Arr: &SymArray{
+				Len:       bc.Dim.Concrete,
 				LenExpr:   bLen,
 				ElemShape: elSh,
 				ElemAt: func(cc *compiler, idx string) (SymVal, error) {
@@ -1728,10 +1774,11 @@ func buildMetalInjectStage(
 	}
 	slots := unpackSymTupleSlots(mapRes, len(fp.MapSlotShapes))
 	var elemFaults []string
+	elemFaults = append(elemFaults, comp.viewFaults...)
 	if elSym.FaultExpr != "" {
 		elemFaults = append(elemFaults, elSym.FaultExpr)
 	}
-	if mapRes.FaultExpr != "" {
+	if len(fp.MapSlotShapes) > 1 && mapRes.FaultExpr != "" {
 		elemFaults = append(elemFaults, mapRes.FaultExpr)
 	}
 	comp.emit("%s _el = {};", stateTy)
@@ -1769,8 +1816,7 @@ func buildMetalInjectStage(
 		} else {
 			comp.emit("_el.ok%d = 1u;", k)
 		}
-		isSelPayload := (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf
-		if isSelPayload {
+		if r.CarriesCandidateFault(k) {
 			if lfExpr != "" {
 				comp.emit("_el.flt%d = %s;", k, lfExpr)
 			}
@@ -1838,7 +1884,7 @@ func buildMetalInjectStage(
 	var p2Faults []string
 	p2Faults = append(p2Faults, fmt.Sprintf("_args.%s_flt", st.InitHostVar))
 	for k, r := range fp.Rules {
-		if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf && r.LeafKind != KindZeroCot {
+		if r.CarriesCandidateFault(k) {
 			p2Faults = append(p2Faults, fmt.Sprintf("_final_st.flt%d", k))
 		}
 	}
@@ -1893,7 +1939,13 @@ func buildMetalInjectStage(
 	fmt.Fprintf(&p1, "    uint _gIdx = gid_g * %du + tid;\n", tgSize)
 	fmt.Fprintf(&p1, "    uint _stride = (uint)_args._ng * %du;\n", tgSize)
 	fmt.Fprintf(&p1, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
-	p1.WriteString("    for (uint _ui = _gIdx; _ui < (uint)_args._n; _ui += _stride) {\n        int _i = (int)_ui;\n")
+	if fp.HasShortCircuitBool() {
+		p1.WriteString("    uint _chunk = ((uint)_args._n + _stride - 1u) / _stride;\n")
+		p1.WriteString("    uint _uStart = _gIdx * _chunk;\n    uint _uEnd = _uStart + _chunk; if (_uEnd > (uint)_args._n) _uEnd = (uint)_args._n;\n")
+		p1.WriteString("    for (uint _ui = _uStart; _ui < _uEnd; _ui++) {\n        int _i = (int)_ui;\n")
+	} else {
+		p1.WriteString("    for (uint _ui = _gIdx; _ui < (uint)_args._n; _ui += _stride) {\n        int _i = (int)_ui;\n")
+	}
 	for _, ln := range comp.lines {
 		p1.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
 	}
@@ -1905,11 +1957,19 @@ func buildMetalInjectStage(
 	} else {
 		p1.WriteString("    _tg_acc[tid] = _cur;\n    _tg_act[tid] = _has;\n")
 		p1.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
-		fmt.Fprintf(&p1, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", tgSize/2)
-		p1.WriteString("        if (tid < _half) {\n")
-		fmt.Fprintf(&p1, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", combineFn)
-		p1.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
-		p1.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+		if fp.HasShortCircuitBool() {
+			fmt.Fprintf(&p1, "    for (uint _step = 1u; _step < %du; _step <<= 1u) {\n", tgSize)
+			fmt.Fprintf(&p1, "        if ((tid & ((_step << 1u) - 1u)) == 0u && (tid + _step) < %du) {\n", tgSize)
+			fmt.Fprintf(&p1, "            if (_tg_act[tid] != 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _step]); }\n", combineFn)
+			p1.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = _tg_acc[tid + _step]; _tg_act[tid] = 1u; }\n")
+			p1.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+		} else {
+			fmt.Fprintf(&p1, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", tgSize/2)
+			p1.WriteString("        if (tid < _half) {\n")
+			fmt.Fprintf(&p1, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", combineFn)
+			p1.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
+			p1.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+		}
 		p1.WriteString("    if (tid == 0u) { part_acc[gid_g] = _tg_acc[0]; part_act[gid_g] = _tg_act[0]; }\n}")
 	}
 
@@ -1928,11 +1988,19 @@ func buildMetalInjectStage(
 		fmt.Fprintf(&p2, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, maxGroups, maxGroups)
 		p2.WriteString("    if ((int)tid < _args._ng) { _tg_acc[tid] = part_acc[tid]; _tg_act[tid] = part_act[tid]; } else { _tg_act[tid] = 0u; }\n")
 		p2.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
-		fmt.Fprintf(&p2, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", maxGroups/2)
-		p2.WriteString("        if (tid < _half) {\n")
-		fmt.Fprintf(&p2, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", combineFn)
-		p2.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
-		p2.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+		if fp.HasShortCircuitBool() {
+			fmt.Fprintf(&p2, "    for (uint _step = 1u; _step < %du; _step <<= 1u) {\n", maxGroups)
+			fmt.Fprintf(&p2, "        if ((tid & ((_step << 1u) - 1u)) == 0u && (tid + _step) < %du) {\n", maxGroups)
+			fmt.Fprintf(&p2, "            if (_tg_act[tid] != 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _step]); }\n", combineFn)
+			p2.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = _tg_acc[tid + _step]; _tg_act[tid] = 1u; }\n")
+			p2.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+		} else {
+			fmt.Fprintf(&p2, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", maxGroups/2)
+			p2.WriteString("        if (tid < _half) {\n")
+			fmt.Fprintf(&p2, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", combineFn)
+			p2.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
+			p2.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+		}
 	}
 	p2.WriteString("    if (tid == 0u) {\n")
 	for _, cl := range compP2.constLines {
@@ -2106,6 +2174,7 @@ func buildMetalReduce2DStage(
 			Kind:  KindArray,
 			Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
 			Arr: &SymArray{
+				Len:       bc.Dim.Concrete,
 				LenExpr:   bLen,
 				ElemShape: elSh,
 				ElemAt: func(cc *compiler, idx string) (SymVal, error) {
@@ -2123,6 +2192,7 @@ func buildMetalReduce2DStage(
 		return nil, false, nil, err
 	}
 	var pairFaults []string
+	pairFaults = append(pairFaults, comp.viewFaults...)
 	if mSym.FaultExpr != "" {
 		pairFaults = append(pairFaults, mSym.FaultExpr)
 	}

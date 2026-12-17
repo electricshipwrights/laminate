@@ -419,6 +419,13 @@ type compiler struct {
 	nextPolyID        int
 	polyScopes        []map[polySpecKey]SymVal
 	faultOrInputs     map[string][]string
+	viewFaults        []string
+}
+
+func (c *compiler) recordViewFault(flt string) {
+	if flt != "" {
+		c.viewFaults = append(c.viewFaults, flt)
+	}
 }
 
 func newCompiler(c *ast.Corpus, target Target) *compiler {
@@ -4088,8 +4095,13 @@ func (c *compiler) mergeEvaluatedBranch(
 			if stride == 0 {
 				return c.attachFaultToSym(tv, cond.FaultExpr), nil
 			}
-			totalWords := tv.Arr.Len * stride
-			if canStreamLazyArray && (totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords) {
+			arrLen := tv.Arr.Len
+			if arrLen <= 0 {
+				arrLen = storeShape.ArrayLen
+			}
+			totalWords := arrLen * stride
+			useLazyStream := canStreamLazyArray && (arrLen <= 0 || totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords)
+			if useLazyStream {
 				if condBound.Expr == "" {
 					cbExpr := c.letScalar(KindBool, cond.Expr).Expr
 					var cbFault string
@@ -4103,7 +4115,7 @@ func (c *compiler) mergeEvaluatedBranch(
 				tArrFault := c.orFaultExprs(tv.FaultExpr, tArr.ArrFault)
 				fArrFault := c.orFaultExprs(fv.FaultExpr, fArr.ArrFault)
 				cb := condBound
-				lazyArr := newComputedSymArray(tArr.Len, tArr.ElemShape, func(cc *compiler, idxExpr string) (SymVal, error) {
+				lazyArr := newComputedSymArray(arrLen, tArr.ElemShape, func(cc *compiler, idxExpr string) (SymVal, error) {
 					savedL := cc.lines
 					cc.lines = nil
 					cc.indent++
@@ -4141,8 +4153,14 @@ func (c *compiler) mergeEvaluatedBranch(
 					cc.lines = savedL
 					return cc.mergeEvaluatedBranch(cb, te, tl, th, fe, fl, fh, true)
 				})
+				if arrLen <= 0 && tArr.LenExpr != "" {
+					lazyArr.LenExpr = tArr.LenExpr
+				}
 				lazyArr.ArrFault = cb.FaultExpr
 				return SymVal{Kind: KindArray, Shape: tv.Shape, FaultExpr: cb.FaultExpr, Arr: lazyArr}, nil
+			}
+			if arrLen <= 0 {
+				return SymVal{}, fmt.Errorf("compile: cannot materialize runtime-sized array (%s) across if/else branch into fixed local scratch", tv.Shape.String())
 			}
 			buf, err := c.allocLocalScratch("phiarr", c.bufElemType(), totalWords, "ifTrue:ifFalse:")
 			if err != nil {
@@ -4180,7 +4198,7 @@ func (c *compiler) mergeEvaluatedBranch(
 			var fBuf string
 			if (afT || afF) && fStride > 0 {
 				c.restore(snap)
-				fBuf, err = c.allocLocalScratch("phiarrf", c.faultScratchElemType(), tv.Arr.Len*fStride, "ifTrue:ifFalse:")
+				fBuf, err = c.allocLocalScratch("phiarrf", c.faultScratchElemType(), arrLen*fStride, "ifTrue:ifFalse:")
 				if err != nil {
 					return SymVal{}, err
 				}

@@ -4251,8 +4251,8 @@ func tryExtractAdditiveDelta(stepFn *anfFunc, elemAndCaps []string, parentAct ma
 			deltaFn.Stmts = append(deltaFn.Stmts, anfStmt{Dst: dst, DstShape: DefaultConcreteShape(sh), Op: opLitFloat, FloatVal: 0.0})
 		case KindPair:
 			zeroCounter++
-			lName := fmt.Sprintf("_zl_%d", zeroCounter)
-			rName := fmt.Sprintf("_zr_%d", zeroCounter)
+			lName := fmt.Sprintf("zl_%d", zeroCounter)
+			rName := fmt.Sprintf("zr_%d", zeroCounter)
 			emitZeroANF(lName, *sh.Left)
 			emitZeroANF(rName, *sh.Right)
 			deltaFn.Stmts = append(deltaFn.Stmts, anfStmt{Dst: dst, DstShape: sh, Op: opPairMake, Args: []string{lName, rName}})
@@ -4260,7 +4260,7 @@ func tryExtractAdditiveDelta(stepFn *anfFunc, elemAndCaps []string, parentAct ma
 			fNames := make([]string, len(sh.SlotShapes))
 			for i, sl := range sh.SlotShapes {
 				zeroCounter++
-				fnm := fmt.Sprintf("_zs_%d", zeroCounter)
+				fnm := fmt.Sprintf("zs_%d", zeroCounter)
 				emitZeroANF(fnm, sl)
 				fNames[i] = fnm
 			}

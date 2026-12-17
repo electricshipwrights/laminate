@@ -15,6 +15,9 @@ func TestPR7ReviewRegressions(t *testing.T) {
 	if HasCCompiler() {
 		backend = "c-emu"
 	}
+	if HasCCompiler() && HasMetalDevice() {
+		backend = "all"
+	}
 
 	// 1. Duplicate host scalar returned in multiple output slots + keyword struct fields + parameter name collision + view .length:
 	src1 := `
@@ -263,6 +266,207 @@ kernel hostAtArr: f64[N][2] x idx: i32 i -> f64 [
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpusGrad(cAD, probsAD, true, backend); err != nil {
 			t.Fatalf("VerifyLamCorpusGrad(PR7AD [%s]): %v", backend, err)
+		}
+	}
+}
+
+func TestPR7SecondReviewRegressions(t *testing.T) {
+	InitLamPrimitives()
+
+	backend := "vm"
+	if HasCCompiler() {
+		backend = "c-emu"
+	}
+	if HasCCompiler() && HasMetalDevice() {
+		backend = "all"
+	}
+
+	// 1. Negated comparison tie-breaking, wide Arr[F32, 39] selection fold on Metal, zipped shift3d dim fault, and short-circuit `acc && pred(x)`:
+	srcPrimal := `
+module PR7SecondPrimal
+
+kernel negLeMax: f32[N] keys -> { f32. i32 } [
+    { keys. (keys length) iota } inject: { -1.0. -1 } into: [ :a :b |
+        | ak ai bk bi |
+        { ak. ai } := a.
+        { bk. bi } := b.
+        ((bk <= ak) not) select: b else: a
+    ]
+]
+
+kernel negLtMax: f32[N] keys -> { f32. i32 } [
+    { keys. (keys length) iota } inject: { -1.0. -1 } into: [ :a :b |
+        | ak ai bk bi |
+        { ak. ai } := a.
+        { bk. bi } := b.
+        ((bk < ak) not) select: b else: a
+    ]
+]
+
+kernel wideSel39: f32[N] keys -> { f32. f32[39] } [
+    | z39 |
+    z39 := 39 iota collect: [ :k | 0.0 ].
+    keys inject: { -1000.0. z39 } into: [ :a :x |
+        | ak ap cand |
+        { ak. ap } := a.
+        cand := 39 iota collect: [ :k | x + (k f32) ].
+        (x > ak) ifTrue: [ { x. cand } ] ifFalse: [ a ]
+    ]
+]
+
+kernel zipShiftDimFault: f32[N] xs dimX: i32 d -> f32[N] [
+    { xs shift3d: { d. 1. 1 } by: { 1. 0. 0 } halo: #zero. xs } collect: [ :p |
+        | a b |
+        { a. b } := p.
+        b
+    ]
+]
+
+kernel shortCircuitAnd: i32[N] xs initB: bool ib -> bool [
+    xs inject: ib into: [ :a :b | a & ((10 / b) > 1) ]
+]
+
+kernel shortCircuitIfAnd: i32[N] xs -> bool [
+    xs inject: true into: [ :a :b | a ifTrue: [ (10 / b) > 1 ] ifFalse: [ false ] ]
+]
+`
+	cPrimal, err := ast.ParseCorpusLay(srcPrimal)
+	if err != nil {
+		t.Fatalf("ParseCorpusLay(PR7SecondPrimal): %v", err)
+	}
+	want39 := make([]float64, 39)
+	for k := 0; k < 39; k++ {
+		want39[k] = 7.0 + float64(k)
+	}
+	want39JSON, _ := json.Marshal(want39)
+	var probsPrimal []LamProblem
+	if err := json.Unmarshal([]byte(`[
+		{"id":"negLeMax:","tests":[{"in":[[1.0,3.0,3.0,2.0]],"out":{"tuple":[3.0,1]}}]},
+		{"id":"negLtMax:","tests":[{"in":[[1.0,3.0,3.0,2.0]],"out":{"tuple":[3.0,2]}}]},
+		{"id":"wideSel39:","tests":[{"in":[[2.0,7.0,4.0]],"out":{"tuple":[7.0,`+string(want39JSON)+`]}}]},
+		{"id":"zipShiftDimFault:dimX:","tests":[
+			{"in":[[1.0,2.0,3.0],3],"out":[1.0,2.0,3.0]},
+			{"in":[[1.0,2.0,3.0],5],"fault":"FAULT_OOB"}
+		]},
+		{"id":"shortCircuitAnd:initB:","tests":[
+			{"in":[[100,0,2],true],"out":false},
+			{"in":[[0,2],false],"out":false},
+			{"in":[[2,0,100],true],"fault":"FAULT_DIV_ZERO"}
+		]},
+		{"id":"shortCircuitIfAnd:","tests":[
+			{"in":[[100,0,2]],"out":false},
+			{"in":[[2,0,100]],"fault":"FAULT_DIV_ZERO"}
+		]}
+	]`), &probsPrimal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyLamCorpus(cPrimal, probsPrimal, true, backend); err != nil {
+		t.Fatalf("VerifyLamCorpus(PR7SecondPrimal [%s]): %v", backend, err)
+	}
+
+	// 2. Linearity probe must also run on `-backend c-emu` without VM:
+	if HasCCompiler() {
+		cConstSeed, err := ast.ParseCorpusLay(`
+module PR7ConstSeedCEmu
+shape SqGrad [N] { f64[N] x }
+kernel sqSum: f64[N] x -> f64 [
+    (x collect: [ :a | a * a ]) inject: 0.0 f64 into: [ :s :v | s + v ]
+]
+kernel sqSum: f64[N] x vjp: f64 dOut -> SqGrad[N] [
+    SqGrad x: (x collect: [ :a | a * (2.0 f64) * (0.734375 f64) ])
+]
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var probsBad []LamProblem
+		if err := json.Unmarshal([]byte(`[{"id":"sqSum:","tests":[{"in":[[1.0,2.0,3.0]],"out":14.0}]}]`), &probsBad); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyLamCorpusGrad(cConstSeed, probsBad, true, "c-emu"); err == nil || !strings.Contains(err.Error(), "non-linear in dOut") {
+			t.Fatalf("expected VerifyLamCorpusGrad(c-emu) linearity probe to reject hardcoded seed VJP, got: %v", err)
+		}
+	}
+
+	// 3. Selection VJP with losing fault, parameter name-collision AD, host fold with active-buffer condition, Arr.map, and 33-element Arr.foldLeft:
+	srcAD := `
+module PR7SecondAD
+
+shape Mesh [N] {
+    f64[N] cells.
+    f64 w
+}
+
+Idx3 := 3 iota.
+Idx2 := 2 iota.
+Idx33 := 33 iota.
+
+kernel selLoseGrad: f64[N] x y: f64[N] y -> { f64. f64 } [
+    { x. y } inject: { 0.0 f64. 0.0 f64 } into: [ :a :b |
+        | ak ap bx by |
+        { ak. ap } := a.
+        { bx. by } := b.
+        (bx > ak) select: { bx. (1.0 f64) / by } else: a
+    ]
+]
+
+kernel paramCollideGrad: Mesh[N] mesh mesh_w: f64 mesh_w -> f64 [
+    (((mesh cells) inject: 0.0 f64 into: [ :a :b | a + (b * b) ]) * (mesh w)) + (mesh_w * mesh_w)
+]
+
+kernel hostCondBufAt: f64[N] x -> f64 [
+    Idx3 inject: 0.0 f64 into: [ :a :i |
+        a + (((x at: i) > (1.0 f64)) ifTrue: [ (x at: i) * (x at: i) ] ifFalse: [ 0.0 f64 ])
+    ]
+]
+
+kernel hostMapBufAt: f64[N] x -> f64[2] [
+    Idx2 collect: [ :i | (x at: i) * (x at: i) ]
+]
+
+kernel hostFold33BufAt: f64[N] x -> f64 [
+    Idx33 inject: 0.0 f64 into: [ :a :i |
+        a + ((x at: (i % 3)) * (x at: (i % 3)))
+    ]
+]
+`
+	cAD, err := ast.ParseCorpusLay(srcAD)
+	if err != nil {
+		t.Fatalf("ParseCorpusLay(PR7SecondAD): %v", err)
+	}
+	for _, kd := range append([]ast.KernelDecl(nil), cAD.Kernels...) {
+		gr, err := DifferentiateTarget(cAD, "kernel."+kd.Selector, GradOptions{Split: true})
+		if err != nil {
+			t.Fatalf("DifferentiateTarget(%s): %v", kd.Selector, err)
+		}
+		cAD.Shapes = append(cAD.Shapes, gr.GradShapeDecl)
+		if gr.TapeShapeDecl != nil {
+			cAD.Shapes = append(cAD.Shapes, *gr.TapeShapeDecl)
+		}
+		cAD.Kernels = append(cAD.Kernels, *gr.VJPKernel)
+		if gr.FwdKernel != nil && gr.BwdKernel != nil {
+			cAD.Kernels = append(cAD.Kernels, *gr.FwdKernel, *gr.BwdKernel)
+		}
+	}
+	if _, err := ast.ParseCorpusLay(ast.FormatCorpus(cAD)); err != nil {
+		t.Fatalf("re-parse synthesized PR7SecondAD corpus failed: %v", err)
+	}
+	var probsAD []LamProblem
+	if err := json.Unmarshal([]byte(`[
+		{"id":"selLoseGrad:y:","tests":[{"in":[[3.0,2.0],[2.0,0.0]],"out":{"tuple":[3.0,0.5]}}]},
+		{"id":"paramCollideGrad:mesh_w:","tests":[{"in":[{"cells":[1.5,2.0],"w":3.0},2.5],"out":25.0}]},
+		{"id":"hostCondBufAt:","tests":[{"in":[[0.5,2.0,3.0]],"out":13.0}]},
+		{"id":"hostMapBufAt:","tests":[{"in":[[1.5,-2.0,4.0]],"out":[2.25,4.0]}]},
+		{"id":"hostFold33BufAt:","tests":[{"in":[[1.0,2.0,3.0]],"out":154.0}]}
+	]`), &probsAD); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyLamCorpus(cAD, probsAD, true, backend); err != nil {
+		t.Fatalf("VerifyLamCorpus(PR7SecondAD [%s]): %v", backend, err)
+	}
+	if HasCCompiler() {
+		if _, err := VerifyLamCorpusGrad(cAD, probsAD, true, backend); err != nil {
+			t.Fatalf("VerifyLamCorpusGrad(PR7SecondAD [%s]): %v", backend, err)
 		}
 	}
 }

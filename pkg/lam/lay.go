@@ -394,25 +394,27 @@ type LayBufMeta struct {
 
 // LayKernelPlan is a fully typechecked, associativity-verified, lowered `.lay` `kernel`.
 type LayKernelPlan struct {
-	Corpus     *ast.Corpus
-	Kernel     ast.KernelDecl
-	DimParams  []string // ordered runtime `int32_t` dimension symbols (`N`, `M`, `_anon_0`, ...)
-	Inputs     []LayLeafABI
-	Outputs    []LayLeafABI
-	Bufs       map[string]LayBufMeta
-	BufOrder   []string
-	HostShapes map[string]Shape
-	Stmts      []LayStmt
-	Result     LayVal
+	Corpus          *ast.Corpus
+	Kernel          ast.KernelDecl
+	DimParams       []string // ordered runtime `int32_t` dimension symbols (`N`, `M`, `_anon_0`, ...)
+	Inputs          []LayLeafABI
+	AllInputLeafIDs []string // collision-free `in_*` IDs in exact leaf traversal order (including `ZeroCot` leaves)
+	Outputs         []LayLeafABI
+	Bufs            map[string]LayBufMeta
+	BufOrder        []string
+	HostShapes      map[string]Shape
+	Stmts           []LayStmt
+	Result          LayVal
 }
 
 type layLowerer struct {
-	corpus       *ast.Corpus
-	shapeMap     map[string]ast.ShapeDecl
-	constMap     map[string]ast.ConstDecl
-	modMethods   map[string]ast.MethodDecl
-	usedABINames map[string]bool
-	nextHostID   int
+	corpus          *ast.Corpus
+	shapeMap        map[string]ast.ShapeDecl
+	constMap        map[string]ast.ConstDecl
+	modMethods      map[string]ast.MethodDecl
+	usedABINames    map[string]bool
+	allInputLeafIDs []string
+	nextHostID      int
 	nextBufID    int
 	bufs         map[string]LayBufMeta
 	bufOrder     []string
@@ -600,16 +602,17 @@ func LowerLayKernel(c *ast.Corpus, kd ast.KernelDecl) (*LayKernelPlan, error) {
 	}
 
 	return &LayKernelPlan{
-		Corpus:     c,
-		Kernel:     kd,
-		DimParams:  dimParams,
-		Inputs:     inputs,
-		Outputs:    outputs,
-		Bufs:       l.bufs,
-		BufOrder:   l.bufOrder,
-		HostShapes: l.hostShapes,
-		Stmts:      l.stmts,
-		Result:     resCoerced,
+		Corpus:          c,
+		Kernel:          kd,
+		DimParams:       dimParams,
+		Inputs:          inputs,
+		AllInputLeafIDs: l.allInputLeafIDs,
+		Outputs:         outputs,
+		Bufs:            l.bufs,
+		BufOrder:        l.bufOrder,
+		HostShapes:      l.hostShapes,
+		Stmts:           l.stmts,
+		Result:          resCoerced,
 	}, nil
 }
 
@@ -762,6 +765,7 @@ func (l *layLowerer) bindParamType(
 		}
 		sh = DefaultConcreteShape(sh)
 		inName := allocUniqueLayInputName(l.usedABINames, cPrefix)
+		l.allInputLeafIDs = append(l.allInputLeafIDs, inName)
 		hv := l.freshHostVar(sh)
 		if sh.Kind != KindZeroCot {
 			*abiOut = append(*abiOut, LayLeafABI{
@@ -813,6 +817,7 @@ func (l *layLowerer) bindParamType(
 		}
 		elemSh = DefaultConcreteShape(elemSh)
 		bufID := allocUniqueLayInputName(l.usedABINames, cPrefix)
+		l.allInputLeafIDs = append(l.allInputLeafIDs, bufID)
 		l.bufs[bufID] = LayBufMeta{
 			BufID:     bufID,
 			ElemShape: elemSh,
@@ -1029,8 +1034,8 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 		n := v.View.Dim.Concrete
 		elemSh := DefaultConcreteShape(v.View.ElemShape)
 		physID := l.materializeViewToPhysical(v.View)
-		capVar := "__hbuf_" + physID
-		idxVar := "__hbi"
+		capVar := "hbuf_" + physID
+		idxVar := "hbi"
 		copyExpr := astKw(astUnary(astInt(n), "iota"), []string{"collect:"}, []ast.Expr{
 			astBlock([]string{idxVar}, ast.Body{
 				Result: astKw(astIdent(capVar), []string{"at:"}, []ast.Expr{astIdent(idxVar)}),
@@ -1086,14 +1091,14 @@ func (l *layLowerer) unpackHostTuple(v LayVal) (LayVal, LayVal, error) {
 			return LayVal{}, LayVal{}, err
 		}
 		lExpr := astUnary(astBlock(nil, ast.Body{
-			Temps:   []string{"_hl", "_hr"},
-			Assigns: []ast.AssignStmt{{TuplePat: []string{"_hl", "_hr"}, Value: astIdent(vCoerced.HostVar)}},
-			Result:  astIdent("_hl"),
+			Temps:   []string{"layhl", "layhr"},
+			Assigns: []ast.AssignStmt{{TuplePat: []string{"layhl", "layhr"}, Value: astIdent(vCoerced.HostVar)}},
+			Result:  astIdent("layhl"),
 		}), "value")
 		rExpr := astUnary(astBlock(nil, ast.Body{
-			Temps:   []string{"_hl", "_hr"},
-			Assigns: []ast.AssignStmt{{TuplePat: []string{"_hl", "_hr"}, Value: astIdent(vCoerced.HostVar)}},
-			Result:  astIdent("_hr"),
+			Temps:   []string{"layhl", "layhr"},
+			Assigns: []ast.AssignStmt{{TuplePat: []string{"layhl", "layhr"}, Value: astIdent(vCoerced.HostVar)}},
+			Result:  astIdent("layhr"),
 		}), "value")
 		lv := l.emitHostExpr(lExpr, []string{vCoerced.HostVar}, []Shape{vc}, nil, *vc.Left)
 		rv := l.emitHostExpr(rExpr, []string{vCoerced.HostVar}, []Shape{vc}, nil, *vc.Right)

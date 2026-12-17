@@ -300,14 +300,8 @@ func PartialEvalBody(
 	}
 	for i, p := range paramNames {
 		pv := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: p}, paramShapes[i])
-		if opts.UnrollDynamicFixedArrays && paramShapes[i].Kind == KindArray && paramShapes[i].ArrayLen > 0 && paramShapes[i].ArrayLen <= MaxUnrollTripProduct {
-			n := paramShapes[i].ArrayLen
-			elSh := *paramShapes[i].Elem
-			elems := make([]peVal, n)
-			for k := 0; k < n; k++ {
-				elems[k] = peMakeDynamicParam(astKw(ast.Expr{Kind: ast.ExprIdent, Sym: p}, []string{"at:"}, []ast.Expr{astInt(k)}), elSh)
-			}
-			pv.knownElems = elems
+		if opts.UnrollDynamicFixedArrays {
+			pv = pePopulateDynamicFixedArrayElems(pv)
 		}
 		env.vars[p] = pv
 	}
@@ -3181,6 +3175,39 @@ func (pe *partialEvaluator) evalBranch(b *peBuilder, cond, tQ, fQ peVal) (peVal,
 	return peDynamicFromExpr(b, brExpr, uShape), nil
 }
 
+func pePopulateDynamicFixedArrayElems(pv peVal) peVal {
+	const maxUnrollFixedArr = 1024
+	switch pv.shape.Kind {
+	case KindArray:
+		if pv.shape.ArrayLen > 0 && pv.shape.ArrayLen <= maxUnrollFixedArr && len(pv.knownElems) == 0 && pv.hasExpr {
+			n := pv.shape.ArrayLen
+			elSh := *pv.shape.Elem
+			elems := make([]peVal, n)
+			for k := 0; k < n; k++ {
+				el := peMakeDynamicParam(astKw(pv.expr, []string{"at:"}, []ast.Expr{astInt(k)}), elSh)
+				elems[k] = pePopulateDynamicFixedArrayElems(el)
+			}
+			pv.knownElems = elems
+		}
+	case KindPair:
+		if pv.left != nil && pv.right != nil {
+			l := pePopulateDynamicFixedArrayElems(*pv.left)
+			r := pePopulateDynamicFixedArrayElems(*pv.right)
+			pv.left = &l
+			pv.right = &r
+		}
+	case KindShape:
+		if len(pv.fields) > 0 {
+			flds := make([]peVal, len(pv.fields))
+			for i, f := range pv.fields {
+				flds[i] = pePopulateDynamicFixedArrayElems(f)
+			}
+			pv.fields = flds
+		}
+	}
+	return pv
+}
+
 func (pe *partialEvaluator) pullElemAt(b *peBuilder, arr peVal, idx int) (peVal, error) {
 	if arr.iotaLen > 0 {
 		return peKnownInt(int32(idx)), nil
@@ -3193,6 +3220,16 @@ func (pe *partialEvaluator) pullElemAt(b *peBuilder, arr peVal, idx int) (peVal,
 		case pePullZip:
 			return pe.execQuot(b, pv.q, []peVal{pv.elems[idx], pv.elemsB[idx]}, "with:collect:")
 		}
+	}
+	if idx < len(arr.knownElems) {
+		return arr.knownElems[idx], nil
+	}
+	if pe.opts.UnrollDynamicFixedArrays && arr.shape.Kind == KindArray && arr.shape.ArrayLen > 0 {
+		ae, err := pe.valToExpr(b, arr, false)
+		if err != nil {
+			return peVal{}, err
+		}
+		return pePopulateDynamicFixedArrayElems(peMakeDynamicParam(astKw(ae, []string{"at:"}, []ast.Expr{astInt(idx)}), *arr.shape.Elem)), nil
 	}
 	return arr.knownElems[idx], nil
 }
@@ -3909,6 +3946,51 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 		}
 
+		// 2a. Eager elementwise unrolling for host AD active-buffer gather extraction (`UnrollDynamicFixedArrays`):
+		if pe.opts.UnrollDynamicFixedArrays && !pe.disableKnownFold {
+			ctLen, hasCT := recv.compileTimeLen()
+			if !hasCT && recv.shape.Kind == KindArray && recv.shape.ArrayLen > 0 && recv.shape.ArrayLen <= 1024 {
+				ctLen, hasCT = recv.shape.ArrayLen, true
+			}
+			if hasCT && ctLen > 0 && ctLen <= 1024 {
+				outElems := make([]peVal, ctLen)
+				var uElem Shape
+				for i := 0; i < ctLen; i++ {
+					el, err := pe.pullElemAt(b, recv, i)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					ev, err := pe.execQuot(b, q, []peVal{peBindDynamicLeaves(b, el)}, "collect:")
+					if err != nil {
+						return peVal{}, true, err
+					}
+					if ev.isQuot {
+						return peVal{}, true, fmt.Errorf("collect: block cannot return a block closure")
+					}
+					if i == 0 {
+						uElem = ev.shape
+					} else {
+						var ok bool
+						uElem, ok = UnifyShapes(uElem, ev.shape)
+						if !ok {
+							return peVal{}, true, fmt.Errorf("heterogeneous array element at %d: expected %s, got %s",
+								i, outElems[0].shape.String(), ev.shape.String())
+						}
+					}
+					outElems[i] = ev
+				}
+				uElem = DefaultConcreteShape(uElem)
+				for i := range outElems {
+					cv, err := pe.coerceValToShape(b, outElems[i], uElem)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					outElems[i] = peBindDynamicLeaves(b, cv)
+				}
+				return peVal{shape: ArrayShape(ctLen, uElem), knownElems: outElems}, true, nil
+			}
+		}
+
 		// 2. Single-use pull view over a small `Known` array (`(9 iota collect: blk) inject: ...`):
 		if !pe.disableKnownFold && len(recv.knownElems) > 0 && len(recv.knownElems) <= MaxUnrollTripProduct {
 			// Probe element shape on a symbolic element parameter:
@@ -4103,6 +4185,54 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 		}
 
+		if pe.opts.UnrollDynamicFixedArrays && !pe.disableKnownFold {
+			ctLen, hasCT := recv.compileTimeLen()
+			if !hasCT && recv.shape.Kind == KindArray && recv.shape.ArrayLen > 0 && recv.shape.ArrayLen <= 1024 {
+				ctLen, hasCT = recv.shape.ArrayLen, true
+			}
+			if hasCT && ctLen > 0 && ctLen <= 1024 {
+				outElems := make([]peVal, ctLen)
+				var uElem Shape
+				for i := 0; i < ctLen; i++ {
+					ea, err := pe.pullElemAt(b, recv, i)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					eb, err := pe.pullElemAt(b, other, i)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					ev, err := pe.execQuot(b, q, []peVal{peBindDynamicLeaves(b, ea), peBindDynamicLeaves(b, eb)}, "with:collect:")
+					if err != nil {
+						return peVal{}, true, err
+					}
+					if ev.isQuot {
+						return peVal{}, true, fmt.Errorf("with:collect: block cannot return a block closure")
+					}
+					if i == 0 {
+						uElem = ev.shape
+					} else {
+						var ok bool
+						uElem, ok = UnifyShapes(uElem, ev.shape)
+						if !ok {
+							return peVal{}, true, fmt.Errorf("heterogeneous array element at %d: expected %s, got %s",
+								i, outElems[0].shape.String(), ev.shape.String())
+						}
+					}
+					outElems[i] = ev
+				}
+				uElem = DefaultConcreteShape(uElem)
+				for i := range outElems {
+					cv, err := pe.coerceValToShape(b, outElems[i], uElem)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					outElems[i] = peBindDynamicLeaves(b, cv)
+				}
+				return peVal{shape: ArrayShape(ctLen, uElem), knownElems: outElems}, true, nil
+			}
+		}
+
 		rv, err := emitResidualZip(b, recv, other, false)
 		if err != nil {
 			return peVal{}, true, err
@@ -4281,7 +4411,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 
 		// 2. Budgeted literal-fold unrolling (`<= 32` cumulative trip product, `<= 512` expanded AST ops, §4.3 item 4):
 		if !pe.disableKnownFold {
-			if ctLen, hasCT := recv.compileTimeLen(); hasCT && ctLen <= MaxUnrollTripProduct {
+			ctLen, hasCT := recv.compileTimeLen()
+			if !hasCT && pe.opts.UnrollDynamicFixedArrays && recv.shape.Kind == KindArray && recv.shape.ArrayLen > 0 && recv.shape.ArrayLen <= 1024 {
+				ctLen, hasCT = recv.shape.ArrayLen, true
+			}
+			if hasCT && (ctLen <= MaxUnrollTripProduct || (pe.opts.UnrollDynamicFixedArrays && ctLen <= 1024)) {
 				stepOps, innerTrip := pe.estimateBodyOpsAndInnerTrip(q.quotBody, 0)
 				extraPullOps := 0
 				if recv.pull != nil {
@@ -4293,7 +4427,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				cumTrip := pe.tripProduct * ctLen * innerTrip
 				expandedOps := ctLen * (stepOps + extraPullOps)
-				if cumTrip <= MaxUnrollTripProduct && expandedOps <= MaxUnrollExpandedOps {
+				if pe.opts.UnrollDynamicFixedArrays || (cumTrip <= MaxUnrollTripProduct && expandedOps <= MaxUnrollExpandedOps) {
 					savedTrip := pe.tripProduct
 					pe.tripProduct = savedTrip * ctLen
 					acc := peBindDynamicLeaves(b, initVal)
@@ -4518,6 +4652,48 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					return rv.expr, nil
 				})
 				return folded, true, nil
+			}
+		}
+
+		if pe.opts.UnrollDynamicFixedArrays && !pe.disableKnownFold {
+			ctLen, hasCT := recv.compileTimeLen()
+			if !hasCT && recv.shape.Kind == KindArray && recv.shape.ArrayLen > 0 && recv.shape.ArrayLen <= 1024 {
+				ctLen, hasCT = recv.shape.ArrayLen, true
+			}
+			if hasCT && ctLen > 0 && ctLen <= 1024 {
+				acc := peBindDynamicLeaves(b, initVal)
+				accShape := initVal.shape
+				outElems := make([]peVal, ctLen)
+				for i := 0; i < ctLen; i++ {
+					el, err := pe.pullElemAt(b, recv, i)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					next, err := pe.execQuot(b, q, []peVal{acc, peBindDynamicLeaves(b, el)}, "scan:into:")
+					if err != nil {
+						return peVal{}, true, err
+					}
+					u, ok := UnifyShapes(accShape, next.shape)
+					if !ok || (i > 0 && !peShapesCompatibleAccStep(accShape, u)) {
+						return peVal{}, true, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
+							accShape.String(), next.shape.String())
+					}
+					accShape = DefaultConcreteShape(u)
+					next, err = pe.coerceValToShape(b, next, accShape)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					acc = peBindDynamicLeaves(b, next)
+					outElems[i] = acc
+				}
+				for i := range outElems {
+					cv, err := pe.coerceValToShape(b, outElems[i], accShape)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					outElems[i] = peBindDynamicLeaves(b, cv)
+				}
+				return peVal{shape: ArrayShape(ctLen, accShape), knownElems: outElems}, true, nil
 			}
 		}
 

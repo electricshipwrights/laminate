@@ -1050,33 +1050,34 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 					}
 					break
 				}
-				if numOutFloats > 0 {
-					const linScale = -1.75
-					scaledDOut := scaleFloatLeavesValue(dOutVal, linScale)
-					var scaledInVals []Value
-					if len(kd.Keywords) == 0 {
-						scaledInVals = []Value{scaledDOut}
-					} else {
-						scaledInVals = append(append([]Value(nil), inVals...), scaledDOut)
+			}
+			if numOutFloats > 0 {
+				const linScale = -1.75
+				scaledDOut := scaleFloatLeavesValue(dOutVal, linScale)
+				var scaledInVals []Value
+				if len(kd.Keywords) == 0 {
+					scaledInVals = []Value{scaledDOut}
+				} else {
+					scaledInVals = append(append([]Value(nil), inVals...), scaledDOut)
+				}
+				vmLin := NewVM(cWork)
+				vmScaledGrad, sErr := vmLin.EvalKernel(vjpKD, scaledInVals)
+				if sErr != nil {
+					res.Error = fmt.Sprintf("test #%d (VJP linearity probe %s): %v", tIdx+1, vjpSel, sErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
-					vmScaledGrad, sErr := vm.EvalKernel(vjpKD, scaledInVals)
-					if sErr != nil {
-						res.Error = fmt.Sprintf("test #%d (vm VJP linearity probe %s): %v", tIdx+1, vjpSel, sErr)
-						if firstErr == nil {
-							firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
-						}
-						break
+					break
+				}
+				wantScaled := scaleFloatLeavesValue(cGradVal, linScale)
+				linTol := math.Max(math.Min(OracleVMvsCTol, tol), 1e-6)
+				if !ValuesApproxEqual(vmScaledGrad, wantScaled, linTol, linTol) {
+					res.Error = fmt.Sprintf("test #%d (VJP non-linear in dOut at scale %g): got=%s, expected=%s",
+						tIdx+1, linScale, vmScaledGrad.String(), wantScaled.String())
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
-					wantScaled := scaleFloatLeavesValue(vmGradVal, linScale)
-					linTol := math.Max(vjpOracleTol, 1e-6)
-					if !ValuesApproxEqual(vmScaledGrad, wantScaled, linTol, linTol) {
-						res.Error = fmt.Sprintf("test #%d (VJP non-linear in dOut at scale %g): got=%s, expected=%s",
-							tIdx+1, linScale, vmScaledGrad.String(), wantScaled.String())
-						if firstErr == nil {
-							firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
-						}
-						break
-					}
+					break
 				}
 			}
 

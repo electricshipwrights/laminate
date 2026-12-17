@@ -460,6 +460,7 @@ func readLayViewElemSym(
 			nxV.Expr, nyV.Expr, nzV.Expr, lenV.Expr,
 		))
 		dimFault := comp.letFault(fmt.Sprintf("(%s ? 0u : LAM_FAULT_OOB)", validV.Expr))
+		comp.recordViewFault(dimFault)
 		nxSafe := comp.letScalar(KindInt, fmt.Sprintf("(%s ? %s : %s)", validV.Expr, nxV.Expr, lenV.Expr))
 		nySafe := comp.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nyV.Expr))
 		nzSafe := comp.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nzV.Expr))
@@ -778,6 +779,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 						Kind:  KindArray,
 						Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
 						Arr: &SymArray{
+							Len:       bc.Dim.Concrete,
 							LenExpr:   bLen,
 							ElemShape: elSh,
 							ElemAt: func(cc *compiler, idx string) (SymVal, error) {
@@ -831,6 +833,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 					return err
 				}
 				var faults []string
+				faults = append(faults, comp.viewFaults...)
 				outSz, _ := LayElemLayout(st.OutElemShape, target)
 				if outSz > 0 {
 					if err := writeSymToTypedLVal(comp, fmt.Sprintf("%s[_gid]", st.OutBufID), elSym, st.OutElemShape, &faults); err != nil {
@@ -895,6 +898,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 						Kind:  KindArray,
 						Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
 						Arr: &SymArray{
+							Len:       bc.Dim.Concrete,
 							LenExpr:   bLen,
 							ElemShape: elSh,
 							ElemAt: func(cc *compiler, idx string) (SymVal, error) {
@@ -908,6 +912,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 					return err
 				}
 				var faults []string
+				faults = append(faults, comp.viewFaults...)
 				outSz, _ := LayElemLayout(st.OutElemShape, target)
 				if outSz > 0 {
 					if err := writeSymToTypedLVal(comp, fmt.Sprintf("%s[_gid]", st.OutBufID), resSym, st.OutElemShape, &faults); err != nil {

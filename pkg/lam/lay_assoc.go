@@ -34,6 +34,31 @@ type LayFoldLeafRule struct {
 	FilterSlot int      // index into `LayFoldPlan.MapSlotShapes` for `FilterExpr` (-1 when !HasFilter)
 }
 
+// CarriesCandidateFault reports whether leaf `leafIdx` carries its own per-candidate fault word (`flt%d`)
+// that is only committed if that candidate wins selection or is not short-circuited by an earlier boolean leaf.
+func (r LayFoldLeafRule) CarriesCandidateFault(leafIdx int) bool {
+	if r.LeafKind == KindZeroCot {
+		return false
+	}
+	if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && leafIdx != r.KeyLeaf {
+		return true
+	}
+	if (r.Op == LayFoldBoolAnd || r.Op == LayFoldBoolOr) && r.LazyGuard {
+		return true
+	}
+	return false
+}
+
+// HasShortCircuitBool reports whether any leaf in `fp` uses left-to-right short-circuiting boolean reduction.
+func (fp *LayFoldPlan) HasShortCircuitBool() bool {
+	for _, r := range fp.Rules {
+		if (r.Op == LayFoldBoolAnd || r.Op == LayFoldBoolOr) && r.LazyGuard {
+			return true
+		}
+	}
+	return false
+}
+
 // LayFoldPlan holds the static associativity proof and per-element `.lam` map body for a `.lay` `inject:into:`.
 type LayFoldPlan struct {
 	AccShape      Shape
@@ -256,14 +281,14 @@ func makeAssocElemVal(s Shape, expr ast.Expr) layAssocVal {
 		// Unpack right-nested tuple via synthesized projections? We cannot project anonymous tuples with unary sends,
 		// so bind or project via inline destructure block `[ | a b | { a. b } := expr. a ]`!
 		lExpr := astUnary(astBlock(nil, ast.Body{
-			Temps:   []string{"_al", "_ar"},
-			Assigns: []ast.AssignStmt{{TuplePat: []string{"_al", "_ar"}, Value: expr}},
-			Result:  astIdent("_al"),
+			Temps:   []string{"assocl", "assocr"},
+			Assigns: []ast.AssignStmt{{TuplePat: []string{"assocl", "assocr"}, Value: expr}},
+			Result:  astIdent("assocl"),
 		}), "value")
 		rExpr := astUnary(astBlock(nil, ast.Body{
-			Temps:   []string{"_al", "_ar"},
-			Assigns: []ast.AssignStmt{{TuplePat: []string{"_al", "_ar"}, Value: expr}},
-			Result:  astIdent("_ar"),
+			Temps:   []string{"assocl", "assocr"},
+			Assigns: []ast.AssignStmt{{TuplePat: []string{"assocl", "assocr"}, Value: expr}},
+			Result:  astIdent("assocr"),
 		}), "value")
 		l := makeAssocElemVal(*s.Left, lExpr)
 		r := makeAssocElemVal(*s.Right, rExpr)
@@ -498,10 +523,11 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 					}
 					if tl == fl && (tv.tag == assocBoolAnd || fv.tag == assocBoolAnd) {
 						return layAssocVal{
-							shape:   tv.shape,
-							tag:     assocBoolAnd,
-							leafIdx: tl,
-							expr:    assocCondExpr(cExpr, tp, fp, lazy),
+							shape:     tv.shape,
+							tag:       assocBoolAnd,
+							leafIdx:   tl,
+							expr:      assocCondExpr(cExpr, tp, fp, lazy),
+							lazyGuard: tv.lazyGuard || fv.lazyGuard,
 						}
 					}
 				}
@@ -516,10 +542,11 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 					}
 					if tl == fl && (tv.tag == assocBoolOr || fv.tag == assocBoolOr) {
 						return layAssocVal{
-							shape:   tv.shape,
-							tag:     assocBoolOr,
-							leafIdx: tl,
-							expr:    assocCondExpr(cExpr, tp, fp, lazy),
+							shape:     tv.shape,
+							tag:       assocBoolOr,
+							leafIdx:   tl,
+							expr:      assocCondExpr(cExpr, tp, fp, lazy),
+							lazyGuard: tv.lazyGuard || fv.lazyGuard,
 						}
 					}
 				}
@@ -584,6 +611,44 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 					tieHigh:     cond.cmpTrueOnTie,
 					expr:        tv.expr,
 					lazyGuard:   lazy,
+				}
+			}
+		}
+
+		// 5b. Short-circuit boolean conjunction/disjunction (`acc ifTrue: [ pred(a) ] ifFalse: [ false ]` or `acc ifTrue: [ true ] ifFalse: [ pred(a) ]`):
+		if tv.shape.Kind == KindBool {
+			if (cond.tag == assocAccLeaf || cond.tag == assocBoolAnd) &&
+				tv.tag == assocElemOnly && fv.tag == assocElemOnly &&
+				fv.expr.Kind == ast.ExprBool && !fv.expr.BoolVal {
+				pred := tv.expr
+				lg := lazy
+				if cond.tag == assocBoolAnd {
+					pred = assocCondExpr(cond.expr, tv.expr, astBool(false), lazy)
+					lg = cond.lazyGuard
+				}
+				return layAssocVal{
+					shape:     ScalarShape(KindBool),
+					tag:       assocBoolAnd,
+					leafIdx:   cond.leafIdx,
+					expr:      pred,
+					lazyGuard: lg,
+				}
+			}
+			if (cond.tag == assocAccLeaf || cond.tag == assocBoolOr) &&
+				tv.tag == assocElemOnly && fv.tag == assocElemOnly &&
+				tv.expr.Kind == ast.ExprBool && tv.expr.BoolVal {
+				pred := fv.expr
+				lg := lazy
+				if cond.tag == assocBoolOr {
+					pred = assocCondExpr(cond.expr, astBool(true), fv.expr, lazy)
+					lg = cond.lazyGuard
+				}
+				return layAssocVal{
+					shape:     ScalarShape(KindBool),
+					tag:       assocBoolOr,
+					leafIdx:   cond.leafIdx,
+					expr:      pred,
+					lazyGuard: lg,
 				}
 			}
 		}
@@ -1013,6 +1078,7 @@ func AnalyzeLayAssociativeFold(
 				LeafKind:   lk,
 				Label:      lbl,
 				Expr:       lv.expr,
+				LazyGuard:  lv.lazyGuard,
 				MapSlot:    -1,
 				FilterSlot: -1,
 			}
@@ -1027,6 +1093,7 @@ func AnalyzeLayAssociativeFold(
 				LeafKind:   lk,
 				Label:      lbl,
 				Expr:       lv.expr,
+				LazyGuard:  lv.lazyGuard,
 				MapSlot:    -1,
 				FilterSlot: -1,
 			}
@@ -1391,6 +1458,7 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 				}
 				out := recv
 				out.cmpDir = invDir
+				out.cmpTrueOnTie = !recv.cmpTrueOnTie
 				return out, nil
 			}
 			return layAssocVal{shape: ScalarShape(KindBool), tag: assocTainted, taintReason: "'not' on accumulator boolean is not associative"}, nil
@@ -1484,10 +1552,12 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 			}
 			if okL, leafL, pL := isAccBool(recv); okL && rhs.tag == assocElemOnly {
 				pred := rhs.expr
+				lg := true
 				if recv.tag == wantTag {
 					pred = astBin(pL, sel, rhs.expr)
+					lg = recv.lazyGuard
 				}
-				return layAssocVal{shape: outSh, tag: wantTag, leafIdx: leafL, expr: pred}, nil
+				return layAssocVal{shape: outSh, tag: wantTag, leafIdx: leafL, expr: pred, lazyGuard: lg}, nil
 			}
 			if recv.tag == assocElemOnly {
 				if okR, leafR, pR := isAccBool(rhs); okR {

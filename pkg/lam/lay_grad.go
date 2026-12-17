@@ -2,6 +2,7 @@ package lam
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -912,6 +913,7 @@ func compileLayPlanAD(
 	// 1. Seed parameter leaf activity (`in_<cPrefix>`) and propagate forward across `plan.Stmts`:
 	var seedParamAct func(ty ast.TypeExpr, cPrefix string, subst map[string]LayDim, isActive bool) error
 	anonSeed := 0
+	seedLeafIdx := 0
 	seedParamAct = func(ty ast.TypeExpr, cPrefix string, subst map[string]LayDim, isActive bool) error {
 		if ty.Kind == ast.TypeArray && ty.Elem != nil && ty.Elem.Kind == ast.TypeNamed && len(ty.Elem.TypeArgs) == 0 {
 			if sd, ok := fullShapeMap[ty.Elem.Name]; ok && len(sd.DimParams) == 1 {
@@ -942,7 +944,8 @@ func compileLayPlanAD(
 			return err
 		}
 		if !hasBuf {
-			id := "in_" + sanitizeABIIdent(cPrefix)
+			id := plan.AllInputLeafIDs[seedLeafIdx]
+			seedLeafIdx++
 			if isActive && shapeHasFloat(plan.HostShapes[id]) {
 				actHost[id] = true
 			}
@@ -957,7 +960,8 @@ func compileLayPlanAD(
 			}
 		case ast.TypeArray:
 			_, _ = makeLayDimFromSpec(ty.Dim, subst, &anonSeed)
-			id := "in_" + sanitizeABIIdent(cPrefix)
+			id := plan.AllInputLeafIDs[seedLeafIdx]
+			seedLeafIdx++
 			if isActive && shapeHasFloat(plan.Bufs[id].ElemShape) {
 				actBuf[id] = true
 			}
@@ -1158,14 +1162,15 @@ func compileLayPlanAD(
 
 	// Materialize final parameter cotangents & construct `<Stem>Grad`:
 	gradArgs := make([]ast.Expr, len(normParams))
+	packLeafIdx := 0
 	for i, p := range normParams {
-		if !paramAct[i] || (paramCotTypes[i].Kind == ast.TypeBuiltin && paramCotTypes[i].Name == "ZeroCot") {
-			gradArgs[i] = astZeroCot()
-			continue
+		cotTy := paramCotTypes[i]
+		if !paramAct[i] {
+			cotTy = ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}
 		}
 		var err error
 		anonPack := 0
-		gradArgs[i], err = bwdScope.packParamCotangent(gBwdCore, p.Type, paramCotTypes[i], p.Name, nil, &anonPack)
+		gradArgs[i], err = bwdScope.packParamCotangent(gBwdCore, p.Type, cotTy, p.Name, nil, &anonPack, &packLeafIdx)
 		if err != nil {
 			return nil, err
 		}
@@ -1454,6 +1459,7 @@ func emitLayPrimalIntoGen(
 
 	// Unpack input parameters into `ssa_in_<cPrefix>`:
 	anonIn := 0
+	unpackLeafIdx := 0
 	var unpackParam func(ty ast.TypeExpr, expr ast.Expr, cPrefix string, subst map[string]LayDim) error
 	unpackParam = func(ty ast.TypeExpr, expr ast.Expr, cPrefix string, subst map[string]LayDim) error {
 		if ty.Kind == ast.TypeArray && ty.Elem != nil && ty.Elem.Kind == ast.TypeNamed && len(ty.Elem.TypeArgs) == 0 {
@@ -1486,7 +1492,8 @@ func emitLayPrimalIntoGen(
 			return err
 		}
 		if !hasBuf {
-			bindSSA("in_"+sanitizeABIIdent(cPrefix), expr)
+			bindSSA(plan.AllInputLeafIDs[unpackLeafIdx], expr)
+			unpackLeafIdx++
 			return nil
 		}
 		switch ty.Kind {
@@ -1507,7 +1514,8 @@ func emitLayPrimalIntoGen(
 			}
 		case ast.TypeArray:
 			_, _ = makeLayDimFromSpec(ty.Dim, subst, &anonIn)
-			bindSSA("in_"+sanitizeABIIdent(cPrefix), expr)
+			bindSSA(plan.AllInputLeafIDs[unpackLeafIdx], expr)
+			unpackLeafIdx++
 		}
 		return nil
 	}
@@ -1958,39 +1966,54 @@ func (s *layADScope) materializeBufCot(g *astGen, bufID string) (ast.Expr, bool,
 		return contribs[0].srcBufExpr, true, nil
 	}
 
-	// Fuse ALL `K` shifted and/or multi-consumer buffer cotangents into 1 single `collect:` dispatch!
-	viewExprs := make([]ast.Expr, len(contribs))
-	for i, c := range contribs {
-		ve := c.srcBufExpr
-		if c.shift != nil {
-			ve = astKw(ve, []string{"shift3d:", "by:", "halo:"}, []ast.Expr{
-				c.shift.dimsExpr,
-				c.shift.negDeltaExpr,
-				{Kind: ast.ExprSymbol, Sym: c.shift.haloMode},
-			})
+	// Fuse shifted and/or multi-consumer buffer cotangents in batches of <= 24 buffers
+	// so Metal kernels never exceed MSL's 31-buffer (`[[buffer(0..30)]]`) binding table limit!
+	const maxFusedCotBufs = 24
+	fuseBatch := func(batch []layBufCotContrib) ast.Expr {
+		if len(batch) == 1 && batch[0].shift == nil && batch[0].projFn == nil {
+			return batch[0].srcBufExpr
 		}
-		viewExprs[i] = ve
+		viewExprs := make([]ast.Expr, len(batch))
+		for i, c := range batch {
+			ve := c.srcBufExpr
+			if c.shift != nil {
+				ve = astKw(ve, []string{"shift3d:", "by:", "halo:"}, []ast.Expr{
+					c.shift.dimsExpr,
+					c.shift.negDeltaExpr,
+					{Kind: ast.ExprSymbol, Sym: c.shift.haloMode},
+				})
+			}
+			viewExprs[i] = ve
+		}
+		zipped := packExprTupleRight(viewExprs)
+		pz := g.freshParam("cz")
+		sg := g.subGen()
+		parts := unpackExprTupleRight(sg, astIdent(pz), len(batch))
+		var sumExpr ast.Expr
+		for i, c := range batch {
+			term := parts[i]
+			if c.projFn != nil {
+				term = c.projFn(sg, term)
+			}
+			if i == 0 {
+				sumExpr = term
+			} else {
+				sumExpr = sg.bind("csum", buildAddCotExpr(sg, cotElem, sumExpr, term))
+			}
+		}
+		return g.bind("dbuf", astKw(zipped, []string{"collect:"}, []ast.Expr{
+			astBlock([]string{pz}, sg.finish(sumExpr)),
+		}))
 	}
-	zipped := packExprTupleRight(viewExprs)
-	pz := g.freshParam("cz")
-	sg := g.subGen()
-	parts := unpackExprTupleRight(sg, astIdent(pz), len(contribs))
-	var sumExpr ast.Expr
-	for i, c := range contribs {
-		term := parts[i]
-		if c.projFn != nil {
-			term = c.projFn(sg, term)
-		}
-		if i == 0 {
-			sumExpr = term
-		} else {
-			sumExpr = sg.bind("csum", buildAddCotExpr(sg, cotElem, sumExpr, term))
-		}
+	work := append([]layBufCotContrib(nil), contribs...)
+	for len(work) > maxFusedCotBufs {
+		partial := fuseBatch(work[:maxFusedCotBufs])
+		next := make([]layBufCotContrib, 0, 1+len(work)-maxFusedCotBufs)
+		next = append(next, layBufCotContrib{srcBufExpr: partial})
+		next = append(next, work[maxFusedCotBufs:]...)
+		work = next
 	}
-	fused := g.bind("dbuf", astKw(zipped, []string{"collect:"}, []ast.Expr{
-		astBlock([]string{pz}, sg.finish(sumExpr)),
-	}))
-	return fused, true, nil
+	return fuseBatch(work), true, nil
 }
 
 func (s *layADScope) packParamCotangent(
@@ -2000,11 +2023,9 @@ func (s *layADScope) packParamCotangent(
 	cPrefix string,
 	subst map[string]LayDim,
 	anonCounter *int,
+	leafIdx *int,
 ) (ast.Expr, error) {
-	if cotTy.Kind == ast.TypeBuiltin && cotTy.Name == "ZeroCot" {
-		// Advance `anonCounter` consistently if needed
-		return astZeroCot(), nil
-	}
+	isZeroCot := cotTy.Kind == ast.TypeBuiltin && cotTy.Name == "ZeroCot"
 	if primalTy.Kind == ast.TypeArray && primalTy.Elem != nil && primalTy.Elem.Kind == ast.TypeNamed && len(primalTy.Elem.TypeArgs) == 0 {
 		if sd, ok := s.shapeMap[primalTy.Elem.Name]; ok && len(sd.DimParams) == 1 {
 			primalTy = ast.TypeExpr{Kind: ast.TypeNamed, Name: primalTy.Elem.Name, TypeArgs: []ast.DimSpec{primalTy.Dim}, Prec: primalTy.Elem.Prec}
@@ -2012,10 +2033,6 @@ func (s *layADScope) packParamCotangent(
 	}
 	if primalTy.Kind == ast.TypeNamed {
 		if sd, ok := s.shapeMap[primalTy.Name]; ok && len(sd.DimParams) > 0 {
-			cotSD, okCot := s.shapeMap[cotTy.Name]
-			if !okCot {
-				return ast.Expr{}, fmt.Errorf("internal error: missing cotangent container shape %q", cotTy.Name)
-			}
 			childSubst := make(map[string]LayDim, len(sd.DimParams))
 			for i, dp := range sd.DimParams {
 				d, err := makeLayDimFromSpec(primalTy.TypeArgs[i], subst, anonCounter)
@@ -2024,9 +2041,22 @@ func (s *layADScope) packParamCotangent(
 				}
 				childSubst[dp] = d
 			}
+			if isZeroCot {
+				zTy := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}
+				for _, sl := range sd.Slots {
+					if _, err := s.packParamCotangent(g, sl.Type, zTy, cPrefix+"_"+sl.Name, childSubst, anonCounter, leafIdx); err != nil {
+						return ast.Expr{}, err
+					}
+				}
+				return astZeroCot(), nil
+			}
+			cotSD, okCot := s.shapeMap[cotTy.Name]
+			if !okCot {
+				return ast.Expr{}, fmt.Errorf("internal error: missing cotangent container shape %q", cotTy.Name)
+			}
 			args := make([]ast.Expr, len(sd.Slots))
 			for i, sl := range sd.Slots {
-				fa, err := s.packParamCotangent(g, sl.Type, cotSD.Slots[i].Type, cPrefix+"_"+sl.Name, childSubst, anonCounter)
+				fa, err := s.packParamCotangent(g, sl.Type, cotSD.Slots[i].Type, cPrefix+"_"+sl.Name, childSubst, anonCounter, leafIdx)
 				if err != nil {
 					return ast.Expr{}, err
 				}
@@ -2042,7 +2072,11 @@ func (s *layADScope) packParamCotangent(
 		return ast.Expr{}, err
 	}
 	if !hasBuf {
-		id := "in_" + sanitizeABIIdent(cPrefix)
+		id := s.plan.AllInputLeafIDs[*leafIdx]
+		*leafIdx++
+		if isZeroCot {
+			return astZeroCot(), nil
+		}
 		expr, _, err := s.materializeHostCot(g, id)
 		return expr, err
 	}
@@ -2052,22 +2086,29 @@ func (s *layADScope) packParamCotangent(
 		parts := make([]ast.Expr, len(primalTy.Tuple))
 		for i, el := range primalTy.Tuple {
 			var elCot ast.TypeExpr
-			if cotTy.Kind == ast.TypeTuple && i < len(cotTy.Tuple) {
+			if !isZeroCot && cotTy.Kind == ast.TypeTuple && i < len(cotTy.Tuple) {
 				elCot = cotTy.Tuple[i]
 			} else {
 				elCot = ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}
 			}
-			pe, err := s.packParamCotangent(g, el, elCot, fmt.Sprintf("%s_%d", cPrefix, i), subst, anonCounter)
+			pe, err := s.packParamCotangent(g, el, elCot, fmt.Sprintf("%s_%d", cPrefix, i), subst, anonCounter, leafIdx)
 			if err != nil {
 				return ast.Expr{}, err
 			}
 			parts[i] = pe
 		}
+		if isZeroCot {
+			return astZeroCot(), nil
+		}
 		return packExprTupleRight(parts), nil
 
 	case ast.TypeArray:
 		_, _ = makeLayDimFromSpec(primalTy.Dim, subst, anonCounter)
-		id := "in_" + sanitizeABIIdent(cPrefix)
+		id := s.plan.AllInputLeafIDs[*leafIdx]
+		*leafIdx++
+		if isZeroCot {
+			return astZeroCot(), nil
+		}
 		expr, _, err := s.materializeBufCot(g, id)
 		return expr, err
 	}
@@ -2243,7 +2284,7 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 				if e.SendKind == ast.SendValue && e.Selector == "at:" && len(e.Args) == 1 && e.Receiver != nil && e.Receiver.Kind == ast.ExprIdent {
 					if bc, isActBuf := activeBufByVar[e.Receiver.Sym]; isActBuf {
 						seq++
-						tp := fmt.Sprintf("__hat_%d", seq)
+						tp := fmt.Sprintf("hat_%d", seq)
 						extracted = append(extracted, hostExtractedBufAt{
 							tempParam:  tp,
 							bufID:      bc.BufID,
@@ -2323,7 +2364,9 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 			valExpr = astKw(s.fwdBuf[ex.bufID], []string{"at:"}, []ast.Expr{idxBound})
 		}
 		extractedIdxBound[i] = idxBound
-		inExprs = append(inExprs, valExpr)
+		valBound := g.bind("hval", valExpr)
+		inSubst[ex.tempParam] = valBound
+		inExprs = append(inExprs, valBound)
 	}
 
 	lowerer := newANFLowerer(peRes.Corpus)
@@ -2350,43 +2393,72 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		}
 	}
 	baseEx := len(st.HostInVars) + len(st.HostBufCaps)
+	var activeBufOrder []string
+	exIndicesByBuf := map[string][]int{}
 	for i, ex := range extracted {
-		dAt := grads[baseEx+i]
-		if dAt.Kind == ast.ExprZeroCot {
+		if grads[baseEx+i].Kind == ast.ExprZeroCot {
 			continue
 		}
-		cotElem := CotShape(ex.elemShape)
-		sg := g.subGen()
-		zEl, err := buildZeroExpr(sg, cotElem, nil)
+		if _, seen := exIndicesByBuf[ex.bufID]; !seen {
+			activeBufOrder = append(activeBufOrder, ex.bufID)
+		}
+		exIndicesByBuf[ex.bufID] = append(exIndicesByBuf[ex.bufID], i)
+	}
+	for _, bid := range activeBufOrder {
+		idxs := exIndicesByBuf[bid]
+		cotElem := CotShape(extracted[idxs[0]].elemShape)
+		sgZ := g.subGen()
+		zEl, err := buildZeroExpr(sgZ, cotElem, nil)
 		if err != nil {
 			return err
 		}
-		zBound := g.bind("zat", sg.finish(zEl).Result)
-		if len(sg.stmts) > 0 {
-			g.temps = append(g.temps, sg.temps...)
-			g.stmts = append(g.stmts, sg.stmts...)
+		zBound := g.bind("zat", sgZ.finish(zEl).Result)
+		if len(sgZ.stmts) > 0 {
+			g.temps = append(g.temps, sgZ.temps...)
+			g.stmts = append(g.stmts, sgZ.stmts...)
+		}
+		dAtBounds := make([]ast.Expr, len(idxs))
+		for k, i := range idxs {
+			dAtBounds[k] = g.bind("hd", grads[baseEx+i])
+		}
+		iotaExpr := astUnary(astUnary(s.fwdBuf[bid], "length"), "iota")
+		if shapeHasArray(cotElem) {
+			for k, i := range idxs {
+				pi := g.freshParam("ai")
+				matchCond := astBin(astIdent(pi), "=", extractedIdxBound[i])
+				if extractedGuardBound[i] != nil {
+					matchCond = astBin(*extractedGuardBound[i], "&", matchCond)
+				}
+				selResult := astKw(matchCond, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+					astBlock(nil, ast.Body{Result: dAtBounds[k]}),
+					astBlock(nil, ast.Body{Result: zBound}),
+				})
+				oneHot := g.bind("dhat", astKw(iotaExpr, []string{"collect:"}, []ast.Expr{
+					astBlock([]string{pi}, ast.Body{Result: selResult}),
+				}))
+				s.cotBuf[bid] = append(s.cotBuf[bid], layBufCotContrib{srcBufExpr: oneHot})
+			}
+			continue
 		}
 		pi := g.freshParam("ai")
-		iotaExpr := astUnary(astUnary(s.fwdBuf[ex.bufID], "length"), "iota")
-		matchCond := astBin(astIdent(pi), "=", extractedIdxBound[i])
-		if extractedGuardBound[i] != nil {
-			matchCond = astBin(*extractedGuardBound[i], "&", matchCond)
-		}
-		var selResult ast.Expr
-		if shapeHasArray(cotElem) {
-			selResult = astKw(matchCond, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
-				astBlock(nil, ast.Body{Result: dAt}),
-				astBlock(nil, ast.Body{Result: zBound}),
-			})
-		} else {
-			selResult = astKw(matchCond, []string{"select:", "else:"}, []ast.Expr{dAt, zBound})
+		cg := g.subGen()
+		cur := zBound
+		for k, i := range idxs {
+			matchCond := astBin(astIdent(pi), "=", extractedIdxBound[i])
+			if extractedGuardBound[i] != nil {
+				matchCond = astBin(*extractedGuardBound[i], "&", matchCond)
+			}
+			term := astKw(matchCond, []string{"select:", "else:"}, []ast.Expr{dAtBounds[k], zBound})
+			if k == 0 {
+				cur = cg.bind("hacc", term)
+			} else {
+				cur = cg.bind("hacc", buildAddCotExpr(cg, cotElem, cur, term))
+			}
 		}
 		oneHot := g.bind("dhat", astKw(iotaExpr, []string{"collect:"}, []ast.Expr{
-			astBlock([]string{pi}, ast.Body{
-				Result: selResult,
-			}),
+			astBlock([]string{pi}, cg.finish(cur)),
 		}))
-		s.cotBuf[ex.bufID] = append(s.cotBuf[ex.bufID], layBufCotContrib{srcBufExpr: oneHot})
+		s.cotBuf[bid] = append(s.cotBuf[bid], layBufCotContrib{srcBufExpr: oneHot})
 	}
 	return nil
 }
@@ -2911,16 +2983,37 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 
 	// 2. Per-element VJP over `{ view. (view length) iota }` where element `(el, idx)` receives per-leaf
 	// cotangent `dLeaf_k = dOut_k` (for `LayFoldAdd`) or `(idx = winIdx) select: dOut_k else: 0.0` (for selection)!
+	var selKeyLeaves []int
+	for keyLeaf := range winIdxByKey {
+		selKeyLeaves = append(selKeyLeaves, keyLeaf)
+	}
+	sort.Ints(selKeyLeaves)
+	wonParamByKey := make(map[int]string, len(selKeyLeaves))
+	var wonParams []string
+	for _, keyLeaf := range selKeyLeaves {
+		wp := g.freshParam("swon")
+		wonParamByKey[keyLeaf] = wp
+		wonParams = append(wonParams, wp)
+	}
+
 	candLeafExprs := make([]ast.Expr, len(fp.Rules))
 	anyElemFloat := false
 	for k, r := range fp.Rules {
 		if IsFloatKind(r.LeafKind) && (r.Op == LayFoldAdd || r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) {
 			candExpr := r.Expr
-			if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && r.HasFilter {
-				candExpr = astKw(r.FilterExpr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
-					astBlock(nil, ast.Body{Result: r.Expr}),
-					astBlock(nil, ast.Body{Result: assocScalarZeroExpr(r.LeafKind)}),
-				})
+			if r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin {
+				if r.HasFilter {
+					candExpr = astKw(r.FilterExpr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+						astBlock(nil, ast.Body{Result: candExpr}),
+						astBlock(nil, ast.Body{Result: assocScalarZeroExpr(r.LeafKind)}),
+					})
+				}
+				if wp, ok := wonParamByKey[r.KeyLeaf]; ok {
+					candExpr = astKw(astIdent(wp), []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+						astBlock(nil, ast.Body{Result: candExpr}),
+						astBlock(nil, ast.Body{Result: assocScalarZeroExpr(r.LeafKind)}),
+					})
+				}
 			}
 			candLeafExprs[k] = candExpr
 			anyElemFloat = true
@@ -2933,11 +3026,20 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 	}
 	off := 0
 	candTupleExpr := unflattenScalarExprsToShape(candLeafExprs, &off, accConcrete)
+	adParamNames := append([]string{fp.ElemParam}, wonParams...)
+	adParamShapes := make([]Shape, 0, 1+len(wonParams))
+	adParamShapes = append(adParamShapes, elemSh)
+	adParamAct := make([]bool, 0, 1+len(wonParams))
+	adParamAct = append(adParamAct, viewAct)
+	for range wonParams {
+		adParamShapes = append(adParamShapes, ScalarShape(KindBool))
+		adParamAct = append(adParamAct, false)
+	}
 	ad, activeCapIdx, activeCapCotShapes, err := s.lowerPlyBlockAD(
 		ast.Body{Result: candTupleExpr},
-		[]string{fp.ElemParam},
-		[]Shape{elemSh},
-		[]bool{viewAct},
+		adParamNames,
+		adParamShapes,
+		adParamAct,
 		st.HostCaps,
 		st.HostCapShapes,
 		st.BufCaps,
@@ -2977,6 +3079,9 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 	elemDOut := sg.bind("edout", unflattenScalarExprsToShape(elemDOutLeaves, &offD, accConcrete))
 
 	fwdIns := []ast.Expr{elE}
+	for _, keyLeaf := range selKeyLeaves {
+		fwdIns = append(fwdIns, astBin(idxE, "=", winIdxByKey[keyLeaf]))
+	}
 	for _, hc := range st.HostCaps {
 		fwdIns = append(fwdIns, s.fwdHost[hc])
 	}
@@ -2991,6 +3096,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 	if err != nil {
 		return err
 	}
+	capGradOffset := 1 + len(wonParams)
 
 	if !viewAct {
 		capsTupleSh := TupleShapeOrSingle(activeCapCotShapes)
@@ -3000,7 +3106,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 		}
 		capCots := make([]ast.Expr, len(activeCapIdx))
 		for k, ci := range activeCapIdx {
-			capCots[k] = grads[1+ci]
+			capCots[k] = grads[capGradOffset+ci]
 		}
 		bwdCapsBuf := g.bind("dscap", astKw(zipViewIdx, []string{"collect:"}, []ast.Expr{
 			astBlock([]string{pPair}, sg.finish(packExprTupleRight(capCots))),
@@ -3022,7 +3128,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 	var allSlots []ast.Expr
 	allSlots = append(allSlots, grads[0])
 	for _, ci := range activeCapIdx {
-		allSlots = append(allSlots, grads[1+ci])
+		allSlots = append(allSlots, grads[capGradOffset+ci])
 	}
 	totalSlots := len(allSlots)
 	bwdBuf := g.bind("dsel", astKw(zipViewIdx, []string{"collect:"}, []ast.Expr{
@@ -3590,10 +3696,18 @@ func unflattenScalarExprsToShape(leaves []ast.Expr, off *int, sh Shape) ast.Expr
 		if sh.ArrayLen <= 0 {
 			return astZeroCot()
 		}
-		idxName := "__arr_i"
+		idxName := "arri"
 		sel := elems[sh.ArrayLen-1]
 		for i := sh.ArrayLen - 2; i >= 0; i-- {
-			sel = astKw(astBin(astIdent(idxName), "=", astInt(i)), []string{"select:", "else:"}, []ast.Expr{elems[i], sel})
+			cond := astBin(astIdent(idxName), "=", astInt(i))
+			if shapeHasArray(*sh.Elem) {
+				sel = astKw(cond, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+					astBlock(nil, ast.Body{Result: elems[i]}),
+					astBlock(nil, ast.Body{Result: sel}),
+				})
+			} else {
+				sel = astKw(cond, []string{"select:", "else:"}, []ast.Expr{elems[i], sel})
+			}
 		}
 		return astKw(astUnary(astInt(sh.ArrayLen), "iota"), []string{"collect:"}, []ast.Expr{
 			astBlock([]string{idxName}, ast.Body{Result: sel}),

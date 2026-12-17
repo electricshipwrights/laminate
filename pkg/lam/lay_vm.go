@@ -31,7 +31,7 @@ const (
 // wide accumulator shapes would otherwise exceed Metal's 32 KB threadgroup memory budget.
 func LayFoldTreeDims(fp *LayFoldPlan) (tgSize, maxGroups int) {
 	estBytes := 16
-	for _, r := range fp.Rules {
+	for k, r := range fp.Rules {
 		if r.LeafKind == KindZeroCot {
 			continue
 		}
@@ -44,6 +44,9 @@ func LayFoldTreeDims(fp *LayFoldPlan) (tgSize, maxGroups int) {
 			estBytes += 4
 		}
 		if r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin {
+			estBytes += 4
+		}
+		if r.CarriesCandidateFault(k) {
 			estBytes += 4
 		}
 		estBytes += 1 // ok%d
@@ -1100,16 +1103,20 @@ func combineVMFoldAcc(plan *LayFoldPlan, left, right []vmFoldLeafState) []vmFold
 				out[k] = rv
 			} else if !rv.valid {
 				out[k] = lv
+			} else if !lv.b && r.LazyGuard {
+				out[k] = vmFoldLeafState{kind: KindBool, b: false, valid: true, fault: lv.fault}
 			} else {
-				out[k] = vmFoldLeafState{kind: KindBool, b: lv.b && rv.b, valid: true}
+				out[k] = vmFoldLeafState{kind: KindBool, b: lv.b && rv.b, valid: true, fault: lv.fault | rv.fault}
 			}
 		case LayFoldBoolOr:
 			if !lv.valid {
 				out[k] = rv
 			} else if !rv.valid {
 				out[k] = lv
+			} else if lv.b && r.LazyGuard {
+				out[k] = vmFoldLeafState{kind: KindBool, b: true, valid: true, fault: lv.fault}
 			} else {
-				out[k] = vmFoldLeafState{kind: KindBool, b: lv.b || rv.b, valid: true}
+				out[k] = vmFoldLeafState{kind: KindBool, b: lv.b || rv.b, valid: true, fault: lv.fault | rv.fault}
 			}
 		case LayFoldSelectMax, LayFoldSelectMin:
 			lk, rk := left[r.KeyLeaf], right[r.KeyLeaf]
@@ -1233,8 +1240,7 @@ func execLayVMInject(
 			if valid {
 				svFault = collectValueFaultBits(sv) | checkValueNonFiniteFault(sv)
 			}
-			isSelPayload := (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && k != r.KeyLeaf
-			if !isSelPayload {
+			if !r.CarriesCandidateFault(k) {
 				totalFault |= svFault
 				svFault = FaultNone
 			}
@@ -1283,6 +1289,8 @@ func execLayVMInject(
 	stats.DRAMBytesRead += scratchBytes
 
 	// Pass 1: per-group `tgSize` reduction:
+	shortCircuitBool := fp.HasShortCircuitBool()
+	chunk := (n + stride - 1) / stride
 	partials := make([][]vmFoldLeafState, maxGroups)
 	partialActive := make([]bool, maxGroups)
 	for g := 0; g < numGroups; g++ {
@@ -1290,23 +1298,57 @@ func execLayVMInject(
 		tgActive := make([]bool, tgSize)
 		for tid := 0; tid < tgSize; tid++ {
 			gIdx := g*tgSize + tid
-			if gIdx >= n {
-				continue
+			if shortCircuitBool {
+				start := gIdx * chunk
+				if start >= n {
+					continue
+				}
+				end := start + chunk
+				if end > n {
+					end = n
+				}
+				cur := elemStates[start]
+				for i := start + 1; i < end; i++ {
+					cur = combineVMFoldAcc(fp, cur, elemStates[i])
+				}
+				tgSlots[tid] = cur
+				tgActive[tid] = true
+			} else {
+				if gIdx >= n {
+					continue
+				}
+				cur := elemStates[gIdx]
+				for i := gIdx + stride; i < n; i += stride {
+					cur = combineVMFoldAcc(fp, cur, elemStates[i])
+				}
+				tgSlots[tid] = cur
+				tgActive[tid] = true
 			}
-			cur := elemStates[gIdx]
-			for i := gIdx + stride; i < n; i += stride {
-				cur = combineVMFoldAcc(fp, cur, elemStates[i])
-			}
-			tgSlots[tid] = cur
-			tgActive[tid] = true
 		}
-		for half := tgSize / 2; half >= 1; half >>= 1 {
-			for tid := 0; tid < half; tid++ {
-				if tgActive[tid] && tgActive[tid+half] {
-					tgSlots[tid] = combineVMFoldAcc(fp, tgSlots[tid], tgSlots[tid+half])
-				} else if !tgActive[tid] && tgActive[tid+half] {
-					tgSlots[tid] = tgSlots[tid+half]
-					tgActive[tid] = true
+		if shortCircuitBool {
+			for step := 1; step < tgSize; step <<= 1 {
+				mask := (step << 1) - 1
+				for tid := 0; tid+step < tgSize; tid++ {
+					if (tid & mask) != 0 {
+						continue
+					}
+					if tgActive[tid] && tgActive[tid+step] {
+						tgSlots[tid] = combineVMFoldAcc(fp, tgSlots[tid], tgSlots[tid+step])
+					} else if !tgActive[tid] && tgActive[tid+step] {
+						tgSlots[tid] = tgSlots[tid+step]
+						tgActive[tid] = true
+					}
+				}
+			}
+		} else {
+			for half := tgSize / 2; half >= 1; half >>= 1 {
+				for tid := 0; tid < half; tid++ {
+					if tgActive[tid] && tgActive[tid+half] {
+						tgSlots[tid] = combineVMFoldAcc(fp, tgSlots[tid], tgSlots[tid+half])
+					} else if !tgActive[tid] && tgActive[tid+half] {
+						tgSlots[tid] = tgSlots[tid+half]
+						tgActive[tid] = true
+					}
 				}
 			}
 		}
@@ -1317,13 +1359,30 @@ func execLayVMInject(
 	}
 
 	// Pass 2: binary tree across `partials[0 .. maxGroups-1]`:
-	for half := maxGroups / 2; half >= 1; half >>= 1 {
-		for tid := 0; tid < half; tid++ {
-			if partialActive[tid] && partialActive[tid+half] {
-				partials[tid] = combineVMFoldAcc(fp, partials[tid], partials[tid+half])
-			} else if !partialActive[tid] && partialActive[tid+half] {
-				partials[tid] = partials[tid+half]
-				partialActive[tid] = true
+	if shortCircuitBool {
+		for step := 1; step < maxGroups; step <<= 1 {
+			mask := (step << 1) - 1
+			for tid := 0; tid+step < maxGroups; tid++ {
+				if (tid & mask) != 0 {
+					continue
+				}
+				if partialActive[tid] && partialActive[tid+step] {
+					partials[tid] = combineVMFoldAcc(fp, partials[tid], partials[tid+step])
+				} else if !partialActive[tid] && partialActive[tid+step] {
+					partials[tid] = partials[tid+step]
+					partialActive[tid] = true
+				}
+			}
+		}
+	} else {
+		for half := maxGroups / 2; half >= 1; half >>= 1 {
+			for tid := 0; tid < half; tid++ {
+				if partialActive[tid] && partialActive[tid+half] {
+					partials[tid] = combineVMFoldAcc(fp, partials[tid], partials[tid+half])
+				} else if !partialActive[tid] && partialActive[tid+half] {
+					partials[tid] = partials[tid+half]
+					partialActive[tid] = true
+				}
 			}
 		}
 	}
