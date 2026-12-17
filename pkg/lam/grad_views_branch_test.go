@@ -276,6 +276,15 @@ func TestGradThroughPegasusRootSolver(t *testing.T) {
 	}
 	origKD := c.KernelMap()["clipLevelRoot"]
 	vjpKD := c.KernelMap()["clipLevelRoot.vjp"]
+	bwdKD := c.KernelMap()["clipLevelRoot.bwd"]
+	tapeAnon := 0
+	tapeShape, err := ResolveTypeExpr(c, bwdKD.Params[0].Type, nil, &tapeAnon, true)
+	if err != nil {
+		t.Fatalf("ResolveTypeExpr(clipLevelRoot.Tape): %v", err)
+	}
+	if FlatCount(tapeShape) > 48 {
+		t.Fatalf("expected O(1)-register IFT Tape for clipLevelRoot (0 Pegasus iterations taped), got %d scalar slots", FlatCount(tapeShape))
+	}
 	var poly Value
 	var shapes []Shape
 	for _, p := range probs {
@@ -347,6 +356,79 @@ func TestGradThroughPegasusRootSolver(t *testing.T) {
 		for j := range got {
 			if math.Abs(float64(got[j]-cFlat[j])) > 1e-4*(1+math.Abs(float64(got[j]))) {
 				t.Errorf("VM gradient[%d] = %v but compiled C = %v", j, got[j], cFlat[j])
+			}
+		}
+
+		// PR #14 Review Comment #1:
+		// (a) Large ~100-unit skewed quad `(0,0), (150,9), (120,90), (30,75)` (`angle = 0.3`, `targetArea = 3463.2`)
+		//     must succeed without false F32-rounding `FAULT_NOCONVERGE` on VM, C, `c-emu`, and Metal (primal & `.vjp`).
+		makePoly := func(pts [4][2]float64) Value {
+			elSh := shapes[0].Elem
+			els := make([]Value, 4)
+			for i, pt := range pts {
+				v, sErr := ShapeVal(*elSh, []Value{FloatVal64(pt[0]), FloatVal64(pt[1])})
+				if sErr != nil {
+					t.Fatalf("ShapeVal(Complex): %v", sErr)
+				}
+				els[i] = v
+			}
+			av, aErr := ArrayVal(els)
+			if aErr != nil {
+				t.Fatalf("ArrayVal(poly): %v", aErr)
+			}
+			return av
+		}
+		largePoly := makePoly([4][2]float64{{0, 0}, {150, 9}, {120, 90}, {30, 75}})
+		largeIns := []Value{largePoly, FloatVal64(0.3), FloatVal64(3463.2)}
+		largeVjpIns := []Value{largePoly, FloatVal64(0.3), FloatVal64(3463.2), FloatVal64(1.0)}
+		primalPlan, err := LowerLayKernel(c, origKD)
+		if err != nil {
+			t.Fatalf("LowerLayKernel(clipLevelRoot): %v", err)
+		}
+		vmLarge, err := EvalLayKernel(primalPlan, largeIns)
+		if err != nil {
+			t.Fatalf("VM large quad clipLevelRoot failed: %v", err)
+		}
+		t.Logf("largeQuad VM=%.17g", vmLarge.AsF64())
+		vmLargeVjp, err := EvalLayKernel(vjpPlan, largeVjpIns)
+		if err != nil {
+			t.Fatalf("VM large quad clipLevelRoot.vjp failed: %v", err)
+		}
+		targets := []Target{TargetC, TargetCEmu}
+		if HasMetalDevice() {
+			targets = append(targets, TargetMetal)
+		}
+		for _, tgt := range targets {
+			pBatch, bErr := EvalCompiledLayBatch(primalPlan, [][]Value{largeIns}, tgt)
+			if bErr != nil || pBatch[0].Err != nil {
+				t.Fatalf("large quad clipLevelRoot failed on %v: %v / %v", tgt, bErr, pBatch)
+			}
+			if !ValuesApproxEqual(pBatch[0].Val, vmLarge, 1e-6, 1e-6) {
+				t.Fatalf("large quad clipLevelRoot %v=%v vs VM=%v", tgt, pBatch[0].Val, vmLarge)
+			}
+			gBatch, gErr := EvalCompiledLayBatch(vjpPlan, [][]Value{largeVjpIns}, tgt)
+			if gErr != nil || gBatch[0].Err != nil {
+				t.Fatalf("large quad clipLevelRoot.vjp failed on %v: %v / %v", tgt, gErr, gBatch)
+			}
+			if !ValuesApproxEqual(gBatch[0].Val, vmLargeVjp, 5e-5, 5e-5) {
+				t.Fatalf("large quad clipLevelRoot.vjp %v=%v vs VM=%v", tgt, gBatch[0].Val, vmLargeVjp)
+			}
+		}
+
+		// (b) Tiny `0.004`-unit square with unreachable `targetArea = 2.0e-5` (> `1.6e-5`) must raise `FAULT_NOCONVERGE`.
+		tinyPoly := makePoly([4][2]float64{{0, 0}, {0.004, 0}, {0.004, 0.004}, {0, 0.004}})
+		tinyUnreachable := []Value{tinyPoly, FloatVal64(0.0), FloatVal64(2.0e-5)}
+		_, vmTinyErr := EvalLayKernel(primalPlan, tinyUnreachable)
+		if fm, ok := ExtractRuntimeFault(vmTinyErr); !ok || fm&FaultNoConverge == 0 {
+			t.Fatalf("tiny unreachable quad expected VM FAULT_NOCONVERGE, got %v", vmTinyErr)
+		}
+		for _, tgt := range targets {
+			tBatch, tErr := EvalCompiledLayBatch(primalPlan, [][]Value{tinyUnreachable}, tgt)
+			if tErr != nil {
+				t.Fatalf("EvalCompiledLayBatch(tinyUnreachable, %v): %v", tgt, tErr)
+			}
+			if fm, ok := ExtractRuntimeFault(tBatch[0].Err); !ok || fm&FaultNoConverge == 0 {
+				t.Fatalf("tiny unreachable quad expected %v FAULT_NOCONVERGE, got %v", tgt, tBatch[0].Err)
 			}
 		}
 	}
