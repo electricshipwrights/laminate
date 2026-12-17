@@ -1662,6 +1662,16 @@ func layBufViewToExpr(dialect ast.SyntaxDialect, vw *LayBufView, ssaName func(st
 			haloSym,
 		)
 	case LayViewZip:
+		if vw.ElemShape.TupleArity >= 3 {
+			elems := make([]ast.Expr, 0, vw.ElemShape.TupleArity)
+			cur := vw
+			for i := 0; i < vw.ElemShape.TupleArity-1 && cur != nil && cur.Kind == LayViewZip; i++ {
+				elems = append(elems, layBufViewToExpr(dialect, cur.Left, ssaName))
+				cur = cur.Right
+			}
+			elems = append(elems, layBufViewToExpr(dialect, cur, ssaName))
+			return astMakeTuple(elems)
+		}
 		return astTuple2(layBufViewToExpr(dialect, vw.Left, ssaName), layBufViewToExpr(dialect, vw.Right, ssaName))
 	}
 	return astZeroCot()
@@ -1674,6 +1684,16 @@ func reconstructLayValExpr(dialect ast.SyntaxDialect, v LayVal, ssaName func(str
 	case LayValBuf:
 		return layBufViewToExpr(dialect, v.View, ssaName)
 	case LayValPair:
+		if v.TupleArity >= 3 {
+			elems := make([]ast.Expr, 0, v.TupleArity)
+			cur := v
+			for i := 0; i < v.TupleArity-1 && cur.Kind == LayValPair; i++ {
+				elems = append(elems, reconstructLayValExpr(dialect, *cur.Left, ssaName))
+				cur = *cur.Right
+			}
+			elems = append(elems, reconstructLayValExpr(dialect, cur, ssaName))
+			return astMakeTuple(elems)
+		}
 		return astTuple2(reconstructLayValExpr(dialect, *v.Left, ssaName), reconstructLayValExpr(dialect, *v.Right, ssaName))
 	case LayValContainer:
 		kws := make([]string, len(v.SlotNames))
@@ -1889,17 +1909,12 @@ func (s *layADScope) viewHasActiveLeaf(vw *LayBufView) bool {
 }
 
 func buildNegatedI3TupleExpr(g *astGen, deltaExpr ast.Expr) ast.Expr {
-	dBound := g.bind("dl", deltaExpr)
-	dx, rest := g.unpackPair(dBound)
-	dy, dz := g.unpackPair(rest)
-	return g.bind("ndl", ast.Expr{
-		Kind: ast.ExprTuple,
-		Tuple: []ast.Expr{
-			g.prim(ast.OpNeg, dx),
-			g.prim(ast.OpNeg, dy),
-			g.prim(ast.OpNeg, dz),
-		},
-	})
+	dParts := g.unpackTuple(g.bind("dl", deltaExpr), 3)
+	return g.bind("ndl", astMakeTuple([]ast.Expr{
+		g.prim(ast.OpNeg, dParts[0]),
+		g.prim(ast.OpNeg, dParts[1]),
+		g.prim(ast.OpNeg, dParts[2]),
+	}))
 }
 
 func (s *layADScope) dimWitnessViewExpr(g *astGen, dim LayDim) (ast.Expr, error) {
@@ -3602,50 +3617,19 @@ func TupleShapeOrSingle(shapes []Shape) Shape {
 }
 
 func packExprTupleRight(exprs []ast.Expr) ast.Expr {
-	if len(exprs) == 0 {
-		return astZeroCot()
-	}
-	if len(exprs) == 1 {
-		return exprs[0]
-	}
-	cur := exprs[len(exprs)-1]
-	for i := len(exprs) - 2; i >= 0; i-- {
-		cur = astTuple2(exprs[i], cur)
-	}
-	return cur
+	return astMakeTuple(exprs)
 }
 
 func unpackExprTupleRight(g *astGen, expr ast.Expr, count int) []ast.Expr {
-	if count == 0 {
-		return nil
-	}
-	if count == 1 {
-		return []ast.Expr{expr}
-	}
-	out := make([]ast.Expr, count)
-	cur := g.bind("ut", expr)
-	for i := 0; i < count-1; i++ {
-		l, r := g.unpackPair(cur)
-		out[i] = l
-		cur = r
-	}
-	out[count-1] = cur
-	return out
+	return g.unpackTuple(g.bind("ut", expr), count)
 }
 
 func unpackExprTupleSlotRight(g *astGen, expr ast.Expr, total int, idx int) ast.Expr {
 	if total <= 1 {
 		return expr
 	}
-	cur := g.bind("us", expr)
-	for i := 0; i < total-1; i++ {
-		l, r := g.unpackPair(cur)
-		if i == idx {
-			return l
-		}
-		cur = r
-	}
-	return cur
+	parts := g.unpackTuple(g.bind("us", expr), total)
+	return parts[idx]
 }
 
 func flattenExprToScalarLeaves(g *astGen, expr ast.Expr, sh Shape) []ast.Expr {
@@ -3656,10 +3640,11 @@ func flattenExprToScalarLeaves(g *astGen, expr ast.Expr, sh Shape) []ast.Expr {
 		case KindFloat, KindFloat64, KindFloatLit, KindInt, KindBool, KindZeroCot:
 			out = append(out, e)
 		case KindPair:
-			b := g.bind("fp", e)
-			l, r := g.unpackPair(b)
-			rec(l, *s.Left)
-			rec(r, *s.Right)
+			children := TupleChildShapes(s)
+			parts := g.unpackTuple(g.bind("fp", e), len(children))
+			for i, ch := range children {
+				rec(parts[i], ch)
+			}
 		case KindShape:
 			b := g.bind("fs", e)
 			for i, sl := range s.SlotShapes {
@@ -3683,9 +3668,12 @@ func unflattenScalarExprsToShape(dialect ast.SyntaxDialect, leaves []ast.Expr, o
 		*off++
 		return v
 	case KindPair:
-		l := unflattenScalarExprsToShape(dialect, leaves, off, *sh.Left)
-		r := unflattenScalarExprsToShape(dialect, leaves, off, *sh.Right)
-		return astTuple2(l, r)
+		children := TupleChildShapes(sh)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			elems[i] = unflattenScalarExprsToShape(dialect, leaves, off, ch)
+		}
+		return astMakeTuple(elems)
 	case KindShape:
 		fields := make([]ast.Expr, len(sh.SlotShapes))
 		for i, sl := range sh.SlotShapes {

@@ -149,7 +149,12 @@ func (c *Corpus) BodyCostUnits(b Body, selfType string) (int, int) {
 			}
 			return cSum, pSum
 		case ExprSend:
-			cSum, pSum := 0, 0
+			// Immediately-applied 0-param scoped `{ ... }` block in Scala pays only its inner body cost.
+			if c.Dialect == DialectScala && e.Op == OpApplyQuot && len(e.Args) == 0 &&
+				e.Receiver != nil && e.Receiver.Kind == ExprBlock && len(e.Receiver.BlockPars) == 0 && e.Receiver.BlockBody != nil {
+				return bodyCost(*e.Receiver.BlockBody)
+			}
+			cSum, pSum := 0, e.NamedArgCount
 			for _, arg := range e.Args {
 				ac, ap := exprCost(arg)
 				cSum += ac
@@ -158,7 +163,7 @@ func (c *Corpus) BodyCostUnits(b Body, selfType string) (int, int) {
 			switch e.SendKind {
 			case SendShapeCtor, SendShapeFromTuple:
 				// Static shape qualifier pays 0.00; each constructor argument slot pays 0.05.
-				return cSum, pSum + len(e.Args)
+				return cSum, (pSum - e.NamedArgCount) + len(e.Args)
 			case SendModuleMethod:
 				// Static module qualifier pays 0.00; the module ply send pays 1.00.
 				return cSum + 20, pSum
@@ -168,14 +173,19 @@ func (c *Corpus) BodyCostUnits(b Body, selfType string) (int, int) {
 					cSum += rc
 					pSum += rp
 				}
+				if e.Op == OpCopy {
+					// `.copy(...)` pays 0.00 compute and 0.05 per updated field slot (§8.2).
+					return cSum, (pSum - e.NamedArgCount) + len(e.Args)
+				}
+				effSel := e.EffectiveSelector(c.Dialect)
+				if e.Receiver != nil && effSel != "" && len(e.Args) == 0 && isSlotRead(*e.Receiver, effSel) {
+					return cSum, pSum + 1 // 0.05 shape slot read
+				}
 				if pc, pp, isPrim := PrimOpCostUnits(e.Op); isPrim {
 					return cSum + pc, pSum + pp
 				}
 				if pc, pp, isPrim := PrimSelectorCostUnits(e.Selector); isPrim {
 					return cSum + pc, pSum + pp
-				}
-				if e.Receiver != nil && isSlotRead(*e.Receiver, e.Selector) {
-					return cSum, pSum + 1 // 0.05 shape slot read
 				}
 				// User instance ply send: 1.00
 				return cSum + 20, pSum
@@ -278,7 +288,7 @@ func ComputeMethodStats(c *Corpus) []MethodStat {
 				if e.Receiver != nil {
 					countExpr(*e.Receiver)
 				}
-				instSelRefs[e.Selector]++
+				instSelRefs[e.EffectiveSelector(c.Dialect)]++
 			}
 		}
 	}

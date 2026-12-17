@@ -231,9 +231,11 @@ func (v LayVal) AsBufView() (*LayBufView, error) {
 			return nil, fmt.Errorf("cannot zip buffers of mismatched dimensions %s and %s in '{ ... }'",
 				lv.Dim.Display(), rv.Dim.Display())
 		}
+		elSh := PairShape(lv.ElemShape, rv.ElemShape)
+		elSh.TupleArity = v.TupleArity
 		return &LayBufView{
 			Kind:      LayViewZip,
-			ElemShape: PairShape(lv.ElemShape, rv.ElemShape),
+			ElemShape: elSh,
 			Dim:       lv.Dim,
 			Left:      lv,
 			Right:     rv,
@@ -1047,6 +1049,47 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 		), nil
 	}
 	if v.Kind == LayValPair {
+		if v.TupleArity >= 3 {
+			elemExprs := make([]ast.Expr, v.TupleArity)
+			elemShapes := make([]Shape, v.TupleArity)
+			var inVars []string
+			var inShapes []Shape
+			seenIn := map[string]bool{}
+			cur := v
+			for i := 0; i < v.TupleArity; i++ {
+				var part LayVal
+				if i < v.TupleArity-1 && cur.Kind == LayValPair {
+					part = *cur.Left
+					cur = *cur.Right
+				} else {
+					part = cur
+				}
+				ph, err := l.packHostVal(part)
+				if err != nil {
+					return LayVal{}, err
+				}
+				pc := DefaultConcreteShape(ph.HostShape)
+				pc.TupleArity = ph.HostShape.TupleArity
+				phC, err := l.coerceHostToConcrete(ph, pc)
+				if err != nil {
+					return LayVal{}, err
+				}
+				elemExprs[i] = astIdent(phC.HostVar)
+				elemShapes[i] = pc
+				if !seenIn[phC.HostVar] {
+					seenIn[phC.HostVar] = true
+					inVars = append(inVars, phC.HostVar)
+					inShapes = append(inShapes, pc)
+				}
+			}
+			return l.emitHostExpr(
+				ast.Expr{Kind: ast.ExprTuple, Tuple: elemExprs},
+				inVars,
+				inShapes,
+				nil,
+				TupleShape(elemShapes),
+			), nil
+		}
 		lh, err := l.packHostVal(*v.Left)
 		if err != nil {
 			return LayVal{}, err
@@ -1056,7 +1099,9 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 			return LayVal{}, err
 		}
 		lc := DefaultConcreteShape(lh.HostShape)
+		lc.TupleArity = lh.HostShape.TupleArity
 		rc := DefaultConcreteShape(rh.HostShape)
+		rc.TupleArity = rh.HostShape.TupleArity
 		lhC, err := l.coerceHostToConcrete(lh, lc)
 		if err != nil {
 			return LayVal{}, err
@@ -1067,10 +1112,18 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 		}
 		sh := PairShape(lc, rc)
 		sh.TupleArity = v.TupleArity
+		var inVars []string
+		var inShapes []Shape
+		inVars = append(inVars, lhC.HostVar)
+		inShapes = append(inShapes, lc)
+		if rhC.HostVar != lhC.HostVar {
+			inVars = append(inVars, rhC.HostVar)
+			inShapes = append(inShapes, rc)
+		}
 		return l.emitHostExpr(
 			astTuple2(astIdent(lhC.HostVar), astIdent(rhC.HostVar)),
-			[]string{lhC.HostVar, rhC.HostVar},
-			[]Shape{lc, rc},
+			inVars,
+			inShapes,
 			nil,
 			sh,
 		), nil
@@ -1386,9 +1439,11 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 		args[i] = av
 	}
 
+	effSel := e.EffectiveSelector(dialect)
+
 	// Block unquoting:
 	if recv.Kind == LayValQuot {
-		if op == ast.OpApplyQuot {
+		if op == ast.OpApplyQuot || op == ast.OpAt {
 			if len(recv.BlockPars) != len(args) {
 				return LayVal{}, fmt.Errorf("%s expects %d block arguments, got %d",
 					ast.FormatSendLabel(dialect, e), len(recv.BlockPars), len(args))
@@ -1404,20 +1459,43 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 
 	// Container `shape` slot readers & instance methods:
 	if recv.Kind == LayValContainer {
-		if e.Selector != "" {
+		if op == ast.OpCopy {
+			nextFields := make([]LayVal, len(recv.Fields))
+			copy(nextFields, recv.Fields)
+			for k, kw := range e.Keywords {
+				found := false
+				for i, sn := range recv.SlotNames {
+					if sn == kw {
+						nextFields[i] = args[k]
+						found = true
+						break
+					}
+				}
+				if !found {
+					return LayVal{}, fmt.Errorf("container case class %s has no field %q in .copy(...)", recv.ShapeName, kw)
+				}
+			}
+			sd := l.shapeMap[recv.ShapeName]
+			return l.constructContainerShape(sd, nextFields)
+		}
+		if effSel != "" {
 			for i, sn := range recv.SlotNames {
-				if e.Selector == sn && len(args) == 0 {
+				if effSel == sn && len(args) == 0 {
 					return recv.Fields[i], nil
 				}
 			}
-			if md, ok := l.corpus.LookupInstanceMethod(recv.ShapeName, e.Selector); ok {
+			if md, ok := l.corpus.LookupInstanceMethod(recv.ShapeName, effSel); ok {
+				callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+				if rErr != nil {
+					return LayVal{}, rErr
+				}
 				callee := &layEnv{
 					vars:    make(map[string]LayVal, len(md.Params)),
 					hasSelf: true,
 					self:    recv,
 				}
 				for i, p := range md.Params {
-					callee.vars[p] = args[i]
+					callee.vars[p] = callArgs[i]
 				}
 				return l.evalBody(md.Body, callee)
 			}
@@ -1427,15 +1505,19 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 
 	// User `Buffer` instance method or stage primitive on runtime `.lay` Buffers:
 	if recv.IsBufferOrZip() {
-		if e.Selector != "" {
-			if md, ok := l.corpus.LookupInstanceMethod("Buffer", e.Selector); ok {
+		if effSel != "" {
+			if md, ok := l.corpus.LookupInstanceMethod("Buffer", effSel); ok {
+				callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+				if rErr != nil {
+					return LayVal{}, rErr
+				}
 				callee := &layEnv{
 					vars:    make(map[string]LayVal, len(md.Params)),
 					hasSelf: true,
 					self:    recv,
 				}
 				for i, p := range md.Params {
-					callee.vars[p] = args[i]
+					callee.vars[p] = callArgs[i]
 				}
 				return l.evalBody(md.Body, callee)
 			}
@@ -1477,16 +1559,20 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 	}
 
 	// User `.lam` / `.lay` instance method on host value or Tuple:
-	if e.Selector != "" {
-		if md, ok := l.corpus.LookupInstanceMethod(recv.ReceiverTypeName(), e.Selector); ok {
+	if effSel != "" {
+		if md, ok := l.corpus.LookupInstanceMethod(recv.ReceiverTypeName(), effSel); ok {
+			callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+			if rErr != nil {
+				return LayVal{}, rErr
+			}
 			allHost := !md.IsLay && (recv.Kind == LayValHost || recv.Kind == LayValPair)
-			for _, av := range args {
+			for _, av := range callArgs {
 				if av.IsBufferOrZip() || av.Kind == LayValContainer || av.Kind == LayValQuot || av.Kind == LayValSymbol {
 					allHost = false
 				}
 			}
 			if allHost {
-				if okHost, hv, err := l.tryCallPureLamMethod(md, true, recv, args); okHost || err != nil {
+				if okHost, hv, err := l.tryCallPureLamMethod(md, true, recv, callArgs); okHost || err != nil {
 					return hv, err
 				}
 			}
@@ -1496,7 +1582,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 				self:    recv,
 			}
 			for i, p := range md.Params {
-				callee.vars[p] = args[i]
+				callee.vars[p] = callArgs[i]
 			}
 			return l.evalBody(md.Body, callee)
 		}
@@ -1985,7 +2071,7 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 			Kind: LayValBuf,
 			View: &LayBufView{
 				Kind:      LayViewZip,
-				ElemShape: PairShape(view.ElemShape, otherView.ElemShape),
+				ElemShape: TupleShape([]Shape{view.ElemShape, otherView.ElemShape}),
 				Dim:       view.Dim,
 				Left:      view,
 				Right:     otherView,

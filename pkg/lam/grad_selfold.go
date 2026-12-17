@@ -581,13 +581,11 @@ func tryPlanSelectionReduce(
 			case opLitZeroCot:
 				expr = astZeroCot()
 			case opPairMake:
-				expr = astTuple2(sEnv[st.Args[0]], sEnv[st.Args[1]])
+				expr = astPrependTupleElem(sg, sEnv[st.Args[0]], sEnv[st.Args[1]], st.DstShape.TupleArity)
 			case opPairLeft:
-				l, _ := sg.unpackPair(sEnv[st.Args[0]])
-				expr = l
+				expr = astPairLeftForShape(sg, sEnv[st.Args[0]], stepFn.VarShapes[st.Args[0]])
 			case opPairRight:
-				_, r := sg.unpackPair(sEnv[st.Args[0]])
-				expr = r
+				expr = astPairRightForShape(sg, sEnv[st.Args[0]], stepFn.VarShapes[st.Args[0]])
 			case opShapeMake:
 				if hasAnySelS(tags[st.Dst]) {
 					flds := make([]ast.Expr, len(st.Args))

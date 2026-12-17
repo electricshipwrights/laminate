@@ -84,12 +84,57 @@ func EffectiveTupleArity(s Shape) int {
 	return n
 }
 
+// TupleChildShapes returns the direct element shapes of a `KindPair` tuple:
+// for an explicit k-tuple (`s.TupleArity >= 3`), all `k` flat elements;
+// for a 2-tuple or raw pair (`s.TupleArity <= 2`), the two elements `[*s.Left, *s.Right]`.
+func TupleChildShapes(s Shape) []Shape {
+	if s.Kind != KindPair {
+		return nil
+	}
+	if s.TupleArity >= 3 {
+		out := make([]Shape, 0, s.TupleArity)
+		cur := s
+		for i := 0; i < s.TupleArity-1 && cur.Kind == KindPair; i++ {
+			out = append(out, *cur.Left)
+			cur = *cur.Right
+		}
+		out = append(out, cur)
+		return out
+	}
+	return []Shape{*s.Left, *s.Right}
+}
+
 func formatNominalDestructureDiag(dialect ast.SyntaxDialect, shapeName string) string {
 	if dialect == ast.DialectScala {
 		return fmt.Sprintf("cannot destructure nominal case class %s with 'val (...) ='; use named field readers", shapeName)
 	}
 	return fmt.Sprintf("cannot destructure nominal shape %s with '{ ... } :='; use named slot readers or %q",
 		shapeName, ast.OpAsTuple.Format(dialect))
+}
+
+func checkStrictTuplePatArity(pat []string, valSh Shape) error {
+	if valSh.Kind != KindPair {
+		return fmt.Errorf("tuple pattern 'val (%s) =' expected tuple, got %s",
+			strings.Join(pat, ", "), valSh.String())
+	}
+	arity := EffectiveTupleArity(valSh)
+	if arity != len(pat) {
+		return fmt.Errorf("tuple pattern 'val (%s) =' has arity %d, cannot destructure %d-tuple %s",
+			strings.Join(pat, ", "), len(pat), arity, valSh.String())
+	}
+	return nil
+}
+
+func formatUnknownMemberDiag(prefix string, dialect ast.SyntaxDialect, isLay bool, recvType, recvShapeStr string, e ast.Expr) error {
+	label := ast.FormatSendLabel(dialect, e)
+	base := fmt.Sprintf("receiver %s (%s) does not understand %q", recvType, recvShapeStr, label)
+	if prefix != "" {
+		base = prefix + ": " + base
+	}
+	if dialect == ast.DialectScala && !isLay && e.Selector != "" && ast.IsLayOnlyStageMethodName(e.Selector) {
+		return fmt.Errorf("%s ('.%s' is a .lay buffer/view stage operation and cannot be used inside an untyped .lam file)", base, e.Selector)
+	}
+	return fmt.Errorf("%s", base)
 }
 
 func corpusDialect(c *ast.Corpus) ast.SyntaxDialect {
@@ -154,6 +199,9 @@ func (s Shape) Equal(o Shape) bool {
 	case KindFloat, KindFloat64, KindFloatLit, KindInt, KindBool, KindZeroCot:
 		return true
 	case KindPair:
+		if s.TupleArity > 0 && o.TupleArity > 0 && s.TupleArity != o.TupleArity {
+			return false
+		}
 		return s.Left.Equal(*o.Left) && s.Right.Equal(*o.Right)
 	case KindShape:
 		if s.ShapeName != o.ShapeName || len(s.SlotShapes) != len(o.SlotShapes) {
@@ -223,6 +271,9 @@ func UnifyShapes(a, b Shape) (Shape, bool) {
 	case KindFloat, KindFloat64, KindInt, KindBool, KindZeroCot:
 		return a, true
 	case KindPair:
+		if a.TupleArity > 0 && b.TupleArity > 0 && a.TupleArity != b.TupleArity {
+			return Shape{}, false
+		}
 		l, okL := UnifyShapes(*a.Left, *b.Left)
 		r, okR := UnifyShapes(*a.Right, *b.Right)
 		if !okL || !okR {
@@ -547,6 +598,94 @@ func ConstructNominalShape(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl, 
 		}
 	}
 
+	if sd.Untyped {
+		if len(argShapes) != len(sd.Slots) {
+			return Shape{}, fmt.Errorf("case class %s expects %d arguments, got %d", sd.Name, len(sd.Slots), len(argShapes))
+		}
+		hasF32, hasF64, hasPoly := false, false, false
+		var scanPrec func(sh Shape) error
+		scanPrec = func(sh Shape) error {
+			switch sh.Kind {
+			case KindFloat:
+				hasF32 = true
+			case KindFloat64:
+				hasF64 = true
+			case KindFloatLit:
+				hasPoly = true
+			case KindQuot:
+				return fmt.Errorf("case class %s cannot hold a closure/lambda value", sd.Name)
+			case KindPair:
+				if err := scanPrec(*sh.Left); err != nil {
+					return err
+				}
+				return scanPrec(*sh.Right)
+			case KindShape:
+				for _, sl := range sh.SlotShapes {
+					if err := scanPrec(sl); err != nil {
+						return err
+					}
+				}
+			case KindArray:
+				if sh.Elem != nil {
+					return scanPrec(*sh.Elem)
+				}
+			}
+			return nil
+		}
+		for _, a := range argShapes {
+			if err := scanPrec(a); err != nil {
+				return Shape{}, err
+			}
+		}
+		var specializePoly func(sh Shape, target Kind) Shape
+		specializePoly = func(sh Shape, target Kind) Shape {
+			switch sh.Kind {
+			case KindFloatLit:
+				return ScalarShape(target)
+			case KindPair:
+				out := PairShape(specializePoly(*sh.Left, target), specializePoly(*sh.Right, target))
+				out.TupleArity = sh.TupleArity
+				return out
+			case KindShape:
+				slots := make([]Shape, len(sh.SlotShapes))
+				for i, sl := range sh.SlotShapes {
+					slots[i] = specializePoly(sl, target)
+				}
+				pt := ""
+				if target == KindFloat64 {
+					pt = "f64"
+				}
+				return NominalShapeWithPrec(sh.ShapeName, pt, sh.TypeArgs, sh.SlotNames, slots)
+			case KindArray:
+				el := specializePoly(*sh.Elem, target)
+				if sh.ArrayLen > 0 {
+					return ArrayShape(sh.ArrayLen, el)
+				}
+				return SymbolicArrayShape(sh.DimSym, el)
+			}
+			return sh
+		}
+		slotNames := make([]string, len(sd.Slots))
+		slotShapes := make([]Shape, len(sd.Slots))
+		precTag := ""
+		for i, sl := range sd.Slots {
+			slotNames[i] = sl.Name
+			sh := argShapes[i]
+			if hasPoly && hasF32 && !hasF64 {
+				sh = specializePoly(sh, KindFloat)
+			} else if hasPoly && hasF64 && !hasF32 {
+				sh = specializePoly(sh, KindFloat64)
+			}
+			slotShapes[i] = sh
+		}
+		if !hasF32 && !hasF64 && hasPoly {
+			precTag = "poly"
+		} else if !hasF32 && hasF64 {
+			precTag = "f64"
+		}
+		return NominalShapeWithPrec(sd.Name, precTag, nil, slotNames, slotShapes), nil
+	}
+
 	hasPoly := ShapeDeclHasPolyFloat(shapeMap, sd)
 	if !hasPoly {
 		slotNames := make([]string, len(sd.Slots))
@@ -658,7 +797,7 @@ func CastShapeFloatPrecDialect(dialect ast.SyntaxDialect, shapeMap map[string]as
 		out.TupleArity = s.TupleArity
 		return out, nil
 	case KindShape:
-		if sd, ok := shapeMap[s.ShapeName]; ok {
+		if sd, ok := shapeMap[s.ShapeName]; ok && !sd.Untyped {
 			if len(sd.DimParams) > 0 {
 				return Shape{}, fmt.Errorf("cannot apply precision cast %q to parameterized container shape %s", precName, s.ShapeName)
 			}
@@ -755,6 +894,220 @@ func CastShapeFloatPrecDialect(dialect ast.SyntaxDialect, shapeMap map[string]as
 		return SymbolicArrayShape(s.DimSym, el), nil
 	}
 	return Shape{}, fmt.Errorf("cannot apply precision cast %q to %s", precName, s.String())
+}
+
+// ValidateSolvesShape validates `x.solves(resTol) { s => ... }` (§5.1):
+// `x` must be a pure-float value with `1 <= K <= 4` float leaves of uniform precision `T`,
+// and `resTol` must be a scalar float of precision `T`.
+// If `x` and `resTol` consist solely of polymorphic `FloatLit` leaves, `captureShapes` (from the
+// residual closure) are consulted so `(0.0).solves(1e-9) { s => s*s - c }` adopts `c`'s precision `F64`/`F32`.
+func ValidateSolvesShape(dialect ast.SyntaxDialect, xShape, tolShape Shape, concretizePoly bool, captureShapes ...Shape) (floatKind Kind, numLeaves int, unifiedX Shape, err error) {
+	opName := ast.OpSolves.Format(dialect)
+	if !IsFloatKind(tolShape.Kind) {
+		return 0, 0, Shape{}, fmt.Errorf("%s: resTol must be a scalar float matching x's precision, got %s", opName, tolShape.String())
+	}
+	hasF32, hasF64, hasPoly := false, false, false
+	recordKind := func(k Kind) {
+		switch k {
+		case KindFloat:
+			hasF32 = true
+		case KindFloat64:
+			hasF64 = true
+		case KindFloatLit:
+			hasPoly = true
+		}
+	}
+	recordKind(tolShape.Kind)
+
+	leaves := 0
+	var walk func(sh Shape) error
+	walk = func(sh Shape) error {
+		switch sh.Kind {
+		case KindFloat, KindFloat64, KindFloatLit:
+			recordKind(sh.Kind)
+			leaves++
+			return nil
+		case KindPair:
+			if err := walk(*sh.Left); err != nil {
+				return err
+			}
+			return walk(*sh.Right)
+		case KindShape:
+			if len(sh.TypeArgs) > 0 {
+				return fmt.Errorf("%s: container shape %s is not a per-thread pure-float value", opName, sh.String())
+			}
+			for _, sl := range sh.SlotShapes {
+				if err := walk(sl); err != nil {
+					return err
+				}
+			}
+			return nil
+		case KindArray:
+			if sh.ArrayLen <= 0 || sh.Elem == nil {
+				return fmt.Errorf("%s: runtime-sized buffer %s is not supported in per-thread solves (use .lay Solver.converge)", opName, sh.String())
+			}
+			subBefore := leaves
+			if err := walk(*sh.Elem); err != nil {
+				return err
+			}
+			elLeaves := leaves - subBefore
+			leaves = subBefore + sh.ArrayLen*elLeaves
+			return nil
+		default:
+			return fmt.Errorf("%s: unknown x must be a pure-float value (1..4 float leaves), got non-float leaf %s in %s",
+				opName, sh.String(), xShape.String())
+		}
+	}
+	if err := walk(xShape); err != nil {
+		return 0, 0, Shape{}, err
+	}
+	if leaves < 1 || leaves > 4 {
+		return 0, 0, Shape{}, fmt.Errorf("%s: supports 1..4 float unknowns in registers (got %d float leaves in %s); use .lay Solver.converge for larger systems",
+			opName, leaves, xShape.String())
+	}
+	if hasF32 && hasF64 {
+		return 0, 0, Shape{}, fmt.Errorf("%s: requires uniform float precision across x (%s) and resTol (%s)",
+			opName, xShape.String(), tolShape.String())
+	}
+	if !hasF32 && !hasF64 && len(captureShapes) > 0 {
+		capF32, capF64 := false, false
+		var scanCap func(sh Shape)
+		scanCap = func(sh Shape) {
+			switch sh.Kind {
+			case KindFloat:
+				capF32 = true
+			case KindFloat64:
+				capF64 = true
+			case KindPair:
+				scanCap(*sh.Left)
+				scanCap(*sh.Right)
+			case KindShape:
+				for _, sl := range sh.SlotShapes {
+					scanCap(sl)
+				}
+			case KindArray:
+				if sh.Elem != nil {
+					scanCap(*sh.Elem)
+				}
+			}
+		}
+		for _, cs := range captureShapes {
+			scanCap(cs)
+		}
+		if capF64 && !capF32 {
+			hasF64 = true
+		} else if capF32 && !capF64 {
+			hasF32 = true
+		}
+	}
+	targetKind := KindFloat
+	switch {
+	case hasF64:
+		targetKind = KindFloat64
+	case hasF32:
+		targetKind = KindFloat
+	case hasPoly && !concretizePoly:
+		targetKind = KindFloatLit
+	}
+
+	var specialize func(sh Shape) Shape
+	specialize = func(sh Shape) Shape {
+		switch sh.Kind {
+		case KindFloat, KindFloat64, KindFloatLit:
+			return ScalarShape(targetKind)
+		case KindPair:
+			out := PairShape(specialize(*sh.Left), specialize(*sh.Right))
+			out.TupleArity = sh.TupleArity
+			return out
+		case KindShape:
+			slots := make([]Shape, len(sh.SlotShapes))
+			for i, sl := range sh.SlotShapes {
+				slots[i] = specialize(sl)
+			}
+			pt := ""
+			if targetKind == KindFloat64 {
+				pt = "f64"
+			} else if targetKind == KindFloatLit {
+				pt = "poly"
+			}
+			return NominalShapeWithPrec(sh.ShapeName, pt, sh.TypeArgs, sh.SlotNames, slots)
+		case KindArray:
+			return ArrayShape(sh.ArrayLen, specialize(*sh.Elem))
+		}
+		return sh
+	}
+	return targetKind, leaves, specialize(xShape), nil
+}
+
+func formatSolvesShapeLabel(sh Shape) string {
+	if shapeHasFloatLit(sh) {
+		return sh.String() + " (polymorphic literal)"
+	}
+	return sh.String()
+}
+
+// UnifySolvesResidualShape unifies a potentially polymorphic `unifiedX` with the residual closure's
+// output `resShape` and enforces uniform float precision across all leaves of the unified shape.
+func UnifySolvesResidualShape(dialect ast.SyntaxDialect, unifiedX, resShape Shape) (Shape, Kind, error) {
+	opName := ast.OpSolves.Format(dialect)
+	u, ok := UnifyShapes(unifiedX, resShape)
+	if !ok {
+		return Shape{}, 0, fmt.Errorf("%s: residual closure must return the same shape and precision as x (%s), got %s",
+			opName, formatSolvesShapeLabel(unifiedX), formatSolvesShapeLabel(resShape))
+	}
+	hasF32, hasF64, hasPoly := false, false, false
+	var scan func(sh Shape)
+	scan = func(sh Shape) {
+		switch sh.Kind {
+		case KindFloat:
+			hasF32 = true
+		case KindFloat64:
+			hasF64 = true
+		case KindFloatLit:
+			hasPoly = true
+		case KindPair:
+			scan(*sh.Left)
+			scan(*sh.Right)
+		case KindShape:
+			for _, sl := range sh.SlotShapes {
+				scan(sl)
+			}
+		case KindArray:
+			if sh.Elem != nil {
+				scan(*sh.Elem)
+			}
+		}
+	}
+	scan(u)
+	if hasF32 && hasF64 {
+		return Shape{}, 0, fmt.Errorf("%s: residual closure returned mixed float precisions (%s) for x (%s)",
+			opName, u.String(), formatSolvesShapeLabel(unifiedX))
+	}
+	fk := KindFloat
+	switch {
+	case hasF64:
+		fk = KindFloat64
+	case hasF32:
+		fk = KindFloat
+	case hasPoly:
+		fk = KindFloatLit
+	}
+	return u, fk, nil
+}
+
+// CheckSolvesResidualShape verifies that the residual closure output `resShape` matches `unifiedX`
+// (allowing `FloatLit` leaves in `resShape` to unify to `unifiedX`'s precision).
+func CheckSolvesResidualShape(dialect ast.SyntaxDialect, unifiedX, resShape Shape) error {
+	opName := ast.OpSolves.Format(dialect)
+	u, _, err := UnifySolvesResidualShape(dialect, unifiedX, resShape)
+	if err != nil {
+		return err
+	}
+	if !u.Equal(unifiedX) {
+		return fmt.Errorf("%s: residual closure must return the same shape and precision as x (%s), got %s",
+			opName, formatSolvesShapeLabel(unifiedX), formatSolvesShapeLabel(resShape))
+	}
+	return nil
 }
 
 // ReceiverTypeName returns the concrete receiver class/shape name used for §3.1 static dispatch.

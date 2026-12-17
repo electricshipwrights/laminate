@@ -23,6 +23,7 @@ func TestNoSmalltalkPrimitiveStringsInLamPasses(t *testing.T) {
 		"compile.go",
 		"grad.go",
 		"grad_selfold.go",
+		"grad_solves.go",
 		"lay.go",
 		"lay_assoc.go",
 		"lay_grad.go",
