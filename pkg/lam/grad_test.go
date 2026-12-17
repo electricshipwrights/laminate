@@ -2,7 +2,6 @@ package lam
 
 import (
 	"math"
-	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -10,49 +9,47 @@ import (
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
 
-func evalVMFloats(t *testing.T, c *ast.Corpus, body []ast.Node, inVals []Value) []float32 {
-	t.Helper()
-	vm := NewVM(c)
-	vm.Stack = append(vm.Stack, inVals...)
-	if err := vm.EvalNodes(body); err != nil {
-		t.Fatalf("VM eval failed: %v\ncode: %s", err, ast.FormatSeq(body))
-	}
-	var out []float32
-	for _, v := range vm.Stack {
-		FlattenValue(v, &out)
-	}
-	return out
-}
-
-func TestConcatenativeReverseModeAD(t *testing.T) {
+func TestValueSmalltalkReverseModeAD(t *testing.T) {
 	InitLamPrimitives()
 
-	// 1. Test nonlinear scalar + tuple + select AD against central finite differences.
+	// 1. Nonlinear scalar + tuple + select:else: AD against central finite differences.
 	src := `
-: ~^ [ ^ ] \ ~ ;
-: ~\~ ~ [ ~ ] \ ;
-: sq ^ * ;
-: nonlinear_fn
-  . [ ^ exp ~ sin * ] \
-  ^ sqrt 3.0 * ~ ^ sq 2.0 + ~ 0.5 > ~\~ select
-  / ;
+module TestAD
+
+Number >> sq [ self * self ]
+
+nonlinearPair: p [
+    | x y num den |
+    { x. y } := p.
+    num := x exp * y sin.
+    den := (y > 0.5) select: y sqrt * 3.0 else: y sq + 2.0.
+    num / den
+]
 `
 	c, err := ast.ParseCorpus(src)
 	if err != nil {
 		t.Fatalf("ParseCorpus: %v", err)
 	}
-
 	shPair := PairShape(ScalarShape(KindFloat), ScalarShape(KindFloat))
-	g1, err := DifferentiateSeq(c, c.DictMap()["nonlinear_fn"].Body, GradOptions{
+	g1, err := DifferentiateTarget(c, "TestAD.nonlinearPair:", GradOptions{
 		InShapes: []Shape{shPair},
+		Split:    true,
 	})
 	if err != nil {
-		t.Fatalf("DifferentiateSeq nonlinear_fn: %v", err)
+		t.Fatalf("DifferentiateTarget nonlinearPair: %v", err)
+	}
+	c1 := c.Clone()
+	c1.Shapes = append(c1.Shapes, *g1.TapeShapeDecl, g1.GradShapeDecl)
+	c1.Methods = append(c1.Methods, *g1.FwdMethod, *g1.BwdMethod, *g1.VJPMethod)
+	if err := c1.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG: %v", err)
 	}
 
+	origM := c.ModuleMethodMap()["TestAD.nonlinearPair:"]
+	vjpM := c1.ModuleMethodMap()["TestAD.nonlinearPair:vjp:"]
 	for _, pt := range [][2]float32{{0.7, 1.2}, {-0.4, 0.25}} {
 		pVal, _ := PairVal(FloatVal(pt[0]), FloatVal(pt[1]))
-		gotGrad := evalVMFloats(t, c, g1.VJPBody, []Value{pVal, FloatVal(1.0)})
+		gotGrad := evalVMMethodFloats(t, c1, vjpM, []Value{pVal, FloatVal(1.0)})
 		if len(gotGrad) != 2 {
 			t.Fatalf("expected 2 gradient components, got %d", len(gotGrad))
 		}
@@ -63,8 +60,8 @@ func TestConcatenativeReverseModeAD(t *testing.T) {
 			pm[d] -= eps
 			vp, _ := PairVal(FloatVal(pp[0]), FloatVal(pp[1]))
 			vmv, _ := PairVal(FloatVal(pm[0]), FloatVal(pm[1]))
-			fp := evalVMFloats(t, c, c.DictMap()["nonlinear_fn"].Body, []Value{vp})[0]
-			fm := evalVMFloats(t, c, c.DictMap()["nonlinear_fn"].Body, []Value{vmv})[0]
+			fp := evalVMMethodFloats(t, c, origM, []Value{vp})[0]
+			fm := evalVMMethodFloats(t, c, origM, []Value{vmv})[0]
 			fd := float64(fp-fm) / (2.0 * float64(eps))
 			if math.Abs(float64(gotGrad[d])-fd) > 2e-3 {
 				t.Fatalf("pt=%v dim=%d: AD=%v vs FD=%v", pt, d, gotGrad[d], fd)
@@ -72,56 +69,72 @@ func TestConcatenativeReverseModeAD(t *testing.T) {
 		}
 	}
 
-	// 2. Test differentiating `examples/geometry/geometry.lam` words (`bessel_j1_ratio` and `@g3_quad_gauss9`).
-	geomBytes, err := os.ReadFile("../../examples/geometry/geometry.lam")
+	// 2. Differentiate `examples/geometry/geometry.lam` (`Geometry.besselJ1RatioK:dz:` and `kernel.quadGauss9:gauss:zFree:` with `-active 1,0,0`).
+	kc, err := ast.LoadCorpusFile("../../examples/geometry/geometry.lam")
 	if err != nil {
-		t.Fatalf("read geometry.lam: %v", err)
-	}
-	kc, err := ast.ParseCorpus(string(geomBytes))
-	if err != nil {
-		t.Fatalf("parse geometry.lam: %v", err)
+		t.Fatalf("load geometry.lam: %v", err)
 	}
 
-	htGrad, err := DifferentiateSeq(kc, kc.DictMap()["bessel_j1_ratio"].Body, GradOptions{
+	htGrad, err := DifferentiateTarget(kc, "Geometry.besselJ1RatioK:dz:", GradOptions{
 		InShapes: []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat)},
 	})
 	if err != nil {
-		t.Fatalf("DifferentiateSeq bessel_j1_ratio: %v", err)
+		t.Fatalf("DifferentiateTarget besselJ1RatioK:dz:: %v", err)
 	}
+	kcHT := kc.Clone()
+	kcHT.Shapes = append(kcHT.Shapes, htGrad.GradShapeDecl)
+	kcHT.Methods = append(kcHT.Methods, *htGrad.VJPMethod)
+	if err := kcHT.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG bessel VJP: %v", err)
+	}
+	origHT := kc.ModuleMethodMap()["Geometry.besselJ1RatioK:dz:"]
+	vjpHT := kcHT.ModuleMethodMap()["Geometry.besselJ1RatioK:dz:vjp:"]
 	dOutHT, _ := PairVal(FloatVal(1.7), FloatVal(-0.4))
 	for _, tc := range [][2]float32{{0.18, 0.4}, {1.6, 0.85}} {
-		got := evalVMFloats(t, kc, htGrad.VJPBody, []Value{FloatVal(tc[0]), FloatVal(tc[1]), dOutHT})
+		got := evalVMMethodFloats(t, kcHT, vjpHT, []Value{FloatVal(tc[0]), FloatVal(tc[1]), dOutHT})
 		eps := float32(5e-4)
 		for d := 0; d < 2; d++ {
 			p, m := tc, tc
 			p[d] += eps
 			m[d] -= eps
-			fp := evalVMFloats(t, kc, kc.DictMap()["bessel_j1_ratio"].Body, []Value{FloatVal(p[0]), FloatVal(p[1])})
-			fm := evalVMFloats(t, kc, kc.DictMap()["bessel_j1_ratio"].Body, []Value{FloatVal(m[0]), FloatVal(m[1])})
+			fp := evalVMMethodFloats(t, kc, origHT, []Value{FloatVal(p[0]), FloatVal(p[1])})
+			fm := evalVMMethodFloats(t, kc, origHT, []Value{FloatVal(m[0]), FloatVal(m[1])})
 			fd := (1.7*float64(fp[0]-fm[0]) - 0.4*float64(fp[1]-fm[1])) / (2.0 * float64(eps))
 			if math.Abs(float64(got[d])-fd) > 2e-3 {
-				t.Fatalf("bessel_j1_ratio %v dim=%d: AD=%v vs FD=%v", tc, d, got[d], fd)
+				t.Fatalf("besselJ1RatioK:dz: %v dim=%d: AD=%v vs FD=%v", tc, d, got[d], fd)
 			}
 		}
 	}
 
-	v3Sh, _ := ParseShapeSpec("(f32,f32,f32)")
-	quadSh, _ := ParseShapeSpec("((f32,f32,f32),(f32,f32,f32),(f32,f32,f32),(f32,f32,f32))")
-	quadsArrSh := ArrayShape(1, quadSh)
-	glArrSh := ArrayShape(9, v3Sh)
-
-	k1Sol := kc.SolutionMap()["g3_quad_gauss9"].Body
-	k1Grad, err := DifferentiateSeq(kc, k1Sol, GradOptions{
-		InShapes:   []Shape{quadsArrSh, glArrSh, ScalarShape(KindFloat)},
+	// Differentiate `kernel.quadGauss9:gauss:zFree:` polymorphically (no `-in`!), masking inactive params as `ZeroCot`!
+	k1Grad, err := DifferentiateTarget(kc, "kernel.quadGauss9:gauss:zFree:", GradOptions{
 		ActiveMask: []bool{true, false, false},
 	})
 	if err != nil {
-		t.Fatalf("DifferentiateSeq @g3_quad_gauss9: %v", err)
+		t.Fatalf("DifferentiateTarget kernel.quadGauss9:gauss:zFree:: %v", err)
+	}
+	// Verify inactive slots have `ZeroCot` type (0 flat floats!):
+	if k1Grad.GradShapeDecl.Slots[1].Type.Name != "ZeroCot" || k1Grad.GradShapeDecl.Slots[2].Type.Name != "ZeroCot" {
+		t.Fatalf("expected ZeroCot for masked-out gauss & zFree slots, got %+v", k1Grad.GradShapeDecl.Slots)
 	}
 
-	vjpInShapes := []Shape{quadsArrSh, glArrSh, ScalarShape(KindFloat), k1Grad.OutShape}
-	if _, err := CompileEntry(kc, k1Grad.VJPBody, vjpInShapes, TargetMetal); err != nil {
-		t.Fatalf("Metal compile of @g3_quad_gauss9 VJP failed: %v", err)
+	kcQ := kc.Clone()
+	kcQ.Shapes = append(kcQ.Shapes, k1Grad.GradShapeDecl)
+	kcQ.Kernels = append(kcQ.Kernels, *k1Grad.VJPKernel)
+	if err := kcQ.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG quadGauss9 VJP: %v\n%s", err, k1Grad.FormatDecls(false))
+	}
+
+	vjpKD := kcQ.KernelMap()["quadGauss9:gauss:zFree:vjp:"]
+	vjpInShapes, vjpOutShape, err := SpecializeKernelDims(kcQ, vjpKD, "N=1")
+	if err != nil {
+		t.Fatalf("SpecializeKernelDims(quadGauss9 VJP, N=1): %v", err)
+	}
+	if FlatCount(vjpOutShape) != 12 {
+		t.Fatalf("expected 12 flat float slots for Grad[1] (ZeroCot takes 0 slots!), got %d", FlatCount(vjpOutShape))
+	}
+	if _, err := CompileKernel(kcQ, vjpKD, vjpInShapes, vjpOutShape, TargetMetal); err != nil {
+		t.Fatalf("Metal compile of quadGauss9 VJP failed: %v", err)
 	}
 
 	baseCoords := []float32{
@@ -140,31 +153,32 @@ func TestConcatenativeReverseModeAD(t *testing.T) {
 		}
 	}
 	off := 0
-	glVal := UnflattenValue(glArrSh, glFlat, &off)
+	glVal := UnflattenValue(vjpInShapes[1], glFlat, &off)
 
 	seedFlat := make([]float32, 36)
 	for i := range seedFlat {
 		seedFlat[i] = float32(0.13*float64(i+1)) * float32(math.Cos(float64(i)))
 	}
 	off = 0
-	dOutVal := UnflattenValue(k1Grad.OutShape, seedFlat, &off)
+	dOutVal := UnflattenValue(vjpInShapes[3], seedFlat, &off)
 
 	off = 0
-	qVal := UnflattenValue(quadsArrSh, baseCoords, &off)
+	qVal := UnflattenValue(vjpInShapes[0], baseCoords, &off)
 	var ad12 []float32
 	if HasCCompiler() {
-		gotVal, err := EvalCompiledC(kc, k1Grad.VJPBody, []Value{qVal, glVal, FloatVal(0.0), dOutVal})
+		gotVal, err := EvalCompiledCKernel(kcQ, vjpKD, []Value{qVal, glVal, FloatVal(0.0), dOutVal}, vjpOutShape)
 		if err != nil {
-			t.Fatalf("EvalCompiledC @k1_quad_gauss9 VJP failed: %v", err)
+			t.Fatalf("EvalCompiledCKernel quadGauss9 VJP failed: %v", err)
 		}
 		FlattenValue(gotVal, &ad12)
 	} else {
-		ad12 = evalVMFloats(t, kc, k1Grad.VJPBody, []Value{qVal, glVal, FloatVal(0.0), dOutVal})
+		ad12 = evalVMKernelFloats(t, kcQ, vjpKD, []Value{qVal, glVal, FloatVal(0.0), dOutVal})
 	}
 	if len(ad12) != 12 {
 		t.Fatalf("expected 12 quad vertex gradients, got %d", len(ad12))
 	}
 
+	origKD := kc.KernelMap()["quadGauss9:gauss:zFree:"]
 	eps := float32(5e-4)
 	for cIdx := 0; cIdx < 12; cIdx++ {
 		cp := append([]float32(nil), baseCoords...)
@@ -172,16 +186,16 @@ func TestConcatenativeReverseModeAD(t *testing.T) {
 		cp[cIdx] += eps
 		cm[cIdx] -= eps
 		o1, o2 := 0, 0
-		qp := UnflattenValue(quadsArrSh, cp, &o1)
-		qm := UnflattenValue(quadsArrSh, cm, &o2)
-		fp := evalVMFloats(t, kc, k1Sol, []Value{qp, glVal, FloatVal(0.0)})
-		fm := evalVMFloats(t, kc, k1Sol, []Value{qm, glVal, FloatVal(0.0)})
+		qp := UnflattenValue(vjpInShapes[0], cp, &o1)
+		qm := UnflattenValue(vjpInShapes[0], cm, &o2)
+		fp := evalVMKernelFloats(t, kc, origKD, []Value{qp, glVal, FloatVal(0.0)})
+		fm := evalVMKernelFloats(t, kc, origKD, []Value{qm, glVal, FloatVal(0.0)})
 		var dot float64
 		for k := range seedFlat {
 			dot += float64(seedFlat[k]) * float64(fp[k]-fm[k]) / (2.0 * float64(eps))
 		}
 		if math.Abs(float64(ad12[cIdx])-dot) > 3e-3 {
-			t.Fatalf("k1_quad_gauss9 vertex coord %d: compiled-C99 AD=%v vs FD=%v", cIdx, ad12[cIdx], dot)
+			t.Fatalf("quadGauss9 vertex coord %d: AD=%v vs FD=%v", cIdx, ad12[cIdx], dot)
 		}
 	}
 }
@@ -189,16 +203,17 @@ func TestConcatenativeReverseModeAD(t *testing.T) {
 func TestShift3DAndAdjoint(t *testing.T) {
 	InitLamPrimitives()
 	src := `
-: ,, , , ;
-@step3d
-  ^ 2 3 4 ,, 1 0 -1 ,, shift3d
-  [ 0.35 * + ] zip ;
+kernel step3d: f32[N] field -> f32[N] [
+    | shifted |
+    shifted := field shift3d: { 2. 3. 4 } by: { 1. 0. -1 }.
+    field with: shifted collect: [ :a :b | a + (b * 0.35) ]
+]
 `
 	c, err := ast.ParseCorpus(src)
 	if err != nil {
 		t.Fatalf("ParseCorpus: %v", err)
 	}
-	sol := c.SolutionMap()["step3d"].Body
+	kd := c.KernelMap()["step3d:"]
 
 	n := 24
 	arrSh := ArrayShape(n, ScalarShape(KindFloat))
@@ -212,11 +227,11 @@ func TestShift3DAndAdjoint(t *testing.T) {
 	inVal := UnflattenValue(arrSh, base, &o1)
 	dOutVal := UnflattenValue(arrSh, seed, &o2)
 
-	vmOut := evalVMFloats(t, c, sol, []Value{inVal})
+	vmOut := evalVMKernelFloats(t, c, kd, []Value{inVal})
 	if HasCCompiler() {
-		cOutVal, err := EvalCompiledC(c, sol, []Value{inVal})
+		cOutVal, err := EvalCompiledCKernel(c, kd, []Value{inVal}, arrSh)
 		if err != nil {
-			t.Fatalf("EvalCompiledC shift3d failed: %v", err)
+			t.Fatalf("EvalCompiledCKernel shift3d failed: %v", err)
 		}
 		var cOut []float32
 		FlattenValue(cOutVal, &cOut)
@@ -226,23 +241,35 @@ func TestShift3DAndAdjoint(t *testing.T) {
 			}
 		}
 	}
-	if _, err := CompileEntry(c, sol, []Shape{arrSh}, TargetMetal); err != nil {
-		t.Fatalf("CompileEntry TargetMetal shift3d failed: %v", err)
+	if _, err := CompileKernel(c, kd, []Shape{arrSh}, arrSh, TargetMetal); err != nil {
+		t.Fatalf("CompileKernel TargetMetal shift3d failed: %v", err)
 	}
 
-	gr, err := DifferentiateSeq(c, sol, GradOptions{InShapes: []Shape{arrSh}})
+	gr, err := DifferentiateTarget(c, "kernel.step3d:", GradOptions{})
 	if err != nil {
-		t.Fatalf("DifferentiateSeq shift3d: %v", err)
+		t.Fatalf("DifferentiateTarget step3d: %v", err)
 	}
+	cVJP := c.Clone()
+	cVJP.Shapes = append(cVJP.Shapes, gr.GradShapeDecl)
+	cVJP.Kernels = append(cVJP.Kernels, *gr.VJPKernel)
+	if err := cVJP.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG: %v", err)
+	}
+	vjpKD := cVJP.KernelMap()["step3d:vjp:"]
+	_, vjpOutSh, err := SpecializeKernelDims(cVJP, vjpKD, "N=24")
+	if err != nil {
+		t.Fatalf("SpecializeKernelDims: %v", err)
+	}
+
 	var adj []float32
 	if HasCCompiler() {
-		adjVal, err := EvalCompiledC(c, gr.VJPBody, []Value{inVal, dOutVal})
+		adjVal, err := EvalCompiledCKernel(cVJP, vjpKD, []Value{inVal, dOutVal}, vjpOutSh)
 		if err != nil {
-			t.Fatalf("EvalCompiledC shift3d VJP: %v", err)
+			t.Fatalf("EvalCompiledCKernel shift3d VJP: %v", err)
 		}
 		FlattenValue(adjVal, &adj)
 	} else {
-		adj = evalVMFloats(t, c, gr.VJPBody, []Value{inVal, dOutVal})
+		adj = evalVMKernelFloats(t, cVJP, vjpKD, []Value{inVal, dOutVal})
 	}
 	eps := float32(1e-3)
 	for i := 0; i < n; i++ {
@@ -251,8 +278,8 @@ func TestShift3DAndAdjoint(t *testing.T) {
 		bp[i] += eps
 		bm[i] -= eps
 		op, om := 0, 0
-		fp := evalVMFloats(t, c, sol, []Value{UnflattenValue(arrSh, bp, &op)})
-		fm := evalVMFloats(t, c, sol, []Value{UnflattenValue(arrSh, bm, &om)})
+		fp := evalVMKernelFloats(t, c, kd, []Value{UnflattenValue(arrSh, bp, &op)})
+		fm := evalVMKernelFloats(t, c, kd, []Value{UnflattenValue(arrSh, bm, &om)})
 		var fd float64
 		for k := 0; k < n; k++ {
 			fd += float64(seed[k]) * float64(fp[k]-fm[k]) / (2.0 * float64(eps))
@@ -263,74 +290,90 @@ func TestShift3DAndAdjoint(t *testing.T) {
 	}
 }
 
-func TestGradUnsupportedDiagnosticsAndLengthAD(t *testing.T) {
+func TestGradEdgeCasesLengthHigherOrderAndStemCollisions(t *testing.T) {
 	InitLamPrimitives()
 
 	src := `
-@prod_red 1.0 [ * ] reduce ;
-@use_at 0 at ;
-@use_slice 0 1 slice 0.0 [ + ] reduce ;
-@use_branch true [ 1.0 ] [ 2.0 ] branch ;
-@mean_sq ^ [ ^ * ] map 0.0 [ + ] reduce ~ length / ;
+module Edge
+
+shape Foo_a { Float x }
+shape Foo { Float x }
+
+Foo_a >> b [ self x * 2.0 ]
+Foo >> a_b [ self x * 3.0 ]
+
+applyTwice: block to: x [
+    block value: (block value: x)
+]
+
+kernel meanSq: f32[N] xs -> f32 [
+    ((xs collect: [ :x | x * x ]) inject: 0.0 into: [ :s :v | s + v ]) / (xs length)
+]
 `
 	c, err := ast.ParseCorpus(src)
 	if err != nil {
 		t.Fatalf("ParseCorpus: %v", err)
 	}
-	arr4Sh := ArrayShape(4, ScalarShape(KindFloat))
 
-	rejectCases := []struct {
-		entry   string
-		shapes  []Shape
-		wantSub string
-	}{}
-	// Every fold, `at`, `slice`, and `branch` are differentiable (see TestGradSliceAtBranchIota for numeric checks).
-	for _, ok := range []struct {
-		entry  string
-		shapes []Shape
-	}{
-		{"prod_red", []Shape{arr4Sh}},
-		{"use_at", []Shape{arr4Sh}},
-		{"use_slice", []Shape{arr4Sh}},
-		{"use_branch", nil},
-	} {
-		if _, err := DifferentiateSeq(c, c.SolutionMap()[ok.entry].Body, GradOptions{InShapes: ok.shapes}); err != nil {
-			t.Fatalf("@%s: expected lam grad to accept it, got %v", ok.entry, err)
-		}
-	}
-	for _, tc := range rejectCases {
-		_, err := DifferentiateSeq(c, c.SolutionMap()[tc.entry].Body, GradOptions{InShapes: tc.shapes})
-		if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
-			t.Fatalf("@%s: expected error containing %q, got %v", tc.entry, tc.wantSub, err)
-		}
-		if strings.Contains(err.Error(), "unsupported primitive \"at\"") && tc.entry == "prod_red" {
-			t.Fatalf("@prod_red reported misleading \"at\" error: %v", err)
-		}
+	// 1. Higher-order helper ply taking a block parameter cannot be a standalone `-word` target (§5).
+	if _, err := DifferentiateTarget(c, "Edge.applyTwice:to:", GradOptions{
+		InShapes: []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat)},
+	}); err == nil || !strings.Contains(err.Error(), "higher-order combinator") {
+		t.Fatalf("expected higher-order combinator rejection, got %v", err)
 	}
 
-	// Verify `length` inside AD (`mean(x^2) = sum(x^2) / length(x)` -> d/dx_i = 2*x_i / N = 0.5*x_i for N=4).
-	gr, err := DifferentiateSeq(c, c.SolutionMap()["mean_sq"].Body, GradOptions{InShapes: []Shape{arr4Sh}})
+	// 2. Underscore stem collision (`Foo_a >> b` vs `Foo >> a_b` -> `Foo_a_b_0Grad`), overridable via `-name`.
+	gA, err := DifferentiateTarget(c, "Foo_a.b", GradOptions{
+		InShapes: []Shape{NominalShape("Foo_a", nil, []string{"x"}, []Shape{ScalarShape(KindFloat)})},
+	})
 	if err != nil {
-		t.Fatalf("DifferentiateSeq(@mean_sq) failed: %v", err)
+		t.Fatalf("DifferentiateTarget(Foo_a.b): %v", err)
 	}
+	cWithA := c.Clone()
+	cWithA.Shapes = append(cWithA.Shapes, gA.GradShapeDecl)
+	cWithA.Methods = append(cWithA.Methods, *gA.VJPMethod)
+	if err := cWithA.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG: %v", err)
+	}
+	fooSh := NominalShape("Foo", nil, []string{"x"}, []Shape{ScalarShape(KindFloat)})
+	if _, err := DifferentiateTarget(cWithA, "Foo.a_b", GradOptions{InShapes: []Shape{fooSh}}); err == nil || !strings.Contains(err.Error(), "stem collision") {
+		t.Fatalf("expected underscore stem collision error, got %v", err)
+	}
+	if _, err := DifferentiateTarget(cWithA, "Foo.a_b", GradOptions{InShapes: []Shape{fooSh}, CustomName: "abDistinctVjp:"}); err != nil {
+		t.Fatalf("expected -name override to resolve stem collision, got %v", err)
+	}
+
+	// 3. `length` inside AD (`mean(x^2) = sum(x^2) / length(x)` -> d/dx_i = 2*x_i / 4 = 0.5*x_i).
+	gr, err := DifferentiateTarget(c, "kernel.meanSq:", GradOptions{})
+	if err != nil {
+		t.Fatalf("DifferentiateTarget(meanSq:): %v", err)
+	}
+	cMean := c.Clone()
+	cMean.Shapes = append(cMean.Shapes, gr.GradShapeDecl)
+	cMean.Kernels = append(cMean.Kernels, *gr.VJPKernel)
+	if err := cMean.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG: %v", err)
+	}
+	vjpKD := cMean.KernelMap()["meanSq:vjp:"]
+	_, vjpOutSh, _ := SpecializeKernelDims(cMean, vjpKD, "N=4")
 	inArr, _ := ArrayVal([]Value{FloatVal(1.0), FloatVal(-2.0), FloatVal(3.0), FloatVal(0.5)})
-	gotVM := evalVMFloats(t, c, gr.VJPBody, []Value{inArr, FloatVal(1.0)})
+	gotVM := evalVMKernelFloats(t, cMean, vjpKD, []Value{inArr, FloatVal(1.0)})
 	want := []float32{0.5, -1.0, 1.5, 0.25}
 	for i := range want {
 		if math.Abs(float64(gotVM[i]-want[i])) > 1e-6 {
-			t.Fatalf("mean_sq VM grad[%d] = %v, want %v", i, gotVM[i], want[i])
+			t.Fatalf("meanSq VM grad[%d] = %v, want %v", i, gotVM[i], want[i])
 		}
 	}
 	if HasCCompiler() {
-		gotCVal, err := EvalCompiledC(c, gr.VJPBody, []Value{inArr, FloatVal(1.0)})
+		gotCVal, err := EvalCompiledCKernel(cMean, vjpKD, []Value{inArr, FloatVal(1.0)}, vjpOutSh)
 		if err != nil {
-			t.Fatalf("EvalCompiledC(@mean_sq VJP) failed: %v", err)
+			t.Fatalf("EvalCompiledCKernel(meanSq:vjp:) failed: %v", err)
 		}
 		var gotC []float32
 		FlattenValue(gotCVal, &gotC)
 		for i := range want {
 			if math.Abs(float64(gotC[i]-want[i])) > 1e-6 {
-				t.Fatalf("mean_sq C grad[%d] = %v, want %v", i, gotC[i], want[i])
+				t.Fatalf("meanSq C grad[%d] = %v, want %v", i, gotC[i], want[i])
 			}
 		}
 	}
@@ -342,25 +385,27 @@ func TestMultiStagePipelineRunner(t *testing.T) {
 	}
 	InitLamPrimitives()
 	src := `
-@stage_a
-  _ [ 1.0 + ] map
-;
-@stage_b
-  _ [ 0.5 * ] map
-;
+kernel stageA: f32[N] state ctx: f32 unused -> f32[N] [
+    state collect: [ :x | x + 1.0 ]
+]
+kernel stageB: f32[N] state ctx: f32 unused -> f32[N] [
+    state collect: [ :x | x * 0.5 ]
+]
 `
 	c, err := ast.ParseCorpus(src)
 	if err != nil {
 		t.Fatalf("ParseCorpus: %v", err)
 	}
-	stages, err := ParsePipelineSchedule("stage_a:2,stage_b:1")
+	if _, err := ParsePipelineSchedule("stageA:2"); err == nil {
+		t.Fatalf("expected error on v1 schedule syntax without '='")
+	}
+	stages, err := ParsePipelineSchedule("stageA:ctx:=2,stageB:ctx:=1")
 	if err != nil {
 		t.Fatalf("ParsePipelineSchedule: %v", err)
 	}
-	el := Shape{Kind: KindFloat}
 	inShapes := []Shape{
-		{Kind: KindArray, ArrayLen: 8, Elem: &el},
-		{Kind: KindFloat},
+		ArrayShape(8, ScalarShape(KindFloat)),
+		ScalarShape(KindFloat),
 	}
 	tmpDir := t.TempDir()
 	cp, err := BuildPipelineBinariesFromShapes(c, stages, inShapes, tmpDir)
