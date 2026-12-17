@@ -2,6 +2,7 @@ package lam
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 
 	"github.com/electricshipwrights/laminate/pkg/ast"
@@ -1405,6 +1406,7 @@ func synthesizeOneScalaStageGrad(c *ast.Corpus, spec *ast.ScalaGradSpec) error {
 	if err := normalizeScalaLayPlanViews(c, plan); err != nil {
 		return fmt.Errorf("in '@grad' %s: %w", spec.OrigName, err)
 	}
+	liftClosureHostConds(plan)
 
 	shapeMap := c.ShapeMap()
 	gradSD, okGrad := shapeMap[spec.GradShapeName]
@@ -3400,6 +3402,7 @@ type hostBoolCondGuard struct {
 	gTrue  *fwdGuard
 	gFalse *fwdGuard
 	exact  bool
+	total  bool // evaluating it never faults, so it may be tested even where the closure would not have evaluated it
 }
 
 func evalLayHostBoolCondGuard(
@@ -3432,38 +3435,350 @@ func evalLayHostBoolCondGuard(
 			case ast.OpNot:
 				if len(e.Args) == 0 {
 					sub := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
-					return hostBoolCondGuard{gTrue: sub.gFalse, gFalse: sub.gTrue, exact: sub.exact}
+					return hostBoolCondGuard{gTrue: sub.gFalse, gFalse: sub.gTrue, exact: sub.exact, total: sub.total}
 				}
 			case ast.OpAnd:
 				if len(e.Args) == 1 {
 					lhs := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
-					if !lhs.exact {
-						return hostBoolCondGuard{gTrue: lhs.gTrue, gFalse: fwdGuardTrue, exact: false}
-					}
 					rhs := evalLayHostBoolCondGuard(e.Args[0], inSet, hostShapes, shadowed, localBool)
+					if !lhs.exact {
+						out := hostBoolCondGuard{gTrue: lhs.gTrue, gFalse: fwdGuardTrue, exact: false}
+						if rhs.total {
+							out.gTrue = fgMakeAnd(lhs.gTrue, rhs.gTrue)
+						}
+						return out
+					}
 					return hostBoolCondGuard{
 						gTrue:  fgMakeAnd(lhs.gTrue, rhs.gTrue),
 						gFalse: fgMakeOr(lhs.gFalse, rhs.gFalse),
 						exact:  lhs.exact && rhs.exact,
+						total:  lhs.total && rhs.total,
 					}
 				}
 			case ast.OpOr:
 				if len(e.Args) == 1 {
 					lhs := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
-					if !lhs.exact {
-						return hostBoolCondGuard{gTrue: fwdGuardTrue, gFalse: lhs.gFalse, exact: false}
-					}
 					rhs := evalLayHostBoolCondGuard(e.Args[0], inSet, hostShapes, shadowed, localBool)
+					if !lhs.exact {
+						out := hostBoolCondGuard{gTrue: fwdGuardTrue, gFalse: lhs.gFalse, exact: false}
+						if rhs.total {
+							out.gFalse = fgMakeAnd(lhs.gFalse, rhs.gFalse)
+						}
+						return out
+					}
 					return hostBoolCondGuard{
 						gTrue:  fgMakeOr(lhs.gTrue, rhs.gTrue),
 						gFalse: fgMakeAnd(lhs.gFalse, rhs.gFalse),
 						exact:  lhs.exact && rhs.exact,
+						total:  lhs.total && rhs.total,
+					}
+				}
+			case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
+				if len(localBool) > 0 {
+					if lb, ok := localBool[hostCondKey(e)]; ok {
+						return lb
 					}
 				}
 			}
 		}
 	}
 	return hostBoolCondGuard{gTrue: fwdGuardTrue, gFalse: fwdGuardTrue, exact: false}
+}
+
+// hostCondKey is the `localBool` key of a closure comparison lifted by `liftClosureHostConds` (never a valid identifier).
+func hostCondKey(e ast.Expr) string { return "cond:" + ast.FormatExpr(e) }
+
+// mayFaultOp reports whether `op` can raise a fault on finite inputs.
+func mayFaultOp(op ast.PrimOp) bool {
+	switch op {
+	case ast.OpDiv, ast.OpMod, ast.OpSqrt, ast.OpSin, ast.OpCos, ast.OpExp, ast.OpAt:
+		return true
+	}
+	return false
+}
+
+func exprMayFault(e ast.Expr) bool {
+	if e.Receiver != nil && exprMayFault(*e.Receiver) {
+		return true
+	}
+	for _, a := range e.Args {
+		if exprMayFault(a) {
+			return true
+		}
+	}
+	for _, el := range e.Tuple {
+		if exprMayFault(el) {
+			return true
+		}
+	}
+	if e.BlockBody != nil {
+		for _, as := range e.BlockBody.Assigns {
+			if exprMayFault(as.Value) {
+				return true
+			}
+		}
+		if exprMayFault(e.BlockBody.Result) {
+			return true
+		}
+	}
+	if e.Kind == ast.ExprSend {
+		// A call to a method may fault anywhere in its body.
+		return e.SendKind != ast.SendValue || mayFaultOp(e.EffectiveOp())
+	}
+	return false
+}
+
+// liftClosureHostConds gives `computeLayHostStmtGuards` a host variable for each comparison that a closure makes
+// between host values only, such as `y > 0.0` in
+//
+//	val r = y.sqrt
+//	xs.view.map { x => select(y > 0.0, x * r, x * y) }
+//
+// Guards can only name host variables, so without one `r` counts as always live: the tape and the reverse sweep then
+// raise its fault even when no element uses it. Closure bodies are left unchanged. Runs after
+// `normalizeScalaLayPlanViews`, which folds mapped views into `PlyBody`.
+//
+// Only closures that capture a host value which may fault are considered, and only comparisons that cannot fault
+// themselves are lifted: the closure may never have evaluated them. That also makes it safe to place each one before
+// the outermost `if` where its operands are defined, so that guards on values defined there can use it.
+func liftClosureHostConds(plan *LayKernelPlan) {
+	mayFault := map[string]bool{}
+	canFault := func(e ast.Expr, inVars []string) bool {
+		for _, hv := range inVars {
+			if mayFault[hv] {
+				return true
+			}
+		}
+		return exprMayFault(e)
+	}
+	// `visit` returns the rewritten statements and the lifted conditions that don't depend on anything they define.
+	var visit func(stmts []LayStmt) (out, hoisted []LayStmt)
+	visit = func(stmts []LayStmt) (out, hoisted []LayStmt) {
+		local := map[string]bool{}
+		place := func(conds []LayStmt) {
+			for _, c := range conds {
+				usesLocal := false
+				for _, hv := range c.HostInVars {
+					usesLocal = usesLocal || local[hv]
+				}
+				if usesLocal {
+					out = append(out, c)
+				} else {
+					hoisted = append(hoisted, c)
+				}
+			}
+		}
+		for _, st := range stmts {
+			switch st.Kind {
+			case LayStmtHost:
+				if canFault(st.HostExpr, st.HostInVars) {
+					mayFault[st.OutHostVar] = true
+				}
+			case LayStmtIf:
+				var fromThen, fromElse []LayStmt
+				st.ThenStmts, fromThen = visit(st.ThenStmts)
+				st.ElseStmts, fromElse = visit(st.ElseStmts)
+				place(fromThen)
+				place(fromElse)
+				for _, bs := range st.BranchSlots {
+					if !bs.IsBuf && (mayFault[bs.ThenID] || mayFault[bs.ElseID]) {
+						mayFault[bs.OutID] = true
+					}
+				}
+			default:
+				capFaults := false
+				for _, hc := range st.HostCaps {
+					capFaults = capFaults || mayFault[hc]
+				}
+				if !capFaults {
+					break
+				}
+				conds := collectClosureHostConds(st.PlyBody, st.HostCaps)
+				keys := make([]string, 0, len(conds))
+				for k, cond := range conds {
+					if !canFault(cond.expr, cond.inVars) {
+						keys = append(keys, k)
+					}
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					cond := conds[k]
+					shapes := make([]Shape, len(cond.inVars))
+					for i, v := range cond.inVars {
+						shapes[i] = plan.HostShapes[v]
+					}
+					n := len(plan.HostShapes) + 1
+					hv := fmt.Sprintf("h_%d", n)
+					for _, taken := plan.HostShapes[hv]; taken; _, taken = plan.HostShapes[hv] {
+						n++
+						hv = fmt.Sprintf("h_%d", n)
+					}
+					plan.HostShapes[hv] = ScalarShape(KindBool)
+					place([]LayStmt{{
+						Kind:         LayStmtHost,
+						HostExpr:     cond.expr,
+						HostInVars:   cond.inVars,
+						HostInShapes: shapes,
+						OutHostVar:   hv,
+						OutHostShape: ScalarShape(KindBool),
+					}})
+					if st.HostConds == nil {
+						st.HostConds = map[string]string{}
+					}
+					st.HostConds[k] = hv
+				}
+			}
+			defined, _ := collectScalaDefinedIDsInStmts([]LayStmt{st})
+			for hv := range defined {
+				local[hv] = true
+			}
+			out = append(out, st)
+		}
+		return out, hoisted
+	}
+	// Nothing is left to hoist past at the top level: conditions on parameters alone can come first.
+	out, hoisted := visit(plan.Stmts)
+	plan.Stmts = append(hoisted, out...)
+}
+
+type closureHostCond struct {
+	expr   ast.Expr
+	inVars []string
+}
+
+// maxLiftedCondNodes bounds a lifted comparison after its local temporaries are substituted in.
+const maxLiftedCondNodes = 64
+
+// collectClosureHostConds finds the comparisons in `body` whose operands are literals, scalar captures in `hostCaps`
+// and arithmetic on those, rewritten in terms of host variables. Keys are `hostCondKey` of the comparison as written.
+func collectClosureHostConds(body ast.Body, hostCaps []string) map[string]closureHostCond {
+	found := map[string]closureHostCond{}
+	ambiguous := map[string]bool{}
+	// `env` maps every name in scope to its host-only value, or nil when it depends on an element.
+	env := make(map[string]*ast.Expr, len(hostCaps))
+	for _, hc := range hostCaps {
+		id := astIdent(hc)
+		env[layHostCapParam(hc)] = &id
+	}
+	var noteHostVars func(e ast.Expr, used map[string]bool, budget *int)
+	noteHostVars = func(e ast.Expr, used map[string]bool, budget *int) {
+		*budget--
+		if e.Kind == ast.ExprIdent {
+			used[e.Sym] = true
+		}
+		if e.Receiver != nil {
+			noteHostVars(*e.Receiver, used, budget)
+		}
+		for _, a := range e.Args {
+			noteHostVars(a, used, budget)
+		}
+	}
+	var resolve func(e ast.Expr, env map[string]*ast.Expr, used map[string]bool, budget *int) (ast.Expr, bool)
+	resolve = func(e ast.Expr, env map[string]*ast.Expr, used map[string]bool, budget *int) (ast.Expr, bool) {
+		if *budget--; *budget < 0 {
+			return e, false
+		}
+		switch e.Kind {
+		case ast.ExprInt, ast.ExprFloat, ast.ExprBool:
+			return e.Clone(), true
+		case ast.ExprIdent:
+			v := env[e.Sym]
+			if v == nil {
+				return e, false
+			}
+			// Values in `env` are already in terms of host variables.
+			noteHostVars(*v, used, budget)
+			return v.Clone(), *budget >= 0
+		case ast.ExprSend:
+			if e.SendKind != ast.SendValue || e.Receiver == nil {
+				return e, false
+			}
+			switch e.EffectiveOp() {
+			case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe, ast.OpNot, ast.OpAnd, ast.OpOr,
+				ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv, ast.OpMod, ast.OpNeg, ast.OpSqrt, ast.OpToF32, ast.OpToF64:
+			default:
+				return e, false
+			}
+			out := e.Clone()
+			r, ok := resolve(*e.Receiver, env, used, budget)
+			if !ok {
+				return e, false
+			}
+			out.Receiver = &r
+			for i, a := range e.Args {
+				ra, ok := resolve(a, env, used, budget)
+				if !ok {
+					return e, false
+				}
+				out.Args[i] = ra
+			}
+			return out, true
+		}
+		return e, false
+	}
+	var walk func(e ast.Expr, env map[string]*ast.Expr)
+	var walkBody func(b ast.Body, params []string, env map[string]*ast.Expr)
+	walkBody = func(b ast.Body, params []string, outer map[string]*ast.Expr) {
+		env := make(map[string]*ast.Expr, len(outer)+len(params)+len(b.Assigns))
+		for k, v := range outer {
+			env[k] = v
+		}
+		for _, p := range params {
+			env[p] = nil
+		}
+		for _, as := range b.Assigns {
+			walk(as.Value, env)
+			for _, tp := range as.TuplePat {
+				env[tp] = nil
+			}
+			if as.Var != "" {
+				env[as.Var] = nil
+				budget := maxLiftedCondNodes
+				if v, ok := resolve(as.Value, env, map[string]bool{}, &budget); ok {
+					env[as.Var] = &v
+				}
+			}
+		}
+		walk(b.Result, env)
+	}
+	walk = func(e ast.Expr, env map[string]*ast.Expr) {
+		if e.Kind == ast.ExprSend && e.SendKind == ast.SendValue {
+			switch e.EffectiveOp() {
+			case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
+				used := map[string]bool{}
+				budget := maxLiftedCondNodes
+				v, ok := resolve(e, env, used, &budget)
+				k := hostCondKey(e)
+				if prev, dup := found[k]; !ok || (dup && ast.FormatExpr(prev.expr) != ast.FormatExpr(v)) {
+					ambiguous[k] = true
+				} else if len(used) > 0 {
+					inVars := make([]string, 0, len(used))
+					for hv := range used {
+						inVars = append(inVars, hv)
+					}
+					sort.Strings(inVars)
+					found[k] = closureHostCond{expr: v, inVars: inVars}
+				}
+			}
+		}
+		if e.Receiver != nil {
+			walk(*e.Receiver, env)
+		}
+		for _, a := range e.Args {
+			walk(a, env)
+		}
+		for _, el := range e.Tuple {
+			walk(el, env)
+		}
+		if e.BlockBody != nil {
+			walkBody(*e.BlockBody, e.BlockPars, env)
+		}
+	}
+	walkBody(body, nil, env)
+	for k := range ambiguous {
+		delete(found, k)
+	}
+	return found
 }
 
 func propagateLayHostExprGuardsRec(
@@ -3479,6 +3794,15 @@ func propagateLayHostExprGuardsRec(
 ) {
 	if g == nil || g.kind == fgFalse {
 		return
+	}
+	if e.Kind == ast.ExprSend && len(localBool) > 0 {
+		switch e.EffectiveOp() {
+		case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
+			// A lifted comparison is live wherever the closure evaluates it.
+			if lb, ok := localBool[hostCondKey(e)]; ok && lb.gTrue.kind == fgAtom {
+				add(lb.gTrue.varName, g)
+			}
+		}
 	}
 	switch e.Kind {
 	case ast.ExprIdent:
@@ -3641,6 +3965,7 @@ func propagateLayClosureBodyGuards(
 	hostCaps []string,
 	outerGuard *fwdGuard,
 	hostShapes map[string]Shape,
+	hostConds map[string]string,
 	add func(string, *fwdGuard),
 ) map[string]*fwdGuard {
 	if outerGuard == nil || outerGuard.kind == fgFalse {
@@ -3663,8 +3988,18 @@ func propagateLayClosureBodyGuards(
 	}
 	parGuards := make(map[string]*fwdGuard, len(blockPars))
 	blk := ast.Expr{Kind: ast.ExprBlock, BlockBody: &body}
-	propagateLayHostExprGuardsRec(blk, outerGuard, inSet, paramShapes, nil, nil, nil, nil, func(sym string, fg *fwdGuard) {
+	lifted := make(map[string]hostBoolCondGuard, len(hostConds))
+	liftedVars := make(map[string]bool, len(hostConds))
+	for k, hv := range hostConds {
+		lifted[k] = hostBoolCondGuard{gTrue: fgMakeAtom(hv, false), gFalse: fgMakeAtom(hv, true), exact: true, total: true}
+		liftedVars[hv] = true
+	}
+	propagateLayHostExprGuardsRec(blk, outerGuard, inSet, paramShapes, nil, lifted, nil, nil, func(sym string, fg *fwdGuard) {
 		remapped := remapFwdGuardVars(fg, capToHost)
+		if liftedVars[sym] {
+			add(sym, remapped)
+			return
+		}
 		if hc, isCap := capToHost[sym]; isCap {
 			add(hc, remapped)
 		} else if blockParSet[sym] {
@@ -3704,7 +4039,7 @@ func computeLayHostStmtGuards(plan *LayKernelPlan, stmts []LayStmt, liveSeeds ma
 			addGuard(bc.Dim.HostVar, stageGuard)
 		}
 		if v.Kind == LayViewMap {
-			parGuards := propagateLayClosureBodyGuards(v.MapBody, []string{v.MapPar}, v.MapHostCaps, elemGuard, plan.HostShapes, addGuard)
+			parGuards := propagateLayClosureBodyGuards(v.MapBody, []string{v.MapPar}, v.MapHostCaps, elemGuard, plan.HostShapes, nil, addGuard)
 			baseElemGuard := fgMakeAnd(elemGuard, parGuards[v.MapPar])
 			markView(v.Base, stageGuard, baseElemGuard)
 			return
@@ -3777,7 +4112,7 @@ func computeLayHostStmtGuards(plan *LayKernelPlan, stmts []LayStmt, liveSeeds ma
 					addGuard(bc.Dim.HostVar, outerGuard)
 				}
 				if len(st.HostCaps) > 0 {
-					propagateLayClosureBodyGuards(st.PlyBody, st.BlockPars, st.HostCaps, outerGuard, plan.HostShapes, addGuard)
+					propagateLayClosureBodyGuards(st.PlyBody, st.BlockPars, st.HostCaps, outerGuard, plan.HostShapes, st.HostConds, addGuard)
 				}
 				markView(st.SrcView, outerGuard, outerGuard)
 				markView(st.OuterView, outerGuard, outerGuard)
