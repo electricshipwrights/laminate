@@ -26,6 +26,8 @@ func TestGradSupportTableMatchesBehavior(t *testing.T) {
 		"cos":                 {"x0 cos", "f32"},
 		"exp":                 {"x0 exp", "f32"},
 		"sqrt":                {"x0 sqrt", "f32"},
+		"f32":                 {"(x0 * x0) f32", "f64"},
+		"f64":                 {"(x0 f64) * (x0 f64)", "f32"},
 		"=":                   {"x0 = 0.0", "f32"},
 		"~=":                  {"x0 ~= 0.0", "f32"},
 		"<":                   {"x0 < 0.0", "f32"},

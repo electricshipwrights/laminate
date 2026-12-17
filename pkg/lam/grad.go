@@ -80,8 +80,8 @@ type GradBodyResult struct {
 
 // CotShape computes `Cot(T)` per §5:
 //   - types with no float leaves (`i32`, `bool`, `ZeroCot`, `i32[N]`, `{ i32. bool }`) -> `ZeroCot`
-//   - `f32` -> `f32`
-//   - `.lam` value `shape S` with >= 1 float leaf (including mixed `PegasusBracket`) -> `S` itself
+//   - `f32` -> `f32`, `f64` -> `f64`
+//   - `.lam` value `shape S` with >= 1 float leaf (including `Complex f64` and mixed `PegasusBracket`) -> `S` itself
 //   - `Tuple { T1. T2 }` with >= 1 float leaf -> `{ Cot(T1). Cot(T2) }`
 //   - `T[Dim]` with `Cot(T) != ZeroCot` -> `Cot(T)[Dim]`
 func CotShape(s Shape) Shape {
@@ -89,14 +89,16 @@ func CotShape(s Shape) Shape {
 		return ScalarShape(KindZeroCot)
 	}
 	switch s.Kind {
-	case KindFloat:
+	case KindFloat, KindFloat64:
 		return s
+	case KindFloatLit:
+		return ScalarShape(KindFloat)
 	case KindPair:
 		return PairShape(CotShape(*s.Left), CotShape(*s.Right))
 	case KindShape:
 		// Every `.lam` shape (both value shapes and parameterized container shapes like `Mesh[C]`)
 		// with >= 1 float leaf uses `S` itself as `Cot(S)`, zeroing non-float slots via typed zero values.
-		return s
+		return DefaultConcreteShape(s)
 	case KindArray:
 		elCot := CotShape(*s.Elem)
 		if elCot.Kind == KindZeroCot {
@@ -302,8 +304,10 @@ func buildZeroExpr(g *astGen, s Shape, dimWitness map[string]ast.Expr) (ast.Expr
 	switch s.Kind {
 	case KindZeroCot:
 		return astZeroCot(), nil
-	case KindFloat:
+	case KindFloat, KindFloatLit:
 		return astFloat(0.0), nil
+	case KindFloat64:
+		return astUnary(astFloat(0.0), "f64"), nil
 	case KindInt:
 		return astInt(0), nil
 	case KindBool:
@@ -450,7 +454,7 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 		return astZeroCot()
 	}
 	switch s.Kind {
-	case KindFloat:
+	case KindFloat, KindFloat64, KindFloatLit:
 		return astBin(a, "+", b)
 	case KindPair:
 		va := g.bind("pa", a)
@@ -492,6 +496,71 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 		})
 	}
 	return astZeroCot()
+}
+
+func shapeAllFloatLeavesHaveKind(s Shape, want Kind) bool {
+	found := false
+	var check func(cur Shape) bool
+	check = func(cur Shape) bool {
+		switch cur.Kind {
+		case KindFloat, KindFloat64, KindFloatLit:
+			found = true
+			return cur.Kind == want
+		case KindPair:
+			return check(*cur.Left) && check(*cur.Right)
+		case KindShape:
+			for _, sl := range cur.SlotShapes {
+				if !check(sl) {
+					return false
+				}
+			}
+			return true
+		case KindArray:
+			return cur.Elem == nil || check(*cur.Elem)
+		}
+		return true
+	}
+	return check(s) && found
+}
+
+// buildCastCotExpr synthesizes `(f64)† = f32` or `(f32)† = f64` mapping cotangent `dv` (`fromCotSh`) back to `toCotSh`.
+func buildCastCotExpr(g *astGen, dv ast.Expr, fromCotSh, toCotSh Shape) ast.Expr {
+	if fromCotSh.Equal(toCotSh) || toCotSh.Kind == KindZeroCot {
+		return dv
+	}
+	if shapeAllFloatLeavesHaveKind(toCotSh, KindFloat) {
+		return astUnary(dv, "f32")
+	}
+	if shapeAllFloatLeavesHaveKind(toCotSh, KindFloat64) {
+		return astUnary(dv, "f64")
+	}
+	if fromCotSh.Kind == KindPair && toCotSh.Kind == KindPair {
+		l, r := g.unpackPair(g.bind("cp", dv))
+		return astTuple2(
+			buildCastCotExpr(g, l, *fromCotSh.Left, *toCotSh.Left),
+			buildCastCotExpr(g, r, *fromCotSh.Right, *toCotSh.Right),
+		)
+	}
+	if fromCotSh.Kind == KindShape && toCotSh.Kind == KindShape && len(fromCotSh.SlotShapes) == len(toCotSh.SlotShapes) {
+		v := g.bind("cs", dv)
+		flds := make([]ast.Expr, len(toCotSh.SlotShapes))
+		for i, sl := range toCotSh.SlotShapes {
+			sn := toCotSh.SlotNames[i]
+			if !shapeHasFloat(sl) {
+				flds[i] = astUnary(v, sn)
+			} else {
+				flds[i] = buildCastCotExpr(g, astUnary(v, sn), fromCotSh.SlotShapes[i], sl)
+			}
+		}
+		return astShapeCtor(toCotSh, flds)
+	}
+	if fromCotSh.Kind == KindArray && toCotSh.Kind == KindArray {
+		pe := g.freshParam("ce")
+		sg := g.subGen()
+		elExpr := buildCastCotExpr(sg, astIdent(pe), *fromCotSh.Elem, *toCotSh.Elem)
+		return astKw(dv, []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(elExpr))})
+	}
+	return dv
 }
 
 // =============================================================================
@@ -561,6 +630,7 @@ type anfEnvVal struct {
 	varName     string
 	shape       Shape
 	constInt    *int
+	constFloat  *float64
 	quotParams  []string
 	quotBody    ast.Body
 	quotCapt    map[string]anfEnvVal
@@ -607,7 +677,138 @@ func (l *anfLowerer) emitStmt(fn *anfFunc, prefix string, sh Shape, cInt *int, s
 	return ev
 }
 
-func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, selfActive bool, paramNames []string, paramShapes []Shape, paramActive []bool) (*anfFunc, error) {
+func (l *anfLowerer) coerceANFVal(fn *anfFunc, ev anfEnvVal, target Shape) (anfEnvVal, error) {
+	if ev.shape.Equal(target) {
+		return ev, nil
+	}
+	if ev.shape.Kind == KindFloatLit && IsFloatKind(target.Kind) {
+		if target.Kind == KindFloatLit {
+			return ev, nil
+		}
+		if ev.constFloat != nil {
+			return l.emitStmt(fn, "kf", target, nil, anfStmt{Op: opLitFloat, FloatVal: *ev.constFloat}), nil
+		}
+		castSel := "f32"
+		if target.Kind == KindFloat64 {
+			castSel = "f64"
+		}
+		return l.emitStmt(fn, "pc", target, nil, anfStmt{Op: opUnary, StrOp: castSel, Args: []string{ev.varName}}), nil
+	}
+	if ev.shape.Kind != target.Kind {
+		return anfEnvVal{}, fmt.Errorf("grad: cannot coerce %s to %s", ev.shape.String(), target.String())
+	}
+	switch ev.shape.Kind {
+	case KindPair:
+		le := l.emitStmt(fn, "cl", *ev.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{ev.varName}})
+		re := l.emitStmt(fn, "cr", *ev.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{ev.varName}})
+		lc, err := l.coerceANFVal(fn, le, *target.Left)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		rc, err := l.coerceANFVal(fn, re, *target.Right)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		return l.emitStmt(fn, "cp", PairShape(lc.shape, rc.shape), nil, anfStmt{Op: opPairMake, Args: []string{lc.varName, rc.varName}}), nil
+	case KindShape:
+		if ev.shape.ShapeName != target.ShapeName || len(ev.shape.SlotShapes) != len(target.SlotShapes) {
+			return anfEnvVal{}, fmt.Errorf("grad: cannot coerce shape %s to %s", ev.shape.String(), target.String())
+		}
+		fVars := make([]string, len(target.SlotShapes))
+		for i, sl := range target.SlotShapes {
+			fe := l.emitStmt(fn, "cg", ev.shape.SlotShapes[i], nil, anfStmt{Op: opShapeGet, SlotIdx: i, Args: []string{ev.varName}})
+			fc, err := l.coerceANFVal(fn, fe, sl)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			fVars[i] = fc.varName
+		}
+		return l.emitStmt(fn, "cs", target, nil, anfStmt{Op: opShapeMake, Args: fVars}), nil
+	case KindArray:
+		subFn := &anfFunc{
+			VarShapes: map[string]Shape{},
+			ConstInts: map[string]int{},
+		}
+		l.nextVar++
+		pName := fmt.Sprintf("ce_%d", l.nextVar)
+		elIn := *ev.shape.Elem
+		subFn.Params = append(subFn.Params, anfParam{Name: pName, Shape: elIn, Active: shapeHasFloat(elIn)})
+		subFn.VarShapes[pName] = elIn
+		coercedEl, err := l.coerceANFVal(subFn, anfEnvVal{varName: pName, shape: elIn}, *target.Elem)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		subFn.Result = coercedEl.varName
+		subFn.OutShape = coercedEl.shape
+		sanitizeANFShapes(subFn)
+		return l.emitStmt(fn, "ca", target, nil, anfStmt{
+			Op:     opMap,
+			Args:   []string{ev.varName},
+			SubFn1: subFn,
+		}), nil
+	}
+	return ev, nil
+}
+
+func sanitizeANFShapes(fn *anfFunc) {
+	if fn == nil {
+		return
+	}
+	for i := range fn.Params {
+		fn.Params[i].Shape = DefaultConcreteShape(fn.Params[i].Shape)
+	}
+	for k, sh := range fn.VarShapes {
+		fn.VarShapes[k] = DefaultConcreteShape(sh)
+	}
+	for i := range fn.Stmts {
+		fn.Stmts[i].DstShape = DefaultConcreteShape(fn.Stmts[i].DstShape)
+		if fn.Stmts[i].SubFn1 != nil {
+			sanitizeANFShapes(fn.Stmts[i].SubFn1)
+		}
+		if fn.Stmts[i].SubFn2 != nil {
+			sanitizeANFShapes(fn.Stmts[i].SubFn2)
+		}
+	}
+	fn.OutShape = DefaultConcreteShape(fn.OutShape)
+}
+
+func coerceSymbolicShapeFloatLits(actual, symExpected Shape) Shape {
+	if actual.Kind == KindFloatLit && IsFloatKind(symExpected.Kind) {
+		return DefaultConcreteShape(symExpected)
+	}
+	switch actual.Kind {
+	case KindPair:
+		if symExpected.Kind == KindPair {
+			return PairShape(
+				coerceSymbolicShapeFloatLits(*actual.Left, *symExpected.Left),
+				coerceSymbolicShapeFloatLits(*actual.Right, *symExpected.Right),
+			)
+		}
+	case KindShape:
+		if symExpected.Kind == KindShape && actual.ShapeName == symExpected.ShapeName && len(actual.SlotShapes) == len(symExpected.SlotShapes) {
+			slots := make([]Shape, len(actual.SlotShapes))
+			for i := range actual.SlotShapes {
+				slots[i] = coerceSymbolicShapeFloatLits(actual.SlotShapes[i], symExpected.SlotShapes[i])
+			}
+			prec := symExpected.ShapePrec
+			if prec == "poly" {
+				prec = ""
+			}
+			return NominalShapeWithPrec(actual.ShapeName, prec, actual.TypeArgs, actual.SlotNames, slots)
+		}
+	case KindArray:
+		if symExpected.Kind == KindArray && symExpected.Elem != nil {
+			el := coerceSymbolicShapeFloatLits(*actual.Elem, *symExpected.Elem)
+			if actual.ArrayLen > 0 {
+				return ArrayShape(actual.ArrayLen, el)
+			}
+			return SymbolicArrayShape(actual.DimSym, el)
+		}
+	}
+	return DefaultConcreteShape(actual)
+}
+
+func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, selfActive bool, paramNames []string, paramShapes []Shape, paramActive []bool, expectedOut *Shape) (*anfFunc, error) {
 	fn := &anfFunc{
 		VarShapes: map[string]Shape{},
 		ConstInts: map[string]int{},
@@ -615,6 +816,7 @@ func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, se
 	vars := map[string]anfEnvVal{}
 	var selfEv anfEnvVal
 	if hasSelf {
+		selfShape = DefaultConcreteShape(selfShape)
 		l.nextVar++
 		sn := fmt.Sprintf("in_self_%d", l.nextVar)
 		fn.Params = append(fn.Params, anfParam{Name: sn, Shape: selfShape, Active: selfActive && shapeHasFloat(selfShape)})
@@ -622,15 +824,16 @@ func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, se
 		selfEv = anfEnvVal{varName: sn, shape: selfShape}
 	}
 	for i, p := range paramNames {
+		psh := DefaultConcreteShape(paramShapes[i])
 		l.nextVar++
 		vn := fmt.Sprintf("in_%s_%d", p, l.nextVar)
 		act := true
 		if i < len(paramActive) {
 			act = paramActive[i]
 		}
-		fn.Params = append(fn.Params, anfParam{Name: vn, Shape: paramShapes[i], Active: act && shapeHasFloat(paramShapes[i])})
-		fn.VarShapes[vn] = paramShapes[i]
-		vars[p] = anfEnvVal{varName: vn, shape: paramShapes[i]}
+		fn.Params = append(fn.Params, anfParam{Name: vn, Shape: psh, Active: act && shapeHasFloat(psh)})
+		fn.VarShapes[vn] = psh
+		vars[p] = anfEnvVal{varName: vn, shape: psh}
 	}
 	res, err := l.lowerBody(fn, body, vars, hasSelf, selfEv)
 	if err != nil {
@@ -639,8 +842,17 @@ func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, se
 	if res.isQuot {
 		return nil, fmt.Errorf("grad: differentiated method cannot return a block closure")
 	}
+	targetOut := DefaultConcreteShape(res.shape)
+	if expectedOut != nil {
+		targetOut = coerceSymbolicShapeFloatLits(res.shape, *expectedOut)
+	}
+	res, err = l.coerceANFVal(fn, res, targetOut)
+	if err != nil {
+		return nil, err
+	}
 	fn.Result = res.varName
 	fn.OutShape = res.shape
+	sanitizeANFShapes(fn)
 	return fn, nil
 }
 
@@ -728,7 +940,10 @@ func (l *anfLowerer) lowerExpr(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		iv := int(e.IntVal)
 		return l.emitStmt(fn, "k", ScalarShape(KindInt), &iv, anfStmt{Op: opLitInt, IntVal: e.IntVal}), nil
 	case ast.ExprFloat:
-		return l.emitStmt(fn, "k", ScalarShape(KindFloat), nil, anfStmt{Op: opLitFloat, FloatVal: e.FloatVal}), nil
+		fv := e.FloatVal
+		ev := l.emitStmt(fn, "k", ScalarShape(KindFloatLit), nil, anfStmt{Op: opLitFloat, FloatVal: e.FloatVal})
+		ev.constFloat = &fv
+		return ev, nil
 	case ast.ExprBool:
 		return l.emitStmt(fn, "k", ScalarShape(KindBool), nil, anfStmt{Op: opLitBool, BoolVal: e.BoolVal}), nil
 	case ast.ExprZeroCot:
@@ -978,33 +1193,25 @@ func (l *anfLowerer) lowerShapeMake(fn *anfFunc, shapeName string, args []anfEnv
 	if len(args) != len(sd.Slots) {
 		return anfEnvVal{}, fmt.Errorf("grad: shape %s expects %d slots, got %d", shapeName, len(sd.Slots), len(args))
 	}
-	slotNames := make([]string, len(sd.Slots))
-	slotShapes := make([]Shape, len(sd.Slots))
-	fieldVars := make([]string, len(sd.Slots))
-	dimMap := map[string]string{}
-	for i, sl := range sd.Slots {
+	argShapes := make([]Shape, len(sd.Slots))
+	for i := range sd.Slots {
 		if args[i].isQuot {
 			return anfEnvVal{}, fmt.Errorf("grad: shape %s cannot hold a block closure", shapeName)
 		}
-		slotNames[i] = sl.Name
-		slotShapes[i] = args[i].shape
-		fieldVars[i] = args[i].varName
-		if sl.Type.Kind == ast.TypeArray && len(sl.Type.Dim.Atoms) == 1 && args[i].shape.Kind == KindArray {
-			atom := sl.Type.Dim.Atoms[0]
-			if args[i].shape.ArrayLen > 0 {
-				dimMap[atom] = strconv.Itoa(args[i].shape.ArrayLen)
-			} else if args[i].shape.DimSym != "" {
-				dimMap[atom] = args[i].shape.DimSym
-			}
-		}
+		argShapes[i] = args[i].shape
 	}
-	var targs []string
-	for _, dp := range sd.DimParams {
-		if d, ok := dimMap[dp]; ok {
-			targs = append(targs, d)
-		}
+	sh, err := ConstructNominalShape(l.shapes, sd, argShapes)
+	if err != nil {
+		return anfEnvVal{}, err
 	}
-	sh := NominalShape(shapeName, targs, slotNames, slotShapes)
+	fieldVars := make([]string, len(sd.Slots))
+	for i := range sd.Slots {
+		cv, err := l.coerceANFVal(fn, args[i], sh.SlotShapes[i])
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		fieldVars[i] = cv.varName
+	}
 	return l.emitStmt(fn, "sh", sh, nil, anfStmt{Op: opShapeMake, Args: fieldVars}), nil
 }
 
@@ -1136,21 +1343,27 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 
 func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, args []anfEnvVal) (bool, anfEnvVal, error) {
 	if (sel == "f32" || sel == "f64") && len(args) == 0 {
-		return true, anfEnvVal{}, fmt.Errorf("precision cast %q lands in Phase 1 Step 2", sel)
+		outSh, err := CastShapeFloatPrec(l.shapes, recv.shape, sel == "f64", true)
+		if err != nil {
+			return true, anfEnvVal{}, err
+		}
+		return true, l.emitStmt(fn, "pc", outSh, nil, anfStmt{Op: opUnary, StrOp: sel, Args: []string{recv.varName}}), nil
 	}
 
-	if recv.shape.Kind == KindFloat || recv.shape.Kind == KindInt {
+	if IsFloatKind(recv.shape.Kind) || recv.shape.Kind == KindInt {
 		switch sel {
 		case "+", "-", "*", "/":
 			b := args[0]
-			if b.isQuot || (b.shape.Kind != KindFloat && b.shape.Kind != KindInt) {
+			if b.isQuot || (!IsFloatKind(b.shape.Kind) && b.shape.Kind != KindInt) {
 				return true, anfEnvVal{}, fmt.Errorf("%s >> %s expects Float or Int, got %s; write scalar-shape operations on the shape (e.g. 'v scale: s')",
 					recv.shape.ReceiverTypeName(), sel, b.shape.String())
 			}
-			outSh := ScalarShape(KindFloat)
-			var cInt *int
-			if recv.shape.Kind == KindInt && b.shape.Kind == KindInt {
-				outSh = ScalarShape(KindInt)
+			isInt, fk, _, _, err := resolveBinaryNumericKind(recv.shape.Kind, b.shape.Kind, sel)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			if isInt {
+				var cInt *int
 				if recv.constInt != nil && b.constInt != nil && sel != "/" {
 					var rv int
 					switch sel {
@@ -1163,8 +1376,24 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 					}
 					cInt = &rv
 				}
+				return true, l.emitStmt(fn, "v", ScalarShape(KindInt), cInt, anfStmt{Op: opBinary, StrOp: sel, Args: []string{recv.varName, b.varName}}), nil
 			}
-			return true, l.emitStmt(fn, "v", outSh, cInt, anfStmt{Op: opBinary, StrOp: sel, Args: []string{recv.varName, b.varName}}), nil
+			aEv, bEv := recv, b
+			if fk != KindFloatLit {
+				if aEv.shape.Kind == KindFloatLit {
+					aEv, err = l.coerceANFVal(fn, aEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+				if bEv.shape.Kind == KindFloatLit {
+					bEv, err = l.coerceANFVal(fn, bEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+			}
+			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opBinary, StrOp: sel, Args: []string{aEv.varName, bEv.varName}}), nil
 
 		case "%":
 			b := args[0]
@@ -1175,21 +1404,47 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 
 		case "negated":
 			var cInt *int
+			var cFlt *float64
 			if recv.shape.Kind == KindInt && recv.constInt != nil {
 				rv := -(*recv.constInt)
 				cInt = &rv
+			} else if recv.shape.Kind == KindFloatLit && recv.constFloat != nil {
+				fv := -(*recv.constFloat)
+				cFlt = &fv
 			}
-			return true, l.emitStmt(fn, "v", recv.shape, cInt, anfStmt{Op: opUnary, StrOp: "negated", Args: []string{recv.varName}}), nil
+			ev := l.emitStmt(fn, "v", recv.shape, cInt, anfStmt{Op: opUnary, StrOp: "negated", Args: []string{recv.varName}})
+			ev.constFloat = cFlt
+			return true, ev, nil
 
 		case "sin", "cos", "exp", "sqrt":
-			return true, l.emitStmt(fn, "v", ScalarShape(KindFloat), nil, anfStmt{Op: opUnary, StrOp: sel, Args: []string{recv.varName}}), nil
+			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
+			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opUnary, StrOp: sel, Args: []string{recv.varName}}), nil
 
 		case "=", "~=", "<", ">", "<=", ">=":
 			b := args[0]
-			if b.isQuot || (b.shape.Kind != KindFloat && b.shape.Kind != KindInt) {
+			if b.isQuot || (!IsFloatKind(b.shape.Kind) && b.shape.Kind != KindInt) {
 				return true, anfEnvVal{}, fmt.Errorf("%s expects numeric right-hand operand", sel)
 			}
-			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opBinary, StrOp: sel, Args: []string{recv.varName, b.varName}}), nil
+			isInt, fk, _, _, err := resolveBinaryNumericKind(recv.shape.Kind, b.shape.Kind, sel)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			aEv, bEv := recv, b
+			if !isInt && fk != KindFloatLit {
+				if aEv.shape.Kind == KindFloatLit {
+					aEv, err = l.coerceANFVal(fn, aEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+				if bEv.shape.Kind == KindFloatLit {
+					bEv, err = l.coerceANFVal(fn, bEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+			}
+			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opBinary, StrOp: sel, Args: []string{aEv.varName, bEv.varName}}), nil
 
 		case "iota":
 			if recv.shape.Kind != KindInt || recv.constInt == nil || *recv.constInt < 1 {
@@ -1220,13 +1475,25 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			if tV.isQuot || fV.isQuot {
 				return true, anfEnvVal{}, fmt.Errorf("select:else: cannot select over blocks")
 			}
-			outSh := tV.shape
-			if (tV.shape.Kind == KindFloat || tV.shape.Kind == KindInt) && (fV.shape.Kind == KindFloat || fV.shape.Kind == KindInt) {
-				if tV.shape.Kind == KindFloat || fV.shape.Kind == KindFloat {
-					outSh = ScalarShape(KindFloat)
+			if shapeHasArray(tV.shape) || shapeHasArray(fV.shape) {
+				return true, anfEnvVal{}, fmt.Errorf("select:else: non-register types %s vs %s", tV.shape.String(), fV.shape.String())
+			}
+			outSh, ok := unifySelectShapes(tV.shape, fV.shape)
+			if !ok {
+				return true, anfEnvVal{}, fmt.Errorf("select:else: mismatched types %s vs %s", tV.shape.String(), fV.shape.String())
+			}
+			var err error
+			if tV.shape.Kind != KindInt {
+				tV, err = l.coerceANFVal(fn, tV, outSh)
+				if err != nil {
+					return true, anfEnvVal{}, err
 				}
-			} else if !tV.shape.Equal(fV.shape) || shapeHasArray(tV.shape) {
-				return true, anfEnvVal{}, fmt.Errorf("select:else: mismatched or non-register types %s vs %s", tV.shape.String(), fV.shape.String())
+			}
+			if fV.shape.Kind != KindInt {
+				fV, err = l.coerceANFVal(fn, fV, outSh)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
 			}
 			return true, l.emitStmt(fn, "sel", outSh, nil, anfStmt{Op: opSelect, Args: []string{recv.varName, tV.varName, fV.varName}}), nil
 
@@ -1240,13 +1507,38 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
-			outSh := mergedQ1.OutShape
-			if (mergedQ1.OutShape.Kind == KindFloat || mergedQ1.OutShape.Kind == KindInt) &&
-				(mergedQ2.OutShape.Kind == KindFloat || mergedQ2.OutShape.Kind == KindInt) &&
+			var outSh Shape
+			if (IsFloatKind(mergedQ1.OutShape.Kind) || mergedQ1.OutShape.Kind == KindInt) &&
+				(IsFloatKind(mergedQ2.OutShape.Kind) || mergedQ2.OutShape.Kind == KindInt) &&
+				(mergedQ1.OutShape.Kind == KindInt || mergedQ2.OutShape.Kind == KindInt) &&
 				mergedQ1.OutShape.Kind != mergedQ2.OutShape.Kind {
-				outSh = ScalarShape(KindFloat)
-			} else if !mergedQ1.OutShape.Equal(mergedQ2.OutShape) {
-				return true, anfEnvVal{}, fmt.Errorf("ifTrue:ifFalse: arm type mismatch %s vs %s", mergedQ1.OutShape.String(), mergedQ2.OutShape.String())
+				_, fk, _, _, err := resolveBinaryNumericKind(mergedQ1.OutShape.Kind, mergedQ2.OutShape.Kind, "ifTrue:ifFalse:")
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				outSh = ScalarShape(fk)
+			} else {
+				u, ok := UnifyShapes(mergedQ1.OutShape, mergedQ2.OutShape)
+				if !ok {
+					return true, anfEnvVal{}, fmt.Errorf("ifTrue:ifFalse: arm type mismatch %s vs %s", mergedQ1.OutShape.String(), mergedQ2.OutShape.String())
+				}
+				outSh = u
+			}
+			if !mergedQ1.OutShape.Equal(outSh) && mergedQ1.OutShape.Kind != KindInt {
+				rc1, err := l.coerceANFVal(mergedQ1, anfEnvVal{varName: mergedQ1.Result, shape: mergedQ1.OutShape}, outSh)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				mergedQ1.Result = rc1.varName
+				mergedQ1.OutShape = outSh
+			}
+			if !mergedQ2.OutShape.Equal(outSh) && mergedQ2.OutShape.Kind != KindInt {
+				rc2, err := l.coerceANFVal(mergedQ2, anfEnvVal{varName: mergedQ2.Result, shape: mergedQ2.OutShape}, outSh)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				mergedQ2.Result = rc2.varName
+				mergedQ2.OutShape = outSh
 			}
 			return true, l.emitStmt(fn, "br", outSh, nil, anfStmt{
 				Op:       opBranch,
@@ -1365,15 +1657,42 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			if initV.isQuot {
 				return true, anfEnvVal{}, fmt.Errorf("inject:into: accumulator cannot be a block")
 			}
-			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, *recv.shape.Elem}, []bool{true, true}, "inject:into:")
+			elSh := *recv.shape.Elem
+			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, "inject:into:")
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
-			if !stepFn.OutShape.Equal(initV.shape) {
+			uAcc, ok := UnifyShapes(initV.shape, stepFn.OutShape)
+			if !ok {
 				return true, anfEnvVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
 					initV.shape.String(), stepFn.OutShape.String())
 			}
-			return true, l.emitStmt(fn, "red", initV.shape, nil, anfStmt{
+			accShape := DefaultConcreteShape(uAcc)
+			initV, err = l.coerceANFVal(fn, initV, accShape)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			if !stepFn.Params[0].Shape.Equal(accShape) {
+				stepFn, capVars, err = l.lowerClosureToSubFunc(fn, args[1], []Shape{accShape, elSh}, []bool{true, true}, "inject:into:")
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+			}
+			if !stepFn.OutShape.Equal(accShape) {
+				u2, ok2 := UnifyShapes(accShape, stepFn.OutShape)
+				if !ok2 || !u2.Equal(accShape) {
+					return true, anfEnvVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
+						accShape.String(), stepFn.OutShape.String())
+				}
+				rc, err := l.coerceANFVal(stepFn, anfEnvVal{varName: stepFn.Result, shape: stepFn.OutShape}, accShape)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				stepFn.Result = rc.varName
+				stepFn.OutShape = accShape
+			}
+			sanitizeANFShapes(stepFn)
+			return true, l.emitStmt(fn, "red", accShape, nil, anfStmt{
 				Op:       opReduce,
 				Args:     []string{recv.varName, initV.varName},
 				Captures: capVars,
@@ -1385,19 +1704,46 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			if initV.isQuot {
 				return true, anfEnvVal{}, fmt.Errorf("scan:into: accumulator cannot be a block")
 			}
-			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, *recv.shape.Elem}, []bool{true, true}, "scan:into:")
+			elSh := *recv.shape.Elem
+			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, "scan:into:")
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
-			if !stepFn.OutShape.Equal(initV.shape) {
+			uAcc, ok := UnifyShapes(initV.shape, stepFn.OutShape)
+			if !ok {
 				return true, anfEnvVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
 					initV.shape.String(), stepFn.OutShape.String())
 			}
+			accShape := DefaultConcreteShape(uAcc)
+			initV, err = l.coerceANFVal(fn, initV, accShape)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			if !stepFn.Params[0].Shape.Equal(accShape) {
+				stepFn, capVars, err = l.lowerClosureToSubFunc(fn, args[1], []Shape{accShape, elSh}, []bool{true, true}, "scan:into:")
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+			}
+			if !stepFn.OutShape.Equal(accShape) {
+				u2, ok2 := UnifyShapes(accShape, stepFn.OutShape)
+				if !ok2 || !u2.Equal(accShape) {
+					return true, anfEnvVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
+						accShape.String(), stepFn.OutShape.String())
+				}
+				rc, err := l.coerceANFVal(stepFn, anfEnvVal{varName: stepFn.Result, shape: stepFn.OutShape}, accShape)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				stepFn.Result = rc.varName
+				stepFn.OutShape = accShape
+			}
+			sanitizeANFShapes(stepFn)
 			var outSh Shape
 			if recv.shape.ArrayLen > 0 {
-				outSh = ArrayShape(recv.shape.ArrayLen, initV.shape)
+				outSh = ArrayShape(recv.shape.ArrayLen, accShape)
 			} else {
-				outSh = SymbolicArrayShape(recv.shape.DimSym, initV.shape)
+				outSh = SymbolicArrayShape(recv.shape.DimSym, accShape)
 			}
 			return true, l.emitStmt(fn, "sc", outSh, nil, anfStmt{
 				Op:       opScan,
@@ -1553,7 +1899,11 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 		case opLitInt:
 			expr = astInt(int(st.IntVal))
 		case opLitFloat:
-			expr = astFloat(st.FloatVal)
+			if st.DstShape.Kind == KindFloat64 {
+				expr = astUnary(astFloat(st.FloatVal), "f64")
+			} else {
+				expr = astFloat(st.FloatVal)
+			}
 		case opLitBool:
 			expr = astBool(st.BoolVal)
 		case opLitZeroCot:
@@ -1685,7 +2035,7 @@ func computeActivity(fn *anfFunc) map[string]bool {
 				act[st.Dst] = true
 			}
 		case opUnary:
-			if (st.StrOp == "negated" || st.StrOp == "sin" || st.StrOp == "cos" || st.StrOp == "exp" || st.StrOp == "sqrt") && act[st.Args[0]] {
+			if (st.StrOp == "negated" || st.StrOp == "sin" || st.StrOp == "cos" || st.StrOp == "exp" || st.StrOp == "sqrt" || st.StrOp == "f32" || st.StrOp == "f64") && act[st.Args[0]] {
 				act[st.Dst] = true
 			}
 		case opBinary:
@@ -1768,8 +2118,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 	allocTape := func(shs ...Shape) (int, int) {
 		start := len(tapeShapes)
 		for _, s := range shs {
-			tapeShapes = append(tapeShapes, s)
-			recordShapeDims(s)
+			cs := DefaultConcreteShape(s)
+			tapeShapes = append(tapeShapes, cs)
+			recordShapeDims(cs)
 		}
 		return start, len(shs)
 	}
@@ -1790,7 +2141,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 		case opBinary:
 			a, b := st.Args[0], st.Args[1]
 			aAct, bAct := act[a], act[b]
-			if !aAct && !bAct || st.DstShape.Kind != KindFloat {
+			if (!aAct && !bAct) || !IsFloatKind(st.DstShape.Kind) {
 				continue
 			}
 			switch st.StrOp {
@@ -2089,7 +2440,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			case opLitInt:
 				dstExpr = astInt(int(st.IntVal))
 			case opLitFloat:
-				dstExpr = astFloat(st.FloatVal)
+				if st.DstShape.Kind == KindFloat64 {
+					dstExpr = astUnary(astFloat(st.FloatVal), "f64")
+				} else {
+					dstExpr = astFloat(st.FloatVal)
+				}
 			case opLitBool:
 				dstExpr = astBool(st.BoolVal)
 			case opLitZeroCot:
@@ -2210,8 +2565,15 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				if err != nil {
 					return ast.Expr{}, nil, err
 				}
-				if st.DstShape.Kind == KindFloat && pl.subAD1.OutShape.Kind == KindInt {
-					tOut = tg.bind("prom", astBin(tOut, "+", astFloat(0.0)))
+				if IsFloatKind(st.DstShape.Kind) && pl.subAD1.OutShape.Kind == KindInt {
+					switch st.DstShape.Kind {
+					case KindFloat:
+						tOut = tg.bind("prom", astUnary(tOut, "f32"))
+					case KindFloat64:
+						tOut = tg.bind("prom", astUnary(tOut, "f64"))
+					default:
+						tOut = tg.bind("prom", astBin(tOut, "+", astFloat(0.0)))
+					}
 				}
 				zFTape, err := buildZeroExpr(tg, fTapeSh, wMap)
 				if err != nil {
@@ -2224,8 +2586,15 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				if err != nil {
 					return ast.Expr{}, nil, err
 				}
-				if st.DstShape.Kind == KindFloat && pl.subAD2.OutShape.Kind == KindInt {
-					fOut = fg.bind("prom", astBin(fOut, "+", astFloat(0.0)))
+				if IsFloatKind(st.DstShape.Kind) && pl.subAD2.OutShape.Kind == KindInt {
+					switch st.DstShape.Kind {
+					case KindFloat:
+						fOut = fg.bind("prom", astUnary(fOut, "f32"))
+					case KindFloat64:
+						fOut = fg.bind("prom", astUnary(fOut, "f64"))
+					default:
+						fOut = fg.bind("prom", astBin(fOut, "+", astFloat(0.0)))
+					}
 				}
 				zTTape, err := buildZeroExpr(fg, tTapeSh, wMap)
 				if err != nil {
@@ -2530,6 +2899,8 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					continue
 				}
 				switch st.StrOp {
+				case "f32", "f64":
+					addCot(x, buildCastCotExpr(g, dv, CotShape(st.DstShape), CotShape(fn.VarShapes[x])))
 				case "negated":
 					addCot(x, astUnary(dv, "negated"))
 				case "sin":
@@ -2555,7 +2926,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 			case opBinary:
 				a, b := st.Args[0], st.Args[1]
-				if st.DstShape.Kind != KindFloat {
+				if !IsFloatKind(st.DstShape.Kind) {
 					continue
 				}
 				switch st.StrOp {
@@ -3141,7 +3512,7 @@ func tryExtractAdditiveDelta(stepFn *anfFunc, elemAndCaps []string, parentAct ma
 		}
 		switch st.Op {
 		case opBinary:
-			if st.StrOp == "+" && st.DstShape.Kind == KindFloat {
+			if st.StrOp == "+" && IsFloatKind(st.DstShape.Kind) {
 				a, b := st.Args[0], st.Args[1]
 				if !depAcc[b] && checkAdditive(a, isExpectedAccLeaf) {
 					return true
@@ -3207,8 +3578,8 @@ func tryExtractAdditiveDelta(stepFn *anfFunc, elemAndCaps []string, parentAct ma
 	emitZeroANF = func(dst string, sh Shape) {
 		deltaFn.VarShapes[dst] = sh
 		switch sh.Kind {
-		case KindFloat:
-			deltaFn.Stmts = append(deltaFn.Stmts, anfStmt{Dst: dst, DstShape: sh, Op: opLitFloat, FloatVal: 0.0})
+		case KindFloat, KindFloat64, KindFloatLit:
+			deltaFn.Stmts = append(deltaFn.Stmts, anfStmt{Dst: dst, DstShape: DefaultConcreteShape(sh), Op: opLitFloat, FloatVal: 0.0})
 		case KindPair:
 			zeroCounter++
 			lName := fmt.Sprintf("_zl_%d", zeroCounter)
@@ -3234,7 +3605,7 @@ func tryExtractAdditiveDelta(stepFn *anfFunc, elemAndCaps []string, parentAct ma
 
 func isPureFloatTree(s Shape) bool {
 	switch s.Kind {
-	case KindFloat:
+	case KindFloat, KindFloat64, KindFloatLit:
 		return true
 	case KindPair:
 		return isPureFloatTree(*s.Left) && isPureFloatTree(*s.Right)
@@ -3366,7 +3737,7 @@ func DifferentiateBody(c *ast.Corpus, body ast.Body, paramNames []string, opts G
 		}
 	}
 	lowerer := newANFLowerer(c)
-	fn, err := lowerer.lowerEntry(body, false, Shape{}, false, paramNames, opts.InShapes, actMask)
+	fn, err := lowerer.lowerEntry(body, false, Shape{}, false, paramNames, opts.InShapes, actMask, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -3583,8 +3954,14 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 		}
 	}
 
+	var expectedRetPtr *Shape
+	retAnon := 0
+	if retSym, rErr := ResolveTypeExpr(c, kd.ReturnType, nil, &retAnon, true); rErr == nil {
+		expectedRetPtr = &retSym
+	}
+
 	lowerer := newANFLowerer(c)
-	fn, err := lowerer.lowerEntry(kd.Body, false, Shape{}, false, paramNames, inShapes, actMask)
+	fn, err := lowerer.lowerEntry(kd.Body, false, Shape{}, false, paramNames, inShapes, actMask, expectedRetPtr)
 	if err != nil {
 		return nil, err
 	}
@@ -3779,7 +4156,7 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 	}
 
 	lowerer := newANFLowerer(c)
-	fn, err := lowerer.lowerEntry(md.Body, md.IsInstance, selfShape, selfActive, md.Params, paramShapes, paramAct)
+	fn, err := lowerer.lowerEntry(md.Body, md.IsInstance, selfShape, selfActive, md.Params, paramShapes, paramAct, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -3943,9 +4320,9 @@ func receiverMatchesShape(recv string, sh Shape) bool {
 	case "Value":
 		return true
 	case "Number":
-		return sh.Kind == KindFloat || sh.Kind == KindInt
+		return IsFloatKind(sh.Kind) || sh.Kind == KindInt
 	case "Float":
-		return sh.Kind == KindFloat
+		return IsFloatKind(sh.Kind)
 	case "Int":
 		return sh.Kind == KindInt
 	case "Bool":
@@ -4042,7 +4419,7 @@ func normalizeTapeSlotShape(s Shape, inputDims map[string]bool) Shape {
 				targs = append(targs, ta)
 			}
 		}
-		return NominalShape(s.ShapeName, targs, s.SlotNames, slots)
+		return NominalShapeWithPrec(s.ShapeName, s.ShapePrec, targs, s.SlotNames, slots)
 	default:
 		return s
 	}

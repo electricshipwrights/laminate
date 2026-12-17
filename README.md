@@ -1,6 +1,6 @@
 # Laminate — Agent-Native Value Smalltalk Array Language & Symbolic GPU Compiler
 
-**Laminate** (`.lam`, CLI `lam`) is a 34-primitive **Value Smalltalk** array language and symbolic pull-array compiler targeting **vectorized C99** and **Apple Metal GPU compute shaders**, designed so engineers and LLM coding agents can author, verify, differentiate, and fuse numerical kernels with readable Smalltalk message sends, typed value `shape`s, and zero runtime object or closure overhead.
+**Laminate** (`.lam`, CLI `lam`) is a 36-primitive **Value Smalltalk** array language and symbolic pull-array compiler targeting **64-bit IEEE C99 (`clang -O3 -ffp-contract=off`)**, **CPU split-precision emulation (`c-emu`)**, and **Apple Metal GPU compute shaders (`MTLMathModeSafe`, `f32` + 2-limb `df64`)**, designed so engineers and LLM coding agents can author, verify, differentiate, and fuse numerical kernels with readable Smalltalk message sends, typed value `shape`s, and zero runtime object or closure overhead.
 
 **Laminate** treats each acyclic helper method (`Type >> selector [ ... ]` or module ply) as a zero-cost combinator **ply** and each multi-stage iterative schedule (`lam pipeline -schedule ...`) as a **layup schedule**—unboxing every `shape`, tuple, lexical binding, and block at compile time into monolithic Metal compute shaders and vectorized C99 loops.
 
@@ -27,25 +27,31 @@
 - **Math-safe operator precedence & single-receiver static dispatch:** Unlike Smalltalk-80's strict left-to-right binary cascade, Value Smalltalk enforces standard algebraic precedence (`unary > * / % > + - > comparisons > & > | > keyword`), rejecting unparenthesized chained comparisons (`a < b < c`) at parse time. Binary operators dispatch statically on the **left receiver's type** (with a targeted diagnostic guiding `0.5 * v` to `v scaleBy: 0.5`).
 - **Typed `kernel` entrypoints & multi-file modules:** Exported kernels declare explicit C/Java-style array dimensions (`kernel rotatePoints: Complex[N] pts by: f32 phi -> Complex[N] [ ... ]`), enabling standalone `lam compile -dims N=1024` and `lam grad` with **zero `problems.json` dependency**. Top-level `module` and `import '...' [as Alias]` directives resolve multi-file DAGs with diamond deduplication, cycle detection, same-directory `foo.lam`+`foo.lay` pairing, and dead-definition tree-shaking.
 
-### 2. Target-Aware Pull-Array SOAC Fusion (`C99` + `Apple Metal`) & Kernel Buffer ABI
-- **34 `.lam` primitives:**
+### 2. Split-Precision Model (`f32` / `df64`), Pull-Array SOAC Fusion & Kernel Buffer ABI
+- **36 `.lam` primitives:**
   - *Arithmetic & transcendentals (10):* `+`, `-`, `*`, `/`, `%`, `negated`, `sin`, `cos`, `exp`, `sqrt`
+  - *Shape-/tuple-recursive precision casts (2):* `f32`, `f64`
   - *Comparisons, logic & branchless MUX (10):* `=`, `~=`, `<`, `>`, `<=`, `>=`, `not`, `&`, `|`, `select:else:`
   - *Structured control & block combinators (4):* `ifTrue:ifFalse:`, `value`, `value:`, `value:value:`
   - *Zero-copy array views & index ranges (6):* `iota`, `length`, `at:`, `rotate:`, `sliceFrom:dropLast:`, `shift3d:by:`
   - *Parallel Second-Order Array Combinators (4):* `collect:`, `with:collect:`, `inject:into:`, `scan:into:`
-- **VM & C99 traps vs. non-trapping Apple Metal GPU semantics:** Because GPU compute shaders cannot abort mid-dispatch, `TargetMetal` uses total/clamped operations on runtime edge cases where the VM and compiled C99 (`TargetC`) trap with a non-zero error:
+- **Split-precision semantics without `-prec` flags (`C1`, `G2`/`G3`):**
+  - **64-bit IEEE `double` VM & C99 oracle (`TargetC`):** Evaluates both `f32` and `f64` in 64-bit `double` across `double*` buffers (`8` bytes/slot, preventing input quantization on the oracle) under `clang -O3 -ffp-contract=off`. `VM vs C` is verified at `1e-13`.
+  - **Apple Metal GPU (`TargetMetal`) & `-backend c-emu` (`TargetCEmu`):** Evaluates `f32` as native 32-bit `float` (`4` bytes/slot) and `f64` as unboxed 2-limb double-float **`df64` `(float hi, float lo)`** (~48–49 mantissa bits, ~`3.5e-15`) via `metal::precise::fma` `TwoProd`/`TwoSum` under `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` (and `#pragma STDC FP_CONTRACT OFF` on `c-emu`). `f64` values cross kernel buffers as standard **8-byte IEEE-754 `double`** unpacked/packed in integer bit-ops (preserving subnormal `lo` limbs on load/store across `c-emu` and Metal down to `|x| >= 1e-36`, while GPU FP32 arithmetic requires normal limbs `|x| >= 2^-102 ≈ 2e-31`, within the `[1e-28, 1e35]` literal range guard).
+  - **Polymorphic 64-bit float literals & `[1e-28, 1e35]` range guard:** Float literals retain precision polymorphism across `:=` bindings, `shape`/tuple slots, and top-level constants, specializing at each use site so stdlib plies (`Float >> cis`, `Vec3 >> +`) work unmodified at both `f32` and `f64`. Nonzero float literals outside `[1e-28, 1e35]` and implicit runtime `f32 + f64` mixing without an explicit `f64`/`f32` cast are rejected at compile time.
+- **VM & C99/`c-emu` traps vs. non-trapping Apple Metal GPU semantics:** Because GPU compute shaders cannot abort mid-dispatch, `TargetMetal` uses total/clamped operations on runtime edge cases where the VM, `TargetC`, and `TargetCEmu` trap with a non-zero error:
 
 | Runtime Edge Case | VM & Compiled C99 (`TargetC`) | Apple Metal GPU (`TargetMetal`) |
 |---|---|---|
 | Integer `/` or `%` by `0` | Runtime error / trap | Returns `0` (`euclid_div` / `euclid_mod`) |
 | Float `/` by `0.0` | Runtime error / trap | IEEE-754 float division (`±Inf` / `NaN`) |
 | `x sqrt` for negative `x` | Clamps `[-1e-6, 0]` to `0.0`; traps for `x < -1e-6` | Clamps all `x < 0` to `0.0` (`sqrt(max(0.0f, x))`) |
+| `x sin` / `x cos` outside `[-2^33, 2^33]` or `NaN`/`±Inf` | Runtime error / trap (`|x| <= 8.59e9` rad supported domain) | Returns `0.0` outside `[-2^33, 2^33]` or for `NaN`/`±Inf` (near `±2^33`, `df64` input quantization yields up to `~8e-6` error on `c-emu`/Metal) |
 | `arr at: idx` out of bounds | Runtime error / trap | Clamps index to `[0, len - 1]` (`lam_clamp_at`) |
 
 - **CPU L1 hoisting vs. GPU zero-spill streaming:** When lowering captured intermediate arrays, `TargetC` materializes shared lookup tables once in CPU L1 cache outside outer loops, whereas `TargetMetal` keeps arrays `> 64` floats lazy so GPU threads stream reductions directly in registers with **0 bytes of per-thread DRAM spill**.
 - **Multi-kernel GPU layup schedules (`lam pipeline`):** Compiles multi-stage iterative schedules (`-schedule "laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=20"`) into persistent device-resident `MTLBuffer` ping-pong pipelines with zero host round-trips.
-- **`float32` kernel buffer ABI (`±2^24` integer boundary precision):** Compiled C99 and Apple Metal entrypoints marshal flattened input and output buffers (`in_buf`, `out_buf`) as IEEE-754 `float32`. Inside a kernel, `i32` arithmetic and loop/stencil indices use full 32-bit signed integers, while integers crossing kernel buffer boundaries are exact up to **`±2^24` (`±16,777,216`)**.
+- **Kernel buffer ABI:** `TargetC` marshals flattened buffers as 64-bit `double*` (`8` B/slot); `TargetCEmu` and `TargetMetal` marshal `f32`/`i32`/`bool` in 32-bit words (`4` B/slot, bit-exact `uint32` encoding for all 32-bit `i32` values) and `f64` as 8-byte IEEE-754 `double` (`2` little-endian 32-bit words).
 
 ### 3. ANF Source-to-Source Reverse-Mode AD (`lam grad`)
 - **Monomorphized ANF reverse-mode AD in pure Value Smalltalk:** `lam grad` lowers the target `kernel` or helper ply into Administrative Normal Form (ANF), runs activity analysis, and emits pure `.lam` declarations—synthesizing nominal cotangent shapes (`<Tag>_<words>_<k>Grad` with `ZeroCot` 0-byte slots for inactive or integer/boolean parameters) and, under `-split`, explicit forward/tape shapes (`<Tag>_<words>_<k>Tape`, `...Fwd...`, `Tape >> bwd:`, or `kernel ..._bwd:dOut:`).
@@ -54,7 +60,7 @@
 
   | Status | Primitives | What happens |
   |---|---|---|
-  | **Differentiated** | `+ - * / negated` · `sin cos exp sqrt` · `select:else:` `ifTrue:ifFalse:` · `value` `value:` `value:value:` · `collect:` `with:collect:` `inject:into:` `scan:into:` · `at:` `rotate:` `sliceFrom:dropLast:` `shift3d:by:` | Cotangents flow through. `select:else:` and `ifTrue:ifFalse:` route the cotangent to the chosen arm only. `sqrt` uses gradient `0` where `x sqrt` is `0`. `sliceFrom:dropLast:` zero-pads; `at:` scatters a one-hot cotangent; `shift3d:by:` shifts by `delta negated`. |
+  | **Differentiated** | `+ - * / negated` · `sin cos exp sqrt` · `f32 f64` · `select:else:` `ifTrue:ifFalse:` · `value` `value:` `value:value:` · `collect:` `with:collect:` `inject:into:` `scan:into:` · `at:` `rotate:` `sliceFrom:dropLast:` `shift3d:by:` | Cotangents flow through (`(f64)† = f32` and `(f32)† = f64` recursively across `shape`s and tuples). `select:else:` and `ifTrue:ifFalse:` route the cotangent to the chosen arm only. `sqrt` uses gradient `0` where `x sqrt` is `0`. `sliceFrom:dropLast:` zero-pads; `at:` scatters a one-hot cotangent; `shift3d:by:` shifts by `delta negated`. |
   | **Zero gradient (`ZeroCot`)** | `%` · `= ~= < > <= >=` · `not & \|` · `length` `iota` (and `i32 / i32`) | Integer and boolean results carry `ZeroCot` (`0` registers, `0` buffer bytes). Use them freely for masks, indices, and conditions. |
 
   How `inject:into:` is differentiated depends on the fold body, and every fold is accepted:
@@ -67,9 +73,9 @@
 
   **Loops are folds.** Bounded iterative loops write `N iota inject: initState into: [ :st :_ | ... ]` with early convergence expressed via `ifTrue:ifFalse:`. The 12-step Pegasus clipped-polygon root finder in [`examples/geometry/geometry.lam`](examples/geometry/geometry.lam) differentiates directly through `lam grad` and matches central finite differences in `TestGradThroughPegasusRootSolver`.
 
-### 4. Multi-Backend Parity Gate & Identifier-Length-Invariant `L_static` + `W_dyn` Ledger
-- **Multi-backend parity gate (`lam check -backend vm|c|metal|both|all`):** Validates lexical scopes, definite assignment, acyclic shape/call DAGs, and C99/Metal static tensor layouts, then cross-checks float test fixtures across the VM, IEEE-compliant `clang -O3` C99 (`-backend both`), and live Apple Metal GPU compute shaders (`fastMathEnabled = NO`, `-backend all`).
-- **Identifier-length-invariant static cost + dynamic op profiler (`lam stats -problems`):** Static ledger `L_static = L_compute + L_plumbing` prices every identifier, slot read, and keyword argument by syntactic role (`0.05` plumbing weight) rather than character count—so clear Smalltalk names pay zero verbosity penalty—while VM-instrumented `W_dyn` (`ALU = 1.0`, `at: = 1.5`, `SFU [/ % sqrt exp sin cos] = 4.0`) gives instant, deterministic feedback on loop-invariant hoisting and pass fusion.
+### 4. Multi-Backend Parity Gate (`G2`/`G3`) & Identifier-Length-Invariant `L_static` + `W_dyn` Ledger
+- **Multi-backend parity gate (`lam check -backend vm|c|c-emu|metal|both|all`):** Validates lexical scopes, definite assignment, acyclic shape/call DAGs, and static tensor layouts, then cross-checks test fixtures across the 64-bit VM, 64-bit IEEE `clang -O3 -ffp-contract=off` C99 oracle (`VM vs C` at `1e-13`), CPU split-precision `c-emu`, and live Apple Metal GPU compute shaders (`MTLMathModeSafe`, `-backend all`). Problem tolerance `tol` defaults to **`1e-6` (`G2`)**; loosening `tol > 1e-6` requires a non-empty `"g3_budget"` justification (**G3**) and is flagged explicitly in `lam check` output.
+- **Identifier-length-invariant static cost + dynamic op profiler (`lam stats -problems`):** Static ledger `L_static = L_compute + L_plumbing` prices every identifier, slot read, and keyword argument by syntactic role (`0.05` plumbing weight) rather than character count—so clear Smalltalk names pay zero verbosity penalty—while VM-instrumented `W_dyn` (`f32`: `ALU = 1.0`, `SFU = 4.0`; `f64`/`df64`: `ALU = 6.0`, `SFU = 28.0`; `at: = 1.5`; `f32`/`f64` casts = `0.0`) gives instant, deterministic feedback on loop-invariant hoisting, pass fusion, and selective `df64` widening.
 
 ---
 
@@ -83,10 +89,10 @@ go install github.com/electricshipwrights/laminate/cmd/lam@latest
 go test ./...
 go build -buildvcs=false -o lam ./cmd/lam
 
-# 1. List all 34 Value Smalltalk .lam primitives and their GRAD behavior
+# 1. List all 36 Value Smalltalk .lam primitives and their GRAD behavior
 ./lam primitives
 
-# 2. Verify static shapes and multi-backend parity (-backend both for VM+C99, -backend all for VM+C99+Metal GPU)
+# 2. Verify static shapes and multi-backend parity (-backend both for VM+C99, -backend c-emu, or -backend all for VM+C99+c-emu+Metal GPU)
 ./lam check -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json -all -backend both
 
 # 3. Profile static cost (L_compute + L_plumbing) and dynamic hardware ops/element (W_dyn)
@@ -110,7 +116,7 @@ python3 scripts/build_docs.py
 ## Repository Layout
 
 - [`pkg/ast/`](pkg/ast/) — Value Smalltalk lexer, recursive-descent parser, multi-file module loader (`import '...' [as Alias]`, sibling `.lam`+`.lay` pairing), lexical scope & definite-assignment checker, acyclic DAG sorter, and identifier-length-invariant static cost ledger (`ast_test.go`).
-- [`pkg/lam/`](pkg/lam/) — Nominal `shape` & symbolic dimension resolver (`types.go`), lexical Value Smalltalk VM & `W_dyn` profiler (`vm.go`), `SymVal` SROA pull-array C99 & Apple Metal codegen (`compile.go`), multi-stage GPU layup pipeline builder (`bench.go`), and ANF reverse-mode AD (`grad.go`, `grad_selfold.go`, `gradsupport.go`).
+- [`pkg/lam/`](pkg/lam/) — Nominal `shape` & symbolic dimension resolver (`types.go`), 64-bit Value Smalltalk VM & `W_dyn` profiler (`vm.go`), shared C99/Metal `df64` double-float & IEEE-754 `binary64` runtime (`df64_runtime.go`), `SymVal` SROA pull-array C99/`c-emu`/Apple Metal codegen (`compile.go`), multi-stage GPU layup pipeline builder & G2/G3 verifier (`bench.go`), and ANF reverse-mode AD (`grad.go`, `grad_selfold.go`, `gradsupport.go`).
 - [`cmd/lam/`](cmd/lam/) — Unified `lam` CLI (`primitives`, `check`, `stats`, `compile`, `pipeline`, `grad`).
 - [`examples/`](examples/) — Self-contained domain-agnostic `.lam` corpora and test fixtures ([`examples/geometry/`](examples/geometry/) for 2D/3D quadrature, complex phasors & 12-step Pegasus root-finding; [`examples/stencil3d/`](examples/stencil3d/) for 3D periodic `shift3d:by:` heat diffusion pipelines).
 - [`docs/`](docs/) — Value Smalltalk language specification ([`docs/value-smalltalk.md`](docs/value-smalltalk.md)), v2 compiler roadmap ([`docs/roadmap.md`](docs/roadmap.md)), and interactive compiler guide ([`docs/index.html`](docs/index.html), generated by [`scripts/build_docs.py`](scripts/build_docs.py)).

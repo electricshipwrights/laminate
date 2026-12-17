@@ -1080,7 +1080,7 @@ kernel sumSq: f32 x -> f32 [ x * x ]
 		if _, _, err := BuildBenchmarkBinariesFromShapes(cHeat, kdLap, inSh, outSh, benchDir); err != nil {
 			t.Fatalf("Item #8 BuildBenchmarkBinariesFromShapes: %v", err)
 		}
-		outCmd, err := exec.Command(filepath.Join(benchDir, "bench_c"), filepath.Join(benchDir, "input.bin"), filepath.Join(benchDir, "output.bin"), "2").CombinedOutput()
+		outCmd, err := exec.Command(filepath.Join(benchDir, "bench_c"), filepath.Join(benchDir, "input_c.bin"), filepath.Join(benchDir, "output.bin"), "2").CombinedOutput()
 		if err != nil {
 			t.Fatalf("Item #8 bench_c failed on synthetic N=4096 dims input: %v (%s)", err, string(outCmd))
 		}
@@ -1094,14 +1094,14 @@ kernel sumSq: f32 x -> f32 [ x * x ]
 
 	// 9. Also-Noticed #2: `lam check -backend both` accepts matching `vm=+Inf, c=+Inf` without reporting a mismatch.
 	cInf, err := ast.ParseCorpus(`
-kernel makeInf: f32 x -> f32 [ x + 1e39 ]
+kernel makeInf: f32 x -> f32 [ x exp ]
 `)
 	if err != nil {
 		t.Fatalf("ParseCorpus(cInf): %v", err)
 	}
 	if _, err := VerifyLamCorpus(cInf, []LamProblem{{
 		ID:    "makeInf:",
-		Tests: []LamTestCase{{In: []any{1.0}, Out: []any{}}},
+		Tests: []LamTestCase{{In: []any{1000.0}, Out: []any{}}},
 	}}, true, checkMode); err != nil {
 		t.Fatalf("Also-Noticed #2: expected vm=+Inf, c=+Inf to match, got %v", err)
 	}

@@ -42,7 +42,7 @@ func selPlain(s Shape, tag selTag) selItem {
 			flds[i] = selPlain(sl, tag)
 		}
 		return selItem{Shape: s, Fields: flds}
-	case KindFloat, KindArray:
+	case KindFloat, KindFloat64, KindFloatLit, KindArray:
 		return selItem{Shape: s, Tag: tag}
 	}
 	return selItem{Shape: s}
@@ -60,7 +60,7 @@ func selAcc(s Shape, next *int) selItem {
 			flds[i] = selAcc(sl, next)
 		}
 		return selItem{Shape: s, Fields: flds}
-	case KindFloat:
+	case KindFloat, KindFloat64, KindFloatLit:
 		k := *next
 		*next++
 		return selItem{Shape: s, Tag: selS, Leaf: k}
@@ -133,7 +133,7 @@ func selMerge(a, b selItem) (selItem, bool) {
 
 func countFloatLeaves(s Shape) int {
 	switch s.Kind {
-	case KindFloat:
+	case KindFloat, KindFloat64, KindFloatLit:
 		return 1
 	case KindPair:
 		return countFloatLeaves(*s.Left) + countFloatLeaves(*s.Right)
@@ -166,7 +166,7 @@ func selItemRuntimeShape(it selItem, accShape Shape) Shape {
 		}
 		return TupleShape(shs)
 	}
-	if it.Shape.Kind == KindFloat && it.Tag == selS {
+	if IsFloatKind(it.Shape.Kind) && it.Tag == selS {
 		return PairShape(it.Shape, PairShape(ScalarShape(KindInt), accShape))
 	}
 	return it.Shape
@@ -231,7 +231,7 @@ func selCoerceExpr(g *astGen, expr ast.Expr, from, to selItem, zeroAccExpr ast.E
 		}
 		return astShapeCtor(to.Shape, cExprs)
 	}
-	if from.Shape.Kind != KindFloat || from.Tag == to.Tag {
+	if !IsFloatKind(from.Shape.Kind) || from.Tag == to.Tag {
 		return expr
 	}
 	if from.Tag == selS {
@@ -267,7 +267,7 @@ func selPromoteInit(g *astGen, expr ast.Expr, it selItem, fullInitExpr ast.Expr)
 		}
 		return packTapeTupleExpr(parts)
 	}
-	if it.Shape.Kind == KindFloat && it.Tag == selS {
+	if IsFloatKind(it.Shape.Kind) && it.Tag == selS {
 		return astTuple2(expr, astTuple2(astInt(-1), fullInitExpr))
 	}
 	return expr
@@ -306,7 +306,7 @@ func selFixStepLeaves(g *astGen, augExpr ast.Expr, it selItem, stepIdxExpr, plai
 		}
 		return packTapeTupleExpr(fixed)
 	}
-	if it.Shape.Kind == KindFloat && it.Tag == selS {
+	if IsFloatKind(it.Shape.Kind) && it.Tag == selS {
 		val, prov := g.unpackPair(g.bind("fl", augExpr))
 		wOld, _ := g.unpackPair(prov)
 		isNew := astBin(wOld, "=", astInt(-2))
@@ -369,13 +369,20 @@ func selMaskCotangent(g *astGen, dv ast.Expr, cotSh Shape, keepLeaf int, curLeaf
 		return astInt(0)
 	case KindBool:
 		return astBool(false)
-	case KindFloat:
+	case KindFloat, KindFloatLit:
 		idx := *curLeaf
 		*curLeaf++
 		if idx == keepLeaf {
 			return dv
 		}
 		return astFloat(0.0)
+	case KindFloat64:
+		idx := *curLeaf
+		*curLeaf++
+		if idx == keepLeaf {
+			return dv
+		}
+		return astUnary(astFloat(0.0), "f64")
 	case KindPair:
 		l, r := g.unpackPair(g.bind("mp", dv))
 		ml := selMaskCotangent(g, l, *cotSh.Left, keepLeaf, curLeaf)
@@ -492,7 +499,7 @@ func tryPlanSelectionReduce(
 			}
 			return true
 		}
-		if got.Shape.Kind != KindFloat {
+		if !IsFloatKind(got.Shape.Kind) {
 			return true
 		}
 		return got.Tag == selN || (got.Tag == selS && got.Leaf == want.Leaf)
@@ -567,7 +574,11 @@ func tryPlanSelectionReduce(
 			case opLitInt:
 				expr = astInt(int(st.IntVal))
 			case opLitFloat:
-				expr = astFloat(st.FloatVal)
+				if st.DstShape.Kind == KindFloat64 {
+					expr = astUnary(astFloat(st.FloatVal), "f64")
+				} else {
+					expr = astFloat(st.FloatVal)
+				}
 			case opLitBool:
 				expr = astBool(st.BoolVal)
 			case opLitZeroCot:

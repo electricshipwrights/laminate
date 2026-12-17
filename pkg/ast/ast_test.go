@@ -19,6 +19,8 @@ func initTestPrimitives() {
 		{Name: "cos", Category: "math", Effect: "x cos", Desc: "cos"},
 		{Name: "exp", Category: "math", Effect: "x exp", Desc: "exp"},
 		{Name: "sqrt", Category: "math", Effect: "x sqrt", Desc: "sqrt"},
+		{Name: "f32", Category: "prec", Effect: "x f32", Desc: "cast to f32"},
+		{Name: "f64", Category: "prec", Effect: "x f64", Desc: "cast to f64"},
 		{Name: "=", Category: "cmp", Effect: "a = b", Desc: "eq"},
 		{Name: "~=", Category: "cmp", Effect: "a ~= b", Desc: "ne"},
 		{Name: "<", Category: "cmp", Effect: "a < b", Desc: "lt"},
@@ -139,6 +141,23 @@ kernel run: Box module as: f32 as -> f32 [
 	if got := KernelSymbolName("rotate_pts:by_angle:"); got != "lam_rotate__pts_by__angle_2" {
 		t.Fatalf("KernelSymbolName(rotate_pts:by_angle:) = %q", got)
 	}
+
+	// 6. Step 2: `0.0`, `-0.0`, `1e-28`, `1e35` accepted, and `(Complex f64)[N]` type round-trips cleanly.
+	if _, err := ParseCorpus(`
+shape Complex { Float re. Float im }
+kernel widen: (Complex f64)[N] pts -> Complex f64 [
+    | z |
+    z := (pts at: 0) + (Complex re: 0.0 + -0.0 + 1e-28 im: 1e35).
+    z
+]
+Complex >> + other [ Complex re: self re + other re im: self im + other im ]
+`); err != nil {
+		t.Fatalf("boundary float literals and (Complex f64)[N] should parse: %v", err)
+	}
+	tyF64, err := ParseTypeExprString("(Complex f64)[N]", false)
+	if err != nil || FormatTypeExpr(tyF64) != "(Complex f64)[N]" {
+		t.Fatalf("FormatTypeExpr((Complex f64)[N]) = (%q, %v)", FormatTypeExpr(tyF64), err)
+	}
 }
 
 func TestV1SyntaxAndGrammarRejections(t *testing.T) {
@@ -156,6 +175,10 @@ func TestV1SyntaxAndGrammarRejections(t *testing.T) {
 		{"cascade_semi", `kernel f -> i32 [ 1 ; 2 ]`, "';' cascades are disallowed"},
 		{"caret_return", `kernel f -> i32 [ ^ 1 ]`, "'^' return is disallowed"},
 		{"leading_dot", `kernel f -> f32 [ .5 ]`, "leading-dot float literal"},
+		{"lit_underflow_df64", `kernel f -> f64 [ 1e-30 ]`, "outside [1e-28, 1e35] range"},
+		{"lit_neg_underflow_df64", `kernel f -> f64 [ -1e-29 ]`, "outside [1e-28, 1e35] range"},
+		{"lit_overflow_df64", `kernel f -> f64 [ 1e36 ]`, "outside [1e-28, 1e35] range"},
+		{"lit_neg_overflow_df64", `kernel f -> f64 [ -3.4e38 ]`, "outside [1e-28, 1e35] range"},
 		{"non_assoc_cmp", `kernel f: f32 x -> bool [ 0.0 < x < 1.0 ]`, "non-associative"},
 		{"dead_nonfinal_expr", `kernel f: f32 x -> f32 [ x + 1.0. x ]`, "non-final statement must be a ':=' assignment"},
 		{"trailing_assign", `kernel f: f32 x -> f32 [ | y | y := x. ]`, "must end with an expression"},
@@ -446,6 +469,7 @@ x: a y: b [ Foo x: a y: b ]
 }
 
 func TestInferBodyEdgesClearsStaleLocalTypesOnReassignmentAndShadowing(t *testing.T) {
+	initTestPrimitives()
 	// PR #2 Comment #4: reassigning a local variable from shape A to an untyped parameter/tuple/shadowed block temp
 	// must clear the stale `localTypes` entry rather than rejecting `x r` as `shape A does not understand "r"`.
 	src := `
