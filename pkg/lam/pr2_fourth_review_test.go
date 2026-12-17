@@ -1065,11 +1065,28 @@ kernel sumSq: f32 x -> f32 [ x * x ]
 		t.Fatalf("Item #7: crossPath modified after rejected cross-target -name overwrite")
 	}
 
-	// 8. Synthetic benchmark input on `examples/stencil3d/heat3d.lam` `laplacian:dims:dtAlpha:` with `N=4096` builds a `bench_c` that runs cleanly!
+	// 8. Synthetic benchmark input on a `.lam` 3D `shift3d:by:` stencil kernel `laplacian:dims:dtAlpha:` with `N=4096` builds a `bench_c` that runs cleanly!
 	if HasCCompiler() {
-		cHeat, err := ast.LoadCorpusFile("../../examples/stencil3d/heat3d.lam")
+		cHeat, err := ast.ParseCorpus(`
+shape HeatCell { Float u. Float lap }
+Array >> addShifted: uField dims: dims delta: delta [
+    self with: (uField shift3d: dims by: delta) collect: [ :acc :nb | acc + nb ]
+]
+kernel laplacian: HeatCell[N] cells dims: { i32. i32. i32 } dims dtAlpha: f32 dtAlpha -> HeatCell[N] [
+    | u lap |
+    u := cells collect: [ :c | c u ].
+    lap := u collect: [ :v | v * -6.0 ].
+    lap := lap addShifted: u dims: dims delta: { 1. 0. 0 }.
+    lap := lap addShifted: u dims: dims delta: { -1. 0. 0 }.
+    lap := lap addShifted: u dims: dims delta: { 0. 1. 0 }.
+    lap := lap addShifted: u dims: dims delta: { 0. -1. 0 }.
+    lap := lap addShifted: u dims: dims delta: { 0. 0. 1 }.
+    lap := lap addShifted: u dims: dims delta: { 0. 0. -1 }.
+    u with: lap collect: [ :v :l | HeatCell u: v lap: l ]
+]
+`)
 		if err != nil {
-			t.Fatalf("Item #8 LoadCorpusFile(heat3d.lam): %v", err)
+			t.Fatalf("Item #8 ParseCorpus(cHeat): %v", err)
 		}
 		kdLap := cHeat.KernelMap()["laplacian:dims:dtAlpha:"]
 		inSh, outSh, err := SpecializeKernelDims(cHeat, kdLap, "N=4096")

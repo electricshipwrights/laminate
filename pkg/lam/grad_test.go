@@ -69,10 +69,10 @@ nonlinearPair: p [
 		}
 	}
 
-	// 2. Differentiate `examples/geometry/geometry.lam` (`Geometry.besselJ1RatioK:dz:` and `kernel.quadGauss9:gauss:zFree:` with `-active 1,0,0`).
-	kc, err := ast.LoadCorpusFile("../../examples/geometry/geometry.lam")
+	// 2. Differentiate `examples/geometry/geometry.lay` (`Geometry.besselJ1RatioK:dz:` and `kernel.quadGauss9:gauss:zFree:` with `-active 1,0,0`).
+	kc, err := ast.LoadCorpusFileForGrad("../../examples/geometry/geometry.lay", "Geometry.besselJ1RatioK:dz:", "")
 	if err != nil {
-		t.Fatalf("load geometry.lam: %v", err)
+		t.Fatalf("load geometry.lay: %v", err)
 	}
 
 	htGrad, err := DifferentiateTarget(kc, "Geometry.besselJ1RatioK:dz:", GradOptions{
@@ -133,8 +133,8 @@ nonlinearPair: p [
 	if FlatCount(vjpOutShape) != 12 {
 		t.Fatalf("expected 12 flat float slots for Grad[1] (ZeroCot takes 0 slots!), got %d", FlatCount(vjpOutShape))
 	}
-	if _, err := CompileKernel(kcQ, vjpKD, vjpInShapes, vjpOutShape, TargetMetal); err != nil {
-		t.Fatalf("Metal compile of quadGauss9 VJP failed: %v", err)
+	if _, err := CompileLayKernel(kcQ, vjpKD, TargetMetal); err != nil {
+		t.Fatalf("Metal compile of .lay quadGauss9 VJP failed: %v", err)
 	}
 
 	baseCoords := []float32{
@@ -166,11 +166,15 @@ nonlinearPair: p [
 	qVal := UnflattenValue(vjpInShapes[0], baseCoords, &off)
 	var ad12 []float32
 	if HasCCompiler() {
-		gotVal, err := EvalCompiledCKernel(kcQ, vjpKD, []Value{qVal, glVal, FloatVal(0.0), dOutVal}, vjpOutShape)
+		vjpPlan, err := LowerLayKernel(kcQ, vjpKD)
 		if err != nil {
-			t.Fatalf("EvalCompiledCKernel quadGauss9 VJP failed: %v", err)
+			t.Fatalf("LowerLayKernel quadGauss9 VJP failed: %v", err)
 		}
-		FlattenValue(gotVal, &ad12)
+		batchRes, err := EvalCompiledLayBatch(vjpPlan, [][]Value{{qVal, glVal, FloatVal(0.0), dOutVal}}, TargetC)
+		if err != nil || batchRes[0].Err != nil {
+			t.Fatalf("EvalCompiledLayBatch quadGauss9 VJP failed: %v / %v", err, batchRes)
+		}
+		FlattenValue(batchRes[0].Val, &ad12)
 	} else {
 		ad12 = evalVMKernelFloats(t, kcQ, vjpKD, []Value{qVal, glVal, FloatVal(0.0), dOutVal})
 	}

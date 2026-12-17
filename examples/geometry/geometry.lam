@@ -1,4 +1,5 @@
-"Domain-agnostic 2D/3D computational geometry, special functions & Pegasus root-finding in Laminate Value Smalltalk (.lam)"
+"Domain-agnostic 2D/3D computational geometry, special functions, wave-mode plies & Pegasus root-finding in Laminate Value Smalltalk (.lam)"
+"Paired with geometry.lay as the two halves of module Geometry."
 
 module Geometry
 
@@ -41,6 +42,19 @@ shape PegasusBracket {
     i32 steps
 }
 
+shape WaveMode {
+    f64 k.
+    f64 cosTheta.
+    f64 sinTheta
+}
+
+shape WaveSource {
+    f64 x.
+    f64 y.
+    f64 z.
+    f64 strength
+}
+
 Number >> sq [
     self * self
 ]
@@ -70,6 +84,10 @@ Complex >> * other [
     Complex
         re: self re * other re - (self im * other im)
         im: self re * other im + (self im * other re)
+]
+
+Complex >> normSq [
+    self re sq + self im sq
 ]
 
 Complex >> cross: other [
@@ -104,6 +122,44 @@ Vec3 >> cross: other [
 
 Vec3 >> normSq [
     self x sq + self y sq + self z sq
+]
+
+Panel >> gauss9At: gauss zFree: zFree [
+    | s03 d03 s12 d12 c00 c10 c01 c11 rawSamples totalArea |
+    s03 := self p0 + self p3.
+    d03 := self p3 - self p0.
+    s12 := self p1 + self p2.
+    d12 := self p2 - self p1.
+    c00 := (s12 + s03) scale: 0.25.
+    c10 := (s12 - s03) scale: 0.25.
+    c01 := (d12 + d03) scale: 0.25.
+    c11 := (d12 - d03) scale: 0.25.
+    rawSamples := gauss collect: [ :gp |
+        | tEta tXi pos jac da |
+        tEta := c01 + (c11 scale: gp xi).
+        tXi := c10 + (c11 scale: gp eta).
+        pos := c00 + (c10 scale: gp xi) + (tEta scale: gp eta).
+        jac := ((tXi cross: tEta) normSq + 1e-24) sqrt.
+        da := gp weight * jac.
+        QuadSample x: pos x y: pos y z: pos z weight: da
+    ].
+    totalArea := (rawSamples inject: 0.0 into: [ :sum :s | sum + s weight ]) max: 1e-20.
+    rawSamples collect: [ :s |
+        QuadSample
+            x: s x
+            y: s y
+            z: ((s z - zFree) min: 0.0)
+            weight: s weight / totalArea
+    ]
+]
+
+"Double-precision (f64 / Metal df64) wave-mode x point-source Fourier kernel"
+WaveMode >> pairWithSource: src [
+    | atten phase phasor |
+    atten := (self k * src z) exp * src strength.
+    phase := self k * ((src x * self cosTheta) + (src y * self sinTheta)).
+    phasor := phase cis.
+    Complex re: phasor re * atten im: phasor im * atten
 ]
 
 "Smooth spherical-Bessel ratio 3*j1(u)/u = 3*(sin(u) - u*cos(u))/u^3 with Maclaurin crossover at u^2 < 0.04"
@@ -162,53 +218,7 @@ PegasusBracket >> updateAt: xNew residual: fNew [
     PegasusBracket a: nextA fa: nextFa b: xNew fb: fNew steps: self steps - 1
 ]
 
-"=== Exported Kernels ==="
-
-kernel polyArea: Complex[N] pts -> f32 [
-    | nextPts terms |
-    nextPts := pts rotate: 1.
-    terms := pts with: nextPts collect: [ :a :b | a cross: b ].
-    (terms inject: 0.0 into: [ :acc :t | acc + t ]) * 0.5
-]
-
-kernel rotatePoints: Complex[N] pts by: f32 phi -> Complex[N] [
-    | rot |
-    rot := phi cis.
-    pts collect: [ :p | rot * p ]
-]
-
-kernel quadGauss9: Panel[N] panels gauss: GaussPt[9] gauss zFree: f32 zFree -> QuadSample[N][9] [
-    panels collect: [ :panel |
-        | s03 d03 s12 d12 c00 c10 c01 c11 rawSamples totalArea |
-        s03 := panel p0 + panel p3.
-        d03 := panel p3 - panel p0.
-        s12 := panel p1 + panel p2.
-        d12 := panel p2 - panel p1.
-        c00 := (s12 + s03) scale: 0.25.
-        c10 := (s12 - s03) scale: 0.25.
-        c01 := (d12 + d03) scale: 0.25.
-        c11 := (d12 - d03) scale: 0.25.
-        rawSamples := gauss collect: [ :gp |
-            | tEta tXi pos jac da |
-            tEta := c01 + (c11 scale: gp xi).
-            tXi := c10 + (c11 scale: gp eta).
-            pos := c00 + (c10 scale: gp xi) + (tEta scale: gp eta).
-            jac := ((tXi cross: tEta) normSq + 1e-24) sqrt.
-            da := gp weight * jac.
-            QuadSample x: pos x y: pos y z: pos z weight: da
-        ].
-        totalArea := (rawSamples inject: 0.0 into: [ :sum :s | sum + s weight ]) max: 1e-20.
-        rawSamples collect: [ :s |
-            QuadSample
-                x: s x
-                y: s y
-                z: ((s z - zFree) min: 0.0)
-                weight: s weight / totalArea
-        ]
-    ]
-]
-
-kernel clipLevelRoot: Complex[N] poly angle: f32 angle targetArea: f32 targetArea -> f32 [
+clipLevelRootOf: poly angle: angle targetArea: targetArea [
     | cs rotPoly y0 minMax yMin yMax fa0 fb0 initBracket finalBracket |
     cs := angle cis.
     rotPoly := poly collect: [ :p | p rotateCwBy: cs ].

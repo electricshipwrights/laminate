@@ -178,7 +178,7 @@ func buildDeterministicCotangentSeed(outShape Shape) (dOutVal Value, weights []f
 		case KindFloat, KindFloatLit:
 			var w float64
 			if totalFloats == 1 {
-				w = 1.0
+				w = 0.734375 // exact dyadic 47/64 != 1.0 so dropped/squared dOut cannot pass undetected
 			} else {
 				sign := 1.0
 				if floatIdx%2 == 1 {
@@ -194,7 +194,7 @@ func buildDeterministicCotangentSeed(outShape Shape) (dOutVal Value, weights []f
 		case KindFloat64:
 			var w float64
 			if totalFloats == 1 {
-				w = 1.0
+				w = 0.734375 // exact dyadic 47/64 != 1.0 so dropped/squared dOut cannot pass undetected
 			} else {
 				sign := 1.0
 				if floatIdx%2 == 1 {
@@ -236,6 +236,37 @@ func buildDeterministicCotangentSeed(outShape Shape) (dOutVal Value, weights []f
 	}
 	dOutVal = build(outShape)
 	return dOutVal, weights, numFloatLeaves
+}
+
+func scaleFloatLeavesValue(v Value, factor float64) Value {
+	switch v.Kind {
+	case KindFloat, KindFloatLit:
+		return FloatVal64(v.AsF64() * factor)
+	case KindFloat64:
+		return Float64Val(v.AsF64() * factor)
+	case KindPair:
+		l := scaleFloatLeavesValue(*v.Left, factor)
+		r := scaleFloatLeavesValue(*v.Right, factor)
+		pv, _ := PairVal(l, r)
+		pv.Shape = v.Shape
+		return pv
+	case KindShape:
+		fields := make([]Value, len(v.Fields))
+		for i, fv := range v.Fields {
+			fields[i] = scaleFloatLeavesValue(fv, factor)
+		}
+		sv, _ := ShapeVal(v.Shape, fields)
+		return sv
+	case KindArray:
+		elems := make([]Value, len(v.Elems))
+		for i, ev := range v.Elems {
+			elems[i] = scaleFloatLeavesValue(ev, factor)
+		}
+		av, _ := ArrayVal(elems)
+		av.Shape = v.Shape
+		return av
+	}
+	return v
 }
 
 func countTotalFloatLeaves(s Shape) int {
@@ -755,14 +786,19 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 				continue
 			}
 			cWork = c.Clone()
-			// Strip any pre-existing resident Grad shape or VJP kernel of the same name (e.g. when `grad_active`
+			// Strip any pre-existing resident AuxCot / Grad shape or VJP kernel of the same name (e.g. when `grad_active`
 			// re-synthesizes a masked VJP for a problem whose unmasked VJP already resides in the corpus).
+			replaceShapes := map[string]bool{gr.GradShapeDecl.Name: true}
+			for _, aux := range gr.AuxShapeDecls {
+				replaceShapes[aux.Name] = true
+			}
 			filteredShapes := cWork.Shapes[:0]
 			for _, sd := range cWork.Shapes {
-				if sd.Name != gr.GradShapeDecl.Name {
+				if !replaceShapes[sd.Name] {
 					filteredShapes = append(filteredShapes, sd)
 				}
 			}
+			filteredShapes = append(filteredShapes, gr.AuxShapeDecls...)
 			cWork.Shapes = append(filteredShapes, gr.GradShapeDecl)
 			filteredKernels := cWork.Kernels[:0]
 			for _, existingKD := range cWork.Kernels {
@@ -852,6 +888,17 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 			Tol:         tol,
 			IsG3:        isG3,
 			G3Budget:    budget,
+		}
+
+		if cWork.IsLay {
+			if fatalErr := verifyLayProblemGrad(cWork, kd, vjpKD, p, tol, runVM, runCEmu, runMetal, &res); fatalErr != nil {
+				return nil, fatalErr
+			}
+			if res.Error != "" && firstErr == nil {
+				firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+			}
+			results = append(results, res)
+			continue
 		}
 
 		for tIdx, tc := range p.Tests {
@@ -998,6 +1045,35 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 				if !ValuesApproxEqual(vmGradVal, cGradVal, vjpOracleTol, vjpOracleTol) {
 					res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit VJP mismatch > %g): vm=%s, c=%s",
 						tIdx+1, vjpOracleTol, vmGradVal.String(), cGradVal.String())
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+			}
+			if numOutFloats > 0 {
+				const linScale = -1.75
+				scaledDOut := scaleFloatLeavesValue(dOutVal, linScale)
+				var scaledInVals []Value
+				if len(kd.Keywords) == 0 {
+					scaledInVals = []Value{scaledDOut}
+				} else {
+					scaledInVals = append(append([]Value(nil), inVals...), scaledDOut)
+				}
+				vmLin := NewVM(cWork)
+				vmScaledGrad, sErr := vmLin.EvalKernel(vjpKD, scaledInVals)
+				if sErr != nil {
+					res.Error = fmt.Sprintf("test #%d (VJP linearity probe %s): %v", tIdx+1, vjpSel, sErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+				wantScaled := scaleFloatLeavesValue(cGradVal, linScale)
+				linTol := math.Max(math.Min(OracleVMvsCTol, tol), 1e-6)
+				if !ValuesApproxEqual(vmScaledGrad, wantScaled, linTol, linTol) {
+					res.Error = fmt.Sprintf("test #%d (VJP non-linear in dOut at scale %g): got=%s, expected=%s",
+						tIdx+1, linScale, vmScaledGrad.String(), wantScaled.String())
 					if firstErr == nil {
 						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}

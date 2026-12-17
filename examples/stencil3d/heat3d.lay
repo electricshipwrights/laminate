@@ -1,0 +1,37 @@
+"3D Periodic Heat Diffusion Multi-Stage Layup in Laminate Value Smalltalk (.lay)"
+"heat3d.lay + heat3d.lam form the two halves of module Heat3d."
+
+module Heat3d
+
+import 'heat3d.lam'
+
+Buffer >> computeLaplacianDims: dims [
+    | px mx py my pz mz |
+    px := self shift3d: dims by: { 1. 0. 0 } halo: #periodic.
+    mx := self shift3d: dims by: { -1. 0. 0 } halo: #periodic.
+    py := self shift3d: dims by: { 0. 1. 0 } halo: #periodic.
+    my := self shift3d: dims by: { 0. -1. 0 } halo: #periodic.
+    pz := self shift3d: dims by: { 0. 0. 1 } halo: #periodic.
+    mz := self shift3d: dims by: { 0. 0. -1 } halo: #periodic.
+    { self. px. mx. py. my. pz. mz } collect: [ :stencil |
+        | center nbs |
+        { center. nbs } := stencil.
+        center withLapFromNeighbors: nbs
+    ]
+]
+
+Buffer >> advanceEulerDtAlpha: dtAlpha [
+    self collect: [ :c | c advanceDtAlpha: dtAlpha ]
+]
+
+kernel laplacian: HeatCell[N] cells dims: { i32. i32. i32 } dims dtAlpha: f32 dtAlpha -> HeatCell[N] [
+    cells computeLaplacianDims: dims
+]
+
+kernel eulerStep: HeatCell[N] cells dims: { i32. i32. i32 } dims dtAlpha: f32 dtAlpha -> HeatCell[N] [
+    cells advanceEulerDtAlpha: dtAlpha
+]
+
+kernel heatStep: HeatCell[N] cells dims: { i32. i32. i32 } dims dtAlpha: f32 dtAlpha -> HeatCell[N] [
+    (cells computeLaplacianDims: dims) advanceEulerDtAlpha: dtAlpha
+]

@@ -1,0 +1,1988 @@
+package lam
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"strconv"
+
+	"github.com/electricshipwrights/laminate/pkg/ast"
+)
+
+const (
+	// LayTreeGroupSize is the deterministic threadgroup width (power of 2) shared across VM, C99, c-emu, and Metal
+	// for 1D `inject:into:` and 2D `reduce2dWith:init:into:` tree reductions (G5 bit-identity & 0-ULP VM-vs-C parity).
+	LayTreeGroupSize = 256
+
+	// LayMax1DTreeGroups caps Pass-1 threadgroup count on 1D `inject:into:` so Pass 2 always completes in 1 threadgroup.
+	LayMax1DTreeGroups = 256
+
+	// LayReduce2DMaxSplitK caps split-K tiles per row `m` in `reduce2dWith:init:into:` so partial scratch is O(M) (<= 64*M)
+	// with 0 M*P DRAM spill and Pass 2 completes in a 64-thread reduction per row.
+	LayReduce2DMaxSplitK = 64
+
+	// maxMetalReduceThreadgroupBytes caps per-threadgroup shared memory for Pass 1 / Pass 2 reduction arrays
+	// (`_tg_acc` + `_tg_act`) safely below Apple Metal's 32,768-byte hardware limit.
+	maxMetalReduceThreadgroupBytes = 24576
+)
+
+// LayFoldTreeDims returns the deterministic power-of-two `(tgSize, maxGroups)` tree widths shared across
+// VM, C99, `c-emu`, and `Metal` for an `inject:into:` fold plan `fp`, scaling down from `(256, 256)` when
+// wide accumulator shapes would otherwise exceed Metal's 32 KB threadgroup memory budget.
+func LayFoldTreeDims(fp *LayFoldPlan) (tgSize, maxGroups int) {
+	estBytes := 16
+	for k, r := range fp.Rules {
+		if r.LeafKind == KindZeroCot {
+			continue
+		}
+		switch r.LeafKind {
+		case KindFloat64:
+			estBytes += 8
+		case KindBool:
+			estBytes += 1
+		default:
+			estBytes += 4
+		}
+		if r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin {
+			estBytes += 4
+		}
+		if r.CarriesCandidateFault(k) {
+			estBytes += 4
+		}
+		estBytes += 1 // ok%d
+	}
+	estBytes = ((estBytes + 7) &^ 7) + 4
+	tgSize = LayTreeGroupSize
+	for tgSize > 1 && tgSize*estBytes > maxMetalReduceThreadgroupBytes {
+		tgSize >>= 1
+	}
+	maxGroups = LayMax1DTreeGroups
+	for maxGroups > 1 && maxGroups*estBytes > maxMetalReduceThreadgroupBytes {
+		maxGroups >>= 1
+	}
+	return tgSize, maxGroups
+}
+
+// LayReduce2DTreeDims returns the deterministic power-of-two `(tgSize, maxSplitK)` tree widths shared across
+// VM, C99, `c-emu`, and `Metal` for a `reduce2dWith:init:into:` accumulator `accShape`.
+func LayReduce2DTreeDims(accShape Shape) (tgSize, maxSplitK int) {
+	leafKinds, _ := FlattenLayValueLeaves(accShape, "acc")
+	estBytes := 16
+	for _, lk := range leafKinds {
+		switch lk {
+		case KindFloat64:
+			estBytes += 8
+		case KindBool:
+			estBytes += 1
+		default:
+			estBytes += 4
+		}
+	}
+	estBytes = ((estBytes + 7) &^ 7) + 4
+	tgSize = LayTreeGroupSize
+	for tgSize > 1 && tgSize*estBytes > maxMetalReduceThreadgroupBytes {
+		tgSize >>= 1
+	}
+	maxSplitK = LayReduce2DMaxSplitK
+	for maxSplitK > 1 && maxSplitK*estBytes > maxMetalReduceThreadgroupBytes {
+		maxSplitK >>= 1
+	}
+	return tgSize, maxSplitK
+}
+
+func alignUpInt(offset, align int) int {
+	if align <= 1 {
+		return offset
+	}
+	rem := offset % align
+	if rem == 0 {
+		return offset
+	}
+	return offset + (align - rem)
+}
+
+// LayElemLayout computes the exact native C99 / Metal MSL / Swift `@frozen struct` `(byteSize, byteAlign)`
+// of any concrete `.lam` value `Shape` on `target`.
+func LayElemLayout(s Shape, target Target) (size int, align int) {
+	s = DefaultConcreteShape(s)
+	switch s.Kind {
+	case KindZeroCot:
+		return 0, 1
+	case KindFloat, KindFloatLit:
+		if target == TargetC {
+			return 8, 8 // 64-bit IEEE double on TargetC oracle
+		}
+		return 4, 4 // 32-bit float on TargetMetal & TargetCEmu
+	case KindFloat64:
+		return 8, 8 // 8-byte IEEE-754 double (`double` on TargetC, `uint64_t`/`ulong` on TargetCEmu/TargetMetal)
+	case KindInt:
+		return 4, 4 // native 32-bit `int32_t` / `int` on ALL targets (lifts v1 ±2^24 cap)
+	case KindBool:
+		return 1, 1 // 1-byte `uint8_t` / `uchar` / Swift `Bool`
+	case KindPair:
+		lSz, lAl := LayElemLayout(*s.Left, target)
+		rSz, rAl := LayElemLayout(*s.Right, target)
+		maxAl := lAl
+		if rAl > maxAl {
+			maxAl = rAl
+		}
+		off := 0
+		if lSz > 0 {
+			off = alignUpInt(off, lAl) + lSz
+		}
+		if rSz > 0 {
+			off = alignUpInt(off, rAl) + rSz
+		}
+		if off == 0 {
+			return 0, 1
+		}
+		return alignUpInt(off, maxAl), maxAl
+	case KindShape:
+		maxAl := 1
+		off := 0
+		for _, sl := range s.SlotShapes {
+			fSz, fAl := LayElemLayout(sl, target)
+			if fSz == 0 {
+				continue
+			}
+			if fAl > maxAl {
+				maxAl = fAl
+			}
+			off = alignUpInt(off, fAl) + fSz
+		}
+		if off == 0 {
+			return 0, 1
+		}
+		return alignUpInt(off, maxAl), maxAl
+	case KindArray:
+		if s.ArrayLen <= 0 || s.Elem == nil {
+			return 0, 1
+		}
+		eSz, eAl := LayElemLayout(*s.Elem, target)
+		return s.ArrayLen * eSz, eAl
+	default:
+		return 0, 1
+	}
+}
+
+// MarshalLayValueBytes serializes a `.lam` value (or array of `.lam` values) into native C/MSL struct bytes for `target`.
+func MarshalLayValueBytes(v Value, s Shape, target Target) ([]byte, error) {
+	s = DefaultConcreteShape(s)
+	sz, _ := LayElemLayout(s, target)
+	buf := make([]byte, sz)
+	if sz == 0 {
+		return buf, nil
+	}
+	if err := writeLayValueAt(buf, 0, v, s, target); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// MarshalLayBufferBytes serializes an `N`-element `KindArray` Value into contiguous native element structs for `target`.
+func MarshalLayBufferBytes(elems []Value, elemShape Shape, target Target) ([]byte, error) {
+	elemShape = DefaultConcreteShape(elemShape)
+	eSz, _ := LayElemLayout(elemShape, target)
+	if eSz == 0 || len(elems) == 0 {
+		return nil, nil
+	}
+	buf := make([]byte, len(elems)*eSz)
+	for i, el := range elems {
+		if err := writeLayValueAt(buf, i*eSz, el, elemShape, target); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+func writeLayValueAt(buf []byte, base int, v Value, s Shape, target Target) error {
+	switch s.Kind {
+	case KindZeroCot:
+		return nil
+	case KindFloat, KindFloatLit:
+		if target == TargetC {
+			binary.LittleEndian.PutUint64(buf[base:], math.Float64bits(v.AsF64()))
+		} else {
+			binary.LittleEndian.PutUint32(buf[base:], math.Float32bits(v.AsF32()))
+		}
+		return nil
+	case KindFloat64:
+		binary.LittleEndian.PutUint64(buf[base:], math.Float64bits(v.AsF64()))
+		return nil
+	case KindInt:
+		binary.LittleEndian.PutUint32(buf[base:], uint32(v.I32))
+		return nil
+	case KindBool:
+		if v.Bool {
+			buf[base] = 1
+		} else {
+			buf[base] = 0
+		}
+		return nil
+	case KindPair:
+		lSz, lAl := LayElemLayout(*s.Left, target)
+		rSz, rAl := LayElemLayout(*s.Right, target)
+		off := 0
+		if lSz > 0 {
+			off = alignUpInt(off, lAl)
+			if err := writeLayValueAt(buf, base+off, *v.Left, *s.Left, target); err != nil {
+				return err
+			}
+			off += lSz
+		}
+		if rSz > 0 {
+			off = alignUpInt(off, rAl)
+			if err := writeLayValueAt(buf, base+off, *v.Right, *s.Right, target); err != nil {
+				return err
+			}
+		}
+		return nil
+	case KindShape:
+		off := 0
+		for i, sl := range s.SlotShapes {
+			fSz, fAl := LayElemLayout(sl, target)
+			if fSz == 0 {
+				continue
+			}
+			off = alignUpInt(off, fAl)
+			if err := writeLayValueAt(buf, base+off, v.Fields[i], sl, target); err != nil {
+				return err
+			}
+			off += fSz
+		}
+		return nil
+	case KindArray:
+		eSz, _ := LayElemLayout(*s.Elem, target)
+		for i := 0; i < s.ArrayLen; i++ {
+			if err := writeLayValueAt(buf, base+i*eSz, v.Elems[i], *s.Elem, target); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported marshal shape %s", s.String())
+}
+
+// UnmarshalLayValueBytes decodes a `.lam` value of shape `s` from native C/MSL struct bytes produced by `target`.
+func UnmarshalLayValueBytes(buf []byte, base int, s Shape, target Target) (Value, error) {
+	s = DefaultConcreteShape(s)
+	switch s.Kind {
+	case KindZeroCot:
+		return ZeroCotVal(), nil
+	case KindFloat, KindFloatLit:
+		if target == TargetC {
+			f := math.Float64frombits(binary.LittleEndian.Uint64(buf[base:]))
+			return FloatVal64(f), nil
+		}
+		f := math.Float32frombits(binary.LittleEndian.Uint32(buf[base:]))
+		return FloatVal64(float64(f)), nil
+	case KindFloat64:
+		f := math.Float64frombits(binary.LittleEndian.Uint64(buf[base:]))
+		return Float64Val(f), nil
+	case KindInt:
+		i := int32(binary.LittleEndian.Uint32(buf[base:]))
+		return IntVal(i), nil
+	case KindBool:
+		return BoolVal(buf[base] != 0), nil
+	case KindPair:
+		lSz, lAl := LayElemLayout(*s.Left, target)
+		rSz, rAl := LayElemLayout(*s.Right, target)
+		var lv, rv Value
+		var err error
+		off := 0
+		if lSz > 0 {
+			off = alignUpInt(off, lAl)
+			lv, err = UnmarshalLayValueBytes(buf, base+off, *s.Left, target)
+			if err != nil {
+				return Value{}, err
+			}
+			off += lSz
+		} else {
+			lv, err = UnmarshalLayValueBytes(nil, 0, *s.Left, target)
+			if err != nil {
+				return Value{}, err
+			}
+		}
+		if rSz > 0 {
+			off = alignUpInt(off, rAl)
+			rv, err = UnmarshalLayValueBytes(buf, base+off, *s.Right, target)
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			rv, err = UnmarshalLayValueBytes(nil, 0, *s.Right, target)
+			if err != nil {
+				return Value{}, err
+			}
+		}
+		return PairVal(lv, rv)
+	case KindShape:
+		fields := make([]Value, len(s.SlotShapes))
+		off := 0
+		for i, sl := range s.SlotShapes {
+			fSz, fAl := LayElemLayout(sl, target)
+			if fSz == 0 {
+				fv, err := UnmarshalLayValueBytes(nil, 0, sl, target)
+				if err != nil {
+					return Value{}, err
+				}
+				fields[i] = fv
+				continue
+			}
+			off = alignUpInt(off, fAl)
+			fv, err := UnmarshalLayValueBytes(buf, base+off, sl, target)
+			if err != nil {
+				return Value{}, err
+			}
+			fields[i] = fv
+			off += fSz
+		}
+		return ShapeVal(s, fields)
+	case KindArray:
+		eSz, _ := LayElemLayout(*s.Elem, target)
+		elems := make([]Value, s.ArrayLen)
+		for i := 0; i < s.ArrayLen; i++ {
+			ev, err := UnmarshalLayValueBytes(buf, base+i*eSz, *s.Elem, target)
+			if err != nil {
+				return Value{}, err
+			}
+			elems[i] = ev
+		}
+		return ArrayVal(elems)
+	}
+	return Value{}, fmt.Errorf("unsupported unmarshal shape %s", s.String())
+}
+
+// UnmarshalLayBufferBytes decodes an `n`-element `KindArray` Value from contiguous native element structs.
+func UnmarshalLayBufferBytes(buf []byte, n int, elemShape Shape, target Target) (Value, error) {
+	elemShape = DefaultConcreteShape(elemShape)
+	eSz, _ := LayElemLayout(elemShape, target)
+	elems := make([]Value, n)
+	for i := 0; i < n; i++ {
+		ev, err := UnmarshalLayValueBytes(buf, i*eSz, elemShape, target)
+		if err != nil {
+			return Value{}, err
+		}
+		elems[i] = ev
+	}
+	return ArrayVal(elems)
+}
+
+// LayStaticKernelStats summarizes static/symbolic `.lay` stage dispatches and intermediate DRAM buffers for `lam stats`.
+type LayStaticKernelStats struct {
+	Selector            string
+	DimParams           []string
+	MaxDispatches       int
+	IntermediateBuffers []string // e.g. `buf_2: Complex f64[M] (16*M B)`
+}
+
+// ComputeLayStaticKernelStats computes static dispatch and intermediate buffer ledger entries without requiring `problems.json`.
+func ComputeLayStaticKernelStats(plan *LayKernelPlan) LayStaticKernelStats {
+	var countStmts func(stmts []LayStmt) int
+	countStmts = func(stmts []LayStmt) int {
+		d := 0
+		for _, st := range stmts {
+			switch st.Kind {
+			case LayStmtHost:
+			case LayStmtMatView, LayStmtCollect:
+				d += 1
+			case LayStmtInject, LayStmtReduce2D:
+				d += 2
+			case LayStmtIf:
+				td := countStmts(st.ThenStmts)
+				ed := countStmts(st.ElseStmts)
+				if td > ed {
+					d += td
+				} else {
+					d += ed
+				}
+			}
+		}
+		return d
+	}
+	var inter []string
+	for _, id := range plan.BufOrder {
+		meta := plan.Bufs[id]
+		if meta.IsInput || meta.IsOutput {
+			continue
+		}
+		eSz, _ := LayElemLayout(meta.ElemShape, TargetMetal)
+		if eSz == 0 {
+			continue
+		}
+		inter = append(inter, fmt.Sprintf("%s[%s] (%d*%s B)", meta.ElemShape.String(), meta.Dim.Display(), eSz, meta.Dim.Display()))
+	}
+	return LayStaticKernelStats{
+		Selector:            plan.Kernel.Selector,
+		DimParams:           plan.DimParams,
+		MaxDispatches:       countStmts(plan.Stmts),
+		IntermediateBuffers: inter,
+	}
+}
+
+// LayDynamicExecStats records exact concrete stage dispatches, DRAM read/write traffic, peak buffer RAM, and `W_dyn` ops.
+type LayDynamicExecStats struct {
+	Dispatches       int
+	DRAMBytesRead    int64
+	DRAMBytesWritten int64
+	PeakBufferBytes  int64
+	RawOps           float64
+	PrimaryN         int
+}
+
+type layRuntimeBuf struct {
+	elems     []Value
+	elemShape Shape
+	fault     FaultMask
+}
+
+// BindLayRuntimeDimsAndLeaves unpacks a concrete `[]Value` input tuple matching `plan.Kernel.Params`
+// into runtime `int32` dimension arguments (`dimMap` aligned with `plan.DimParams`), initial host values, and initial buffers.
+func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
+	dimMap map[string]int,
+	dimVec []int32,
+	hostEnv map[string]Value,
+	bufEnv map[string]*layRuntimeBuf,
+	primaryN int,
+	err error,
+) {
+	if len(inVals) != len(plan.Kernel.Params) {
+		return nil, nil, nil, nil, 0, fmt.Errorf("kernel %s expects %d inputs, got %d",
+			plan.Kernel.Selector, len(plan.Kernel.Params), len(inVals))
+	}
+	dimMap = map[string]int{}
+	hostEnv = map[string]Value{}
+	bufEnv = map[string]*layRuntimeBuf{}
+	usedABINames := map[string]bool{}
+	shapeMap := plan.Corpus.ShapeMap()
+	anonIn := 0
+
+	bindDimValue := func(d LayDim, n int) error {
+		if n <= 0 {
+			return fmt.Errorf("empty arrays are disallowed in Laminate")
+		}
+		if d.Concrete > 0 {
+			if n != d.Concrete {
+				return fmt.Errorf("array length mismatch: expected %d, got %d", d.Concrete, n)
+			}
+			return nil
+		}
+		if len(d.Atoms) == 1 {
+			atom := d.Atoms[0]
+			if lit, convErr := strconv.Atoi(atom); convErr == nil {
+				if n != lit {
+					return fmt.Errorf("array length mismatch: expected %d, got %d", lit, n)
+				}
+				return nil
+			}
+			if prev, exists := dimMap[atom]; exists && prev != n {
+				return fmt.Errorf("dimension %s mismatch: saw %d and %d", atom, prev, n)
+			}
+			dimMap[atom] = n
+			if primaryN == 0 {
+				primaryN = n
+			}
+			return nil
+		}
+		return nil
+	}
+
+	var unpackParam func(ty ast.TypeExpr, v Value, cPrefix string, subst map[string]LayDim, pass int) error
+	unpackParam = func(ty ast.TypeExpr, v Value, cPrefix string, subst map[string]LayDim, pass int) error {
+		if ty.Kind == ast.TypeArray && ty.Elem != nil && ty.Elem.Kind == ast.TypeNamed && len(ty.Elem.TypeArgs) == 0 {
+			if sd, ok := shapeMap[ty.Elem.Name]; ok && len(sd.DimParams) == 1 {
+				ty = ast.TypeExpr{Kind: ast.TypeNamed, Name: ty.Elem.Name, TypeArgs: []ast.DimSpec{ty.Dim}, Prec: ty.Elem.Prec}
+			}
+		}
+		if ty.Kind == ast.TypeNamed {
+			if sd, ok := shapeMap[ty.Name]; ok && len(sd.DimParams) > 0 {
+				if v.Kind != KindShape || len(v.Fields) != len(sd.Slots) {
+					return fmt.Errorf("expected container shape %s, got %s", sd.Name, v.Shape.String())
+				}
+				childSubst := make(map[string]LayDim, len(sd.DimParams))
+				for i, dp := range sd.DimParams {
+					d, dErr := makeLayDimFromSpec(ty.TypeArgs[i], subst, &anonIn)
+					if dErr != nil {
+						return dErr
+					}
+					childSubst[dp] = d
+				}
+				for i, sl := range sd.Slots {
+					if err := unpackParam(sl.Type, v.Fields[i], cPrefix+"_"+sl.Name, childSubst, pass); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		}
+
+		tmpLower := &layLowerer{shapeMap: shapeMap}
+		hasBuf, hErr := tmpLower.typeExprHasRuntimeBuffer(ty, subst)
+		if hErr != nil {
+			return hErr
+		}
+		if !hasBuf {
+			if pass == 1 {
+				inName := allocUniqueLayInputName(usedABINames, cPrefix)
+				hostEnv[inName] = v
+			}
+			return nil
+		}
+
+		switch ty.Kind {
+		case ast.TypeTuple:
+			cur := v
+			for i := 0; i < len(ty.Tuple); i++ {
+				var part Value
+				if i < len(ty.Tuple)-1 {
+					if cur.Kind != KindPair {
+						return fmt.Errorf("expected tuple %s, got %s", ast.FormatTypeExpr(ty), cur.Shape.String())
+					}
+					part = *cur.Left
+					cur = *cur.Right
+				} else {
+					part = cur
+				}
+				if err := unpackParam(ty.Tuple[i], part, fmt.Sprintf("%s_%d", cPrefix, i), subst, pass); err != nil {
+					return err
+				}
+			}
+			return nil
+
+		case ast.TypeArray:
+			if v.Kind != KindArray {
+				return fmt.Errorf("expected Buffer %s, got %s", ast.FormatTypeExpr(ty), v.Shape.String())
+			}
+			d, dErr := makeLayDimFromSpec(ty.Dim, subst, &anonIn)
+			if dErr != nil {
+				return dErr
+			}
+			if pass == 0 {
+				return bindDimValue(d, len(v.Elems))
+			}
+			// Pass 1: verify product dimensions (`N*N`, `M*N`, `2*N`) now that all linear input dimensions are bound!
+			wantLen, evalErr := evalLayDimConcrete(d, dimMap, nil)
+			if evalErr != nil {
+				return evalErr
+			}
+			if len(v.Elems) != wantLen {
+				return fmt.Errorf("buffer %s length mismatch: expected %s = %d, got %d",
+					cPrefix, d.Display(), wantLen, len(v.Elems))
+			}
+			bufID := allocUniqueLayInputName(usedABINames, cPrefix)
+			meta := plan.Bufs[bufID]
+			bufEnv[bufID] = &layRuntimeBuf{
+				elems:     v.Elems,
+				elemShape: meta.ElemShape,
+				fault:     v.Fault,
+			}
+			return nil
+		}
+		return nil
+	}
+
+	// Pass 0 binds linear symbolic dimensions; Pass 1 verifies all product dimensions and populates `hostEnv` / `bufEnv`.
+	anonIn = 0
+	for i, p := range plan.Kernel.Params {
+		if err := unpackParam(p.Type, inVals[i], p.Name, nil, 0); err != nil {
+			return nil, nil, nil, nil, 0, fmt.Errorf("parameter %q: %w", p.Name, err)
+		}
+	}
+	anonIn = 0
+	for i, p := range plan.Kernel.Params {
+		if err := unpackParam(p.Type, inVals[i], p.Name, nil, 1); err != nil {
+			return nil, nil, nil, nil, 0, fmt.Errorf("parameter %q: %w", p.Name, err)
+		}
+	}
+
+	dimVec = make([]int32, len(plan.DimParams))
+	for i, dp := range plan.DimParams {
+		v, ok := dimMap[dp]
+		if !ok || v <= 0 {
+			return nil, nil, nil, nil, 0, fmt.Errorf("unbound symbolic dimension %q in kernel %s", dp, plan.Kernel.Selector)
+		}
+		dimVec[i] = int32(v)
+	}
+	if primaryN <= 0 {
+		primaryN = 1
+	}
+	return dimMap, dimVec, hostEnv, bufEnv, primaryN, nil
+}
+
+func evalLayDimConcrete(d LayDim, dimMap map[string]int, hostEnv map[string]Value) (int, error) {
+	if d.HostVar != "" {
+		hv, ok := hostEnv[d.HostVar]
+		if !ok || hv.Kind != KindInt {
+			return 0, fmt.Errorf("missing runtime i32 dimension variable %s", d.HostVar)
+		}
+		return int(hv.I32), nil
+	}
+	if d.Concrete > 0 {
+		return d.Concrete, nil
+	}
+	prod := 1
+	for _, a := range d.Atoms {
+		var factor int
+		if n, err := strconv.Atoi(a); err == nil {
+			factor = n
+		} else if v, ok := dimMap[a]; ok {
+			factor = v
+		} else {
+			return 0, fmt.Errorf("unbound symbolic dimension %q", a)
+		}
+		if factor <= 0 || prod > MaxArrayLen/factor {
+			return 0, fmt.Errorf("dimension %s overflows or is non-positive (%d)", d.Display(), factor)
+		}
+		prod *= factor
+	}
+	return prod, nil
+}
+
+// EvalLayKernel evaluates a lowered `.lay` `LayKernelPlan` on the 64-bit VM, returning the result Value or `RuntimeFaultError`.
+func EvalLayKernel(plan *LayKernelPlan, inVals []Value) (Value, error) {
+	v, _, err := EvalLayKernelWithStats(plan, inVals)
+	return v, err
+}
+
+// EvalLayKernelWithStats evaluates `plan` on the 64-bit VM while recording exact dispatch, DRAM, peak RAM, and `W_dyn` stats.
+func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDynamicExecStats, error) {
+	dimMap, _, hostEnv, bufEnv, primaryN, err := BindLayRuntimeDimsAndLeaves(plan, inVals)
+	if err != nil {
+		return Value{}, LayDynamicExecStats{}, err
+	}
+
+	vm := NewVM(plan.Corpus)
+	stats := LayDynamicExecStats{PrimaryN: primaryN}
+	var committedStageFault FaultMask
+	var liveIntermediateBytes int64
+	updatePeak := func(extraScratch int64) {
+		if liveIntermediateBytes+extraScratch > stats.PeakBufferBytes {
+			stats.PeakBufferBytes = liveIntermediateBytes + extraScratch
+		}
+	}
+
+	// Count static uses of non-input, non-output physical buffers so we release intermediate buffers after their final read
+	// for realistic buffer-pool peak RAM accounting!
+	bufRemainingUses := countLayBufferReads(plan.Stmts)
+	allocRuntimeBuf := func(id string, rb *layRuntimeBuf) {
+		bufEnv[id] = rb
+		meta := plan.Bufs[id]
+		if !meta.IsInput {
+			eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
+			liveIntermediateBytes += int64(len(rb.elems)) * int64(eSz)
+			updatePeak(0)
+		}
+	}
+	consumeViewDRAMAndUses := func(views []*LayBufView, bufCaps []LayCapturedBuf) {
+		seenPhys := map[string]bool{}
+		var walk func(v *LayBufView)
+		walk = func(v *LayBufView) {
+			if v == nil {
+				return
+			}
+			switch v.Kind {
+			case LayViewPhysical:
+				if !seenPhys[v.BufID] {
+					seenPhys[v.BufID] = true
+					if rb, ok := bufEnv[v.BufID]; ok {
+						eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
+						stats.DRAMBytesRead += int64(len(rb.elems)) * int64(eSz)
+					}
+				}
+				if rem, ok := bufRemainingUses[v.BufID]; ok {
+					rem--
+					bufRemainingUses[v.BufID] = rem
+					meta := plan.Bufs[v.BufID]
+					if rem == 0 && !meta.IsInput && !meta.IsOutput {
+						if rb, okB := bufEnv[v.BufID]; okB {
+							eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
+							liveIntermediateBytes -= int64(len(rb.elems)) * int64(eSz)
+							if liveIntermediateBytes < 0 {
+								liveIntermediateBytes = 0
+							}
+						}
+					}
+				}
+			case LayViewShift3D:
+				walk(v.Base)
+			case LayViewZip:
+				walk(v.Left)
+				walk(v.Right)
+			}
+		}
+		for _, vw := range views {
+			walk(vw)
+		}
+		for _, bc := range bufCaps {
+			if !seenPhys[bc.BufID] {
+				seenPhys[bc.BufID] = true
+				if rb, ok := bufEnv[bc.BufID]; ok {
+					eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
+					stats.DRAMBytesRead += int64(len(rb.elems)) * int64(eSz)
+				}
+			}
+		}
+	}
+
+	var evalViewAt func(v *LayBufView, idx, n int) (Value, FaultMask, error)
+	evalViewAt = func(v *LayBufView, idx, n int) (Value, FaultMask, error) {
+		switch v.Kind {
+		case LayViewPhysical:
+			rb, ok := bufEnv[v.BufID]
+			if !ok {
+				return Value{}, FaultNone, fmt.Errorf("internal error: missing runtime buffer %s", v.BufID)
+			}
+			el := attachFaultToValue(rb.elems[idx], rb.fault)
+			return el, FaultNone, nil
+
+		case LayViewIota:
+			return IntVal(int32(idx)), FaultNone, nil
+
+		case LayViewZip:
+			lv, lf, err := evalViewAt(v.Left, idx, n)
+			if err != nil {
+				return Value{}, FaultNone, err
+			}
+			rv, rf, err := evalViewAt(v.Right, idx, n)
+			if err != nil {
+				return Value{}, FaultNone, err
+			}
+			pv, err := PairVal(lv, rv)
+			return pv, lf | rf, err
+
+		case LayViewShift3D:
+			dimsV := hostEnv[v.DimsHostVar]
+			deltaV := hostEnv[v.DeltaHostVar]
+			nx, ny, nz, fDims := unpackI3Value(dimsV)
+			dx, dy, dz, fDelta := unpackI3Value(deltaV)
+			if nx <= 0 || ny <= 0 || nz <= 0 || nx > n || ny > n/nx || nx*ny*nz != n {
+				fDims |= FaultOOB
+				nx, ny, nz = n, 1, 1
+			}
+			iz := idx % nz
+			iy := (idx / nz) % ny
+			ix := idx / (ny * nz)
+			if v.HaloMode == "zero" {
+				rx, ry, rz := ix+dx, iy+dy, iz+dz
+				if rx < 0 || rx >= nx || ry < 0 || ry >= ny || rz < 0 || rz >= nz {
+					zv := makeTypedZeroValue(v.ElemShape)
+					return zv, fDims | fDelta, nil
+				}
+				srcIdx := (rx*ny+ry)*nz + rz
+				bv, bf, err := evalViewAt(v.Base, srcIdx, n)
+				return bv, bf | fDims | fDelta, err
+			}
+			// `#periodic`:
+			emod := func(a, m int) int {
+				r := a % m
+				if r < 0 {
+					r += m
+				}
+				return r
+			}
+			sx, sy, sz := emod(ix+dx, nx), emod(iy+dy, ny), emod(iz+dz, nz)
+			srcIdx := (sx*ny+sy)*nz + sz
+			bv, bf, err := evalViewAt(v.Base, srcIdx, n)
+			return bv, bf | fDims | fDelta, err
+		}
+		return Value{}, FaultNone, fmt.Errorf("unknown view kind %v", v.Kind)
+	}
+
+	evalPlyCall := func(body ast.Body, parNames []string, parVals []Value, hostCaps []string, bufCaps []LayCapturedBuf) (Value, error) {
+		env := &vmEnv{vars: make(map[string]Value, len(parNames)+len(hostCaps)+len(bufCaps))}
+		for i, pn := range parNames {
+			env.vars[pn] = parVals[i]
+		}
+		for _, hc := range hostCaps {
+			env.vars[layHostCapParam(hc)] = hostEnv[hc]
+		}
+		for _, bc := range bufCaps {
+			rb := bufEnv[bc.BufID]
+			av, err := ArrayVal(rb.elems)
+			if err != nil {
+				return Value{}, err
+			}
+			env.vars[bc.VarName] = attachFaultToValue(av, rb.fault)
+		}
+		return vm.EvalBody(body, env)
+	}
+
+	var execStmts func(stmts []LayStmt) error
+	execStmts = func(stmts []LayStmt) error {
+		for _, st := range stmts {
+			switch st.Kind {
+			case LayStmtHost:
+				peNames := append([]string(nil), st.HostInVars...)
+				peShapes := append([]Shape(nil), st.HostInShapes...)
+				for _, bc := range st.HostBufCaps {
+					peNames = append(peNames, bc.VarName)
+					rb := bufEnv[bc.BufID]
+					peShapes = append(peShapes, ArrayShape(len(rb.elems), rb.elemShape))
+				}
+				peRes, err := PartialEvalBody(plan.Corpus, ast.Body{Result: st.HostExpr}, false, Shape{}, peNames, peShapes, PEOptions{
+					HoistInlineConstArrays:   true,
+					ForbidRuntimeBufferLoops: true,
+				})
+				if err != nil {
+					return err
+				}
+				subVM := NewVM(peRes.Corpus)
+				subVM.peKnownConsts = peRes.KnownConsts
+				for k, kv := range peRes.KnownConsts {
+					subVM.ConstCache[k] = kv
+				}
+				env := &vmEnv{vars: make(map[string]Value, len(st.HostInVars)+len(st.HostBufCaps))}
+				for _, hn := range st.HostInVars {
+					env.vars[hn] = hostEnv[hn]
+				}
+				for _, bc := range st.HostBufCaps {
+					rb := bufEnv[bc.BufID]
+					av, aErr := ArrayVal(rb.elems)
+					if aErr != nil {
+						return aErr
+					}
+					env.vars[bc.VarName] = attachFaultToValue(av, rb.fault)
+				}
+				hv, err := subVM.EvalBody(peRes.Body, env)
+				if err != nil {
+					return err
+				}
+				stats.RawOps += subVM.DynamicOpCost()
+				wantConcrete := DefaultConcreteShape(st.OutHostShape)
+				hv = coerceRuntimeValueToShape(hv, wantConcrete)
+				hostEnv[st.OutHostVar] = hv
+
+			case LayStmtMatView:
+				n, err := evalLayDimConcrete(st.OutDim, dimMap, hostEnv)
+				if err != nil {
+					return err
+				}
+				if n <= 0 {
+					committedStageFault |= FaultOOB
+					allocRuntimeBuf(st.OutBufID, &layRuntimeBuf{
+						elems:     []Value{makeTypedZeroValue(st.OutElemShape)},
+						elemShape: st.OutElemShape,
+						fault:     FaultOOB,
+					})
+					continue
+				}
+				stats.Dispatches++
+				outElems := make([]Value, n)
+				var bufFault FaultMask
+				for i := 0; i < n; i++ {
+					ev, fm, err := evalViewAt(st.SrcView, i, n)
+					if err != nil {
+						return err
+					}
+					outElems[i] = attachFaultToValue(coerceRuntimeValueToShape(ev, st.OutElemShape), fm)
+					bufFault |= fm | checkValueNonFiniteFault(outElems[i])
+				}
+				committedStageFault |= bufFault
+				consumeViewDRAMAndUses([]*LayBufView{st.SrcView}, nil)
+				eSz, _ := LayElemLayout(st.OutElemShape, TargetMetal)
+				stats.DRAMBytesWritten += int64(n) * int64(eSz)
+				allocRuntimeBuf(st.OutBufID, &layRuntimeBuf{
+					elems:     outElems,
+					elemShape: st.OutElemShape,
+					fault:     bufFault,
+				})
+
+			case LayStmtCollect:
+				n, err := evalLayDimConcrete(st.OutDim, dimMap, hostEnv)
+				if err != nil {
+					return err
+				}
+				if n <= 0 {
+					committedStageFault |= FaultOOB
+					allocRuntimeBuf(st.OutBufID, &layRuntimeBuf{
+						elems:     []Value{makeTypedZeroValue(st.OutElemShape)},
+						elemShape: st.OutElemShape,
+						fault:     FaultOOB,
+					})
+					continue
+				}
+				parShapes := make([]Shape, len(st.Views))
+				for i, vw := range st.Views {
+					parShapes[i] = DefaultConcreteShape(vw.ElemShape)
+				}
+				peNames, peShapes := buildConcreteVMPEParams(st.BlockPars, parShapes, st.HostCaps, st.HostCapShapes, st.BufCaps, bufEnv)
+				retSh := st.OutElemShape
+				peRes, err := PartialEvalBody(plan.Corpus, st.PlyBody, false, Shape{}, peNames, peShapes, PEOptions{
+					HoistInlineConstArrays:   true,
+					ReturnShape:              &retSh,
+					ForbidRuntimeBufferLoops: true,
+				})
+				if err != nil {
+					return err
+				}
+				subVM := NewVM(peRes.Corpus)
+				subVM.peKnownConsts = peRes.KnownConsts
+				for k, kv := range peRes.KnownConsts {
+					subVM.ConstCache[k] = kv
+				}
+
+				stats.Dispatches++
+				outElems := make([]Value, n)
+				var bufFault FaultMask
+				parVals := make([]Value, len(st.Views))
+				for i := 0; i < n; i++ {
+					var inFault FaultMask
+					for j, vw := range st.Views {
+						ev, fm, err := evalViewAt(vw, i, n)
+						if err != nil {
+							return err
+						}
+						parVals[j] = attachFaultToValue(ev, fm)
+						inFault |= fm
+					}
+					env := &vmEnv{vars: make(map[string]Value, len(st.BlockPars)+len(st.HostCaps)+len(st.BufCaps))}
+					for j, bp := range st.BlockPars {
+						env.vars[bp] = parVals[j]
+					}
+					for _, hc := range st.HostCaps {
+						env.vars[layHostCapParam(hc)] = hostEnv[hc]
+					}
+					for _, bc := range st.BufCaps {
+						rb := bufEnv[bc.BufID]
+						av, aErr := ArrayVal(rb.elems)
+						if aErr != nil {
+							return aErr
+						}
+						env.vars[bc.VarName] = attachFaultToValue(av, rb.fault)
+					}
+					resV, err := subVM.EvalBody(peRes.Body, env)
+					if err != nil {
+						return err
+					}
+					resV = coerceRuntimeValueToShape(resV, st.OutElemShape)
+					elFault := inFault | collectValueFaultBits(resV) | checkValueNonFiniteFault(resV)
+					outElems[i] = attachFaultToValue(resV, elFault)
+					bufFault |= elFault
+				}
+				_ = evalPlyCall
+				stats.RawOps += subVM.DynamicOpCost()
+				consumeViewDRAMAndUses(st.Views, st.BufCaps)
+				eSz, _ := LayElemLayout(st.OutElemShape, TargetMetal)
+				stats.DRAMBytesWritten += int64(n) * int64(eSz)
+				committedStageFault |= bufFault
+				allocRuntimeBuf(st.OutBufID, &layRuntimeBuf{
+					elems:     outElems,
+					elemShape: st.OutElemShape,
+					fault:     bufFault,
+				})
+
+			case LayStmtInject:
+				outV, err := execLayVMInject(plan.Corpus, st, dimMap, hostEnv, bufEnv, evalViewAt, &stats, updatePeak, consumeViewDRAMAndUses)
+				if err != nil {
+					return err
+				}
+				committedStageFault |= collectValueFaultBits(outV)
+				hostEnv[st.OutHostVar] = outV
+
+			case LayStmtReduce2D:
+				rb, err := execLayVMReduce2D(plan.Corpus, st, dimMap, hostEnv, bufEnv, evalViewAt, &stats, updatePeak, consumeViewDRAMAndUses)
+				if err != nil {
+					return err
+				}
+				committedStageFault |= rb.fault
+				allocRuntimeBuf(st.OutBufID, rb)
+
+			case LayStmtIf:
+				condV := hostEnv[st.CondHostVar]
+				condFault := collectValueFaultBits(condV)
+				committedStageFault |= condFault
+				if condV.Bool {
+					if err := execStmts(st.ThenStmts); err != nil {
+						return err
+					}
+					for _, bs := range st.BranchSlots {
+						if bs.IsBuf {
+							src := bufEnv[bs.ThenID]
+							allocRuntimeBuf(bs.OutID, &layRuntimeBuf{
+								elems:     src.elems,
+								elemShape: bs.ElemShape,
+								fault:     src.fault | condFault,
+							})
+						} else {
+							hostEnv[bs.OutID] = attachFaultToValue(hostEnv[bs.ThenID], condFault)
+						}
+					}
+				} else {
+					if err := execStmts(st.ElseStmts); err != nil {
+						return err
+					}
+					for _, bs := range st.BranchSlots {
+						if bs.IsBuf {
+							src := bufEnv[bs.ElseID]
+							allocRuntimeBuf(bs.OutID, &layRuntimeBuf{
+								elems:     src.elems,
+								elemShape: bs.ElemShape,
+								fault:     src.fault | condFault,
+							})
+						} else {
+							hostEnv[bs.OutID] = attachFaultToValue(hostEnv[bs.ElseID], condFault)
+						}
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := execStmts(plan.Stmts); err != nil {
+		return Value{}, stats, err
+	}
+
+	outVal, outFault, err := reconstructLayResultValue(plan.Result, hostEnv, bufEnv)
+	if err != nil {
+		return Value{}, stats, err
+	}
+	outFault |= committedStageFault | collectValueFaultBits(outVal) | checkValueNonFiniteFault(outVal)
+	if outFault != FaultNone {
+		return Value{}, stats, &RuntimeFaultError{
+			Fault:   outFault,
+			Backend: "vm",
+		}
+	}
+	return outVal, stats, nil
+}
+
+func buildConcreteVMPEParams(
+	blockPars []string,
+	blockShapes []Shape,
+	hostCaps []string,
+	hostCapShapes []Shape,
+	bufCaps []LayCapturedBuf,
+	bufEnv map[string]*layRuntimeBuf,
+) (names []string, shapes []Shape) {
+	names = append(names, blockPars...)
+	shapes = append(shapes, blockShapes...)
+	for i, hc := range hostCaps {
+		names = append(names, layHostCapParam(hc))
+		shapes = append(shapes, DefaultConcreteShape(hostCapShapes[i]))
+	}
+	for _, bc := range bufCaps {
+		names = append(names, bc.VarName)
+		rb := bufEnv[bc.BufID]
+		shapes = append(shapes, ArrayShape(len(rb.elems), rb.elemShape))
+	}
+	return names, shapes
+}
+
+type vmFoldLeafState struct {
+	kind   Kind
+	f64    float64
+	i32    int32
+	b      bool
+	valid  bool
+	winIdx int
+	fault  FaultMask
+}
+
+func combineVMFoldAcc(plan *LayFoldPlan, left, right []vmFoldLeafState) []vmFoldLeafState {
+	out := make([]vmFoldLeafState, len(plan.Rules))
+	for k, r := range plan.Rules {
+		lv, rv := left[k], right[k]
+		switch r.Op {
+		case LayFoldNoop:
+			out[k] = lv
+		case LayFoldAdd:
+			if !lv.valid {
+				out[k] = rv
+			} else if !rv.valid {
+				out[k] = lv
+			} else if r.LeafKind == KindInt {
+				out[k] = vmFoldLeafState{kind: KindInt, i32: lv.i32 + rv.i32, valid: true}
+			} else if r.LeafKind == KindFloat {
+				out[k] = vmFoldLeafState{kind: KindFloat, f64: lv.f64 + rv.f64, valid: true}
+			} else {
+				out[k] = vmFoldLeafState{kind: KindFloat64, f64: lv.f64 + rv.f64, valid: true}
+			}
+		case LayFoldBoolAnd:
+			if !lv.valid {
+				out[k] = rv
+			} else if !rv.valid {
+				out[k] = lv
+			} else if !lv.b && r.LazyGuard {
+				out[k] = vmFoldLeafState{kind: KindBool, b: false, valid: true, fault: lv.fault}
+			} else {
+				out[k] = vmFoldLeafState{kind: KindBool, b: lv.b && rv.b, valid: true, fault: lv.fault | rv.fault}
+			}
+		case LayFoldBoolOr:
+			if !lv.valid {
+				out[k] = rv
+			} else if !rv.valid {
+				out[k] = lv
+			} else if lv.b && r.LazyGuard {
+				out[k] = vmFoldLeafState{kind: KindBool, b: true, valid: true, fault: lv.fault}
+			} else {
+				out[k] = vmFoldLeafState{kind: KindBool, b: lv.b || rv.b, valid: true, fault: lv.fault | rv.fault}
+			}
+		case LayFoldSelectMax, LayFoldSelectMin:
+			lk, rk := left[r.KeyLeaf], right[r.KeyLeaf]
+			if !lk.valid {
+				out[k] = rv
+				continue
+			}
+			if !rk.valid {
+				out[k] = lv
+				continue
+			}
+			tieHigh := plan.Rules[r.KeyLeaf].TieHigh
+			tieTakeRight := rk.winIdx < lk.winIdx
+			if tieHigh {
+				tieTakeRight = rk.winIdx > lk.winIdx
+			}
+			takeRight := false
+			if plan.LeafKinds[r.KeyLeaf] == KindInt {
+				if r.Op == LayFoldSelectMax {
+					takeRight = rk.i32 > lk.i32 || (rk.i32 == lk.i32 && tieTakeRight)
+				} else {
+					takeRight = rk.i32 < lk.i32 || (rk.i32 == lk.i32 && tieTakeRight)
+				}
+			} else {
+				if r.Op == LayFoldSelectMax {
+					takeRight = rk.f64 > lk.f64 || (rk.f64 == lk.f64 && tieTakeRight)
+				} else {
+					takeRight = rk.f64 < lk.f64 || (rk.f64 == lk.f64 && tieTakeRight)
+				}
+			}
+			if takeRight {
+				out[k] = rv
+			} else {
+				out[k] = lv
+			}
+		}
+	}
+	return out
+}
+
+func execLayVMInject(
+	corpus *ast.Corpus,
+	st LayStmt,
+	dimMap map[string]int,
+	hostEnv map[string]Value,
+	bufEnv map[string]*layRuntimeBuf,
+	evalViewAt func(v *LayBufView, idx, n int) (Value, FaultMask, error),
+	stats *LayDynamicExecStats,
+	updatePeak func(int64),
+	consumeDRAM func([]*LayBufView, []LayCapturedBuf),
+) (Value, error) {
+	view := st.Views[0]
+	n, err := evalLayDimConcrete(view.Dim, dimMap, hostEnv)
+	if err != nil {
+		return Value{}, err
+	}
+	initVal := hostEnv[st.InitHostVar]
+	if n <= 0 {
+		return attachFaultToValue(initVal, FaultOOB), nil
+	}
+	fp := st.FoldPlan
+	peNames, peShapes := buildConcreteVMPEParams([]string{fp.ElemParam}, []Shape{fp.ElemShape}, st.HostCaps, st.HostCapShapes, st.BufCaps, bufEnv)
+	retSh := fp.MapOutShape
+	peRes, err := PartialEvalBody(corpus, fp.MapBody, false, Shape{}, peNames, peShapes, PEOptions{
+		HoistInlineConstArrays:   true,
+		ReturnShape:              &retSh,
+		ForbidRuntimeBufferLoops: true,
+	})
+	if err != nil {
+		return Value{}, err
+	}
+	subVM := NewVM(peRes.Corpus)
+	subVM.peKnownConsts = peRes.KnownConsts
+	for k, kv := range peRes.KnownConsts {
+		subVM.ConstCache[k] = kv
+	}
+
+	elemStates := make([][]vmFoldLeafState, n)
+	totalFault := collectValueFaultBits(initVal) | checkValueNonFiniteFault(initVal)
+
+	for i := 0; i < n; i++ {
+		ev, fm, err := evalViewAt(view, i, n)
+		if err != nil {
+			return Value{}, err
+		}
+		totalFault |= fm
+		env := &vmEnv{vars: make(map[string]Value, 1+len(st.HostCaps)+len(st.BufCaps))}
+		env.vars[fp.ElemParam] = attachFaultToValue(ev, fm)
+		for _, hc := range st.HostCaps {
+			env.vars[layHostCapParam(hc)] = hostEnv[hc]
+		}
+		for _, bc := range st.BufCaps {
+			rb := bufEnv[bc.BufID]
+			av, aErr := ArrayVal(rb.elems)
+			if aErr != nil {
+				return Value{}, aErr
+			}
+			env.vars[bc.VarName] = attachFaultToValue(av, rb.fault)
+		}
+		mv, err := subVM.EvalBody(peRes.Body, env)
+		if err != nil {
+			return Value{}, err
+		}
+		if mv.Kind != KindPair {
+			// Single-slot MapOutShape: handled per rule below so selection payload faults are gated cleanly.
+		}
+		slots := unpackTupleSlotsVM(mv, len(fp.MapSlotShapes))
+		stLeaves := make([]vmFoldLeafState, len(fp.Rules))
+		for k, r := range fp.Rules {
+			if r.Op == LayFoldNoop {
+				continue
+			}
+			sv := slots[r.MapSlot]
+			valid := true
+			if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && r.HasFilter {
+				fv := slots[r.FilterSlot]
+				totalFault |= collectValueFaultBits(fv)
+				valid = fv.Bool
+			}
+			var svFault FaultMask
+			if valid {
+				svFault = collectValueFaultBits(sv) | checkValueNonFiniteFault(sv)
+			}
+			if !r.CarriesCandidateFault(k) {
+				totalFault |= svFault
+				svFault = FaultNone
+			}
+			stLeaves[k] = vmFoldLeafState{
+				kind:   r.LeafKind,
+				f64:    sv.AsF64(),
+				i32:    sv.I32,
+				b:      sv.Bool,
+				valid:  valid,
+				winIdx: i,
+				fault:  svFault,
+			}
+		}
+		elemStates[i] = stLeaves
+	}
+	stats.RawOps += subVM.DynamicOpCost()
+	// Also account the N-1 tree combine ops (~1 ALU per active leaf):
+	activeLeafWeight := 0.0
+	for _, r := range fp.Rules {
+		switch r.Op {
+		case LayFoldNoop:
+		default:
+			if r.LeafKind == KindFloat64 {
+				activeLeafWeight += 6.0
+			} else {
+				activeLeafWeight += 1.0
+			}
+		}
+	}
+	stats.RawOps += float64(n) * activeLeafWeight
+
+	tgSize, maxGroups := LayFoldTreeDims(fp)
+	numGroups := (n + tgSize - 1) / tgSize
+	if numGroups > maxGroups {
+		numGroups = maxGroups
+	}
+	stride := numGroups * tgSize
+
+	// 2-pass GPU tree reduction accounting:
+	stats.Dispatches += 2
+	accSz, _ := LayElemLayout(st.AccShape, TargetMetal)
+	scratchBytes := int64(numGroups) * int64(accSz)
+	updatePeak(scratchBytes)
+	consumeDRAM([]*LayBufView{view}, st.BufCaps)
+	stats.DRAMBytesWritten += scratchBytes + int64(accSz)
+	stats.DRAMBytesRead += scratchBytes
+
+	// Pass 1: per-group `tgSize` reduction:
+	shortCircuitBool := fp.HasShortCircuitBool()
+	chunk := (n + stride - 1) / stride
+	partials := make([][]vmFoldLeafState, maxGroups)
+	partialActive := make([]bool, maxGroups)
+	for g := 0; g < numGroups; g++ {
+		tgSlots := make([][]vmFoldLeafState, tgSize)
+		tgActive := make([]bool, tgSize)
+		for tid := 0; tid < tgSize; tid++ {
+			gIdx := g*tgSize + tid
+			if shortCircuitBool {
+				start := gIdx * chunk
+				if start >= n {
+					continue
+				}
+				end := start + chunk
+				if end > n {
+					end = n
+				}
+				cur := elemStates[start]
+				for i := start + 1; i < end; i++ {
+					cur = combineVMFoldAcc(fp, cur, elemStates[i])
+				}
+				tgSlots[tid] = cur
+				tgActive[tid] = true
+			} else {
+				if gIdx >= n {
+					continue
+				}
+				cur := elemStates[gIdx]
+				for i := gIdx + stride; i < n; i += stride {
+					cur = combineVMFoldAcc(fp, cur, elemStates[i])
+				}
+				tgSlots[tid] = cur
+				tgActive[tid] = true
+			}
+		}
+		if shortCircuitBool {
+			for step := 1; step < tgSize; step <<= 1 {
+				mask := (step << 1) - 1
+				for tid := 0; tid+step < tgSize; tid++ {
+					if (tid & mask) != 0 {
+						continue
+					}
+					if tgActive[tid] && tgActive[tid+step] {
+						tgSlots[tid] = combineVMFoldAcc(fp, tgSlots[tid], tgSlots[tid+step])
+					} else if !tgActive[tid] && tgActive[tid+step] {
+						tgSlots[tid] = tgSlots[tid+step]
+						tgActive[tid] = true
+					}
+				}
+			}
+		} else {
+			for half := tgSize / 2; half >= 1; half >>= 1 {
+				for tid := 0; tid < half; tid++ {
+					if tgActive[tid] && tgActive[tid+half] {
+						tgSlots[tid] = combineVMFoldAcc(fp, tgSlots[tid], tgSlots[tid+half])
+					} else if !tgActive[tid] && tgActive[tid+half] {
+						tgSlots[tid] = tgSlots[tid+half]
+						tgActive[tid] = true
+					}
+				}
+			}
+		}
+		if tgActive[0] {
+			partials[g] = tgSlots[0]
+			partialActive[g] = true
+		}
+	}
+
+	// Pass 2: binary tree across `partials[0 .. maxGroups-1]`:
+	if shortCircuitBool {
+		for step := 1; step < maxGroups; step <<= 1 {
+			mask := (step << 1) - 1
+			for tid := 0; tid+step < maxGroups; tid++ {
+				if (tid & mask) != 0 {
+					continue
+				}
+				if partialActive[tid] && partialActive[tid+step] {
+					partials[tid] = combineVMFoldAcc(fp, partials[tid], partials[tid+step])
+				} else if !partialActive[tid] && partialActive[tid+step] {
+					partials[tid] = partials[tid+step]
+					partialActive[tid] = true
+				}
+			}
+		}
+	} else {
+		for half := maxGroups / 2; half >= 1; half >>= 1 {
+			for tid := 0; tid < half; tid++ {
+				if partialActive[tid] && partialActive[tid+half] {
+					partials[tid] = combineVMFoldAcc(fp, partials[tid], partials[tid+half])
+				} else if !partialActive[tid] && partialActive[tid+half] {
+					partials[tid] = partials[tid+half]
+					partialActive[tid] = true
+				}
+			}
+		}
+	}
+
+	initLeaves := flattenValueToFoldStates(initVal, st.AccShape, -1)
+	finalLeaves := initLeaves
+	if partialActive[0] {
+		finalLeaves = combineVMFoldAcc(fp, initLeaves, partials[0])
+	}
+	for _, fl := range finalLeaves {
+		totalFault |= fl.fault
+	}
+	outVal := unflattenFoldStatesToValue(finalLeaves, st.AccShape)
+	totalFault |= checkValueNonFiniteFault(outVal)
+	return attachFaultToValue(outVal, totalFault), nil
+}
+
+func execLayVMReduce2D(
+	corpus *ast.Corpus,
+	st LayStmt,
+	dimMap map[string]int,
+	hostEnv map[string]Value,
+	bufEnv map[string]*layRuntimeBuf,
+	evalViewAt func(v *LayBufView, idx, n int) (Value, FaultMask, error),
+	stats *LayDynamicExecStats,
+	updatePeak func(int64),
+	consumeDRAM func([]*LayBufView, []LayCapturedBuf),
+) (*layRuntimeBuf, error) {
+	mLen, err := evalLayDimConcrete(st.OuterView.Dim, dimMap, hostEnv)
+	if err != nil {
+		return nil, err
+	}
+	pLen, err := evalLayDimConcrete(st.InnerView.Dim, dimMap, hostEnv)
+	if err != nil {
+		return nil, err
+	}
+	if mLen <= 0 || pLen <= 0 {
+		return &layRuntimeBuf{
+			elems:     []Value{makeTypedZeroValue(st.AccShape)},
+			elemShape: st.AccShape,
+			fault:     FaultOOB,
+		}, nil
+	}
+
+	outerElem := DefaultConcreteShape(st.OuterView.ElemShape)
+	innerElem := DefaultConcreteShape(st.InnerView.ElemShape)
+	peNames, peShapes := buildConcreteVMPEParams(st.BlockPars, []Shape{outerElem, innerElem}, st.HostCaps, st.HostCapShapes, st.BufCaps, bufEnv)
+	retSh := st.AccShape
+	peRes, err := PartialEvalBody(corpus, st.PlyBody, false, Shape{}, peNames, peShapes, PEOptions{
+		HoistInlineConstArrays:   true,
+		ReturnShape:              &retSh,
+		ForbidRuntimeBufferLoops: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	subVM := NewVM(peRes.Corpus)
+	subVM.peKnownConsts = peRes.KnownConsts
+	for k, kv := range peRes.KnownConsts {
+		subVM.ConstCache[k] = kv
+	}
+
+	initVal := hostEnv[st.InitHostVar]
+	initFloats := flattenFloatLeavesVM(initVal, st.AccShape)
+	numFloats := len(initFloats)
+	leafKinds, _ := FlattenLayValueLeaves(st.AccShape, "acc")
+	addLeafWeight := 0.0
+	for _, lk := range leafKinds {
+		if lk == KindFloat64 {
+			addLeafWeight += 6.0
+		} else {
+			addLeafWeight += 1.0
+		}
+	}
+
+	tgSize, maxSplitK := LayReduce2DTreeDims(st.AccShape)
+	splitK := (pLen + tgSize - 1) / tgSize
+	if splitK > maxSplitK {
+		splitK = maxSplitK
+	}
+	pStride := splitK * tgSize
+
+	stats.Dispatches += 2
+	accSz, _ := LayElemLayout(st.AccShape, TargetMetal)
+	scratchBytes := int64(mLen) * int64(splitK) * int64(accSz)
+	updatePeak(scratchBytes)
+	consumeDRAM([]*LayBufView{st.OuterView, st.InnerView}, st.BufCaps)
+	stats.DRAMBytesWritten += scratchBytes + int64(mLen)*int64(accSz)
+	stats.DRAMBytesRead += scratchBytes
+
+	outElems := make([]Value, mLen)
+	bufFault := collectValueFaultBits(initVal) | checkValueNonFiniteFault(initVal)
+
+	// Pre-evaluate inner view elements once for clean indexing:
+	innerVals := make([]Value, pLen)
+	innerFaults := make([]FaultMask, pLen)
+	for p := 0; p < pLen; p++ {
+		iv, fm, err := evalViewAt(st.InnerView, p, pLen)
+		if err != nil {
+			return nil, err
+		}
+		innerVals[p] = attachFaultToValue(iv, fm)
+		innerFaults[p] = fm
+	}
+
+	addVec := func(a, b []float64) []float64 {
+		res := make([]float64, numFloats)
+		for k := 0; k < numFloats; k++ {
+			res[k] = a[k] + b[k]
+		}
+		return res
+	}
+
+	for m := 0; m < mLen; m++ {
+		mv, mFm, err := evalViewAt(st.OuterView, m, mLen)
+		if err != nil {
+			return nil, err
+		}
+		mv = attachFaultToValue(mv, mFm)
+		rowFault := mFm
+
+		tilePartials := make([][]float64, maxSplitK)
+		tileActive := make([]bool, maxSplitK)
+
+		for tile := 0; tile < splitK; tile++ {
+			tgSlots := make([][]float64, tgSize)
+			tgActive := make([]bool, tgSize)
+			for tid := 0; tid < tgSize; tid++ {
+				pStart := tile*tgSize + tid
+				if pStart >= pLen {
+					continue
+				}
+				var acc []float64
+				for p := pStart; p < pLen; p += pStride {
+					env := &vmEnv{vars: make(map[string]Value, 2+len(st.HostCaps)+len(st.BufCaps))}
+					env.vars[st.BlockPars[0]] = mv
+					env.vars[st.BlockPars[1]] = innerVals[p]
+					for _, hc := range st.HostCaps {
+						env.vars[layHostCapParam(hc)] = hostEnv[hc]
+					}
+					for _, bc := range st.BufCaps {
+						rb := bufEnv[bc.BufID]
+						av, aErr := ArrayVal(rb.elems)
+						if aErr != nil {
+							return nil, aErr
+						}
+						env.vars[bc.VarName] = attachFaultToValue(av, rb.fault)
+					}
+					pv, err := subVM.EvalBody(peRes.Body, env)
+					if err != nil {
+						return nil, err
+					}
+					rowFault |= innerFaults[p] | collectValueFaultBits(pv) | checkValueNonFiniteFault(pv)
+					fv := flattenFloatLeavesVM(pv, st.AccShape)
+					if acc == nil {
+						acc = fv
+					} else {
+						acc = addVec(acc, fv)
+					}
+				}
+				tgSlots[tid] = acc
+				tgActive[tid] = true
+			}
+			for half := tgSize / 2; half >= 1; half >>= 1 {
+				for tid := 0; tid < half; tid++ {
+					if tgActive[tid] && tgActive[tid+half] {
+						tgSlots[tid] = addVec(tgSlots[tid], tgSlots[tid+half])
+					} else if !tgActive[tid] && tgActive[tid+half] {
+						tgSlots[tid] = tgSlots[tid+half]
+						tgActive[tid] = true
+					}
+				}
+			}
+			if tgActive[0] {
+				tilePartials[tile] = tgSlots[0]
+				tileActive[tile] = true
+			}
+		}
+
+		// Pass 2: binary tree across `tilePartials`:
+		for half := maxSplitK / 2; half >= 1; half >>= 1 {
+			for tid := 0; tid < half; tid++ {
+				if tileActive[tid] && tileActive[tid+half] {
+					tilePartials[tid] = addVec(tilePartials[tid], tilePartials[tid+half])
+				} else if !tileActive[tid] && tileActive[tid+half] {
+					tilePartials[tid] = tilePartials[tid+half]
+					tileActive[tid] = true
+				}
+			}
+		}
+		rowFloats := initFloats
+		if tileActive[0] {
+			rowFloats = addVec(initFloats, tilePartials[0])
+		}
+		off := 0
+		rowVal := unflattenFloatLeavesVM(rowFloats, &off, st.AccShape)
+		rowFault |= checkValueNonFiniteFault(rowVal)
+		outElems[m] = attachFaultToValue(rowVal, rowFault)
+		bufFault |= rowFault
+	}
+	stats.RawOps += subVM.DynamicOpCost() + float64(mLen*pLen)*addLeafWeight
+	return &layRuntimeBuf{
+		elems:     outElems,
+		elemShape: st.AccShape,
+		fault:     bufFault,
+	}, nil
+}
+
+func unpackTupleSlotsVM(v Value, n int) []Value {
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		return []Value{v}
+	}
+	out := make([]Value, n)
+	cur := v
+	for i := 0; i < n-1; i++ {
+		out[i] = *cur.Left
+		cur = *cur.Right
+	}
+	out[n-1] = cur
+	return out
+}
+
+func flattenValueToFoldStates(v Value, s Shape, winIdx int) []vmFoldLeafState {
+	var out []vmFoldLeafState
+	var rec func(val Value, sh Shape)
+	rec = func(val Value, sh Shape) {
+		switch sh.Kind {
+		case KindZeroCot:
+			out = append(out, vmFoldLeafState{kind: KindZeroCot, valid: true, winIdx: winIdx})
+		case KindFloat, KindFloatLit:
+			out = append(out, vmFoldLeafState{kind: KindFloat, f64: val.AsF64(), valid: true, winIdx: winIdx})
+		case KindFloat64:
+			out = append(out, vmFoldLeafState{kind: KindFloat64, f64: val.AsF64(), valid: true, winIdx: winIdx})
+		case KindInt:
+			out = append(out, vmFoldLeafState{kind: KindInt, i32: val.I32, valid: true, winIdx: winIdx})
+		case KindBool:
+			out = append(out, vmFoldLeafState{kind: KindBool, b: val.Bool, valid: true, winIdx: winIdx})
+		case KindPair:
+			rec(*val.Left, *sh.Left)
+			rec(*val.Right, *sh.Right)
+		case KindShape:
+			for i, sl := range sh.SlotShapes {
+				rec(val.Fields[i], sl)
+			}
+		case KindArray:
+			for i := 0; i < sh.ArrayLen; i++ {
+				rec(val.Elems[i], *sh.Elem)
+			}
+		}
+	}
+	rec(v, s)
+	return out
+}
+
+func unflattenFoldStatesToValue(states []vmFoldLeafState, s Shape) Value {
+	idx := 0
+	var rec func(sh Shape) Value
+	rec = func(sh Shape) Value {
+		switch sh.Kind {
+		case KindZeroCot:
+			idx++
+			return ZeroCotVal()
+		case KindFloat, KindFloatLit:
+			st := states[idx]
+			idx++
+			return FloatVal64(st.f64)
+		case KindFloat64:
+			st := states[idx]
+			idx++
+			return Float64Val(st.f64)
+		case KindInt:
+			st := states[idx]
+			idx++
+			return IntVal(st.i32)
+		case KindBool:
+			st := states[idx]
+			idx++
+			return BoolVal(st.b)
+		case KindPair:
+			l := rec(*sh.Left)
+			r := rec(*sh.Right)
+			pv, _ := PairVal(l, r)
+			return pv
+		case KindShape:
+			flds := make([]Value, len(sh.SlotShapes))
+			for i, sl := range sh.SlotShapes {
+				flds[i] = rec(sl)
+			}
+			sv, _ := ShapeVal(sh, flds)
+			return sv
+		case KindArray:
+			els := make([]Value, sh.ArrayLen)
+			for i := 0; i < sh.ArrayLen; i++ {
+				els[i] = rec(*sh.Elem)
+			}
+			av, _ := ArrayVal(els)
+			return av
+		}
+		return ZeroCotVal()
+	}
+	return rec(s)
+}
+
+func flattenFloatLeavesVM(v Value, s Shape) []float64 {
+	var out []float64
+	var rec func(val Value, sh Shape)
+	rec = func(val Value, sh Shape) {
+		switch sh.Kind {
+		case KindFloat, KindFloat64, KindFloatLit:
+			out = append(out, val.AsF64())
+		case KindPair:
+			rec(*val.Left, *sh.Left)
+			rec(*val.Right, *sh.Right)
+		case KindShape:
+			for i, sl := range sh.SlotShapes {
+				rec(val.Fields[i], sl)
+			}
+		case KindArray:
+			for i := 0; i < sh.ArrayLen; i++ {
+				rec(val.Elems[i], *sh.Elem)
+			}
+		}
+	}
+	rec(v, s)
+	return out
+}
+
+func unflattenFloatLeavesVM(floats []float64, off *int, s Shape) Value {
+	switch s.Kind {
+	case KindFloat, KindFloatLit:
+		f := floats[*off]
+		*off++
+		return FloatVal64(f)
+	case KindFloat64:
+		f := floats[*off]
+		*off++
+		return Float64Val(f)
+	case KindPair:
+		l := unflattenFloatLeavesVM(floats, off, *s.Left)
+		r := unflattenFloatLeavesVM(floats, off, *s.Right)
+		pv, _ := PairVal(l, r)
+		return pv
+	case KindShape:
+		flds := make([]Value, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			flds[i] = unflattenFloatLeavesVM(floats, off, sl)
+		}
+		sv, _ := ShapeVal(s, flds)
+		return sv
+	case KindArray:
+		els := make([]Value, s.ArrayLen)
+		for i := 0; i < s.ArrayLen; i++ {
+			els[i] = unflattenFloatLeavesVM(floats, off, *s.Elem)
+		}
+		av, _ := ArrayVal(els)
+		return av
+	}
+	return ZeroCotVal()
+}
+
+func unpackI3Value(v Value) (int, int, int, FaultMask) {
+	if v.Kind == KindPair && v.Left != nil && v.Right != nil && v.Right.Kind == KindPair {
+		fm := collectValueFaultBits(v)
+		return int(v.Left.I32), int(v.Right.Left.I32), int(v.Right.Right.I32), fm
+	}
+	return 0, 0, 0, FaultOOB
+}
+
+func makeTypedZeroValue(s Shape) Value {
+	s = DefaultConcreteShape(s)
+	switch s.Kind {
+	case KindZeroCot:
+		return ZeroCotVal()
+	case KindFloat, KindFloatLit:
+		return FloatVal64(0.0)
+	case KindFloat64:
+		return Float64Val(0.0)
+	case KindInt:
+		return IntVal(0)
+	case KindBool:
+		return BoolVal(false)
+	case KindPair:
+		l := makeTypedZeroValue(*s.Left)
+		r := makeTypedZeroValue(*s.Right)
+		pv, _ := PairVal(l, r)
+		return pv
+	case KindShape:
+		flds := make([]Value, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			flds[i] = makeTypedZeroValue(sl)
+		}
+		sv, _ := ShapeVal(s, flds)
+		return sv
+	case KindArray:
+		els := make([]Value, s.ArrayLen)
+		for i := 0; i < s.ArrayLen; i++ {
+			els[i] = makeTypedZeroValue(*s.Elem)
+		}
+		av, _ := ArrayVal(els)
+		return av
+	}
+	return ZeroCotVal()
+}
+
+func coerceRuntimeValueToShape(v Value, s Shape) Value {
+	s = DefaultConcreteShape(s)
+	fm := v.Fault
+	switch s.Kind {
+	case KindZeroCot:
+		return attachFaultToValue(ZeroCotVal(), fm)
+	case KindFloat:
+		return attachFaultToValue(FloatVal64(v.AsF64()), fm)
+	case KindFloat64:
+		return attachFaultToValue(Float64Val(v.AsF64()), fm)
+	case KindInt, KindBool:
+		return v
+	case KindPair:
+		if v.Kind == KindPair {
+			l := coerceRuntimeValueToShape(*v.Left, *s.Left)
+			r := coerceRuntimeValueToShape(*v.Right, *s.Right)
+			pv, _ := PairVal(l, r)
+			return attachFaultToValue(pv, fm)
+		}
+	case KindShape:
+		if v.Kind == KindShape && len(v.Fields) == len(s.SlotShapes) {
+			flds := make([]Value, len(s.SlotShapes))
+			for i, sl := range s.SlotShapes {
+				flds[i] = coerceRuntimeValueToShape(v.Fields[i], sl)
+			}
+			sv, _ := ShapeVal(s, flds)
+			return attachFaultToValue(sv, fm)
+		}
+	case KindArray:
+		if v.Kind == KindArray && len(v.Elems) == s.ArrayLen {
+			els := make([]Value, s.ArrayLen)
+			for i, el := range v.Elems {
+				els[i] = coerceRuntimeValueToShape(el, *s.Elem)
+			}
+			av, _ := ArrayVal(els)
+			return attachFaultToValue(av, fm)
+		}
+	}
+	return v
+}
+
+func collectValueFaultBits(v Value) FaultMask {
+	fm := v.Fault
+	switch v.Kind {
+	case KindPair:
+		if v.Left != nil {
+			fm |= collectValueFaultBits(*v.Left)
+		}
+		if v.Right != nil {
+			fm |= collectValueFaultBits(*v.Right)
+		}
+	case KindShape:
+		for _, f := range v.Fields {
+			fm |= collectValueFaultBits(f)
+		}
+	case KindArray:
+		for _, el := range v.Elems {
+			fm |= collectValueFaultBits(el)
+		}
+	}
+	return fm
+}
+
+func checkValueNonFiniteFault(v Value) FaultMask {
+	switch v.Kind {
+	case KindFloat, KindFloat64, KindFloatLit:
+		f := v.AsF64()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return FaultNonFinite
+		}
+	case KindPair:
+		var fm FaultMask
+		if v.Left != nil {
+			fm |= checkValueNonFiniteFault(*v.Left)
+		}
+		if v.Right != nil {
+			fm |= checkValueNonFiniteFault(*v.Right)
+		}
+		return fm
+	case KindShape:
+		var fm FaultMask
+		for _, f := range v.Fields {
+			fm |= checkValueNonFiniteFault(f)
+		}
+		return fm
+	case KindArray:
+		var fm FaultMask
+		for _, el := range v.Elems {
+			fm |= checkValueNonFiniteFault(el)
+		}
+		return fm
+	}
+	return FaultNone
+}
+
+func reconstructLayResultValue(res LayVal, hostEnv map[string]Value, bufEnv map[string]*layRuntimeBuf) (Value, FaultMask, error) {
+	switch res.Kind {
+	case LayValHost:
+		hv := hostEnv[res.HostVar]
+		return hv, collectValueFaultBits(hv), nil
+	case LayValBuf:
+		rb := bufEnv[res.View.BufID]
+		av, err := ArrayVal(rb.elems)
+		if err != nil {
+			return Value{}, FaultNone, err
+		}
+		fm := rb.fault | collectValueFaultBits(av)
+		return attachFaultToValue(av, fm), fm, nil
+	case LayValPair:
+		lv, lf, err := reconstructLayResultValue(*res.Left, hostEnv, bufEnv)
+		if err != nil {
+			return Value{}, FaultNone, err
+		}
+		rv, rf, err := reconstructLayResultValue(*res.Right, hostEnv, bufEnv)
+		if err != nil {
+			return Value{}, FaultNone, err
+		}
+		pv, err := PairVal(lv, rv)
+		return pv, lf | rf, err
+	case LayValContainer:
+		flds := make([]Value, len(res.Fields))
+		slotShapes := make([]Shape, len(res.Fields))
+		var fm FaultMask
+		for i, f := range res.Fields {
+			fv, ff, err := reconstructLayResultValue(f, hostEnv, bufEnv)
+			if err != nil {
+				return Value{}, FaultNone, err
+			}
+			flds[i] = fv
+			slotShapes[i] = fv.Shape
+			fm |= ff
+		}
+		typeArgs := make([]string, len(res.TypeArgs))
+		for i, ta := range res.TypeArgs {
+			typeArgs[i] = ta.Display()
+		}
+		sh := NominalShape(res.ShapeName, typeArgs, res.SlotNames, slotShapes)
+		sv, err := ShapeVal(sh, flds)
+		return sv, fm, err
+	}
+	return Value{}, FaultNone, fmt.Errorf("cannot reconstruct .lay return kind %v", res.Kind)
+}
+
+func countLayBufferReads(stmts []LayStmt) map[string]int {
+	uses := map[string]int{}
+	var walkView func(v *LayBufView)
+	walkView = func(v *LayBufView) {
+		if v == nil {
+			return
+		}
+		switch v.Kind {
+		case LayViewPhysical:
+			uses[v.BufID]++
+		case LayViewShift3D:
+			walkView(v.Base)
+		case LayViewZip:
+			walkView(v.Left)
+			walkView(v.Right)
+		}
+	}
+	var walkStmts func(ss []LayStmt)
+	walkStmts = func(ss []LayStmt) {
+		for _, st := range ss {
+			for _, bc := range st.HostBufCaps {
+				uses[bc.BufID]++
+			}
+			for _, bc := range st.BufCaps {
+				uses[bc.BufID]++
+			}
+			if st.SrcView != nil {
+				walkView(st.SrcView)
+			}
+			for _, vw := range st.Views {
+				walkView(vw)
+			}
+			if st.OuterView != nil {
+				walkView(st.OuterView)
+			}
+			if st.InnerView != nil {
+				walkView(st.InnerView)
+			}
+			if st.Kind == LayStmtIf {
+				walkStmts(st.ThenStmts)
+				walkStmts(st.ElseStmts)
+				for _, bs := range st.BranchSlots {
+					if bs.IsBuf {
+						uses[bs.ThenID]++
+						uses[bs.ElseID]++
+					}
+				}
+			}
+		}
+	}
+	walkStmts(stmts)
+	return uses
+}

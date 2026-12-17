@@ -1,5 +1,5 @@
-"3D Periodic Heat Diffusion Layup Schedule in Laminate Value Smalltalk (.lam)"
-"State per cell: HeatCell { Float u. Float lap } where u is temperature and lap is the 7-point 3D discrete Laplacian."
+"Per-cell 3D 7-point Laplacian & explicit Euler plies in Laminate Value Smalltalk (.lam)"
+"heat3d.lam + heat3d.lay form the two halves of module Heat3d."
 
 module Heat3d
 
@@ -8,27 +8,13 @@ shape HeatCell {
     Float lap
 }
 
-Array >> addShifted: uField dims: dims delta: delta [
-    self with: (uField shift3d: dims by: delta) collect: [ :acc :nb | acc + nb ]
+HeatCell >> withLapFromNeighbors: nbs [
+    | px mx py my pz mz lap |
+    { px. mx. py. my. pz. mz } := nbs.
+    lap := (self u * -6.0) + px u + mx u + py u + my u + pz u + mz u.
+    HeatCell u: self u lap: lap
 ]
 
-"Stage 1: Compute 6-neighbor 3D discrete Laplacian via zero-copy shift3d:by: pulls"
-kernel laplacian: HeatCell[N] cells dims: { i32. i32. i32 } dims dtAlpha: f32 dtAlpha -> HeatCell[N] [
-    | u lap |
-    u := cells collect: [ :c | c u ].
-    lap := u collect: [ :v | v * -6.0 ].
-    lap := lap addShifted: u dims: dims delta: { 1. 0. 0 }.
-    lap := lap addShifted: u dims: dims delta: { -1. 0. 0 }.
-    lap := lap addShifted: u dims: dims delta: { 0. 1. 0 }.
-    lap := lap addShifted: u dims: dims delta: { 0. -1. 0 }.
-    lap := lap addShifted: u dims: dims delta: { 0. 0. 1 }.
-    lap := lap addShifted: u dims: dims delta: { 0. 0. -1 }.
-    u with: lap collect: [ :v :l | HeatCell u: v lap: l ]
-]
-
-"Stage 2: Explicit Euler temperature update u' = u + dtAlpha * lap"
-kernel eulerStep: HeatCell[N] cells dims: { i32. i32. i32 } dims dtAlpha: f32 dtAlpha -> HeatCell[N] [
-    cells collect: [ :c |
-        HeatCell u: c u + (dtAlpha * c lap) lap: c lap
-    ]
+HeatCell >> advanceDtAlpha: dtAlpha [
+    HeatCell u: self u + (dtAlpha * self lap) lap: self lap
 ]

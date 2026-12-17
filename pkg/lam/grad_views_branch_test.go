@@ -263,10 +263,10 @@ func firstLine(s string) string {
 }
 
 // TestGradThroughPegasusRootSolver differentiates `kernel clipLevelRoot:angle:targetArea:` in
-// `examples/geometry/geometry.lam` (which iterates the mixed float+i32 `shape PegasusBracket` over `12 iota`).
+// `examples/geometry/geometry.lay` (which delegates to `geometry.lam` iterating `shape PegasusBracket` over `12 iota`).
 func TestGradThroughPegasusRootSolver(t *testing.T) {
 	InitLamPrimitives()
-	c, err := ast.LoadCorpusFile("../../examples/geometry/geometry.lam")
+	c, err := ast.LoadCorpusFile("../../examples/geometry/geometry.lay")
 	if err != nil {
 		t.Fatalf("LoadCorpusFile: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestGradThroughPegasusRootSolver(t *testing.T) {
 		t.Fatalf("ValidateAndSortDAG Pegasus VJP: %v\n%s", err, g.FormatDecls(false))
 	}
 	vjpKD := cVJP.KernelMap()["clipLevelRoot:angle:targetArea:vjp:"]
-	_, vjpOutSh, err := SpecializeKernelDims(cVJP, vjpKD, "N=4")
+	_, _, err = SpecializeKernelDims(cVJP, vjpKD, "")
 	if err != nil {
 		t.Fatalf("SpecializeKernelDims: %v", err)
 	}
@@ -349,12 +349,16 @@ func TestGradThroughPegasusRootSolver(t *testing.T) {
 	}
 
 	if HasCCompiler() {
-		cVal, err := EvalCompiledCKernel(cVJP, vjpKD, vjpIns, vjpOutSh)
+		vjpPlan, err := LowerLayKernel(cVJP, vjpKD)
 		if err != nil {
-			t.Fatalf("compiled C Pegasus VJP failed: %v", firstLine(err.Error()))
+			t.Fatalf("LowerLayKernel Pegasus VJP failed: %v", err)
+		}
+		batchRes, err := EvalCompiledLayBatch(vjpPlan, [][]Value{vjpIns}, TargetC)
+		if err != nil || batchRes[0].Err != nil {
+			t.Fatalf("compiled C Pegasus VJP failed: %v / %v", err, batchRes)
 		}
 		var cFlat []float32
-		FlattenValue(cVal, &cFlat)
+		FlattenValue(batchRes[0].Val, &cFlat)
 		for j := range got {
 			if math.Abs(float64(got[j]-cFlat[j])) > 1e-4*(1+math.Abs(float64(got[j]))) {
 				t.Errorf("VM gradient[%d] = %v but compiled C = %v", j, got[j], cFlat[j])

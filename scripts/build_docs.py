@@ -458,7 +458,7 @@ SVG_AGENT_WORKFLOW = """<svg class="diagram-svg" viewBox="0 0 1080 286" role="im
   <rect x="858" y="64" width="190" height="146" rx="11" fill="#ecfdf5" stroke="#059669" stroke-width="1.9"/>
   <rect x="872" y="76" width="136" height="20" rx="9" fill="#d1fae5"/>
   <text x="940" y="90" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.6" font-weight="700" fill="#065f46">4 &middot; 100% AUTOMATIC</text>
-  <text x="872" y="114" font-size="12.4" font-weight="700" fill="#064e3b">grad / compile / pipeline</text>
+  <text x="872" y="114" font-size="12.4" font-weight="700" fill="#064e3b">grad / compile (.lam + .lay)</text>
   <text x="872" y="135" font-size="10.8" fill="#065f46">&bull; Nominal Grad &amp; Tape shapes</text>
   <text x="872" y="153" font-size="10.8" fill="#065f46">&bull; Standalone C99 (<tspan font-family="JetBrains Mono, monospace">-O3</tspan>)</text>
   <text x="872" y="171" font-size="10.8" fill="#065f46">&bull; Fused <tspan font-family="JetBrains Mono, monospace">.metal</tspan> shaders &amp;</text>
@@ -1059,24 +1059,24 @@ $ go install github.com/electricshipwrights/laminate/cmd/lam@latest
 $ go test ./...
 $ go build -buildvcs=false -o lam ./cmd/lam
 
-# 1. Inspect the 36 Value Smalltalk .lam primitives and their GRAD column
+# 1. Inspect the 36 Value Smalltalk .lam primitives + .lay stage primitives and their GRAD column
 $ ./lam primitives
 
 # 2. Validate G2 1e-6 parity, G5 repeat determinism, G6 fault_bits, and exhaustive G4 gradients (-grad)
-$ ./lam check -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json -all -backend both
-$ ./lam check -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json -all -grad -backend all
+$ ./lam check -corpus examples/geometry/geometry.lay -problems examples/geometry/problems.json -all -backend both
+$ ./lam check -corpus examples/geometry/geometry.lay -problems examples/geometry/problems.json -all -grad -backend all
+$ ./lam check -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json -all -grad -backend all
 
-# 3. Profile identifier-length-invariant static cost (L_static) and dynamic hardware ops/item (W_dyn)
-$ ./lam stats -corpus examples/geometry/geometry.lam -problems examples/geometry/problems.json
+# 3. Profile identifier-length-invariant static cost (L_static), .lay stage dispatches/DRAM, and dynamic ops (W_dyn)
+$ ./lam stats -corpus examples/geometry/geometry.lay -problems examples/geometry/problems.json
 
-# 4. Synthesize reverse-mode adjoint (.lam -> .lam VJP + nominal Tape/Grad shapes)
-$ ./lam grad -corpus examples/geometry/geometry.lam -word Float.cis -in "f32" -split
-$ ./lam grad -corpus examples/geometry/geometry.lam -word rotatePoints:by: -split
+# 4. Synthesize coupled .lay + .lam reverse-mode adjoint (VJP + nominal Tape/Grad/Cot shapes)
+$ ./lam grad -corpus examples/geometry/geometry.lay -word Float.cis -in "f32" -split
+$ ./lam grad -corpus examples/geometry/geometry.lay -word kernel.waveSpectrumWeights:modes:sources: -split
 
-# 5. Compile a typed kernel (via -dims, zero problems.json needed!) or a multi-stage GPU layup schedule
-$ ./lam compile -corpus examples/geometry/geometry.lam -entry "quadGauss9:gauss:zFree:" -dims N=64 -out /tmp/quad
-$ ./lam pipeline -corpus examples/stencil3d/heat3d.lam -problems examples/stencil3d/problems.json \\
-    -schedule "laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=4" -dims N=32768 -out /tmp/heat3d"""
+# 5. Compile runtime-[N] .lay kernels & multi-stage layups directly to standalone C99 (-O3) and Apple Metal (no -dims required!)
+$ ./lam compile -corpus examples/geometry/geometry.lay -entry "waveSpectrumWeights:modes:sources:" -out /tmp/wave
+$ ./lam compile -corpus examples/stencil3d/heat3d.lay -entry "heatStep:dims:dtAlpha:" -out /tmp/heat3d"""
 
 
 def build_language_page(
@@ -1185,8 +1185,8 @@ def build_language_page(
       (<code class="inline">collect:</code>, <code class="inline">with:collect:</code>, <code class="inline">inject:into:</code>,
       <code class="inline">scan:into:</code>, <code class="inline">shift3d:by:</code>).
       Like laying up composite plies into a monolithic hull laminate, each helper method (<code class="inline">Type &gt;&gt; selector [ ... ]</code>) is a
-      reusable <em>ply</em> with <strong>zero runtime call or struct-boxing overhead</strong>, and multi-stage time-stepping loops
-      (<code class="inline">./lam pipeline -schedule ...</code>) are <em>layup schedules</em> cured directly into standalone C99 and Apple Metal binaries.
+      reusable <em>ply</em> (<code class="inline">.lam</code>) with <strong>zero runtime call or struct-boxing overhead</strong>, and runtime-<code class="inline">[N]</code> multi-stage GPU pipelines
+      (<code class="inline">.lay</code>) are <em>layups</em> cured directly into standalone C99 and Apple Metal binaries without <code class="inline">-dims</code> specialization.
     </p>
   </section>
 
@@ -1363,13 +1363,12 @@ def build_language_page(
       </div>
 
       <div class="phase-card">
-        <div class="step-tag">Mechanism 3 &middot; ./lam pipeline Layups</div>
-        <h4>Device-Resident Multi-Stage Time-Stepping</h4>
+        <div class="step-tag">Mechanism 3 &middot; Runtime-[N] .lay Layups (C2)</div>
+        <h4>Multi-Stage Runtime-<code class="inline">[N]</code> Buffers &amp; 2D Tree Reductions</h4>
         <p>
-          Iterative solvers chain multiple grid passes per step.
-          <code class="inline">./lam pipeline -schedule "laplacian:dims:dtAlpha:=1,eulerStep:dims:dtAlpha:=20"</code> compiles each kernel into a shared
-          <code class="inline">MTLLibrary</code> and dispatches batched command buffers ping-ponging device-resident
-          <code class="inline">MTLBuffer</code>s with <strong>zero CPU round-trips</strong>.
+          <code class="inline">.lay</code> kernels compile once per kernel with <code class="inline">int32_t</code> runtime dimension arguments, native <code class="inline">i32[N]</code> multi-buffers,
+          parameterized container <code class="inline">shape</code>s (<code class="inline">AMRMesh[C, F]</code>, <code class="inline">VOFState[C]</code>), verified-associative 2-pass tree-reduced
+          <code class="inline">inject:into:</code>, zero-spill 2D <code class="inline">reduce2dWith:init:into:</code>, and batched <code class="inline">MTLCommandBuffer</code> stage fusion.
         </p>
       </div>
     </div>
@@ -1573,14 +1572,14 @@ def build_language_page(
             <td>Reports identifier-length-invariant <code class="inline">L<sub>static</sub></code> and exact per-kernel <code class="inline">W<sub>dyn</sub></code> (weighted ALU + SFU ops per output element) on tiny unit-test fixtures in milliseconds.</td>
           </tr>
           <tr>
-            <td><strong>3. ANF Source-to-Source Reverse AD</strong></td>
+            <td><strong>3. Coupled <code class="inline">.lay</code> + <code class="inline">.lam</code> Reverse AD</strong></td>
             <td><code class="inline">./lam grad -word ... [-split] [-write]</code></td>
-            <td>Synthesizes nominal <code class="inline">Grad</code> and <code class="inline">Tape</code> shapes plus <code class="inline">vjp:</code> / <code class="inline">Fwd</code> / <code class="inline">bwd:</code> declarations, idempotently updating the target <code class="inline">.lam</code> file under <code class="inline">-write</code>.</td>
+            <td>Synthesizes nominal <code class="inline">Grad</code>, <code class="inline">Tape</code>, and mixed-container <code class="inline">Cot</code> shapes plus <code class="inline">vjp:</code> / <code class="inline">Fwd</code> / <code class="inline">bwd:</code> (including transposed zero-atomic 2D reductions), idempotently updating paired <code class="inline">.lay</code>/<code class="inline">.lam</code> files under <code class="inline">-write</code>.</td>
           </tr>
           <tr>
-            <td><strong>4. Standalone C99 &amp; Metal Emission</strong></td>
-            <td><code class="inline">./lam compile -dims ...</code> / <code class="inline">pipeline</code></td>
-            <td>Specializes symbolic dimensions (<code class="inline">-dims N=65536</code>, no <code class="inline">problems.json</code> required) and emits zero-allocation C99 (<code class="inline">bench_c</code>, <code class="inline">pipe_c</code>) and Apple Metal (<code class="inline">kernel.metal</code>, <code class="inline">bench_metal</code>, <code class="inline">pipe_metal</code>) binaries.</td>
+            <td><strong>4. Standalone Runtime-<code class="inline">[N]</code> C99 &amp; Metal Emission</strong></td>
+            <td><code class="inline">./lam compile -corpus &lt;file.lay&gt; -entry ...</code></td>
+            <td>Compiles runtime-<code class="inline">[N]</code> <code class="inline">.lay</code> kernels (with no <code class="inline">-dims</code> or <code class="inline">problems.json</code> required) into typed multi-buffer C99 (<code class="inline">kernel.h</code>, <code class="inline">kernel.c</code>, <code class="inline">bench_c</code>) and Apple Metal (<code class="inline">kernel.metal</code>, <code class="inline">bench_metal</code>) binaries.</td>
           </tr>
         </tbody>
       </table>

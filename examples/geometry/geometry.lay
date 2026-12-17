@@ -1,0 +1,43 @@
+"Runtime-[N] multi-stage geometry & 2D df64 wave-spectrum layup in Laminate Value Smalltalk (.lay)"
+"geometry.lay + geometry.lam form the two halves of module Geometry."
+
+module Geometry
+
+import 'geometry.lam'
+
+kernel polyArea: Complex[N] pts -> f32 [
+    | dims nextPts |
+    dims := { pts length. 1. 1 }.
+    nextPts := pts shift3d: dims by: { 1. 0. 0 } halo: #periodic.
+    ({ pts. nextPts } inject: 0.0 into: [ :acc :edge |
+        | a b |
+        { a. b } := edge.
+        acc + (a cross: b)
+    ]) * 0.5
+]
+
+kernel rotatePoints: Complex[N] pts by: f32 phi -> Complex[N] [
+    | rot |
+    rot := phi cis.
+    pts collect: [ :p | rot * p ]
+]
+
+kernel quadGauss9: Panel[N] panels gauss: GaussPt[9] gauss zFree: f32 zFree -> QuadSample[N][9] [
+    panels collect: [ :panel | panel gauss9At: gauss zFree: zFree ]
+]
+
+kernel clipLevelRoot: Complex[4] poly angle: f32 angle targetArea: f32 targetArea -> f32 [
+    Geometry clipLevelRootOf: poly angle: angle targetArea: targetArea
+]
+
+kernel waveSpectrumWeights: f64[M] weights modes: WaveMode[M] modes sources: WaveSource[P] sources -> f64 [
+    | amps |
+    amps := modes reduce2dWith: sources
+                          init: (Complex re: 0.0 im: 0.0) f64
+                          into: [ :mode :src | mode pairWithSource: src ].
+    { weights. amps } inject: 0.0 f64 into: [ :sum :wz |
+        | w z |
+        { w. z } := wz.
+        sum + (w * z normSq)
+    ]
+]

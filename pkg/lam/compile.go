@@ -328,6 +328,7 @@ type scopedSymVal struct {
 
 type SymArray struct {
 	Len        int
+	LenExpr    string // non-empty for runtime-sized `.lay` read-only captured Buffers (`at:` / `length` only)
 	ElemShape  Shape
 	IsComputed bool   // true if produced by collect:/with:collect: and not yet materialized
 	ArrFault   string // optional array-wide taint expression
@@ -418,6 +419,13 @@ type compiler struct {
 	nextPolyID        int
 	polyScopes        []map[polySpecKey]SymVal
 	faultOrInputs     map[string][]string
+	viewFaults        []string
+}
+
+func (c *compiler) recordViewFault(flt string) {
+	if flt != "" {
+		c.viewFaults = append(c.viewFaults, flt)
+	}
 }
 
 func newCompiler(c *ast.Corpus, target Target) *compiler {
@@ -3431,12 +3439,19 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 	}
 
 	if recv.Kind == KindArray {
+		if recv.Arr.LenExpr != "" && sel != "length" && sel != "at:" {
+			return true, SymVal{}, fmt.Errorf("cannot apply per-thread %q to runtime-sized .lay Buffer inside a .lam ply", sel)
+		}
 		switch sel {
 		case "length":
+			lenE := strconv.Itoa(recv.Arr.Len)
+			if recv.Arr.LenExpr != "" {
+				lenE = recv.Arr.LenExpr
+			}
 			return true, SymVal{
 				Kind:      KindInt,
 				Shape:     ScalarShape(KindInt),
-				Expr:      strconv.Itoa(recv.Arr.Len),
+				Expr:      lenE,
 				FaultExpr: c.orFaultExprs(recv.FaultExpr, recv.Arr.ArrFault),
 			}, nil
 
@@ -3447,14 +3462,21 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, sel string, args []SymVal) (
 			}
 			idxBound := c.ensureScalarBound(idxV)
 			var oobFault string
-			if iv, convErr := strconv.Atoi(idxBound.Expr); convErr == nil {
-				if iv < 0 || iv >= recv.Arr.Len {
-					oobFault = c.letFault("LAM_FAULT_OOB")
-				}
+			var checkedIdx SymVal
+			if recv.Arr.LenExpr != "" {
+				oobFault = c.letFault(fmt.Sprintf("(((%s) < 0 || (%s) >= (%s)) ? LAM_FAULT_OOB : 0u)",
+					idxBound.Expr, idxBound.Expr, recv.Arr.LenExpr))
+				checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %s)", idxBound.Expr, recv.Arr.LenExpr))
 			} else {
-				oobFault = c.letFault(fmt.Sprintf("(((%s) < 0 || (%s) >= %d) ? LAM_FAULT_OOB : 0u)", idxBound.Expr, idxBound.Expr, recv.Arr.Len))
+				if iv, convErr := strconv.Atoi(idxBound.Expr); convErr == nil {
+					if iv < 0 || iv >= recv.Arr.Len {
+						oobFault = c.letFault("LAM_FAULT_OOB")
+					}
+				} else {
+					oobFault = c.letFault(fmt.Sprintf("(((%s) < 0 || (%s) >= %d) ? LAM_FAULT_OOB : 0u)", idxBound.Expr, idxBound.Expr, recv.Arr.Len))
+				}
+				checkedIdx = c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxBound.Expr, recv.Arr.Len))
 			}
-			checkedIdx := c.letScalar(KindInt, fmt.Sprintf("lam_clamp_at(%s, %d)", idxBound.Expr, recv.Arr.Len))
 			el, err := recv.Arr.ElemAt(c, checkedIdx.Expr)
 			if err != nil {
 				return true, SymVal{}, err
@@ -4073,8 +4095,13 @@ func (c *compiler) mergeEvaluatedBranch(
 			if stride == 0 {
 				return c.attachFaultToSym(tv, cond.FaultExpr), nil
 			}
-			totalWords := tv.Arr.Len * stride
-			if canStreamLazyArray && (totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords) {
+			arrLen := tv.Arr.Len
+			if arrLen <= 0 {
+				arrLen = storeShape.ArrayLen
+			}
+			totalWords := arrLen * stride
+			useLazyStream := canStreamLazyArray && (arrLen <= 0 || totalWords > maxMetalMatArrayWords || c.metalScratchWords+totalWords > maxMetalTotalScratchWords)
+			if useLazyStream {
 				if condBound.Expr == "" {
 					cbExpr := c.letScalar(KindBool, cond.Expr).Expr
 					var cbFault string
@@ -4088,7 +4115,7 @@ func (c *compiler) mergeEvaluatedBranch(
 				tArrFault := c.orFaultExprs(tv.FaultExpr, tArr.ArrFault)
 				fArrFault := c.orFaultExprs(fv.FaultExpr, fArr.ArrFault)
 				cb := condBound
-				lazyArr := newComputedSymArray(tArr.Len, tArr.ElemShape, func(cc *compiler, idxExpr string) (SymVal, error) {
+				lazyArr := newComputedSymArray(arrLen, tArr.ElemShape, func(cc *compiler, idxExpr string) (SymVal, error) {
 					savedL := cc.lines
 					cc.lines = nil
 					cc.indent++
@@ -4126,8 +4153,14 @@ func (c *compiler) mergeEvaluatedBranch(
 					cc.lines = savedL
 					return cc.mergeEvaluatedBranch(cb, te, tl, th, fe, fl, fh, true)
 				})
+				if arrLen <= 0 && tArr.LenExpr != "" {
+					lazyArr.LenExpr = tArr.LenExpr
+				}
 				lazyArr.ArrFault = cb.FaultExpr
 				return SymVal{Kind: KindArray, Shape: tv.Shape, FaultExpr: cb.FaultExpr, Arr: lazyArr}, nil
+			}
+			if arrLen <= 0 {
+				return SymVal{}, fmt.Errorf("compile: cannot materialize runtime-sized array (%s) across if/else branch into fixed local scratch", tv.Shape.String())
 			}
 			buf, err := c.allocLocalScratch("phiarr", c.bufElemType(), totalWords, "ifTrue:ifFalse:")
 			if err != nil {
@@ -4165,7 +4198,7 @@ func (c *compiler) mergeEvaluatedBranch(
 			var fBuf string
 			if (afT || afF) && fStride > 0 {
 				c.restore(snap)
-				fBuf, err = c.allocLocalScratch("phiarrf", c.faultScratchElemType(), tv.Arr.Len*fStride, "ifTrue:ifFalse:")
+				fBuf, err = c.allocLocalScratch("phiarrf", c.faultScratchElemType(), arrLen*fStride, "ifTrue:ifFalse:")
 				if err != nil {
 					return SymVal{}, err
 				}
@@ -5118,6 +5151,9 @@ static inline int lam_clamp_at(int idx, int len) {
 `
 
 const cOracleRuntimeHelpers = cCommonSafeHelpers + `
+static inline bool lam_isfinite_f64(double x) {
+    return isfinite(x) != 0;
+}
 static inline double lam_fdiv64_safe(double a, double b) {
     if (__builtin_expect(b == 0.0, 0)) return a;
     return a / b;

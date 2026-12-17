@@ -402,6 +402,17 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 			continue
 		}
 
+		if c.IsLay {
+			if fatalErr := verifyLayProblem(c, kd, p, tol, runVM, runC, runCEmu, runMetal, &res); fatalErr != nil {
+				return nil, fatalErr
+			}
+			if res.Error != "" && firstErr == nil {
+				firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+			}
+			results = append(results, res)
+			continue
+		}
+
 		for tIdx, tc := range p.Tests {
 			var wantFault FaultMask
 			expectFault := strings.TrimSpace(tc.Fault) != ""
@@ -2304,13 +2315,18 @@ func PrimaryItemCount(inShapes []Shape, outShape Shape) int {
 	return maxLen
 }
 
-// EntryDynamicStat records hardware-aligned dynamic weighted op cost W_dyn for a kernel entrypoint.
+// EntryDynamicStat records hardware-aligned dynamic weighted op cost W_dyn (plus `.lay` dispatch/DRAM/RAM stats) for a kernel entrypoint.
 type EntryDynamicStat struct {
-	ProblemID      string
-	TestsEvaluated int
-	MeanRawOps     float64
-	MeanPrimaryN   float64
-	WDyn           float64
+	ProblemID            string
+	TestsEvaluated       int
+	MeanRawOps           float64
+	MeanPrimaryN         float64
+	WDyn                 float64
+	IsLay                bool
+	MeanDispatches       float64
+	MeanDRAMBytesRead    float64
+	MeanDRAMBytesWritten float64
+	MaxPeakBufferBytes   int64
 }
 
 // CorpusDynamicReport aggregates per-kernel W_dyn and W_dyn_total across a problem suite.
@@ -2320,7 +2336,253 @@ type CorpusDynamicReport struct {
 	WDynTotal float64
 }
 
-// ComputeDynamicCosts evaluates each solved kernel across all tests in `probs` using VM dynamic op accounting.
+func verifyLayProblem(
+	c *ast.Corpus,
+	kd ast.KernelDecl,
+	p LamProblem,
+	tol float64,
+	runVM, runC, runCEmu, runMetal bool,
+	res *LamResult,
+) error {
+	// Pre-parse all fixtures first so malformed JSON or ParseFaultMask errors surface immediately:
+	nTests := len(p.Tests)
+	batchIns := make([][]Value, nTests)
+	wantVals := make([]Value, nTests)
+	wantFaults := make([]FaultMask, nTests)
+	expectFaults := make([]bool, nTests)
+	hasExpectedOuts := make([]bool, nTests)
+
+	allExpectFault := nTests > 0
+	for tIdx, tc := range p.Tests {
+		ef := strings.TrimSpace(tc.Fault) != ""
+		expectFaults[tIdx] = ef
+		if !ef {
+			allExpectFault = false
+		}
+		if ef {
+			wf, fErr := ParseFaultMask(tc.Fault)
+			if fErr != nil {
+				return fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, fErr)
+			}
+			wantFaults[tIdx] = wf
+		} else if tc.Out == nil {
+			res.Error = fmt.Sprintf("test #%d: missing expected \"out\" field in test fixture (use \"out\": [] for W_dyn-only probes)", tIdx+1)
+			return nil
+		}
+		rawOut := tc.Out
+		if ef {
+			rawOut = nil
+		}
+		inVals, _, wantVal, _, err := SpecializeKernelFromJSON(c, kd, tc.In, rawOut)
+		if err != nil {
+			res.Error = fmt.Sprintf("test #%d: %v", tIdx+1, err)
+			return nil
+		}
+		batchIns[tIdx] = inVals
+		wantVals[tIdx] = wantVal
+		hasExpectedOuts[tIdx] = !ef && !IsPlaceholderOutJSON(tc.Out)
+	}
+
+	plan, err := LowerLayKernel(c, kd)
+	if err != nil {
+		if allExpectFault {
+			if fm, ok := ExtractRuntimeFault(err); ok {
+				for tIdx := range p.Tests {
+					if fm != wantFaults[tIdx] {
+						res.Error = fmt.Sprintf("test #%d (G6 compile-time fault parity): expected %s, got %s",
+							tIdx+1, wantFaults[tIdx].String(), fm.String())
+						return nil
+					}
+					res.Passed++
+				}
+				return nil
+			}
+		}
+		res.Error = fmt.Sprintf(".lay lowering failed: %v", err)
+		return nil
+	}
+
+	// Verify codegen succeeds on all unexecuted backends as well:
+	if !runC {
+		if _, cErr := CompileLayPlan(plan, TargetC, ""); cErr != nil {
+			res.Error = fmt.Sprintf("C .lay compiler rejected kernel: %v", cErr)
+			return nil
+		}
+	}
+	if !runCEmu {
+		if _, ceErr := CompileLayPlan(plan, TargetCEmu, ""); ceErr != nil {
+			res.Error = fmt.Sprintf("c-emu .lay compiler rejected kernel: %v", ceErr)
+			return nil
+		}
+	}
+	if !runMetal {
+		if _, mErr := CompileLayPlan(plan, TargetMetal, ""); mErr != nil {
+			res.Error = fmt.Sprintf("Metal .lay compiler rejected kernel: %v", mErr)
+			return nil
+		}
+	}
+
+	// Compile ONCE per enabled backend and run all fixtures in one batch (verifying true C2 runtime dimensions + G5):
+	var cBatch, cEmuBatch, metalBatch []LayBatchResult
+	if runC {
+		cBatch, err = EvalCompiledLayBatch(plan, batchIns, TargetC)
+		if err != nil {
+			res.Error = fmt.Sprintf("(c): %v", err)
+			return nil
+		}
+	}
+	if runCEmu {
+		cEmuBatch, err = EvalCompiledLayBatch(plan, batchIns, TargetCEmu)
+		if err != nil {
+			res.Error = fmt.Sprintf("(c-emu): %v", err)
+			return nil
+		}
+	}
+	if runMetal {
+		metalBatch, err = EvalCompiledLayBatch(plan, batchIns, TargetMetal)
+		if err != nil {
+			res.Error = fmt.Sprintf("(metal): %v", err)
+			return nil
+		}
+	}
+
+	for tIdx := range p.Tests {
+		inVals := batchIns[tIdx]
+		if expectFaults[tIdx] {
+			wantFault := wantFaults[tIdx]
+			checkExpectedFault := func(bName string, val Value, bErr error) string {
+				if bErr == nil {
+					return fmt.Sprintf("test #%d (%s G6 fault parity): expected %s, got non-fault output %s",
+						tIdx+1, bName, wantFault.String(), val.String())
+				}
+				gotFault, ok := ExtractRuntimeFault(bErr)
+				if !ok {
+					return fmt.Sprintf("test #%d (%s G6 fault parity): expected %s, got non-fault error: %v",
+						tIdx+1, bName, wantFault.String(), bErr)
+				}
+				if gotFault != wantFault {
+					return fmt.Sprintf("test #%d (%s G6 fault parity): expected %s, got %s",
+						tIdx+1, bName, wantFault.String(), gotFault.String())
+				}
+				return ""
+			}
+			if runVM {
+				v, bErr := EvalLayKernel(plan, inVals)
+				if msg := checkExpectedFault("vm", v, bErr); msg != "" {
+					res.Error = msg
+					return nil
+				}
+			}
+			if runC {
+				if msg := checkExpectedFault("c", cBatch[tIdx].Val, cBatch[tIdx].Err); msg != "" {
+					res.Error = msg
+					return nil
+				}
+			}
+			if runCEmu {
+				if msg := checkExpectedFault("c-emu", cEmuBatch[tIdx].Val, cEmuBatch[tIdx].Err); msg != "" {
+					res.Error = msg
+					return nil
+				}
+			}
+			if runMetal {
+				if msg := checkExpectedFault("metal", metalBatch[tIdx].Val, metalBatch[tIdx].Err); msg != "" {
+					res.Error = msg
+					return nil
+				}
+			}
+			res.Passed++
+			continue
+		}
+
+		var vmVal, cVal, cEmuVal, metalVal Value
+		if runVM {
+			vmVal, err = EvalLayKernel(plan, inVals)
+			if err != nil {
+				res.Error = fmt.Sprintf("test #%d (vm): %v", tIdx+1, err)
+				return nil
+			}
+		}
+		if runC {
+			if cBatch[tIdx].Err != nil {
+				res.Error = fmt.Sprintf("test #%d (c): %v", tIdx+1, cBatch[tIdx].Err)
+				return nil
+			}
+			cVal = cBatch[tIdx].Val
+		}
+		formatSplitBackendFault := func(bName string, bErr error) string {
+			if fm, ok := ExtractRuntimeFault(bErr); ok && runC && (fm&(FaultNonFinite|FaultDivZero)) != 0 {
+				return fmt.Sprintf("test #%d (%s G6 fault parity): raised %s while 64-bit C oracle succeeded — check for missing 'f64' widening on cancellation or f32 overflow (%v)",
+					tIdx+1, bName, fm.String(), bErr)
+			}
+			return fmt.Sprintf("test #%d (%s): %v", tIdx+1, bName, bErr)
+		}
+		if runCEmu {
+			if cEmuBatch[tIdx].Err != nil {
+				res.Error = formatSplitBackendFault("c-emu", cEmuBatch[tIdx].Err)
+				return nil
+			}
+			cEmuVal = cEmuBatch[tIdx].Val
+		}
+		if runMetal {
+			if metalBatch[tIdx].Err != nil {
+				res.Error = formatSplitBackendFault("metal", metalBatch[tIdx].Err)
+				return nil
+			}
+			metalVal = metalBatch[tIdx].Val
+		}
+
+		hasExpectedOut := hasExpectedOuts[tIdx]
+		wantVal := wantVals[tIdx]
+		if hasExpectedOut && runVM && !ValuesApproxEqual(vmVal, wantVal, tol, tol) {
+			res.Error = fmt.Sprintf("test #%d (vm, tol=%g): expected %s, got %s", tIdx+1, tol, wantVal.String(), vmVal.String())
+			return nil
+		}
+		if hasExpectedOut && runC && !ValuesApproxEqual(cVal, wantVal, tol, tol) {
+			res.Error = fmt.Sprintf("test #%d (c, tol=%g): expected %s, got %s", tIdx+1, tol, wantVal.String(), cVal.String())
+			return nil
+		}
+		oracleTol := math.Min(OracleVMvsCTol, tol)
+		if runVM && runC && !ValuesApproxEqual(cVal, vmVal, oracleTol, oracleTol) {
+			res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit oracle mismatch > %g): vm=%s, c=%s",
+				tIdx+1, oracleTol, vmVal.String(), cVal.String())
+			return nil
+		}
+		if runCEmu {
+			hasRef, refVal, refLabel := hasExpectedOut, wantVal, "expected"
+			if runC {
+				hasRef, refVal, refLabel = true, cVal, "64-bit C oracle"
+			} else if runVM {
+				hasRef, refVal, refLabel = true, vmVal, "VM oracle"
+			}
+			if (hasRef && !ValuesApproxEqual(cEmuVal, refVal, tol, tol)) ||
+				(hasExpectedOut && !ValuesApproxEqual(cEmuVal, wantVal, tol, tol)) {
+				res.Error = fmt.Sprintf("test #%d (c-emu vs %s, tol=%g): ref=%s, c-emu=%s",
+					tIdx+1, refLabel, tol, refVal.String(), cEmuVal.String())
+				return nil
+			}
+		}
+		if runMetal {
+			hasRef, refVal, refLabel := hasExpectedOut, wantVal, "expected"
+			if runC {
+				hasRef, refVal, refLabel = true, cVal, "64-bit C oracle"
+			} else if runVM {
+				hasRef, refVal, refLabel = true, vmVal, "VM oracle"
+			}
+			if (hasRef && !ValuesApproxEqual(metalVal, refVal, tol, tol)) ||
+				(hasExpectedOut && !ValuesApproxEqual(metalVal, wantVal, tol, tol)) {
+				res.Error = fmt.Sprintf("test #%d (metal vs %s, tol=%g): ref=%s, metal=%s",
+					tIdx+1, refLabel, tol, refVal.String(), metalVal.String())
+				return nil
+			}
+		}
+		res.Passed++
+	}
+	return nil
+}
+
+// ComputeDynamicCosts evaluates each solved kernel across all tests in `probs` using VM dynamic op accounting
+// (and `.lay` stage dispatch, DRAM read+written, and peak buffer RAM accounting on `.lay` corpora).
 func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicReport, error) {
 	if c == nil {
 		return nil, fmt.Errorf("nil corpus")
@@ -2339,9 +2601,22 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 		if !hasKern || len(p.Tests) == 0 {
 			continue
 		}
-		var sumWDyn, sumRaw, sumN float64
+		var sumWDyn, sumRaw, sumN, sumDisp, sumDRAMRead, sumDRAMWrite float64
+		var maxPeakBytes int64
 		var probErr error
 		validTests := 0
+
+		var layPlan *LayKernelPlan
+		if c.IsLay {
+			layPlan, probErr = LowerLayKernel(c, kd)
+			if probErr != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s: %w", p.ID, probErr)
+				}
+				continue
+			}
+		}
+
 		for tIdx, tc := range p.Tests {
 			if strings.TrimSpace(tc.Fault) != "" {
 				continue
@@ -2350,6 +2625,25 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 			if err != nil {
 				probErr = fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
 				break
+			}
+			if c.IsLay {
+				outVal, lStats, err := EvalLayKernelWithStats(layPlan, inVals)
+				if err != nil {
+					probErr = fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
+					break
+				}
+				validTests++
+				nPrim := PrimaryItemCount(inShapes, outVal.Shape)
+				sumRaw += lStats.RawOps
+				sumN += float64(nPrim)
+				sumWDyn += lStats.RawOps / float64(nPrim)
+				sumDisp += float64(lStats.Dispatches)
+				sumDRAMRead += float64(lStats.DRAMBytesRead)
+				sumDRAMWrite += float64(lStats.DRAMBytesWritten)
+				if lStats.PeakBufferBytes > maxPeakBytes {
+					maxPeakBytes = lStats.PeakBufferBytes
+				}
+				continue
 			}
 			vm := NewVM(c)
 			outVal, err := vm.EvalKernel(kd, inVals)
@@ -2375,11 +2669,16 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 		}
 		nt := float64(validTests)
 		st := EntryDynamicStat{
-			ProblemID:      p.ID,
-			TestsEvaluated: validTests,
-			MeanRawOps:     sumRaw / nt,
-			MeanPrimaryN:   sumN / nt,
-			WDyn:           sumWDyn / nt,
+			ProblemID:            p.ID,
+			TestsEvaluated:       validTests,
+			MeanRawOps:           sumRaw / nt,
+			MeanPrimaryN:         sumN / nt,
+			WDyn:                 sumWDyn / nt,
+			IsLay:                c.IsLay,
+			MeanDispatches:       sumDisp / nt,
+			MeanDRAMBytesRead:    sumDRAMRead / nt,
+			MeanDRAMBytesWritten: sumDRAMWrite / nt,
+			MaxPeakBufferBytes:   maxPeakBytes,
 		}
 		rep.Entries = append(rep.Entries, st)
 		rep.ByProblem[p.ID] = st
