@@ -40,9 +40,7 @@ func parseTestScalaCompanion(t *testing.T, lamSrc, laySrc string) *ast.Corpus {
 }
 
 func singleKernelCorpus(c *ast.Corpus) *ast.Corpus {
-	cSingle := c.Clone()
-	cSingle.IsLay = false
-	return cSingle
+	return c.Clone()
 }
 
 // TestDF64NonContractionCAndMetal verifies that TwoProd and TwoSum error-free transforms
@@ -816,20 +814,62 @@ kernel def scale64[N](xs: Buf[F64, N], k: F64): Buf[F64, N] =
 		}
 	}
 
-	// 5. Sub-f32 `F64` literal comparisons like `(1.0d + 1e-11d) == 1.0d` preserve `df64` lo-limb precision identically across VM, C, c-emu, and Metal.
+	// 5. Sub-f32 `F64` literal comparisons AND unsuffixed `(0.1 + 0.2) == 0.3` preserve 64-bit `df64` precision
+	//    identically across VM, C, c-emu, and Metal (never truncating unsuffixed `0.1`, `0.2`, `0.3` through float32).
+	const lamLitCmp = `
+package litCmp
+def untypedTenths(flag) = ((0.1 + 0.2) == 0.3, select(flag, 0.1 + 0.2, 0.3) == 0.3)
+`
+	cLamCmp, err := ast.ParseScalaLam(lamLitCmp)
+	if err != nil {
+		t.Fatalf("Finding #5 ParseScalaLam(untypedTenths): %v", err)
+	}
+	mdTenths := cLamCmp.ModuleMethodMap()["litCmp.untypedTenths"]
+	for _, flagVal := range []bool{true, false} {
+		vmTenths, err := NewVM(cLamCmp).EvalMethod(mdTenths, []Value{BoolVal(flagVal)})
+		if err != nil {
+			t.Fatalf("Finding #5 VM untypedTenths(%v): %v", flagVal, err)
+		}
+		if vmTenths.Left.Bool != false || vmTenths.Right.Bool != !flagVal {
+			t.Fatalf("Finding #5 VM untypedTenths(%v) = (%v, %v), want (false, %v)", flagVal, vmTenths.Left.Bool, vmTenths.Right.Bool, !flagVal)
+		}
+		if HasCCompiler() {
+			cTenths, err := EvalCompiledCMethod(cLamCmp, mdTenths, []Value{BoolVal(flagVal)})
+			if err != nil {
+				t.Fatalf("Finding #5 C untypedTenths(%v): %v", flagVal, err)
+			}
+			if cTenths.Left.Bool != false || cTenths.Right.Bool != !flagVal {
+				t.Fatalf("Finding #5 C untypedTenths(%v) = (%v, %v), want (false, %v)", flagVal, cTenths.Left.Bool, cTenths.Right.Bool, !flagVal)
+			}
+		}
+	}
+
 	const layLitCmp = `
 package litCmp
 kernel def cmpLit(flag: Bool): (Bool, Bool) =
   ((1.0d + 1e-11d) == 1.0d, select(flag, 1.0d + 1e-11d, 1.0d) == 1.0d)
+kernel def cmpUnsuffixedTenths(flag: Bool): (Bool, Bool) = {
+  val ref: F64 = 0.1
+  ((0.1 + 1e-11) == ref, select(flag, 0.1 + 1e-11, 0.1) == ref)
+}
 `
 	cCmp := singleKernelCorpus(parseTestScalaLay(t, layLitCmp))
-	probsCmp := []LamProblem{{
-		ID: "cmpLit",
-		Tests: []LamTestCase{
-			{In: []any{true}, Out: map[string]any{"pair": []any{false, false}}},
-			{In: []any{false}, Out: map[string]any{"pair": []any{false, true}}},
+	probsCmp := []LamProblem{
+		{
+			ID: "cmpLit",
+			Tests: []LamTestCase{
+				{In: []any{true}, Out: map[string]any{"pair": []any{false, false}}},
+				{In: []any{false}, Out: map[string]any{"pair": []any{false, true}}},
+			},
 		},
-	}}
+		{
+			ID: "cmpUnsuffixedTenths",
+			Tests: []LamTestCase{
+				{In: []any{true}, Out: map[string]any{"pair": []any{false, false}}},
+				{In: []any{false}, Out: map[string]any{"pair": []any{false, true}}},
+			},
+		},
+	}
 	backendCmp := "vm"
 	if HasCCompiler() {
 		backendCmp = "c-emu"

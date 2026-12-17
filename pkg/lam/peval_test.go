@@ -16,13 +16,7 @@ import (
 // so `NewVM`, `CompileKernel`, `VerifyLamCorpus`, and `DifferentiateTarget` exercise the single-kernel per-thread
 // `peval.go` / `vm.go` / `compile.go` / `grad.go` pipeline directly.
 func asSingleKernelCorpus(c *ast.Corpus) *ast.Corpus {
-	cp := c.Clone()
-	cp.IsLay = false
-	for i := range cp.Kernels {
-		cp.Kernels[i].IsLay = false
-		cp.Kernels[i].Selector = strings.ReplaceAll(cp.Kernels[i].Selector, ".", "_")
-	}
-	return cp
+	return c.Clone()
 }
 
 func TestPartialEval64BitConstantFoldingAndZeroWDyn(t *testing.T) {
@@ -522,10 +516,10 @@ kernel def safeSincVjpTarget(n: F64, d: F64): F64 = {
 	}
 	cGuardSingle := asSingleKernelCorpus(cGuard)
 
-	// Run synthesized `guardedSinc.bwd` (`guardedSinc_bwd`) directly at the exact singularity `d = 0.0` (`cond = true`)!
-	bwdKD, ok := cGuardSingle.KernelMap()["guardedSinc_bwd"]
+	// Run synthesized `guardedSinc.bwd` directly at the exact singularity `d = 0.0` (`cond = true`)!
+	bwdKD, ok := cGuardSingle.KernelMap()["guardedSinc.bwd"]
 	if !ok {
-		t.Fatalf("missing synthesized guardedSinc_bwd kernel")
+		t.Fatalf("missing synthesized guardedSinc.bwd kernel")
 	}
 
 	tapeType := bwdKD.Params[0].Type
@@ -601,7 +595,7 @@ kernel def safeSincVjpTarget(n: F64, d: F64): F64 = {
 	wantDD := -math.Sin(0.7) / 4.0
 	vjpProbs := []LamProblem{
 		{
-			ID: "safeSincVjpTarget_vjp",
+			ID: "safeSincVjpTarget.vjp",
 			Tests: []LamTestCase{
 				{In: []any{1.2, 0.0, 1.0}, Out: map[string]any{"n": 0.0, "d": 0.0}},
 				{In: []any{0.7, 2.0, 1.0}, Out: map[string]any{"n": wantDN, "d": wantDD}},
@@ -687,16 +681,16 @@ kernel def huge64(x: F64): F64 =
 		t.Fatalf("Finding #2 huge64 AD declarations must never route F64 constant through F32:\n%s", hugeDecls)
 	}
 	cOutSingle := asSingleKernelCorpus(cOutRange)
-	vmTiny, err := NewVM(cOutSingle).EvalKernel(cOutSingle.KernelMap()["tiny_vjp"], []Value{FloatVal(2.0), FloatVal(1.0)})
+	vmTiny, err := NewVM(cOutSingle).EvalKernel(cOutSingle.KernelMap()["tiny.vjp"], []Value{FloatVal(2.0), FloatVal(1.0)})
 	if err != nil || math.Abs(vmTiny.Fields[0].AsF64()-1.0e-40) > 1e-46 {
 		t.Fatalf("Finding #2 tiny.vjp got %v (err=%v), want 1e-40", vmTiny, err)
 	}
-	vmHuge, err := NewVM(cOutSingle).EvalKernel(cOutSingle.KernelMap()["huge64_vjp"], []Value{Float64Val(2.0), Float64Val(1.0)})
+	vmHuge, err := NewVM(cOutSingle).EvalKernel(cOutSingle.KernelMap()["huge64.vjp"], []Value{Float64Val(2.0), Float64Val(1.0)})
 	if err != nil || math.IsInf(vmHuge.Fields[0].AsF64(), 0) || math.Abs(vmHuge.Fields[0].AsF64()-1.0e60)/1.0e60 > 1e-14 {
 		t.Fatalf("Finding #2 huge64.vjp got %v (err=%v), want 1e60", vmHuge, err)
 	}
 	if HasCCompiler() {
-		hugeVJP := cOutSingle.KernelMap()["huge64_vjp"]
+		hugeVJP := cOutSingle.KernelMap()["huge64.vjp"]
 		ac := 0
 		hugeGradSh, rErr := ResolveTypeExpr(cOutSingle, hugeVJP.ReturnType, nil, &ac, false)
 		if rErr != nil {
@@ -736,7 +730,7 @@ kernel def lut3(x: F32, q: I32): F32 = lut3Helper(x, q)
 	}
 	wantDLutX := math.Cos(10.0*0.001) + math.Sin(11.0*0.125)
 	probsLut := []LamProblem{{
-		ID: "lut3_vjp",
+		ID: "lut3.vjp",
 		Tests: []LamTestCase{{
 			In:  []any{3.0, map[string]any{"int": 10.0}, 1.0},
 			Out: map[string]any{"x": wantDLutX},
@@ -810,14 +804,14 @@ kernel def foldArrIdx(x: F32, q: I32): F32 = foldArrIdxHelper(x, q)
 	// row = tbl[2] = [3.0, 3.5, 4.0], at q=1 -> 3.5; foldArr[2] = 2*0.25 + 3 = 3.5
 	probsNG := []LamProblem{
 		{
-			ID: "matRowIdx_vjp",
+			ID: "matRowIdx.vjp",
 			Tests: []LamTestCase{{
 				In:  []any{2.0, map[string]any{"int": 1.0}, 1.0},
 				Out: map[string]any{"x": 3.5},
 			}},
 		},
 		{
-			ID: "foldArrIdx_vjp",
+			ID: "foldArrIdx.vjp",
 			Tests: []LamTestCase{{
 				In:  []any{2.0, map[string]any{"int": 2.0}, 1.0},
 				Out: map[string]any{"x": 3.5},
@@ -1109,7 +1103,7 @@ kernel def sumIfPos(xs: Arr[F32, 4], f: F32): F32 = {
 		t.Fatalf("ParseScalaLay(cLG): %v", err)
 	}
 	cLGSingle := asSingleKernelCorpus(cLG)
-	vjp4096 := cLGSingle.KernelMap()["sumIfPos4096_vjp"]
+	vjp4096 := cLGSingle.KernelMap()["sumIfPos4096.vjp"]
 	arr4096 := ArrayShape(4096, ScalarShape(KindFloat))
 	gradSh4096, err := ConstructNominalShape(cLGSingle.ShapeMap(), cLGSingle.ShapeMap()["sumIfPos4096__Grad"], []Shape{
 		arr4096,
@@ -1134,7 +1128,7 @@ kernel def sumIfPos(xs: Arr[F32, 4], f: F32): F32 = {
 			},
 		},
 		{
-			ID: "sumIfPos_vjp",
+			ID: "sumIfPos.vjp",
 			Tests: []LamTestCase{
 				{
 					In:  []any{[]any{1.0, 2.0, 3.0, 4.0}, 1.0, 1.0},
@@ -1487,7 +1481,7 @@ kernel def h6(x: F32, q: I32): F32 = h6Helper(x, q)
 		t.Fatalf("LoadScalaLayFile(h6): %v", err)
 	}
 	cH6Single := asSingleKernelCorpus(cH6)
-	kdH6Vjp := cH6Single.KernelMap()["h6_vjp"]
+	kdH6Vjp := cH6Single.KernelMap()["h6.vjp"]
 	_, vmH6Err := NewVM(cH6Single).EvalKernel(kdH6Vjp, []Value{FloatVal64(7.0), IntVal(1), FloatVal64(1.0)})
 	if fm, ok := ExtractRuntimeFault(vmH6Err); !ok || fm != FaultOOB {
 		t.Fatalf("h6.vjp expected VM FAULT_OOB (preserved from condition, not generic FAULT_DIV_ZERO), got %v", vmH6Err)

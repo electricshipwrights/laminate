@@ -111,13 +111,16 @@ func cmdPrimitives() {
 
 func cmdCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lam", "path to .lam corpus")
+	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay corpus")
 	probsPath := fs.String("problems", "problems.json", "path to problems .json")
 	requireAll := fs.Bool("all", false, "require all problems solved")
 	backend := fs.String("backend", "vm", "execution backend: vm (64-bit), c (64-bit oracle), c-emu (CPU f32/df64), metal (Apple Metal GPU), both (VM + C), or all (VM + C + c-emu + Metal)")
 	checkGrad := fs.Bool("grad", false, "run exhaustive full-coordinate step-scanned central-FD gradient verification (G4 <=1e-5 median, <=1e-4 max vs 64-bit C99) and VJP backend parity (G2/G5/G6)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) %v (flags must precede values)", fs.Args())
 	}
 	c, err := loadCorpus(*corpusPath)
 	if err != nil {
@@ -198,10 +201,13 @@ func cmdCheck(args []string) error {
 
 func cmdStats(args []string) error {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lam", "path to .lam corpus")
+	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay corpus")
 	probsPath := fs.String("problems", "", "optional problems.json to evaluate dynamic op cost (W_dyn)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) %v (flags must precede values)", fs.Args())
 	}
 	c, err := loadCorpus(*corpusPath)
 	if err != nil {
@@ -317,15 +323,15 @@ func cmdStats(args []string) error {
 
 func cmdCompile(args []string) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay or .lam corpus")
+	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay corpus")
 	entry := fs.String("entry", "", "kernel name (e.g. \"rotatePoints\" or \"rotatePoints.vjp\")")
-	dimsSpec := fs.String("dims", "", "symbolic dimension specialization, e.g. \"N=1024\" or \"1024\" (no problems.json needed)")
-	probsPath := fs.String("problems", "", "optional problems.json to dump test fixture input.bin")
-	testIdx := fs.Int("test", 1, "1-based test index when -problems is provided")
-	resizeN := fs.Int("resize-arrays", 0, "optional new primary grid length N when -problems is provided")
-	outDir := fs.String("out", "/tmp/lam_build", "output directory for kernel.c, kernel.metal, bench_c, bench_metal")
+	dimsSpec := fs.String("dims", "", "optional symbolic dimension hint for synthetic benchmark input.bin, e.g. \"N=1024\" or \"1024\"")
+	outDir := fs.String("out", "/tmp/lam_build", "output directory for kernel.h, kernel.c, kernel.metal, bench_c, bench_metal")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) %v (flags must precede values)", fs.Args())
 	}
 	if *entry == "" {
 		return fmt.Errorf("-entry <kernel_selector> is required")
@@ -340,113 +346,76 @@ func cmdCompile(args []string) error {
 		return fmt.Errorf("kernel %q not found in %s", sel, *corpusPath)
 	}
 
-	if c.IsLay {
-		ck, mk, err := lam.BuildLayBenchmarkBinaries(c, kd, *dimsSpec, *outDir)
-		if err != nil {
-			return err
-		}
-		dimsLabel := "(host-only)"
-		if len(mk.DimParams) > 0 {
-			dimsLabel = strings.Join(mk.DimParams, ", ")
-		}
-		fmt.Printf("Compiled runtime-[N] .lay kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)
-		fmt.Printf("  Runtime Dims: [%s]  |  GPU Dispatches: %d  |  Inputs: %d  |  Outputs: %d\n",
-			dimsLabel, len(mk.StageNames), len(mk.Inputs), len(mk.Outputs))
-		fmt.Printf("  C99 header:   %s/kernel.h\n", *outDir)
-		fmt.Printf("  C99 source:   %s/kernel.c (%d lines) -> %s/bench_c\n",
-			*outDir, strings.Count(ck.Source, "\n"), *outDir)
-		fmt.Printf("  Metal source: %s/kernel.metal (%d lines) -> %s/bench_metal\n",
-			*outDir, strings.Count(mk.Source, "\n"), *outDir)
-		return nil
+	ck, mk, err := lam.BuildLayBenchmarkBinaries(c, kd, *dimsSpec, *outDir)
+	if err != nil {
+		return err
 	}
-
-	var ck, mk *lam.CompiledKernel
-	synthInput := false
-	if *probsPath != "" && *dimsSpec == "" {
-		probs, err := lam.LoadLamProblems(*probsPath)
-		if err != nil {
-			return err
-		}
-		var prob *lam.LamProblem
-		for i := range probs {
-			if probs[i].ID == sel {
-				prob = &probs[i]
-				break
-			}
-		}
-		if prob == nil || *testIdx < 1 || *testIdx > len(prob.Tests) {
-			return fmt.Errorf("problem %q or test #%d not found in %s", sel, *testIdx, *probsPath)
-		}
-		tc := prob.Tests[*testIdx-1]
-		if *resizeN > 0 {
-			inShapes, outShape, rErr := lam.ResizeKernelFromJSON(c, kd, tc.In, *resizeN)
-			if rErr != nil {
-				return rErr
-			}
-			synthInput = true
-			ck, mk, err = lam.BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, *outDir)
-		} else {
-			inVals, _, _, outShape, sErr := lam.SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
-			if sErr != nil {
-				return sErr
-			}
-			ck, mk, err = lam.BuildBenchmarkBinaries(c, kd, inVals, outShape, *outDir)
-		}
-		if err != nil {
-			return err
-		}
-	} else {
-		inShapes, outShape, err := lam.SpecializeKernelDims(c, kd, *dimsSpec)
-		if err != nil {
-			return err
-		}
-		synthInput = true
-		ck, mk, err = lam.BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, *outDir)
-		if err != nil {
-			return err
-		}
+	dimsLabel := "(host-only)"
+	if len(mk.DimParams) > 0 {
+		dimsLabel = strings.Join(mk.DimParams, ", ")
 	}
-	if synthInput && lam.ShapesHaveNonFloatLeaves(ck.InShapes) {
-		fmt.Fprintf(os.Stderr, "warning: kernel %s has i32/bool inputs; synthetic input.bin fills {i32. i32. i32} triples with factors of N, other i32 slots with 1 (or 0 for length-1 arrays), and bool slots with true.\n"+
-			"         If those inputs must satisfy a custom relation (e.g. non-cubic lattice dims, indices, or counts), the benchmark\n"+
-			"         may trap or time the wrong path: build from a fixture instead with -problems <file> (and no -dims).\n", sel)
-	}
-
-	fmt.Printf("Compiled kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)
-	fmt.Printf("  Grid Threads: %d  |  InFloats: %d  |  OutFloats: %d  |  OutType: %s\n",
-		mk.GridThreads, mk.InFloats, mk.OutFloats, mk.OutShape.String())
+	fmt.Printf("Compiled runtime-[N] .lay kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)
+	fmt.Printf("  Runtime Dims: [%s]  |  GPU Dispatches: %d  |  Inputs: %d  |  Outputs: %d\n",
+		dimsLabel, len(mk.StageNames), len(mk.Inputs), len(mk.Outputs))
+	fmt.Printf("  C99 header:   %s/kernel.h\n", *outDir)
 	fmt.Printf("  C99 source:   %s/kernel.c (%d lines) -> %s/bench_c\n",
 		*outDir, strings.Count(ck.Source, "\n"), *outDir)
 	fmt.Printf("  Metal source: %s/kernel.metal (%d lines) -> %s/bench_metal\n",
 		*outDir, strings.Count(mk.Source, "\n"), *outDir)
-	if len(mk.InShapes) >= 1 && mk.OutShape.Equal(mk.InShapes[0]) {
-		fmt.Printf("  Ping-pong:    %s/sim_c & %s/sim_metal (GPU-resident multi-step MLUPS runner)\n", *outDir, *outDir)
-	}
 	return nil
+}
+
+func reorderGradFlags(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && (a == "-corpus" || a == "--corpus" || a == "-out" || a == "--out" || a == "-word" || a == "--word") && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func cmdGrad(args []string) error {
 	fs := flag.NewFlagSet("grad", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "", "path to .lay corpus (may also be passed as positional argument: lam grad path/to/foo.lay)")
+	corpusPath := fs.String("corpus", "", "path to .lay corpus (may also be passed as positional argument)")
 	outPath := fs.String("out", "", "optional output file path for @synthesized .lay inspection dump")
 	target := fs.String("word", "", "optional @grad function/kernel filter")
 	writeInPlace := fs.Bool("write", false, "retired sidecar flag (adjoints are synthesized in memory from @grad)")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage of grad:\n  lam grad path/to/foo.lay [-out dump.lay] [-word <fn>]\n\nFlags:\n")
+		fmt.Fprintf(fs.Output(), "Usage of grad:\n  lam grad [-word <fn>] [-out dump.lay] path/to/foo.lay\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderGradFlags(args)); err != nil {
 		return err
 	}
 	if *writeInPlace {
 		return fmt.Errorf("-write is retired for Scala .lay packages: @grad synthesizes adjoints in memory with zero sidecar files (use -out <path> to save an @synthesized inspection dump)")
 	}
 	cPath := strings.TrimSpace(*corpusPath)
-	if cPath == "" && fs.NArg() > 0 {
-		cPath = fs.Arg(0)
+	if cPath != "" && fs.NArg() > 0 {
+		return fmt.Errorf("unexpected extra argument(s) %v alongside -corpus %q", fs.Args(), cPath)
 	}
 	if cPath == "" {
-		return fmt.Errorf("usage: lam grad path/to/foo.lay [-out dump.lay] [-word <fn>]")
+		if fs.NArg() > 1 {
+			return fmt.Errorf("unexpected extra positional argument(s) %v (usage: lam grad [-word <fn>] [-out dump.lay] path/to/foo.lay)", fs.Args()[1:])
+		}
+		if fs.NArg() == 1 {
+			cPath = fs.Arg(0)
+		}
+	}
+	if cPath == "" {
+		return fmt.Errorf("usage: lam grad [-word <fn>] [-out dump.lay] path/to/foo.lay")
 	}
 
 	lam.InitLamPrimitives()

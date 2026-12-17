@@ -877,7 +877,7 @@ func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		val, stats, err := EvalLayKernelWithStats(plan, args)
+		val, stats, err := evalLayKernelWithStatsAndDimsOnVM(vm, plan, nil, args)
 		vm.OpHalfUnits += int64(math.Round(stats.RawOps * 2.0))
 		return val, err
 	}

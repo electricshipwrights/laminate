@@ -71,10 +71,24 @@ func TestScalaGrammarAndTypeRejections(t *testing.T) {
 		{"non_assoc_cmp", `package p; kernel def f(x: F32): Bool = 0.0 < x < 1.0`, "chained"},
 		{"dead_nonfinal_expr", `package p; kernel def f(x: F32): F32 = { x + 1.0; x }`, "'val'"},
 		{"trailing_val", `package p; kernel def f(x: F32): F32 = { val y = x }`, "final"},
-		{"unbound_ident", `package p; kernel def f(x: F32): F32 = y + x`, "y"},
+		{"unbound_ident", `package p; kernel def f(x: F32): F32 = y + x`, "unbound"},
 		{"direct_cycle", `package p; def a(x: F32): F32 = a(x); kernel def k(x: F32): F32 = a(x)`, "cycl"},
 		{"mutual_cycle", `package p; def a(x: F32): F32 = b(x); def b(x: F32): F32 = a(x); kernel def k(x: F32): F32 = a(x)`, "cycl"},
 		{"unknown_method", `package p; kernel def f(x: F32): F32 = x.bogusSelector`, "bogusSelector"},
+		{"leading_dot_float", `package p; kernel def f(): F32 = .5`, `"."`},
+		{"unbound_return_dim", `package p; kernel def f(x: F32): Buf[F32, N] = (0 until 4).map { _ => x }.toBuf`, "N"},
+		{"product_dim_buf", `package p; kernel def f[N](xs: Buf[F32, N*N]): F32 = 0.0f`, "']'"},
+		{"arr_product_dim_slot", `package p; case class Bad[N](a: Arr[F32, N*N]); kernel def f(): F32 = 0.0f`, "']'"},
+		{"int_param_type_in_lay", `package p; kernel def f(n: Int): I32 = n`, "Int"},
+		{"float_param_type_in_lay", `package p; kernel def f(x: Float): F32 = x`, "Float"},
+		{"this_inside_kernel", `package p; kernel def f(x: F32): F32 = this`, "this"},
+		{"package_name_as_value", `package p; kernel def f(x: F32): F32 = p`, "unbound"},
+		{"reserved_grad_shape", `package p; case class Foo__Grad(x: F32); kernel def f(x: F32): F32 = x`, "'__'"},
+		{"self_read_in_initializer", `package p; kernel def f(x: F32): F32 = { val y = y + 1.0f; y }`, "unbound"},
+		{"outer_mutation_in_lambda", `package p; kernel def f(x: F32): F32 = { val y = x; Arr(1.0f).map { e => y = e }(0) }`, "mutable assignment"},
+		{"reserved_cast_slot_name", `package p; case class B(toF64: F32); kernel def f(): F32 = 0.0f`, "reserved"},
+		{"reserved_solves_slot_name", `package p; case class B(solves: F32); kernel def f(): F32 = 0.0f`, "reserved"},
+		{"ctor_def_overlap", `package p; case class Complex(re: F32, im: F32); def Complex(re: F32, im: F32): F32 = re; kernel def f(): F32 = 0.0f`, "lowercamelcase"},
 	}
 
 	for _, tc := range layCases {
@@ -84,6 +98,60 @@ func TestScalaGrammarAndTypeRejections(t *testing.T) {
 				t.Fatalf("ParseScalaLay(%s): got err=%v, want substring %q", tc.name, err, tc.wantSub)
 			}
 		})
+	}
+
+	// Companion `.lam` + `.lay` field-mismatch rejection:
+	if _, err := ParseScalaLayWithCompanion(
+		`package p; case class Pair(a, b)`,
+		`package p; case class Pair(a: F32, c: F32); kernel def k(p: Pair): F32 = p.a`,
+	); err == nil || !strings.Contains(err.Error(), "Pair") {
+		t.Fatalf("expected companion field-name mismatch rejection, got %v", err)
+	}
+
+	// Multi-file import cycle (both wildcard and module-qualified) + duplicate case class across packages + bundled `stdlib` resolution outside repo:
+	tmpDir := t.TempDir()
+	aPath := filepath.Join(tmpDir, "a.lam")
+	bPath := filepath.Join(tmpDir, "b.lam")
+	if err := os.WriteFile(aPath, []byte("package a\nimport b as B\ndef fa(x) = B.fb(x)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte("package b\nimport a as A\ndef fb(x) = A.fa(x)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadScalaLamFile(aPath); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycl") {
+		t.Fatalf("expected multi-file qualified import cycle rejection, got %v", err)
+	}
+
+	dupDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dupDir, "laminate.toml"), []byte("[workspace]\nname = \"dup\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dupDir, "p1.lam"), []byte("package p1\ncase class Shared(x)\ndef f1(s) = s.x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dupDir, "p2.lam"), []byte("package p2\ncase class Shared(y)\ndef f2(s) = s.y\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	appDup := filepath.Join(dupDir, "app.lay")
+	if err := os.WriteFile(appDup, []byte("package app\nimport p1 as P1\nimport p2 as P2\nkernel def k(x: F32): F32 = x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCorpusFile(appDup); err == nil || !strings.Contains(err.Error(), "duplicate case class") {
+		t.Fatalf("expected duplicate case class across packages rejection, got %v", err)
+	}
+
+	extDir := t.TempDir()
+	extLay := filepath.Join(extDir, "standalone.lay")
+	if err := os.WriteFile(extLay, []byte(`
+package standalone
+import stdlib.math.*
+import stdlib.complex.*
+kernel def unitCis(theta: F32): Complex[F32] = theta.cis
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCorpusFile(extLay); err != nil {
+		t.Fatalf("expected bundled stdlib to resolve outside repo without -stdlib flag, got: %v", err)
 	}
 
 	// Built-in primitive redefinition rejected in `.lam`:

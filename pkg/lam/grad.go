@@ -5926,7 +5926,7 @@ func DifferentiateTarget(c *ast.Corpus, target string, opts GradOptions) (*GradD
 		return nil, fmt.Errorf("higher-order combinator %q takes a block parameter and cannot be differentiated standalone (differentiate its first-order callers instead)", md.Key())
 	}
 	if md.IsLay {
-		return differentiateLayMethodDecl(c, md, opts)
+		return nil, fmt.Errorf(".lay function %q must use '@grad def' in Scala .lay rather than DifferentiateTarget", md.Key())
 	}
 	return differentiateMethodDecl(c, md, opts)
 }

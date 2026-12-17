@@ -48,21 +48,7 @@ func evalVMKernelFloats(t *testing.T, c *ast.Corpus, kd ast.KernelDecl, inVals [
 }
 
 func asSingleKernelScalaCorpus(c *ast.Corpus) *ast.Corpus {
-	cp := c.Clone()
-	cp.IsLay = false
-	for i := range cp.Shapes {
-		cp.Shapes[i].IsLay = false
-	}
-	for i := range cp.Consts {
-		cp.Consts[i].IsLay = false
-	}
-	for i := range cp.Methods {
-		cp.Methods[i].IsLay = false
-	}
-	for i := range cp.Kernels {
-		cp.Kernels[i].IsLay = false
-	}
-	return cp
+	return c.Clone()
 }
 
 func copyStdlibToDir(t *testing.T, dstStdlibDir string) {
@@ -313,8 +299,20 @@ kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/lam failed: %v\n%s", err, string(out))
 	}
-	if out, err := exec.Command(binPath, "primitives").CombinedOutput(); err != nil || !strings.Contains(string(out), "Primitives") {
-		t.Fatalf("lam primitives failed: %v\n%s", err, string(out))
+	primOutBytes, err := exec.Command(binPath, "primitives").CombinedOutput()
+	primOut := string(primOutBytes)
+	if err != nil || !strings.Contains(primOut, "(34 total)") || !strings.Contains(primOut, "(15 total)") {
+		t.Fatalf("lam primitives failed or missing literal primitive counts (34 total) / (15 total): %v\n%s", err, primOut)
+	}
+	for _, mustName := range []string{
+		"unary_-", "sin", "cos", "exp", "sqrt", "toF32", "toF64",
+		"&&", "||", "select", "if", "Arr", "until", "apply", "size", "rotate", "slice",
+		"map", "zip", "foldLeft", "scan", "solves",
+		"rows", "cols", "view", "shift3d", "toBuf", "unzipToBuf", "tabulate2d", "fold", "sum", "reduce2d",
+	} {
+		if !strings.Contains(primOut, mustName) {
+			t.Fatalf("lam primitives missing expected primitive %q:\n%s", mustName, primOut)
+		}
 	}
 
 	if err := os.WriteFile(filepath.Join(tmpDir, "laminate.toml"), []byte("[workspace]\nname = \"cli_test\"\n"), 0644); err != nil {
@@ -704,6 +702,25 @@ def outerSum(xs, ys) =
 	}); err != nil {
 		t.Fatalf("Comment #2 DifferentiateBody failed on nested user combinator: %v", err)
 	}
+	cCombLay, err := ast.ParseScalaLayWithCompanion(`
+package comb
+extension (arr: Arr) {
+  def sumBy(blk) = arr.map(blk).foldLeft(0.0) { (a, b) => a + b }
+}
+def outerSum(xs, ys) = xs.sumBy { x => ys.sumBy { y => x * y } }
+`, `
+package comb
+kernel def kOuterSum(xs: Arr[F32, 2], ys: Arr[F32, 3]): F32 = outerSum(xs, ys)
+`)
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion(cCombLay): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cCombLay, []LamProblem{{
+		ID:    "kOuterSum",
+		Tests: []LamTestCase{{In: []any{[]any{1.0, 2.0}, []any{3.0, 4.0, 5.0}}, Out: 36.0}},
+	}}, true, activeGradBackend()); err != nil {
+		t.Fatalf("Comment #2 all-backend kOuterSum failed: %v", err)
+	}
 
 	// 3. PR #2 Comment #3: Nested 2D arrays `Buf[Arr[F32, 3], N]` preserve outer (2) then inner (3) dimension order.
 	c2D, err := ast.ParseScalaLay(`
@@ -822,6 +839,24 @@ def badBranch(b) = if (b) true else 1.0
 		if err != nil || cOutGuard.AsF64() != 0.0 {
 			t.Fatalf("Comment #6 C safeGuardedBranch(0.0) failed: val=%v err=%v", cOutGuard, err)
 		}
+	}
+	cMixLay, err := ast.ParseScalaLayWithCompanion(`
+package mixbr
+def mixedBranch(xs) = xs.map { x => if (x > 0.0) 1 else x * 2.5 }
+def safeGuardedBranch(x) = if (x == 0.0) 0 else 1.0 / x
+`, `
+package mixbr
+kernel def kMixedBranch(xs: Arr[F32, 2]): Arr[F32, 2] = mixedBranch(xs)
+kernel def kSafeGuarded(x: F32): F32 = safeGuardedBranch(x)
+`)
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion(cMixLay): %v", err)
+	}
+	if _, err := VerifyLamCorpus(cMixLay, []LamProblem{
+		{ID: "kMixedBranch", Tests: []LamTestCase{{In: []any{[]any{1.0, -2.0}}, Out: []any{1.0, -5.0}}}},
+		{ID: "kSafeGuarded", Tests: []LamTestCase{{In: []any{0.0}, Out: 0.0}, {In: []any{2.0}, Out: 0.5}}},
+	}, true, activeGradBackend()); err != nil {
+		t.Fatalf("Comment #6 all-backend kMixedBranch/kSafeGuarded failed: %v", err)
 	}
 	if _, err := NewVM(cMixLam).EvalMethod(mmMix["mixbr.badBranch"], []Value{BoolVal(true)}); err == nil {
 		t.Fatalf("Comment #6 expected VM to reject mismatched Bool vs Float arms even when true arm is taken")

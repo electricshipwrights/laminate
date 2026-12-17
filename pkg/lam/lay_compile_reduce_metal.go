@@ -367,6 +367,10 @@ func emitLayInjectHelperC(
 		}
 		params = append(params, fmt.Sprintf("uint32_t %s_flt", hv))
 		callArgs = append(callArgs, hv+"_flt")
+		if isCompositeHostFaultShape(shC) {
+			params = append(params, fmt.Sprintf("%s %s_eflt", reg.faultType(shC), hv))
+			callArgs = append(callArgs, hv+"_eflt")
+		}
 	}
 	addHV(st.InitHostVar)
 	for _, hv := range hostVars {
@@ -392,8 +396,7 @@ func emitLayInjectHelperC(
 	}
 	env := &symEnv{vars: map[string]SymVal{fp.ElemParam: elSym}}
 	for i, hc := range st.HostCaps {
-		hs := readTypedLValToSym(comp, hc, st.HostCapShapes[i])
-		env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, hc+"_flt")
+		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hc, hc+"_flt", hc+"_eflt", st.HostCapShapes[i])
 	}
 	for _, bc := range st.BufCaps {
 		bLen := layDimCExpr(bc.Dim, hostExpr)
@@ -753,6 +756,10 @@ func emitLayReduce2DHelperC(
 		}
 		params = append(params, fmt.Sprintf("uint32_t %s_flt", hv))
 		callArgs = append(callArgs, hv+"_flt")
+		if isCompositeHostFaultShape(shC) {
+			params = append(params, fmt.Sprintf("%s %s_eflt", reg.faultType(shC), hv))
+			callArgs = append(callArgs, hv+"_eflt")
+		}
 	}
 	addHV(st.InitHostVar)
 	for _, hv := range hostVars {
@@ -782,8 +789,7 @@ func emitLayReduce2DHelperC(
 		st.BlockPars[1]: pSym,
 	}}
 	for i, hc := range st.HostCaps {
-		hs := readTypedLValToSym(comp, hc, st.HostCapShapes[i])
-		env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, hc+"_flt")
+		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hc, hc+"_flt", hc+"_eflt", st.HostCapShapes[i])
 	}
 	for _, bc := range st.BufCaps {
 		bLen := layDimCExpr(bc.Dim, hostExpr)
@@ -1015,6 +1021,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 			if sz, _ := LayElemLayout(shC, t); sz > 0 {
 				r.cType(shC)
 			}
+			if isCompositeHostFaultShape(shC) {
+				r.faultType(shC)
+			}
 		}
 	}
 	registerAllTypes(mslReg, TargetMetal)
@@ -1139,7 +1148,7 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				comp.knownConsts = peRes.KnownConsts
 				env := &symEnv{vars: make(map[string]SymVal)}
 				for i, hv := range st.HostInVars {
-					env.vars[hv] = comp.attachFaultToSym(readTypedLValToSym(comp, hv, peShapes[i]), hv+"_flt")
+					env.vars[hv] = readHostVarSym(comp, hv, hv+"_flt", hv+"_eflt", peShapes[i])
 				}
 				for _, bc := range st.HostBufCaps {
 					bLen := layDimCExpr(bc.Dim, hostExpr)
@@ -1163,20 +1172,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				if err != nil {
 					return err
 				}
-				var faults []string
-				outSz, _ := LayElemLayout(outConcrete, TargetCEmu)
-				if outSz > 0 {
-					if err := writeSymToTypedLVal(comp, st.OutHostVar, resSym, outConcrete, &faults); err != nil {
-						return err
-					}
-				} else if resSym.FaultExpr != "" {
-					faults = append(faults, resSym.FaultExpr)
+				if err := writeHostVarSym(comp, st.OutHostVar, st.OutHostVar+"_flt", st.OutHostVar+"_eflt", resSym, outConcrete); err != nil {
+					return err
 				}
-				fe := comp.orFaultExprs(faults...)
-				if fe == "" {
-					fe = "0u"
-				}
-				comp.emit("%s_flt = %s;", st.OutHostVar, fe)
 				if comp.usesDF64 || comp.hasHoistedDF64 {
 					hostUsesDF64 = true
 				}
@@ -1269,6 +1267,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				for _, ln := range hostDisp {
 					emitHost(indent, "%s", ln)
 				}
+				if isCompositeHostFaultShape(st.AccShape) {
+					emitHost(indent, "memset(&%s_eflt, 0, sizeof(%s_eflt)); %s_eflt.top = %s_flt;", st.OutHostVar, st.OutHostVar, st.OutHostVar, st.OutHostVar)
+				}
 
 			case LayStmtReduce2D:
 				ensureMTLBufAllocated(indent, st.OutBufID, st.AccShape, st.OuterView.Dim)
@@ -1312,6 +1313,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 							emitHost(indent+1, "%s = %s;", bs.OutID, bs.ThenID)
 						}
 						emitHost(indent+1, "%s_flt = %s_flt | %s_flt;", bs.OutID, bs.ThenID, st.CondHostVar)
+						if isCompositeHostFaultShape(bs.HostShape) {
+							emitHost(indent+1, "%s_eflt = %s_eflt; %s_eflt.top |= %s_flt;", bs.OutID, bs.ThenID, bs.OutID, st.CondHostVar)
+						}
 					}
 				}
 				emitHost(indent, "} else {")
@@ -1333,6 +1337,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 							emitHost(indent+1, "%s = %s;", bs.OutID, bs.ElseID)
 						}
 						emitHost(indent+1, "%s_flt = %s_flt | %s_flt;", bs.OutID, bs.ElseID, st.CondHostVar)
+						if isCompositeHostFaultShape(bs.HostShape) {
+							emitHost(indent+1, "%s_eflt = %s_eflt; %s_eflt.top |= %s_flt;", bs.OutID, bs.ElseID, bs.OutID, st.CondHostVar)
+						}
 					}
 				}
 				emitHost(indent, "}")
@@ -1387,6 +1394,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	for _, td := range mslReg.decls {
 		msl.WriteString(td + "\n\n")
 	}
+	for _, fd := range mslReg.faultDecls {
+		msl.WriteString(fd + "\n\n")
+	}
 	for _, cd := range mslConstDecls {
 		msl.WriteString(cd + "\n")
 	}
@@ -1425,6 +1435,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	drv.WriteString("\n")
 	for _, td := range hostReg.decls {
 		drv.WriteString(td + "\n\n")
+	}
+	for _, fd := range hostReg.faultDecls {
+		drv.WriteString(fd + "\n\n")
 	}
 	for _, cd := range hostConstDecls {
 		drv.WriteString(cd + "\n")
@@ -1500,6 +1513,9 @@ static inline void lam_bind_args(id<MTLComputeCommandEncoder> enc, id<MTLDevice>
 			}
 		}
 		fmt.Fprintf(&drv, "    uint32_t %s_flt = 0u;\n", hv)
+		if isCompositeHostFaultShape(shC) {
+			fmt.Fprintf(&drv, "    %s %s_eflt;\n    memset(&%s_eflt, 0, sizeof(%s_eflt));\n", hostReg.faultType(shC), hv, hv, hv)
+		}
 	}
 	for _, dp := range plan.DimParams {
 		if hv, ok := plan.DimHostVars[dp]; ok {
@@ -1598,6 +1614,11 @@ func buildMetal1DStage(
 		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
 		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
 		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
+		if isCompositeHostFaultShape(shC) {
+			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
+			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
+			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
+		}
 	}
 
 	mslHostExpr := func(hv string) string { return "_args." + hv }
@@ -1635,8 +1656,7 @@ func buildMetal1DStage(
 			env.vars[bp] = vs
 		}
 		for i, hc := range st.HostCaps {
-			hs := readTypedLValToSym(comp, "_args."+hc, st.HostCapShapes[i])
-			env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, "_args."+hc+"_flt")
+			env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
 		}
 		for _, bc := range st.BufCaps {
 			bLen := mslDimExpr(bc.Dim)
@@ -1778,6 +1798,11 @@ func buildMetalUnzip1DStage(
 		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
 		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
 		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
+		if isCompositeHostFaultShape(shC) {
+			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
+			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
+			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
+		}
 	}
 
 	mslHostExpr := func(hv string) string { return "_args." + hv }
@@ -1935,6 +1960,11 @@ func buildMetalInjectStage(
 		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
 		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
 		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
+		if isCompositeHostFaultShape(shC) {
+			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
+			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
+			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
+		}
 	}
 	addHV(st.InitHostVar)
 	for _, hv := range hostVars {
@@ -1969,8 +1999,7 @@ func buildMetalInjectStage(
 	}
 	env := &symEnv{vars: map[string]SymVal{fp.ElemParam: elSym}}
 	for i, hc := range st.HostCaps {
-		hs := readTypedLValToSym(comp, "_args."+hc, st.HostCapShapes[i])
-		env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, "_args."+hc+"_flt")
+		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
 	}
 	for _, bc := range st.BufCaps {
 		bLen := mslDimExpr(bc.Dim)
@@ -2378,6 +2407,11 @@ func buildMetalReduce2DStage(
 		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
 		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
 		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
+		if isCompositeHostFaultShape(shC) {
+			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
+			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
+			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
+		}
 	}
 	addHV(st.InitHostVar)
 	for _, hv := range hostVars {
@@ -2419,8 +2453,7 @@ func buildMetalReduce2DStage(
 		st.BlockPars[1]: pSym,
 	}}
 	for i, hc := range st.HostCaps {
-		hs := readTypedLValToSym(comp, "_args."+hc, st.HostCapShapes[i])
-		env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, "_args."+hc+"_flt")
+		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
 	}
 	for _, bc := range st.BufCaps {
 		bLen := mslDimExpr(bc.Dim)

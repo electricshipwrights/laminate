@@ -296,10 +296,8 @@ def panelFluxTerm(p, k) = {
 package hydroG4
 
 @grad
-kernel def panelWaveFlux[N](panels: Buf[Panel[Vec3[F64]], N], modeTag: I32): F64 = {
-  val k = select(modeTag > 0, 1.25d, 0.75d)
-  panels.view.map { p => panelFluxTerm(p, k) }.sum
-}
+kernel def panelWaveFlux[N](panels: Buf[Panel[Vec3[F64]], N], kWave: F64): F64 =
+  panels.view.map { p => panelFluxTerm(p, kWave) }.sum
 
 @grad
 kernel def guardedSinc(n: F32, d: F32): F32 =
@@ -344,10 +342,10 @@ kernel def unguardedDiv(n: F32, d: F32): F32 =
 	probs3072 := []LamProblem{
 		{
 			ID:         "panelWaveFlux",
-			GradActive: []bool{true, false}, // 3,072 panel vertex coordinates active, non-float modeTag inactive
+			GradActive: []bool{true, false}, // 3,072 panel vertex coordinates active, float kWave masked inactive
 			Tests: []LamTestCase{
 				{
-					In:  []any{panelsJSON, 1.0},
+					In:  []any{panelsJSON, 1.25},
 					Out: []any{}, // placeholder allowed when running VerifyLamCorpusGrad directly
 				},
 			},
@@ -476,14 +474,14 @@ kernel def sqrt64(x: F64): F64 = x.sqrt
 		const srcResMask = `
 package resMask
 @grad
-kernel def prod(x: F32, tag: I32): F32 =
-  x * x * select(tag > 0, 2.5f, 1.0f)
+kernel def prod(x: F32, scale: F32): F32 =
+  x * x * scale
 `
 		cWithResidentVJP := parseTestScalaLay(t, srcResMask)
 		probsMasked := []LamProblem{{
 			ID:         "prod",
 			GradActive: []bool{true, false},
-			Tests:      []LamTestCase{{In: []any{3.0, 1.0}, Out: 22.5}},
+			Tests:      []LamTestCase{{In: []any{3.0, 2.5}, Out: 22.5}},
 		}}
 		grRes, err := VerifyLamCorpusGrad(cWithResidentVJP, probsMasked, false, "c-emu")
 		if err != nil {
@@ -497,7 +495,7 @@ kernel def prod(x: F32, tag: I32): F32 =
 		// and malformed custom `grad` blocks (`Grad(x: I32)` or omitted active `x` in `Grad()`) fail loudly in Pass 0!
 		probsNoReason := []LamProblem{{
 			ID:    "prod",
-			Tests: []LamTestCase{{In: []any{3.0, 1.0}, Out: 22.5, GradSkip: true}},
+			Tests: []LamTestCase{{In: []any{3.0, 2.5}, Out: 22.5, GradSkip: true}},
 		}}
 		if _, err := VerifyLamCorpusGrad(cWithResidentVJP, probsNoReason, true, "c"); err == nil || !strings.Contains(err.Error(), "grad_skip_reason") {
 			t.Fatalf("Finding #3a expected per-test grad_skip without reason to fail, got %v", err)

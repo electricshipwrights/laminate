@@ -1129,10 +1129,29 @@ func FormatExpr(e Expr) string {
 			return recvStr + " " + e.Selector + " " + argStr
 		}
 		if len(e.Args) == 0 {
+			if e.SendKind == SendModuleMethod {
+				return e.TargetModule + "." + e.Selector + "()"
+			}
 			if recvTier > 2 {
 				recvStr = "(" + recvStr + ")"
 			}
 			return recvStr + " " + e.Selector
+		}
+		if len(e.Keywords) == 0 {
+			argParts := make([]string, len(e.Args))
+			for i, a := range e.Args {
+				argParts[i] = FormatExpr(a)
+			}
+			if e.SendKind == SendShapeCtor && e.TargetShape != "" {
+				return e.TargetShape + "(" + strings.Join(argParts, ", ") + ")"
+			}
+			if e.SendKind == SendModuleMethod && e.TargetModule != "" {
+				return e.TargetModule + "." + e.Selector + "(" + strings.Join(argParts, ", ") + ")"
+			}
+			if recvTier > 2 {
+				recvStr = "(" + recvStr + ")"
+			}
+			return recvStr + "." + e.Selector + "(" + strings.Join(argParts, ", ") + ")"
 		}
 		// Keyword send (tier 7)
 		if recvTier >= 7 {

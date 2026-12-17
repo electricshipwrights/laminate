@@ -675,27 +675,27 @@ def badLamStage(a, b) = a.reduce2d(b, 0.0) { (x, y) => x * y }
 	if _, err := ast.ParseScalaLay(`
 package p
 kernel def badAdd[N](a: Buf[F32, N], b: Buf[F32, N]): Buf[F32, N] = a + b
-`); err == nil {
-		t.Fatalf("expected .lay to reject direct buffer arithmetic 'a + b'")
+`); err == nil || !strings.Contains(err.Error(), "+") {
+		t.Fatalf("expected .lay to reject direct buffer arithmetic 'a + b', got %v", err)
 	}
 	if _, err := ast.ParseScalaLay(`
 package p
 kernel def badMux[N](c: Bool, a: Buf[F32, N], b: Buf[F32, N]): Buf[F32, N] = select(c, a, b)
-`); err == nil {
-		t.Fatalf("expected .lay to reject eager 'select' on runtime Buffers")
+`); err == nil || !strings.Contains(err.Error(), "select") {
+		t.Fatalf("expected .lay to reject eager 'select' on runtime Buffers, got %v", err)
 	}
 	if _, err := ast.ParseScalaLay(`
 package p
 kernel def badNested[M, N](mat: Buf[Buf[F32, N], M]): F32 = 0.0
-`); err == nil {
-		t.Fatalf("expected .lay to reject nested runtime buffer Buf[Buf[F32, N], M]")
+`); err == nil || !strings.Contains(err.Error(), "Buf") {
+		t.Fatalf("expected .lay to reject nested runtime buffer Buf[Buf[F32, N], M], got %v", err)
 	}
 	if _, err := ast.ParseScalaLay(`
 package p
 kernel def badInnerLoop[N, M](xs: Buf[F32, N], tbl: Buf[F32, M]): Buf[F32, N] = {
-  xs.map { x => tbl.map { t => t + x }.sum }
+  xs.map { x => tbl.map { t => t + x }.foldLeft(0.0f) { (a, b) => a + b } }
 }
-`); err == nil {
-		t.Fatalf("expected .lay to reject inner .map over captured runtime buffer inside per-thread closure")
+`); err == nil || (!strings.Contains(err.Error(), "captured") && !strings.Contains(err.Error(), "closure")) {
+		t.Fatalf("expected .lay to reject inner .map over captured runtime buffer inside per-thread closure, got %v", err)
 	}
 }
