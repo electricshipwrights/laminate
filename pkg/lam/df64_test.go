@@ -797,22 +797,22 @@ kernel def scale64[N](xs: Buf[F64, N], k: F64): Buf[F64, N] =
 		}
 	}
 
-	// 4. All-literal `.lam` `foldLeft` and `scan` results default to f32 consistently on VM and compilers,
-	//    while `if/else` with literal arms stays polymorphic `KindFloatLit` (like `select`).
-	for _, lamBodySrc := range []string{
-		"{ val a = (0 until 3).foldLeft(0.0) { (acc, _) => acc + 1.0 }; a * y }",
-		"{ val s = (0 until 3).scan(0.0) { (acc, _) => acc + 1.0 }; s(0) * y }",
+	// 4. All-literal `.lam` `foldLeft` and `scan` results stay polymorphic and take the precision of the `F64` peer
+	//    operand at the `.lay` call site (§2.2), on the VM and every compiled backend.
+	for _, tc := range []struct {
+		body string
+		want float64
+	}{
+		{"{ val a = (0 until 3).foldLeft(0.0) { (acc, _) => acc + 0.1 }; a * y }", (0.1 + 0.1 + 0.1) * 2.0},
+		{"{ val s = (0 until 3).scan(0.1) { (acc, _) => acc + 0.1 }; s(1) * y }", (0.1 + 0.1 + 0.1) * 2.0},
 	} {
-		lamMix := "package mixFold\ndef badHelper(y) = " + lamBodySrc + "\n"
-		layMix := "package mixFold\nkernel def bad(y: F64): F64 = badHelper(y)\n"
-		cMix := parseTestScalaCompanion(t, lamMix, layMix)
-		kdMix := cMix.KernelMap()["bad"]
-		_, vmErr := NewVM(cMix).EvalKernel(kdMix, []Value{Float64Val(2.0)})
-		_, compErr := CompileKernel(cMix, kdMix, []Shape{ScalarShape(KindFloat64)}, ScalarShape(KindFloat64), TargetCEmu)
-		if vmErr == nil || compErr == nil {
-			t.Fatalf("Finding #4 expected both VM (%v) and compiler (%v) to reject implicit f32 * f64 for %q", vmErr, compErr, lamBodySrc)
+		cMix := parseTestScalaCompanion(t, "package mixFold\ndef h(y) = "+tc.body+"\n", "package mixFold\nkernel def k(y: F64): F64 = h(y)\n")
+		probs := []LamProblem{{ID: "k", Tol: 1e-12, Tests: []LamTestCase{{In: []any{2.0}, Out: tc.want}}}}
+		if _, err := VerifyLamCorpus(cMix, probs, true, activeGradBackend()); err != nil {
+			t.Fatalf("Finding #4 %q: %v", tc.body, err)
 		}
 	}
+
 
 	// 5. Sub-f32 `F64` literal comparisons AND unsuffixed `(0.1 + 0.2) == 0.3` preserve 64-bit `df64` precision
 	//    identically across VM, C, c-emu, and Metal (never truncating unsuffixed `0.1`, `0.2`, `0.3` through float32).

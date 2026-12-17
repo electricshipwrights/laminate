@@ -1131,7 +1131,7 @@ func (vm *VM) evalExpr(e ast.Expr, env *vmEnv) (Value, error) {
 		return IntVal(int32(e.IntVal)), nil
 	case ast.ExprFloat:
 		fv := FloatLitVal(e.FloatVal)
-		if corpusDialect(vm.Corpus) == ast.DialectScala && e.FloatVal != 0 {
+		if corpusDialect(vm.Corpus) == ast.DialectScala && e.FloatVal != 0 && !e.FloatFolded {
 			absV := math.Abs(e.FloatVal)
 			if absV < 1e-28 || absV > 1e35 {
 				fv.HasOutOfDF64Lit = true

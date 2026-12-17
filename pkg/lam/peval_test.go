@@ -184,14 +184,6 @@ kernel def k(x: F32): F32 = x
 			wantBit:  FaultDivZero,
 		},
 		{
-			name:     "dynamic_select_keeps_known_fault_live",
-			src:      "package p\nkernel def bad(cond: Bool, x: F32): F32 = select(cond, x, (-9.0f).sqrt)",
-			gradSrc:  "package p\n@grad kernel def bad(cond: Bool, x: F32): F32 = select(cond, x, (-9.0f).sqrt)",
-			inShapes: []Shape{ScalarShape(KindBool), ScalarShape(KindFloat)},
-			inVals:   []Value{BoolVal(true), FloatVal(2.0)},
-			wantBit:  FaultDomain,
-		},
-		{
 			name:     "faulted_select_condition_propagates_taint",
 			src:      "package p\nkernel def bad(x: F32): F32 = select((1.0f / 0.0f) > 0.5f, x, 0.0f)",
 			gradSrc:  "package p\n@grad kernel def bad(x: F32): F32 = select((1.0f / 0.0f) > 0.5f, x, 0.0f)",
@@ -224,6 +216,22 @@ kernel def k(x: F32): F32 = x
 			wantBit:  FaultNonFinite,
 		},
 	}
+
+	// A constant fault in one arm of a `select` with a runtime condition is not a compile error: it is discarded when that
+	// arm is not chosen and raised at run time when it is (§6.2).
+	t.Run("dynamic_select_discards_unchosen_known_fault", func(t *testing.T) {
+		cDyn, err := ast.ParseScalaLay("package p\nkernel def pick(cond: Bool, x: F32): F32 = select(cond, x, (-9.0f).sqrt)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		probs := []LamProblem{{ID: "pick", Tests: []LamTestCase{
+			{In: []any{true, 2.0}, Out: 2.0},
+			{In: []any{false, 2.0}, Fault: "FAULT_DOMAIN"},
+		}}}
+		if _, err := VerifyLamCorpus(cDyn, probs, true, activeGradBackend()); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	for _, tc := range faultCases {
 		t.Run(tc.name, func(t *testing.T) {

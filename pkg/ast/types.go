@@ -694,6 +694,7 @@ type Expr struct {
 	IntVal      int64
 	FloatVal    float64
 	FloatSuffix byte // 0, 'f' (F32), or 'd' (F64) on Scala `.lay` float literals
+	FloatFolded bool // compiler-folded constant of known precision: exempt from the source literal range guard
 	BoolVal     bool
 	Sym         string // ExprSymbol or ExprIdent name
 	IsConst     bool   // true when ExprIdent resolves to a top-level ConstDecl
