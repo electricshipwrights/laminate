@@ -263,6 +263,7 @@ type MethodStat struct {
 	Body         string
 	Uses         int
 	DefCostUnits int
+	Decl         MethodDecl // the method itself, for callers that format it differently
 }
 
 func (m MethodStat) DefCost() float64 { return UnitsToScore(m.DefCostUnits) }
@@ -341,6 +342,7 @@ func ComputeMethodStats(c *Corpus) []MethodStat {
 			Body:         FormatBodyInline(md.Body),
 			Uses:         uses,
 			DefCostUnits: cU + pU + 40,
+			Decl:         md,
 		})
 	}
 	return stats
