@@ -58,6 +58,7 @@ type lamCallSpecRecord struct {
 
 type layBodyChecker struct {
 	chk              *scalaLayChecker
+	checkedRecv      map[*Expr]layTypedVal // receivers already checked once, see checkSendExpr
 	pkg              *scalaLayPkg
 	scope            *scalaLayFileScope
 	tEnv             layTypeParamEnv
@@ -645,6 +646,11 @@ func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, 
 }
 
 func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, inClosure bool) (layTypedVal, error) {
+	if v, ok := bc.checkedRecv[e]; ok {
+		// Checked already, and checking rewrites e in place: don't check it twice.
+		delete(bc.checkedRecv, e)
+		return v, nil
+	}
 	switch e.Kind {
 	case ExprInt:
 		iv := int(e.IntVal)
@@ -932,8 +938,68 @@ func (bc *layBodyChecker) checkSendExpr(e *Expr, env *layVarEnv, expected *LayTy
 		}
 	}
 
+	// A case class field may share its name with a zero-argument built-in
+	// (`p.size`, `r.cos`, `s.sum`). The field wins, as it does in `.lam` and in
+	// every backend. Only check the receiver here when some case class declares a
+	// field with that name, so ordinary built-in calls are checked once.
+	if e.Receiver != nil && len(e.Args) == 0 {
+		if name := scalaFieldLikePropertyName(op); name != "" && bc.chk.anyCaseClassHasField(name) {
+			// Same expected type as checkPrimSend gives this receiver.
+			var recvExpected *LayType
+			if op == OpSin || op == OpCos || op == OpExp || op == OpSqrt {
+				recvExpected = expected
+			}
+			recvVal, err := bc.checkExpr(e.Receiver, env, recvExpected, inClosure)
+			if err != nil {
+				return layTypedVal{}, err
+			}
+			if rt := recvVal.ty.Deref(); rt.Kind == LayStruct || rt.Kind == LayContainer {
+				for _, f := range rt.Fields {
+					if f.Name == name {
+						base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: name, File: e.File, Line: e.Line, Col: e.Col}
+						return bc.checkMemberMethodOrFieldWithRecv(e, base, recvVal, nil, env, expected, inClosure)
+					}
+				}
+			}
+			// Not a field: hand the checked receiver to the built-in.
+			if bc.checkedRecv == nil {
+				bc.checkedRecv = map[*Expr]layTypedVal{}
+			}
+			bc.checkedRecv[e.Receiver] = recvVal
+		}
+	}
+
 	// Built-in primitive opcodes (`op != OpNone`):
 	return bc.checkPrimSend(e, op, env, expected, inClosure)
+}
+
+// scalaFieldLikePropertyName returns the source name of a zero-argument
+// built-in property that a case class field may also use, or "".
+// `toF32`, `toF64`, `copy` and `solves` are reserved and can't be field names.
+func scalaFieldLikePropertyName(op PrimOp) string {
+	switch op {
+	case OpSin, OpCos, OpExp, OpSqrt, OpSize, OpRows, OpCols, OpView, OpToBuf, OpUnzipToBuf, OpSum:
+		return op.Format(DialectScala)
+	}
+	return ""
+}
+
+// anyCaseClassHasField reports whether any case class known to the checker
+// declares a field called name.
+func (c *scalaLayChecker) anyCaseClassHasField(name string) bool {
+	for _, ci := range c.classesByName {
+		for _, f := range ci.fields {
+			if f.Name == name {
+				return true
+			}
+		}
+		for _, sl := range ci.lamDecl.Slots {
+			if sl.Name == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (bc *layBodyChecker) applyIndexingChain(
