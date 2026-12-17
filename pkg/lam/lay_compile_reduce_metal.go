@@ -1693,7 +1693,7 @@ func buildMetal1DStage(
 	} else if resSym.FaultExpr != "" {
 		faults = append(faults, resSym.FaultExpr)
 	}
-	comp.emitThreadFaultCommit(faults)
+	comp.emitThreadFaultCommit(faults, physBufs...)
 	if comp.usesDF64 || comp.hasHoistedDF64 {
 		usesDF64 = true
 	}
@@ -1828,7 +1828,7 @@ func buildMetalUnzip1DStage(
 			faults = append(faults, parts[j].FaultExpr)
 		}
 	}
-	comp.emitThreadFaultCommit(faults)
+	comp.emitThreadFaultCommit(faults, physBufs...)
 	if comp.usesDF64 || comp.hasHoistedDF64 {
 		usesDF64 = true
 	}

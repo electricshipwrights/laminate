@@ -610,7 +610,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				} else if resSym.FaultExpr != "" {
 					faults = append(faults, resSym.FaultExpr)
 				}
-				comp.emitThreadFaultCommit(faults)
+				comp.emitThreadFaultCommit(faults, physBufs...)
 				if comp.usesDF64 || comp.hasHoistedDF64 {
 					b.usesDF64 = true
 				}
@@ -695,7 +695,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 						faults = append(faults, parts[j].FaultExpr)
 					}
 				}
-				comp.emitThreadFaultCommit(faults)
+				comp.emitThreadFaultCommit(faults, physBufs...)
 				if comp.usesDF64 || comp.hasHoistedDF64 {
 					b.usesDF64 = true
 				}
