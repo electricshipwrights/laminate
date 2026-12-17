@@ -334,8 +334,11 @@ func cmdStats(args []string) error {
 		fmt.Printf("\n=== Helper Methods ===\n")
 		fmt.Printf("  %-28s %-7s %5s %7s  %s\n", "METHOD", "TAG", "USES", "COST", "BODY")
 		fmt.Printf("  %-28s %-7s %5s %7s  %s\n", "------", "---", "----", "----", "----")
+		shapes := c.ShapeMap()
 		for _, st := range mStats {
-			fmt.Printf("  %-28s %-7s %5d %7.2f  %s\n", st.Name, st.Tag, st.Uses, st.DefCost(), st.Body)
+			_, isCaseClass := shapes[st.Decl.Receiver]
+			name, body := lam.FormatScalaStatsMethod(st.Decl, isCaseClass)
+			fmt.Printf("  %-28s %-7s %5d %7.2f  %s\n", name, st.Tag, st.Uses, st.DefCost(), body)
 		}
 	}
 
@@ -348,13 +351,13 @@ func cmdStats(args []string) error {
 			eStatic := ast.UnitsToScore(led.EntryUnitsByID[kd.Selector])
 			if dynRep != nil {
 				if ed, ok := dynRep.ByProblem[kd.Selector]; ok {
-					fmt.Printf("  %-28s L_static=%6.2f | W_dyn=%8.2f  -> %s  [ %s ]\n",
-						kd.Selector, eStatic, ed.WDyn, ast.FormatTypeExpr(kd.ReturnType), ast.FormatBodyInline(kd.Body))
+					fmt.Printf("  %-28s L_static=%6.2f | W_dyn=%8.2f  -> %s = %s\n",
+						kd.Selector, eStatic, ed.WDyn, lam.FormatScalaStatsType(kd.ReturnType), lam.FormatScalaBodyInline(kd.Body))
 					continue
 				}
 			}
-			fmt.Printf("  %-28s L_static=%6.2f  -> %s  [ %s ]\n",
-				kd.Selector, eStatic, ast.FormatTypeExpr(kd.ReturnType), ast.FormatBodyInline(kd.Body))
+			fmt.Printf("  %-28s L_static=%6.2f  -> %s = %s\n",
+				kd.Selector, eStatic, lam.FormatScalaStatsType(kd.ReturnType), lam.FormatScalaBodyInline(kd.Body))
 		}
 	}
 	return nil
