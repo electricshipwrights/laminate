@@ -5669,7 +5669,7 @@ static inline int euclid_mod_add(int a, int b, int m) {
     return (int)(r < 0 ? r + (int64_t)m : r);
 }
 static inline int lam_clamp_at(int idx, int len) {
-    return idx < 0 ? 0 : (idx >= len ? len - 1 : idx);
+    return len <= 0 ? 0 : (idx < 0 ? 0 : (idx >= len ? len - 1 : idx));
 }
 `
 
@@ -5763,7 +5763,7 @@ inline int euclid_mod_add(int a, int b, int m) {
     return (int)(r < 0 ? r + (long)m : r);
 }
 inline int lam_clamp_at(int idx, int len) {
-    return idx < 0 ? 0 : (idx >= len ? len - 1 : idx);
+    return len <= 0 ? 0 : (idx < 0 ? 0 : (idx >= len ? len - 1 : idx));
 }
 inline float lam_sin32_safe(float x) {
     return (x >= -8589934592.0f && x <= 8589934592.0f) ? sin(x) : 0.0f;

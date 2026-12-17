@@ -128,10 +128,13 @@ func (d LayDim) Equal(o LayDim) bool {
 type LayViewKind int
 
 const (
-	LayViewPhysical LayViewKind = iota // materialized input or intermediate DRAM buffer `BufID`
-	LayViewIota                        // lazy `0 .. Dim-1` `i32` range (`0` DRAM bytes)
-	LayViewShift3D                     // zero-copy 3D stencil view (`#periodic` or `#zero`)
-	LayViewZip                         // zero-copy pair zip `{ Left. Right }` of equal-length views
+	LayViewPhysical  LayViewKind = iota // materialized input or intermediate DRAM buffer `BufID`
+	LayViewIota                         // lazy `0 .. Dim-1` `i32` range (`0` DRAM bytes)
+	LayViewShift3D                      // zero-copy 3D stencil view (`#periodic` or `#zero`)
+	LayViewZip                          // zero-copy pair zip `{ Left. Right }` of equal-length views
+	LayViewMap                          // zero-DRAM lazy elementwise map over `Base` view (`v.map { x => ... }`)
+	LayViewGrid2DRow                    // zero-DRAM 2D outer-row pull `Base[idx / ColsDim]` (`tabulate2d`)
+	LayViewGrid2DCol                    // zero-DRAM 2D inner-col pull `Base[idx % ColsDim]` (`tabulate2d`)
 )
 
 // LayBufView represents a runtime-sized `T[Dim]` buffer or zero-copy view in `.lay`.
@@ -139,14 +142,24 @@ type LayBufView struct {
 	Kind         LayViewKind
 	ElemShape    Shape
 	Dim          LayDim
+	Is2D         bool        // true for `Buf2D[ElemShape, RowsDim, ColsDim]` (`Dim == RowsDim * ColsDim`)
+	RowsDim      LayDim      // `Buf2D` row dimension `M`
+	ColsDim      LayDim      // `Buf2D` / `LayViewGrid2D*` column dimension `N`
 	BufID        string      // LayViewPhysical
 	IotaLenHost  string      // LayViewIota (`i32` length host var when `Dim` is symbolic `(buf length) iota`)
-	Base         *LayBufView // LayViewShift3D
+	Base         *LayBufView // LayViewShift3D / LayViewMap / LayViewGrid2D*
 	DimsHostVar  string      // LayViewShift3D `{ i32. i32. i32 }`
 	DeltaHostVar string      // LayViewShift3D `{ i32. i32. i32 }`
 	HaloMode     string      // LayViewShift3D `"periodic"` or `"zero"`
 	Left         *LayBufView // LayViewZip
 	Right        *LayBufView // LayViewZip
+
+	// LayViewMap:
+	MapPar       string
+	MapBody      ast.Body
+	MapHostCaps  []string
+	MapCapShapes []Shape
+	MapBufCaps   []LayCapturedBuf
 }
 
 // LayValKind classifies compile-time values during `.lay` stage lowering.
@@ -172,7 +185,8 @@ type LayVal struct {
 	DimWitness *LayDim    // preserved on `buf length` so `(buf length) iota` inherits `buf`'s symbolic `LayDim`
 
 	// LayValBuf:
-	View *LayBufView
+	View       *LayBufView
+	IsLazyView bool // true for Scala `.lay` `View[T, N]` (`0` DRAM), false for materialized `Buf` / `Buf2D`
 
 	// LayValPair:
 	Left       *LayVal
@@ -307,11 +321,12 @@ type LayStmtKind int
 
 const (
 	LayStmtHost     LayStmtKind = iota // 0-dispatch host scalar/value `.lam` evaluation
-	LayStmtMatView                     // materializes a pure view (`shift3d:` / `iota` / zip) into a physical buffer when returned directly
-	LayStmtCollect                     // 1D fused `collect:` or `with:collect:` dispatch
-	LayStmtInject                      // 2-pass associative `inject:into:` GPU tree reduction -> host value
-	LayStmtReduce2D                    // 2-pass tiled 2D `reduce2dWith:init:into:` GPU reduction -> `Acc[M]` buffer
-	LayStmtIf                          // host-dispatched `ifTrue:ifFalse:` conditional
+	LayStmtMatView                     // materializes a pure view (`shift3d:` / `iota` / zip / view.map) into a physical buffer
+	LayStmtCollect                     // 1D fused `collect:` / `buf.map` / `tabulate2d` dispatch
+	LayStmtUnzip                       // 1D single-dispatch SoA tuple split `v.unzipToBuf` writing k (`2..8`) separate buffers
+	LayStmtInject                      // 2-pass associative `inject:into:` / `fold` / `sum` GPU tree reduction -> host value
+	LayStmtReduce2D                    // 2-pass tiled 2D `reduce2dWith:init:into:` / `reduce2d` GPU reduction -> `Acc[M]` buffer
+	LayStmtIf                          // host-dispatched `ifTrue:ifFalse:` / `if (...) ... else ...` conditional
 )
 
 // LayBranchSlot binds one leaf output (either a host variable or a physical buffer) across `LayStmtIf` arms.
@@ -342,6 +357,10 @@ type LayStmt struct {
 	OutBufID     string
 	OutElemShape Shape
 	OutDim       LayDim
+
+	// LayStmtUnzip (`v.unzipToBuf`):
+	UnzipBufIDs     []string
+	UnzipElemShapes []Shape
 
 	// LayStmtCollect (`collect:` / `with:collect:`):
 	Views         []*LayBufView
@@ -390,7 +409,8 @@ type LayBufMeta struct {
 type LayKernelPlan struct {
 	Corpus          *ast.Corpus
 	Kernel          ast.KernelDecl
-	DimParams       []string // ordered runtime `int32_t` dimension symbols (`N`, `M`, `_anon_0`, ...)
+	DimParams       []string          // ordered runtime `int32_t` dimension symbols (`N`, `M`, `_anon_0`, ...)
+	DimHostVars     map[string]string // symbolic dim `dp` -> host `i32` variable `h_k` initialized from `dim_<dp>`
 	Inputs          []LayLeafABI
 	AllInputLeafIDs []string // collision-free `in_*` IDs in exact leaf traversal order (including `ZeroCot` leaves)
 	Outputs         []LayLeafABI
@@ -407,6 +427,7 @@ type layLowerer struct {
 	constMap        map[string]ast.ConstDecl
 	modMethods      map[string]ast.MethodDecl
 	usedABINames    map[string]bool
+	dimHostVars     map[string]string
 	allInputLeafIDs []string
 	nextHostID      int
 	nextBufID    int
@@ -423,6 +444,7 @@ func newLayLowerer(c *ast.Corpus) *layLowerer {
 		constMap:     c.ConstMap(),
 		modMethods:   c.ModuleMethodMap(),
 		usedABINames: map[string]bool{},
+		dimHostVars:  map[string]string{},
 		bufs:         map[string]LayBufMeta{},
 		hostShapes:   map[string]Shape{},
 	}
@@ -440,6 +462,81 @@ func allocUniqueLayInputName(used map[string]bool, cPrefix string) string {
 
 func (l *layLowerer) dialect() ast.SyntaxDialect {
 	return corpusDialect(l.corpus)
+}
+
+func (l *layLowerer) isScalaLayPackage() bool {
+	return l.dialect() == ast.DialectScala && l.corpus != nil && l.corpus.Package != ""
+}
+
+func (l *layLowerer) isBufferVal(v LayVal) bool {
+	if l.dialect() == ast.DialectScala {
+		return v.Kind == LayValBuf
+	}
+	return v.IsBufferOrZip()
+}
+
+func hasAnyBufferOrContainer(v LayVal) bool {
+	switch v.Kind {
+	case LayValBuf, LayValContainer, LayValQuot, LayValSymbol:
+		return true
+	case LayValPair:
+		return hasAnyBufferOrContainer(*v.Left) || hasAnyBufferOrContainer(*v.Right)
+	}
+	return false
+}
+
+func (l *layLowerer) emitLayDimHostVal(d LayDim) LayVal {
+	dc := d
+	if d.Concrete > 0 {
+		v := l.emitHostExpr(astInt(d.Concrete), nil, nil, nil, ScalarShape(KindInt))
+		v.DimWitness = &dc
+		return v
+	}
+	if d.HostVar != "" {
+		return LayVal{Kind: LayValHost, HostVar: d.HostVar, HostShape: ScalarShape(KindInt), DimWitness: &dc}
+	}
+	if len(d.Atoms) == 1 {
+		if hv, ok := l.dimHostVars[d.Atoms[0]]; ok {
+			return LayVal{Kind: LayValHost, HostVar: hv, HostShape: ScalarShape(KindInt), DimWitness: &dc}
+		}
+		if n, err := strconv.Atoi(d.Atoms[0]); err == nil {
+			v := l.emitHostExpr(astInt(n), nil, nil, nil, ScalarShape(KindInt))
+			v.DimWitness = &dc
+			return v
+		}
+	}
+	var inVars []string
+	var inShapes []Shape
+	seenIn := map[string]bool{}
+	var accExpr ast.Expr
+	hasAcc := false
+	for _, a := range d.Atoms {
+		var factor ast.Expr
+		if n, err := strconv.Atoi(a); err == nil {
+			factor = astInt(n)
+		} else if hv, ok := l.dimHostVars[a]; ok {
+			factor = astIdent(hv)
+			if !seenIn[hv] {
+				seenIn[hv] = true
+				inVars = append(inVars, hv)
+				inShapes = append(inShapes, ScalarShape(KindInt))
+			}
+		} else {
+			factor = astInt(1)
+		}
+		if !hasAcc {
+			accExpr = factor
+			hasAcc = true
+		} else {
+			accExpr = l.prim(ast.OpMul, accExpr, factor)
+		}
+	}
+	if !hasAcc {
+		accExpr = astInt(1)
+	}
+	v := l.emitHostExpr(accExpr, inVars, inShapes, nil, ScalarShape(KindInt))
+	v.DimWitness = &dc
+	return v
 }
 
 func (l *layLowerer) prim(op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
@@ -539,7 +636,7 @@ func firstPhysicalLeafOfView(v *LayBufView) *LayBufView {
 	switch v.Kind {
 	case LayViewPhysical:
 		return v
-	case LayViewShift3D:
+	case LayViewShift3D, LayViewMap:
 		return firstPhysicalLeafOfView(v.Base)
 	case LayViewZip:
 		if l := firstPhysicalLeafOfView(v.Left); l != nil {
@@ -572,9 +669,35 @@ func LowerLayKernel(c *ast.Corpus, kd ast.KernelDecl) (*LayKernelPlan, error) {
 		return nil, err
 	}
 	l := newLayLowerer(c)
-	dimParams, _ := collectKernelDimKeys(kd)
+	inferredDims, _ := collectKernelDimKeys(kd)
+	var dimParams []string
+	seenDP := map[string]bool{}
+	for _, dp := range kd.DimParams {
+		if !seenDP[dp] {
+			seenDP[dp] = true
+			dimParams = append(dimParams, dp)
+		}
+	}
+	for _, dp := range inferredDims {
+		if !seenDP[dp] {
+			seenDP[dp] = true
+			dimParams = append(dimParams, dp)
+		}
+	}
 
-	env := &layEnv{vars: make(map[string]LayVal, len(kd.Params))}
+	env := &layEnv{vars: make(map[string]LayVal, len(kd.Params)+len(dimParams))}
+	for _, dp := range dimParams {
+		hv := l.freshHostVar(ScalarShape(KindInt))
+		l.dimHostVars[dp] = hv
+		d := LayDim{Atoms: []string{dp}}
+		env.vars["_dim_"+dp] = LayVal{
+			Kind:       LayValHost,
+			HostVar:    hv,
+			HostShape:  ScalarShape(KindInt),
+			DimWitness: &d,
+		}
+	}
+
 	var inputs []LayLeafABI
 	anonIn := 0
 	for _, p := range kd.Params {
@@ -604,6 +727,7 @@ func LowerLayKernel(c *ast.Corpus, kd ast.KernelDecl) (*LayKernelPlan, error) {
 		Corpus:          c,
 		Kernel:          kd,
 		DimParams:       dimParams,
+		DimHostVars:     l.dimHostVars,
 		Inputs:          inputs,
 		AllInputLeafIDs: l.allInputLeafIDs,
 		Outputs:         outputs,
@@ -659,8 +783,8 @@ func (l *layLowerer) typeExprHasRuntimeBuffer(t ast.TypeExpr, subst map[string]L
 		if err != nil {
 			return false, err
 		}
-		if dim.Concrete > 0 {
-			// Literal-sized array: check that inner element is NOT a runtime buffer!
+		if dim.Concrete > 0 && !t.IsLayBuf {
+			// Literal-sized `.lam` register/host array (`Arr[T, K]`): check that inner element is NOT a runtime buffer!
 			innerHasBuf, err := l.typeExprHasRuntimeBuffer(*t.Elem, subst)
 			if err != nil {
 				return false, err
@@ -833,14 +957,28 @@ func (l *layLowerer) bindParamType(
 				Dim:       dim,
 			})
 		}
+		vw := &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: elemSh,
+			Dim:       dim,
+			BufID:     bufID,
+		}
+		if ty.IsBuf2D {
+			rDim, rErr := makeLayDimFromSpec(ty.RowsDim, subst, anonCounter)
+			if rErr != nil {
+				return LayVal{}, rErr
+			}
+			cDim, cErr := makeLayDimFromSpec(ty.ColsDim, subst, anonCounter)
+			if cErr != nil {
+				return LayVal{}, cErr
+			}
+			vw.Is2D = true
+			vw.RowsDim = rDim
+			vw.ColsDim = cDim
+		}
 		return LayVal{
 			Kind: LayValBuf,
-			View: &LayBufView{
-				Kind:      LayViewPhysical,
-				ElemShape: elemSh,
-				Dim:       dim,
-				BufID:     bufID,
-			},
+			View: vw,
 		}, nil
 	}
 	return LayVal{}, fmt.Errorf("unsupported .lay parameter type %s", ast.FormatTypeExpr(ty))
@@ -1012,14 +1150,22 @@ func (l *layLowerer) verifyAndMaterializeReturn(
 				Dim:       wantDim,
 			})
 		}
+		outVw := &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: wantElem,
+			Dim:       wantDim,
+			BufID:     physID,
+		}
+		if ty.IsBuf2D {
+			rDim, _ := makeLayDimFromSpec(ty.RowsDim, subst, nil)
+			cDim, _ := makeLayDimFromSpec(ty.ColsDim, subst, nil)
+			outVw.Is2D = true
+			outVw.RowsDim = rDim
+			outVw.ColsDim = cDim
+		}
 		return LayVal{
 			Kind: LayValBuf,
-			View: &LayBufView{
-				Kind:      LayViewPhysical,
-				ElemShape: wantElem,
-				Dim:       wantDim,
-				BufID:     physID,
-			},
+			View: outVw,
 		}, nil
 	}
 	return LayVal{}, fmt.Errorf("unsupported .lay return type %s", ast.FormatTypeExpr(ty))
@@ -1029,7 +1175,7 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 	if v.Kind == LayValHost {
 		return v, nil
 	}
-	if v.Kind == LayValBuf && v.View != nil && v.View.Dim.Concrete > 0 {
+	if v.Kind == LayValBuf && v.View != nil && v.View.Dim.Concrete > 0 && l.dialect() != ast.DialectScala {
 		n := v.View.Dim.Concrete
 		elemSh := DefaultConcreteShape(v.View.ElemShape)
 		physID := l.materializeViewToPhysical(v.View)
@@ -1346,7 +1492,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 				return LayVal{}, err
 			}
 			args[i] = av
-			if av.IsBufferOrZip() || av.Kind == LayValContainer || av.Kind == LayValQuot || av.Kind == LayValSymbol {
+			if hasAnyBufferOrContainer(av) {
 				allHost = false
 			}
 		}
@@ -1540,7 +1686,8 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 			dim = LayDim{HostVar: recv.HostVar}
 		}
 		return LayVal{
-			Kind: LayValBuf,
+			Kind:       LayValBuf,
+			IsLazyView: l.isScalaLayPackage(),
 			View: &LayBufView{
 				Kind:        LayViewIota,
 				ElemShape:   ScalarShape(KindInt),
@@ -1552,7 +1699,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 
 	// Reject eager branchless select on runtime Buffers (directing author to lazy conditional or per-element map):
 	if recv.Kind == LayValHost && recv.HostShape.Kind == KindBool && op == ast.OpSelect && len(args) == 2 {
-		if args[0].IsBufferOrZip() || args[1].IsBufferOrZip() || args[0].Kind == LayValContainer || args[1].Kind == LayValContainer {
+		if hasAnyBufferOrContainer(args[0]) || hasAnyBufferOrContainer(args[1]) {
 			return LayVal{}, fmt.Errorf("eager %q cannot select between runtime .lay Buffers (%s vs %s); use host-dispatched %q or per-element %q",
 				op.Format(dialect), args[0].TypeString(), args[1].TypeString(), ast.OpIf.Format(dialect), ast.OpMap.Format(dialect))
 		}
@@ -1565,9 +1712,9 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 			if rErr != nil {
 				return LayVal{}, rErr
 			}
-			allHost := !md.IsLay && (recv.Kind == LayValHost || recv.Kind == LayValPair)
+			allHost := !md.IsLay && !hasAnyBufferOrContainer(recv) && (recv.Kind == LayValHost || recv.Kind == LayValPair)
 			for _, av := range callArgs {
-				if av.IsBufferOrZip() || av.Kind == LayValContainer || av.Kind == LayValQuot || av.Kind == LayValSymbol {
+				if hasAnyBufferOrContainer(av) {
 					allHost = false
 				}
 			}
@@ -1776,7 +1923,15 @@ func (l *layLowerer) checkContainerSlotVal(shapeName string, sl ast.SlotDecl, ar
 			return LayVal{}, fmt.Errorf("shape %s slot %q expects %s[%s], got %s[%s]",
 				shapeName, sl.Name, wantElem.String(), wantDim.Display(), bv.ElemShape.String(), bv.Dim.Display())
 		}
-		return LayVal{Kind: LayValBuf, View: bv}, nil
+		outVw := *bv
+		if ty.IsBuf2D {
+			rDim, _ := makeLayDimFromSpec(ty.RowsDim, subst, nil)
+			cDim, _ := makeLayDimFromSpec(ty.ColsDim, subst, nil)
+			outVw.Is2D = true
+			outVw.RowsDim = rDim
+			outVw.ColsDim = cDim
+		}
+		return LayVal{Kind: LayValBuf, View: &outVw}, nil
 	}
 	return arg, nil
 }
@@ -2004,6 +2159,8 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		var capBuf LayCapturedBuf
 		if physLeaf := firstPhysicalLeafOfView(view); physLeaf != nil {
 			capBuf = LayCapturedBuf{VarName: "_len_buf", BufID: physLeaf.BufID, ElemShape: physLeaf.ElemShape, Dim: physLeaf.Dim}
+		} else if len(l.dimHostVars) > 0 {
+			return l.emitLayDimHostVal(view.Dim), nil
 		} else {
 			physID := l.materializeViewToPhysical(view)
 			capBuf = LayCapturedBuf{VarName: "_len_buf", BufID: physID, ElemShape: view.ElemShape, Dim: view.Dim}
@@ -2013,7 +2170,55 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		v.DimWitness = &d
 		return v, nil
 
+	case ast.OpRows:
+		if len(args) != 0 || !view.Is2D {
+			return LayVal{}, fmt.Errorf(".rows requires a Buf2D receiver")
+		}
+		return l.emitLayDimHostVal(view.RowsDim), nil
+
+	case ast.OpCols:
+		if len(args) != 0 || !view.Is2D {
+			return LayVal{}, fmt.Errorf(".cols requires a Buf2D receiver")
+		}
+		return l.emitLayDimHostVal(view.ColsDim), nil
+
 	case ast.OpAt:
+		if len(args) == 2 && view.Is2D {
+			rHost, errR := l.packHostVal(args[0])
+			cHost, errC := l.packHostVal(args[1])
+			if errR != nil || errC != nil || rHost.HostShape.Kind != KindInt || cHost.HostShape.Kind != KindInt {
+				return LayVal{}, fmt.Errorf("Buf2D indexing expects (I32, I32) indices")
+			}
+			rowsH := l.emitLayDimHostVal(view.RowsDim)
+			colsH := l.emitLayDimHostVal(view.ColsDim)
+			physID := l.materializeViewToPhysical(view)
+			capBuf := LayCapturedBuf{VarName: "_at_buf", BufID: physID, ElemShape: view.ElemShape, Dim: view.Dim}
+			rE := astIdent(rHost.HostVar)
+			cE := astIdent(cHost.HostVar)
+			mE := astIdent(rowsH.HostVar)
+			nE := astIdent(colsH.HostVar)
+			rowOK := l.prim(ast.OpAnd, l.prim(ast.OpGe, rE, astInt(0)), l.prim(ast.OpLt, rE, mE))
+			colOK := l.prim(ast.OpAnd, l.prim(ast.OpGe, cE, astInt(0)), l.prim(ast.OpLt, cE, nE))
+			bothOK := l.prim(ast.OpAnd, rowOK, colOK)
+			flatIdx := l.prim(ast.OpSelect, bothOK, l.prim(ast.OpAdd, l.prim(ast.OpMul, rE, nE), cE), astInt(-1))
+			var inVars []string
+			var inShapes []Shape
+			seenIn := map[string]bool{}
+			for _, hv := range []string{rHost.HostVar, cHost.HostVar, rowsH.HostVar, colsH.HostVar} {
+				if !seenIn[hv] {
+					seenIn[hv] = true
+					inVars = append(inVars, hv)
+					inShapes = append(inShapes, ScalarShape(KindInt))
+				}
+			}
+			return l.emitHostExpr(
+				l.prim(ast.OpAt, astIdent("_at_buf"), flatIdx),
+				inVars,
+				inShapes,
+				[]LayCapturedBuf{capBuf},
+				view.ElemShape,
+			), nil
+		}
 		if len(args) != 1 {
 			return LayVal{}, fmt.Errorf("%s takes 1 index argument", ast.FormatReceiverOp(dialect, "Buffer", ast.OpAt))
 		}
@@ -2035,7 +2240,7 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		if len(args) != 0 {
 			return LayVal{}, fmt.Errorf("%s takes 0 arguments", ast.FormatReceiverOp(dialect, "Buffer", ast.OpView))
 		}
-		return LayVal{Kind: LayValBuf, View: view}, nil
+		return LayVal{Kind: LayValBuf, View: view, IsLazyView: true}, nil
 
 	case ast.OpToBuf:
 		if len(args) != 0 {
@@ -2043,7 +2248,8 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		}
 		physID := l.materializeViewToPhysical(view)
 		return LayVal{
-			Kind: LayValBuf,
+			Kind:       LayValBuf,
+			IsLazyView: false,
 			View: &LayBufView{
 				Kind:      LayViewPhysical,
 				ElemShape: view.ElemShape,
@@ -2051,6 +2257,12 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 				BufID:     physID,
 			},
 		}, nil
+
+	case ast.OpUnzipToBuf:
+		if len(args) != 0 {
+			return LayVal{}, fmt.Errorf("%s takes 0 arguments", ast.FormatReceiverOp(dialect, "Buffer", ast.OpUnzipToBuf))
+		}
+		return l.lowerLayUnzip(view)
 
 	case ast.OpZip:
 		if len(args) != 1 {
@@ -2068,7 +2280,8 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 				ast.FormatReceiverOp(dialect, "Buffer", ast.OpZip), view.Dim.Display(), otherView.Dim.Display())
 		}
 		return LayVal{
-			Kind: LayValBuf,
+			Kind:       LayValBuf,
+			IsLazyView: l.isScalaLayPackage(),
 			View: &LayBufView{
 				Kind:      LayViewZip,
 				ElemShape: TupleShape([]Shape{view.ElemShape, otherView.ElemShape}),
@@ -2100,7 +2313,8 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 			return LayVal{}, fmt.Errorf("%s: halo mode must be periodic or zero, got %s", opName, args[2].TypeString())
 		}
 		return LayVal{
-			Kind: LayValBuf,
+			Kind:       LayValBuf,
+			IsLazyView: l.isScalaLayPackage(),
 			View: &LayBufView{
 				Kind:         LayViewShift3D,
 				ElemShape:    view.ElemShape,
@@ -2115,6 +2329,9 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 	case ast.OpMap:
 		if len(args) != 1 || args[0].Kind != LayValQuot || len(args[0].BlockPars) != 1 {
 			return LayVal{}, fmt.Errorf("%s expects a 1-parameter block", ast.FormatReceiverOp(dialect, "Buffer", ast.OpMap))
+		}
+		if dialect == ast.DialectScala && recv.IsLazyView {
+			return l.lowerLayViewMap(view, args[0])
 		}
 		return l.lowerLayCollect([]*LayBufView{view}, args[0])
 
@@ -2163,14 +2380,68 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		return LayVal{}, fmt.Errorf("direct elementwise %q on a .lay Buffer (%s) is disallowed so temporary buffers are never hidden; fuse math inside %q",
 			label, recv.TypeString(), ast.OpMap.Format(dialect))
 
-	case ast.OpTabulate2D, ast.OpLuSolve, ast.OpPcg, ast.OpBicgstab, ast.OpConverge, ast.OpEvolve:
-		return LayVal{}, fmt.Errorf(".lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", label)
+	case ast.OpTabulate2D:
+		if dialect == ast.DialectScala {
+			if len(args) != 2 || args[1].Kind != LayValQuot || len(args[1].BlockPars) != 2 {
+				return LayVal{}, fmt.Errorf("tabulate2d expects (cols, 2-parameter block)")
+			}
+			colsView, err := args[0].AsBufView()
+			if err != nil {
+				return LayVal{}, fmt.Errorf("tabulate2d argument must be a 1D Buffer/View, got %s", args[0].TypeString())
+			}
+			var prodDim LayDim
+			if view.Dim.Concrete > 0 && colsView.Dim.Concrete > 0 && view.Dim.Concrete <= MaxArrayLen/colsView.Dim.Concrete {
+				prod := view.Dim.Concrete * colsView.Dim.Concrete
+				prodDim = LayDim{Concrete: prod, Atoms: []string{strconv.Itoa(prod)}}
+			} else {
+				var atoms []string
+				atoms = append(atoms, view.Dim.Atoms...)
+				atoms = append(atoms, colsView.Dim.Atoms...)
+				prodDim = LayDim{Atoms: atoms}
+			}
+			gridRow := &LayBufView{
+				Kind:      LayViewGrid2DRow,
+				ElemShape: view.ElemShape,
+				Dim:       prodDim,
+				ColsDim:   colsView.Dim,
+				Base:      view,
+			}
+			gridCol := &LayBufView{
+				Kind:      LayViewGrid2DCol,
+				ElemShape: colsView.ElemShape,
+				Dim:       prodDim,
+				ColsDim:   colsView.Dim,
+				Base:      colsView,
+			}
+			res, err := l.lowerLayCollect([]*LayBufView{gridRow, gridCol}, args[1])
+			if err != nil {
+				return LayVal{}, err
+			}
+			res.View.Is2D = true
+			res.View.RowsDim = view.Dim
+			res.View.ColsDim = colsView.Dim
+			return res, nil
+		}
+		return LayVal{}, fmt.Errorf("%s.lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
+
+	case ast.OpLuSolve, ast.OpPcg, ast.OpBicgstab, ast.OpConverge, ast.OpEvolve:
+		return LayVal{}, fmt.Errorf("%s.lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
 
 	case ast.OpScatterAdd:
-		return LayVal{}, fmt.Errorf(".lay irregular scatter primitive %q lands in Phase 3 (see docs/roadmap.md §8)", label)
+		return LayVal{}, fmt.Errorf("%s.lay irregular scatter primitive %q lands in Phase 3 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
 	}
 
 	return LayVal{}, fmt.Errorf("Buffer (%s) does not understand %q", recv.TypeString(), label)
+}
+
+func formatLayExprPos(e ast.Expr) string {
+	if e.Line > 0 {
+		if e.File != "" {
+			return fmt.Sprintf("%s:%d:%d: ", e.File, e.Line, e.Col)
+		}
+		return fmt.Sprintf("line %d:%d: ", e.Line, e.Col)
+	}
+	return ""
 }
 
 func layHostCapParam(hostVar string) string {
@@ -2211,7 +2482,7 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 			return layHostCapParam(cv.HostVar), nil
 
 		case LayValPair:
-			if !ov.IsBufferOrZip() {
+			if !l.isBufferVal(ov) {
 				ph, pErr := l.packHostVal(ov)
 				if pErr != nil {
 					return "", fmt.Errorf("cannot capture %q (%s) inside a per-thread .lam block", origName, ov.TypeString())
@@ -2235,7 +2506,7 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 			if bErr != nil {
 				return "", bErr
 			}
-			if bv.Dim.Concrete > 0 && bv.Dim.Concrete <= MaxUnrollTripProduct {
+			if l.dialect() != ast.DialectScala && bv.Dim.Concrete > 0 && bv.Dim.Concrete <= MaxUnrollTripProduct {
 				ph, pErr := l.packHostVal(ov)
 				if pErr != nil {
 					return "", pErr
@@ -2305,6 +2576,25 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 		}, nil
 	}
 
+	var resolveOuterCapturedPath func(expr ast.Expr, localBound map[string]bool) (LayVal, string, bool)
+	resolveOuterCapturedPath = func(expr ast.Expr, localBound map[string]bool) (LayVal, string, bool) {
+		if expr.Kind == ast.ExprIdent && !expr.IsConst && !localBound[expr.Sym] {
+			ov, ok := q.BlockEnv.vars[expr.Sym]
+			return ov, expr.Sym, ok
+		}
+		if expr.Kind == ast.ExprSend && expr.Receiver != nil && len(expr.Args) == 0 {
+			eOp := expr.EffectiveOp()
+			if eOp == ast.OpTupleProj {
+				if parentVal, label, ok := resolveOuterCapturedPath(*expr.Receiver, localBound); ok && parentVal.Kind == LayValPair {
+					if sub, err := l.projectLayTuple(parentVal, expr.TupleIdx); err == nil {
+						return sub, fmt.Sprintf("%s._%d", label, expr.TupleIdx), true
+					}
+				}
+			}
+		}
+		return LayVal{}, "", false
+	}
+
 	rewriteExpr = func(e ast.Expr, localBound map[string]bool) (ast.Expr, error) {
 		switch e.Kind {
 		case ast.ExprSelf:
@@ -2358,6 +2648,72 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 
 		case ast.ExprSend:
 			eOp := e.EffectiveOp()
+			if ovSelf, labelSelf, okSelf := resolveOuterCapturedPath(e, localBound); okSelf && !l.isBufferVal(ovSelf) {
+				mapped, err := bindOuterVal(labelSelf, ovSelf)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return astIdent(mapped), nil
+			}
+			// Handle read-only `mat.rows`, `mat.cols`, and 2D gather `mat(i, j)` on captured outer `Buf2D`s!
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				if ov, recvLabel, ok := resolveOuterCapturedPath(*e.Receiver, localBound); ok && ov.Kind == LayValBuf && ov.View != nil && ov.View.Is2D {
+					if eOp == ast.OpRows && len(e.Args) == 0 {
+						rhv := l.emitLayDimHostVal(ov.View.RowsDim)
+						mapped, err := bindOuterVal(recvLabel+".rows", rhv)
+						if err != nil {
+							return ast.Expr{}, err
+						}
+						return astIdent(mapped), nil
+					}
+					if eOp == ast.OpCols && len(e.Args) == 0 {
+						chv := l.emitLayDimHostVal(ov.View.ColsDim)
+						mapped, err := bindOuterVal(recvLabel+".cols", chv)
+						if err != nil {
+							return ast.Expr{}, err
+						}
+						return astIdent(mapped), nil
+					}
+					if eOp == ast.OpAt && len(e.Args) == 2 {
+						rArg, err := rewriteExpr(e.Args[0], localBound)
+						if err != nil {
+							return ast.Expr{}, err
+						}
+						cArg, err := rewriteExpr(e.Args[1], localBound)
+						if err != nil {
+							return ast.Expr{}, err
+						}
+						bufVar, err := bindOuterVal(recvLabel, ov)
+						if err != nil {
+							return ast.Expr{}, err
+						}
+						rowsVar, err := bindOuterVal(recvLabel+".rows", l.emitLayDimHostVal(ov.View.RowsDim))
+						if err != nil {
+							return ast.Expr{}, err
+						}
+						colsVar, err := bindOuterVal(recvLabel+".cols", l.emitLayDimHostVal(ov.View.ColsDim))
+						if err != nil {
+							return ast.Expr{}, err
+						}
+						rSym := astIdent("_r2d")
+						cSym := astIdent("_c2d")
+						mSym := astIdent(rowsVar)
+						nSym := astIdent(colsVar)
+						rowOK := l.prim(ast.OpAnd, l.prim(ast.OpGe, rSym, astInt(0)), l.prim(ast.OpLt, rSym, mSym))
+						colOK := l.prim(ast.OpAnd, l.prim(ast.OpGe, cSym, astInt(0)), l.prim(ast.OpLt, cSym, nSym))
+						bothOK := l.prim(ast.OpAnd, rowOK, colOK)
+						flatIdx := l.prim(ast.OpSelect, bothOK, l.prim(ast.OpAdd, l.prim(ast.OpMul, rSym, nSym), cSym), astInt(-1))
+						return l.prim(ast.OpApplyQuot, astBlock(nil, ast.Body{
+							Temps: []string{"_r2d", "_c2d"},
+							Assigns: []ast.AssignStmt{
+								{Var: "_r2d", Value: rArg},
+								{Var: "_c2d", Value: cArg},
+							},
+							Result: l.prim(ast.OpAt, astIdent(bufVar), flatIdx),
+						})), nil
+					}
+				}
+			}
 			if eOp.IsLayOnly() {
 				return ast.Expr{}, fmt.Errorf("per-thread .lam block cannot invoke .lay stage primitive %q (stratification violation)",
 					ast.FormatSendLabel(l.dialect(), e))
@@ -2370,20 +2726,25 @@ func (l *layLowerer) extractPlyBlockCaptures(q LayVal, blockPars []string) (
 			}
 			out := e.Clone()
 			if out.SendKind == ast.SendValue && out.Receiver != nil {
-				// Reject `.lay` stage dispatches on captured outer `.lay` buffers!
-				if out.Receiver.Kind == ast.ExprIdent && !localBound[out.Receiver.Sym] && !out.Receiver.IsConst {
-					if ov, ok := q.BlockEnv.vars[out.Receiver.Sym]; ok && ov.IsBufferOrZip() {
-						if eOp != ast.OpAt && eOp != ast.OpSize {
-							return ast.Expr{}, fmt.Errorf("captured .lay Buffer %q inside a per-thread block only supports read-only %q and %q (got %q)",
-								out.Receiver.Sym, ast.OpAt.Format(l.dialect()), ast.OpSize.Format(l.dialect()), ast.FormatSendLabel(l.dialect(), out))
-						}
+				// Reject `.lay` stage dispatches on captured outer `.lay` buffers, and support `t._1(i)` / `mesh.cells(i)`!
+				if ov, recvLabel, ok := resolveOuterCapturedPath(*out.Receiver, localBound); ok && l.isBufferVal(ov) {
+					if eOp != ast.OpAt && eOp != ast.OpSize {
+						return ast.Expr{}, fmt.Errorf("captured .lay Buffer %q inside a per-thread block only supports read-only %q and %q (got %q)",
+							recvLabel, ast.OpAt.Format(l.dialect()), ast.OpSize.Format(l.dialect()), ast.FormatSendLabel(l.dialect(), out))
 					}
+					mapped, err := bindOuterVal(recvLabel, ov)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					rr := astIdent(mapped)
+					out.Receiver = &rr
+				} else {
+					rr, err := rewriteExpr(*out.Receiver, localBound)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					out.Receiver = &rr
 				}
-				rr, err := rewriteExpr(*out.Receiver, localBound)
-				if err != nil {
-					return ast.Expr{}, err
-				}
-				out.Receiver = &rr
 			}
 			for i := range out.Args {
 				ra, err := rewriteExpr(out.Args[i], localBound)
@@ -2426,6 +2787,103 @@ func buildPlyParamList(
 		}
 	}
 	return names, shapes
+}
+
+func (l *layLowerer) lowerLayViewMap(view *LayBufView, q LayVal) (LayVal, error) {
+	plyBody, hostCaps, hostCapShapes, bufCaps, err := l.extractPlyBlockCaptures(q, q.BlockPars)
+	if err != nil {
+		return LayVal{}, err
+	}
+	inShape := DefaultConcreteShape(view.ElemShape)
+	peNames, peShapes := buildPlyParamList(q.BlockPars, []Shape{inShape}, hostCaps, hostCapShapes, bufCaps)
+	peRes, err := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames, peShapes, PEOptions{
+		HoistInlineConstArrays:   false,
+		ForbidRuntimeBufferLoops: true,
+	})
+	if err != nil {
+		return LayVal{}, err
+	}
+	outElem := DefaultConcreteShape(peRes.OutShape)
+	if !IsLayValueShape(l.shapeMap, outElem) {
+		return LayVal{}, fmt.Errorf("View.map block must return a per-thread value type, got %s", outElem.String())
+	}
+	return LayVal{
+		Kind:       LayValBuf,
+		IsLazyView: true,
+		View: &LayBufView{
+			Kind:         LayViewMap,
+			ElemShape:    outElem,
+			Dim:          view.Dim,
+			Base:         view,
+			MapPar:       q.BlockPars[0],
+			MapBody:      peRes.Body,
+			MapHostCaps:  hostCaps,
+			MapCapShapes: hostCapShapes,
+			MapBufCaps:   bufCaps,
+		},
+	}, nil
+}
+
+func (l *layLowerer) lowerLayUnzip(view *LayBufView) (LayVal, error) {
+	el := DefaultConcreteShape(view.ElemShape)
+	if el.Kind != KindPair {
+		return LayVal{}, fmt.Errorf("unzipToBuf requires a View over a 2..8-element tuple, got %s", el.String())
+	}
+	arity := EffectiveTupleArity(el)
+	if arity < 2 || arity > 8 {
+		return LayVal{}, fmt.Errorf("unzipToBuf requires tuple arity 2..8, got %d", arity)
+	}
+	elemShapes := make([]Shape, arity)
+	bufIDs := make([]string, arity)
+	for i := 0; i < arity; i++ {
+		es, err := ProjectTupleShape(el, i+1)
+		if err != nil {
+			return LayVal{}, err
+		}
+		es = DefaultConcreteShape(es)
+		if !IsLayValueShape(l.shapeMap, es) {
+			return LayVal{}, fmt.Errorf("unzipToBuf element %d must be a per-thread value type, got %s", i+1, es.String())
+		}
+		elemShapes[i] = es
+		bufIDs[i] = l.freshBuf(es, view.Dim, false, false)
+	}
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:            LayStmtUnzip,
+		SrcView:         view,
+		UnzipBufIDs:     bufIDs,
+		UnzipElemShapes: elemShapes,
+		OutDim:          view.Dim,
+	})
+	cur := LayVal{
+		Kind:       LayValBuf,
+		IsLazyView: false,
+		View: &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: elemShapes[arity-1],
+			Dim:       view.Dim,
+			BufID:     bufIDs[arity-1],
+		},
+	}
+	for i := arity - 2; i >= 0; i-- {
+		lhs := LayVal{
+			Kind:       LayValBuf,
+			IsLazyView: false,
+			View: &LayBufView{
+				Kind:      LayViewPhysical,
+				ElemShape: elemShapes[i],
+				Dim:       view.Dim,
+				BufID:     bufIDs[i],
+			},
+		}
+		lv, rv := lhs, cur
+		cur = LayVal{
+			Kind:       LayValPair,
+			Left:       &lv,
+			Right:      &rv,
+			TupleArity: arity - i,
+		}
+	}
+	return cur, nil
 }
 
 func (l *layLowerer) lowerLayCollect(views []*LayBufView, q LayVal) (LayVal, error) {
@@ -2660,7 +3118,20 @@ func (l *layLowerer) lowerLayIf(condHostVar string, tb, fb LayVal) (LayVal, erro
 	var slots []LayBranchSlot
 	var mergeVals func(tv, ev LayVal) (LayVal, error)
 	mergeVals = func(tv, ev LayVal) (LayVal, error) {
-		if tv.IsBufferOrZip() && ev.IsBufferOrZip() {
+		if l.dialect() == ast.DialectScala && tv.Kind == LayValPair && ev.Kind == LayValPair {
+			if !l.canPackAsHostVal(tv) || !l.canPackAsHostVal(ev) {
+				ml, err := mergeVals(*tv.Left, *ev.Left)
+				if err != nil {
+					return LayVal{}, err
+				}
+				mr, err := mergeVals(*tv.Right, *ev.Right)
+				if err != nil {
+					return LayVal{}, err
+				}
+				return LayVal{Kind: LayValPair, Left: &ml, Right: &mr, TupleArity: tv.TupleArity}, nil
+			}
+		}
+		if l.isBufferVal(tv) && l.isBufferVal(ev) {
 			tView, errT := tv.AsBufView()
 			if errT != nil {
 				return LayVal{}, errT
@@ -2699,14 +3170,20 @@ func (l *layLowerer) lowerLayIf(condHostVar string, tb, fb LayVal) (LayVal, erro
 				ElseID:    ePhys,
 				OutID:     outID,
 			})
+			outVw := &LayBufView{
+				Kind:      LayViewPhysical,
+				ElemShape: uElem,
+				Dim:       tView.Dim,
+				BufID:     outID,
+			}
+			if tView.Is2D && eView.Is2D {
+				outVw.Is2D = true
+				outVw.RowsDim = tView.RowsDim
+				outVw.ColsDim = tView.ColsDim
+			}
 			return LayVal{
 				Kind: LayValBuf,
-				View: &LayBufView{
-					Kind:      LayViewPhysical,
-					ElemShape: uElem,
-					Dim:       tView.Dim,
-					BufID:     outID,
-				},
+				View: outVw,
 			}, nil
 		}
 
@@ -2733,8 +3210,8 @@ func (l *layLowerer) lowerLayIf(condHostVar string, tb, fb LayVal) (LayVal, erro
 			return out, nil
 		}
 
-		if tv.Kind == LayValPair && ev.Kind == LayValPair && !tv.IsBufferOrZip() && !ev.IsBufferOrZip() {
-			if !canPackAsHostVal(tv) || !canPackAsHostVal(ev) {
+		if tv.Kind == LayValPair && ev.Kind == LayValPair && !l.isBufferVal(tv) && !l.isBufferVal(ev) {
+			if !l.canPackAsHostVal(tv) || !l.canPackAsHostVal(ev) {
 				ml, err := mergeVals(*tv.Left, *ev.Left)
 				if err != nil {
 					return LayVal{}, err
@@ -2743,7 +3220,7 @@ func (l *layLowerer) lowerLayIf(condHostVar string, tb, fb LayVal) (LayVal, erro
 				if err != nil {
 					return LayVal{}, err
 				}
-				return LayVal{Kind: LayValPair, Left: &ml, Right: &mr}, nil
+				return LayVal{Kind: LayValPair, Left: &ml, Right: &mr, TupleArity: tv.TupleArity}, nil
 			}
 		}
 
@@ -2805,14 +3282,14 @@ func (l *layLowerer) lowerLayIf(condHostVar string, tb, fb LayVal) (LayVal, erro
 	return merged, nil
 }
 
-func canPackAsHostVal(v LayVal) bool {
+func (l *layLowerer) canPackAsHostVal(v LayVal) bool {
 	switch v.Kind {
 	case LayValHost:
 		return true
 	case LayValBuf:
-		return v.View != nil && v.View.Dim.Concrete > 0
+		return l.dialect() != ast.DialectScala && v.View != nil && v.View.Dim.Concrete > 0
 	case LayValPair:
-		return canPackAsHostVal(*v.Left) && canPackAsHostVal(*v.Right)
+		return l.canPackAsHostVal(*v.Left) && l.canPackAsHostVal(*v.Right)
 	}
 	return false
 }

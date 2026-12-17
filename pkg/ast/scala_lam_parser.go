@@ -1682,7 +1682,7 @@ func (p *scalaLamParser) parsePrefixExpr(scope map[string]string, used map[strin
 			if err != nil {
 				return Expr{}, p.errAt(tok, "invalid float literal %q: %v", "-"+tok.Text, err)
 			}
-			return Expr{Kind: ExprFloat, FloatVal: f}, nil
+			return Expr{Kind: ExprFloat, FloatVal: f, File: p.label, Line: tok.Line, Col: tok.Col}, nil
 		}
 		sub, err := p.parsePrefixExpr(scope, used, sink)
 		if err != nil {
@@ -2167,7 +2167,7 @@ func (p *scalaLamParser) parsePrimaryExpr(scope map[string]string, used map[stri
 		if err != nil {
 			return Expr{}, p.errAt(tok, "invalid float literal %q: %v", tok.Text, err)
 		}
-		return Expr{Kind: ExprFloat, FloatVal: f}, nil
+		return Expr{Kind: ExprFloat, FloatVal: f, File: p.label, Line: tok.Line, Col: tok.Col}, nil
 
 	case sTokTrue:
 		p.next()

@@ -120,6 +120,34 @@ func ShapeVal(sh Shape, fields []Value) (Value, error) {
 	}, nil
 }
 
+// TypedArrayVal constructs a `KindArray` Value with an explicit `elemShape`, allowing 0-length runtime `.lay` buffers (`Buf[T, 0]`, §4.2).
+func TypedArrayVal(elems []Value, elemShape Shape) (Value, error) {
+	elemShape = DefaultConcreteShape(elemShape)
+	if len(elems) == 0 {
+		return Value{
+			Kind:  KindArray,
+			Elems: nil,
+			Shape: ArrayShape(0, elemShape),
+		}, nil
+	}
+	cp := make([]Value, len(elems))
+	for i, el := range elems {
+		if el.Kind == KindQuot {
+			return Value{}, fmt.Errorf("arrays cannot contain block closures")
+		}
+		cv, err := CoerceValueToShape(el, elemShape)
+		if err != nil {
+			return Value{}, err
+		}
+		cp[i] = cv
+	}
+	return Value{
+		Kind:  KindArray,
+		Elems: cp,
+		Shape: ArrayShape(len(cp), elemShape),
+	}, nil
+}
+
 func ArrayVal(elems []Value) (Value, error) {
 	if len(elems) == 0 {
 		return Value{}, fmt.Errorf("empty arrays are disallowed in Laminate (shapes must be concrete)")
@@ -1824,6 +1852,15 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			}
 			vm.OpHalfUnits += 3 // 1.5
 			fMask := recv.Fault | idx.Fault
+			if len(recv.Elems) == 0 {
+				var zeroEl Value
+				if recv.Shape.Elem != nil {
+					zeroEl = makeTypedZeroValue(*recv.Shape.Elem)
+				} else {
+					zeroEl = FloatVal64(0)
+				}
+				return true, attachFaultToValue(zeroEl, fMask|FaultOOB), nil
+			}
 			clamped := int(idx.I32)
 			if clamped < 0 {
 				fMask |= FaultOOB
