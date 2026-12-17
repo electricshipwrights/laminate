@@ -649,10 +649,10 @@ func IsLayOnlyStageMethodName(name string) bool {
 }
 
 // IsReservedScalaSlotName reports whether a `case class` field name would collide with a built-in
-// unary/reserved member primitive (`sin`, `cos`, `exp`, `sqrt`, `size`, `toF32`, `toF64`, `solves`, `copy`).
+// structural/precision/AD member primitive (`toF32`, `toF64`, `solves`, `copy`).
 func IsReservedScalaSlotName(name string) bool {
 	switch name {
-	case "sin", "cos", "exp", "sqrt", "size", "toF32", "toF64", "solves", "copy":
+	case "toF32", "toF64", "solves", "copy":
 		return true
 	}
 	return false

@@ -84,6 +84,26 @@ func EffectiveTupleArity(s Shape) int {
 	return n
 }
 
+// TupleChildShapes returns the direct element shapes of a `KindPair` tuple:
+// for an explicit k-tuple (`s.TupleArity >= 3`), all `k` flat elements;
+// for a 2-tuple or raw pair (`s.TupleArity <= 2`), the two elements `[*s.Left, *s.Right]`.
+func TupleChildShapes(s Shape) []Shape {
+	if s.Kind != KindPair {
+		return nil
+	}
+	if s.TupleArity >= 3 {
+		out := make([]Shape, 0, s.TupleArity)
+		cur := s
+		for i := 0; i < s.TupleArity-1 && cur.Kind == KindPair; i++ {
+			out = append(out, *cur.Left)
+			cur = *cur.Right
+		}
+		out = append(out, cur)
+		return out
+	}
+	return []Shape{*s.Left, *s.Right}
+}
+
 func formatNominalDestructureDiag(dialect ast.SyntaxDialect, shapeName string) string {
 	if dialect == ast.DialectScala {
 		return fmt.Sprintf("cannot destructure nominal case class %s with 'val (...) ='; use named field readers", shapeName)

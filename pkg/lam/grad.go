@@ -98,7 +98,12 @@ func CotShape(s Shape) Shape {
 	case KindFloatLit:
 		return ScalarShape(KindFloat)
 	case KindPair:
-		return PairShape(CotShape(*s.Left), CotShape(*s.Right))
+		children := TupleChildShapes(s)
+		cots := make([]Shape, len(children))
+		for i, ch := range children {
+			cots[i] = CotShape(ch)
+		}
+		return TupleShape(cots)
 	case KindShape:
 		// Every `.lam` shape (both value shapes and parameterized container shapes like `Mesh[C]`)
 		// with >= 1 float leaf uses `S` itself as `Cot(S)`, zeroing non-float slots via typed zero values.
@@ -224,6 +229,35 @@ func (g *astGen) unpackPair(pairExpr ast.Expr) (ast.Expr, ast.Expr) {
 	return astIdent(l), astIdent(r)
 }
 
+func (g *astGen) unpackTuple(tupleExpr ast.Expr, count int) []ast.Expr {
+	if count <= 0 {
+		return nil
+	}
+	if count == 1 {
+		return []ast.Expr{tupleExpr}
+	}
+	if tupleExpr.Kind == ast.ExprTuple && len(tupleExpr.Tuple) == count {
+		out := make([]ast.Expr, count)
+		for i, el := range tupleExpr.Tuple {
+			out[i] = g.bind("te", el)
+		}
+		return out
+	}
+	names := make([]string, count)
+	out := make([]ast.Expr, count)
+	for i := 0; i < count; i++ {
+		n := g.fresh("tp")
+		names[i] = n
+		out[i] = astIdent(n)
+	}
+	g.stmts = append(g.stmts, ast.AssignStmt{TuplePat: names, Value: tupleExpr})
+	return out
+}
+
+func (g *astGen) unpackTupleForShape(tupleExpr ast.Expr, s Shape) []ast.Expr {
+	return g.unpackTuple(tupleExpr, len(TupleChildShapes(s)))
+}
+
 func (g *astGen) finish(res ast.Expr) ast.Body {
 	return ast.Body{
 		Temps:   g.temps,
@@ -288,6 +322,53 @@ func astShapeCtor(sh Shape, args []ast.Expr) ast.Expr {
 
 func astTuple2(a, b ast.Expr) ast.Expr {
 	return ast.Expr{Kind: ast.ExprTuple, Tuple: []ast.Expr{a, b}}
+}
+
+func astMakeTuple(elems []ast.Expr) ast.Expr {
+	if len(elems) == 0 {
+		return astZeroCot()
+	}
+	if len(elems) == 1 {
+		return elems[0]
+	}
+	cp := make([]ast.Expr, len(elems))
+	copy(cp, elems)
+	return ast.Expr{Kind: ast.ExprTuple, Tuple: cp}
+}
+
+func astPrependTupleElem(g *astGen, head, tail ast.Expr, arity int) ast.Expr {
+	if arity >= 3 {
+		if tail.Kind == ast.ExprTuple && len(tail.Tuple) == arity-1 {
+			elems := make([]ast.Expr, 0, arity)
+			elems = append(elems, head)
+			elems = append(elems, tail.Tuple...)
+			return ast.Expr{Kind: ast.ExprTuple, Tuple: elems}
+		}
+		tailParts := g.unpackTuple(tail, arity-1)
+		elems := make([]ast.Expr, 0, arity)
+		elems = append(elems, head)
+		elems = append(elems, tailParts...)
+		return ast.Expr{Kind: ast.ExprTuple, Tuple: elems}
+	}
+	return astTuple2(head, tail)
+}
+
+func astPairLeftForShape(g *astGen, expr ast.Expr, srcShape Shape) ast.Expr {
+	if srcShape.TupleArity >= 3 {
+		parts := g.unpackTuple(expr, srcShape.TupleArity)
+		return parts[0]
+	}
+	l, _ := g.unpackPair(expr)
+	return l
+}
+
+func astPairRightForShape(g *astGen, expr ast.Expr, srcShape Shape) ast.Expr {
+	if srcShape.TupleArity >= 3 {
+		parts := g.unpackTuple(expr, srcShape.TupleArity)
+		return astMakeTuple(parts[1:])
+	}
+	_, r := g.unpackPair(expr)
+	return r
 }
 
 func astBlock(params []string, body ast.Body) ast.Expr {
@@ -360,15 +441,16 @@ func buildZeroExpr(g *astGen, s Shape, dimWitness map[string]ast.Expr) (ast.Expr
 	case KindBool:
 		return astBool(false), nil
 	case KindPair:
-		l, err := buildZeroExpr(g, *s.Left, dimWitness)
-		if err != nil {
-			return ast.Expr{}, err
+		children := TupleChildShapes(s)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			ez, err := buildZeroExpr(g, ch, dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			elems[i] = ez
 		}
-		r, err := buildZeroExpr(g, *s.Right, dimWitness)
-		if err != nil {
-			return ast.Expr{}, err
-		}
-		return astTuple2(l, r), nil
+		return astMakeTuple(elems), nil
 	case KindShape:
 		fields := make([]ast.Expr, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {
@@ -408,9 +490,13 @@ func buildNonFloatCotZeroExpr(g *astGen, s Shape, witness ast.Expr) ast.Expr {
 	case KindZeroCot:
 		return astZeroCot()
 	case KindPair:
-		va := g.bind("zpa", witness)
-		al, ar := g.unpackPair(va)
-		return astTuple2(buildNonFloatCotZeroExpr(g, *s.Left, al), buildNonFloatCotZeroExpr(g, *s.Right, ar))
+		children := TupleChildShapes(s)
+		parts := g.unpackTupleForShape(g.bind("zpa", witness), s)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			elems[i] = buildNonFloatCotZeroExpr(g, ch, parts[i])
+		}
+		return astMakeTuple(elems)
 	case KindShape:
 		va := g.bind("zsa", witness)
 		fields := make([]ast.Expr, len(s.SlotShapes))
@@ -439,16 +525,24 @@ func coerceCotToSlotShape(g *astGen, expr ast.Expr, cotSh, slotSh Shape, dimWitn
 	}
 	switch slotSh.Kind {
 	case KindPair:
-		l, r := g.unpackPair(g.bind("csl", expr))
-		cl, err := coerceCotToSlotShape(g, l, *cotSh.Left, *slotSh.Left, dimWitness)
-		if err != nil {
-			return ast.Expr{}, err
+		slotChildren := TupleChildShapes(slotSh)
+		cotChildren := TupleChildShapes(cotSh)
+		parts := g.unpackTuple(g.bind("csl", expr), len(slotChildren))
+		elems := make([]ast.Expr, len(slotChildren))
+		for i := range slotChildren {
+			var chCot Shape
+			if i < len(cotChildren) {
+				chCot = cotChildren[i]
+			} else {
+				chCot = ScalarShape(KindZeroCot)
+			}
+			ce, err := coerceCotToSlotShape(g, parts[i], chCot, slotChildren[i], dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			elems[i] = ce
 		}
-		cr, err := coerceCotToSlotShape(g, r, *cotSh.Right, *slotSh.Right, dimWitness)
-		if err != nil {
-			return ast.Expr{}, err
-		}
-		return astTuple2(cl, cr), nil
+		return astMakeTuple(elems), nil
 	case KindArray:
 		pe := g.freshParam("cse")
 		sg := g.subGen()
@@ -472,11 +566,20 @@ func coerceSlotToCotShape(g *astGen, expr ast.Expr, slotSh, cotSh Shape) ast.Exp
 	}
 	switch slotSh.Kind {
 	case KindPair:
-		l, r := g.unpackPair(g.bind("scl", expr))
-		return astTuple2(
-			coerceSlotToCotShape(g, l, *slotSh.Left, *cotSh.Left),
-			coerceSlotToCotShape(g, r, *slotSh.Right, *cotSh.Right),
-		)
+		slotChildren := TupleChildShapes(slotSh)
+		cotChildren := TupleChildShapes(cotSh)
+		parts := g.unpackTuple(g.bind("scl", expr), len(slotChildren))
+		elems := make([]ast.Expr, len(slotChildren))
+		for i := range slotChildren {
+			var chCot Shape
+			if i < len(cotChildren) {
+				chCot = cotChildren[i]
+			} else {
+				chCot = ScalarShape(KindZeroCot)
+			}
+			elems[i] = coerceSlotToCotShape(g, parts[i], slotChildren[i], chCot)
+		}
+		return astMakeTuple(elems)
 	case KindArray:
 		pe := g.freshParam("sce")
 		sg := g.subGen()
@@ -496,21 +599,18 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 	case KindFloat, KindFloat64, KindFloatLit:
 		return g.prim(ast.OpAdd, a, b)
 	case KindPair:
-		va := g.bind("pa", a)
-		vb := g.bind("pb", b)
-		al, ar := g.unpackPair(va)
-		bl, br := g.unpackPair(vb)
-		if !shapeHasFloat(*s.Left) {
-			sumR := buildAddCotExpr(g, *s.Right, ar, br)
-			return astTuple2(buildNonFloatCotZeroExpr(g, *s.Left, al), sumR)
+		children := TupleChildShapes(s)
+		aParts := g.unpackTupleForShape(g.bind("pa", a), s)
+		bParts := g.unpackTupleForShape(g.bind("pb", b), s)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			if !shapeHasFloat(ch) {
+				elems[i] = buildNonFloatCotZeroExpr(g, ch, aParts[i])
+			} else {
+				elems[i] = buildAddCotExpr(g, ch, aParts[i], bParts[i])
+			}
 		}
-		if !shapeHasFloat(*s.Right) {
-			sumL := buildAddCotExpr(g, *s.Left, al, bl)
-			return astTuple2(sumL, buildNonFloatCotZeroExpr(g, *s.Right, ar))
-		}
-		sumL := buildAddCotExpr(g, *s.Left, al, bl)
-		sumR := buildAddCotExpr(g, *s.Right, ar, br)
-		return astTuple2(sumL, sumR)
+		return astMakeTuple(elems)
 	case KindShape:
 		va := g.bind("sa", a)
 		vb := g.bind("sb", b)
@@ -571,11 +671,14 @@ func buildCastCotExpr(g *astGen, dv ast.Expr, fromCotSh, toCotSh Shape) ast.Expr
 		return g.prim(ast.OpToF64, dv)
 	}
 	if fromCotSh.Kind == KindPair && toCotSh.Kind == KindPair {
-		l, r := g.unpackPair(g.bind("cp", dv))
-		return astTuple2(
-			buildCastCotExpr(g, l, *fromCotSh.Left, *toCotSh.Left),
-			buildCastCotExpr(g, r, *fromCotSh.Right, *toCotSh.Right),
-		)
+		fromChildren := TupleChildShapes(fromCotSh)
+		toChildren := TupleChildShapes(toCotSh)
+		parts := g.unpackTuple(g.bind("cp", dv), len(fromChildren))
+		elems := make([]ast.Expr, len(toChildren))
+		for i := range toChildren {
+			elems[i] = buildCastCotExpr(g, parts[i], fromChildren[i], toChildren[i])
+		}
+		return astMakeTuple(elems)
 	}
 	if fromCotSh.Kind == KindShape && toCotSh.Kind == KindShape && len(fromCotSh.SlotShapes) == len(toCotSh.SlotShapes) {
 		v := g.bind("cs", dv)
@@ -2299,35 +2402,11 @@ func packTapeTupleShape(shapes []Shape) Shape {
 }
 
 func packTapeTupleExpr(exprs []ast.Expr) ast.Expr {
-	if len(exprs) == 0 {
-		return astZeroCot()
-	}
-	if len(exprs) == 1 {
-		return exprs[0]
-	}
-	cur := exprs[len(exprs)-1]
-	for i := len(exprs) - 2; i >= 0; i-- {
-		cur = astTuple2(exprs[i], cur)
-	}
-	return cur
+	return astMakeTuple(exprs)
 }
 
 func unpackTapeTupleExpr(g *astGen, packed ast.Expr, shapes []Shape) []ast.Expr {
-	if len(shapes) == 0 {
-		return nil
-	}
-	if len(shapes) == 1 {
-		return []ast.Expr{packed}
-	}
-	out := make([]ast.Expr, len(shapes))
-	cur := packed
-	for i := 0; i < len(shapes)-1; i++ {
-		l, r := g.unpackPair(cur)
-		out[i] = l
-		cur = r
-	}
-	out[len(shapes)-1] = cur
-	return out
+	return g.unpackTuple(packed, len(shapes))
 }
 
 func formatADFloatLitExpr(fk Kind, val float64) ast.Expr {
@@ -2352,13 +2431,11 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 		case opLitZeroCot:
 			expr = astZeroCot()
 		case opPairMake:
-			expr = astTuple2(env[st.Args[0]], env[st.Args[1]])
+			expr = astPrependTupleElem(g, env[st.Args[0]], env[st.Args[1]], st.DstShape.TupleArity)
 		case opPairLeft:
-			l, _ := g.unpackPair(env[st.Args[0]])
-			expr = l
+			expr = astPairLeftForShape(g, env[st.Args[0]], fn.VarShapes[st.Args[0]])
 		case opPairRight:
-			_, r := g.unpackPair(env[st.Args[0]])
-			expr = r
+			expr = astPairRightForShape(g, env[st.Args[0]], fn.VarShapes[st.Args[0]])
 		case opShapeMake:
 			flds := make([]ast.Expr, len(st.Args))
 			for i, a := range st.Args {
@@ -3099,13 +3176,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			case opLitZeroCot:
 				dstExpr = astZeroCot()
 			case opPairMake:
-				dstExpr = astTuple2(env[st.Args[0]], env[st.Args[1]])
+				dstExpr = astPrependTupleElem(g, env[st.Args[0]], env[st.Args[1]], st.DstShape.TupleArity)
 			case opPairLeft:
-				l, _ := g.unpackPair(env[st.Args[0]])
-				dstExpr = l
+				dstExpr = astPairLeftForShape(g, env[st.Args[0]], fn.VarShapes[st.Args[0]])
 			case opPairRight:
-				_, r := g.unpackPair(env[st.Args[0]])
-				dstExpr = r
+				dstExpr = astPairRightForShape(g, env[st.Args[0]], fn.VarShapes[st.Args[0]])
 			case opShapeMake:
 				flds := make([]ast.Expr, len(st.Args))
 				for j, a := range st.Args {
@@ -3879,13 +3954,12 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						}
 						dimsExpr := tapeExprs[pl.tapeStart]
 						deltaExpr := tapeExprs[pl.tapeStart+1]
-						dx, rest := eg.unpackPair(deltaExpr)
-						dy, dz := eg.unpackPair(rest)
-						negDelta := ast.Expr{Kind: ast.ExprTuple, Tuple: []ast.Expr{
-							eg.prim(ast.OpNeg, dx),
-							eg.prim(ast.OpNeg, dy),
-							eg.prim(ast.OpNeg, dz),
-						}}
+						dParts := eg.unpackTuple(deltaExpr, 3)
+						negDelta := astMakeTuple([]ast.Expr{
+							eg.prim(ast.OpNeg, dParts[0]),
+							eg.prim(ast.OpNeg, dParts[1]),
+							eg.prim(ast.OpNeg, dParts[2]),
+						})
 						emitAdd(arrVar, eg.prim(ast.OpShift3D, dv, dimsExpr, negDelta))
 
 					case opBranch:
@@ -5605,7 +5679,9 @@ func normalizeTapeSlotShape(s Shape, inputDims map[string]bool) Shape {
 		}
 		return SymbolicArrayShape(s.DimSym, el)
 	case KindPair:
-		return PairShape(normalizeTapeSlotShape(*s.Left, inputDims), normalizeTapeSlotShape(*s.Right, inputDims))
+		out := PairShape(normalizeTapeSlotShape(*s.Left, inputDims), normalizeTapeSlotShape(*s.Right, inputDims))
+		out.TupleArity = s.TupleArity
+		return out
 	case KindShape:
 		slots := make([]Shape, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {

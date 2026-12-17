@@ -2290,7 +2290,9 @@ func (c *compiler) materializeData(v SymVal) (SymVal, error) {
 		if err != nil {
 			return SymVal{}, err
 		}
-		return SymVal{Kind: KindPair, Shape: PairShape(l.Shape, r.Shape), Left: &l, Right: &r}, nil
+		sh := PairShape(l.Shape, r.Shape)
+		sh.TupleArity = v.Shape.TupleArity
+		return SymVal{Kind: KindPair, Shape: sh, Left: &l, Right: &r}, nil
 	case KindShape:
 		fields := make([]SymVal, len(v.Fields))
 		for i := range v.Fields {
@@ -4314,7 +4316,9 @@ func promoteFloatLitsToF64Shape(s Shape) Shape {
 	case KindFloatLit:
 		return ScalarShape(KindFloat64)
 	case KindPair:
-		return PairShape(promoteFloatLitsToF64Shape(*s.Left), promoteFloatLitsToF64Shape(*s.Right))
+		out := PairShape(promoteFloatLitsToF64Shape(*s.Left), promoteFloatLitsToF64Shape(*s.Right))
+		out.TupleArity = s.TupleArity
+		return out
 	case KindShape:
 		slots := make([]Shape, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {
@@ -4739,7 +4743,12 @@ func (c *compiler) mergeEvaluatedBranch(
 			if err != nil {
 				return SymVal{}, err
 			}
-			return SymVal{Kind: KindPair, Shape: PairShape(l.Shape, r.Shape), Left: &l, Right: &r}, nil
+			sh := PairShape(l.Shape, r.Shape)
+			sh.TupleArity = tv.Shape.TupleArity
+			if sh.TupleArity == 0 {
+				sh.TupleArity = fv.Shape.TupleArity
+			}
+			return SymVal{Kind: KindPair, Shape: sh, Left: &l, Right: &r}, nil
 		case KindShape:
 			fields := make([]SymVal, len(tv.Fields))
 			for i := range tv.Fields {

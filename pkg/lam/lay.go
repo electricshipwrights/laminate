@@ -231,9 +231,11 @@ func (v LayVal) AsBufView() (*LayBufView, error) {
 			return nil, fmt.Errorf("cannot zip buffers of mismatched dimensions %s and %s in '{ ... }'",
 				lv.Dim.Display(), rv.Dim.Display())
 		}
+		elSh := PairShape(lv.ElemShape, rv.ElemShape)
+		elSh.TupleArity = v.TupleArity
 		return &LayBufView{
 			Kind:      LayViewZip,
-			ElemShape: PairShape(lv.ElemShape, rv.ElemShape),
+			ElemShape: elSh,
 			Dim:       lv.Dim,
 			Left:      lv,
 			Right:     rv,
@@ -1047,6 +1049,47 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 		), nil
 	}
 	if v.Kind == LayValPair {
+		if v.TupleArity >= 3 {
+			elemExprs := make([]ast.Expr, v.TupleArity)
+			elemShapes := make([]Shape, v.TupleArity)
+			var inVars []string
+			var inShapes []Shape
+			seenIn := map[string]bool{}
+			cur := v
+			for i := 0; i < v.TupleArity; i++ {
+				var part LayVal
+				if i < v.TupleArity-1 && cur.Kind == LayValPair {
+					part = *cur.Left
+					cur = *cur.Right
+				} else {
+					part = cur
+				}
+				ph, err := l.packHostVal(part)
+				if err != nil {
+					return LayVal{}, err
+				}
+				pc := DefaultConcreteShape(ph.HostShape)
+				pc.TupleArity = ph.HostShape.TupleArity
+				phC, err := l.coerceHostToConcrete(ph, pc)
+				if err != nil {
+					return LayVal{}, err
+				}
+				elemExprs[i] = astIdent(phC.HostVar)
+				elemShapes[i] = pc
+				if !seenIn[phC.HostVar] {
+					seenIn[phC.HostVar] = true
+					inVars = append(inVars, phC.HostVar)
+					inShapes = append(inShapes, pc)
+				}
+			}
+			return l.emitHostExpr(
+				ast.Expr{Kind: ast.ExprTuple, Tuple: elemExprs},
+				inVars,
+				inShapes,
+				nil,
+				TupleShape(elemShapes),
+			), nil
+		}
 		lh, err := l.packHostVal(*v.Left)
 		if err != nil {
 			return LayVal{}, err
@@ -1056,7 +1099,9 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 			return LayVal{}, err
 		}
 		lc := DefaultConcreteShape(lh.HostShape)
+		lc.TupleArity = lh.HostShape.TupleArity
 		rc := DefaultConcreteShape(rh.HostShape)
+		rc.TupleArity = rh.HostShape.TupleArity
 		lhC, err := l.coerceHostToConcrete(lh, lc)
 		if err != nil {
 			return LayVal{}, err
@@ -1067,10 +1112,18 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 		}
 		sh := PairShape(lc, rc)
 		sh.TupleArity = v.TupleArity
+		var inVars []string
+		var inShapes []Shape
+		inVars = append(inVars, lhC.HostVar)
+		inShapes = append(inShapes, lc)
+		if rhC.HostVar != lhC.HostVar {
+			inVars = append(inVars, rhC.HostVar)
+			inShapes = append(inShapes, rc)
+		}
 		return l.emitHostExpr(
 			astTuple2(astIdent(lhC.HostVar), astIdent(rhC.HostVar)),
-			[]string{lhC.HostVar, rhC.HostVar},
-			[]Shape{lc, rc},
+			inVars,
+			inShapes,
 			nil,
 			sh,
 		), nil
@@ -2018,7 +2071,7 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 			Kind: LayValBuf,
 			View: &LayBufView{
 				Kind:      LayViewZip,
-				ElemShape: PairShape(view.ElemShape, otherView.ElemShape),
+				ElemShape: TupleShape([]Shape{view.ElemShape, otherView.ElemShape}),
 				Dim:       view.Dim,
 				Left:      view,
 				Right:     otherView,

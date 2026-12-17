@@ -386,36 +386,257 @@ func peCheckScalaLitRange(dialect ast.SyntaxDialect, v peVal, targetKind Kind) e
 	return nil
 }
 
-func peCheckScalaLitRangeTree(dialect ast.SyntaxDialect, v peVal) error {
+func peCheckScalaLitRangeTreeForKind(dialect ast.SyntaxDialect, v peVal, targetKind Kind) error {
 	if dialect != ast.DialectScala {
 		return nil
 	}
 	switch v.shape.Kind {
 	case KindFloatLit:
-		return peCheckScalaLitRange(dialect, v, KindFloat)
+		return peCheckScalaLitRange(dialect, v, targetKind)
 	case KindPair:
 		if v.left != nil {
-			if err := peCheckScalaLitRangeTree(dialect, *v.left); err != nil {
+			if err := peCheckScalaLitRangeTreeForKind(dialect, *v.left, targetKind); err != nil {
 				return err
 			}
 		}
 		if v.right != nil {
-			return peCheckScalaLitRangeTree(dialect, *v.right)
+			return peCheckScalaLitRangeTreeForKind(dialect, *v.right, targetKind)
 		}
 	case KindShape:
 		for _, fv := range v.fields {
-			if err := peCheckScalaLitRangeTree(dialect, fv); err != nil {
+			if err := peCheckScalaLitRangeTreeForKind(dialect, fv, targetKind); err != nil {
 				return err
 			}
 		}
 	case KindArray:
 		for _, ev := range v.knownElems {
-			if err := peCheckScalaLitRangeTree(dialect, ev); err != nil {
+			if err := peCheckScalaLitRangeTreeForKind(dialect, ev, targetKind); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func peCheckScalaLitRangeTree(dialect ast.SyntaxDialect, v peVal) error {
+	return peCheckScalaLitRangeTreeForKind(dialect, v, KindFloat)
+}
+
+func specializeShapeFloatLitsToKind(s Shape, fk Kind) Shape {
+	if fk == KindFloat64 {
+		return promoteFloatLitsToF64Shape(s)
+	}
+	return DefaultConcreteShape(s)
+}
+
+func (pe *partialEvaluator) makePolymorphicCompositeVal(
+	sh Shape,
+	checkRange func(fk Kind) error,
+	emitAtKind func(cb *peBuilder, fk Kind, allowLazyFault bool) (ast.Expr, error),
+) peVal {
+	cache32 := map[*peBuilder]ast.Expr{}
+	cache64 := map[*peBuilder]ast.Expr{}
+	getBase := func(cb *peBuilder, fk Kind, allowLazyFault bool) (ast.Expr, error) {
+		if checkRange != nil {
+			if err := checkRange(fk); err != nil {
+				return ast.Expr{}, err
+			}
+		}
+		cache := cache32
+		if fk == KindFloat64 {
+			cache = cache64
+		}
+		if e, ok := cache[cb]; ok {
+			return e, nil
+		}
+		raw, err := emitAtKind(cb, fk, allowLazyFault)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		bound := cb.bind("poly", raw)
+		cache[cb] = bound
+		return bound, nil
+	}
+
+	var buildNode func(curSh Shape, proj func(cb *peBuilder, base ast.Expr) ast.Expr) peVal
+	buildNode = func(curSh Shape, proj func(cb *peBuilder, base ast.Expr) ast.Expr) peVal {
+		mkLazy := func() func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
+			return func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
+				base, err := getBase(tb, KindFloat, allowLazyFault)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return proj(tb, base), nil
+			}
+		}
+		mkCoerce := func(nodeSh Shape) func(cb *peBuilder, target Shape) (peVal, bool, error) {
+			return func(cb *peBuilder, target Shape) (peVal, bool, error) {
+				if shapeHasFloatLit(target) {
+					return peVal{}, false, nil
+				}
+				fk := KindFloat
+				if peShapeHasFloat64(target) {
+					fk = KindFloat64
+				}
+				wantSh := specializeShapeFloatLitsToKind(nodeSh, fk)
+				if !wantSh.Equal(target) {
+					return peVal{}, false, nil
+				}
+				base, err := getBase(cb, fk, false)
+				if err != nil {
+					return peVal{}, true, err
+				}
+				return peDynamicFromExpr(cb, proj(cb, base), target), true, nil
+			}
+		}
+
+		switch curSh.Kind {
+		case KindFloatLit:
+			return peVal{
+				shape:        curSh,
+				lazyExpr:     mkLazy(),
+				polyCoerceFn: mkCoerce(curSh),
+			}
+		case KindShape:
+			fields := make([]peVal, len(curSh.SlotShapes))
+			for i, sl := range curSh.SlotShapes {
+				sn := curSh.SlotNames[i]
+				fields[i] = buildNode(sl, func(cb *peBuilder, base ast.Expr) ast.Expr {
+					return astSlotRead(base, sn)
+				})
+			}
+			return peVal{
+				shape:        curSh,
+				fields:       fields,
+				lazyExpr:     mkLazy(),
+				polyCoerceFn: mkCoerce(curSh),
+			}
+		case KindPair:
+			type lrPair struct{ l, r ast.Expr }
+			splitCache := map[*peBuilder]map[string]lrPair{}
+			getSplit := func(cb *peBuilder, base ast.Expr) lrPair {
+				m := splitCache[cb]
+				if m == nil {
+					m = map[string]lrPair{}
+					splitCache[cb] = m
+				}
+				key := base.Sym
+				if key != "" {
+					if p, ok := m[key]; ok {
+						return p
+					}
+				}
+				ln, rn := cb.freshName("pl"), cb.freshName("pr")
+				cb.temps = append(cb.temps, ln, rn)
+				cb.assigns = append(cb.assigns, ast.AssignStmt{TuplePat: []string{ln, rn}, Value: base})
+				p := lrPair{l: astIdent(ln), r: astIdent(rn)}
+				if key != "" {
+					m[key] = p
+				}
+				return p
+			}
+			lVal := buildNode(*curSh.Left, func(cb *peBuilder, base ast.Expr) ast.Expr {
+				return getSplit(cb, base).l
+			})
+			rVal := buildNode(*curSh.Right, func(cb *peBuilder, base ast.Expr) ast.Expr {
+				return getSplit(cb, base).r
+			})
+			return peVal{
+				shape:        curSh,
+				left:         &lVal,
+				right:        &rVal,
+				lazyExpr:     mkLazy(),
+				polyCoerceFn: mkCoerce(curSh),
+			}
+		default:
+			return peVal{
+				shape:    curSh,
+				lazyExpr: mkLazy(),
+			}
+		}
+	}
+
+	return buildNode(sh, func(_ *peBuilder, base ast.Expr) ast.Expr { return base })
+}
+
+func (pe *partialEvaluator) wrapPolyUnaryFloat(op ast.PrimOp, recv peVal) peVal {
+	origRecv := recv
+	return pePropagateScalaLitRange(peVal{
+		shape: ScalarShape(KindFloatLit),
+		lazyExpr: func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
+			c32, err := pe.coerceValToShape(tb, origRecv, ScalarShape(KindFloat))
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			re32, err := pe.valToExpr(tb, c32, allowLazyFault)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			return pe.prim(op, re32), nil
+		},
+		polyCoerceFn: func(cb *peBuilder, target Shape) (peVal, bool, error) {
+			if !IsFloatKind(target.Kind) || target.Kind == KindFloatLit {
+				return peVal{}, false, nil
+			}
+			cT, err := pe.coerceValToShape(cb, origRecv, ScalarShape(target.Kind))
+			if err != nil {
+				return peVal{}, true, err
+			}
+			reT, err := pe.valToExpr(cb, cT, false)
+			if err != nil {
+				return peVal{}, true, err
+			}
+			return peDynamicFromExpr(cb, pe.prim(op, reT), ScalarShape(target.Kind)), true, nil
+		},
+	}, origRecv)
+}
+
+func (pe *partialEvaluator) wrapPolyBinaryFloat(op ast.PrimOp, lhs, rhs peVal) peVal {
+	origL, origR := lhs, rhs
+	return pePropagateScalaLitRange(peVal{
+		shape: ScalarShape(KindFloatLit),
+		lazyExpr: func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
+			cL, err := pe.coerceValToShape(tb, origL, ScalarShape(KindFloat))
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			cR, err := pe.coerceValToShape(tb, origR, ScalarShape(KindFloat))
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			le, err := pe.valToExpr(tb, cL, allowLazyFault)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			re, err := pe.valToExpr(tb, cR, allowLazyFault)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			return pe.prim(op, le, re), nil
+		},
+		polyCoerceFn: func(cb *peBuilder, target Shape) (peVal, bool, error) {
+			if !IsFloatKind(target.Kind) || target.Kind == KindFloatLit {
+				return peVal{}, false, nil
+			}
+			cL, err := pe.coerceValToShape(cb, origL, ScalarShape(target.Kind))
+			if err != nil {
+				return peVal{}, true, err
+			}
+			cR, err := pe.coerceValToShape(cb, origR, ScalarShape(target.Kind))
+			if err != nil {
+				return peVal{}, true, err
+			}
+			le, err := pe.valToExpr(cb, cL, false)
+			if err != nil {
+				return peVal{}, true, err
+			}
+			re, err := pe.valToExpr(cb, cR, false)
+			if err != nil {
+				return peVal{}, true, err
+			}
+			return peDynamicFromExpr(cb, pe.prim(op, le, re), ScalarShape(target.Kind)), true, nil
+		},
+	}, origL, origR)
 }
 
 func peKnownZeroCot() peVal {
@@ -1993,6 +2214,11 @@ func (pe *partialEvaluator) constructShape(b *peBuilder, shapeName string, args 
 }
 
 func (pe *partialEvaluator) specializeValToReturnShape(b *peBuilder, v peVal, retSym Shape) (peVal, error) {
+	if v.polyCoerceFn != nil && shapeHasFloatLit(v.shape) && !shapeHasFloatLit(retSym) {
+		if cv, handled, err := v.polyCoerceFn(b, DefaultConcreteShape(retSym)); handled || err != nil {
+			return cv, err
+		}
+	}
 	if v.shape.Kind == KindFloatLit && IsFloatKind(retSym.Kind) {
 		return pe.coerceValToShape(b, v, ScalarShape(retSym.Kind))
 	}
@@ -2190,13 +2416,6 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 					lazyExpr:       v.lazyExpr,
 				}, nil
 			}
-			if isDeeplyKnown(v) {
-				return peVal{
-					shape:          target,
-					knownElems:     elems,
-					sharedConstSym: new(string),
-				}, nil
-			}
 			origV := v
 			fmOrig, _ := firstFaultInVal(origV)
 			return peVal{
@@ -2317,6 +2536,11 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 				out.faultLazyExpr = cur.faultLazyExpr
 			}
 			return out, nil
+		}
+		if cur.polyCoerceFn != nil && shapeHasFloatLit(cur.shape) && !shapeHasFloatLit(sh) {
+			if cv, handled, err := cur.polyCoerceFn(b, sh); handled || err != nil {
+				return cv, err
+			}
 		}
 		switch cur.shape.Kind {
 		case KindFloat, KindFloat64, KindFloatLit:
@@ -2700,6 +2924,9 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 				}
 				return true, pePropagateScalaLitRange(peKnownFloat(fk, rf), recv, rhs), nil
 			}
+			if !isInt && fk == KindFloatLit && (recv.polyCoerceFn != nil || rhs.polyCoerceFn != nil) {
+				return true, pe.wrapPolyBinaryFloat(op, recv, rhs), nil
+			}
 			le, re, fkOut, err := pe.lowerBinaryNumericOperands(b, recv, rhs, isInt, fk)
 			if err != nil {
 				return true, peVal{}, err
@@ -2756,6 +2983,9 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 				}
 				return true, pePropagateScalaLitRange(peKnownFloat(fk, rf), recv, rhs), nil
 			}
+			if !isInt && fk == KindFloatLit && (recv.polyCoerceFn != nil || rhs.polyCoerceFn != nil) {
+				return true, pe.wrapPolyBinaryFloat(ast.OpDiv, recv, rhs), nil
+			}
 			le, re, fkOut, err := pe.lowerBinaryNumericOperands(b, recv, rhs, isInt, fk)
 			if err != nil {
 				return true, peVal{}, err
@@ -2805,6 +3035,9 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 				}
 				return true, pePropagateScalaLitRange(peKnownFloat(recv.shape.Kind, -recv.f64), recv), nil
 			}
+			if recv.shape.Kind == KindFloatLit && (recv.polyCoerceFn != nil || recv.intPromoted) {
+				return true, pe.wrapPolyUnaryFloat(ast.OpNeg, recv), nil
+			}
 			re, err := pe.valToExpr(b, recv, false)
 			if err != nil {
 				return true, peVal{}, err
@@ -2835,6 +3068,9 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 					return true, pe.makeUnaryFault(outSh, FaultNonFinite, fmt.Sprintf("%s: non-finite float result", opName), recv, op), nil
 				}
 				return true, peKnownFloat(fk, rf), nil
+			}
+			if fk == KindFloatLit && (recv.polyCoerceFn != nil || recv.intPromoted) {
+				return true, pe.wrapPolyUnaryFloat(op, recv), nil
 			}
 			re, err := pe.valToExpr(b, recv, false)
 			if err != nil {
@@ -2868,6 +3104,9 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 					xf = 0
 				}
 				return true, peKnownFloat(fk, math.Sqrt(xf)), nil
+			}
+			if fk == KindFloatLit && (recv.polyCoerceFn != nil || recv.intPromoted) {
+				return true, pe.wrapPolyUnaryFloat(ast.OpSqrt, recv), nil
 			}
 			re, err := pe.valToExpr(b, recv, false)
 			if err != nil {
@@ -3347,6 +3586,49 @@ func (pe *partialEvaluator) evalSolves(b *peBuilder, xVal, tolVal, q peVal, opNa
 					return pe.prim(ast.OpSolves, xe, te, blk), nil
 				}), nil
 			}
+		}
+	}
+
+	// When `unifiedX` remains polymorphic (`KindFloatLit` leaves, e.g. `(3.0).solves(1e-4) { s => s - n }`
+	// whose residual captures only `I32`/`Bool`) and neither `x` nor `resTol` has an unconditional fault,
+	// defer `F32` vs `F64` specialization until surrounding context requests a concrete float precision!
+	if shapeHasFloatLit(unifiedX) {
+		mx, _ := firstFaultInVal(xCoerced)
+		if mx == FaultNone && tolCoerced.fault == FaultNone {
+			origX, origTol := xCoerced, tolCoerced
+			return pe.makePolymorphicCompositeVal(
+				unifiedX,
+				func(targetFK Kind) error {
+					if err := peCheckScalaLitRangeTreeForKind(dialect, origX, targetFK); err != nil {
+						return err
+					}
+					return peCheckScalaLitRange(dialect, origTol, targetFK)
+				},
+				func(cb *peBuilder, targetFK Kind, allowLazyFault bool) (ast.Expr, error) {
+					targetXSh := specializeShapeFloatLitsToKind(unifiedX, targetFK)
+					xT, err := pe.coerceValToShape(cb, origX, targetXSh)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					tolT, err := pe.coerceValToShape(cb, origTol, ScalarShape(targetFK))
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					xe, err := pe.valToExpr(cb, xT, allowLazyFault)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					te, err := pe.valToExpr(cb, tolT, allowLazyFault)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					blk, _, err := buildResidualBlock(cb, targetXSh, allowLazyFault)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return pe.prim(ast.OpSolves, xe, te, blk), nil
+				},
+			), nil
 		}
 	}
 
@@ -4251,43 +4533,27 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, op a
 		if err != nil {
 			return peVal{}, true, err
 		}
-		if isDeeplyKnown(recv) && elSh.Kind == KindFloatLit {
+		if isDeeplyKnown(recv) && shapeHasFloatLit(elSh) {
 			ieBound := b.bind("idx", ie)
 			origRecv := recv
-			return peVal{
-				shape: elSh,
-				lazyExpr: func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
-					for _, el := range origRecv.knownElems {
-						if err := peCheckScalaLitRange(pe.dialect(), el, KindFloat); err != nil {
-							return ast.Expr{}, err
-						}
-					}
-					re32, err := pe.valToExpr(tb, origRecv, allowLazyFault)
+			return pe.makePolymorphicCompositeVal(
+				elSh,
+				func(targetFK Kind) error {
+					return peCheckScalaLitRangeTreeForKind(pe.dialect(), origRecv, targetFK)
+				},
+				func(cb *peBuilder, targetFK Kind, allowLazyFault bool) (ast.Expr, error) {
+					targetElSh := specializeShapeFloatLitsToKind(elSh, targetFK)
+					arrCoerced, err := pe.coerceValToShape(cb, origRecv, ArrayShape(len(origRecv.knownElems), targetElSh))
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return pe.prim(ast.OpAt, re32, ieBound), nil
-				},
-				polyCoerceFn: func(cb *peBuilder, target Shape) (peVal, bool, error) {
-					if !IsFloatKind(target.Kind) || target.Kind == KindFloatLit {
-						return peVal{}, false, nil
-					}
-					for _, el := range origRecv.knownElems {
-						if err := peCheckScalaLitRange(pe.dialect(), el, target.Kind); err != nil {
-							return peVal{}, true, err
-						}
-					}
-					arrCoerced, err := pe.coerceValToShape(cb, origRecv, ArrayShape(len(origRecv.knownElems), ScalarShape(target.Kind)))
+					reT, err := pe.valToExpr(cb, arrCoerced, allowLazyFault)
 					if err != nil {
-						return peVal{}, true, err
+						return ast.Expr{}, err
 					}
-					reT, err := pe.valToExpr(cb, arrCoerced, false)
-					if err != nil {
-						return peVal{}, true, err
-					}
-					return peDynamicFromExpr(cb, pe.prim(ast.OpAt, reT, ieBound), ScalarShape(target.Kind)), true, nil
+					return pe.prim(ast.OpAt, reT, ieBound), nil
 				},
-			}, true, nil
+			), true, nil
 		}
 		re, err := pe.valToExpr(b, recv, false)
 		if err != nil {

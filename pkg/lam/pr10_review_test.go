@@ -302,3 +302,156 @@ def fTabDyn(x, i) = x + Tab(i)
 		}
 	})
 }
+
+func TestPR10SecondReviewRegressions(t *testing.T) {
+	InitLamPrimitives()
+	f64Sh := ScalarShape(KindFloat64)
+	i32Sh := ScalarShape(KindInt)
+
+	// 1. Natural geometry field names (`cos`, `sin`, `size`, `exp`) and indexing an `Arr` field named `rows`.
+	t.Run("field_names_and_rows_field_indexing", func(t *testing.T) {
+		src := `
+case class Rot(cos, sin)
+case class Panel(size, w)
+case class Fl(mant, exp)
+case class W(rows) {
+  def at(i) = rows(i)
+}
+def check(x, i) = {
+  val r = Rot(0.6, 0.8)
+  val p = Panel(4.0, 0.5)
+  val f = Fl(1.5, 2.0)
+  val w = W(Arr(10.0, 20.0, 30.0))
+  x * (r.cos + r.sin) + p.size * p.w + f.mant * f.exp + w.at(i)
+}
+`
+		c, err := ast.ParseScalaLam(src)
+		if err != nil {
+			t.Fatalf("ParseScalaLam failed on Rot/Panel/Fl/W: %v", err)
+		}
+		md := c.ModuleMethodMap()["main.check"]
+		got := evalScalaBodyAllBackends(t, c, md.Body, md.Params, []Value{Float64Val(2.0), IntVal(1)}, 1e-12)
+		want := 2.0*(0.6+0.8) + 4.0*0.5 + 1.5*2.0 + 20.0
+		if math.Abs(got.AsF64()-want) > 1e-12 {
+			t.Fatalf("check(2.0, 1) = %.15g, want %.15g", got.AsF64(), want)
+		}
+	})
+
+	// 2. Literal `solves` whose residual captures only I32/Bool promoted to F64 across all backends + AD.
+	t.Run("literal_solves_with_int_capture_at_f64", func(t *testing.T) {
+		src := `
+def h3(c, n) = (3.0).solves(1e-4) { s => s - n } * c
+`
+		c, err := ast.ParseScalaLam(src)
+		if err != nil {
+			t.Fatalf("ParseScalaLam: %v", err)
+		}
+		md := c.ModuleMethodMap()["main.h3"]
+		got := evalScalaBodyAllBackends(t, c, md.Body, md.Params, []Value{Float64Val(2.5), IntVal(3)}, 1e-12)
+		if math.Abs(got.AsF64()-7.5) > 1e-12 {
+			t.Fatalf("h3(2.5, 3) = %.15g, want 7.5", got.AsF64())
+		}
+		gr, err := DifferentiateBody(c, md.Body, md.Params, GradOptions{InShapes: []Shape{f64Sh, i32Sh}})
+		if err != nil {
+			t.Fatalf("DifferentiateBody(h3) failed: %v", err)
+		}
+		gVal := evalScalaBodyAllBackends(t, c, gr.VJPBody, gr.ParamNames, []Value{Float64Val(2.5), IntVal(3), Float64Val(1.0)}, 1e-12)
+		if math.Abs(gVal.AsF64()-3.0) > 1e-12 {
+			t.Fatalf("h3 VJP = %.15g, want 3.0", gVal.AsF64())
+		}
+	})
+
+	// 3. Runtime-indexed polymorphic tables under unary/binary ops and struct/tuple elements at F64.
+	t.Run("runtime_indexed_poly_table_unary_and_struct_f64", func(t *testing.T) {
+		src := `
+case class G(w, scale)
+val Tab = Arr(0.1, 0.25, 0.3)
+val Gs  = Arr(G(0.1, 1.0), G(0.3, 0.5))
+def fNeg(x, i)  = (-Tab(i) * x + 0.1) * 1000000000.0
+def fSqrt(x, i) = Tab(i).sqrt * x
+def fGs(x, i)   = (Gs(i).w * x - 0.3) * 1000000000.0
+`
+		c, err := ast.ParseScalaLam(src)
+		if err != nil {
+			t.Fatalf("ParseScalaLam: %v", err)
+		}
+		mm := c.ModuleMethodMap()
+
+		mdNeg := mm["main.fNeg"]
+		gotNeg := evalScalaBodyAllBackends(t, c, mdNeg.Body, mdNeg.Params, []Value{Float64Val(1.0), IntVal(0)}, 1e-6)
+		if math.Abs(gotNeg.AsF64()) > 1e-4 {
+			t.Fatalf("fNeg(1.0, 0) rounded Tab(0) to F32: got %.15g, want 0", gotNeg.AsF64())
+		}
+
+		mdSqrt := mm["main.fSqrt"]
+		gotSqrt := evalScalaBodyAllBackends(t, c, mdSqrt.Body, mdSqrt.Params, []Value{Float64Val(3.0), IntVal(1)}, 1e-12)
+		if math.Abs(gotSqrt.AsF64()-1.5) > 1e-12 {
+			t.Fatalf("fSqrt(3.0, 1) = %.15g, want 1.5", gotSqrt.AsF64())
+		}
+
+		mdGs := mm["main.fGs"]
+		gotGs := evalScalaBodyAllBackends(t, c, mdGs.Body, mdGs.Params, []Value{Float64Val(1.0), IntVal(1)}, 1e-6)
+		if math.Abs(gotGs.AsF64()) > 1e-4 {
+			t.Fatalf("fGs(1.0, 1) rounded Gs(1).w to F32: got %.15g, want 0", gotGs.AsF64())
+		}
+	})
+
+	// 4. VM applies the same §2.2 literal range check as compiled backends (`x + 1e-30` at F64).
+	t.Run("vm_enforces_scala_literal_range_check", func(t *testing.T) {
+		c, err := ast.ParseScalaLam("def bad(x) = x + 1e-30\n")
+		if err != nil {
+			t.Fatalf("ParseScalaLam: %v", err)
+		}
+		md := c.ModuleMethodMap()["main.bad"]
+		_, vmErr := NewVM(c).EvalMethod(md, []Value{Float64Val(1.0)})
+		if vmErr == nil || !strings.Contains(vmErr.Error(), "1e-28") {
+			t.Fatalf("expected VM to reject x + 1e-30 at F64 with [1e-28, 1e35] range error, got: %v", vmErr)
+		}
+	})
+
+	// 5. Unified k-tuple AD: `if` branch saving >= 3 values and 3-tuple input parameters.
+	t.Run("unified_ktuple_ad_if_tape_and_triple_param", func(t *testing.T) {
+		src := `
+def ifSave3(e, k) = if (e > 0.0) e * k * e else e * k
+def tripleMul(p, x) = p._1 * p._2 * p._3 * x
+`
+		c, err := ast.ParseScalaLam(src)
+		if err != nil {
+			t.Fatalf("ParseScalaLam: %v", err)
+		}
+		mm := c.ModuleMethodMap()
+
+		mdIf := mm["main.ifSave3"]
+		grIf, err := DifferentiateBody(c, mdIf.Body, mdIf.Params, GradOptions{InShapes: []Shape{f64Sh, f64Sh}})
+		if err != nil {
+			t.Fatalf("DifferentiateBody(ifSave3) failed: %v", err)
+		}
+		gIf := evalScalaBodyAllBackends(t, c, grIf.VJPBody, grIf.ParamNames, []Value{Float64Val(2.0), Float64Val(3.0), Float64Val(1.0)}, 1e-12)
+		if math.Abs(gIf.Left.AsF64()-12.0) > 1e-12 || math.Abs(gIf.Right.AsF64()-4.0) > 1e-12 {
+			t.Fatalf("ifSave3 VJP = (%v, %v), want (12, 4)", gIf.Left.AsF64(), gIf.Right.AsF64())
+		}
+
+		tripleSh := TupleShape([]Shape{f64Sh, f64Sh, f64Sh})
+		mdTr := mm["main.tripleMul"]
+		grTr, err := DifferentiateBody(c, mdTr.Body, mdTr.Params, GradOptions{InShapes: []Shape{tripleSh, f64Sh}})
+		if err != nil {
+			t.Fatalf("DifferentiateBody(tripleMul) failed: %v", err)
+		}
+		if grTr.GradShapes[0].TupleArity != 3 {
+			t.Fatalf("expected 3-tuple cotangent TupleArity=3, got %d (%s)", grTr.GradShapes[0].TupleArity, grTr.GradShapes[0].String())
+		}
+		pVal, err := TupleVal([]Value{Float64Val(2.0), Float64Val(3.0), Float64Val(5.0)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gTr := evalScalaBodyAllBackends(t, c, grTr.VJPBody, grTr.ParamNames, []Value{pVal, Float64Val(7.0), Float64Val(1.0)}, 1e-12)
+		dp := *gTr.Left
+		dx := gTr.Right.AsF64()
+		if math.Abs(dp.Left.AsF64()-105.0) > 1e-12 ||
+			math.Abs(dp.Right.Left.AsF64()-70.0) > 1e-12 ||
+			math.Abs(dp.Right.Right.AsF64()-42.0) > 1e-12 ||
+			math.Abs(dx-30.0) > 1e-12 {
+			t.Fatalf("tripleMul VJP = (%s, %v), want ((105, 70, 42), 30)", dp.String(), dx)
+		}
+	})
+}

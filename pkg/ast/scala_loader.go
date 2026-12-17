@@ -1107,7 +1107,7 @@ func (sc *scalaFileScope) resolveExpr(e *Expr, instBySel map[string][]MethodDecl
 		}
 		if base.SendKind == SendValue && base.Op == OpNone && base.Selector != "" {
 			cands := instBySel[base.Selector]
-			if len(cands) == 0 && !(len(base.Args) == 0 && len(extra) == 0 && sc.allSlotNames[base.Selector]) && IsLayOnlyStageMethodName(base.Selector) {
+			if len(cands) == 0 && !(len(base.Args) == 0 && sc.allSlotNames[base.Selector]) && IsLayOnlyStageMethodName(base.Selector) {
 				return fmt.Errorf("'.%s' is a .lay buffer/view stage operation and cannot be used inside an untyped .lam file", base.Selector)
 			}
 			// Merge curried clauses if all candidate instance methods for `base.Selector` expect >1 parameter clauses.
