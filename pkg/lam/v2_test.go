@@ -1097,7 +1097,7 @@ kernel def goodDouble(x: F32): F32 = x * 2.0f
 	}
 
 	// 8. `BuildBenchmarkBinariesFromShapes` (`lam compile -dims`) overwrites stale `input.bin` in shared `-out`.
-	if backendMode == "both" {
+	if backendMode == "both" && HasMetalToolchain() { // builds C and Metal benchmark runners
 		tmpBuild := t.TempDir()
 		cSharedRaw, err := ast.ParseScalaLay(`
 package sharedout
