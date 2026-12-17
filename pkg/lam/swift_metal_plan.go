@@ -81,6 +81,24 @@ func newSwiftMetalModuleBuilder() *swiftMetalModuleBuilder {
 	}
 }
 
+// hostFaultWordCount is the number of 32-bit words in `layCTypeReg.faultType(s)`.
+func hostFaultWordCount(s Shape) int {
+	s = DefaultConcreteShape(s)
+	switch s.Kind {
+	case KindPair:
+		return 1 + hostFaultWordCount(*s.Left) + hostFaultWordCount(*s.Right)
+	case KindShape:
+		n := 1
+		for _, sl := range s.SlotShapes {
+			n += hostFaultWordCount(sl)
+		}
+		return n
+	case KindArray:
+		return 1 + s.ArrayLen*hostFaultWordCount(*s.Elem)
+	}
+	return 1
+}
+
 func (b *swiftMetalModuleBuilder) addConstDecls(decls []string) {
 	for _, d := range decls {
 		if !b.seenConstDecl[d] {
@@ -107,6 +125,9 @@ func (b *swiftMetalModuleBuilder) finishMetalSource(c *ast.Corpus) string {
 	msl.WriteString("\n")
 	for _, td := range b.mslReg.decls {
 		msl.WriteString(td + "\n\n")
+	}
+	for _, fd := range b.mslReg.faultDecls {
+		msl.WriteString(fd + "\n\n")
 	}
 	for _, es := range b.extraStructs {
 		msl.WriteString(es + "\n\n")
@@ -270,6 +291,10 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 			valBytes[hv] = 0
 		}
 		fltOffsets[hv] = appendAligned(fmt.Sprintf("uint %s_flt;", hv), 4, 4)
+		if isCompositeHostFaultShape(shC) {
+			// Per-leaf fault words, matching the C and Metal backends: reading one leaf must not raise another leaf's fault.
+			appendAligned(fmt.Sprintf("%s %s_eflt;", b.mslReg.faultType(shC), hv), 4*hostFaultWordCount(shC), 4)
+		}
 	}
 	if curOff == 0 {
 		appendAligned("uint _dummy;", 4, 4)
@@ -434,7 +459,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 					comp.knownConsts = peRes.KnownConsts
 					env := &symEnv{vars: make(map[string]SymVal)}
 					for i, hv := range hst.HostInVars {
-						env.vars[hv] = comp.attachFaultToSym(readTypedLValToSym(comp, "_args."+hv, peShapes[i]), "_args."+hv+"_flt")
+						env.vars[hv] = readHostVarSym(comp, "_args."+hv, "_args."+hv+"_flt", "_args."+hv+"_eflt", peShapes[i])
 					}
 					for _, bc := range hst.HostBufCaps {
 						bLen := mslDimExpr(bc.Dim)
@@ -460,20 +485,10 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 					if err != nil {
 						return err
 					}
-					var faults []string
-					outSz, _ := LayElemLayout(outConcrete, TargetMetal)
-					if outSz > 0 {
-						if err := writeSymToTypedLVal(comp, "_args."+hst.OutHostVar, resSym, outConcrete, &faults); err != nil {
-							return err
-						}
-					} else if resSym.FaultExpr != "" {
-						faults = append(faults, resSym.FaultExpr)
+					ov := "_args." + hst.OutHostVar
+					if err := writeHostVarSym(comp, ov, ov+"_flt", ov+"_eflt", resSym, outConcrete); err != nil {
+						return err
 					}
-					fe := comp.orFaultExprs(faults...)
-					if fe == "" {
-						fe = "0u"
-					}
-					comp.emit("_args.%s_flt = %s;", hst.OutHostVar, fe)
 					if comp.usesDF64 || comp.hasHoistedDF64 {
 						b.usesDF64 = true
 					}
@@ -563,8 +578,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 						env.vars[bp] = vs
 					}
 					for i, hc := range st.HostCaps {
-						hs := readTypedLValToSym(comp, "_args."+hc, st.HostCapShapes[i])
-						env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, "_args."+hc+"_flt")
+						env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
 					}
 					for _, bc := range st.BufCaps {
 						bLen := mslDimExpr(bc.Dim)
@@ -775,8 +789,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				}
 				env := &symEnv{vars: map[string]SymVal{fp.ElemParam: elSym}}
 				for i, hc := range st.HostCaps {
-					hs := readTypedLValToSym(comp, "_args."+hc, st.HostCapShapes[i])
-					env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, "_args."+hc+"_flt")
+					env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
 				}
 				for _, bc := range st.BufCaps {
 					bLen := mslDimExpr(bc.Dim)
@@ -910,6 +923,9 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				}
 				compP2.emit("uint _out_f = %s | atomic_load_explicit(fault_bits, memory_order_relaxed);", p2Flt)
 				compP2.emit("_args.%s_flt = _out_f;", st.OutHostVar)
+				if isCompositeHostFaultShape(st.AccShape) {
+					compP2.emit("_args.%s_eflt.top = _out_f;", st.OutHostVar)
+				}
 				compP2.emit("if (_out_f != 0u) atomic_fetch_or_explicit(fault_bits, _out_f, memory_order_relaxed);")
 				if compP2.usesDF64 {
 					b.usesDF64 = true
@@ -1062,8 +1078,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 					st.BlockPars[1]: pSym,
 				}}
 				for i, hc := range st.HostCaps {
-					hs := readTypedLValToSym(comp, "_args."+hc, st.HostCapShapes[i])
-					env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, "_args."+hc+"_flt")
+					env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
 				}
 				for _, bc := range st.BufCaps {
 					bLen := mslDimExpr(bc.Dim)
@@ -1357,6 +1372,10 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 						}
 						fmt.Fprintf(&hm, "    _args.%s_flt = ((_args.%s != 0u) ? _args.%s_flt : _args.%s_flt) | _args.%s_flt;\n",
 							bs.OutID, st.CondHostVar, bs.ThenID, bs.ElseID, st.CondHostVar)
+						if isCompositeHostFaultShape(bs.HostShape) {
+							fmt.Fprintf(&hm, "    _args.%s_eflt = (_args.%s != 0u) ? _args.%s_eflt : _args.%s_eflt;\n    _args.%s_eflt.top |= _args.%s_flt;\n",
+								bs.OutID, st.CondHostVar, bs.ThenID, bs.ElseID, bs.OutID, st.CondHostVar)
+						}
 					}
 					hm.WriteString("}")
 					addLocalStage(hmName, hm.String())
