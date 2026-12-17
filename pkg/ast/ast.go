@@ -1441,11 +1441,13 @@ func resolveExprQualifiers(e *Expr, aliasMap map[string]string, shapeMap map[str
 			if isShape {
 				ctorSel := sh.ConstructorSelector()
 				if e.Selector == ctorSel {
+					e.Op = OpNone
 					e.SendKind = SendShapeCtor
 					e.TargetShape = sh.Name
 					return nil
 				}
 				if e.Selector == "fromTuple:" && len(sh.Slots) >= 2 && len(sh.DimParams) == 0 {
+					e.Op = OpNone
 					e.SendKind = SendShapeFromTuple
 					e.TargetShape = sh.Name
 					return nil
@@ -1456,6 +1458,7 @@ func resolveExprQualifiers(e *Expr, aliasMap map[string]string, shapeMap map[str
 					return fmt.Errorf("kernel %q in module %s is a top-level entrypoint and cannot be called from an expression", e.Selector, targetMod)
 				}
 				if _, ok := modMethods[targetMod+"."+e.Selector]; ok {
+					e.Op = OpNone
 					e.SendKind = SendModuleMethod
 					e.TargetModule = targetMod
 					return nil
@@ -2431,8 +2434,27 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					addSpecCall(mk, argTags)
 					return knownMethodRet[mk], nil
 				default:
-					if !callerIsLay && IsLayOnlySelector(e.Selector) {
-						return "", fmt.Errorf("selector %q is a .lay stage primitive and cannot be used inside a .lam ply", e.Selector)
+					if !callerIsLay && (e.Op.IsLayOnly() || IsLayOnlySelector(e.Selector)) {
+						return "", fmt.Errorf("selector %q is a .lay stage primitive and cannot be used inside a .lam ply", FormatSendLabel(c.Dialect, e))
+					}
+					if e.Op == OpArrLit {
+						var elemTag string
+						for _, arg := range e.Args {
+							at, err := infer(arg)
+							if err != nil {
+								return "", err
+							}
+							if isSpeculative && at == "Invalid" {
+								return "Invalid", nil
+							}
+							if elemTag == "" && at != "" {
+								elemTag = at
+							}
+						}
+						if elemTag != "" {
+							return "Array:" + elemTag, nil
+						}
+						return "Array", nil
 					}
 					rt, err := infer(*e.Receiver)
 					if err != nil {
@@ -2453,8 +2475,8 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						baseRT = "Tuple"
 					}
 					argTags := make([]string, len(e.Args))
-					switch e.Selector {
-					case "collect:":
+					switch e.Op {
+					case OpMap:
 						if len(e.Args) == 1 {
 							br, err := inferBlock(e.Args[0], []string{arrayElemTag(rt)})
 							if err != nil {
@@ -2462,7 +2484,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							argTags[0] = br
 						}
-					case "with:collect:", "with:collect2d:":
+					case OpWithMap, OpTabulate2D:
 						if len(e.Args) == 2 {
 							ot, err := infer(e.Args[0])
 							if err != nil {
@@ -2478,7 +2500,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							argTags[1] = br
 						}
-					case "reduce2dWith:init:into:":
+					case OpReduce2D:
 						if len(e.Args) == 3 {
 							ot, err := infer(e.Args[0])
 							if err != nil {
@@ -2494,7 +2516,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							argTags[0], argTags[1], argTags[2] = ot, it, br
 						}
-					case "scatterAddFrom:using:":
+					case OpScatterAdd:
 						if len(e.Args) == 2 {
 							st, err := infer(e.Args[0])
 							if err != nil {
@@ -2506,7 +2528,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							argTags[0], argTags[1] = st, br
 						}
-					case "inject:into:", "scan:into:":
+					case OpFoldLeft, OpFold, OpScan:
 						if len(e.Args) == 2 {
 							it, err := infer(e.Args[0])
 							if err != nil {
@@ -2522,7 +2544,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							argTags[1] = br
 						}
-					case "ifTrue:ifFalse:":
+					case OpIf:
 						if len(e.Args) == 2 {
 							tTag, err := inferBlock(e.Args[0], nil)
 							if err != nil {
@@ -2546,11 +2568,21 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							argTags[idx] = at
 						}
 					}
-					if !isKnownValueSelector(e.Selector) {
+					if e.Op == OpTupleProj {
+						return "", nil
+					}
+					if e.Op == OpZip {
+						return "Array:Tuple", nil
+					}
+					if e.Op == OpNone && !isKnownValueSelector(e.Selector) {
 						return "", fmt.Errorf("unknown selector %q", e.Selector)
 					}
+					effSel := e.Selector
+					if effSel == "" && e.Op != OpNone {
+						effSel, _, _ = e.Op.SmalltalkSelector(len(e.Args))
+					}
 					if baseRT != "" && baseRT != "Block" {
-						if md, ok := c.LookupInstanceMethod(baseRT, e.Selector); ok {
+						if md, ok := c.LookupInstanceMethod(baseRT, effSel); ok {
 							if !callerIsLay && md.IsLay {
 								return "", fmt.Errorf(".lam ply cannot invoke .lay stage method %q (stratification violation)", md.Key())
 							}
@@ -2559,22 +2591,22 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							return knownMethodRet[md.Key()], nil
 						}
 						if callerIsLay && baseRT == "Array" {
-							if md, ok := c.LookupInstanceMethod("Buffer", e.Selector); ok {
+							if md, ok := c.LookupInstanceMethod("Buffer", effSel); ok {
 								addUnspecM(md.Key())
 								addSpecCall(md.Key(), argTags)
 								return knownMethodRet[md.Key()], nil
 							}
 						}
-						if bRet, ok := inferBuiltinOnBase(baseRT, rt, e.Selector, argTags); ok {
+						if bRet, ok := inferBuiltinOnBase(baseRT, rt, effSel, argTags); ok {
 							return bRet, nil
 						}
 						if sh, isSh := shapeMap[baseRT]; isSh {
-							if e.Selector == "f32" || e.Selector == "f64" {
+							if e.Op == OpToF32 || e.Op == OpToF64 {
 								return baseRT, nil
 							}
-							foundSlot := (e.Selector == "asTuple" && len(sh.Slots) >= 2)
+							foundSlot := (e.Op == OpAsTuple && len(sh.Slots) >= 2)
 							var slotRet string
-							if e.Selector == "asTuple" && len(sh.Slots) >= 2 {
+							if e.Op == OpAsTuple && len(sh.Slots) >= 2 {
 								sts := make([]string, len(sh.Slots))
 								for si, sl := range sh.Slots {
 									sts[si] = typeExprTag(sl.Type)
@@ -2587,11 +2619,11 @@ func (c *Corpus) ValidateAndSortDAG() error {
 									slotRet = typeExprTag(sl.Type)
 								}
 							}
-							if !foundSlot && !IsBuiltinMethodOnReceiver("Value", e.Selector) {
+							if !foundSlot && !IsBuiltinMethodOnReceiver("Value", effSel) {
 								if isSpeculative {
 									return "Invalid", nil
 								}
-								return "", fmt.Errorf("shape %s does not understand %q", baseRT, e.Selector)
+								return "", fmt.Errorf("shape %s does not understand %q", baseRT, FormatSendLabel(c.Dialect, e))
 							}
 							return slotRet, nil
 						}
@@ -2621,19 +2653,19 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							if strings.HasPrefix(crt, "Array:") {
 								cb = "Array"
 							}
-							if md, ok := c.LookupInstanceMethod(cb, e.Selector); ok {
+							if md, ok := c.LookupInstanceMethod(cb, effSel); ok {
 								anyValid = true
 								addUnspecM(md.Key())
 								addSpecCall(md.Key(), argTags)
 								addRet(knownMethodRet[md.Key()])
-							} else if bRet, ok := inferBuiltinOnBase(cb, crt, e.Selector, argTags); ok {
+							} else if bRet, ok := inferBuiltinOnBase(cb, crt, effSel, argTags); ok {
 								anyValid = true
 								addRet(bRet)
 							} else if sh, isSh := shapeMap[cb]; isSh {
-								if e.Selector == "f32" || e.Selector == "f64" {
+								if e.Op == OpToF32 || e.Op == OpToF64 {
 									anyValid = true
 									addRet(cb)
-								} else if e.Selector == "asTuple" && len(sh.Slots) >= 2 {
+								} else if e.Op == OpAsTuple && len(sh.Slots) >= 2 {
 									anyValid = true
 									addRet("Tuple")
 								} else {

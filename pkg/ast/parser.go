@@ -936,10 +936,12 @@ func (p *parser) parseKeywordExpr() (Expr, error) {
 		args = append(args, arg)
 	}
 	r := recv
+	sel := sb.String()
 	return Expr{
 		Kind:     ExprSend,
+		Op:       PrimOpFromSmalltalkSelector(sel),
 		Receiver: &r,
-		Selector: sb.String(),
+		Selector: sel,
 		Keywords: kws,
 		Args:     args,
 	}, nil
@@ -959,6 +961,7 @@ func (p *parser) parseLogicExpr() (Expr, error) {
 		l := left
 		left = Expr{
 			Kind:     ExprSend,
+			Op:       PrimOpFromSmalltalkSelector(op),
 			Receiver: &l,
 			Selector: op,
 			IsBinary: true,
@@ -997,6 +1000,7 @@ func (p *parser) parseCmpExpr() (Expr, error) {
 		l := left
 		return Expr{
 			Kind:     ExprSend,
+			Op:       PrimOpFromSmalltalkSelector(opTok.Text),
 			Receiver: &l,
 			Selector: opTok.Text,
 			IsBinary: true,
@@ -1020,6 +1024,7 @@ func (p *parser) parseAddExpr() (Expr, error) {
 		l := left
 		left = Expr{
 			Kind:     ExprSend,
+			Op:       PrimOpFromSmalltalkSelector(op),
 			Receiver: &l,
 			Selector: op,
 			IsBinary: true,
@@ -1043,6 +1048,7 @@ func (p *parser) parseMulExpr() (Expr, error) {
 		l := left
 		left = Expr{
 			Kind:     ExprSend,
+			Op:       PrimOpFromSmalltalkSelector(op),
 			Receiver: &l,
 			Selector: op,
 			IsBinary: true,
@@ -1066,6 +1072,7 @@ func (p *parser) parseUnaryExpr() (Expr, error) {
 		r := recv
 		recv = Expr{
 			Kind:     ExprSend,
+			Op:       PrimOpFromSmalltalkSelector(t.Text),
 			Receiver: &r,
 			Selector: t.Text,
 		}

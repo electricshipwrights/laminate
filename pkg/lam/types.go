@@ -34,6 +34,7 @@ func IsFloatKind(k Kind) bool {
 // Shape describes the static unboxed layout of any data value (excluding KindQuot).
 type Shape struct {
 	Kind       Kind
+	TupleArity int      // KindPair explicit tuple arity (>= 2 when constructed via TupleShape; 0 for raw PairShape spine)
 	Left       *Shape   // KindPair
 	Right      *Shape   // KindPair
 	Elem       *Shape   // KindArray
@@ -57,8 +58,64 @@ func TupleShape(elems []Shape) Shape {
 	cur := elems[len(elems)-1]
 	for i := len(elems) - 2; i >= 0; i-- {
 		cur = PairShape(elems[i], cur)
+		cur.TupleArity = len(elems) - i
 	}
 	return cur
+}
+
+// EffectiveTupleArity returns the arity (>= 2) of a KindPair tuple shape, preserving nested 2-tuples
+// like `(a, (b, c))` when TupleArity is explicitly recorded while counting raw PairShape spines otherwise.
+func EffectiveTupleArity(s Shape) int {
+	if s.Kind != KindPair {
+		return 0
+	}
+	if s.TupleArity >= 2 {
+		return s.TupleArity
+	}
+	n := 1
+	cur := &s
+	for cur.Kind == KindPair && cur.TupleArity == 0 {
+		n++
+		cur = cur.Right
+	}
+	if cur.Kind == KindPair && cur.TupleArity >= 2 {
+		n += cur.TupleArity - 1
+	}
+	return n
+}
+
+func formatNominalDestructureDiag(dialect ast.SyntaxDialect, shapeName string) string {
+	if dialect == ast.DialectScala {
+		return fmt.Sprintf("cannot destructure nominal case class %s with 'val (...) ='; use named field readers", shapeName)
+	}
+	return fmt.Sprintf("cannot destructure nominal shape %s with '{ ... } :='; use named slot readers or %q",
+		shapeName, ast.OpAsTuple.Format(dialect))
+}
+
+func corpusDialect(c *ast.Corpus) ast.SyntaxDialect {
+	if c != nil {
+		return c.Dialect
+	}
+	return ast.DialectSmalltalk
+}
+
+// ProjectTupleShape projects 1-based element `idx` (`._1`, `._2`, ...) from a KindPair tuple shape.
+func ProjectTupleShape(s Shape, idx int) (Shape, error) {
+	if s.Kind != KindPair {
+		return Shape{}, fmt.Errorf("cannot project ._%d on non-tuple %s", idx, s.String())
+	}
+	arity := EffectiveTupleArity(s)
+	if idx < 1 || idx > arity {
+		return Shape{}, fmt.Errorf("tuple of arity %d has no element ._%d", arity, idx)
+	}
+	cur := s
+	for step := 1; step < idx; step++ {
+		cur = *cur.Right
+	}
+	if idx < arity {
+		return *cur.Left, nil
+	}
+	return cur, nil
 }
 
 func NominalShape(name string, typeArgs []string, slotNames []string, slotShapes []Shape) Shape {
@@ -120,7 +177,9 @@ func DefaultConcreteShape(s Shape) Shape {
 	case KindFloatLit:
 		return ScalarShape(KindFloat)
 	case KindPair:
-		return PairShape(DefaultConcreteShape(*s.Left), DefaultConcreteShape(*s.Right))
+		out := PairShape(DefaultConcreteShape(*s.Left), DefaultConcreteShape(*s.Right))
+		out.TupleArity = s.TupleArity
+		return out
 	case KindShape:
 		slots := make([]Shape, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {
@@ -169,7 +228,12 @@ func UnifyShapes(a, b Shape) (Shape, bool) {
 		if !okL || !okR {
 			return Shape{}, false
 		}
-		return PairShape(l, r), true
+		out := PairShape(l, r)
+		out.TupleArity = a.TupleArity
+		if out.TupleArity == 0 {
+			out.TupleArity = b.TupleArity
+		}
+		return out, true
 	case KindShape:
 		if a.ShapeName != b.ShapeName || len(a.SlotShapes) != len(b.SlotShapes) {
 			return Shape{}, false
@@ -554,12 +618,16 @@ func ConstructNominalShape(shapeMap map[string]ast.ShapeDecl, sd ast.ShapeDecl, 
 // On a direct scalar receiver (`topLevel=true`), `i32` casts to `f64`/`f32`; inside `Tuple`s and `Shape`s,
 // `i32`, `bool`, and `ZeroCot` leaves remain unchanged (§3.3).
 func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, topLevel bool) (Shape, error) {
+	return CastShapeFloatPrecDialect(ast.DialectSmalltalk, shapeMap, s, toF64, topLevel)
+}
+
+func CastShapeFloatPrecDialect(dialect ast.SyntaxDialect, shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, topLevel bool) (Shape, error) {
 	targetKind := KindFloat
-	precName := "f32"
+	precName := ast.OpToF32.Format(dialect)
 	shapePrec := ""
 	if toF64 {
 		targetKind = KindFloat64
-		precName = "f64"
+		precName = ast.OpToF64.Format(dialect)
 		shapePrec = "f64"
 	}
 	switch s.Kind {
@@ -578,15 +646,17 @@ func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, 
 	case KindZeroCot:
 		return s, nil
 	case KindPair:
-		l, err := CastShapeFloatPrec(shapeMap, *s.Left, toF64, false)
+		l, err := CastShapeFloatPrecDialect(dialect, shapeMap, *s.Left, toF64, false)
 		if err != nil {
 			return Shape{}, err
 		}
-		r, err := CastShapeFloatPrec(shapeMap, *s.Right, toF64, false)
+		r, err := CastShapeFloatPrecDialect(dialect, shapeMap, *s.Right, toF64, false)
 		if err != nil {
 			return Shape{}, err
 		}
-		return PairShape(l, r), nil
+		out := PairShape(l, r)
+		out.TupleArity = s.TupleArity
+		return out, nil
 	case KindShape:
 		if sd, ok := shapeMap[s.ShapeName]; ok {
 			if len(sd.DimParams) > 0 {
@@ -599,7 +669,7 @@ func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, 
 				}
 				slots := make([]Shape, len(s.SlotShapes))
 				for i, sl := range s.SlotShapes {
-					cs, err := CastShapeFloatPrec(shapeMap, sl, toF64, false)
+					cs, err := CastShapeFloatPrecDialect(dialect, shapeMap, sl, toF64, false)
 					if err != nil {
 						return Shape{}, err
 					}
@@ -625,7 +695,7 @@ func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, 
 						elems := make([]Shape, len(t.Tuple))
 						for k := 0; k < len(t.Tuple)-1; k++ {
 							if curSh.Kind != KindPair {
-								return CastShapeFloatPrec(shapeMap, sl, toF64, false)
+								return CastShapeFloatPrecDialect(dialect, shapeMap, sl, toF64, false)
 							}
 							ce, err := castSlotByType(t.Tuple[k], *curSh.Left)
 							if err != nil {
@@ -653,7 +723,7 @@ func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, 
 						return SymbolicArrayShape(sl.DimSym, el), nil
 					}
 				}
-				return CastShapeFloatPrec(shapeMap, sl, toF64, false)
+				return CastShapeFloatPrecDialect(dialect, shapeMap, sl, toF64, false)
 			}
 			slots := make([]Shape, len(s.SlotShapes))
 			for i, sl := range s.SlotShapes {
@@ -667,7 +737,7 @@ func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, 
 		}
 		slots := make([]Shape, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {
-			cs, err := CastShapeFloatPrec(shapeMap, sl, toF64, false)
+			cs, err := CastShapeFloatPrecDialect(dialect, shapeMap, sl, toF64, false)
 			if err != nil {
 				return Shape{}, err
 			}
@@ -675,7 +745,7 @@ func CastShapeFloatPrec(shapeMap map[string]ast.ShapeDecl, s Shape, toF64 bool, 
 		}
 		return NominalShapeWithPrec(s.ShapeName, shapePrec, s.TypeArgs, s.SlotNames, slots), nil
 	case KindArray:
-		el, err := CastShapeFloatPrec(shapeMap, *s.Elem, toF64, false)
+		el, err := CastShapeFloatPrecDialect(dialect, shapeMap, *s.Elem, toF64, false)
 		if err != nil {
 			return Shape{}, err
 		}
@@ -736,14 +806,29 @@ func ShapeToTypeExpr(s Shape) ast.TypeExpr {
 	case KindZeroCot:
 		return ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}
 	case KindPair:
-		// Flatten right-nested spine `{ a. { b. c } }` -> `{ a. b. c }` for clean formatting.
+		if s.TupleArity >= 2 {
+			elems := make([]ast.TypeExpr, s.TupleArity)
+			cur := &s
+			for i := 0; i < s.TupleArity-1; i++ {
+				elems[i] = ShapeToTypeExpr(*cur.Left)
+				cur = cur.Right
+			}
+			elems[s.TupleArity-1] = ShapeToTypeExpr(*cur)
+			return ast.TypeExpr{Kind: ast.TypeTuple, Tuple: elems}
+		}
+		// Flatten right-nested raw PairShape spine `{ a. { b. c } }` -> `{ a. b. c }` for clean formatting.
 		var elems []ast.TypeExpr
 		cur := &s
-		for cur.Kind == KindPair {
+		for cur.Kind == KindPair && cur.TupleArity == 0 {
 			elems = append(elems, ShapeToTypeExpr(*cur.Left))
 			cur = cur.Right
 		}
-		elems = append(elems, ShapeToTypeExpr(*cur))
+		if cur.Kind == KindPair && cur.TupleArity >= 2 {
+			sub := ShapeToTypeExpr(*cur)
+			elems = append(elems, sub.Tuple...)
+		} else {
+			elems = append(elems, ShapeToTypeExpr(*cur))
+		}
 		return ast.TypeExpr{Kind: ast.TypeTuple, Tuple: elems}
 	case KindShape:
 		var targs []ast.DimSpec

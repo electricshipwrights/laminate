@@ -93,6 +93,7 @@ func TupleVal(elems []Value) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
+		cur.Shape.TupleArity = len(elems) - i
 	}
 	return cur, nil
 }
@@ -264,8 +265,8 @@ func CoerceValueToShape(v Value, target Shape) (Value, error) {
 	return v, nil
 }
 
-func castValueFloatPrec(shapeMap map[string]ast.ShapeDecl, v Value, toF64 bool, topLevel bool) (Value, error) {
-	newShape, err := CastShapeFloatPrec(shapeMap, v.Shape, toF64, topLevel)
+func castValueFloatPrec(dialect ast.SyntaxDialect, shapeMap map[string]ast.ShapeDecl, v Value, toF64 bool, topLevel bool) (Value, error) {
+	newShape, err := CastShapeFloatPrecDialect(dialect, shapeMap, v.Shape, toF64, topLevel)
 	if err != nil {
 		return Value{}, err
 	}
@@ -419,60 +420,8 @@ func ValuesApproxEqual(got, want Value, absTol, relTol float64) bool {
 // DefaultMaxSteps is the default execution step / loop-iteration budget shared by the VM and compiled backends.
 const DefaultMaxSteps = 25_000_000
 
-// LamPrimitives defines the 36 base `.lam` primitives of Value Smalltalk (§4.1).
-var LamPrimitives = []ast.PrimitiveInfo{
-	// Scalar Arithmetic (6)
-	{Name: "+", Category: "arith", Effect: "a + b -> Number", Desc: "Addition (i32 + i32 -> i32, else f32/f64; mixed f32+f64 requires cast)"},
-	{Name: "-", Category: "arith", Effect: "a - b -> Number", Desc: "Subtraction (i32 - i32 -> i32, else f32/f64; mixed f32-f64 requires cast)"},
-	{Name: "*", Category: "arith", Effect: "a * b -> Number", Desc: "Multiplication (i32 * i32 -> i32, else f32/f64; mixed f32*f64 requires cast)"},
-	{Name: "/", Category: "arith", Effect: "a / b -> Number", Desc: "Division (Euclidean i32 / i32, or f32/f64 division)"},
-	{Name: "%", Category: "arith", Effect: "a % b -> i32", Desc: "Euclidean integer remainder (i32 % i32)"},
-	{Name: "negated", Category: "arith", Effect: "x negated -> Number", Desc: "Unary arithmetic negation (-x)"},
-
-	// Transcendentals (4)
-	{Name: "sin", Category: "math", Effect: "x sin -> Float", Desc: "Sine in radians (SFU: 4.0 W_dyn in f32, 28.0 in f64)"},
-	{Name: "cos", Category: "math", Effect: "x cos -> Float", Desc: "Cosine in radians (SFU: 4.0 W_dyn in f32, 28.0 in f64)"},
-	{Name: "exp", Category: "math", Effect: "x exp -> Float", Desc: "Natural exponential e^x (SFU: 4.0 W_dyn in f32, 28.0 in f64)"},
-	{Name: "sqrt", Category: "math", Effect: "x sqrt -> Float", Desc: "Square root (SFU: 4.0/28.0 W_dyn, clamps tiny [-1e-6, 0] to 0)"},
-
-	// Precision Casts (2)
-	{Name: "f32", Category: "prec", Effect: "x f32 -> Val", Desc: "Shape-/tuple-recursive precision cast to f32 (0 ops on C99)"},
-	{Name: "f64", Category: "prec", Effect: "x f64 -> Val", Desc: "Shape-/tuple-recursive precision cast to f64 (double on C99, df64 on Metal)"},
-
-	// Comparisons & Logic (9)
-	{Name: "=", Category: "cmp", Effect: "a = b -> bool", Desc: "Scalar equality (numbers or booleans)"},
-	{Name: "~=", Category: "cmp", Effect: "a ~= b -> bool", Desc: "Scalar inequality (numbers or booleans)"},
-	{Name: "<", Category: "cmp", Effect: "a < b -> bool", Desc: "Scalar less-than"},
-	{Name: ">", Category: "cmp", Effect: "a > b -> bool", Desc: "Scalar greater-than"},
-	{Name: "<=", Category: "cmp", Effect: "a <= b -> bool", Desc: "Scalar less-than-or-equal"},
-	{Name: ">=", Category: "cmp", Effect: "a >= b -> bool", Desc: "Scalar greater-than-or-equal"},
-	{Name: "not", Category: "logic", Effect: "b not -> bool", Desc: "Boolean negation"},
-	{Name: "&", Category: "logic", Effect: "a & b -> bool", Desc: "Eager boolean AND"},
-	{Name: "|", Category: "logic", Effect: "a | b -> bool", Desc: "Eager boolean OR"},
-
-	// Conditionals (2)
-	{Name: "select:else:", Category: "mux", Effect: "b select: t else: f -> Val", Desc: "Eager branchless MUX on scalars, tuples, or value shapes"},
-	{Name: "ifTrue:ifFalse:", Category: "ctrl", Effect: "b ifTrue: [T] ifFalse: [F] -> Val", Desc: "Structured conditional evaluating only the chosen arm"},
-
-	// Block Unquoting (3)
-	{Name: "value", Category: "comb", Effect: "q value -> Val", Desc: "Inline 0-parameter compile-time block"},
-	{Name: "value:", Category: "comb", Effect: "q value: x -> Val", Desc: "Inline 1-parameter compile-time block"},
-	{Name: "value:value:", Category: "comb", Effect: "q value: x value: y -> Val", Desc: "Inline 2-parameter compile-time block"},
-
-	// Views & Indexing (6)
-	{Name: "iota", Category: "view", Effect: "n iota -> i32[n]", Desc: "0-based index array [0 .. n-1] (n positive integer literal)"},
-	{Name: "length", Category: "view", Effect: "arr length -> i32", Desc: "Array length as i32"},
-	{Name: "at:", Category: "view", Effect: "arr at: idx -> Elem", Desc: "0-based indexed element read arr[idx] (1.5 W_dyn)"},
-	{Name: "rotate:", Category: "view", Effect: "arr rotate: k -> T[N]", Desc: "Zero-copy cyclic 1D shift out[i] = arr[(i + k) mod N]"},
-	{Name: "sliceFrom:dropLast:", Category: "view", Effect: "arr sliceFrom: s dropLast: d -> T[M]", Desc: "Zero-copy subview arr[s : N - d] (s, d integer literals)"},
-	{Name: "shift3d:by:", Category: "view", Effect: "arr shift3d: dims by: delta -> T[N]", Desc: "Zero-copy cyclic 3D lattice shift over {nx. ny. nz}"},
-
-	// Second-Order Array Combinators (4)
-	{Name: "collect:", Category: "soac", Effect: "arr collect: [:x | ...] -> B[N]", Desc: "Parallel map across array elements"},
-	{Name: "with:collect:", Category: "soac", Effect: "a with: b collect: [:x :y | ...] -> C[N]", Desc: "Parallel zip across two equal-length arrays"},
-	{Name: "inject:into:", Category: "soac", Effect: "arr inject: init into: [:acc :x | ...] -> Acc", Desc: "Fold preserving init's static shape"},
-	{Name: "scan:into:", Category: "soac", Effect: "arr scan: init into: [:acc :x | ...] -> Acc[N]", Desc: "Running prefix fold returning accumulator after each step"},
-}
+// LamPrimitives aliases DefaultSmalltalkLamPrimitives for CLI documentation and validation.
+var LamPrimitives = ast.DefaultSmalltalkLamPrimitives
 
 // InitLamPrimitives activates LamPrimitives in pkg/ast so ParseCorpus and DAG validation use Laminate's vocabulary.
 func InitLamPrimitives() {
@@ -499,7 +448,7 @@ type VM struct {
 	peCache       map[string]*PEResult
 	peKnownConsts map[string]Value
 
-	// Untaken-arm shape inference for `ifTrue:ifFalse:` is a symbolic compile of
+	// Untaken-arm shape inference for conditional branches is a symbolic compile of
 	// the arm; it is cached per block and capture signature so a branch inside a
 	// hot loop pays for it once, not once per evaluation.
 	branchSC         *compiler
@@ -557,12 +506,17 @@ func euclidDivMod32(a, b int32) (int32, int32) {
 	return q, r
 }
 
-func resolveBinaryNumericKind(a, b Kind, op string) (isInt bool, floatKind Kind, aluHalf int64, sfuHalf int64, err error) {
+func resolveBinaryNumericKind(dialect ast.SyntaxDialect, a, b Kind, op ast.PrimOp) (isInt bool, floatKind Kind, aluHalf int64, sfuHalf int64, err error) {
 	if a == KindInt && b == KindInt {
 		return true, 0, 2, 8, nil
 	}
 	if (a == KindFloat && b == KindFloat64) || (a == KindFloat64 && b == KindFloat) {
-		return false, 0, 0, 0, fmt.Errorf("mixed precision in %q: cannot combine f32 and f64 without an explicit 'f64' or 'f32' cast", op)
+		castHint := "'f64' or 'f32'"
+		if dialect == ast.DialectScala {
+			castHint = "'.toF64' or '.toF32'"
+		}
+		return false, 0, 0, 0, fmt.Errorf("mixed precision in %q: cannot combine f32 and f64 without an explicit %s cast",
+			op.Format(dialect), castHint)
 	}
 	if a == KindFloat64 || b == KindFloat64 {
 		return false, KindFloat64, 12, 56, nil // f64 ALU = 6.0 (12 half-units), SFU = 28.0 (56 half-units)
@@ -591,7 +545,7 @@ func unifySelectShapes(a, b Shape) (Shape, bool) {
 		return u, true
 	}
 	if (IsFloatKind(a.Kind) && b.Kind == KindInt) || (a.Kind == KindInt && IsFloatKind(b.Kind)) {
-		_, fk, _, _, err := resolveBinaryNumericKind(a.Kind, b.Kind, "select:else:")
+		_, fk, _, _, err := resolveBinaryNumericKind(ast.DialectSmalltalk, a.Kind, b.Kind, ast.OpSelect)
 		if err == nil {
 			return ScalarShape(fk), true
 		}
@@ -600,7 +554,12 @@ func unifySelectShapes(a, b Shape) (Shape, bool) {
 		l, okL := unifySelectShapes(*a.Left, *b.Left)
 		r, okR := unifySelectShapes(*a.Right, *b.Right)
 		if okL && okR {
-			return PairShape(l, r), true
+			out := PairShape(l, r)
+			out.TupleArity = a.TupleArity
+			if out.TupleArity == 0 {
+				out.TupleArity = b.TupleArity
+			}
+			return out, true
 		}
 	}
 	return Shape{}, false
@@ -636,18 +595,19 @@ func coerceValueForSelect(v Value, target Shape) (Value, error) {
 	return CoerceValueToShape(v, target)
 }
 
-func selectVal(cond Value, tVal, fVal Value) (Value, error) {
+func selectVal(dialect ast.SyntaxDialect, cond Value, tVal, fVal Value) (Value, error) {
+	selName := ast.OpSelect.Format(dialect)
 	if tVal.Kind == KindQuot || fVal.Kind == KindQuot {
-		return Value{}, fmt.Errorf("select:else: cannot select over block closures (use ifTrue:ifFalse:)")
+		return Value{}, fmt.Errorf("%s: cannot select over block closures (use %s)", selName, ast.OpIf.Format(dialect))
 	}
 	if tVal.Kind == KindArray || fVal.Kind == KindArray || shapeHasArray(tVal.Shape) || shapeHasArray(fVal.Shape) {
-		return Value{}, fmt.Errorf("select:else: non-register array types %s vs %s",
-			tVal.Shape.String(), fVal.Shape.String())
+		return Value{}, fmt.Errorf("%s: non-register array types %s vs %s",
+			selName, tVal.Shape.String(), fVal.Shape.String())
 	}
 	uShape, ok := unifySelectShapes(tVal.Shape, fVal.Shape)
 	if !ok {
-		return Value{}, fmt.Errorf("select:else: mismatched types %s vs %s",
-			tVal.Shape.String(), fVal.Shape.String())
+		return Value{}, fmt.Errorf("%s: mismatched types %s vs %s",
+			selName, tVal.Shape.String(), fVal.Shape.String())
 	}
 	chosen := fVal
 	if cond.Bool {
@@ -949,8 +909,7 @@ func (vm *VM) EvalBody(body ast.Body, env *vmEnv) (Value, error) {
 		}
 		if len(asgn.TuplePat) > 0 {
 			if val.Kind == KindShape {
-				return Value{}, fmt.Errorf("cannot destructure nominal shape %s with '{ ... } :='; use named slot readers or 'asTuple'",
-					val.Shape.ShapeName)
+				return Value{}, fmt.Errorf("%s", formatNominalDestructureDiag(corpusDialect(vm.Corpus), val.Shape.ShapeName))
 			}
 			cur := val
 			for i := 0; i < len(asgn.TuplePat)-1; i++ {
@@ -1141,81 +1100,119 @@ func (vm *VM) evalSend(e ast.Expr, env *vmEnv) (Value, error) {
 		return vm.EvalBody(md.Body, mEnv)
 	}
 
+	dialect := corpusDialect(vm.Corpus)
+	op := e.EffectiveOp()
+	if op == ast.OpArrLit {
+		if len(args) == 0 {
+			return Value{}, fmt.Errorf("%s: array literal requires at least 1 element", op.Format(dialect))
+		}
+		return ArrayVal(args)
+	}
+
 	recv, err := vm.evalExpr(*e.Receiver, env)
 	if err != nil {
 		return Value{}, err
 	}
 
-	// 1. Synthesized shape slot readers & `asTuple`
+	if op == ast.OpTupleProj {
+		return projectTupleValue(recv, e.TupleIdx)
+	}
+
+	// 1. Synthesized shape slot readers & tuple conversion
 	if recv.Kind == KindShape {
-		if idx := recv.Shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
-			return recv.Fields[idx], nil
+		if e.Selector != "" {
+			if idx := recv.Shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
+				return recv.Fields[idx], nil
+			}
 		}
-		if e.Selector == "asTuple" && len(args) == 0 && len(recv.Fields) >= 2 {
+		if op == ast.OpAsTuple && len(args) == 0 && len(recv.Fields) >= 2 {
 			return TupleVal(recv.Fields)
 		}
 	}
 
-	// 2. Built-in primitives on their static receiver types (§3.1 & §4.1)
-	if handled, res, primErr := vm.tryEvalPrimitive(recv, e.Receiver, e.Selector, e.Args, args); handled {
-		return res, primErr
+	// 2. Built-in primitives on their static receiver types
+	if op != ast.OpNone {
+		if handled, res, primErr := vm.tryEvalPrimitive(recv, op, args); handled {
+			return res, primErr
+		}
 	}
 
-	// 3. User `Type >> selector` instance methods via §3.1 trait lookup chain
+	// 3. User instance methods via trait lookup chain
 	recvType := recv.Shape.ReceiverTypeName()
-	if md, ok := vm.Corpus.LookupInstanceMethod(recvType, e.Selector); ok {
-		mEnv := &vmEnv{
-			vars:    make(map[string]Value, len(md.Params)),
-			hasSelf: true,
-			self:    recv,
+	if e.Selector != "" {
+		if md, ok := vm.Corpus.LookupInstanceMethod(recvType, e.Selector); ok {
+			mEnv := &vmEnv{
+				vars:    make(map[string]Value, len(md.Params)),
+				hasSelf: true,
+				self:    recv,
+			}
+			for i, p := range md.Params {
+				mEnv.vars[p] = args[i]
+			}
+			return vm.EvalBody(md.Body, mEnv)
 		}
-		for i, p := range md.Params {
-			mEnv.vars[p] = args[i]
-		}
-		return vm.EvalBody(md.Body, mEnv)
 	}
 
-	return Value{}, fmt.Errorf("receiver %s (%s) does not understand %q", recvType, recv.Shape.String(), e.Selector)
+	return Value{}, fmt.Errorf("receiver %s (%s) does not understand %q",
+		recvType, recv.Shape.String(), ast.FormatSendLabel(dialect, e))
+}
+
+func projectTupleValue(recv Value, idx int) (Value, error) {
+	if _, err := ProjectTupleShape(recv.Shape, idx); err != nil {
+		return Value{}, err
+	}
+	arity := EffectiveTupleArity(recv.Shape)
+	cur := recv
+	fm := recv.Fault
+	for step := 1; step < idx; step++ {
+		cur = *cur.Right
+		fm |= cur.Fault
+	}
+	if idx < arity {
+		return attachFaultToValue(*cur.Left, fm), nil
+	}
+	return attachFaultToValue(cur, fm), nil
 }
 
 func isIntLiteralExpr(e ast.Expr) bool {
 	if e.Kind == ast.ExprInt {
 		return true
 	}
-	if e.Kind == ast.ExprSend && e.Selector == "negated" && len(e.Args) == 0 && e.Receiver != nil && e.Receiver.Kind == ast.ExprInt {
+	if e.Kind == ast.ExprSend && e.EffectiveOp() == ast.OpNeg && len(e.Args) == 0 && e.Receiver != nil && e.Receiver.Kind == ast.ExprInt {
 		return true
 	}
 	return false
 }
 
-func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argASTs []ast.Expr, args []Value) (bool, Value, error) {
-	if (sel == "f32" || sel == "f64") && len(args) == 0 {
+func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, Value, error) {
+	dialect := corpusDialect(vm.Corpus)
+	opName := op.FormatWithArity(dialect, len(args))
+	if (op == ast.OpToF32 || op == ast.OpToF64) && len(args) == 0 {
 		if recv.Kind == KindQuot {
-			return true, Value{}, fmt.Errorf("cannot apply precision cast %q to a block closure", sel)
+			return true, Value{}, fmt.Errorf("cannot apply precision cast %q to a block closure", opName)
 		}
-		res, err := castValueFloatPrec(vm.Shapes, recv, sel == "f64", true)
+		res, err := castValueFloatPrec(dialect, vm.Shapes, recv, op == ast.OpToF64, true)
 		return true, res, err
 	}
 
-	// Block unquoting (`value`, `value:`, `value:value:`)
+	// Block / lambda closure application
 	if recv.Kind == KindQuot {
-		switch sel {
-		case "value", "value:", "value:value:":
-			res, err := vm.evalBlock(recv, args, sel)
+		if op == ast.OpApplyQuot {
+			res, err := vm.evalBlock(recv, args, opName)
 			return true, res, err
 		}
 	}
 
 	// Numeric receivers (`Float`, `Int`)
 	if recv.IsNumeric() {
-		switch sel {
-		case "+", "-", "*":
+		switch op {
+		case ast.OpAdd, ast.OpSub, ast.OpMul:
 			b := args[0]
 			if !b.IsNumeric() {
-				return true, Value{}, fmt.Errorf("%s >> %s expects Float or Int, got %s; write scalar-shape operations on the shape (e.g. 'v scale: s')",
-					recv.Shape.ReceiverTypeName(), sel, b.Shape.String())
+				return true, Value{}, fmt.Errorf("%s",
+					ast.FormatScalarShapeArithDiag(dialect, recv.Shape.ReceiverTypeName(), op, b.Shape.String()))
 			}
-			isInt, fk, aluHalf, _, err := resolveBinaryNumericKind(recv.Kind, b.Kind, sel)
+			isInt, fk, aluHalf, _, err := resolveBinaryNumericKind(dialect, recv.Kind, b.Kind, op)
 			if err != nil {
 				return true, Value{}, err
 			}
@@ -1223,12 +1220,12 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			fMask := recv.Fault | b.Fault
 			if isInt {
 				var out Value
-				switch sel {
-				case "+":
+				switch op {
+				case ast.OpAdd:
 					out = IntVal(recv.I32 + b.I32)
-				case "-":
+				case ast.OpSub:
 					out = IntVal(recv.I32 - b.I32)
-				case "*":
+				case ast.OpMul:
 					out = IntVal(recv.I32 * b.I32)
 				}
 				out.Fault = fMask
@@ -1237,24 +1234,25 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			af, bf := recv.AsF64(), b.AsF64()
 			fMask, f64Only := mergePolyFloatFault(fk, recv, b)
 			var out Value
-			switch sel {
-			case "+":
+			switch op {
+			case ast.OpAdd:
 				out = makeTypedFloatVal(fk, af+bf)
-			case "-":
+			case ast.OpSub:
 				out = makeTypedFloatVal(fk, af-bf)
-			case "*":
+			case ast.OpMul:
 				out = makeTypedFloatVal(fk, af*bf)
 			}
 			out.Fault = fMask
 			out.F64OnlyDomainFault = f64Only
 			return true, out, nil
 
-		case "/":
+		case ast.OpDiv:
 			b := args[0]
 			if !b.IsNumeric() {
-				return true, Value{}, fmt.Errorf("%s >> / expects Float or Int, got %s", recv.Shape.ReceiverTypeName(), b.Shape.String())
+				return true, Value{}, fmt.Errorf("%s expects Float or Int, got %s",
+					ast.FormatReceiverOp(dialect, recv.Shape.ReceiverTypeName(), op), b.Shape.String())
 			}
-			isInt, fk, _, sfuHalf, err := resolveBinaryNumericKind(recv.Kind, b.Kind, "/")
+			isInt, fk, _, sfuHalf, err := resolveBinaryNumericKind(dialect, recv.Kind, b.Kind, ast.OpDiv)
 			if err != nil {
 				return true, Value{}, err
 			}
@@ -1284,7 +1282,7 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			out.F64OnlyDomainFault = f64Only
 			return true, out, nil
 
-		case "%":
+		case ast.OpMod:
 			b := args[0]
 			if recv.Kind != KindInt || b.Kind != KindInt {
 				return true, Value{}, fmt.Errorf("%%: expected i32 operands, got %s and %s", recv.Shape.String(), b.Shape.String())
@@ -1301,7 +1299,7 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			out.Fault = fMask
 			return true, out, nil
 
-		case "negated":
+		case ast.OpNeg:
 			if recv.Kind == KindInt {
 				vm.OpHalfUnits += 2 // 1.0
 				out := IntVal(-recv.I32)
@@ -1315,7 +1313,7 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			out.F64OnlyDomainFault = fk == KindFloatLit && recv.F64OnlyDomainFault
 			return true, out, nil
 
-		case "sin":
+		case ast.OpSin:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
 			xf := recv.AsF64()
@@ -1335,7 +1333,7 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			out.Fault |= recv.Fault
 			out.F64OnlyDomainFault = f64Only
 			return true, out, nil
-		case "cos":
+		case ast.OpCos:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
 			xf := recv.AsF64()
@@ -1355,14 +1353,14 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			out.Fault |= recv.Fault
 			out.F64OnlyDomainFault = f64Only
 			return true, out, nil
-		case "exp":
+		case ast.OpExp:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
 			out := makeTypedFloatVal(fk, libmExp(recv.AsF64()))
 			out.Fault = recv.Fault
 			out.F64OnlyDomainFault = fk == KindFloatLit && recv.F64OnlyDomainFault
 			return true, out, nil
-		case "sqrt":
+		case ast.OpSqrt:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
 			xf := recv.AsF64()
@@ -1387,12 +1385,12 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			out.F64OnlyDomainFault = f64Only
 			return true, out, nil
 
-		case "=", "~=":
+		case ast.OpEq, ast.OpNe:
 			b := args[0]
 			if !b.IsNumeric() {
-				return true, Value{}, fmt.Errorf("%s: expected numeric right-hand operand, got %s", sel, b.Shape.String())
+				return true, Value{}, fmt.Errorf("%s: expected numeric right-hand operand, got %s", opName, b.Shape.String())
 			}
-			isInt, cmpFK, aluHalf, _, err := resolveBinaryNumericKind(recv.Kind, b.Kind, sel)
+			isInt, cmpFK, aluHalf, _, err := resolveBinaryNumericKind(dialect, recv.Kind, b.Kind, op)
 			if err != nil {
 				return true, Value{}, err
 			}
@@ -1408,19 +1406,19 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				}
 				eq = af == bf
 			}
-			if sel == "~=" {
+			if op == ast.OpNe {
 				eq = !eq
 			}
 			out := BoolVal(eq)
 			out.Fault = fMask
 			return true, out, nil
 
-		case "<", ">", "<=", ">=":
+		case ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
 			b := args[0]
 			if !b.IsNumeric() {
-				return true, Value{}, fmt.Errorf("%s: expected numeric right-hand operand, got %s", sel, b.Shape.String())
+				return true, Value{}, fmt.Errorf("%s: expected numeric right-hand operand, got %s", opName, b.Shape.String())
 			}
-			isInt, cmpFK, aluHalf, _, err := resolveBinaryNumericKind(recv.Kind, b.Kind, sel)
+			isInt, cmpFK, aluHalf, _, err := resolveBinaryNumericKind(dialect, recv.Kind, b.Kind, op)
 			if err != nil {
 				return true, Value{}, err
 			}
@@ -1428,14 +1426,14 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			fMask, _ := mergePolyFloatFault(cmpFK, recv, b)
 			var ans bool
 			if isInt {
-				switch sel {
-				case "<":
+				switch op {
+				case ast.OpLt:
 					ans = recv.I32 < b.I32
-				case ">":
+				case ast.OpGt:
 					ans = recv.I32 > b.I32
-				case "<=":
+				case ast.OpLe:
 					ans = recv.I32 <= b.I32
-				case ">=":
+				case ast.OpGe:
 					ans = recv.I32 >= b.I32
 				}
 			} else {
@@ -1443,14 +1441,14 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				if math.IsNaN(af) || math.IsInf(af, 0) || math.IsNaN(bf) || math.IsInf(bf, 0) {
 					fMask |= FaultNonFinite
 				}
-				switch sel {
-				case "<":
+				switch op {
+				case ast.OpLt:
 					ans = af < bf
-				case ">":
+				case ast.OpGt:
 					ans = af > bf
-				case "<=":
+				case ast.OpLe:
 					ans = af <= bf
-				case ">=":
+				case ast.OpGe:
 					ans = af >= bf
 				}
 			}
@@ -1458,12 +1456,12 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			out.Fault = fMask
 			return true, out, nil
 
-		case "iota":
+		case ast.OpIota:
 			if recv.Kind != KindInt {
-				return true, Value{}, fmt.Errorf("iota: receiver must be i32, got %s", recv.Shape.String())
+				return true, Value{}, fmt.Errorf("%s: receiver must be i32, got %s", opName, recv.Shape.String())
 			}
 			if recv.I32 < 1 {
-				return true, Value{}, fmt.Errorf("iota: length must be a positive integer, got %d", recv.I32)
+				return true, Value{}, fmt.Errorf("%s: length must be a positive integer, got %d", opName, recv.I32)
 			}
 			if int64(vm.Steps)+int64(recv.I32) > int64(vm.MaxSteps) {
 				return true, Value{}, fmt.Errorf("step limit (%d) exceeded", vm.MaxSteps)
@@ -1480,64 +1478,64 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 
 	// Boolean receivers (`Bool`)
 	if recv.Kind == KindBool {
-		switch sel {
-		case "=", "~=":
+		switch op {
+		case ast.OpEq, ast.OpNe:
 			b := args[0]
 			if b.Kind != KindBool {
-				return true, Value{}, fmt.Errorf("%s on Bool expects Bool, got %s", sel, b.Shape.String())
+				return true, Value{}, fmt.Errorf("%s on Bool expects Bool, got %s", opName, b.Shape.String())
 			}
 			vm.OpHalfUnits += 2 // 1.0
 			eq := recv.Bool == b.Bool
-			if sel == "~=" {
+			if op == ast.OpNe {
 				eq = !eq
 			}
 			out := BoolVal(eq)
 			out.Fault = recv.Fault | b.Fault
 			return true, out, nil
-		case "not":
+		case ast.OpNot:
 			vm.OpHalfUnits += 2 // 1.0
 			out := BoolVal(!recv.Bool)
 			out.Fault = recv.Fault
 			return true, out, nil
-		case "&":
+		case ast.OpAnd:
 			if args[0].Kind != KindBool {
-				return true, Value{}, fmt.Errorf("& expects Bool, got %s", args[0].Shape.String())
+				return true, Value{}, fmt.Errorf("%s expects Bool, got %s", opName, args[0].Shape.String())
 			}
 			vm.OpHalfUnits += 2 // 1.0
 			out := BoolVal(recv.Bool && args[0].Bool)
 			out.Fault = recv.Fault | args[0].Fault
 			return true, out, nil
-		case "|":
+		case ast.OpOr:
 			if args[0].Kind != KindBool {
-				return true, Value{}, fmt.Errorf("| expects Bool, got %s", args[0].Shape.String())
+				return true, Value{}, fmt.Errorf("%s expects Bool, got %s", opName, args[0].Shape.String())
 			}
 			vm.OpHalfUnits += 2 // 1.0
 			out := BoolVal(recv.Bool || args[0].Bool)
 			out.Fault = recv.Fault | args[0].Fault
 			return true, out, nil
-		case "select:else:":
-			out, err := selectVal(recv, args[0], args[1])
+		case ast.OpSelect:
+			out, err := selectVal(dialect, recv, args[0], args[1])
 			if err != nil {
 				return true, Value{}, err
 			}
 			vm.OpHalfUnits += 2 // 1.0
 			return true, out, nil
-		case "ifTrue:ifFalse:":
+		case ast.OpIf:
 			tQ, fQ := args[0], args[1]
 			if tQ.Kind != KindQuot || fQ.Kind != KindQuot || len(tQ.QuotParams) != 0 || len(fQ.QuotParams) != 0 {
-				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: expects two 0-parameter blocks")
+				return true, Value{}, fmt.Errorf("%s: expects two 0-parameter blocks", opName)
 			}
 			vm.OpHalfUnits += 2 // +1.0 structured branch overhead
 			chosen, unchosen := fQ, tQ
 			if recv.Bool {
 				chosen, unchosen = tQ, fQ
 			}
-			res, err := vm.evalBlock(chosen, nil, "ifTrue:ifFalse:")
+			res, err := vm.evalBlock(chosen, nil, opName)
 			if err != nil {
 				return true, Value{}, err
 			}
 			if res.Kind == KindQuot {
-				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: cannot return a block closure")
+				return true, Value{}, fmt.Errorf("%s: cannot return a block closure", opName)
 			}
 			otherShape, err := vm.inferUnchosenBranchShape(unchosen)
 			if err != nil {
@@ -1546,7 +1544,7 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			var uShape Shape
 			var ok bool
 			if (IsFloatKind(res.Kind) && otherShape.Kind == KindInt) || (res.Kind == KindInt && IsFloatKind(otherShape.Kind)) {
-				_, fk, _, _, rErr := resolveBinaryNumericKind(res.Kind, otherShape.Kind, "ifTrue:ifFalse:")
+				_, fk, _, _, rErr := resolveBinaryNumericKind(dialect, res.Kind, otherShape.Kind, ast.OpIf)
 				if rErr == nil {
 					uShape = ScalarShape(fk)
 					ok = true
@@ -1555,8 +1553,8 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 				uShape, ok = UnifyShapes(res.Shape, otherShape)
 			}
 			if !ok {
-				return true, Value{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s",
-					res.Shape.String(), otherShape.String())
+				return true, Value{}, fmt.Errorf("%s: arm return type mismatch %s vs %s",
+					opName, res.Shape.String(), otherShape.String())
 			}
 			var coerced Value
 			if res.Kind == KindInt && IsFloatKind(uShape.Kind) {
@@ -1581,16 +1579,16 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 
 	// Array receivers (`Array`)
 	if recv.Kind == KindArray {
-		switch sel {
-		case "length":
+		switch op {
+		case ast.OpSize:
 			out := IntVal(int32(len(recv.Elems)))
 			out.Fault = recv.Fault
 			return true, out, nil
 
-		case "at:":
+		case ast.OpAt:
 			idx := args[0]
 			if idx.Kind != KindInt {
-				return true, Value{}, fmt.Errorf("at: expected i32 index, got %s", idx.Shape.String())
+				return true, Value{}, fmt.Errorf("%s expected i32 index, got %s", opName, idx.Shape.String())
 			}
 			vm.OpHalfUnits += 3 // 1.5
 			fMask := recv.Fault | idx.Fault
@@ -1604,10 +1602,10 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			return true, attachFaultToValue(recv.Elems[clamped], fMask), nil
 
-		case "rotate:":
+		case ast.OpRotate:
 			k := args[0]
 			if k.Kind != KindInt {
-				return true, Value{}, fmt.Errorf("rotate: expected i32 offset, got %s", k.Shape.String())
+				return true, Value{}, fmt.Errorf("%s expected i32 offset, got %s", opName, k.Shape.String())
 			}
 			n := len(recv.Elems)
 			out := make([]Value, n)
@@ -1624,15 +1622,15 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			return true, attachFaultToValue(av, recv.Fault|k.Fault), nil
 
-		case "sliceFrom:dropLast:":
+		case ast.OpSlice:
 			s, d := args[0], args[1]
 			if s.Kind != KindInt || d.Kind != KindInt {
-				return true, Value{}, fmt.Errorf("sliceFrom:dropLast: bounds must be i32")
+				return true, Value{}, fmt.Errorf("%s: bounds must be i32", opName)
 			}
 			n64 := int64(len(recv.Elems))
 			s64, d64 := int64(s.I32), int64(d.I32)
 			if s64 < 0 || d64 < 0 || s64+d64 >= n64 {
-				return true, Value{}, fmt.Errorf("sliceFrom:dropLast: invalid bounds start=%d drop=%d for length %d", s.I32, d.I32, n64)
+				return true, Value{}, fmt.Errorf("%s: invalid bounds start=%d drop=%d for length %d", opName, s.I32, d.I32, n64)
 			}
 			av, err := ArrayVal(recv.Elems[int(s64):int(n64-d64)])
 			if err != nil {
@@ -1640,14 +1638,14 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			return true, attachFaultToValue(av, recv.Fault|s.Fault|d.Fault), nil
 
-		case "shift3d:by:":
+		case ast.OpShift3D:
 			unpackI3 := func(v Value, label string) (int, int, int, FaultMask, error) {
 				if v.Kind == KindPair && v.Left.Kind == KindInt && v.Right.Kind == KindPair &&
 					v.Right.Left.Kind == KindInt && v.Right.Right.Kind == KindInt {
 					fm := v.Fault | v.Left.Fault | v.Right.Fault | v.Right.Left.Fault | v.Right.Right.Fault
 					return int(v.Left.I32), int(v.Right.Left.I32), int(v.Right.Right.I32), fm, nil
 				}
-				return 0, 0, 0, FaultNone, fmt.Errorf("shift3d:by: %s must be { i32. i32. i32 }, got %s", label, v.Shape.String())
+				return 0, 0, 0, FaultNone, fmt.Errorf("%s: %s must be { i32. i32. i32 }, got %s", opName, label, v.Shape.String())
 			}
 			nx, ny, nz, fmDims, err := unpackI3(args[0], "dims")
 			if err != nil {
@@ -1686,11 +1684,35 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			return true, attachFaultToValue(av, recv.Fault|fmDims|fmDelta), nil
 
-		case "collect:":
+		case ast.OpZip:
+			other := args[0]
+			if other.Kind != KindArray {
+				return true, Value{}, fmt.Errorf("%s: expected array argument, got %s", opName, other.Shape.String())
+			}
+			if len(recv.Elems) != len(other.Elems) {
+				return true, Value{}, fmt.Errorf("%s: length mismatch %d vs %d", opName, len(recv.Elems), len(other.Elems))
+			}
+			out := make([]Value, len(recv.Elems))
+			for i := range recv.Elems {
+				ea := attachFaultToValue(recv.Elems[i], recv.Fault)
+				eb := attachFaultToValue(other.Elems[i], other.Fault)
+				pv, err := TupleVal([]Value{ea, eb})
+				if err != nil {
+					return true, Value{}, err
+				}
+				out[i] = pv
+			}
+			av, err := ArrayVal(out)
+			if err != nil {
+				return true, Value{}, err
+			}
+			return true, attachFaultToValue(av, recv.Fault|other.Fault), nil
+
+		case ast.OpMap:
 			q := args[0]
 			out := make([]Value, len(recv.Elems))
 			for i, el := range recv.Elems {
-				ev, err := vm.evalBlock(q, []Value{attachFaultToValue(el, recv.Fault)}, "collect:")
+				ev, err := vm.evalBlock(q, []Value{attachFaultToValue(el, recv.Fault)}, opName)
 				if err != nil {
 					return true, Value{}, err
 				}
@@ -1702,19 +1724,19 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			return true, attachFaultToValue(av, recv.Fault), nil
 
-		case "with:collect:":
+		case ast.OpWithMap:
 			other, q := args[0], args[1]
 			if other.Kind != KindArray {
-				return true, Value{}, fmt.Errorf("with:collect: expected array first argument, got %s", other.Shape.String())
+				return true, Value{}, fmt.Errorf("%s: expected array first argument, got %s", opName, other.Shape.String())
 			}
 			if len(recv.Elems) != len(other.Elems) {
-				return true, Value{}, fmt.Errorf("with:collect: length mismatch %d vs %d", len(recv.Elems), len(other.Elems))
+				return true, Value{}, fmt.Errorf("%s: length mismatch %d vs %d", opName, len(recv.Elems), len(other.Elems))
 			}
 			out := make([]Value, len(recv.Elems))
 			for i := range recv.Elems {
 				ea := attachFaultToValue(recv.Elems[i], recv.Fault)
 				eb := attachFaultToValue(other.Elems[i], other.Fault)
-				ev, err := vm.evalBlock(q, []Value{ea, eb}, "with:collect:")
+				ev, err := vm.evalBlock(q, []Value{ea, eb}, opName)
 				if err != nil {
 					return true, Value{}, err
 				}
@@ -1726,21 +1748,21 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			return true, attachFaultToValue(av, recv.Fault|other.Fault), nil
 
-		case "inject:into:":
-			acc, op := args[0], args[1]
+		case ast.OpFoldLeft:
+			acc, fn := args[0], args[1]
 			if acc.Kind == KindQuot {
-				return true, Value{}, fmt.Errorf("inject:into: accumulator cannot be a block")
+				return true, Value{}, fmt.Errorf("%s: accumulator cannot be a block", opName)
 			}
 			accShape := acc.Shape
 			for _, el := range recv.Elems {
-				next, err := vm.evalBlock(op, []Value{acc, attachFaultToValue(el, recv.Fault)}, "inject:into:")
+				next, err := vm.evalBlock(fn, []Value{acc, attachFaultToValue(el, recv.Fault)}, opName)
 				if err != nil {
 					return true, Value{}, err
 				}
 				u, ok := UnifyShapes(accShape, next.Shape)
 				if !ok {
-					return true, Value{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-						accShape.String(), next.Shape.String())
+					return true, Value{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+						opName, accShape.String(), next.Shape.String())
 				}
 				accShape = u
 				acc, err = CoerceValueToShape(next, accShape)
@@ -1754,22 +1776,22 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 			}
 			return true, attachFaultToValue(acc, recv.Fault), nil
 
-		case "scan:into:":
-			acc, op := args[0], args[1]
+		case ast.OpScan:
+			acc, fn := args[0], args[1]
 			if acc.Kind == KindQuot {
-				return true, Value{}, fmt.Errorf("scan:into: accumulator cannot be a block")
+				return true, Value{}, fmt.Errorf("%s: accumulator cannot be a block", opName)
 			}
 			accShape := acc.Shape
 			out := make([]Value, 0, len(recv.Elems))
 			for _, el := range recv.Elems {
-				next, err := vm.evalBlock(op, []Value{acc, attachFaultToValue(el, recv.Fault)}, "scan:into:")
+				next, err := vm.evalBlock(fn, []Value{acc, attachFaultToValue(el, recv.Fault)}, opName)
 				if err != nil {
 					return true, Value{}, err
 				}
 				u, ok := UnifyShapes(accShape, next.Shape)
 				if !ok {
-					return true, Value{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-						accShape.String(), next.Shape.String())
+					return true, Value{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+						opName, accShape.String(), next.Shape.String())
 				}
 				accShape = u
 				acc, err = CoerceValueToShape(next, accShape)
@@ -1794,8 +1816,6 @@ func (vm *VM) tryEvalPrimitive(recv Value, recvAST *ast.Expr, sel string, argAST
 		}
 	}
 
-	_ = recvAST
-	_ = argASTs
 	return false, Value{}, nil
 }
 
@@ -1866,12 +1886,13 @@ func (vm *VM) compileBranchArmShape(q Value, concreteInts bool) (Shape, error) {
 		sc.knownConsts = vm.ConstCache
 	}
 	symQ := valToScratchSymInts(sc, q, concreteInts)
-	out, err := sc.execBlock(symQ, nil, "ifTrue:ifFalse:")
+	ifName := ast.OpIf.Format(corpusDialect(vm.Corpus))
+	out, err := sc.execBlock(symQ, nil, ifName)
 	if err != nil {
 		return Shape{}, err
 	}
 	if out.Kind == KindQuot {
-		return Shape{}, fmt.Errorf("ifTrue:ifFalse: cannot return a block closure")
+		return Shape{}, fmt.Errorf("%s: cannot return a block closure", ifName)
 	}
 	return out.Shape, nil
 }
@@ -1895,8 +1916,8 @@ func quotBodyIdentity(b ast.Body) (unsafe.Pointer, string) {
 	case len(r.Tuple) > 0:
 		return unsafe.Pointer(&r.Tuple[0]), ""
 	}
-	return nil, fmt.Sprintf("%d|%d|%g|%t|%s|%t|%s|%s|%s", r.Kind, r.IntVal, r.FloatVal, r.BoolVal,
-		r.Sym, r.IsConst, r.Selector, r.TargetShape, r.TargetModule)
+	return nil, fmt.Sprintf("%d|%d|%g|%t|%s|%t|%d|%d|%s|%s|%s", r.Kind, r.IntVal, r.FloatVal, r.BoolVal,
+		r.Sym, r.IsConst, r.Op, r.TupleIdx, r.Selector, r.TargetShape, r.TargetModule)
 }
 
 // writeBranchCaptureSig writes everything about a block's captures that can

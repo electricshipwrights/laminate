@@ -117,6 +117,7 @@ func CotShape(s Shape) Shape {
 }
 
 type astGen struct {
+	dialect  ast.SyntaxDialect
 	nextID   *int
 	reserved map[string]bool
 	temps    []string
@@ -126,6 +127,16 @@ type astGen struct {
 func newASTGen(reserved map[string]bool) *astGen {
 	id := 0
 	return &astGen{
+		dialect:  ast.DialectSmalltalk,
+		nextID:   &id,
+		reserved: reserved,
+	}
+}
+
+func newASTGenForCorpus(c *ast.Corpus, reserved map[string]bool) *astGen {
+	id := 0
+	return &astGen{
+		dialect:  corpusDialect(c),
 		nextID:   &id,
 		reserved: reserved,
 	}
@@ -137,6 +148,7 @@ func (g *astGen) subGen() *astGen {
 		g.nextID = &id
 	}
 	return &astGen{
+		dialect:  g.dialect,
 		nextID:   g.nextID,
 		reserved: g.reserved,
 	}
@@ -226,17 +238,25 @@ func astFloat(v float64) ast.Expr   { return ast.Expr{Kind: ast.ExprFloat, Float
 func astBool(v bool) ast.Expr       { return ast.Expr{Kind: ast.ExprBool, BoolVal: v} }
 func astZeroCot() ast.Expr          { return ast.Expr{Kind: ast.ExprZeroCot} }
 
-func astUnary(recv ast.Expr, sel string) ast.Expr {
+func astPrimD(dialect ast.SyntaxDialect, op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
+	return ast.MakePrimSend(dialect, op, &recv, args...)
+}
+
+func astPrim(op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
+	return ast.MakePrimSend(ast.DialectSmalltalk, op, &recv, args...)
+}
+
+func astSlotRead(recv ast.Expr, slot string) ast.Expr {
+	r := recv
+	return ast.Expr{Kind: ast.ExprSend, Receiver: &r, Selector: slot}
+}
+
+func astUserUnary(recv ast.Expr, sel string) ast.Expr {
 	r := recv
 	return ast.Expr{Kind: ast.ExprSend, Receiver: &r, Selector: sel}
 }
 
-func astBin(a ast.Expr, op string, b ast.Expr) ast.Expr {
-	r := a
-	return ast.Expr{Kind: ast.ExprSend, Receiver: &r, Selector: op, IsBinary: true, Args: []ast.Expr{b}}
-}
-
-func astKw(recv ast.Expr, kws []string, args []ast.Expr) ast.Expr {
+func astUserKw(recv ast.Expr, kws []string, args []ast.Expr) ast.Expr {
 	r := recv
 	return ast.Expr{
 		Kind:     ast.ExprSend,
@@ -275,21 +295,44 @@ func astBlock(params []string, body ast.Body) ast.Expr {
 	return ast.Expr{Kind: ast.ExprBlock, BlockPars: params, BlockBody: &b}
 }
 
-func astCondMux(cond, tExpr, fExpr ast.Expr, sh Shape) ast.Expr {
+func (g *astGen) prim(op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
+	return astPrimD(g.dialect, op, recv, args...)
+}
+
+func (g *astGen) condMux(cond, tExpr, fExpr ast.Expr, sh Shape) ast.Expr {
 	if shapeHasArray(sh) {
-		return astKw(cond, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+		return g.prim(ast.OpIf, cond,
 			astBlock(nil, ast.Body{Result: tExpr}),
 			astBlock(nil, ast.Body{Result: fExpr}),
-		})
+		)
 	}
-	return astKw(cond, []string{"select:", "else:"}, []ast.Expr{tExpr, fExpr})
+	return g.prim(ast.OpSelect, cond, tExpr, fExpr)
+}
+
+func (g *astGen) zipMap(a, b ast.Expr, pa, pb string, body ast.Body) ast.Expr {
+	if g.dialect == ast.DialectScala {
+		pt := g.freshParam("zp")
+		assigns := make([]ast.AssignStmt, 0, 1+len(body.Assigns))
+		assigns = append(assigns, ast.AssignStmt{TuplePat: []string{pa, pb}, Value: astIdent(pt)})
+		assigns = append(assigns, body.Assigns...)
+		temps := make([]string, 0, 2+len(body.Temps))
+		temps = append(temps, pa, pb)
+		temps = append(temps, body.Temps...)
+		wrapped := ast.Body{Temps: temps, Assigns: assigns, Result: body.Result}
+		return g.prim(ast.OpMap, g.prim(ast.OpZip, a, b), astBlock([]string{pt}, wrapped))
+	}
+	return g.prim(ast.OpWithMap, a, b, astBlock([]string{pa, pb}, body))
+}
+
+func (g *astGen) floatLit(fk Kind, val float64) ast.Expr {
+	return buildInRangeFloatExpr(g.dialect, fk, val, false)
 }
 
 // buildIndicesExpr returns an `i32[N]` `[0 .. N-1]` array expression matching `arrShape`
-// (using `K iota` when `arrShape.ArrayLen > 0`, or `witness scan: -1 into: [:k :_ | k + 1]` when symbolic!).
+// (using `OpIota` when `arrShape.ArrayLen > 0`, or `OpScan` on `witness` when symbolic!).
 func buildIndicesExpr(g *astGen, arrShape Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
 	if arrShape.ArrayLen > 0 {
-		return astUnary(astInt(arrShape.ArrayLen), "iota"), nil
+		return g.prim(ast.OpIota, astInt(arrShape.ArrayLen)), nil
 	}
 	w, ok := dimWitness[arrShape.DimSym]
 	if !ok {
@@ -297,13 +340,13 @@ func buildIndicesExpr(g *astGen, arrShape Shape, dimWitness map[string]ast.Expr)
 	}
 	ki := g.freshParam("ki")
 	ke := g.freshParam("ke")
-	return astKw(w, []string{"scan:", "into:"}, []ast.Expr{
+	return g.prim(ast.OpScan, w,
 		astInt(-1),
-		astBlock([]string{ki, ke}, ast.Body{Result: astBin(astIdent(ki), "+", astInt(1))}),
-	}), nil
+		astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+	), nil
 }
 
-// buildZeroExpr synthesizes a Value Smalltalk zero value expression for any primal or cotangent `Shape`.
+// buildZeroExpr synthesizes a zero value expression for any primal or cotangent `Shape`.
 func buildZeroExpr(g *astGen, s Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
 	switch s.Kind {
 	case KindZeroCot:
@@ -311,7 +354,7 @@ func buildZeroExpr(g *astGen, s Shape, dimWitness map[string]ast.Expr) (ast.Expr
 	case KindFloat, KindFloatLit:
 		return astFloat(0.0), nil
 	case KindFloat64:
-		return astUnary(astFloat(0.0), "f64"), nil
+		return g.prim(ast.OpToF64, astFloat(0.0)), nil
 	case KindInt:
 		return astInt(0), nil
 	case KindBool:
@@ -345,15 +388,13 @@ func buildZeroExpr(g *astGen, s Shape, dimWitness map[string]ast.Expr) (ast.Expr
 		pName := g.freshParam("zi")
 		var srcArr ast.Expr
 		if s.ArrayLen > 0 {
-			srcArr = astUnary(astInt(s.ArrayLen), "iota")
+			srcArr = g.prim(ast.OpIota, astInt(s.ArrayLen))
 		} else if w, ok := dimWitness[s.DimSym]; ok {
 			srcArr = w
 		} else {
 			return ast.Expr{}, fmt.Errorf("cannot synthesize zero array for unbound symbolic dimension %s", s.String())
 		}
-		return astKw(srcArr, []string{"collect:"}, []ast.Expr{
-			astBlock([]string{pName}, subG.finish(elZero)),
-		}), nil
+		return g.prim(ast.OpMap, srcArr, astBlock([]string{pName}, subG.finish(elZero))), nil
 	}
 	return astZeroCot(), nil
 }
@@ -374,16 +415,14 @@ func buildNonFloatCotZeroExpr(g *astGen, s Shape, witness ast.Expr) ast.Expr {
 		va := g.bind("zsa", witness)
 		fields := make([]ast.Expr, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {
-			fields[i] = buildNonFloatCotZeroExpr(g, sl, astUnary(va, s.SlotNames[i]))
+			fields[i] = buildNonFloatCotZeroExpr(g, sl, astSlotRead(va, s.SlotNames[i]))
 		}
 		return astShapeCtor(s, fields)
 	case KindArray:
 		px := g.freshParam("zx")
 		subG := g.subGen()
 		elZero := buildNonFloatCotZeroExpr(subG, *s.Elem, astIdent(px))
-		return astKw(witness, []string{"collect:"}, []ast.Expr{
-			astBlock([]string{px}, subG.finish(elZero)),
-		})
+		return g.prim(ast.OpMap, witness, astBlock([]string{px}, subG.finish(elZero)))
 	}
 	return astZeroCot()
 }
@@ -417,9 +456,7 @@ func coerceCotToSlotShape(g *astGen, expr ast.Expr, cotSh, slotSh Shape, dimWitn
 		if err != nil {
 			return ast.Expr{}, err
 		}
-		return astKw(expr, []string{"collect:"}, []ast.Expr{
-			astBlock([]string{pe}, sg.finish(ce)),
-		}), nil
+		return g.prim(ast.OpMap, expr, astBlock([]string{pe}, sg.finish(ce))), nil
 	}
 	return expr, nil
 }
@@ -444,9 +481,7 @@ func coerceSlotToCotShape(g *astGen, expr ast.Expr, slotSh, cotSh Shape) ast.Exp
 		pe := g.freshParam("sce")
 		sg := g.subGen()
 		ce := coerceSlotToCotShape(sg, astIdent(pe), *slotSh.Elem, *cotSh.Elem)
-		return astKw(expr, []string{"collect:"}, []ast.Expr{
-			astBlock([]string{pe}, sg.finish(ce)),
-		})
+		return g.prim(ast.OpMap, expr, astBlock([]string{pe}, sg.finish(ce)))
 	}
 	return expr
 }
@@ -459,7 +494,7 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 	}
 	switch s.Kind {
 	case KindFloat, KindFloat64, KindFloatLit:
-		return astBin(a, "+", b)
+		return g.prim(ast.OpAdd, a, b)
 	case KindPair:
 		va := g.bind("pa", a)
 		vb := g.bind("pb", b)
@@ -483,10 +518,10 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 		for i, sl := range s.SlotShapes {
 			sn := s.SlotNames[i]
 			if !shapeHasFloat(sl) {
-				fields[i] = buildNonFloatCotZeroExpr(g, sl, astUnary(va, sn))
+				fields[i] = buildNonFloatCotZeroExpr(g, sl, astSlotRead(va, sn))
 				continue
 			}
-			fields[i] = buildAddCotExpr(g, sl, astUnary(va, sn), astUnary(vb, sn))
+			fields[i] = buildAddCotExpr(g, sl, astSlotRead(va, sn), astSlotRead(vb, sn))
 		}
 		return astShapeCtor(s, fields)
 	case KindArray:
@@ -494,10 +529,7 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 		py := g.freshParam("ay")
 		subG := g.subGen()
 		elSum := buildAddCotExpr(subG, *s.Elem, astIdent(px), astIdent(py))
-		return astKw(a, []string{"with:", "collect:"}, []ast.Expr{
-			b,
-			astBlock([]string{px, py}, subG.finish(elSum)),
-		})
+		return g.zipMap(a, b, px, py, subG.finish(elSum))
 	}
 	return astZeroCot()
 }
@@ -533,10 +565,10 @@ func buildCastCotExpr(g *astGen, dv ast.Expr, fromCotSh, toCotSh Shape) ast.Expr
 		return dv
 	}
 	if shapeAllFloatLeavesHaveKind(toCotSh, KindFloat) {
-		return astUnary(dv, "f32")
+		return g.prim(ast.OpToF32, dv)
 	}
 	if shapeAllFloatLeavesHaveKind(toCotSh, KindFloat64) {
-		return astUnary(dv, "f64")
+		return g.prim(ast.OpToF64, dv)
 	}
 	if fromCotSh.Kind == KindPair && toCotSh.Kind == KindPair {
 		l, r := g.unpackPair(g.bind("cp", dv))
@@ -551,9 +583,9 @@ func buildCastCotExpr(g *astGen, dv ast.Expr, fromCotSh, toCotSh Shape) ast.Expr
 		for i, sl := range toCotSh.SlotShapes {
 			sn := toCotSh.SlotNames[i]
 			if !shapeHasFloat(sl) {
-				flds[i] = astUnary(v, sn)
+				flds[i] = astSlotRead(v, sn)
 			} else {
-				flds[i] = buildCastCotExpr(g, astUnary(v, sn), fromCotSh.SlotShapes[i], sl)
+				flds[i] = buildCastCotExpr(g, astSlotRead(v, sn), fromCotSh.SlotShapes[i], sl)
 			}
 		}
 		return astShapeCtor(toCotSh, flds)
@@ -562,7 +594,7 @@ func buildCastCotExpr(g *astGen, dv ast.Expr, fromCotSh, toCotSh Shape) ast.Expr
 		pe := g.freshParam("ce")
 		sg := g.subGen()
 		elExpr := buildCastCotExpr(sg, astIdent(pe), *fromCotSh.Elem, *toCotSh.Elem)
-		return astKw(dv, []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(elExpr))})
+		return g.prim(ast.OpMap, dv, astBlock([]string{pe}, sg.finish(elExpr)))
 	}
 	return dv
 }
@@ -610,7 +642,7 @@ type anfStmt struct {
 	IntVal   int64
 	FloatVal float64
 	BoolVal  bool
-	StrOp    string
+	Prim     ast.PrimOp
 	SlotIdx  int
 	Start    int
 	DropLast int
@@ -692,11 +724,11 @@ func (l *anfLowerer) coerceANFVal(fn *anfFunc, ev anfEnvVal, target Shape) (anfE
 		if ev.constFloat != nil {
 			return l.emitStmt(fn, "kf", target, nil, anfStmt{Op: opLitFloat, FloatVal: *ev.constFloat}), nil
 		}
-		castSel := "f32"
+		castOp := ast.OpToF32
 		if target.Kind == KindFloat64 {
-			castSel = "f64"
+			castOp = ast.OpToF64
 		}
-		return l.emitStmt(fn, "pc", target, nil, anfStmt{Op: opUnary, StrOp: castSel, Args: []string{ev.varName}}), nil
+		return l.emitStmt(fn, "pc", target, nil, anfStmt{Op: opUnary, Prim: castOp, Args: []string{ev.varName}}), nil
 	}
 	if ev.shape.Kind != target.Kind {
 		return anfEnvVal{}, fmt.Errorf("grad: cannot coerce %s to %s", ev.shape.String(), target.String())
@@ -713,7 +745,9 @@ func (l *anfLowerer) coerceANFVal(fn *anfFunc, ev anfEnvVal, target Shape) (anfE
 		if err != nil {
 			return anfEnvVal{}, err
 		}
-		return l.emitStmt(fn, "cp", PairShape(lc.shape, rc.shape), nil, anfStmt{Op: opPairMake, Args: []string{lc.varName, rc.varName}}), nil
+		pSh := PairShape(lc.shape, rc.shape)
+		pSh.TupleArity = ev.shape.TupleArity
+		return l.emitStmt(fn, "cp", pSh, nil, anfStmt{Op: opPairMake, Args: []string{lc.varName, rc.varName}}), nil
 	case KindShape:
 		if ev.shape.ShapeName != target.ShapeName || len(ev.shape.SlotShapes) != len(target.SlotShapes) {
 			return anfEnvVal{}, fmt.Errorf("grad: cannot coerce shape %s to %s", ev.shape.String(), target.String())
@@ -783,10 +817,15 @@ func coerceSymbolicShapeFloatLits(actual, symExpected Shape) Shape {
 	switch actual.Kind {
 	case KindPair:
 		if symExpected.Kind == KindPair {
-			return PairShape(
+			pSh := PairShape(
 				coerceSymbolicShapeFloatLits(*actual.Left, *symExpected.Left),
 				coerceSymbolicShapeFloatLits(*actual.Right, *symExpected.Right),
 			)
+			pSh.TupleArity = actual.TupleArity
+			if pSh.TupleArity == 0 {
+				pSh.TupleArity = symExpected.TupleArity
+			}
+			return pSh
 		}
 	case KindShape:
 		if symExpected.Kind == KindShape && actual.ShapeName == symExpected.ShapeName && len(actual.SlotShapes) == len(symExpected.SlotShapes) {
@@ -891,8 +930,11 @@ func (l *anfLowerer) lowerBody(fn *anfFunc, body ast.Body, env map[string]anfEnv
 			return anfEnvVal{}, err
 		}
 		if len(asgn.TuplePat) > 0 {
-			if val.isQuot || val.shape.Kind == KindShape {
-				return anfEnvVal{}, fmt.Errorf("cannot destructure %s with '{ ... } :='", val.shape.String())
+			if val.isQuot {
+				return anfEnvVal{}, fmt.Errorf("cannot destructure %s", val.shape.String())
+			}
+			if val.shape.Kind == KindShape {
+				return anfEnvVal{}, fmt.Errorf("%s", formatNominalDestructureDiag(corpusDialect(l.corpus), val.shape.String()))
 			}
 			cur := val
 			for i := 0; i < len(asgn.TuplePat)-1; i++ {
@@ -998,7 +1040,9 @@ func (l *anfLowerer) lowerExpr(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		}
 		cur := elems[len(elems)-1]
 		for i := len(elems) - 2; i >= 0; i-- {
-			cur = l.emitStmt(fn, "pr", PairShape(elems[i].shape, cur.shape), nil, anfStmt{
+			pSh := PairShape(elems[i].shape, cur.shape)
+			pSh.TupleArity = len(elems) - i
+			cur = l.emitStmt(fn, "pr", pSh, nil, anfStmt{
 				Op:   opPairMake,
 				Args: []string{elems[i].varName, cur.varName},
 			})
@@ -1278,17 +1322,27 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		return l.lowerBody(fn, md.Body, mEnv, false, anfEnvVal{})
 	}
 
+	dialect := corpusDialect(l.corpus)
+	op := e.EffectiveOp()
+	if op == ast.OpArrLit {
+		return l.lowerArrLit(fn, args)
+	}
+
 	recv, err := l.lowerExpr(fn, *e.Receiver, env, hasSelf, selfEv)
 	if err != nil {
 		return anfEnvVal{}, err
 	}
 
-	// 1. Block unquoting (`value`, `value:`, `value:value:`) — inlined directly at compile time!
+	if op == ast.OpTupleProj {
+		return l.lowerTupleProj(fn, recv, e.TupleIdx)
+	}
+
+	// 1. Block unquoting — inlined directly at compile time!
 	if recv.isQuot {
-		switch e.Selector {
-		case "value", "value:", "value:value:":
+		if op == ast.OpApplyQuot {
 			if len(args) != len(recv.quotParams) {
-				return anfEnvVal{}, fmt.Errorf("grad %s: block expects %d args, got %d", e.Selector, len(recv.quotParams), len(args))
+				return anfEnvVal{}, fmt.Errorf("grad %s: block expects %d args, got %d",
+					ast.FormatSendLabel(dialect, e), len(recv.quotParams), len(args))
 			}
 			bEnv := make(map[string]anfEnvVal, len(recv.quotCapt)+len(args))
 			for k, v := range recv.quotCapt {
@@ -1303,28 +1357,30 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 			}
 			return l.lowerBody(fn, recv.quotBody, bEnv, recv.quotHasSelf, bSelf)
 		}
-		return anfEnvVal{}, fmt.Errorf("grad: block does not understand %q", e.Selector)
+		return anfEnvVal{}, fmt.Errorf("grad: block does not understand %q", ast.FormatSendLabel(dialect, e))
 	}
 
-	// 2. Shape slot readers & `asTuple`
+	// 2. Shape slot readers & tuple conversion
 	if recv.shape.Kind == KindShape {
-		if idx := recv.shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
-			outSh := recv.shape.SlotShapes[idx]
-			var cInt *int
-			// Propagate ConstInt through ShapeMake -> ShapeGet if available:
-			for i := len(fn.Stmts) - 1; i >= 0; i-- {
-				st := fn.Stmts[i]
-				if st.Dst == recv.varName && st.Op == opShapeMake {
-					if v, ok := fn.ConstInts[st.Args[idx]]; ok {
-						cv := v
-						cInt = &cv
+		if e.Selector != "" {
+			if idx := recv.shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
+				outSh := recv.shape.SlotShapes[idx]
+				var cInt *int
+				// Propagate ConstInt through ShapeMake -> ShapeGet if available:
+				for i := len(fn.Stmts) - 1; i >= 0; i-- {
+					st := fn.Stmts[i]
+					if st.Dst == recv.varName && st.Op == opShapeMake {
+						if v, ok := fn.ConstInts[st.Args[idx]]; ok {
+							cv := v
+							cInt = &cv
+						}
+						break
 					}
-					break
 				}
+				return l.emitStmt(fn, "sg", outSh, cInt, anfStmt{Op: opShapeGet, SlotIdx: idx, Args: []string{recv.varName}}), nil
 			}
-			return l.emitStmt(fn, "sg", outSh, cInt, anfStmt{Op: opShapeGet, SlotIdx: idx, Args: []string{recv.varName}}), nil
 		}
-		if e.Selector == "asTuple" && len(args) == 0 && len(recv.shape.SlotShapes) >= 2 {
+		if op == ast.OpAsTuple && len(args) == 0 && len(recv.shape.SlotShapes) >= 2 {
 			k := len(recv.shape.SlotShapes)
 			fields := make([]anfEnvVal, k)
 			for i := 0; i < k; i++ {
@@ -1332,7 +1388,9 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 			}
 			cur := fields[k-1]
 			for i := k - 2; i >= 0; i-- {
-				cur = l.emitStmt(fn, "pr", PairShape(fields[i].shape, cur.shape), nil, anfStmt{
+				pSh := PairShape(fields[i].shape, cur.shape)
+				pSh.TupleArity = k - i
+				cur = l.emitStmt(fn, "pr", pSh, nil, anfStmt{
 					Op:   opPairMake,
 					Args: []string{fields[i].varName, cur.varName},
 				})
@@ -1342,59 +1400,206 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 	}
 
 	// 3. Built-in `.lam` primitives
-	if handled, res, primErr := l.tryLowerPrimitive(fn, recv, e.Selector, args); handled {
-		return res, primErr
-	}
-
-	// 4. User `Type >> selector` instance plies — inlined directly!
-	recvType := recv.shape.ReceiverTypeName()
-	if md, ok := l.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
-		mEnv := make(map[string]anfEnvVal, len(md.Params))
-		for i, p := range md.Params {
-			mEnv[p] = args[i]
+	if op != ast.OpNone {
+		if handled, res, primErr := l.tryLowerPrimitive(fn, recv, op, args); handled {
+			return res, primErr
 		}
-		return l.lowerBody(fn, md.Body, mEnv, true, recv)
 	}
 
-	return anfEnvVal{}, fmt.Errorf("grad: receiver %s (%s) does not understand %q", recvType, recv.shape.String(), e.Selector)
+	// 4. User instance methods — inlined directly!
+	recvType := recv.shape.ReceiverTypeName()
+	if e.Selector != "" {
+		if md, ok := l.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
+			mEnv := make(map[string]anfEnvVal, len(md.Params))
+			for i, p := range md.Params {
+				mEnv[p] = args[i]
+			}
+			return l.lowerBody(fn, md.Body, mEnv, true, recv)
+		}
+	}
+
+	return anfEnvVal{}, fmt.Errorf("grad: receiver %s (%s) does not understand %q",
+		recvType, recv.shape.String(), ast.FormatSendLabel(dialect, e))
 }
 
-func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, args []anfEnvVal) (bool, anfEnvVal, error) {
-	if (sel == "f32" || sel == "f64") && len(args) == 0 {
-		outSh, err := CastShapeFloatPrec(l.shapes, recv.shape, sel == "f64", true)
+func (l *anfLowerer) lowerTupleProj(fn *anfFunc, recv anfEnvVal, idx int) (anfEnvVal, error) {
+	if _, err := ProjectTupleShape(recv.shape, idx); err != nil {
+		return anfEnvVal{}, err
+	}
+	arity := EffectiveTupleArity(recv.shape)
+	cur := recv
+	for step := 1; step < idx; step++ {
+		r := l.emitStmt(fn, "tr", *cur.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{cur.varName}})
+		r.constInt = l.lookupPairConstInt(fn, cur.varName, false)
+		if r.constInt != nil {
+			fn.ConstInts[r.varName] = *r.constInt
+		}
+		cur = r
+	}
+	if idx < arity {
+		le := l.emitStmt(fn, "tl", *cur.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{cur.varName}})
+		le.constInt = l.lookupPairConstInt(fn, cur.varName, true)
+		if le.constInt != nil {
+			fn.ConstInts[le.varName] = *le.constInt
+		}
+		return le, nil
+	}
+	return cur, nil
+}
+
+func (l *anfLowerer) lowerArrLit(fn *anfFunc, args []anfEnvVal) (anfEnvVal, error) {
+	dialect := corpusDialect(l.corpus)
+	opName := ast.OpArrLit.Format(dialect)
+	if len(args) == 0 {
+		return anfEnvVal{}, fmt.Errorf("%s: array literal requires at least 1 element", opName)
+	}
+	if args[0].isQuot {
+		return anfEnvVal{}, fmt.Errorf("%s: array literal cannot contain block closures", opName)
+	}
+	elemShape := args[0].shape
+	for i := 1; i < len(args); i++ {
+		if args[i].isQuot {
+			return anfEnvVal{}, fmt.Errorf("%s: array literal cannot contain block closures", opName)
+		}
+		u, ok := UnifyShapes(elemShape, args[i].shape)
+		if !ok {
+			return anfEnvVal{}, fmt.Errorf("%s: heterogeneous element at %d: expected %s, got %s",
+				opName, i, elemShape.String(), args[i].shape.String())
+		}
+		elemShape = u
+	}
+	elemShape = DefaultConcreteShape(elemShape)
+	n := len(args)
+	capVars := make([]string, n)
+	for i, a := range args {
+		ca, err := l.coerceANFVal(fn, a, elemShape)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		capVars[i] = ca.varName
+	}
+	kn := l.emitStmt(fn, "k", ScalarShape(KindInt), &n, anfStmt{Op: opLitInt, IntVal: int64(n)})
+	io := l.emitStmt(fn, "io", ArrayShape(n, ScalarShape(KindInt)), nil, anfStmt{
+		Op:    opUnary,
+		Prim:  ast.OpIota,
+		Start: n,
+		Args:  []string{kn.varName},
+	})
+
+	subFn := &anfFunc{
+		VarShapes: map[string]Shape{},
+		ConstInts: map[string]int{},
+	}
+	l.nextVar++
+	idxName := fmt.Sprintf("ali_%d", l.nextVar)
+	subFn.Params = append(subFn.Params, anfParam{Name: idxName, Shape: ScalarShape(KindInt), Active: false})
+	subFn.VarShapes[idxName] = ScalarShape(KindInt)
+
+	subCaps := make([]string, n)
+	elHasFloat := shapeHasFloat(elemShape)
+	for i := 0; i < n; i++ {
+		l.nextVar++
+		cn := fmt.Sprintf("alc_%d_%d", i, l.nextVar)
+		subFn.Params = append(subFn.Params, anfParam{Name: cn, Shape: elemShape, Active: elHasFloat})
+		subFn.VarShapes[cn] = elemShape
+		subCaps[i] = cn
+	}
+
+	cur := subCaps[n-1]
+	elHasArr := shapeHasArray(elemShape)
+	for i := n - 2; i >= 0; i-- {
+		iv := i
+		ki := l.emitStmt(subFn, "k", ScalarShape(KindInt), &iv, anfStmt{Op: opLitInt, IntVal: int64(i)})
+		cmp := l.emitStmt(subFn, "b", ScalarShape(KindBool), nil, anfStmt{
+			Op:   opBinary,
+			Prim: ast.OpEq,
+			Args: []string{idxName, ki.varName},
+		})
+		if !elHasArr {
+			sel := l.emitStmt(subFn, "als", elemShape, nil, anfStmt{
+				Op:   opSelect,
+				Args: []string{cmp.varName, subCaps[i], cur},
+			})
+			cur = sel.varName
+		} else {
+			mkArm := func(pickFirst bool) *anfFunc {
+				arm := &anfFunc{VarShapes: map[string]Shape{}, ConstInts: map[string]int{}, OutShape: elemShape}
+				l.nextVar++
+				p0 := fmt.Sprintf("brc_0_%d", l.nextVar)
+				l.nextVar++
+				p1 := fmt.Sprintf("brc_1_%d", l.nextVar)
+				arm.Params = []anfParam{
+					{Name: p0, Shape: elemShape, Active: elHasFloat},
+					{Name: p1, Shape: elemShape, Active: elHasFloat},
+				}
+				arm.VarShapes[p0] = elemShape
+				arm.VarShapes[p1] = elemShape
+				if pickFirst {
+					arm.Result = p0
+				} else {
+					arm.Result = p1
+				}
+				return arm
+			}
+			br := l.emitStmt(subFn, "alb", elemShape, nil, anfStmt{
+				Op:       opBranch,
+				Args:     []string{cmp.varName},
+				Captures: []string{subCaps[i], cur},
+				SubFn1:   mkArm(true),
+				SubFn2:   mkArm(false),
+			})
+			cur = br.varName
+		}
+	}
+	subFn.Result = cur
+	subFn.OutShape = elemShape
+	sanitizeANFShapes(subFn)
+	return l.emitStmt(fn, "arr", ArrayShape(n, elemShape), nil, anfStmt{
+		Op:       opMap,
+		Args:     []string{io.varName},
+		Captures: capVars,
+		SubFn1:   subFn,
+	}), nil
+}
+
+func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, op ast.PrimOp, args []anfEnvVal) (bool, anfEnvVal, error) {
+	dialect := corpusDialect(l.corpus)
+	opName := op.FormatWithArity(dialect, len(args))
+	if (op == ast.OpToF32 || op == ast.OpToF64) && len(args) == 0 {
+		outSh, err := CastShapeFloatPrecDialect(dialect, l.shapes, recv.shape, op == ast.OpToF64, true)
 		if err != nil {
 			return true, anfEnvVal{}, err
 		}
-		return true, l.emitStmt(fn, "pc", outSh, nil, anfStmt{Op: opUnary, StrOp: sel, Args: []string{recv.varName}}), nil
+		return true, l.emitStmt(fn, "pc", outSh, nil, anfStmt{Op: opUnary, Prim: op, Args: []string{recv.varName}}), nil
 	}
 
 	if IsFloatKind(recv.shape.Kind) || recv.shape.Kind == KindInt {
-		switch sel {
-		case "+", "-", "*", "/":
+		switch op {
+		case ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv:
 			b := args[0]
 			if b.isQuot || (!IsFloatKind(b.shape.Kind) && b.shape.Kind != KindInt) {
-				return true, anfEnvVal{}, fmt.Errorf("%s >> %s expects Float or Int, got %s; write scalar-shape operations on the shape (e.g. 'v scale: s')",
-					recv.shape.ReceiverTypeName(), sel, b.shape.String())
+				return true, anfEnvVal{}, fmt.Errorf("%s",
+					ast.FormatScalarShapeArithDiag(dialect, recv.shape.ReceiverTypeName(), op, b.shape.String()))
 			}
-			isInt, fk, _, _, err := resolveBinaryNumericKind(recv.shape.Kind, b.shape.Kind, sel)
+			isInt, fk, _, _, err := resolveBinaryNumericKind(dialect, recv.shape.Kind, b.shape.Kind, op)
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
 			if isInt {
 				var cInt *int
-				if recv.constInt != nil && b.constInt != nil && sel != "/" {
+				if recv.constInt != nil && b.constInt != nil && op != ast.OpDiv {
 					var rv int
-					switch sel {
-					case "+":
+					switch op {
+					case ast.OpAdd:
 						rv = *recv.constInt + *b.constInt
-					case "-":
+					case ast.OpSub:
 						rv = *recv.constInt - *b.constInt
-					case "*":
+					case ast.OpMul:
 						rv = *recv.constInt * *b.constInt
 					}
 					cInt = &rv
 				}
-				return true, l.emitStmt(fn, "v", ScalarShape(KindInt), cInt, anfStmt{Op: opBinary, StrOp: sel, Args: []string{recv.varName, b.varName}}), nil
+				return true, l.emitStmt(fn, "v", ScalarShape(KindInt), cInt, anfStmt{Op: opBinary, Prim: op, Args: []string{recv.varName, b.varName}}), nil
 			}
 			aEv, bEv := recv, b
 			if fk != KindFloatLit {
@@ -1411,16 +1616,16 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 					}
 				}
 			}
-			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opBinary, StrOp: sel, Args: []string{aEv.varName, bEv.varName}}), nil
+			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opBinary, Prim: op, Args: []string{aEv.varName, bEv.varName}}), nil
 
-		case "%":
+		case ast.OpMod:
 			b := args[0]
 			if recv.shape.Kind != KindInt || b.shape.Kind != KindInt {
 				return true, anfEnvVal{}, fmt.Errorf("%% expects i32 operands")
 			}
-			return true, l.emitStmt(fn, "v", ScalarShape(KindInt), nil, anfStmt{Op: opBinary, StrOp: "%", Args: []string{recv.varName, b.varName}}), nil
+			return true, l.emitStmt(fn, "v", ScalarShape(KindInt), nil, anfStmt{Op: opBinary, Prim: ast.OpMod, Args: []string{recv.varName, b.varName}}), nil
 
-		case "negated":
+		case ast.OpNeg:
 			var cInt *int
 			var cFlt *float64
 			if recv.shape.Kind == KindInt && recv.constInt != nil {
@@ -1430,20 +1635,20 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				fv := -(*recv.constFloat)
 				cFlt = &fv
 			}
-			ev := l.emitStmt(fn, "v", recv.shape, cInt, anfStmt{Op: opUnary, StrOp: "negated", Args: []string{recv.varName}})
+			ev := l.emitStmt(fn, "v", recv.shape, cInt, anfStmt{Op: opUnary, Prim: ast.OpNeg, Args: []string{recv.varName}})
 			ev.constFloat = cFlt
 			return true, ev, nil
 
-		case "sin", "cos", "exp", "sqrt":
+		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt:
 			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
-			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opUnary, StrOp: sel, Args: []string{recv.varName}}), nil
+			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opUnary, Prim: op, Args: []string{recv.varName}}), nil
 
-		case "=", "~=", "<", ">", "<=", ">=":
+		case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
 			b := args[0]
 			if b.isQuot || (!IsFloatKind(b.shape.Kind) && b.shape.Kind != KindInt) {
-				return true, anfEnvVal{}, fmt.Errorf("%s expects numeric right-hand operand", sel)
+				return true, anfEnvVal{}, fmt.Errorf("%s expects numeric right-hand operand", opName)
 			}
-			isInt, fk, _, _, err := resolveBinaryNumericKind(recv.shape.Kind, b.shape.Kind, sel)
+			isInt, fk, _, _, err := resolveBinaryNumericKind(dialect, recv.shape.Kind, b.shape.Kind, op)
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
@@ -1462,43 +1667,43 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 					}
 				}
 			}
-			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opBinary, StrOp: sel, Args: []string{aEv.varName, bEv.varName}}), nil
+			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opBinary, Prim: op, Args: []string{aEv.varName, bEv.varName}}), nil
 
-		case "iota":
+		case ast.OpIota:
 			if recv.shape.Kind != KindInt || recv.constInt == nil || *recv.constInt < 1 {
-				return true, anfEnvVal{}, fmt.Errorf("iota: length must be a positive compile-time integer constant")
+				return true, anfEnvVal{}, fmt.Errorf("%s: length must be a positive compile-time integer constant", opName)
 			}
 			n := *recv.constInt
 			return true, l.emitStmt(fn, "io", ArrayShape(n, ScalarShape(KindInt)), nil, anfStmt{
-				Op:     opUnary,
-				StrOp:  "iota",
-				Start:  n,
-				Args:   []string{recv.varName},
+				Op:    opUnary,
+				Prim:  ast.OpIota,
+				Start: n,
+				Args:  []string{recv.varName},
 			}), nil
 		}
 	}
 
 	if recv.shape.Kind == KindBool {
-		switch sel {
-		case "=", "~=", "&", "|":
+		switch op {
+		case ast.OpEq, ast.OpNe, ast.OpAnd, ast.OpOr:
 			b := args[0]
 			if b.shape.Kind != KindBool {
-				return true, anfEnvVal{}, fmt.Errorf("%s on Bool expects Bool", sel)
+				return true, anfEnvVal{}, fmt.Errorf("%s on Bool expects Bool", opName)
 			}
-			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opBinary, StrOp: sel, Args: []string{recv.varName, b.varName}}), nil
-		case "not":
-			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opUnary, StrOp: "not", Args: []string{recv.varName}}), nil
-		case "select:else:":
+			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opBinary, Prim: op, Args: []string{recv.varName, b.varName}}), nil
+		case ast.OpNot:
+			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opUnary, Prim: ast.OpNot, Args: []string{recv.varName}}), nil
+		case ast.OpSelect:
 			tV, fV := args[0], args[1]
 			if tV.isQuot || fV.isQuot {
-				return true, anfEnvVal{}, fmt.Errorf("select:else: cannot select over blocks")
+				return true, anfEnvVal{}, fmt.Errorf("%s cannot select over blocks", opName)
 			}
 			if shapeHasArray(tV.shape) || shapeHasArray(fV.shape) {
-				return true, anfEnvVal{}, fmt.Errorf("select:else: non-register types %s vs %s", tV.shape.String(), fV.shape.String())
+				return true, anfEnvVal{}, fmt.Errorf("%s: non-register types %s vs %s", opName, tV.shape.String(), fV.shape.String())
 			}
 			outSh, ok := unifySelectShapes(tV.shape, fV.shape)
 			if !ok {
-				return true, anfEnvVal{}, fmt.Errorf("select:else: mismatched types %s vs %s", tV.shape.String(), fV.shape.String())
+				return true, anfEnvVal{}, fmt.Errorf("%s: mismatched types %s vs %s", opName, tV.shape.String(), fV.shape.String())
 			}
 			var err error
 			if tV.shape.Kind != KindInt {
@@ -1515,10 +1720,10 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			}
 			return true, l.emitStmt(fn, "sel", outSh, nil, anfStmt{Op: opSelect, Args: []string{recv.varName, tV.varName, fV.varName}}), nil
 
-		case "ifTrue:ifFalse:":
+		case ast.OpIf:
 			tQ, fQ := args[0], args[1]
 			if !tQ.isQuot || !fQ.isQuot || len(tQ.quotParams) != 0 || len(fQ.quotParams) != 0 {
-				return true, anfEnvVal{}, fmt.Errorf("ifTrue:ifFalse: expects two 0-parameter blocks")
+				return true, anfEnvVal{}, fmt.Errorf("%s expects two 0-parameter blocks", opName)
 			}
 			// Merge union of captured variables across both arms so TrueFn and FalseFn share the exact same parameter list!
 			mergedQ1, mergedQ2, capVars, err := l.lowerBranchArms(fn, tQ, fQ)
@@ -1530,7 +1735,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				(IsFloatKind(mergedQ2.OutShape.Kind) || mergedQ2.OutShape.Kind == KindInt) &&
 				(mergedQ1.OutShape.Kind == KindInt || mergedQ2.OutShape.Kind == KindInt) &&
 				mergedQ1.OutShape.Kind != mergedQ2.OutShape.Kind {
-				_, fk, _, _, err := resolveBinaryNumericKind(mergedQ1.OutShape.Kind, mergedQ2.OutShape.Kind, "ifTrue:ifFalse:")
+				_, fk, _, _, err := resolveBinaryNumericKind(dialect, mergedQ1.OutShape.Kind, mergedQ2.OutShape.Kind, ast.OpIf)
 				if err != nil {
 					return true, anfEnvVal{}, err
 				}
@@ -1538,7 +1743,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			} else {
 				u, ok := UnifyShapes(mergedQ1.OutShape, mergedQ2.OutShape)
 				if !ok {
-					return true, anfEnvVal{}, fmt.Errorf("ifTrue:ifFalse: arm type mismatch %s vs %s", mergedQ1.OutShape.String(), mergedQ2.OutShape.String())
+					return true, anfEnvVal{}, fmt.Errorf("%s: arm type mismatch %s vs %s", opName, mergedQ1.OutShape.String(), mergedQ2.OutShape.String())
 				}
 				outSh = u
 			}
@@ -1569,43 +1774,43 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 	}
 
 	if recv.shape.Kind == KindArray {
-		switch sel {
-		case "length":
+		switch op {
+		case ast.OpSize:
 			var cInt *int
 			if recv.shape.ArrayLen > 0 {
 				n := recv.shape.ArrayLen
 				cInt = &n
 			}
-			return true, l.emitStmt(fn, "len", ScalarShape(KindInt), cInt, anfStmt{Op: opUnary, StrOp: "length", Args: []string{recv.varName}}), nil
+			return true, l.emitStmt(fn, "len", ScalarShape(KindInt), cInt, anfStmt{Op: opUnary, Prim: ast.OpSize, Args: []string{recv.varName}}), nil
 
-		case "at:":
+		case ast.OpAt:
 			idx := args[0]
 			if idx.shape.Kind != KindInt {
-				return true, anfEnvVal{}, fmt.Errorf("at: expected i32 index")
+				return true, anfEnvVal{}, fmt.Errorf("%s expected i32 index", opName)
 			}
 			return true, l.emitStmt(fn, "at", *recv.shape.Elem, nil, anfStmt{Op: opViewAt, Args: []string{recv.varName, idx.varName}}), nil
 
-		case "rotate:":
+		case ast.OpRotate:
 			k := args[0]
 			if k.shape.Kind != KindInt {
-				return true, anfEnvVal{}, fmt.Errorf("rotate: expected i32 offset")
+				return true, anfEnvVal{}, fmt.Errorf("%s expected i32 offset", opName)
 			}
 			return true, l.emitStmt(fn, "rot", recv.shape, nil, anfStmt{Op: opViewRotate, Args: []string{recv.varName, k.varName}}), nil
 
-		case "sliceFrom:dropLast:":
+		case ast.OpSlice:
 			s, d := args[0], args[1]
 			if s.shape.Kind != KindInt || d.shape.Kind != KindInt || s.constInt == nil || d.constInt == nil {
-				return true, anfEnvVal{}, fmt.Errorf("sliceFrom:dropLast: bounds must be compile-time integer constants")
+				return true, anfEnvVal{}, fmt.Errorf("%s: bounds must be compile-time integer constants", opName)
 			}
 			sv, dv := *s.constInt, *d.constInt
 			if sv < 0 || dv < 0 {
-				return true, anfEnvVal{}, fmt.Errorf("sliceFrom:dropLast: negative bounds")
+				return true, anfEnvVal{}, fmt.Errorf("%s: negative bounds", opName)
 			}
 			var outSh Shape
 			if recv.shape.ArrayLen > 0 {
 				newLen := recv.shape.ArrayLen - sv - dv
 				if newLen <= 0 {
-					return true, anfEnvVal{}, fmt.Errorf("sliceFrom:dropLast: invalid bounds %d, %d for length %d", sv, dv, recv.shape.ArrayLen)
+					return true, anfEnvVal{}, fmt.Errorf("%s: invalid bounds %d, %d for length %d", opName, sv, dv, recv.shape.ArrayLen)
 				}
 				outSh = ArrayShape(newLen, *recv.shape.Elem)
 			} else {
@@ -1618,19 +1823,57 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				Args:     []string{recv.varName},
 			}), nil
 
-		case "shift3d:by:":
+		case ast.OpShift3D:
 			dims, delta := args[0], args[1]
 			i3Sh := TupleShape([]Shape{ScalarShape(KindInt), ScalarShape(KindInt), ScalarShape(KindInt)})
 			if !dims.shape.Equal(i3Sh) || !delta.shape.Equal(i3Sh) {
-				return true, anfEnvVal{}, fmt.Errorf("shift3d:by: dims and delta must be { i32. i32. i32 }")
+				return true, anfEnvVal{}, fmt.Errorf("%s: dims and delta must be { i32. i32. i32 }", opName)
 			}
 			return true, l.emitStmt(fn, "sh3", recv.shape, nil, anfStmt{
 				Op:   opViewShift3D,
 				Args: []string{recv.varName, dims.varName, delta.varName},
 			}), nil
 
-		case "collect:":
-			elemFn, capVars, err := l.lowerClosureToSubFunc(fn, args[0], []Shape{*recv.shape.Elem}, []bool{true}, "collect:")
+		case ast.OpZip:
+			other := args[0]
+			if other.shape.Kind != KindArray || recv.shape.ArrayLen != other.shape.ArrayLen || recv.shape.DimSym != other.shape.DimSym {
+				return true, anfEnvVal{}, fmt.Errorf("%s: expected two equal-length arrays, got %s and %s",
+					opName, recv.shape.String(), other.shape.String())
+			}
+			elA, elB := *recv.shape.Elem, *other.shape.Elem
+			pSh := PairShape(elA, elB)
+			pairFn := &anfFunc{
+				VarShapes: map[string]Shape{},
+				ConstInts: map[string]int{},
+			}
+			l.nextVar++
+			pa := fmt.Sprintf("zpa_%d", l.nextVar)
+			l.nextVar++
+			pb := fmt.Sprintf("zpb_%d", l.nextVar)
+			pairFn.Params = []anfParam{
+				{Name: pa, Shape: elA, Active: shapeHasFloat(elA)},
+				{Name: pb, Shape: elB, Active: shapeHasFloat(elB)},
+			}
+			pairFn.VarShapes[pa] = elA
+			pairFn.VarShapes[pb] = elB
+			pr := l.emitStmt(pairFn, "pr", pSh, nil, anfStmt{Op: opPairMake, Args: []string{pa, pb}})
+			pairFn.Result = pr.varName
+			pairFn.OutShape = pSh
+			sanitizeANFShapes(pairFn)
+			var outSh Shape
+			if recv.shape.ArrayLen > 0 {
+				outSh = ArrayShape(recv.shape.ArrayLen, pSh)
+			} else {
+				outSh = SymbolicArrayShape(recv.shape.DimSym, pSh)
+			}
+			return true, l.emitStmt(fn, "zp", outSh, nil, anfStmt{
+				Op:     opZip,
+				Args:   []string{recv.varName, other.varName},
+				SubFn1: pairFn,
+			}), nil
+
+		case ast.OpMap:
+			elemFn, capVars, err := l.lowerClosureToSubFunc(fn, args[0], []Shape{*recv.shape.Elem}, []bool{true}, opName)
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
@@ -1647,13 +1890,13 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				SubFn1:   elemFn,
 			}), nil
 
-		case "with:collect:":
+		case ast.OpWithMap:
 			other := args[0]
 			if other.shape.Kind != KindArray || recv.shape.ArrayLen != other.shape.ArrayLen || recv.shape.DimSym != other.shape.DimSym {
-				return true, anfEnvVal{}, fmt.Errorf("with:collect: expected two equal-length arrays, got %s and %s",
-					recv.shape.String(), other.shape.String())
+				return true, anfEnvVal{}, fmt.Errorf("%s: expected two equal-length arrays, got %s and %s",
+					opName, recv.shape.String(), other.shape.String())
 			}
-			pairFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{*recv.shape.Elem, *other.shape.Elem}, []bool{true, true}, "with:collect:")
+			pairFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{*recv.shape.Elem, *other.shape.Elem}, []bool{true, true}, opName)
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
@@ -1670,20 +1913,20 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				SubFn1:   pairFn,
 			}), nil
 
-		case "inject:into:":
+		case ast.OpFoldLeft:
 			initV := args[0]
 			if initV.isQuot {
-				return true, anfEnvVal{}, fmt.Errorf("inject:into: accumulator cannot be a block")
+				return true, anfEnvVal{}, fmt.Errorf("%s: accumulator cannot be a block", opName)
 			}
 			elSh := *recv.shape.Elem
-			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, "inject:into:")
+			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, opName)
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
 			uAcc, ok := UnifyShapes(initV.shape, stepFn.OutShape)
 			if !ok {
-				return true, anfEnvVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-					initV.shape.String(), stepFn.OutShape.String())
+				return true, anfEnvVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+					opName, initV.shape.String(), stepFn.OutShape.String())
 			}
 			accShape := DefaultConcreteShape(uAcc)
 			initV, err = l.coerceANFVal(fn, initV, accShape)
@@ -1691,7 +1934,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				return true, anfEnvVal{}, err
 			}
 			if !stepFn.Params[0].Shape.Equal(accShape) {
-				stepFn, capVars, err = l.lowerClosureToSubFunc(fn, args[1], []Shape{accShape, elSh}, []bool{true, true}, "inject:into:")
+				stepFn, capVars, err = l.lowerClosureToSubFunc(fn, args[1], []Shape{accShape, elSh}, []bool{true, true}, opName)
 				if err != nil {
 					return true, anfEnvVal{}, err
 				}
@@ -1699,8 +1942,8 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			if !stepFn.OutShape.Equal(accShape) {
 				u2, ok2 := UnifyShapes(accShape, stepFn.OutShape)
 				if !ok2 || !u2.Equal(accShape) {
-					return true, anfEnvVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-						accShape.String(), stepFn.OutShape.String())
+					return true, anfEnvVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+						opName, accShape.String(), stepFn.OutShape.String())
 				}
 				rc, err := l.coerceANFVal(stepFn, anfEnvVal{varName: stepFn.Result, shape: stepFn.OutShape}, accShape)
 				if err != nil {
@@ -1717,20 +1960,20 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				SubFn1:   stepFn,
 			}), nil
 
-		case "scan:into:":
+		case ast.OpScan:
 			initV := args[0]
 			if initV.isQuot {
-				return true, anfEnvVal{}, fmt.Errorf("scan:into: accumulator cannot be a block")
+				return true, anfEnvVal{}, fmt.Errorf("%s: accumulator cannot be a block", opName)
 			}
 			elSh := *recv.shape.Elem
-			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, "scan:into:")
+			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, opName)
 			if err != nil {
 				return true, anfEnvVal{}, err
 			}
 			uAcc, ok := UnifyShapes(initV.shape, stepFn.OutShape)
 			if !ok {
-				return true, anfEnvVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-					initV.shape.String(), stepFn.OutShape.String())
+				return true, anfEnvVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+					opName, initV.shape.String(), stepFn.OutShape.String())
 			}
 			accShape := DefaultConcreteShape(uAcc)
 			initV, err = l.coerceANFVal(fn, initV, accShape)
@@ -1738,7 +1981,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 				return true, anfEnvVal{}, err
 			}
 			if !stepFn.Params[0].Shape.Equal(accShape) {
-				stepFn, capVars, err = l.lowerClosureToSubFunc(fn, args[1], []Shape{accShape, elSh}, []bool{true, true}, "scan:into:")
+				stepFn, capVars, err = l.lowerClosureToSubFunc(fn, args[1], []Shape{accShape, elSh}, []bool{true, true}, opName)
 				if err != nil {
 					return true, anfEnvVal{}, err
 				}
@@ -1746,8 +1989,8 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, sel string, 
 			if !stepFn.OutShape.Equal(accShape) {
 				u2, ok2 := UnifyShapes(accShape, stepFn.OutShape)
 				if !ok2 || !u2.Equal(accShape) {
-					return true, anfEnvVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-						accShape.String(), stepFn.OutShape.String())
+					return true, anfEnvVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+						opName, accShape.String(), stepFn.OutShape.String())
 				}
 				rc, err := l.coerceANFVal(stepFn, anfEnvVal{varName: stepFn.Result, shape: stepFn.OutShape}, accShape)
 				if err != nil {
@@ -1829,7 +2072,7 @@ func (l *anfLowerer) lowerBranchArms(parentFn *anfFunc, tQ, fQ anfEnvVal) (*anfF
 			return nil, err
 		}
 		if res.isQuot {
-			return nil, fmt.Errorf("ifTrue:ifFalse: arm cannot return a block")
+			return nil, fmt.Errorf("%s arm cannot return a block", ast.OpIf.Format(corpusDialect(l.corpus)))
 		}
 		subFn.Result = res.varName
 		subFn.OutShape = res.shape
@@ -1906,10 +2149,10 @@ func unpackTapeTupleExpr(g *astGen, packed ast.Expr, shapes []Shape) []ast.Expr 
 }
 
 func formatADFloatLitExpr(fk Kind, val float64) ast.Expr {
-	return buildInRangeFloatExpr(fk, val, false)
+	return buildInRangeFloatExpr(ast.DialectSmalltalk, fk, val, false)
 }
 
-// emitPrimalOnly emits straight-line Value Smalltalk AST for an `*anfFunc` without taping.
+// emitPrimalOnly emits straight-line AST for an `*anfFunc` without taping.
 func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 	env := make(map[string]ast.Expr, len(fn.Params)+len(fn.Stmts))
 	for i, p := range fn.Params {
@@ -1921,7 +2164,7 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 		case opLitInt:
 			expr = astInt(int(st.IntVal))
 		case opLitFloat:
-			expr = formatADFloatLitExpr(st.DstShape.Kind, st.FloatVal)
+			expr = g.floatLit(st.DstShape.Kind, st.FloatVal)
 		case opLitBool:
 			expr = astBool(st.BoolVal)
 		case opLitZeroCot:
@@ -1941,25 +2184,25 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			}
 			expr = astShapeCtor(st.DstShape, flds)
 		case opShapeGet:
-			expr = astUnary(env[st.Args[0]], st.DstShapeSlotName(fn, st))
+			expr = astSlotRead(env[st.Args[0]], st.DstShapeSlotName(fn, st))
 		case opUnary:
-			if st.StrOp == "iota" {
-				expr = astUnary(astInt(st.Start), "iota")
+			if st.Prim == ast.OpIota {
+				expr = g.prim(ast.OpIota, astInt(st.Start))
 			} else {
-				expr = astUnary(env[st.Args[0]], st.StrOp)
+				expr = g.prim(st.Prim, env[st.Args[0]])
 			}
 		case opBinary:
-			expr = astBin(env[st.Args[0]], st.StrOp, env[st.Args[1]])
+			expr = g.prim(st.Prim, env[st.Args[0]], env[st.Args[1]])
 		case opSelect:
-			expr = astKw(env[st.Args[0]], []string{"select:", "else:"}, []ast.Expr{env[st.Args[1]], env[st.Args[2]]})
+			expr = g.prim(ast.OpSelect, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]])
 		case opViewAt:
-			expr = astKw(env[st.Args[0]], []string{"at:"}, []ast.Expr{env[st.Args[1]]})
+			expr = g.prim(ast.OpAt, env[st.Args[0]], env[st.Args[1]])
 		case opViewRotate:
-			expr = astKw(env[st.Args[0]], []string{"rotate:"}, []ast.Expr{env[st.Args[1]]})
+			expr = g.prim(ast.OpRotate, env[st.Args[0]], env[st.Args[1]])
 		case opViewSlice:
-			expr = astKw(env[st.Args[0]], []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(st.Start), astInt(st.DropLast)})
+			expr = g.prim(ast.OpSlice, env[st.Args[0]], astInt(st.Start), astInt(st.DropLast))
 		case opViewShift3D:
-			expr = astKw(env[st.Args[0]], []string{"shift3d:", "by:"}, []ast.Expr{env[st.Args[1]], env[st.Args[2]]})
+			expr = g.prim(ast.OpShift3D, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]])
 		case opBranch:
 			caps := make([]ast.Expr, len(st.Captures))
 			for i, c := range st.Captures {
@@ -1969,10 +2212,10 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			tOut := emitPrimalOnly(tg, st.SubFn1, caps)
 			fg := g.subGen()
 			fOut := emitPrimalOnly(fg, st.SubFn2, caps)
-			expr = astKw(env[st.Args[0]], []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+			expr = g.prim(ast.OpIf, env[st.Args[0]],
 				astBlock(nil, tg.finish(tOut)),
 				astBlock(nil, fg.finish(fOut)),
-			})
+			)
 		case opMap:
 			pe := g.freshParam("el")
 			inExprs := []ast.Expr{astIdent(pe)}
@@ -1981,7 +2224,7 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			}
 			sg := g.subGen()
 			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
-			expr = astKw(env[st.Args[0]], []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(subOut))})
+			expr = g.prim(ast.OpMap, env[st.Args[0]], astBlock([]string{pe}, sg.finish(subOut)))
 		case opZip:
 			pa, pb := g.freshParam("ea"), g.freshParam("eb")
 			inExprs := []ast.Expr{astIdent(pa), astIdent(pb)}
@@ -1990,10 +2233,7 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			}
 			sg := g.subGen()
 			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
-			expr = astKw(env[st.Args[0]], []string{"with:", "collect:"}, []ast.Expr{
-				env[st.Args[1]],
-				astBlock([]string{pa, pb}, sg.finish(subOut)),
-			})
+			expr = g.zipMap(env[st.Args[0]], env[st.Args[1]], pa, pb, sg.finish(subOut))
 		case opReduce:
 			pacc, pel := g.freshParam("acc"), g.freshParam("el")
 			inExprs := []ast.Expr{astIdent(pacc), astIdent(pel)}
@@ -2002,10 +2242,7 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			}
 			sg := g.subGen()
 			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
-			expr = astKw(env[st.Args[0]], []string{"inject:", "into:"}, []ast.Expr{
-				env[st.Args[1]],
-				astBlock([]string{pacc, pel}, sg.finish(subOut)),
-			})
+			expr = g.prim(ast.OpFoldLeft, env[st.Args[0]], env[st.Args[1]], astBlock([]string{pacc, pel}, sg.finish(subOut)))
 		case opScan:
 			pacc, pel := g.freshParam("acc"), g.freshParam("el")
 			inExprs := []ast.Expr{astIdent(pacc), astIdent(pel)}
@@ -2014,10 +2251,7 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			}
 			sg := g.subGen()
 			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
-			expr = astKw(env[st.Args[0]], []string{"scan:", "into:"}, []ast.Expr{
-				env[st.Args[1]],
-				astBlock([]string{pacc, pel}, sg.finish(subOut)),
-			})
+			expr = g.prim(ast.OpScan, env[st.Args[0]], env[st.Args[1]], astBlock([]string{pacc, pel}, sg.finish(subOut)))
 		}
 		env[st.Dst] = g.bind("v", expr)
 	}
@@ -2053,11 +2287,11 @@ func computeActivity(fn *anfFunc) map[string]bool {
 				act[st.Dst] = true
 			}
 		case opUnary:
-			if (st.StrOp == "negated" || st.StrOp == "sin" || st.StrOp == "cos" || st.StrOp == "exp" || st.StrOp == "sqrt" || st.StrOp == "f32" || st.StrOp == "f64") && act[st.Args[0]] {
+			if (st.Prim == ast.OpNeg || st.Prim == ast.OpSin || st.Prim == ast.OpCos || st.Prim == ast.OpExp || st.Prim == ast.OpSqrt || st.Prim == ast.OpToF32 || st.Prim == ast.OpToF64) && act[st.Args[0]] {
 				act[st.Dst] = true
 			}
 		case opBinary:
-			if (st.StrOp == "+" || st.StrOp == "-" || st.StrOp == "*" || st.StrOp == "/") && (act[st.Args[0]] || act[st.Args[1]]) {
+			if (st.Prim == ast.OpAdd || st.Prim == ast.OpSub || st.Prim == ast.OpMul || st.Prim == ast.OpDiv) && (act[st.Args[0]] || act[st.Args[1]]) {
 				act[st.Dst] = true
 			}
 		case opSelect:
@@ -2317,10 +2551,10 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			if !act[st.Args[0]] {
 				continue
 			}
-			switch st.StrOp {
-			case "sin", "cos":
+			switch st.Prim {
+			case ast.OpSin, ast.OpCos:
 				plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[st.Args[0]]) // save x
-			case "exp", "sqrt":
+			case ast.OpExp, ast.OpSqrt:
 				plans[i].tapeStart, plans[i].tapeCount = allocTape(st.DstShape) // save y = exp(x) or sqrt(x)
 			}
 
@@ -2330,8 +2564,8 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			if (!aAct && !bAct) || !IsFloatKind(st.DstShape.Kind) {
 				continue
 			}
-			switch st.StrOp {
-			case "*":
+			switch st.Prim {
+			case ast.OpMul:
 				if aAct && bAct {
 					if a == b {
 						plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a])
@@ -2343,7 +2577,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				} else {
 					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a])
 				}
-			case "/":
+			case ast.OpDiv:
 				if bAct {
 					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a], fn.VarShapes[b])
 				} else {
@@ -2603,7 +2837,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			for _, stp := range ew.steps {
 				switch stp.kind {
 				case 0:
-					cur = g.bind("ws", astUnary(cur, stp.slot))
+					cur = g.bind("ws", astSlotRead(cur, stp.slot))
 				case 1:
 					l, _ := g.unpackPair(g.bind("wp", cur))
 					cur = l
@@ -2611,14 +2845,14 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					_, r := g.unpackPair(g.bind("wp", cur))
 					cur = r
 				case 3:
-					cur = g.bind("wa", astKw(cur, []string{"at:"}, []ast.Expr{astInt(0)}))
+					cur = g.bind("wa", g.prim(ast.OpAt, cur, astInt(0)))
 				}
 			}
 			ki, ke := g.freshParam("ki"), g.freshParam("ke")
-			wExpr := g.bind("dw", astKw(cur, []string{"scan:", "into:"}, []ast.Expr{
+			wExpr := g.bind("dw", g.prim(ast.OpScan, cur,
 				astInt(-1),
-				astBlock([]string{ki, ke}, ast.Body{Result: astBin(astIdent(ki), "+", astInt(1))}),
-			}))
+				astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+			))
 			tapeOut[ew.tapeIdx] = wExpr
 		}
 
@@ -2630,7 +2864,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			case opLitInt:
 				dstExpr = astInt(int(st.IntVal))
 			case opLitFloat:
-				dstExpr = formatADFloatLitExpr(st.DstShape.Kind, st.FloatVal)
+				dstExpr = g.floatLit(st.DstShape.Kind, st.FloatVal)
 			case opLitBool:
 				dstExpr = astBool(st.BoolVal)
 			case opLitZeroCot:
@@ -2650,16 +2884,16 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				}
 				dstExpr = astShapeCtor(st.DstShape, flds)
 			case opShapeGet:
-				dstExpr = astUnary(env[st.Args[0]], st.DstShapeSlotName(fn, st))
+				dstExpr = astSlotRead(env[st.Args[0]], st.DstShapeSlotName(fn, st))
 
 			case opUnary:
-				if st.StrOp == "iota" {
-					dstExpr = astUnary(astInt(st.Start), "iota")
+				if st.Prim == ast.OpIota {
+					dstExpr = g.prim(ast.OpIota, astInt(st.Start))
 				} else {
-					dstExpr = g.bind("u", astUnary(env[st.Args[0]], st.StrOp))
+					dstExpr = g.bind("u", g.prim(st.Prim, env[st.Args[0]]))
 				}
 				if pl.tapeCount == 1 {
-					if st.StrOp == "sin" || st.StrOp == "cos" {
+					if st.Prim == ast.OpSin || st.Prim == ast.OpCos {
 						tapeOut[pl.tapeStart] = env[st.Args[0]]
 					} else {
 						tapeOut[pl.tapeStart] = dstExpr
@@ -2668,10 +2902,10 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 			case opBinary:
 				a, b := st.Args[0], st.Args[1]
-				dstExpr = g.bind("v", astBin(env[a], st.StrOp, env[b]))
+				dstExpr = g.bind("v", g.prim(st.Prim, env[a], env[b]))
 				if pl.tapeCount > 0 {
-					switch st.StrOp {
-					case "*":
+					switch st.Prim {
+					case ast.OpMul:
 						if act[a] && act[b] {
 							if a == b {
 								tapeOut[pl.tapeStart] = env[a]
@@ -2684,7 +2918,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						} else {
 							tapeOut[pl.tapeStart] = env[a]
 						}
-					case "/":
+					case ast.OpDiv:
 						if act[b] {
 							tapeOut[pl.tapeStart] = env[a]
 							tapeOut[pl.tapeStart+1] = env[b]
@@ -2695,14 +2929,14 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				}
 
 			case opSelect:
-				dstExpr = g.bind("s", astKw(env[st.Args[0]], []string{"select:", "else:"}, []ast.Expr{env[st.Args[1]], env[st.Args[2]]}))
+				dstExpr = g.bind("s", g.prim(ast.OpSelect, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]]))
 				if pl.tapeCount == 1 {
 					tapeOut[pl.tapeStart] = env[st.Args[0]]
 				}
 
 			case opViewAt:
 				arrVar, idxVar := st.Args[0], st.Args[1]
-				dstExpr = g.bind("at", astKw(env[arrVar], []string{"at:"}, []ast.Expr{env[idxVar]}))
+				dstExpr = g.bind("at", g.prim(ast.OpAt, env[arrVar], env[idxVar]))
 				if pl.tapeCount > 0 {
 					off := 0
 					if _, isConst := fn.ConstInts[idxVar]; !isConst {
@@ -2711,31 +2945,31 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					}
 					if off < pl.tapeCount {
 						ki, ke := g.freshParam("ki"), g.freshParam("ke")
-						tapeOut[pl.tapeStart+off] = g.bind("ix", astKw(env[arrVar], []string{"scan:", "into:"}, []ast.Expr{
+						tapeOut[pl.tapeStart+off] = g.bind("ix", g.prim(ast.OpScan, env[arrVar],
 							astInt(-1),
-							astBlock([]string{ki, ke}, ast.Body{Result: astBin(astIdent(ki), "+", astInt(1))}),
-						}))
+							astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+						))
 					}
 				}
 
 			case opViewRotate:
-				dstExpr = g.bind("rt", astKw(env[st.Args[0]], []string{"rotate:"}, []ast.Expr{env[st.Args[1]]}))
+				dstExpr = g.bind("rt", g.prim(ast.OpRotate, env[st.Args[0]], env[st.Args[1]]))
 				if pl.tapeCount == 1 {
 					tapeOut[pl.tapeStart] = env[st.Args[1]]
 				}
 
 			case opViewSlice:
-				dstExpr = g.bind("sl", astKw(env[st.Args[0]], []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(st.Start), astInt(st.DropLast)}))
+				dstExpr = g.bind("sl", g.prim(ast.OpSlice, env[st.Args[0]], astInt(st.Start), astInt(st.DropLast)))
 				if pl.tapeCount == 1 {
 					ki, ke := g.freshParam("ki"), g.freshParam("ke")
-					tapeOut[pl.tapeStart] = g.bind("ix", astKw(env[st.Args[0]], []string{"scan:", "into:"}, []ast.Expr{
+					tapeOut[pl.tapeStart] = g.bind("ix", g.prim(ast.OpScan, env[st.Args[0]],
 						astInt(-1),
-						astBlock([]string{ki, ke}, ast.Body{Result: astBin(astIdent(ki), "+", astInt(1))}),
-					}))
+						astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+					))
 				}
 
 			case opViewShift3D:
-				dstExpr = g.bind("s3", astKw(env[st.Args[0]], []string{"shift3d:", "by:"}, []ast.Expr{env[st.Args[1]], env[st.Args[2]]}))
+				dstExpr = g.bind("s3", g.prim(ast.OpShift3D, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]]))
 				if pl.tapeCount == 2 {
 					tapeOut[pl.tapeStart] = env[st.Args[1]]
 					tapeOut[pl.tapeStart+1] = env[st.Args[2]]
@@ -2743,7 +2977,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 			case opBranch:
 				caps := make([]ast.Expr, len(st.Captures))
-				wMap := collectExprDimWitnesses(fn.VarShapes, env)
+				wMap := collectExprDimWitnesses(g.dialect, fn.VarShapes, env)
 				for j, c := range st.Captures {
 					caps[j] = env[c]
 				}
@@ -2758,11 +2992,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				if IsFloatKind(st.DstShape.Kind) && pl.subAD1.OutShape.Kind == KindInt {
 					switch st.DstShape.Kind {
 					case KindFloat:
-						tOut = tg.bind("prom", astUnary(tOut, "f32"))
+						tOut = tg.bind("prom", tg.prim(ast.OpToF32, tOut))
 					case KindFloat64:
-						tOut = tg.bind("prom", astUnary(tOut, "f64"))
+						tOut = tg.bind("prom", tg.prim(ast.OpToF64, tOut))
 					default:
-						tOut = tg.bind("prom", astBin(tOut, "+", astFloat(0.0)))
+						tOut = tg.bind("prom", tg.prim(ast.OpAdd, tOut, astFloat(0.0)))
 					}
 				}
 				zFTape, err := buildZeroExpr(tg, fTapeSh, wMap)
@@ -2779,11 +3013,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				if IsFloatKind(st.DstShape.Kind) && pl.subAD2.OutShape.Kind == KindInt {
 					switch st.DstShape.Kind {
 					case KindFloat:
-						fOut = fg.bind("prom", astUnary(fOut, "f32"))
+						fOut = fg.bind("prom", fg.prim(ast.OpToF32, fOut))
 					case KindFloat64:
-						fOut = fg.bind("prom", astUnary(fOut, "f64"))
+						fOut = fg.bind("prom", fg.prim(ast.OpToF64, fOut))
 					default:
-						fOut = fg.bind("prom", astBin(fOut, "+", astFloat(0.0)))
+						fOut = fg.bind("prom", fg.prim(ast.OpAdd, fOut, astFloat(0.0)))
 					}
 				}
 				zTTape, err := buildZeroExpr(fg, tTapeSh, wMap)
@@ -2792,10 +3026,10 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				}
 				fPair := astTuple2(fOut, astTuple2(zTTape, packTapeTupleExpr(fTapes)))
 
-				brRes := g.bind("br", astKw(env[st.Args[0]], []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+				brRes := g.bind("br", g.prim(ast.OpIf, env[st.Args[0]],
 					astBlock(nil, tg.finish(tPair)),
 					astBlock(nil, fg.finish(fPair)),
-				}))
+				))
 				valOut, brTape := g.unpackPair(brRes)
 				dstExpr = valOut
 				tapeOut[pl.tapeStart] = env[st.Args[0]]
@@ -2815,25 +3049,25 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					return ast.Expr{}, nil, err
 				}
 				if elTapeSh.Kind == KindZeroCot {
-					dstExpr = g.bind("mp", astKw(arrExpr, []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(subOut))}))
+					dstExpr = g.bind("mp", g.prim(ast.OpMap, arrExpr, astBlock([]string{pe}, sg.finish(subOut))))
 					if pl.tapeCount == 1 {
 						ki, ke := g.freshParam("ki"), g.freshParam("ke")
-						tapeOut[pl.tapeStart] = g.bind("ix", astKw(arrExpr, []string{"scan:", "into:"}, []ast.Expr{
+						tapeOut[pl.tapeStart] = g.bind("ix", g.prim(ast.OpScan, arrExpr,
 							astInt(-1),
-							astBlock([]string{ki, ke}, ast.Body{Result: astBin(astIdent(ki), "+", astInt(1))}),
-						}))
+							astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+						))
 					}
 				} else {
-					both := g.bind("mpb", astKw(arrExpr, []string{"collect:"}, []ast.Expr{
+					both := g.bind("mpb", g.prim(ast.OpMap, arrExpr,
 						astBlock([]string{pe}, sg.finish(astTuple2(subOut, packTapeTupleExpr(subTapes)))),
-					}))
+					))
 					p1, p2 := g.freshParam("p"), g.freshParam("p")
 					g1 := g.subGen()
 					l1, _ := g1.unpackPair(astIdent(p1))
 					g2 := g.subGen()
 					_, r2 := g2.unpackPair(astIdent(p2))
-					dstExpr = g.bind("mp", astKw(both, []string{"collect:"}, []ast.Expr{astBlock([]string{p1}, g1.finish(l1))}))
-					tapeOut[pl.tapeStart] = g.bind("mpt", astKw(both, []string{"collect:"}, []ast.Expr{astBlock([]string{p2}, g2.finish(r2))}))
+					dstExpr = g.bind("mp", g.prim(ast.OpMap, both, astBlock([]string{p1}, g1.finish(l1))))
+					tapeOut[pl.tapeStart] = g.bind("mpt", g.prim(ast.OpMap, both, astBlock([]string{p2}, g2.finish(r2))))
 				}
 
 			case opZip:
@@ -2850,29 +3084,23 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					return ast.Expr{}, nil, err
 				}
 				if elTapeSh.Kind == KindZeroCot {
-					dstExpr = g.bind("zp", astKw(aExpr, []string{"with:", "collect:"}, []ast.Expr{
-						bExpr,
-						astBlock([]string{pa, pb}, sg.finish(subOut)),
-					}))
+					dstExpr = g.bind("zp", g.zipMap(aExpr, bExpr, pa, pb, sg.finish(subOut)))
 					if pl.tapeCount == 1 {
 						ki, ke := g.freshParam("ki"), g.freshParam("ke")
-						tapeOut[pl.tapeStart] = g.bind("ix", astKw(aExpr, []string{"scan:", "into:"}, []ast.Expr{
+						tapeOut[pl.tapeStart] = g.bind("ix", g.prim(ast.OpScan, aExpr,
 							astInt(-1),
-							astBlock([]string{ki, ke}, ast.Body{Result: astBin(astIdent(ki), "+", astInt(1))}),
-						}))
+							astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+						))
 					}
 				} else {
-					both := g.bind("zpb", astKw(aExpr, []string{"with:", "collect:"}, []ast.Expr{
-						bExpr,
-						astBlock([]string{pa, pb}, sg.finish(astTuple2(subOut, packTapeTupleExpr(subTapes)))),
-					}))
+					both := g.bind("zpb", g.zipMap(aExpr, bExpr, pa, pb, sg.finish(astTuple2(subOut, packTapeTupleExpr(subTapes)))))
 					p1, p2 := g.freshParam("p"), g.freshParam("p")
 					g1 := g.subGen()
 					l1, _ := g1.unpackPair(astIdent(p1))
 					g2 := g.subGen()
 					_, r2 := g2.unpackPair(astIdent(p2))
-					dstExpr = g.bind("zp", astKw(both, []string{"collect:"}, []ast.Expr{astBlock([]string{p1}, g1.finish(l1))}))
-					tapeOut[pl.tapeStart] = g.bind("zpt", astKw(both, []string{"collect:"}, []ast.Expr{astBlock([]string{p2}, g2.finish(r2))}))
+					dstExpr = g.bind("zp", g.prim(ast.OpMap, both, astBlock([]string{p1}, g1.finish(l1))))
+					tapeOut[pl.tapeStart] = g.bind("zpt", g.prim(ast.OpMap, both, astBlock([]string{p2}, g2.finish(r2))))
 				}
 
 			case opReduce:
@@ -2886,10 +3114,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					}
 					pg := g.subGen()
 					stepOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
-					dstExpr = g.bind("red", astKw(arrExpr, []string{"inject:", "into:"}, []ast.Expr{
-						initExpr,
+					dstExpr = g.bind("red", g.prim(ast.OpFoldLeft, arrExpr, initExpr,
 						astBlock([]string{pacc, pel}, pg.finish(stepOut)),
-					}))
+					))
 					elTapeSh := packTapeTupleShape(pl.addAD.TapeShapes)
 					if elTapeSh.Kind != KindZeroCot {
 						pe := g.freshParam("el")
@@ -2902,15 +3129,15 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						if err != nil {
 							return ast.Expr{}, nil, err
 						}
-						tapeOut[pl.tapeStart] = g.bind("adt", astKw(arrExpr, []string{"collect:"}, []ast.Expr{
+						tapeOut[pl.tapeStart] = g.bind("adt", g.prim(ast.OpMap, arrExpr,
 							astBlock([]string{pe}, tg.finish(packTapeTupleExpr(dTapes))),
-						}))
+						))
 					} else if pl.tapeCount == 1 {
 						ki, ke := g.freshParam("ki"), g.freshParam("ke")
-						tapeOut[pl.tapeStart] = g.bind("ix", astKw(arrExpr, []string{"scan:", "into:"}, []ast.Expr{
+						tapeOut[pl.tapeStart] = g.bind("ix", g.prim(ast.OpScan, arrExpr,
 							astInt(-1),
-							astBlock([]string{ki, ke}, ast.Body{Result: astBin(astIdent(ki), "+", astInt(1))}),
-						}))
+							astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+						))
 					}
 
 				case 2: // Selection (`max`/`min`-like) parallel reduction
@@ -2918,7 +3145,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					for j, c := range st.Captures {
 						caps[j] = env[c]
 					}
-					wMap := collectExprDimWitnesses(fn.VarShapes, env)
+					wMap := collectExprDimWitnesses(g.dialect, fn.VarShapes, env)
 					var selTapes []ast.Expr
 					var err error
 					dstExpr, selTapes, err = pl.selPlan.emitFwd(g, arrExpr, initExpr, caps, wMap)
@@ -2929,7 +3156,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						tapeOut[pl.tapeStart+j] = te
 					}
 
-				default: // General sequential fold via `scan:into:`
+				default: // General sequential fold via `OpScan`
 					pacc, pel := g.freshParam("acc"), g.freshParam("el")
 					inPrimal := []ast.Expr{astIdent(pacc), astIdent(pel)}
 					for _, c := range st.Captures {
@@ -2937,12 +3164,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					}
 					pg := g.subGen()
 					stepOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
-					states := g.bind("sts", astKw(arrExpr, []string{"scan:", "into:"}, []ast.Expr{
-						initExpr,
+					states := g.bind("sts", g.prim(ast.OpScan, arrExpr, initExpr,
 						astBlock([]string{pacc, pel}, pg.finish(stepOut)),
-					}))
-					lastIdx := astBin(astUnary(arrExpr, "length"), "-", astInt(1))
-					dstExpr = g.bind("red", astKw(states, []string{"at:"}, []ast.Expr{lastIdx}))
+					))
+					lastIdx := g.prim(ast.OpSub, g.prim(ast.OpSize, arrExpr), astInt(1))
+					dstExpr = g.bind("red", g.prim(ast.OpAt, states, lastIdx))
 					tapeOut[pl.tapeStart] = arrExpr
 					tapeOut[pl.tapeStart+1] = initExpr
 					tapeOut[pl.tapeStart+2] = states
@@ -2960,10 +3186,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				}
 				pg := g.subGen()
 				stepOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
-				dstExpr = g.bind("sc", astKw(arrExpr, []string{"scan:", "into:"}, []ast.Expr{
-					initExpr,
+				dstExpr = g.bind("sc", g.prim(ast.OpScan, arrExpr, initExpr,
 					astBlock([]string{pacc, pel}, pg.finish(stepOut)),
-				}))
+				))
 				tapeOut[pl.tapeStart] = arrExpr
 				tapeOut[pl.tapeStart+1] = initExpr
 				tapeOut[pl.tapeStart+2] = dstExpr
@@ -3128,7 +3353,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					}
 				}
 				if act[fVar] {
-					notCond := g.bind("nc", astUnary(condVal, "not"))
+					notCond := g.bind("nc", g.prim(ast.OpNot, condVal))
 					fGuard := &cotGuard{expr: notCond, base: condVal.Sym, neg: true}
 					fm, err := maskCotNodeBySelect(g, condVal, false, dn, dstCotSh, fGuard, dimWitness)
 					if err != nil {
@@ -3149,40 +3374,40 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					return nil, err
 				}
 				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
-				switch st.StrOp {
-				case "f32", "f64":
+				switch st.Prim {
+				case ast.OpToF32, ast.OpToF64:
 					if err := addCotGuarded(x, buildCastCotExpr(g, dv, dstCotSh, CotShape(fn.VarShapes[x])), stmtGuard); err != nil {
 						return nil, err
 					}
-				case "negated":
-					if err := addCotGuarded(x, astUnary(dv, "negated"), stmtGuard); err != nil {
+				case ast.OpNeg:
+					if err := addCotGuarded(x, g.prim(ast.OpNeg, dv), stmtGuard); err != nil {
 						return nil, err
 					}
 				default:
 					err := runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
-						switch st.StrOp {
-						case "sin":
+						switch st.Prim {
+						case ast.OpSin:
 							xVal := tapeExprs[pl.tapeStart]
-							emitAdd(x, astBin(dv, "*", astUnary(xVal, "cos")))
-						case "cos":
+							emitAdd(x, eg.prim(ast.OpMul, dv, eg.prim(ast.OpCos, xVal)))
+						case ast.OpCos:
 							xVal := tapeExprs[pl.tapeStart]
-							emitAdd(x, astUnary(astBin(dv, "*", astUnary(xVal, "sin")), "negated"))
-						case "exp":
+							emitAdd(x, eg.prim(ast.OpNeg, eg.prim(ast.OpMul, dv, eg.prim(ast.OpSin, xVal))))
+						case ast.OpExp:
 							yVal := tapeExprs[pl.tapeStart]
-							emitAdd(x, astBin(dv, "*", yVal))
-						case "sqrt":
+							emitAdd(x, eg.prim(ast.OpMul, dv, yVal))
+						case ast.OpSqrt:
 							yVal := tapeExprs[pl.tapeStart]
-							zLit := formatADFloatLitExpr(dstCotSh.Kind, 0.0)
-							oneLit := formatADFloatLitExpr(dstCotSh.Kind, 1.0)
-							twoLit := formatADFloatLitExpr(dstCotSh.Kind, 2.0)
-							safeDen := astKw(astBin(yVal, ">", zLit), []string{"select:", "else:"}, []ast.Expr{
-								astBin(twoLit, "*", yVal),
+							zLit := eg.floatLit(dstCotSh.Kind, 0.0)
+							oneLit := eg.floatLit(dstCotSh.Kind, 1.0)
+							twoLit := eg.floatLit(dstCotSh.Kind, 2.0)
+							safeDen := eg.prim(ast.OpSelect, eg.prim(ast.OpGt, yVal, zLit),
+								eg.prim(ast.OpMul, twoLit, yVal),
 								oneLit,
-							})
-							emitAdd(x, astKw(astBin(yVal, ">", zLit), []string{"select:", "else:"}, []ast.Expr{
-								astBin(dv, "/", safeDen),
+							)
+							emitAdd(x, eg.prim(ast.OpSelect, eg.prim(ast.OpGt, yVal, zLit),
+								eg.prim(ast.OpDiv, dv, safeDen),
 								zLit,
-							}))
+							))
 						}
 						return nil
 					})
@@ -3201,54 +3426,54 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					return nil, err
 				}
 				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
-				switch st.StrOp {
-				case "+":
+				switch st.Prim {
+				case ast.OpAdd:
 					if err := addCotGuarded(a, dv, stmtGuard); err != nil {
 						return nil, err
 					}
 					if err := addCotGuarded(b, dv, stmtGuard); err != nil {
 						return nil, err
 					}
-				case "-":
+				case ast.OpSub:
 					if err := addCotGuarded(a, dv, stmtGuard); err != nil {
 						return nil, err
 					}
-					if err := addCotGuarded(b, astUnary(dv, "negated"), stmtGuard); err != nil {
+					if err := addCotGuarded(b, g.prim(ast.OpNeg, dv), stmtGuard); err != nil {
 						return nil, err
 					}
 				default:
 					err := runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
-						switch st.StrOp {
-						case "*":
+						switch st.Prim {
+						case ast.OpMul:
 							if act[a] && act[b] {
 								if a == b {
 									aVal := tapeExprs[pl.tapeStart]
-									prod := eg.bind("sqd", astBin(dv, "*", aVal))
-									emitAdd(a, astBin(prod, "+", prod))
+									prod := eg.bind("sqd", eg.prim(ast.OpMul, dv, aVal))
+									emitAdd(a, eg.prim(ast.OpAdd, prod, prod))
 								} else {
 									aVal := tapeExprs[pl.tapeStart]
 									bVal := tapeExprs[pl.tapeStart+1]
-									emitAdd(a, astBin(dv, "*", bVal))
-									emitAdd(b, astBin(dv, "*", aVal))
+									emitAdd(a, eg.prim(ast.OpMul, dv, bVal))
+									emitAdd(b, eg.prim(ast.OpMul, dv, aVal))
 								}
 							} else if act[a] {
 								bVal := tapeExprs[pl.tapeStart]
-								emitAdd(a, astBin(dv, "*", bVal))
+								emitAdd(a, eg.prim(ast.OpMul, dv, bVal))
 							} else if act[b] {
 								aVal := tapeExprs[pl.tapeStart]
-								emitAdd(b, astBin(dv, "*", aVal))
+								emitAdd(b, eg.prim(ast.OpMul, dv, aVal))
 							}
-						case "/":
+						case ast.OpDiv:
 							if act[b] {
 								aVal := tapeExprs[pl.tapeStart]
 								bVal := tapeExprs[pl.tapeStart+1]
 								if act[a] {
-									emitAdd(a, astBin(dv, "/", bVal))
+									emitAdd(a, eg.prim(ast.OpDiv, dv, bVal))
 								}
-								emitAdd(b, astUnary(astBin(astBin(dv, "*", aVal), "/", astBin(bVal, "*", bVal)), "negated"))
+								emitAdd(b, eg.prim(ast.OpNeg, eg.prim(ast.OpDiv, eg.prim(ast.OpMul, dv, aVal), eg.prim(ast.OpMul, bVal, bVal))))
 							} else if act[a] {
 								bVal := tapeExprs[pl.tapeStart]
-								emitAdd(a, astBin(dv, "/", bVal))
+								emitAdd(a, eg.prim(ast.OpDiv, dv, bVal))
 							}
 						}
 						return nil
@@ -3289,11 +3514,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						}
 						zElBound := eg.bind("za", zEl)
 						pi := eg.freshParam("i")
-						oneHot := astKw(indices, []string{"collect:"}, []ast.Expr{
+						oneHot := eg.prim(ast.OpMap, indices,
 							astBlock([]string{pi}, ast.Body{
-								Result: astCondMux(astBin(astIdent(pi), "=", idxExpr), dv, zElBound, elCotSh),
+								Result: eg.condMux(eg.prim(ast.OpEq, astIdent(pi), idxExpr), dv, zElBound, elCotSh),
 							}),
-						})
+						)
 						emitAdd(arrVar, oneHot)
 
 					case opViewRotate:
@@ -3305,9 +3530,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						if ck, isConst := fn.ConstInts[kVar]; isConst {
 							negK = astInt(-ck)
 						} else {
-							negK = astUnary(tapeExprs[pl.tapeStart], "negated")
+							negK = eg.prim(ast.OpNeg, tapeExprs[pl.tapeStart])
 						}
-						emitAdd(arrVar, astKw(dv, []string{"rotate:"}, []ast.Expr{negK}))
+						emitAdd(arrVar, eg.prim(ast.OpRotate, dv, negK))
 
 					case opViewSlice:
 						arrVar := st.Args[0]
@@ -3323,7 +3548,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						if arrSh.ArrayLen > 0 {
 							nExpr = astInt(arrSh.ArrayLen)
 						} else {
-							nExpr = astUnary(indices, "length")
+							nExpr = eg.prim(ast.OpSize, indices)
 						}
 						elCotSh := CotShape(*arrSh.Elem)
 						zEl, err := buildZeroExpr(eg, elCotSh, dimWitness)
@@ -3332,19 +3557,18 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						}
 						zElBound := eg.bind("zsl", zEl)
 						pi := eg.freshParam("i")
-						inRange := astBin(
-							astBin(astIdent(pi), ">=", astInt(st.Start)),
-							"&",
-							astBin(astIdent(pi), "<", astBin(nExpr, "-", astInt(st.DropLast))),
+						inRange := eg.prim(ast.OpAnd,
+							eg.prim(ast.OpGe, astIdent(pi), astInt(st.Start)),
+							eg.prim(ast.OpLt, astIdent(pi), eg.prim(ast.OpSub, nExpr, astInt(st.DropLast))),
 						)
-						padded := astKw(indices, []string{"collect:"}, []ast.Expr{
+						padded := eg.prim(ast.OpMap, indices,
 							astBlock([]string{pi}, ast.Body{
-								Result: astKw(inRange, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
-									astBlock(nil, ast.Body{Result: astKw(dv, []string{"at:"}, []ast.Expr{astBin(astIdent(pi), "-", astInt(st.Start))})}),
+								Result: eg.prim(ast.OpIf, inRange,
+									astBlock(nil, ast.Body{Result: eg.prim(ast.OpAt, dv, eg.prim(ast.OpSub, astIdent(pi), astInt(st.Start)))}),
 									astBlock(nil, ast.Body{Result: zElBound}),
-								}),
+								),
 							}),
-						})
+						)
 						emitAdd(arrVar, padded)
 
 					case opViewShift3D:
@@ -3357,11 +3581,11 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						dx, rest := eg.unpackPair(deltaExpr)
 						dy, dz := eg.unpackPair(rest)
 						negDelta := ast.Expr{Kind: ast.ExprTuple, Tuple: []ast.Expr{
-							astUnary(dx, "negated"),
-							astUnary(dy, "negated"),
-							astUnary(dz, "negated"),
+							eg.prim(ast.OpNeg, dx),
+							eg.prim(ast.OpNeg, dy),
+							eg.prim(ast.OpNeg, dz),
 						}}
-						emitAdd(arrVar, astKw(dv, []string{"shift3d:", "by:"}, []ast.Expr{dimsExpr, negDelta}))
+						emitAdd(arrVar, eg.prim(ast.OpShift3D, dv, dimsExpr, negDelta))
 
 					case opBranch:
 						if len(st.Captures) == 0 {
@@ -3404,10 +3628,10 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 							fActive[k] = fGrads[ci]
 						}
 
-						brCot := eg.bind("brc", astKw(condExpr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+						brCot := eg.bind("brc", eg.prim(ast.OpIf, condExpr,
 							astBlock(nil, tg.finish(packTapeTupleExpr(tActive))),
 							astBlock(nil, fg.finish(packTapeTupleExpr(fActive))),
-						}))
+						))
 						unpacked := unpackTapeTupleExpr(eg, brCot, activeCapCotShapes)
 						for k, ci := range activeCapIdx {
 							emitAdd(st.Captures[ci], unpacked[k])
@@ -3439,9 +3663,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 								return err
 							}
 							pi := eg.freshParam("bi")
-							dvArr := eg.bind("dva", astKw(indices, []string{"collect:"}, []ast.Expr{
+							dvArr := eg.bind("dva", eg.prim(ast.OpMap, indices,
 								astBlock([]string{pi}, ast.Body{Result: dv}),
-							}))
+							))
 							return emitMapOrZipBwd(eg, fn, fakeMapStmt, pl.addAD, tapeExprs, pl.tapeStart, dvArr, dimWitness, act, emitAdd, false)
 
 						case 2:
@@ -3549,7 +3773,7 @@ func orCotGuards(g *astGen, g1, g2 *cotGuard) *cotGuard {
 	if g1.expr.Kind == ast.ExprIdent && g2.expr.Kind == ast.ExprIdent && g1.expr.Sym == g2.expr.Sym {
 		return g1
 	}
-	orVar := g.bind("gd", astBin(g1.expr, "|", g2.expr))
+	orVar := g.bind("gd", g.prim(ast.OpOr, g1.expr, g2.expr))
 	return &cotGuard{expr: orVar, base: orVar.Sym}
 }
 
@@ -3570,7 +3794,7 @@ func andCotGuards(g *astGen, gOuter, gInner *cotGuard) (*cotGuard, bool) {
 	if gOuter.expr.Kind == ast.ExprIdent && gInner.expr.Kind == ast.ExprIdent && gOuter.expr.Sym == gInner.expr.Sym {
 		return gOuter, true
 	}
-	andVar := g.bind("gd", astBin(gOuter.expr, "&", gInner.expr))
+	andVar := g.bind("gd", g.prim(ast.OpAnd, gOuter.expr, gInner.expr))
 	return &cotGuard{expr: andVar, base: andVar.Sym}, true
 }
 
@@ -3628,7 +3852,7 @@ func extractCotShapeField(g *astGen, n *cotNode, sh Shape, idx int) *cotNode {
 	if len(n.fields) == len(sh.SlotShapes) {
 		return n.fields[idx]
 	}
-	fldExpr := g.bind("ds", astUnary(n.expr, sh.SlotNames[idx]))
+	fldExpr := g.bind("ds", astSlotRead(n.expr, sh.SlotNames[idx]))
 	return &cotNode{hasExpr: true, expr: fldExpr, guard: n.guard}
 }
 
@@ -3795,9 +4019,9 @@ func maskCotNodeBySelect(
 	zBound := g.bind("zs", zCot)
 	var mux ast.Expr
 	if takeTrue {
-		mux = astCondMux(condExpr, valExpr, zBound, sh)
+		mux = g.condMux(condExpr, valExpr, zBound, sh)
 	} else {
-		mux = astCondMux(condExpr, zBound, valExpr, sh)
+		mux = g.condMux(condExpr, zBound, valExpr, sh)
 	}
 	return &cotNode{hasExpr: true, expr: g.bind("ds", mux), guard: mergedGuard}, nil
 }
@@ -3872,10 +4096,10 @@ func runGuardedStmtBwd(
 		}
 		zeros[i] = fg.bind("gz", z)
 	}
-	gated := g.bind("gs", astKw(stmtGuard.expr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+	gated := g.bind("gs", g.prim(ast.OpIf, stmtGuard.expr,
 		astBlock(nil, tg.finish(packTapeTupleExpr(deltas))),
 		astBlock(nil, fg.finish(packTapeTupleExpr(zeros))),
-	}))
+	))
 	unpacked := unpackTapeTupleExpr(g, gated, targetShapes)
 	for i, vn := range targets {
 		if err := addCotGuarded(vn, unpacked[i], stmtGuard); err != nil {
@@ -3917,9 +4141,9 @@ func emitMapOrZipBwd(
 		if err != nil {
 			return err
 		}
-		perElemGrads = g.bind("mg", astKw(dv, []string{"collect:"}, []ast.Expr{
+		perElemGrads = g.bind("mg", g.prim(ast.OpMap, dv,
 			astBlock([]string{pd}, sg.finish(packTapeTupleExpr(dIns))),
-		}))
+		))
 	} else {
 		tapesArr := tapeExprs[tapeStart]
 		pt, pd := g.freshParam("tp"), g.freshParam("dy")
@@ -3929,10 +4153,7 @@ func emitMapOrZipBwd(
 		if err != nil {
 			return err
 		}
-		perElemGrads = g.bind("mg", astKw(tapesArr, []string{"with:", "collect:"}, []ast.Expr{
-			dv,
-			astBlock([]string{pt, pd}, sg.finish(packTapeTupleExpr(dIns))),
-		}))
+		perElemGrads = g.bind("mg", g.zipMap(tapesArr, dv, pt, pd, sg.finish(packTapeTupleExpr(dIns))))
 	}
 
 	extractCol := func(colIdx int) ast.Expr {
@@ -3942,9 +4163,9 @@ func emitMapOrZipBwd(
 		pr := g.freshParam("r")
 		eg := g.subGen()
 		cols := unpackTapeTupleExpr(eg, astIdent(pr), subResultShapes)
-		return g.bind("mc", astKw(perElemGrads, []string{"collect:"}, []ast.Expr{
+		return g.bind("mc", g.prim(ast.OpMap, perElemGrads,
 			astBlock([]string{pr}, eg.finish(cols[colIdx])),
-		}))
+		))
 	}
 
 	if act[st.Args[0]] && subResultShapes[0].Kind != KindZeroCot {
@@ -3967,10 +4188,10 @@ func emitMapOrZipBwd(
 		pa, pb := g.freshParam("sa"), g.freshParam("sb")
 		rg := g.subGen()
 		sumExpr := buildAddCotExpr(rg, cCotSh, astIdent(pa), astIdent(pb))
-		summed := astKw(colArr, []string{"inject:", "into:"}, []ast.Expr{
+		summed := g.prim(ast.OpFoldLeft, colArr,
 			zCap,
 			astBlock([]string{pa, pb}, rg.finish(sumExpr)),
-		})
+		)
 		addCot(cVar, summed)
 	}
 	return nil
@@ -4043,7 +4264,7 @@ func emitScanOrGeneralReduceBwd(
 	if arrSh.ArrayLen > 0 {
 		nExpr = astInt(arrSh.ArrayLen)
 	} else {
-		nExpr = g.bind("n", astUnary(arrExpr, "length"))
+		nExpr = g.bind("n", g.prim(ast.OpSize, arrExpr))
 	}
 
 	// Reverse-scan accumulator shape: `{ dAcc. dElem. dCaps... }`
@@ -4076,22 +4297,21 @@ func emitScanOrGeneralReduceBwd(
 	sg := g.subGen()
 	prevSlots := unpackTapeTupleExpr(sg, astIdent(pst), revSlotShapes)
 	dAccRun := prevSlots[0]
-	origIdx := sg.bind("oi", astBin(astBin(nExpr, "-", astInt(1)), "-", astIdent(pj)))
+	origIdx := sg.bind("oi", sg.prim(ast.OpSub, sg.prim(ast.OpSub, nExpr, astInt(1)), astIdent(pj)))
 
 	var dAccTotal ast.Expr
 	if isReduce {
 		dAccTotal = dAccRun
 	} else {
-		dvAtI := sg.bind("dvi", astKw(dv, []string{"at:"}, []ast.Expr{origIdx}))
+		dvAtI := sg.bind("dvi", sg.prim(ast.OpAt, dv, origIdx))
 		dAccTotal = sg.bind("dat", buildAddCotExpr(sg, accCotSh, dAccRun, dvAtI))
 	}
 
-	// `before_i := (origIdx = 0) ifTrue: [ initExpr ] ifFalse: [ statesExpr at: (origIdx - 1) ]`
-	beforeI := sg.bind("bf", astKw(astBin(origIdx, "=", astInt(0)), []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+	beforeI := sg.bind("bf", sg.prim(ast.OpIf, sg.prim(ast.OpEq, origIdx, astInt(0)),
 		astBlock(nil, ast.Body{Result: initExpr}),
-		astBlock(nil, ast.Body{Result: astKw(statesExpr, []string{"at:"}, []ast.Expr{astBin(origIdx, "-", astInt(1))})}),
-	}))
-	elemI := sg.bind("eli", astKw(arrExpr, []string{"at:"}, []ast.Expr{origIdx}))
+		astBlock(nil, ast.Body{Result: sg.prim(ast.OpAt, statesExpr, sg.prim(ast.OpSub, origIdx, astInt(1)))}),
+	))
+	elemI := sg.bind("eli", sg.prim(ast.OpAt, arrExpr, origIdx))
 
 	stepIns := append([]ast.Expr{beforeI, elemI}, capExprs...)
 	_, stepTapes, err := stepAD.emitFwd(sg, stepIns)
@@ -4109,23 +4329,23 @@ func emitScanOrGeneralReduceBwd(
 		nextSlots[2+j] = sg.bind("dc", buildAddCotExpr(sg, csh, prevSlots[2+j], stepGrads[2+j]))
 	}
 
-	revStates := g.bind("rvs", astKw(indices, []string{"scan:", "into:"}, []ast.Expr{
+	revStates := g.bind("rvs", g.prim(ast.OpScan, indices,
 		packTapeTupleExpr(initRevExprs),
 		astBlock([]string{pst, pj}, sg.finish(packTapeTupleExpr(nextSlots))),
-	}))
+	))
 
 	if actMap[arrVar] && elemCotSh.Kind != KindZeroCot {
 		pi := g.freshParam("i")
 		eg := g.subGen()
-		revAt := astKw(revStates, []string{"at:"}, []ast.Expr{astBin(astBin(nExpr, "-", astInt(1)), "-", astIdent(pi))})
+		revAt := eg.prim(ast.OpAt, revStates, eg.prim(ast.OpSub, eg.prim(ast.OpSub, nExpr, astInt(1)), astIdent(pi)))
 		slots := unpackTapeTupleExpr(eg, revAt, revSlotShapes)
-		dArr := astKw(indices, []string{"collect:"}, []ast.Expr{
+		dArr := g.prim(ast.OpMap, indices,
 			astBlock([]string{pi}, eg.finish(slots[1])),
-		})
+		)
 		addCot(arrVar, dArr)
 	}
 
-	lastState := g.bind("rvl", astKw(revStates, []string{"at:"}, []ast.Expr{astBin(nExpr, "-", astInt(1))}))
+	lastState := g.bind("rvl", g.prim(ast.OpAt, revStates, g.prim(ast.OpSub, nExpr, astInt(1))))
 	finalSlots := unpackTapeTupleExpr(g, lastState, revSlotShapes)
 	if actMap[initVar] && accCotSh.Kind != KindZeroCot {
 		addCot(initVar, finalSlots[0])
@@ -4181,7 +4401,7 @@ func tryExtractAdditiveDelta(stepFn *anfFunc, elemAndCaps []string, parentAct ma
 		}
 		switch st.Op {
 		case opBinary:
-			if st.StrOp == "+" && IsFloatKind(st.DstShape.Kind) {
+			if st.Prim == ast.OpAdd && IsFloatKind(st.DstShape.Kind) {
 				a, b := st.Args[0], st.Args[1]
 				if !depAcc[b] && checkAdditive(a, isExpectedAccLeaf) {
 					return true
@@ -4313,7 +4533,7 @@ func cloneANFFuncAllFloatActive(fn *anfFunc) *anfFunc {
 	return &cp
 }
 
-func collectExprDimWitnesses(varShapes map[string]Shape, env map[string]ast.Expr) map[string]ast.Expr {
+func collectExprDimWitnesses(dialect ast.SyntaxDialect, varShapes map[string]Shape, env map[string]ast.Expr) map[string]ast.Expr {
 	w := map[string]ast.Expr{}
 	var walk func(sh Shape, e ast.Expr)
 	walk = func(sh Shape, e ast.Expr) {
@@ -4324,10 +4544,10 @@ func collectExprDimWitnesses(varShapes map[string]Shape, env map[string]ast.Expr
 					w[sh.DimSym] = e
 				}
 			}
-			walk(*sh.Elem, astKw(e, []string{"at:"}, []ast.Expr{astInt(0)}))
+			walk(*sh.Elem, astPrimD(dialect, ast.OpAt, e, astInt(0)))
 		case KindShape:
 			for i, sl := range sh.SlotShapes {
-				walk(sl, astUnary(e, sh.SlotNames[i]))
+				walk(sl, astSlotRead(e, sh.SlotNames[i]))
 			}
 		}
 	}
@@ -4351,7 +4571,7 @@ func registerShapeWitness(g *astGen, s Shape, expr ast.Expr, out map[string]ast.
 		}
 		if hasUnwitnessedSymDim(*s.Elem, out) {
 			wArr := g.bind("wa", wExpr)
-			registerShapeWitness(g, *s.Elem, astKw(wArr, []string{"at:"}, []ast.Expr{astInt(0)}), out)
+			registerShapeWitness(g, *s.Elem, g.prim(ast.OpAt, wArr, astInt(0)), out)
 		}
 	case KindPair:
 		if hasUnwitnessedSymDim(*s.Left, out) || hasUnwitnessedSymDim(*s.Right, out) {
@@ -4362,7 +4582,7 @@ func registerShapeWitness(g *astGen, s Shape, expr ast.Expr, out map[string]ast.
 	case KindShape:
 		for i, sl := range s.SlotShapes {
 			if hasUnwitnessedSymDim(sl, out) {
-				registerShapeWitness(g, sl, astUnary(g.bind("ws", expr), s.SlotNames[i]), out)
+				registerShapeWitness(g, sl, astSlotRead(g.bind("ws", expr), s.SlotNames[i]), out)
 			}
 		}
 	}
@@ -4416,7 +4636,7 @@ func DifferentiateBody(c *ast.Corpus, body ast.Body, paramNames []string, opts G
 	}
 
 	dOutName := uniqueParamName("dOut", paramNames)
-	g := newASTGen(collectGradReservedIdents(c, append(append([]string(nil), paramNames...), dOutName)...))
+	g := newASTGenForCorpus(c, collectGradReservedIdents(c, append(append([]string(nil), paramNames...), dOutName)...))
 	inExprs := make([]ast.Expr, len(paramNames))
 	witness := map[string]ast.Expr{}
 	for i, p := range paramNames {
@@ -4536,27 +4756,28 @@ func methodTakesBlockParam(md ast.MethodDecl) bool {
 			}
 		case ast.ExprSend:
 			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				eOp := e.EffectiveOp()
 				if e.Receiver.Kind == ast.ExprIdent && paramSet[e.Receiver.Sym] {
-					if e.Selector == "value" || e.Selector == "value:" || e.Selector == "value:value:" {
+					if eOp == ast.OpApplyQuot {
 						return true
 					}
 				}
 				if walkExpr(*e.Receiver) {
 					return true
 				}
-				// Passing a param as block argument to a SOAC or `ifTrue:ifFalse:`!
-				switch e.Selector {
-				case "collect:":
-					if e.Args[0].Kind == ast.ExprIdent && paramSet[e.Args[0].Sym] {
+				// Passing a param as block argument to a SOAC or conditional!
+				switch eOp {
+				case ast.OpMap:
+					if len(e.Args) >= 1 && e.Args[0].Kind == ast.ExprIdent && paramSet[e.Args[0].Sym] {
 						return true
 					}
-				case "with:collect:", "inject:into:", "scan:into:":
-					if e.Args[1].Kind == ast.ExprIdent && paramSet[e.Args[1].Sym] {
+				case ast.OpWithMap, ast.OpFoldLeft, ast.OpFold, ast.OpScan:
+					if len(e.Args) >= 2 && e.Args[1].Kind == ast.ExprIdent && paramSet[e.Args[1].Sym] {
 						return true
 					}
-				case "ifTrue:ifFalse:":
-					if (e.Args[0].Kind == ast.ExprIdent && paramSet[e.Args[0].Sym]) ||
-						(e.Args[1].Kind == ast.ExprIdent && paramSet[e.Args[1].Sym]) {
+				case ast.OpIf:
+					if len(e.Args) >= 2 && ((e.Args[0].Kind == ast.ExprIdent && paramSet[e.Args[0].Sym]) ||
+						(e.Args[1].Kind == ast.ExprIdent && paramSet[e.Args[1].Sym])) {
 						return true
 					}
 				}
@@ -4674,7 +4895,7 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 	vjpReserved := collectGradReservedIdents(c, append(append([]string(nil), paramNames...), dOutName)...)
 
 	// 1. Combined VJP `kernel`
-	gVJP := newASTGen(vjpReserved)
+	gVJP := newASTGenForCorpus(c, vjpReserved)
 	inExprs := make([]ast.Expr, len(paramNames))
 	witness := map[string]ast.Expr{}
 	for i, pn := range paramNames {
@@ -4699,7 +4920,7 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 
 	vjpKws := names.VJPKws
 	var vjpParams []ast.KernelParam
-	if len(kd.Keywords) == 0 {
+	if len(normParams) == 0 {
 		vjpParams = []ast.KernelParam{{Name: dOutName, Type: dOutType}}
 	} else {
 		vjpParams = append(append([]ast.KernelParam(nil), normParams...), ast.KernelParam{Name: dOutName, Type: dOutType})
@@ -4714,7 +4935,7 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 	}
 
 	// 2. Split Forward & Backward `kernel`s
-	gFwd := newASTGen(vjpReserved)
+	gFwd := newASTGenForCorpus(c, vjpReserved)
 	fwdWitness := map[string]ast.Expr{}
 	for i, pn := range paramNames {
 		registerShapeWitness(gFwd, inShapes[i], astIdent(pn), fwdWitness)
@@ -4744,7 +4965,7 @@ func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions)
 
 	tapeParamName := "tape"
 	bwdDOutName := "dOut"
-	gBwd := newASTGen(collectGradReservedIdents(c, tapeParamName, bwdDOutName))
+	gBwd := newASTGenForCorpus(c, collectGradReservedIdents(c, tapeParamName, bwdDOutName))
 	rawBwdTapeSlots := readTapeShapeSlots(astIdent(tapeParamName), tapeShape, len(ad.TapeShapes))
 	bwdOuterWitness := map[string]ast.Expr{}
 	for i, rts := range rawBwdTapeSlots {
@@ -4888,7 +5109,7 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 	}
 
 	// 1. Combined VJP `MethodDecl`
-	gVJP := newASTGen(methodReserved)
+	gVJP := newASTGenForCorpus(c, methodReserved)
 	vjpIns, vjpW := buildMethodInExprs(gVJP)
 	primalOut, tapes, err := ad.emitFwd(gVJP, vjpIns)
 	if err != nil {
@@ -4908,7 +5129,7 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 	var vjpParams []string
 	if md.IsBinary {
 		vjpParams = []string{md.Params[0], dOutName}
-	} else if len(md.Keywords) == 0 {
+	} else if len(md.Params) == 0 {
 		vjpParams = []string{dOutName}
 	} else {
 		vjpParams = append(append([]string(nil), md.Params...), dOutName)
@@ -4925,7 +5146,7 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 	}
 
 	// 2. Split Forward (`...Fwd...`) & Backward (`<Stem>Tape >> bwd: dOut`)
-	gFwd := newASTGen(methodReserved)
+	gFwd := newASTGenForCorpus(c, methodReserved)
 	fwdIns, fwdW := buildMethodInExprs(gFwd)
 	fwdPrimal, fwdTapes, err := ad.emitFwd(gFwd, fwdIns)
 	if err != nil {
@@ -4951,7 +5172,7 @@ func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions)
 		Body:       gFwd.finish(astTuple2(fwdPrimal, tapeVal)),
 	}
 
-	gBwd := newASTGen(collectGradReservedIdents(c, "self", "dOut"))
+	gBwd := newASTGenForCorpus(c, collectGradReservedIdents(c, "self", "dOut"))
 	rawBwdTapeSlots := readTapeShapeSlots(ast.Expr{Kind: ast.ExprSelf}, tapeShape, len(ad.TapeShapes))
 	bwdOuterWitness := map[string]ast.Expr{}
 	for i, rts := range rawBwdTapeSlots {
@@ -5114,7 +5335,7 @@ func padTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims ma
 			if err != nil {
 				return ast.Expr{}, err
 			}
-			cur = g.bind("pme", astKw(cur, []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(pel))}))
+			cur = g.bind("pme", g.prim(ast.OpMap, cur, astBlock([]string{pe}, sg.finish(pel))))
 		}
 		if origShape.ArrayLen == 0 {
 			if baseDim, _, ok := parseDerivedSliceDim(origShape.DimSym, inputDims); ok {
@@ -5123,12 +5344,12 @@ func padTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims ma
 					return ast.Expr{}, err
 				}
 				src := g.bind("tsl", cur)
-				srcLen := g.bind("tsn", astUnary(src, "length"))
+				srcLen := g.bind("tsn", g.prim(ast.OpSize, src))
 				pi := g.freshParam("pi")
-				clamped := astKw(astBin(astIdent(pi), "<", srcLen), []string{"select:", "else:"}, []ast.Expr{astIdent(pi), astInt(0)})
-				cur = g.bind("tpad", astKw(indices, []string{"collect:"}, []ast.Expr{
-					astBlock([]string{pi}, ast.Body{Result: astKw(src, []string{"at:"}, []ast.Expr{clamped})}),
-				}))
+				clamped := g.prim(ast.OpSelect, g.prim(ast.OpLt, astIdent(pi), srcLen), astIdent(pi), astInt(0))
+				cur = g.bind("tpad", g.prim(ast.OpMap, indices,
+					astBlock([]string{pi}, ast.Body{Result: g.prim(ast.OpAt, src, clamped)}),
+				))
 			}
 		}
 		return cur, nil
@@ -5147,7 +5368,7 @@ func padTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims ma
 		sv := g.bind("tps", expr)
 		fields := make([]ast.Expr, len(origShape.SlotShapes))
 		for i, sl := range origShape.SlotShapes {
-			pf, err := padTapeExprForSplit(g, astUnary(sv, origShape.SlotNames[i]), sl, inputDims, witness)
+			pf, err := padTapeExprForSplit(g, astSlotRead(sv, origShape.SlotNames[i]), sl, inputDims, witness)
 			if err != nil {
 				return ast.Expr{}, err
 			}
@@ -5168,14 +5389,14 @@ func unpadTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims 
 		cur := expr
 		if origShape.ArrayLen == 0 {
 			if _, dropK, ok := parseDerivedSliceDim(origShape.DimSym, inputDims); ok {
-				cur = g.bind("tunp", astKw(cur, []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(0), astInt(dropK)}))
+				cur = g.bind("tunp", g.prim(ast.OpSlice, cur, astInt(0), astInt(dropK)))
 			}
 		}
 		if shapeHasDerivedSliceDim(*origShape.Elem, inputDims) {
 			pe := g.freshParam("ue")
 			sg := g.subGen()
 			uel := unpadTapeExprForSplit(sg, astIdent(pe), *origShape.Elem, inputDims)
-			cur = g.bind("ume", astKw(cur, []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(uel))}))
+			cur = g.bind("ume", g.prim(ast.OpMap, cur, astBlock([]string{pe}, sg.finish(uel))))
 		}
 		return cur
 	case KindPair:
@@ -5188,7 +5409,7 @@ func unpadTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims 
 		sv := g.bind("tus", expr)
 		fields := make([]ast.Expr, len(origShape.SlotShapes))
 		for i, sl := range origShape.SlotShapes {
-			fields[i] = unpadTapeExprForSplit(g, astUnary(sv, origShape.SlotNames[i]), sl, inputDims)
+			fields[i] = unpadTapeExprForSplit(g, astSlotRead(sv, origShape.SlotNames[i]), sl, inputDims)
 		}
 		return astShapeCtor(origShape, fields)
 	default:
@@ -5327,7 +5548,7 @@ func readTapeShapeSlots(tapeReceiver ast.Expr, tapeShape Shape, count int) []ast
 	}
 	out := make([]ast.Expr, count)
 	for i := 0; i < count; i++ {
-		out[i] = astUnary(tapeReceiver, tapeShape.SlotNames[i])
+		out[i] = astSlotRead(tapeReceiver, tapeShape.SlotNames[i])
 	}
 	return out
 }

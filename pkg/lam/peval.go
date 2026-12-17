@@ -46,7 +46,7 @@ func (m FaultMask) String() string {
 }
 
 // CompileTimeFaultError is returned when a poisoned `KnownFault` reaches an output or remains live
-// behind a dynamic `select:else:` condition (§4.3 item 1).
+// behind a dynamic branchless `select` condition.
 type CompileTimeFaultError struct {
 	Fault FaultMask
 	Msg   string
@@ -77,7 +77,7 @@ var (
 // PEOptions configures compile-time partial evaluation (`PartialEvalBody`).
 type PEOptions struct {
 	// HoistInlineConstArrays synthesizes top-level constant symbols (`PEConst_<id>`) for inline `Known` arrays
-	// that survive partial evaluation (e.g. `((4 iota) collect: [ :i | 3 - i ]) at: q`), enabling file-scope
+	// that survive partial evaluation (e.g. dynamic gather into a constant array), enabling file-scope
 	// Metal `constant` / C99 `static const` hoisting and `0` `W_dyn` VM caching.
 	// Left false during `lam grad` source synthesis so `lam grad -write` never emits synthetic global names.
 	HoistInlineConstArrays bool
@@ -88,7 +88,7 @@ type PEOptions struct {
 	// ReturnShape optionally supplies the declared return shape of a `kernel` entrypoint so polymorphic
 	// `KindFloatLit` leaves (including `Int` promoted across a `Known(bool)` branch) specialize to `f64`/`f32`.
 	ReturnShape *Shape
-	// ForbidRuntimeBufferLoops rejects per-thread SOACs/views (`collect:`, `inject:into:`, `rotate:`, etc.)
+	// ForbidRuntimeBufferLoops rejects per-thread combinators/views (map, fold, rotate, etc.)
 	// on symbolic-length runtime `.lay` Buffers captured inside per-thread `.lam` plies (allowing only `at:` and `length`).
 	ForbidRuntimeBufferLoops bool
 	// UnrollDynamicFixedArrays populates element handles `p at: 0 .. n-1` on fixed-length (`<= MaxUnrollTripProduct`)
@@ -242,7 +242,7 @@ type partialEvaluator struct {
 }
 
 // PartialEvalBody runs 64-bit compile-time partial evaluation, value-carried `KnownFault` propagation,
-// `Known(bool)` `select:else:` / `ifTrue:ifFalse:` specialization, `Known` constant-table extraction,
+// `Known(bool)` conditional specialization, `Known` constant-table extraction,
 // and op-budgeted (`<= 32` cumulative trip product, `<= 512` ops) literal-fold unrolling ahead of
 // `W_dyn` (`VM`), `lam grad`, and C99/`c-emu`/Metal codegen (§4.3).
 func PartialEvalBody(
@@ -301,7 +301,7 @@ func PartialEvalBody(
 	for i, p := range paramNames {
 		pv := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: p}, paramShapes[i])
 		if opts.UnrollDynamicFixedArrays {
-			pv = pePopulateDynamicFixedArrayElems(pv)
+			pv = pe.populateDynamicFixedArrayElems(pv)
 		}
 		env.vars[p] = pv
 	}
@@ -451,7 +451,7 @@ func peAttachLazyExprToFaultVal(v peVal, buildWhole func(*peBuilder) (ast.Expr, 
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astUnary(be, sn), nil
+					return astSlotRead(be, sn), nil
 				})
 			}
 			v.fields = fields
@@ -466,7 +466,7 @@ func peAttachLazyExprToFaultVal(v peVal, buildWhole func(*peBuilder) (ast.Expr, 
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astKw(be, []string{"at:"}, []ast.Expr{astInt(idx)}), nil
+					return astPrim(ast.OpAt, be, astInt(idx)), nil
 				})
 			}
 			v.knownElems = elems
@@ -530,12 +530,12 @@ func peProjectFirstScalarExpr(fb *peBuilder, expr ast.Expr, sh Shape) (ast.Expr,
 			bound = fb.bind("fs", bound)
 		}
 		for i, sl := range sh.SlotShapes {
-			if fe, ok := peProjectFirstScalarExpr(fb, astUnary(bound, sh.SlotNames[i]), sl); ok {
+			if fe, ok := peProjectFirstScalarExpr(fb, astSlotRead(bound, sh.SlotNames[i]), sl); ok {
 				return fe, true
 			}
 		}
 	case KindArray:
-		return peProjectFirstScalarExpr(fb, astKw(expr, []string{"at:"}, []ast.Expr{astInt(0)}), *sh.Elem)
+		return peProjectFirstScalarExpr(fb, astPrim(ast.OpAt, expr, astInt(0)), *sh.Elem)
 	}
 	return ast.Expr{}, false
 }
@@ -830,7 +830,7 @@ func peMakeDynamicParam(atomExpr ast.Expr, sh Shape) peVal {
 		fields := make([]peVal, len(sh.SlotShapes))
 		for i, sl := range sh.SlotShapes {
 			sn := sh.SlotNames[i]
-			fields[i] = peMakeDynamicParam(astUnary(atomExpr, sn), sl)
+			fields[i] = peMakeDynamicParam(astSlotRead(atomExpr, sn), sl)
 		}
 		return peVal{shape: sh, fields: fields, hasExpr: true, expr: atomExpr}
 	default:
@@ -975,9 +975,9 @@ func (pe *partialEvaluator) probePullElementFaults(pv *pePullView) (FaultMask, s
 		var elOut peVal
 		var err error
 		if pv.kind == pePullZip {
-			elOut, err = pe.execQuot(scratchB, pv.q, []peVal{pv.elems[idx], pv.elemsB[idx]}, "with:collect:")
+			elOut, err = pe.execQuot(scratchB, pv.q, []peVal{pv.elems[idx], pv.elemsB[idx]}, ast.OpWithMap.Format(pe.dialect()))
 		} else {
-			elOut, err = pe.execQuot(scratchB, pv.q, []peVal{pv.elems[idx]}, "collect:")
+			elOut, err = pe.execQuot(scratchB, pv.q, []peVal{pv.elems[idx]}, ast.OpMap.Format(pe.dialect()))
 		}
 		scratchB.discarded = true
 		if err != nil {
@@ -1035,7 +1035,8 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 			pVal := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pName}, pv.elems[0].shape)
 			savedTrip := pe.tripProduct
 			pe.tripProduct = 1
-			bodyOut, err := pe.execQuot(subB, pv.q, []peVal{pVal}, "collect:")
+			mapName := ast.OpMap.Format(pe.dialect())
+			bodyOut, err := pe.execQuot(subB, pv.q, []peVal{pVal}, mapName)
 			pe.tripProduct = savedTrip
 			if err != nil {
 				subB.discarded = true
@@ -1043,7 +1044,7 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 			}
 			if bodyOut.isQuot {
 				subB.discarded = true
-				return peVal{}, FaultNone, "", fmt.Errorf("collect: block cannot return a block closure")
+				return peVal{}, FaultNone, "", fmt.Errorf("%s: block cannot return a block closure", mapName)
 			}
 			outEl := peMapOutElemShape(bodyOut)
 			outSh := ArrayShape(len(pv.elems), outEl)
@@ -1083,9 +1084,9 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 				subB.discarded = true
 				return peVal{}, FaultNone, "", err
 			}
-			arrExpr := tb.bind("arr", astKw(srcExpr, []string{"collect:"}, []ast.Expr{
+			arrExpr := tb.bind("arr", pe.prim(ast.OpMap, srcExpr,
 				astBlock([]string{pName}, subB.finish(outExpr)),
-			}))
+			))
 			return peVal{shape: outSh, hasExpr: true, expr: arrExpr}, FaultNone, "", nil
 		}
 		mv, fm, fmsg, err := buildMapLoop(b, false)
@@ -1121,7 +1122,8 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 			vb := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pb}, pv.elemsB[0].shape)
 			savedTrip := pe.tripProduct
 			pe.tripProduct = 1
-			bodyOut, err := pe.execQuot(subB, pv.q, []peVal{va, vb}, "with:collect:")
+			wmName := ast.OpWithMap.Format(pe.dialect())
+			bodyOut, err := pe.execQuot(subB, pv.q, []peVal{va, vb}, wmName)
 			pe.tripProduct = savedTrip
 			if err != nil {
 				subB.discarded = true
@@ -1129,7 +1131,7 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 			}
 			if bodyOut.isQuot {
 				subB.discarded = true
-				return peVal{}, FaultNone, "", fmt.Errorf("with:collect: block cannot return a block closure")
+				return peVal{}, FaultNone, "", fmt.Errorf("%s: block cannot return a block closure", wmName)
 			}
 			outEl := peMapOutElemShape(bodyOut)
 			outSh := ArrayShape(len(pv.elems), outEl)
@@ -1180,10 +1182,10 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 				subB.discarded = true
 				return peVal{}, FaultNone, "", err
 			}
-			arrExpr := tb.bind("arr", astKw(exprA, []string{"with:", "collect:"}, []ast.Expr{
+			arrExpr := tb.bind("arr", pe.prim(ast.OpWithMap, exprA,
 				exprB,
 				astBlock([]string{pa, pb}, subB.finish(outExpr)),
-			}))
+			))
 			return peVal{shape: outSh, hasExpr: true, expr: arrExpr}, FaultNone, "", nil
 		}
 		mv, fm, fmsg, err := buildZipLoop(b, false)
@@ -1206,14 +1208,22 @@ func (pe *partialEvaluator) materializePullIfNeeded(b *peBuilder, v peVal) (peVa
 	return v, nil
 }
 
-func buildInRangeFloatExpr(fk Kind, val float64, explicitF32Cast bool) ast.Expr {
+func (pe *partialEvaluator) dialect() ast.SyntaxDialect {
+	return corpusDialect(pe.corpus)
+}
+
+func (pe *partialEvaluator) prim(op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
+	return astPrimD(pe.dialect(), op, recv, args...)
+}
+
+func buildInRangeFloatExpr(dialect ast.SyntaxDialect, fk Kind, val float64, explicitF32Cast bool) ast.Expr {
 	wrap := func(f float64) ast.Expr {
 		lit := ast.Expr{Kind: ast.ExprFloat, FloatVal: f}
 		if fk == KindFloat64 {
-			return astUnary(lit, "f64")
+			return astPrimD(dialect, ast.OpToF64, lit)
 		}
 		if fk == KindFloat && explicitF32Cast {
-			return astUnary(lit, "f32")
+			return astPrimD(dialect, ast.OpToF32, lit)
 		}
 		return lit
 	}
@@ -1241,68 +1251,71 @@ func buildInRangeFloatExpr(fk Kind, val float64, explicitF32Cast bool) ast.Expr 
 	}
 	cur := wrap(rem)
 	for _, fac := range factors {
-		cur = astBin(cur, "*", wrap(fac))
+		cur = astPrimD(dialect, ast.OpMul, cur, wrap(fac))
 	}
 	return cur
 }
 
-func peFloatExpr(fk Kind, val float64) ast.Expr {
+func peFloatExpr(dialect ast.SyntaxDialect, fk Kind, val float64) ast.Expr {
 	lit := ast.Expr{Kind: ast.ExprFloat, FloatVal: val}
 	switch fk {
 	case KindFloat64:
-		return astUnary(lit, "f64")
+		return astPrimD(dialect, ast.OpToF64, lit)
 	case KindFloat:
-		return astUnary(lit, "f32")
+		return astPrimD(dialect, ast.OpToF32, lit)
 	default:
 		return lit
 	}
 }
 
-func peLazyFaultTrapExpr(sh Shape, fault FaultMask) ast.Expr {
+func peLazyFaultTrapExpr(dialect ast.SyntaxDialect, sh Shape, fault FaultMask) ast.Expr {
+	p := func(op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
+		return astPrimD(dialect, op, recv, args...)
+	}
 	switch sh.Kind {
 	case KindInt:
 		if fault&FaultOOB != 0 {
-			return astKw(astUnary(astInt(1), "iota"), []string{"at:"}, []ast.Expr{astInt(1)})
+			return p(ast.OpAt, p(ast.OpIota, astInt(1)), astInt(1))
 		}
-		return astBin(astInt(1), "/", astInt(0))
+		return p(ast.OpDiv, astInt(1), astInt(0))
 	case KindBool:
 		if fault&FaultOOB != 0 {
-			return astBin(astKw(astUnary(astInt(1), "iota"), []string{"at:"}, []ast.Expr{astInt(1)}), "=", astInt(0))
+			return p(ast.OpEq, p(ast.OpAt, p(ast.OpIota, astInt(1)), astInt(1)), astInt(0))
 		}
-		return astBin(astBin(astInt(1), "/", astInt(0)), "=", astInt(0))
+		return p(ast.OpEq, p(ast.OpDiv, astInt(1), astInt(0)), astInt(0))
 	case KindFloat64:
 		if fault&FaultOOB != 0 {
-			return astUnary(astKw(astUnary(astInt(1), "iota"), []string{"at:"}, []ast.Expr{astInt(1)}), "f64")
+			return p(ast.OpToF64, p(ast.OpAt, p(ast.OpIota, astInt(1)), astInt(1)))
 		}
 		if fault&FaultDomain != 0 {
-			return astUnary(astUnary(astFloat(-4.0), "f64"), "sqrt")
+			return p(ast.OpSqrt, p(ast.OpToF64, astFloat(-4.0)))
 		}
-		return astBin(astUnary(astFloat(1.0), "f64"), "/", astUnary(astFloat(0.0), "f64"))
+		return p(ast.OpDiv, p(ast.OpToF64, astFloat(1.0)), p(ast.OpToF64, astFloat(0.0)))
 	case KindFloat, KindFloatLit:
 		if fault&FaultOOB != 0 {
-			return astUnary(astKw(astUnary(astInt(1), "iota"), []string{"at:"}, []ast.Expr{astInt(1)}), "f32")
+			return p(ast.OpToF32, p(ast.OpAt, p(ast.OpIota, astInt(1)), astInt(1)))
 		}
 		if fault&FaultDomain != 0 {
-			return astUnary(astFloat(-4.0), "sqrt")
+			return p(ast.OpSqrt, astFloat(-4.0))
 		}
-		return astBin(astFloat(1.0), "/", astFloat(0.0))
+		return p(ast.OpDiv, astFloat(1.0), astFloat(0.0))
 	case KindPair:
-		return astTuple2(peLazyFaultTrapExpr(*sh.Left, fault), peLazyFaultTrapExpr(*sh.Right, fault))
+		return astTuple2(peLazyFaultTrapExpr(dialect, *sh.Left, fault), peLazyFaultTrapExpr(dialect, *sh.Right, fault))
 	case KindShape:
 		fields := make([]ast.Expr, len(sh.SlotShapes))
 		for i, sl := range sh.SlotShapes {
-			fields[i] = peLazyFaultTrapExpr(sl, fault)
+			fields[i] = peLazyFaultTrapExpr(dialect, sl, fault)
 		}
 		return astShapeCtor(sh, fields)
 	case KindArray:
-		el := peLazyFaultTrapExpr(*sh.Elem, fault)
+		el := peLazyFaultTrapExpr(dialect, *sh.Elem, fault)
 		n := sh.ArrayLen
 		if n <= 0 {
 			n = 1
 		}
-		return astKw(astUnary(astInt(n), "iota"), []string{"collect:"}, []ast.Expr{
+		return p(ast.OpMap, p(ast.OpIota, astInt(n)),
 			astBlock([]string{"pe_fi"}, ast.Body{Result: el}),
-		})
+		)
 	}
 	return astZeroCot()
 }
@@ -1353,7 +1366,7 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 					return fe, nil
 				}
 			}
-			return peLazyFaultTrapExpr(DefaultConcreteShape(v.shape), fm), nil
+			return peLazyFaultTrapExpr(pe.dialect(), DefaultConcreteShape(v.shape), fm), nil
 		}
 		return ast.Expr{}, &CompileTimeFaultError{Fault: fm, Msg: fmsg}
 	}
@@ -1380,15 +1393,39 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 	case KindFloat, KindFloat64, KindFloatLit:
 		if v.isKnown {
 			if !pe.opts.HoistInlineConstArrays {
-				return buildInRangeFloatExpr(v.shape.Kind, v.f64, true), nil
+				return buildInRangeFloatExpr(pe.dialect(), v.shape.Kind, v.f64, true), nil
 			}
-			return peFloatExpr(v.shape.Kind, v.f64), nil
+			return peFloatExpr(pe.dialect(), v.shape.Kind, v.f64), nil
 		}
 		if v.intPromoted {
-			return astUnary(v.expr, "f32"), nil
+			return pe.prim(ast.OpToF32, v.expr), nil
 		}
 		return v.expr, nil
 	case KindPair:
+		if v.shape.TupleArity >= 3 {
+			elems := make([]ast.Expr, v.shape.TupleArity)
+			cur := v
+			for i := 0; i < v.shape.TupleArity-1; i++ {
+				if cur.left == nil || cur.right == nil {
+					if v.hasExpr {
+						return v.expr, nil
+					}
+					return ast.Expr{}, fmt.Errorf("missing pair children in partial evaluator")
+				}
+				ee, err := pe.valToExpr(b, *cur.left, allowLazyFault)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				elems[i] = ee
+				cur = *cur.right
+			}
+			lastE, err := pe.valToExpr(b, cur, allowLazyFault)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			elems[v.shape.TupleArity-1] = lastE
+			return ast.Expr{Kind: ast.ExprTuple, Tuple: elems}, nil
+		}
 		if v.left == nil || v.right == nil {
 			if v.hasExpr {
 				return v.expr, nil
@@ -1419,7 +1456,7 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 		return astShapeCtor(v.shape, fields), nil
 	case KindArray:
 		if v.iotaLen > 0 {
-			return astUnary(astInt(v.iotaLen), "iota"), nil
+			return pe.prim(ast.OpIota, astInt(v.iotaLen)), nil
 		}
 		if len(v.knownElems) > 0 {
 			// Check if this is an exact `0 .. N-1` `i32` iota sequence:
@@ -1433,7 +1470,7 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 				}
 			}
 			if isIota {
-				return astUnary(astInt(len(v.knownElems)), "iota"), nil
+				return pe.prim(ast.OpIota, astInt(len(v.knownElems))), nil
 			}
 			if !allowLazyFault {
 				if err := checkNoLiveFault(v); err != nil {
@@ -1474,9 +1511,9 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 						if err != nil {
 							return ast.Expr{}, err
 						}
-						dummyExpr = astKw(astUnary(astInt(len(v.knownElems)), "iota"), []string{"collect:"}, []ast.Expr{
+						dummyExpr = pe.prim(ast.OpMap, pe.prim(ast.OpIota, astInt(len(v.knownElems))),
 							astBlock([]string{"pe_ci"}, ast.Body{Result: el0Expr}),
-						})
+						)
 					}
 					pe.outCorpus.Consts = append(pe.outCorpus.Consts, ast.ConstDecl{
 						Name:   sym,
@@ -1494,10 +1531,7 @@ func (pe *partialEvaluator) valToExpr(b *peBuilder, v peVal, allowLazyFault bool
 					return le, nil
 				}
 			}
-			if v.hasExpr && (v.expr.Kind == ast.ExprIdent || v.expr.Kind == ast.ExprSelf) {
-				return v.expr, nil
-			}
-			// Reconstruct small constant/mixed register array via `(N iota) collect:` if needed in grad source mode:
+			// Reconstruct small constant/mixed register array in residual AST:
 			return pe.buildSelectChainArrayExpr(b, v, allowLazyFault)
 		}
 		if v.hasExpr {
@@ -1522,23 +1556,26 @@ func (pe *partialEvaluator) buildSelectChainArrayExpr(b *peBuilder, v peVal, all
 		}
 		elemExprs[i] = b.bind("ae", ee)
 	}
+	if pe.dialect() == ast.DialectScala {
+		return ast.MakeArrLit(elemExprs...), nil
+	}
 	idxParam := b.freshName("ci")
 	idxIdent := ast.Expr{Kind: ast.ExprIdent, Sym: idxParam}
 	cur := elemExprs[n-1]
 	for i := n - 2; i >= 0; i-- {
-		cond := astBin(idxIdent, "=", astInt(i))
+		cond := pe.prim(ast.OpEq, idxIdent, astInt(i))
 		if shapeHasArray(elSh) {
-			cur = astKw(cond, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+			cur = pe.prim(ast.OpIf, cond,
 				astBlock(nil, ast.Body{Result: elemExprs[i]}),
 				astBlock(nil, ast.Body{Result: cur}),
-			})
+			)
 		} else {
-			cur = astKw(cond, []string{"select:", "else:"}, []ast.Expr{elemExprs[i], cur})
+			cur = pe.prim(ast.OpSelect, cond, elemExprs[i], cur)
 		}
 	}
-	return astKw(astUnary(astInt(n), "iota"), []string{"collect:"}, []ast.Expr{
+	return pe.prim(ast.OpMap, pe.prim(ast.OpIota, astInt(n)),
 		astBlock([]string{idxParam}, ast.Body{Result: cur}),
-	}), nil
+	), nil
 }
 
 func (pe *partialEvaluator) freshConstSym() string {
@@ -1589,7 +1626,7 @@ func (pe *partialEvaluator) evalConst(name string) (peVal, error) {
 		pe.constCache[name] = v
 		return v, nil
 	}
-	// Constant exceeds compile-time fold budget or leaves residual runtime ops (e.g. `(5000 iota) inject: ...`):
+	// Constant exceeds compile-time fold budget or leaves residual runtime ops (e.g. large runtime fold):
 	// infer its concrete shape in one symbolic pass (`disableKnownFold = true`) and preserve `ExprIdent{IsConst: true}`.
 	savedDis := pe.disableKnownFold
 	savedSteps := pe.steps
@@ -1639,8 +1676,7 @@ func (pe *partialEvaluator) evalBody(b *peBuilder, body ast.Body, env *peEnv) (p
 		}
 		if len(asgn.TuplePat) > 0 {
 			if val.shape.Kind == KindShape {
-				return peVal{}, fmt.Errorf("cannot destructure nominal shape %s with '{ ... } :='; use named slot readers or 'asTuple'",
-					val.shape.ShapeName)
+				return peVal{}, fmt.Errorf("%s", formatNominalDestructureDiag(pe.dialect(), val.shape.ShapeName))
 			}
 			if val.isQuot {
 				return peVal{}, fmt.Errorf("cannot destructure %s with '{ ... } :='", val.shape.String())
@@ -1775,8 +1811,10 @@ func peMakeTuple(elems []peVal) peVal {
 	cur := elems[len(elems)-1]
 	for i := len(elems) - 2; i >= 0; i-- {
 		l, r := elems[i], cur
+		sh := PairShape(l.shape, r.shape)
+		sh.TupleArity = len(elems) - i
 		cur = peVal{
-			shape: PairShape(l.shape, r.shape),
+			shape: sh,
 			left:  &l,
 			right: &r,
 		}
@@ -1860,6 +1898,10 @@ func (pe *partialEvaluator) specializeValToReturnShape(b *peBuilder, v peVal, re
 				return peVal{}, err
 			}
 			newSh := PairShape(l.shape, r.shape)
+			newSh.TupleArity = retSym.TupleArity
+			if newSh.TupleArity == 0 {
+				newSh.TupleArity = v.shape.TupleArity
+			}
 			out := peVal{shape: newSh, left: &l, right: &r}
 			if v.faultLazyExpr != nil && DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(newSh)) {
 				out.faultLazyExpr = v.faultLazyExpr
@@ -1917,20 +1959,20 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 		out := peFaultWithShape(target, v.fault, v.faultMsg)
 		lazyFn := v.faultLazyExpr
 		if lazyFn != nil && !DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(target)) {
-			castOp := ""
+			castOp := ast.OpNone
 			if peShapeHasFloat64(target) && !peShapeHasFloat64(v.shape) {
-				castOp = "f64"
+				castOp = ast.OpToF64
 			} else if !peShapeHasFloat64(target) && peShapeHasFloat64(v.shape) {
-				castOp = "f32"
+				castOp = ast.OpToF32
 			}
-			if castOp != "" {
+			if castOp != ast.OpNone {
 				prevFn := lazyFn
 				lazyFn = func(fb *peBuilder) (ast.Expr, error) {
 					inner, err := prevFn(fb)
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astUnary(inner, castOp), nil
+					return pe.prim(castOp, inner), nil
 				}
 			}
 		}
@@ -1953,11 +1995,11 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 				return peVal{}, err
 			}
 		}
-		op := "f32"
+		castOp := ast.OpToF32
 		if target.Kind == KindFloat64 {
-			op = "f64"
+			castOp = ast.OpToF64
 		}
-		return peVal{shape: ScalarShape(target.Kind), hasExpr: true, expr: astUnary(e, op)}, nil
+		return peVal{shape: ScalarShape(target.Kind), hasExpr: true, expr: pe.prim(castOp, e)}, nil
 	}
 	if v.shape.Kind != target.Kind {
 		return peVal{}, fmt.Errorf("cannot coerce %s to %s", v.shape.String(), target.String())
@@ -1975,7 +2017,12 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 		if err != nil {
 			return peVal{}, err
 		}
-		out := peVal{shape: PairShape(l.shape, r.shape), left: &l, right: &r}
+		newSh := PairShape(l.shape, r.shape)
+		newSh.TupleArity = target.TupleArity
+		if newSh.TupleArity == 0 {
+			newSh.TupleArity = v.shape.TupleArity
+		}
+		out := peVal{shape: newSh, left: &l, right: &r}
 		if v.faultLazyExpr != nil && DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(target)) {
 			out.faultLazyExpr = v.faultLazyExpr
 		}
@@ -2035,7 +2082,7 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astUnary(origE, "f64"), nil
+					return pe.prim(ast.OpToF64, origE), nil
 				}),
 			}, nil
 		}
@@ -2044,7 +2091,7 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 			return peVal{}, err
 		}
 		if !DefaultConcreteShape(v.shape).Equal(DefaultConcreteShape(target)) && peShapeHasFloat64(target) {
-			e = astUnary(e, "f64")
+			e = pe.prim(ast.OpToF64, e)
 		}
 		return peVal{shape: target, hasExpr: true, expr: e}, nil
 	}
@@ -2060,9 +2107,9 @@ func (pe *partialEvaluator) coerceForSelect(b *peBuilder, v peVal, target Shape,
 				if fk == KindFloatLit && inResidualMux {
 					out.faultLazyExpr = v.faultLazyExpr
 				} else {
-					op := "f32"
+					castOp := ast.OpToF32
 					if fk == KindFloat64 {
-						op = "f64"
+						castOp = ast.OpToF64
 					}
 					prevFn := v.faultLazyExpr
 					out.faultLazyExpr = func(fb *peBuilder) (ast.Expr, error) {
@@ -2070,7 +2117,7 @@ func (pe *partialEvaluator) coerceForSelect(b *peBuilder, v peVal, target Shape,
 						if err != nil {
 							return ast.Expr{}, err
 						}
-						return astUnary(inner, op), nil
+						return pe.prim(castOp, inner), nil
 					}
 				}
 			}
@@ -2081,17 +2128,17 @@ func (pe *partialEvaluator) coerceForSelect(b *peBuilder, v peVal, target Shape,
 		}
 		if fk == KindFloatLit {
 			if inResidualMux {
-				// Inside a residual `select:else:` or `ifTrue:ifFalse:` whose other arm already carries
+				// Inside a residual conditional whose other arm already carries
 				// `KindFloatLit` in AST, keep `v` as `i32` so the mux itself infers `KindFloatLit` at 0 extra ops.
 				return v, nil
 			}
 			return peVal{shape: ScalarShape(KindFloatLit), hasExpr: true, expr: v.expr, intPromoted: true}, nil
 		}
-		op := "f32"
+		castOp := ast.OpToF32
 		if fk == KindFloat64 {
-			op = "f64"
+			castOp = ast.OpToF64
 		}
-		return peVal{shape: ScalarShape(fk), hasExpr: true, expr: astUnary(v.expr, op)}, nil
+		return peVal{shape: ScalarShape(fk), hasExpr: true, expr: pe.prim(castOp, v.expr)}, nil
 	}
 	if v.shape.Kind == KindPair && target.Kind == KindPair {
 		v = ensurePairChildren(b, v)
@@ -2103,26 +2150,28 @@ func (pe *partialEvaluator) coerceForSelect(b *peBuilder, v peVal, target Shape,
 		if err != nil {
 			return peVal{}, err
 		}
-		return peVal{shape: PairShape(l.shape, r.shape), left: &l, right: &r}, nil
+		newSh := PairShape(l.shape, r.shape)
+		newSh.TupleArity = target.TupleArity
+		if newSh.TupleArity == 0 {
+			newSh.TupleArity = v.shape.TupleArity
+		}
+		return peVal{shape: newSh, left: &l, right: &r}, nil
 	}
 	return pe.coerceValToShape(b, v, target)
 }
 
 func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, topLevel bool) (peVal, error) {
-	if v.isQuot {
-		prec := "f32"
-		if toF64 {
-			prec = "f64"
-		}
-		return peVal{}, fmt.Errorf("cannot apply precision cast %q to a block closure", prec)
+	dialect := pe.dialect()
+	topOp := ast.OpToF32
+	if toF64 {
+		topOp = ast.OpToF64
 	}
-	newShape, err := CastShapeFloatPrec(pe.shapes, v.shape, toF64, topLevel)
+	if v.isQuot {
+		return peVal{}, fmt.Errorf("cannot apply precision cast %q to a block closure", topOp.Format(dialect))
+	}
+	newShape, err := CastShapeFloatPrecDialect(dialect, pe.shapes, v.shape, toF64, topLevel)
 	if err != nil {
 		return peVal{}, err
-	}
-	topOpName := "f32"
-	if toF64 {
-		topOpName = "f64"
 	}
 
 	var conv func(cur peVal, sh Shape, isTop bool) (peVal, error)
@@ -2136,7 +2185,7 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astUnary(inner, topOpName), nil
+					return pe.prim(topOp, inner), nil
 				}
 			} else {
 				out.faultLazyExpr = cur.faultLazyExpr
@@ -2146,9 +2195,9 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 		switch cur.shape.Kind {
 		case KindFloat, KindFloat64, KindFloatLit:
 			targetKind := sh.Kind
-			opName := "f32"
+			castOp := ast.OpToF32
 			if targetKind == KindFloat64 {
-				opName = "f64"
+				castOp = ast.OpToF64
 			}
 			if cur.isKnown {
 				return peKnownFloat(targetKind, cur.f64), nil
@@ -2156,18 +2205,18 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 			if cur.shape.Kind == targetKind && !cur.intPromoted {
 				return cur, nil
 			}
-			return peVal{shape: ScalarShape(targetKind), hasExpr: true, expr: astUnary(cur.expr, opName)}, nil
+			return peVal{shape: ScalarShape(targetKind), hasExpr: true, expr: pe.prim(castOp, cur.expr)}, nil
 		case KindInt:
 			if isTop {
 				targetKind := sh.Kind
-				opName := "f32"
+				castOp := ast.OpToF32
 				if targetKind == KindFloat64 {
-					opName = "f64"
+					castOp = ast.OpToF64
 				}
 				if cur.isKnown {
 					return peKnownFloat(targetKind, float64(cur.i32)), nil
 				}
-				return peVal{shape: ScalarShape(targetKind), hasExpr: true, expr: astUnary(cur.expr, opName)}, nil
+				return peVal{shape: ScalarShape(targetKind), hasExpr: true, expr: pe.prim(castOp, cur.expr)}, nil
 			}
 			return cur, nil
 		case KindPair:
@@ -2230,7 +2279,7 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 						if err != nil {
 							return ast.Expr{}, err
 						}
-						return astUnary(origE, topOpName), nil
+						return pe.prim(topOp, origE), nil
 					}),
 				}, nil
 			}
@@ -2238,7 +2287,7 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 			if err != nil {
 				return peVal{}, err
 			}
-			return peVal{shape: sh, hasExpr: true, expr: astUnary(e, topOpName)}, nil
+			return peVal{shape: sh, hasExpr: true, expr: pe.prim(topOp, e)}, nil
 		}
 		return cur, nil
 	}
@@ -2296,78 +2345,148 @@ func (pe *partialEvaluator) evalSend(b *peBuilder, e ast.Expr, env *peEnv) (peVa
 		return pe.evalBody(b, md.Body, mEnv)
 	}
 
+	dialect := pe.dialect()
+	op := e.EffectiveOp()
+	if op == ast.OpArrLit {
+		return pe.evalArrLit(b, args)
+	}
+
 	recv, err := pe.evalExpr(b, *e.Receiver, env)
 	if err != nil {
 		return peVal{}, err
 	}
 
-	// 1. Synthesized shape slot readers & `asTuple`
+	if op == ast.OpTupleProj {
+		return pe.projectTupleVal(b, recv, e.TupleIdx)
+	}
+
+	// 1. Synthesized shape slot readers & tuple conversion
 	if recv.shape.Kind == KindShape {
-		if idx := recv.shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
-			return recv.fields[idx], nil
+		if e.Selector != "" {
+			if idx := recv.shape.SlotIndex(e.Selector); idx >= 0 && len(args) == 0 {
+				return recv.fields[idx], nil
+			}
 		}
-		if e.Selector == "asTuple" && len(args) == 0 && len(recv.fields) >= 2 {
+		if op == ast.OpAsTuple && len(args) == 0 && len(recv.fields) >= 2 {
 			return peMakeTuple(recv.fields), nil
 		}
 	}
 
 	// 2. Built-in `.lam` primitives
-	if handled, res, primErr := pe.tryEvalPrimitive(b, recv, e.Selector, args); handled {
-		return res, primErr
+	if op != ast.OpNone {
+		if handled, res, primErr := pe.tryEvalPrimitive(b, recv, op, args); handled {
+			return res, primErr
+		}
 	}
 
-	// 3. User `Type >> selector` instance methods
+	// 3. User instance methods
 	recvType := recv.shape.ReceiverTypeName()
-	if md, ok := pe.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
-		selfBound := recv
-		if countSelfReadsInBody(md.Body) > 1 {
-			ms, err := pe.materializePullTreeIfNeeded(b, recv)
-			if err != nil {
-				return peVal{}, err
+	if e.Selector != "" {
+		if md, ok := pe.corpus.LookupInstanceMethod(recvType, e.Selector); ok {
+			selfBound := recv
+			if countSelfReadsInBody(md.Body) > 1 {
+				ms, err := pe.materializePullTreeIfNeeded(b, recv)
+				if err != nil {
+					return peVal{}, err
+				}
+				selfBound = peBindDynamicLeaves(b, ms)
 			}
-			selfBound = peBindDynamicLeaves(b, ms)
-		}
-		mEnv := &peEnv{
-			vars:    make(map[string]peVal, len(md.Params)),
-			hasSelf: true,
-			self:    selfBound,
-		}
-		for i, p := range md.Params {
-			bv, err := pe.bindIfMultiRead(b, args[i], p, md.Body.Assigns, md.Body.Result)
-			if err != nil {
-				return peVal{}, err
+			mEnv := &peEnv{
+				vars:    make(map[string]peVal, len(md.Params)),
+				hasSelf: true,
+				self:    selfBound,
 			}
-			mEnv.vars[p] = bv
+			for i, p := range md.Params {
+				bv, err := pe.bindIfMultiRead(b, args[i], p, md.Body.Assigns, md.Body.Result)
+				if err != nil {
+					return peVal{}, err
+				}
+				mEnv.vars[p] = bv
+			}
+			return pe.evalBody(b, md.Body, mEnv)
 		}
-		return pe.evalBody(b, md.Body, mEnv)
 	}
 
-	return peVal{}, fmt.Errorf("receiver %s (%s) does not understand %q", recvType, recv.shape.String(), e.Selector)
+	return peVal{}, fmt.Errorf("receiver %s (%s) does not understand %q",
+		recvType, recv.shape.String(), ast.FormatSendLabel(dialect, e))
 }
 
-func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel string, args []peVal) (bool, peVal, error) {
-	if (sel == "f32" || sel == "f64") && len(args) == 0 {
-		res, err := pe.castFloatPrec(b, recv, sel == "f64", true)
+func (pe *partialEvaluator) projectTupleVal(b *peBuilder, recv peVal, idx int) (peVal, error) {
+	if _, err := ProjectTupleShape(recv.shape, idx); err != nil {
+		return peVal{}, err
+	}
+	arity := EffectiveTupleArity(recv.shape)
+	cur := recv
+	for step := 1; step < idx; step++ {
+		cur = ensurePairChildren(b, cur)
+		cur = *cur.right
+	}
+	if idx < arity {
+		cur = ensurePairChildren(b, cur)
+		return *cur.left, nil
+	}
+	return cur, nil
+}
+
+func (pe *partialEvaluator) evalArrLit(b *peBuilder, args []peVal) (peVal, error) {
+	opName := ast.OpArrLit.Format(pe.dialect())
+	if len(args) == 0 {
+		return peVal{}, fmt.Errorf("%s: array literal requires at least 1 element", opName)
+	}
+	if args[0].isQuot {
+		return peVal{}, fmt.Errorf("%s: array literal cannot contain block closures", opName)
+	}
+	elemShape := args[0].shape
+	for i := 1; i < len(args); i++ {
+		if args[i].isQuot {
+			return peVal{}, fmt.Errorf("%s: array literal cannot contain block closures", opName)
+		}
+		u, ok := UnifyShapes(elemShape, args[i].shape)
+		if !ok {
+			return peVal{}, fmt.Errorf("%s: heterogeneous element at %d: expected %s, got %s",
+				opName, i, elemShape.String(), args[i].shape.String())
+		}
+		elemShape = u
+	}
+	elems := make([]peVal, len(args))
+	for i, a := range args {
+		ce, err := pe.coerceValToShape(b, a, elemShape)
+		if err != nil {
+			return peVal{}, err
+		}
+		elems[i] = ce
+	}
+	return peVal{
+		shape:          ArrayShape(len(elems), elemShape),
+		knownElems:     elems,
+		sharedConstSym: new(string),
+	}, nil
+}
+
+func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.PrimOp, args []peVal) (bool, peVal, error) {
+	dialect := pe.dialect()
+	opName := op.FormatWithArity(dialect, len(args))
+	if (op == ast.OpToF32 || op == ast.OpToF64) && len(args) == 0 {
+		res, err := pe.castFloatPrec(b, recv, op == ast.OpToF64, true)
 		return true, res, err
 	}
 
 	if recv.isQuot {
-		switch sel {
-		case "value", "value:", "value:value:":
-			res, err := pe.execQuot(b, recv, args, sel)
+		if op == ast.OpApplyQuot {
+			res, err := pe.execQuot(b, recv, args, opName)
 			return true, res, err
 		}
 	}
 
 	if recv.isNumeric() {
-		switch sel {
-		case "+", "-", "*":
+		switch op {
+		case ast.OpAdd, ast.OpSub, ast.OpMul:
 			rhs := args[0]
 			if !rhs.isNumeric() {
-				return true, peVal{}, fmt.Errorf("%s >> %s expects Float or Int, got %s; write scalar-shape operations on the shape (e.g. 'v scale: s')",
-					recv.shape.ReceiverTypeName(), sel, rhs.shape.String())
+				return true, peVal{}, fmt.Errorf("%s",
+					ast.FormatScalarShapeArithDiag(dialect, recv.shape.ReceiverTypeName(), op, rhs.shape.String()))
 			}
-			isInt, fk, _, _, err := resolveBinaryNumericKind(recv.shape.Kind, rhs.shape.Kind, sel)
+			isInt, fk, _, _, err := resolveBinaryNumericKind(dialect, recv.shape.Kind, rhs.shape.Kind, op)
 			if err != nil {
 				return true, peVal{}, err
 			}
@@ -2380,31 +2499,31 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 				if msg == "" {
 					msg = rhs.faultMsg
 				}
-				return true, pe.makeBinaryNumericFault(outSh, recv.fault|rhs.fault, msg, recv, rhs, isInt, fk, sel), nil
+				return true, pe.makeBinaryNumericFault(outSh, recv.fault|rhs.fault, msg, recv, rhs, isInt, fk, op), nil
 			}
 			if recv.isKnown && rhs.isKnown {
 				if isInt {
-					switch sel {
-					case "+":
+					switch op {
+					case ast.OpAdd:
 						return true, peKnownInt(recv.i32 + rhs.i32), nil
-					case "-":
+					case ast.OpSub:
 						return true, peKnownInt(recv.i32 - rhs.i32), nil
-					case "*":
+					case ast.OpMul:
 						return true, peKnownInt(recv.i32 * rhs.i32), nil
 					}
 				}
 				af, bf := recv.asF64(), rhs.asF64()
 				var rf float64
-				switch sel {
-				case "+":
+				switch op {
+				case ast.OpAdd:
 					rf = af + bf
-				case "-":
+				case ast.OpSub:
 					rf = af - bf
-				case "*":
+				case ast.OpMul:
 					rf = af * bf
 				}
 				if math.IsNaN(rf) || math.IsInf(rf, 0) {
-					return true, pe.makeBinaryNumericFault(outSh, FaultNonFinite, fmt.Sprintf("%s: non-finite float result", sel), recv, rhs, isInt, fk, sel), nil
+					return true, pe.makeBinaryNumericFault(outSh, FaultNonFinite, fmt.Sprintf("%s: non-finite float result", opName), recv, rhs, isInt, fk, op), nil
 				}
 				return true, peKnownFloat(fk, rf), nil
 			}
@@ -2415,14 +2534,15 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if !isInt {
 				outSh = ScalarShape(fkOut)
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: astBin(le, sel, re)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(op, le, re)}, nil
 
-		case "/":
+		case ast.OpDiv:
 			rhs := args[0]
 			if !rhs.isNumeric() {
-				return true, peVal{}, fmt.Errorf("%s >> / expects Float or Int, got %s", recv.shape.ReceiverTypeName(), rhs.shape.String())
+				return true, peVal{}, fmt.Errorf("%s expects Float or Int, got %s",
+					ast.FormatReceiverOp(dialect, recv.shape.ReceiverTypeName(), op), rhs.shape.String())
 			}
-			isInt, fk, _, _, err := resolveBinaryNumericKind(recv.shape.Kind, rhs.shape.Kind, sel)
+			isInt, fk, _, _, err := resolveBinaryNumericKind(dialect, recv.shape.Kind, rhs.shape.Kind, op)
 			if err != nil {
 				return true, peVal{}, err
 			}
@@ -2435,23 +2555,23 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 				if msg == "" {
 					msg = rhs.faultMsg
 				}
-				return true, pe.makeBinaryNumericFault(outSh, recv.fault|rhs.fault, msg, recv, rhs, isInt, fk, "/"), nil
+				return true, pe.makeBinaryNumericFault(outSh, recv.fault|rhs.fault, msg, recv, rhs, isInt, fk, ast.OpDiv), nil
 			}
 			if recv.isKnown && rhs.isKnown {
 				if isInt {
 					if rhs.i32 == 0 {
-						return true, pe.makeBinaryNumericFault(outSh, FaultDivZero, "/: integer division by zero", recv, rhs, isInt, fk, "/"), nil
+						return true, pe.makeBinaryNumericFault(outSh, FaultDivZero, "/: integer division by zero", recv, rhs, isInt, fk, ast.OpDiv), nil
 					}
 					q, _ := euclidDivMod32(recv.i32, rhs.i32)
 					return true, peKnownInt(q), nil
 				}
 				bf := rhs.asF64()
 				if bf == 0.0 {
-					return true, pe.makeBinaryNumericFault(outSh, FaultDivZero, "/: float division by zero", recv, rhs, isInt, fk, "/"), nil
+					return true, pe.makeBinaryNumericFault(outSh, FaultDivZero, "/: float division by zero", recv, rhs, isInt, fk, ast.OpDiv), nil
 				}
 				rf := recv.asF64() / bf
 				if math.IsNaN(rf) || math.IsInf(rf, 0) {
-					return true, pe.makeBinaryNumericFault(outSh, FaultNonFinite, "/: non-finite float result", recv, rhs, isInt, fk, "/"), nil
+					return true, pe.makeBinaryNumericFault(outSh, FaultNonFinite, "/: non-finite float result", recv, rhs, isInt, fk, ast.OpDiv), nil
 				}
 				return true, peKnownFloat(fk, rf), nil
 			}
@@ -2462,9 +2582,9 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if !isInt {
 				outSh = ScalarShape(fkOut)
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: astBin(le, "/", re)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(ast.OpDiv, le, re)}, nil
 
-		case "%":
+		case ast.OpMod:
 			rhs := args[0]
 			if recv.shape.Kind != KindInt || rhs.shape.Kind != KindInt {
 				return true, peVal{}, fmt.Errorf("%%: expected i32 operands, got %s and %s", recv.shape.String(), rhs.shape.String())
@@ -2475,11 +2595,11 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 				if msg == "" {
 					msg = rhs.faultMsg
 				}
-				return true, pe.makeBinarySimpleFault(outSh, recv.fault|rhs.fault, msg, recv, rhs, "%"), nil
+				return true, pe.makeBinarySimpleFault(outSh, recv.fault|rhs.fault, msg, recv, rhs, ast.OpMod), nil
 			}
 			if recv.isKnown && rhs.isKnown {
 				if rhs.i32 == 0 {
-					return true, pe.makeBinarySimpleFault(outSh, FaultDivZero, "%: modulo by zero", recv, rhs, "%"), nil
+					return true, pe.makeBinarySimpleFault(outSh, FaultDivZero, "%: modulo by zero", recv, rhs, ast.OpMod), nil
 				}
 				_, r := euclidDivMod32(recv.i32, rhs.i32)
 				return true, peKnownInt(r), nil
@@ -2492,11 +2612,11 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: astBin(le, "%", re)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(ast.OpMod, le, re)}, nil
 
-		case "negated":
+		case ast.OpNeg:
 			if recv.fault != FaultNone {
-				return true, pe.makeUnaryFault(recv.shape, recv.fault, recv.faultMsg, recv, "negated"), nil
+				return true, pe.makeUnaryFault(recv.shape, recv.fault, recv.faultMsg, recv, ast.OpNeg), nil
 			}
 			if recv.isKnown {
 				if recv.shape.Kind == KindInt {
@@ -2508,30 +2628,30 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: recv.shape, hasExpr: true, expr: astUnary(re, "negated")}, nil
+			return true, peVal{shape: recv.shape, hasExpr: true, expr: pe.prim(ast.OpNeg, re)}, nil
 
-		case "sin", "cos", "exp":
+		case ast.OpSin, ast.OpCos, ast.OpExp:
 			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
 			outSh := ScalarShape(fk)
 			if recv.fault != FaultNone {
-				return true, pe.makeUnaryFault(outSh, recv.fault, recv.faultMsg, recv, sel), nil
+				return true, pe.makeUnaryFault(outSh, recv.fault, recv.faultMsg, recv, op), nil
 			}
 			if recv.isKnown {
 				xf := recv.asF64()
-				if (sel == "sin" || sel == "cos") && !(xf >= -MaxTrigDomainRad && xf <= MaxTrigDomainRad) {
-					return true, pe.makeUnaryFault(outSh, FaultDomain, fmt.Sprintf("%s: argument %g outside supported radian domain [-2^33, 2^33]", sel, xf), recv, sel), nil
+				if (op == ast.OpSin || op == ast.OpCos) && !(xf >= -MaxTrigDomainRad && xf <= MaxTrigDomainRad) {
+					return true, pe.makeUnaryFault(outSh, FaultDomain, fmt.Sprintf("%s: argument %g outside supported radian domain [-2^33, 2^33]", opName, xf), recv, op), nil
 				}
 				var rf float64
-				switch sel {
-				case "sin":
+				switch op {
+				case ast.OpSin:
 					rf = libmSin(xf)
-				case "cos":
+				case ast.OpCos:
 					rf = libmCos(xf)
-				case "exp":
+				case ast.OpExp:
 					rf = libmExp(xf)
 				}
 				if math.IsNaN(rf) || math.IsInf(rf, 0) {
-					return true, pe.makeUnaryFault(outSh, FaultNonFinite, fmt.Sprintf("%s: non-finite float result", sel), recv, sel), nil
+					return true, pe.makeUnaryFault(outSh, FaultNonFinite, fmt.Sprintf("%s: non-finite float result", opName), recv, op), nil
 				}
 				return true, peKnownFloat(fk, rf), nil
 			}
@@ -2539,13 +2659,13 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: astUnary(re, sel)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(op, re)}, nil
 
-		case "sqrt":
+		case ast.OpSqrt:
 			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
 			outSh := ScalarShape(fk)
 			if recv.fault != FaultNone {
-				return true, pe.makeUnaryFault(outSh, recv.fault, recv.faultMsg, recv, "sqrt"), nil
+				return true, pe.makeUnaryFault(outSh, recv.fault, recv.faultMsg, recv, ast.OpSqrt), nil
 			}
 			if recv.isKnown {
 				xf := recv.asF64()
@@ -2554,14 +2674,14 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 					if err != nil {
 						return true, peVal{}, err
 					}
-					return true, peVal{shape: outSh, hasExpr: true, expr: astUnary(re, "sqrt")}, nil
+					return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(ast.OpSqrt, re)}, nil
 				}
 				isDomainFault := xf < -1e-6
 				if fk == KindFloat {
 					isDomainFault = float32(xf) < float32(-1e-6)
 				}
 				if isDomainFault {
-					return true, pe.makeUnaryFault(outSh, FaultDomain, fmt.Sprintf("sqrt: negative argument %v", xf), recv, "sqrt"), nil
+					return true, pe.makeUnaryFault(outSh, FaultDomain, fmt.Sprintf("sqrt: negative argument %v", xf), recv, ast.OpSqrt), nil
 				}
 				if xf < 0 {
 					xf = 0
@@ -2572,14 +2692,14 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: astUnary(re, "sqrt")}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(ast.OpSqrt, re)}, nil
 
-		case "=", "~=", "<", ">", "<=", ">=":
+		case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
 			rhs := args[0]
 			if !rhs.isNumeric() {
-				return true, peVal{}, fmt.Errorf("%s: expected numeric right-hand operand, got %s", sel, rhs.shape.String())
+				return true, peVal{}, fmt.Errorf("%s: expected numeric right-hand operand, got %s", opName, rhs.shape.String())
 			}
-			isInt, cmpFK, _, _, err := resolveBinaryNumericKind(recv.shape.Kind, rhs.shape.Kind, sel)
+			isInt, cmpFK, _, _, err := resolveBinaryNumericKind(dialect, recv.shape.Kind, rhs.shape.Kind, op)
 			if err != nil {
 				return true, peVal{}, err
 			}
@@ -2589,39 +2709,39 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 				if msg == "" {
 					msg = rhs.faultMsg
 				}
-				return true, pe.makeBinaryNumericFault(outSh, recv.fault|rhs.fault, msg, recv, rhs, isInt, cmpFK, sel), nil
+				return true, pe.makeBinaryNumericFault(outSh, recv.fault|rhs.fault, msg, recv, rhs, isInt, cmpFK, op), nil
 			}
 			if recv.isKnown && rhs.isKnown {
 				var ans bool
 				if isInt {
-					switch sel {
-					case "=":
+					switch op {
+					case ast.OpEq:
 						ans = recv.i32 == rhs.i32
-					case "~=":
+					case ast.OpNe:
 						ans = recv.i32 != rhs.i32
-					case "<":
+					case ast.OpLt:
 						ans = recv.i32 < rhs.i32
-					case ">":
+					case ast.OpGt:
 						ans = recv.i32 > rhs.i32
-					case "<=":
+					case ast.OpLe:
 						ans = recv.i32 <= rhs.i32
-					case ">=":
+					case ast.OpGe:
 						ans = recv.i32 >= rhs.i32
 					}
 				} else {
 					af, bf := recv.asF64(), rhs.asF64()
-					switch sel {
-					case "=":
+					switch op {
+					case ast.OpEq:
 						ans = af == bf
-					case "~=":
+					case ast.OpNe:
 						ans = af != bf
-					case "<":
+					case ast.OpLt:
 						ans = af < bf
-					case ">":
+					case ast.OpGt:
 						ans = af > bf
-					case "<=":
+					case ast.OpLe:
 						ans = af <= bf
-					case ">=":
+					case ast.OpGe:
 						ans = af >= bf
 					}
 				}
@@ -2631,21 +2751,21 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: astBin(le, sel, re)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(op, le, re)}, nil
 
-		case "iota":
+		case ast.OpIota:
 			if recv.shape.Kind != KindInt || !recv.isKnown || recv.fault != FaultNone {
 				if recv.shape.Kind != KindInt {
-					return true, peVal{}, fmt.Errorf("iota: receiver must be i32, got %s", recv.shape.String())
+					return true, peVal{}, fmt.Errorf("%s: receiver must be i32, got %s", opName, recv.shape.String())
 				}
 				if recv.fault != FaultNone {
 					return true, peVal{}, &CompileTimeFaultError{Fault: recv.fault, Msg: recv.faultMsg}
 				}
-				return true, peVal{}, fmt.Errorf("iota: length must be a positive compile-time integer constant")
+				return true, peVal{}, fmt.Errorf("%s: length must be a positive compile-time integer constant", opName)
 			}
 			n := int(recv.i32)
 			if n < 1 {
-				return true, peVal{}, fmt.Errorf("iota: length must be a positive integer, got %d", n)
+				return true, peVal{}, fmt.Errorf("%s: length must be a positive integer, got %d", opName, n)
 			}
 			if pe.opts.EnforceLazyIotaStepLimit && int64(pe.steps)+int64(n) > int64(pe.maxSteps) {
 				return true, peVal{}, fmt.Errorf("step limit (%d) exceeded", pe.maxSteps)
@@ -2662,27 +2782,27 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 				}
 				return true, peVal{shape: sh, knownElems: elems, sharedConstSym: new(string)}, nil
 			}
-			return true, peVal{shape: sh, iotaLen: n, hasExpr: true, expr: astUnary(astInt(n), "iota")}, nil
+			return true, peVal{shape: sh, iotaLen: n, hasExpr: true, expr: pe.prim(ast.OpIota, astInt(n))}, nil
 		}
 	}
 
 	if recv.shape.Kind == KindBool {
-		switch sel {
-		case "=", "~=":
+		switch op {
+		case ast.OpEq, ast.OpNe:
 			rhs := args[0]
 			if rhs.shape.Kind != KindBool {
-				return true, peVal{}, fmt.Errorf("%s on Bool expects Bool, got %s", sel, rhs.shape.String())
+				return true, peVal{}, fmt.Errorf("%s on Bool expects Bool, got %s", opName, rhs.shape.String())
 			}
 			if recv.fault != FaultNone || rhs.fault != FaultNone {
 				msg := recv.faultMsg
 				if msg == "" {
 					msg = rhs.faultMsg
 				}
-				return true, pe.makeBinarySimpleFault(ScalarShape(KindBool), recv.fault|rhs.fault, msg, recv, rhs, sel), nil
+				return true, pe.makeBinarySimpleFault(ScalarShape(KindBool), recv.fault|rhs.fault, msg, recv, rhs, op), nil
 			}
 			if recv.isKnown && rhs.isKnown {
 				eq := recv.b == rhs.b
-				if sel == "~=" {
+				if op == ast.OpNe {
 					eq = !eq
 				}
 				return true, peKnownBool(eq), nil
@@ -2695,11 +2815,11 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: astBin(le, sel, re)}, nil
+			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: pe.prim(op, le, re)}, nil
 
-		case "not":
+		case ast.OpNot:
 			if recv.fault != FaultNone {
-				return true, pe.makeUnaryFault(ScalarShape(KindBool), recv.fault, recv.faultMsg, recv, "not"), nil
+				return true, pe.makeUnaryFault(ScalarShape(KindBool), recv.fault, recv.faultMsg, recv, ast.OpNot), nil
 			}
 			if recv.isKnown {
 				return true, peKnownBool(!recv.b), nil
@@ -2708,27 +2828,27 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: astUnary(re, "not")}, nil
+			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: pe.prim(ast.OpNot, re)}, nil
 
-		case "&", "|":
+		case ast.OpAnd, ast.OpOr:
 			rhs := args[0]
 			if rhs.shape.Kind != KindBool {
-				return true, peVal{}, fmt.Errorf("%s expects Bool, got %s", sel, rhs.shape.String())
+				return true, peVal{}, fmt.Errorf("%s expects Bool, got %s", opName, rhs.shape.String())
 			}
 			if recv.fault != FaultNone || rhs.fault != FaultNone {
 				msg := recv.faultMsg
 				if msg == "" {
 					msg = rhs.faultMsg
 				}
-				return true, pe.makeBinarySimpleFault(ScalarShape(KindBool), recv.fault|rhs.fault, msg, recv, rhs, sel), nil
+				return true, pe.makeBinarySimpleFault(ScalarShape(KindBool), recv.fault|rhs.fault, msg, recv, rhs, op), nil
 			}
 			if recv.isKnown && rhs.isKnown {
-				if sel == "&" {
+				if op == ast.OpAnd {
 					return true, peKnownBool(recv.b && rhs.b), nil
 				}
 				return true, peKnownBool(recv.b || rhs.b), nil
 			}
-			if sel == "&" {
+			if op == ast.OpAnd {
 				if recv.isKnown {
 					if !recv.b {
 						return true, peKnownBool(false), nil
@@ -2763,20 +2883,20 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: astBin(le, sel, re)}, nil
+			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: pe.prim(op, le, re)}, nil
 
-		case "select:else:":
+		case ast.OpSelect:
 			res, err := pe.evalSelect(b, recv, args[0], args[1])
 			return true, res, err
 
-		case "ifTrue:ifFalse:":
+		case ast.OpIf:
 			res, err := pe.evalBranch(b, recv, args[0], args[1])
 			return true, res, err
 		}
 	}
 
 	if recv.shape.Kind == KindArray {
-		res, handled, err := pe.tryEvalArrayPrimitive(b, recv, sel, args)
+		res, handled, err := pe.tryEvalArrayPrimitive(b, recv, op, args)
 		if handled {
 			return true, res, err
 		}
@@ -2792,7 +2912,7 @@ func (pe *partialEvaluator) makeBinaryNumericFault(
 	lhs, rhs peVal,
 	isInt bool,
 	fk Kind,
-	sel string,
+	op ast.PrimOp,
 ) peVal {
 	fv := peFaultWithShape(outSh, mask, msg)
 	origL, origR := lhs, rhs
@@ -2801,7 +2921,7 @@ func (pe *partialEvaluator) makeBinaryNumericFault(
 		if err != nil {
 			return ast.Expr{}, err
 		}
-		return astBin(le, sel, re), nil
+		return pe.prim(op, le, re), nil
 	}
 	return fv
 }
@@ -2811,7 +2931,7 @@ func (pe *partialEvaluator) makeBinarySimpleFault(
 	mask FaultMask,
 	msg string,
 	lhs, rhs peVal,
-	sel string,
+	op ast.PrimOp,
 ) peVal {
 	fv := peFaultWithShape(outSh, mask, msg)
 	origL, origR := lhs, rhs
@@ -2824,7 +2944,7 @@ func (pe *partialEvaluator) makeBinarySimpleFault(
 		if err != nil {
 			return ast.Expr{}, err
 		}
-		return astBin(le, sel, re), nil
+		return pe.prim(op, le, re), nil
 	}
 	return fv
 }
@@ -2834,7 +2954,7 @@ func (pe *partialEvaluator) makeUnaryFault(
 	mask FaultMask,
 	msg string,
 	recv peVal,
-	sel string,
+	op ast.PrimOp,
 ) peVal {
 	fv := peFaultWithShape(outSh, mask, msg)
 	origRecv := recv
@@ -2843,7 +2963,7 @@ func (pe *partialEvaluator) makeUnaryFault(
 		if err != nil {
 			return ast.Expr{}, err
 		}
-		return astUnary(re, sel), nil
+		return pe.prim(op, re), nil
 	}
 	return fv
 }
@@ -2942,15 +3062,16 @@ func (pe *partialEvaluator) lowerBinaryNumericOperandsMode(
 }
 
 func (pe *partialEvaluator) evalSelect(b *peBuilder, cond, tVal, fVal peVal) (peVal, error) {
+	selName := ast.OpSelect.Format(pe.dialect())
 	if tVal.isQuot || fVal.isQuot {
-		return peVal{}, fmt.Errorf("select:else: cannot select over block closures (use ifTrue:ifFalse:)")
+		return peVal{}, fmt.Errorf("%s: cannot select over block closures (use %s)", selName, ast.OpIf.Format(pe.dialect()))
 	}
 	if tVal.shape.Kind == KindArray || fVal.shape.Kind == KindArray || shapeHasArray(tVal.shape) || shapeHasArray(fVal.shape) {
-		return peVal{}, fmt.Errorf("select:else: non-register array types %s vs %s", tVal.shape.String(), fVal.shape.String())
+		return peVal{}, fmt.Errorf("%s: non-register array types %s vs %s", selName, tVal.shape.String(), fVal.shape.String())
 	}
 	uShape, ok := unifySelectShapes(tVal.shape, fVal.shape)
 	if !ok {
-		return peVal{}, fmt.Errorf("select:else: mismatched types %s vs %s", tVal.shape.String(), fVal.shape.String())
+		return peVal{}, fmt.Errorf("%s: mismatched types %s vs %s", selName, tVal.shape.String(), fVal.shape.String())
 	}
 	makeLazySelectExpr := func(cVal, tvVal, fvVal peVal) func(*peBuilder) (ast.Expr, error) {
 		return func(fb *peBuilder) (ast.Expr, error) {
@@ -2975,10 +3096,10 @@ func (pe *partialEvaluator) evalSelect(b *peBuilder, cond, tVal, fVal peVal) (pe
 			if err != nil {
 				return ast.Expr{}, err
 			}
-			return astKw(cAtom, []string{"select:", "else:"}, []ast.Expr{te, fe}), nil
+			return pe.prim(ast.OpSelect, cAtom, te, fe), nil
 		}
 	}
-	// If `cond` itself is tainted by `KnownFault`, taint propagates unconditionally (`cond.fault | ...`, §4.3 item 1 & §6.1).
+	// If `cond` itself is tainted by `KnownFault`, taint propagates unconditionally (`cond.fault | ...`).
 	if cond.fault != FaultNone {
 		return peAttachLazyExprToFaultVal(peFaultWithShape(uShape, cond.fault, cond.faultMsg), makeLazySelectExpr(cond, tVal, fVal)), nil
 	}
@@ -2998,7 +3119,7 @@ func (pe *partialEvaluator) evalSelect(b *peBuilder, cond, tVal, fVal peVal) (pe
 		return peVal{}, err
 	}
 	// Dynamic condition: if any leaf of either arm carries a compile-time `KnownFault`, that `KnownFault` remains live
-	// behind a dynamic `select:else:` condition (§4.3 item 1).
+	// behind a dynamic branchless `select` condition.
 	if mf, fmsg := firstFaultInVal(tv); mf != FaultNone {
 		mf2, _ := firstFaultInVal(fv)
 		return peAttachLazyExprToFaultVal(peFaultWithShape(uShape, mf|mf2, fmsg), makeLazySelectExpr(cond, tVal, fVal)), nil
@@ -3019,12 +3140,12 @@ func (pe *partialEvaluator) evalSelect(b *peBuilder, cond, tVal, fVal peVal) (pe
 	if err != nil {
 		return peVal{}, err
 	}
-	return peDynamicFromExpr(b, astKw(condAtom, []string{"select:", "else:"}, []ast.Expr{te, fe}), uShape), nil
+	return peDynamicFromExpr(b, pe.prim(ast.OpSelect, condAtom, te, fe), uShape), nil
 }
 
-func unifyBranchShapes(a, b Shape) (Shape, bool) {
+func unifyBranchShapes(dialect ast.SyntaxDialect, a, b Shape) (Shape, bool) {
 	if (IsFloatKind(a.Kind) && b.Kind == KindInt) || (a.Kind == KindInt && IsFloatKind(b.Kind)) {
-		_, fk, _, _, err := resolveBinaryNumericKind(a.Kind, b.Kind, "ifTrue:ifFalse:")
+		_, fk, _, _, err := resolveBinaryNumericKind(dialect, a.Kind, b.Kind, ast.OpIf)
 		if err == nil {
 			return ScalarShape(fk), true
 		}
@@ -3033,39 +3154,41 @@ func unifyBranchShapes(a, b Shape) (Shape, bool) {
 }
 
 func (pe *partialEvaluator) evalBranch(b *peBuilder, cond, tQ, fQ peVal) (peVal, error) {
+	dialect := pe.dialect()
+	ifName := ast.OpIf.Format(dialect)
 	if !tQ.isQuot || !fQ.isQuot || len(tQ.quotParams) != 0 || len(fQ.quotParams) != 0 {
-		return peVal{}, fmt.Errorf("ifTrue:ifFalse: expects two 0-parameter blocks")
+		return peVal{}, fmt.Errorf("%s: expects two 0-parameter blocks", ifName)
 	}
 
 	if cond.fault != FaultNone {
 		tb := newPEBuilder(&pe.nextVarID, pe.usedNames)
 		fb := newPEBuilder(&pe.nextVarID, pe.usedNames)
-		tv, err := pe.execQuot(tb, tQ, nil, "ifTrue:ifFalse:")
+		tv, err := pe.execQuot(tb, tQ, nil, ifName)
 		tb.discarded = true
 		if err != nil {
 			return peVal{}, err
 		}
-		fv, err := pe.execQuot(fb, fQ, nil, "ifTrue:ifFalse:")
+		fv, err := pe.execQuot(fb, fQ, nil, ifName)
 		fb.discarded = true
 		if err != nil {
 			return peVal{}, err
 		}
 		if tv.isQuot || fv.isQuot {
-			return peVal{}, fmt.Errorf("ifTrue:ifFalse: cannot return a block closure")
+			return peVal{}, fmt.Errorf("%s: cannot return a block closure", ifName)
 		}
-		uShape, ok := unifyBranchShapes(tv.shape, fv.shape)
+		uShape, ok := unifyBranchShapes(dialect, tv.shape, fv.shape)
 		if !ok {
-			return peVal{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s", tv.shape.String(), fv.shape.String())
+			return peVal{}, fmt.Errorf("%s: arm return type mismatch %s vs %s", ifName, tv.shape.String(), fv.shape.String())
 		}
 		origCond, origTQ, origFQ := cond, tQ, fQ
 		return peAttachLazyExprToFaultVal(peFaultWithShape(uShape, cond.fault, cond.faultMsg), func(lazyB *peBuilder) (ast.Expr, error) {
 			tb2 := newPEBuilder(&pe.nextVarID, pe.usedNames)
-			tv2, err := pe.execQuot(tb2, origTQ, nil, "ifTrue:ifFalse:")
+			tv2, err := pe.execQuot(tb2, origTQ, nil, ifName)
 			if err != nil {
 				return ast.Expr{}, err
 			}
 			fb2 := newPEBuilder(&pe.nextVarID, pe.usedNames)
-			fv2, err := pe.execQuot(fb2, origFQ, nil, "ifTrue:ifFalse:")
+			fv2, err := pe.execQuot(fb2, origFQ, nil, ifName)
 			if err != nil {
 				return ast.Expr{}, err
 			}
@@ -3090,10 +3213,10 @@ func (pe *partialEvaluator) evalBranch(b *peBuilder, cond, tQ, fQ peVal) (peVal,
 			if err != nil {
 				return ast.Expr{}, err
 			}
-			return astKw(ce, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+			return pe.prim(ast.OpIf, ce,
 				astBlock(nil, tb2.finish(te)),
 				astBlock(nil, fb2.finish(fe)),
-			}), nil
+			), nil
 		}), nil
 	}
 
@@ -3105,47 +3228,47 @@ func (pe *partialEvaluator) evalBranch(b *peBuilder, cond, tQ, fQ peVal) (peVal,
 		}
 		savedSteps := pe.steps
 		scratchB := newPEBuilder(&pe.nextVarID, pe.usedNames)
-		unchosenVal, err := pe.execQuot(scratchB, unchosenQ, nil, "ifTrue:ifFalse:")
+		unchosenVal, err := pe.execQuot(scratchB, unchosenQ, nil, ifName)
 		scratchB.discarded = true
 		pe.steps = savedSteps
 		if err != nil {
 			return peVal{}, err
 		}
 		if unchosenVal.isQuot {
-			return peVal{}, fmt.Errorf("ifTrue:ifFalse: cannot return a block closure")
+			return peVal{}, fmt.Errorf("%s: cannot return a block closure", ifName)
 		}
-		chosenVal, err := pe.execQuot(b, chosenQ, nil, "ifTrue:ifFalse:")
+		chosenVal, err := pe.execQuot(b, chosenQ, nil, ifName)
 		if err != nil {
 			return peVal{}, err
 		}
 		if chosenVal.isQuot {
-			return peVal{}, fmt.Errorf("ifTrue:ifFalse: cannot return a block closure")
+			return peVal{}, fmt.Errorf("%s: cannot return a block closure", ifName)
 		}
-		uShape, ok := unifyBranchShapes(chosenVal.shape, unchosenVal.shape)
+		uShape, ok := unifyBranchShapes(dialect, chosenVal.shape, unchosenVal.shape)
 		if !ok {
-			return peVal{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s",
-				chosenVal.shape.String(), unchosenVal.shape.String())
+			return peVal{}, fmt.Errorf("%s: arm return type mismatch %s vs %s",
+				ifName, chosenVal.shape.String(), unchosenVal.shape.String())
 		}
 		return pe.coerceForSelect(b, chosenVal, uShape, false)
 	}
 
-	// Dynamic `ifTrue:ifFalse:`: partially evaluate each arm inside its own lexical block builder.
+	// Dynamic conditional branch: partially evaluate each arm inside its own lexical block builder.
 	tb := newPEBuilder(&pe.nextVarID, pe.usedNames)
-	tv, err := pe.execQuot(tb, tQ, nil, "ifTrue:ifFalse:")
+	tv, err := pe.execQuot(tb, tQ, nil, ifName)
 	if err != nil {
 		return peVal{}, err
 	}
 	fb := newPEBuilder(&pe.nextVarID, pe.usedNames)
-	fv, err := pe.execQuot(fb, fQ, nil, "ifTrue:ifFalse:")
+	fv, err := pe.execQuot(fb, fQ, nil, ifName)
 	if err != nil {
 		return peVal{}, err
 	}
 	if tv.isQuot || fv.isQuot {
-		return peVal{}, fmt.Errorf("ifTrue:ifFalse: cannot return a block closure")
+		return peVal{}, fmt.Errorf("%s: cannot return a block closure", ifName)
 	}
-	uShape, ok := unifyBranchShapes(tv.shape, fv.shape)
+	uShape, ok := unifyBranchShapes(dialect, tv.shape, fv.shape)
 	if !ok {
-		return peVal{}, fmt.Errorf("ifTrue:ifFalse: arm return type mismatch %s vs %s", tv.shape.String(), fv.shape.String())
+		return peVal{}, fmt.Errorf("%s: arm return type mismatch %s vs %s", ifName, tv.shape.String(), fv.shape.String())
 	}
 	tOrigProm, fOrigProm := tv.intPromoted, fv.intPromoted
 	tv, err = pe.coerceForSelect(tb, tv, uShape, !fOrigProm)
@@ -3168,14 +3291,14 @@ func (pe *partialEvaluator) evalBranch(b *peBuilder, cond, tQ, fQ peVal) (peVal,
 	if err != nil {
 		return peVal{}, err
 	}
-	brExpr := astKw(condExpr, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+	brExpr := pe.prim(ast.OpIf, condExpr,
 		astBlock(nil, tb.finish(te)),
 		astBlock(nil, fb.finish(fe)),
-	})
+	)
 	return peDynamicFromExpr(b, brExpr, uShape), nil
 }
 
-func pePopulateDynamicFixedArrayElems(pv peVal) peVal {
+func (pe *partialEvaluator) populateDynamicFixedArrayElems(pv peVal) peVal {
 	const maxUnrollFixedArr = 1024
 	switch pv.shape.Kind {
 	case KindArray:
@@ -3184,15 +3307,15 @@ func pePopulateDynamicFixedArrayElems(pv peVal) peVal {
 			elSh := *pv.shape.Elem
 			elems := make([]peVal, n)
 			for k := 0; k < n; k++ {
-				el := peMakeDynamicParam(astKw(pv.expr, []string{"at:"}, []ast.Expr{astInt(k)}), elSh)
-				elems[k] = pePopulateDynamicFixedArrayElems(el)
+				el := peMakeDynamicParam(pe.prim(ast.OpAt, pv.expr, astInt(k)), elSh)
+				elems[k] = pe.populateDynamicFixedArrayElems(el)
 			}
 			pv.knownElems = elems
 		}
 	case KindPair:
 		if pv.left != nil && pv.right != nil {
-			l := pePopulateDynamicFixedArrayElems(*pv.left)
-			r := pePopulateDynamicFixedArrayElems(*pv.right)
+			l := pe.populateDynamicFixedArrayElems(*pv.left)
+			r := pe.populateDynamicFixedArrayElems(*pv.right)
 			pv.left = &l
 			pv.right = &r
 		}
@@ -3200,7 +3323,7 @@ func pePopulateDynamicFixedArrayElems(pv peVal) peVal {
 		if len(pv.fields) > 0 {
 			flds := make([]peVal, len(pv.fields))
 			for i, f := range pv.fields {
-				flds[i] = pePopulateDynamicFixedArrayElems(f)
+				flds[i] = pe.populateDynamicFixedArrayElems(f)
 			}
 			pv.fields = flds
 		}
@@ -3216,9 +3339,9 @@ func (pe *partialEvaluator) pullElemAt(b *peBuilder, arr peVal, idx int) (peVal,
 		pv := arr.pull
 		switch pv.kind {
 		case pePullMap:
-			return pe.execQuot(b, pv.q, []peVal{pv.elems[idx]}, "collect:")
+			return pe.execQuot(b, pv.q, []peVal{pv.elems[idx]}, ast.OpMap.Format(pe.dialect()))
 		case pePullZip:
-			return pe.execQuot(b, pv.q, []peVal{pv.elems[idx], pv.elemsB[idx]}, "with:collect:")
+			return pe.execQuot(b, pv.q, []peVal{pv.elems[idx], pv.elemsB[idx]}, ast.OpWithMap.Format(pe.dialect()))
 		}
 	}
 	if idx < len(arr.knownElems) {
@@ -3229,7 +3352,7 @@ func (pe *partialEvaluator) pullElemAt(b *peBuilder, arr peVal, idx int) (peVal,
 		if err != nil {
 			return peVal{}, err
 		}
-		return pePopulateDynamicFixedArrayElems(peMakeDynamicParam(astKw(ae, []string{"at:"}, []ast.Expr{astInt(idx)}), *arr.shape.Elem)), nil
+		return pe.populateDynamicFixedArrayElems(peMakeDynamicParam(pe.prim(ast.OpAt, ae, astInt(idx)), *arr.shape.Elem)), nil
 	}
 	return arr.knownElems[idx], nil
 }
@@ -3321,7 +3444,8 @@ func (pe *partialEvaluator) estimateBodyOpsAndInnerTrip(body ast.Body, depth int
 				}
 			} else if e.SendKind == ast.SendValue && e.Receiver != nil {
 				s += walkExpr(*e.Receiver)
-				if e.Selector == "inject:into:" && len(e.Args) == 2 && e.Args[1].Kind == ast.ExprBlock && e.Args[1].BlockBody != nil {
+				eOp := e.EffectiveOp()
+				if eOp == ast.OpFoldLeft && len(e.Args) == 2 && e.Args[1].Kind == ast.ExprBlock && e.Args[1].BlockBody != nil {
 					subOps, subTrip := pe.estimateBodyOpsAndInnerTrip(*e.Args[1].BlockBody, depth+1)
 					if litN, ok := pe.staticIotaOrConstLen(*e.Receiver); ok {
 						candTrip := litN * subTrip
@@ -3335,7 +3459,7 @@ func (pe *partialEvaluator) estimateBodyOpsAndInnerTrip(body ast.Body, depth int
 					}
 					_ = subOps
 				}
-				if !ast.IsPrimitive(e.Selector) {
+				if eOp == ast.OpNone && e.Selector != "" {
 					for _, md := range pe.corpus.Methods {
 						if md.IsInstance && md.Selector == e.Selector {
 							mOps, mTrip := pe.estimateMethodOpsAndTrip(md, depth)
@@ -3360,9 +3484,18 @@ func (pe *partialEvaluator) estimateBodyOpsAndInnerTrip(body ast.Body, depth int
 }
 
 func (pe *partialEvaluator) staticIotaOrConstLen(e ast.Expr) (int, bool) {
-	if e.Kind == ast.ExprSend && e.Selector == "iota" && len(e.Args) == 0 && e.Receiver != nil && e.Receiver.Kind == ast.ExprInt {
-		if e.Receiver.IntVal > 0 && e.Receiver.IntVal <= maxKnownArrayMaterialize {
-			return int(e.Receiver.IntVal), true
+	if e.Kind == ast.ExprSend {
+		switch e.EffectiveOp() {
+		case ast.OpIota:
+			if len(e.Args) == 0 && e.Receiver != nil && e.Receiver.Kind == ast.ExprInt {
+				if e.Receiver.IntVal > 0 && e.Receiver.IntVal <= maxKnownArrayMaterialize {
+					return int(e.Receiver.IntVal), true
+				}
+			}
+		case ast.OpArrLit:
+			if len(e.Args) > 0 && len(e.Args) <= maxKnownArrayMaterialize {
+				return len(e.Args), true
+			}
 		}
 	}
 	if e.Kind == ast.ExprIdent && e.IsConst {
@@ -3373,19 +3506,21 @@ func (pe *partialEvaluator) staticIotaOrConstLen(e ast.Expr) (int, bool) {
 	return 0, false
 }
 
-func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel string, args []peVal) (peVal, bool, error) {
+func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, op ast.PrimOp, args []peVal) (peVal, bool, error) {
+	dialect := pe.dialect()
+	opName := op.Format(dialect)
 	if pe.opts.ForbidRuntimeBufferLoops {
-		if recv.shape.ArrayLen == 0 && recv.shape.DimSym != "" && sel != "length" && sel != "at:" {
-			return peVal{}, true, fmt.Errorf("cannot apply per-thread %q to runtime-sized .lay Buffer %s inside a .lam ply; only read-only 'at:' and 'length' are allowed",
-				sel, recv.shape.String())
+		if recv.shape.ArrayLen == 0 && recv.shape.DimSym != "" && op != ast.OpSize && op != ast.OpAt {
+			return peVal{}, true, fmt.Errorf("cannot apply per-thread %q to runtime-sized .lay Buffer %s inside a .lam ply; only read-only %q and %q are allowed",
+				opName, recv.shape.String(), ast.OpAt.Format(dialect), ast.OpSize.Format(dialect))
 		}
-		if sel == "with:collect:" && len(args) >= 1 && args[0].shape.Kind == KindArray && args[0].shape.ArrayLen == 0 && args[0].shape.DimSym != "" {
+		if (op == ast.OpWithMap || op == ast.OpZip) && len(args) >= 1 && args[0].shape.Kind == KindArray && args[0].shape.ArrayLen == 0 && args[0].shape.DimSym != "" {
 			return peVal{}, true, fmt.Errorf("cannot apply per-thread %q to runtime-sized .lay Buffer %s inside a .lam ply",
-				sel, args[0].shape.String())
+				opName, args[0].shape.String())
 		}
 	}
-	switch sel {
-	case "length":
+	switch op {
+	case ast.OpSize:
 		makeLenFault := func(fm FaultMask, fmsg string, origRecv peVal, faultIdx int) peVal {
 			arrLen := origRecv.shape.ArrayLen
 			if arrLen <= 0 {
@@ -3401,7 +3536,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 							if leaf, ok := firstFaultScalarLeaf(elVal); ok {
 								if le, lErr := pe.valToExpr(fb, leaf, true); lErr == nil {
 									lv := fb.bind("flen", le)
-									return astKw(astBin(lv, "=", lv), []string{"select:", "else:"}, []ast.Expr{astInt(arrLen), astInt(arrLen)}), nil
+									return pe.prim(ast.OpSelect, pe.prim(ast.OpEq, lv, lv), astInt(arrLen), astInt(arrLen)), nil
 								}
 							}
 						}
@@ -3409,19 +3544,19 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					if leaf, ok := firstFaultScalarLeaf(origRecv); ok {
 						if le, lErr := pe.valToExpr(fb, leaf, true); lErr == nil {
 							lv := fb.bind("flen", le)
-							return astKw(astBin(lv, "=", lv), []string{"select:", "else:"}, []ast.Expr{astInt(arrLen), astInt(arrLen)}), nil
+							return pe.prim(ast.OpSelect, pe.prim(ast.OpEq, lv, lv), astInt(arrLen), astInt(arrLen)), nil
 						}
 					}
 					if origRecv.fault != FaultNone && origRecv.shape.Elem != nil {
 						if re, rErr := pe.valToExpr(fb, origRecv, true); rErr == nil {
-							if peExpr, ok := peProjectFirstScalarExpr(fb, astKw(re, []string{"at:"}, []ast.Expr{astInt(0)}), *origRecv.shape.Elem); ok {
+							if peExpr, ok := peProjectFirstScalarExpr(fb, pe.prim(ast.OpAt, re, astInt(0)), *origRecv.shape.Elem); ok {
 								lv := fb.bind("flen", peExpr)
-								return astKw(astBin(lv, "=", lv), []string{"select:", "else:"}, []ast.Expr{astInt(arrLen), astInt(arrLen)}), nil
+								return pe.prim(ast.OpSelect, pe.prim(ast.OpEq, lv, lv), astInt(arrLen), astInt(arrLen)), nil
 							}
 						}
 					}
 				}
-				return peLazyFaultTrapExpr(ScalarShape(KindInt), fm), nil
+				return peLazyFaultTrapExpr(dialect, ScalarShape(KindInt), fm), nil
 			})
 		}
 		if recv.pull != nil {
@@ -3461,12 +3596,12 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		if err != nil {
 			return peVal{}, true, err
 		}
-		return peVal{shape: ScalarShape(KindInt), hasExpr: true, expr: astUnary(re, "length")}, true, nil
+		return peVal{shape: ScalarShape(KindInt), hasExpr: true, expr: pe.prim(ast.OpSize, re)}, true, nil
 
-	case "at:":
+	case ast.OpAt:
 		idx := args[0]
 		if idx.shape.Kind != KindInt {
-			return peVal{}, true, fmt.Errorf("at: expected i32 index, got %s", idx.shape.String())
+			return peVal{}, true, fmt.Errorf("%s expected i32 index, got %s", opName, idx.shape.String())
 		}
 		elSh := *recv.shape.Elem
 		if idx.fault != FaultNone {
@@ -3480,7 +3615,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				if err != nil {
 					return ast.Expr{}, err
 				}
-				return astKw(re, []string{"at:"}, []ast.Expr{ie}), nil
+				return pe.prim(ast.OpAt, re, ie), nil
 			})
 			return fv, true, nil
 		}
@@ -3489,12 +3624,12 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			if k < 0 || k >= ctLen {
 				origRecv := recv
 				badIdx := k
-				fv := peAttachLazyExprToFaultVal(peFaultWithShape(elSh, FaultOOB, fmt.Sprintf("at: index %d out of bounds [0, %d)", k, ctLen)), func(fb *peBuilder) (ast.Expr, error) {
+				fv := peAttachLazyExprToFaultVal(peFaultWithShape(elSh, FaultOOB, fmt.Sprintf("%s index %d out of bounds [0, %d)", opName, k, ctLen)), func(fb *peBuilder) (ast.Expr, error) {
 					re, err := pe.valToExpr(fb, origRecv, true)
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astKw(re, []string{"at:"}, []ast.Expr{astInt(badIdx)}), nil
+					return pe.prim(ast.OpAt, re, astInt(badIdx)), nil
 				})
 				return fv, true, nil
 			}
@@ -3519,7 +3654,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				if err != nil {
 					return ast.Expr{}, err
 				}
-				return astKw(re, []string{"at:"}, []ast.Expr{ie}), nil
+				return pe.prim(ast.OpAt, re, ie), nil
 			})
 			return fv, true, nil
 		}
@@ -3531,12 +3666,12 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		if err != nil {
 			return peVal{}, true, err
 		}
-		return peDynamicFromExpr(b, astKw(re, []string{"at:"}, []ast.Expr{ie}), elSh), true, nil
+		return peDynamicFromExpr(b, pe.prim(ast.OpAt, re, ie), elSh), true, nil
 
-	case "rotate:":
+	case ast.OpRotate:
 		k := args[0]
 		if k.shape.Kind != KindInt {
-			return peVal{}, true, fmt.Errorf("rotate: expected i32 offset, got %s", k.shape.String())
+			return peVal{}, true, fmt.Errorf("%s expected i32 offset, got %s", opName, k.shape.String())
 		}
 		if recv.pull != nil {
 			mv, err := pe.materializePullIfNeeded(b, recv)
@@ -3570,7 +3705,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astKw(re, []string{"rotate:"}, []ast.Expr{ke}), nil
+					return pe.prim(ast.OpRotate, re, ke), nil
 				}),
 			}, true, nil
 		}
@@ -3589,7 +3724,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				if err != nil {
 					return ast.Expr{}, err
 				}
-				return astKw(re, []string{"rotate:"}, []ast.Expr{ke}), nil
+				return pe.prim(ast.OpRotate, re, ke), nil
 			})
 			return fv, true, nil
 		}
@@ -3601,9 +3736,9 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		if err != nil {
 			return peVal{}, true, err
 		}
-		return peVal{shape: recv.shape, hasExpr: true, expr: astKw(re, []string{"rotate:"}, []ast.Expr{ke})}, true, nil
+		return peVal{shape: recv.shape, hasExpr: true, expr: pe.prim(ast.OpRotate, re, ke)}, true, nil
 
-	case "sliceFrom:dropLast:":
+	case ast.OpSlice:
 		s, d := args[0], args[1]
 		if s.shape.Kind != KindInt || d.shape.Kind != KindInt || !s.isKnown || !d.isKnown {
 			if s.fault != FaultNone {
@@ -3612,7 +3747,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			if d.fault != FaultNone {
 				return peVal{}, true, &CompileTimeFaultError{Fault: d.fault, Msg: d.faultMsg}
 			}
-			return peVal{}, true, fmt.Errorf("sliceFrom:dropLast: bounds must be compile-time integer constants")
+			return peVal{}, true, fmt.Errorf("%s: bounds must be compile-time integer constants", opName)
 		}
 		if s.fault != FaultNone {
 			return peVal{}, true, &CompileTimeFaultError{Fault: s.fault, Msg: s.faultMsg}
@@ -3622,11 +3757,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		}
 		start, dropEnd := int(s.i32), int(d.i32)
 		if start < 0 || dropEnd < 0 {
-			return peVal{}, true, fmt.Errorf("sliceFrom:dropLast: negative bound start=%d drop=%d", start, dropEnd)
+			return peVal{}, true, fmt.Errorf("%s: negative bound start=%d drop=%d", opName, start, dropEnd)
 		}
 		if recv.shape.ArrayLen > 0 && start+dropEnd >= recv.shape.ArrayLen {
-			return peVal{}, true, fmt.Errorf("sliceFrom:dropLast: invalid bounds start=%d drop=%d for length %d",
-				start, dropEnd, recv.shape.ArrayLen)
+			return peVal{}, true, fmt.Errorf("%s: invalid bounds start=%d drop=%d for length %d",
+				opName, start, dropEnd, recv.shape.ArrayLen)
 		}
 		if recv.pull != nil {
 			mv, err := pe.materializePullIfNeeded(b, recv)
@@ -3654,7 +3789,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astKw(re, []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(start), astInt(dropEnd)}), nil
+					return pe.prim(ast.OpSlice, re, astInt(start), astInt(dropEnd)), nil
 				}),
 			}, true, nil
 		}
@@ -3665,7 +3800,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				if err != nil {
 					return ast.Expr{}, err
 				}
-				return astKw(re, []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(start), astInt(dropEnd)}), nil
+				return pe.prim(ast.OpSlice, re, astInt(start), astInt(dropEnd)), nil
 			})
 			return fv, true, nil
 		}
@@ -3676,10 +3811,10 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		return peVal{
 			shape:   newSh,
 			hasExpr: true,
-			expr:    astKw(re, []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(start), astInt(dropEnd)}),
+			expr:    pe.prim(ast.OpSlice, re, astInt(start), astInt(dropEnd)),
 		}, true, nil
 
-	case "shift3d:by:":
+	case ast.OpShift3D:
 		dims, delta := args[0], args[1]
 		unpackI3 := func(v peVal, label string) (int, int, int, bool, FaultMask, string, error) {
 			v = ensurePairChildren(b, v)
@@ -3707,7 +3842,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				return 0, 0, 0, false, FaultNone, "", nil
 			}
-			return 0, 0, 0, false, FaultNone, "", fmt.Errorf("shift3d:by: %s must be { i32. i32. i32 }, got %s", label, v.shape.String())
+			return 0, 0, 0, false, FaultNone, "", fmt.Errorf("%s: %s must be { i32. i32. i32 }, got %s", opName, label, v.shape.String())
 		}
 		nx, ny, nz, dimsKnown, fmDims, msgDims, err := unpackI3(dims, "dims")
 		if err != nil {
@@ -3722,7 +3857,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			if nx <= 0 || ny <= 0 || nz <= 0 || nx > arrLen || ny > arrLen/nx || nx*ny*nz != arrLen {
 				fmDims |= FaultOOB
 				if msgDims == "" {
-					msgDims = fmt.Sprintf("shift3d:by: dims (%d, %d, %d) != array length %d", nx, ny, nz, arrLen)
+					msgDims = fmt.Sprintf("%s: dims (%d, %d, %d) != array length %d", opName, nx, ny, nz, arrLen)
 				}
 			}
 		}
@@ -3771,7 +3906,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					if err != nil {
 						return ast.Expr{}, err
 					}
-					return astKw(re, []string{"shift3d:", "by:"}, []ast.Expr{de, dle}), nil
+					return pe.prim(ast.OpShift3D, re, de, dle), nil
 				}),
 			}, true, nil
 		}
@@ -3797,7 +3932,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				if err != nil {
 					return ast.Expr{}, err
 				}
-				return astKw(re, []string{"shift3d:", "by:"}, []ast.Expr{de, dle}), nil
+				return pe.prim(ast.OpShift3D, re, de, dle), nil
 			})
 			return fv, true, nil
 		}
@@ -3813,12 +3948,106 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		if err != nil {
 			return peVal{}, true, err
 		}
-		return peVal{shape: recv.shape, hasExpr: true, expr: astKw(re, []string{"shift3d:", "by:"}, []ast.Expr{de, dle})}, true, nil
+		return peVal{shape: recv.shape, hasExpr: true, expr: pe.prim(ast.OpShift3D, re, de, dle)}, true, nil
 
-	case "collect:":
+	case ast.OpZip:
+		other := args[0]
+		if other.shape.Kind != KindArray {
+			return peVal{}, true, fmt.Errorf("%s: expected array argument, got %s", opName, other.shape.String())
+		}
+		if recv.shape.ArrayLen != other.shape.ArrayLen || recv.shape.DimSym != other.shape.DimSym {
+			return peVal{}, true, fmt.Errorf("%s: length mismatch %s vs %s", opName, recv.shape.String(), other.shape.String())
+		}
+		if recv.pull != nil {
+			mv, err := pe.materializePullIfNeeded(b, recv)
+			if err != nil {
+				return peVal{}, true, err
+			}
+			recv = mv
+		}
+		if other.pull != nil {
+			mv, err := pe.materializePullIfNeeded(b, other)
+			if err != nil {
+				return peVal{}, true, err
+			}
+			other = mv
+		}
+		pairElSh := TupleShape([]Shape{*recv.shape.Elem, *other.shape.Elem})
+		var outSh Shape
+		if recv.shape.ArrayLen > 0 {
+			outSh = ArrayShape(recv.shape.ArrayLen, pairElSh)
+		} else {
+			outSh = SymbolicArrayShape(recv.shape.DimSym, pairElSh)
+		}
+		if len(recv.knownElems) > 0 && len(other.knownElems) == len(recv.knownElems) {
+			n := len(recv.knownElems)
+			elems := make([]peVal, n)
+			for i := 0; i < n; i++ {
+				elems[i] = peMakeTuple([]peVal{recv.knownElems[i], other.knownElems[i]})
+			}
+			origA, origB := recv, other
+			fmA, _ := firstFaultInVal(origA)
+			fmB, _ := firstFaultInVal(origB)
+			return peVal{
+				shape:          outSh,
+				knownElems:     elems,
+				sharedConstSym: new(string),
+				lazyExpr: makeLazyArrayExpr(b, (fmA|fmB) != FaultNone, func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
+					reA, err := pe.valToExpr(tb, origA, allowLazyFault)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					reB, err := pe.valToExpr(tb, origB, allowLazyFault)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					return pe.prim(ast.OpZip, reA, reB), nil
+				}),
+			}, true, nil
+		}
+		if fmA, msgA := firstFaultInVal(recv); fmA != FaultNone {
+			fmB, _ := firstFaultInVal(other)
+			origA, origB := recv, other
+			return peAttachLazyExprToFaultVal(peFaultWithShape(outSh, fmA|fmB, msgA), func(fb *peBuilder) (ast.Expr, error) {
+				reA, err := pe.valToExpr(fb, origA, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				reB, err := pe.valToExpr(fb, origB, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return pe.prim(ast.OpZip, reA, reB), nil
+			}), true, nil
+		}
+		if fmB, msgB := firstFaultInVal(other); fmB != FaultNone {
+			origA, origB := recv, other
+			return peAttachLazyExprToFaultVal(peFaultWithShape(outSh, fmB, msgB), func(fb *peBuilder) (ast.Expr, error) {
+				reA, err := pe.valToExpr(fb, origA, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				reB, err := pe.valToExpr(fb, origB, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return pe.prim(ast.OpZip, reA, reB), nil
+			}), true, nil
+		}
+		reA, err := pe.valToExpr(b, recv, false)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		reB, err := pe.valToExpr(b, other, false)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		return peVal{shape: outSh, hasExpr: true, expr: pe.prim(ast.OpZip, reA, reB)}, true, nil
+
+	case ast.OpMap:
 		q := args[0]
 		if !q.isQuot || len(q.quotParams) != 1 {
-			return peVal{}, true, fmt.Errorf("collect: expects a 1-parameter block")
+			return peVal{}, true, fmt.Errorf("%s: expects a 1-parameter block", opName)
 		}
 		var emitResidualCollect func(tb *peBuilder, rVal peVal, allowLazyFault bool) (peVal, error)
 		emitResidualCollect = func(tb *peBuilder, rVal peVal, allowLazyFault bool) (peVal, error) {
@@ -3827,7 +4056,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			pVal := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pName}, *rVal.shape.Elem)
 			savedTrip := pe.tripProduct
 			pe.tripProduct = 1
-			bodyOut, err := pe.execQuot(subB, q, []peVal{pVal}, "collect:")
+			bodyOut, err := pe.execQuot(subB, q, []peVal{pVal}, opName)
 			pe.tripProduct = savedTrip
 			if err != nil {
 				subB.discarded = true
@@ -3835,7 +4064,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 			if bodyOut.isQuot {
 				subB.discarded = true
-				return peVal{}, fmt.Errorf("collect: block cannot return a block closure")
+				return peVal{}, fmt.Errorf("%s: block cannot return a block closure", opName)
 			}
 			outEl := peMapOutElemShape(bodyOut)
 			var outSh Shape
@@ -3883,23 +4112,23 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			return peVal{
 				shape:   outSh,
 				hasExpr: true,
-				expr:    astKw(re, []string{"collect:"}, []ast.Expr{astBlock([]string{pName}, subB.finish(outExpr))}),
+				expr:    pe.prim(ast.OpMap, re, astBlock([]string{pName}, subB.finish(outExpr))),
 			}, nil
 		}
 
-		// 1. Pure compile-time constant table evaluation (`Gauss9 := 9 iota collect: ...`, 64-entry LUTs):
+		// 1. Pure compile-time constant table evaluation (e.g. 9-point quadrature, 64-entry LUTs):
 		if len(recv.knownElems) > 0 && isDeeplyKnown(recv) && isQuotAllCapturesKnown(q) {
 			folded, okFold, err := pe.runPureKnownAttempt(func(foldB *peBuilder) (peVal, error) {
 				n := len(recv.knownElems)
 				outElems := make([]peVal, n)
 				var uElem Shape
 				for i := 0; i < n; i++ {
-					ev, err := pe.execQuot(foldB, q, []peVal{recv.knownElems[i]}, "collect:")
+					ev, err := pe.execQuot(foldB, q, []peVal{recv.knownElems[i]}, opName)
 					if err != nil {
 						return peVal{}, err
 					}
 					if ev.isQuot {
-						return peVal{}, fmt.Errorf("collect: block cannot return a block closure")
+						return peVal{}, fmt.Errorf("%s: block cannot return a block closure", opName)
 					}
 					if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(ev) {
 						return peVal{}, errPEFoldNotPure
@@ -3938,7 +4167,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 						return ast.Expr{}, err
 					}
 					if !rv.hasExpr {
-						return ast.Expr{}, fmt.Errorf("collect: missing residual expression")
+						return ast.Expr{}, fmt.Errorf("%s: missing residual expression", opName)
 					}
 					return rv.expr, nil
 				})
@@ -3960,12 +4189,12 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					if err != nil {
 						return peVal{}, true, err
 					}
-					ev, err := pe.execQuot(b, q, []peVal{peBindDynamicLeaves(b, el)}, "collect:")
+					ev, err := pe.execQuot(b, q, []peVal{peBindDynamicLeaves(b, el)}, opName)
 					if err != nil {
 						return peVal{}, true, err
 					}
 					if ev.isQuot {
-						return peVal{}, true, fmt.Errorf("collect: block cannot return a block closure")
+						return peVal{}, true, fmt.Errorf("%s: block cannot return a block closure", opName)
 					}
 					if i == 0 {
 						uElem = ev.shape
@@ -3991,7 +4220,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 		}
 
-		// 2. Single-use pull view over a small `Known` array (`(9 iota collect: blk) inject: ...`):
+		// 2. Single-use pull view over a small `Known` array:
 		if !pe.disableKnownFold && len(recv.knownElems) > 0 && len(recv.knownElems) <= MaxUnrollTripProduct {
 			// Probe element shape on a symbolic element parameter:
 			probeB := newPEBuilder(&pe.nextVarID, pe.usedNames)
@@ -3999,14 +4228,14 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			savedSteps, savedTrip, savedDis := pe.steps, pe.tripProduct, pe.disableKnownFold
 			pe.tripProduct = 1
 			pe.disableKnownFold = true
-			probeOut, err := pe.execQuot(probeB, q, []peVal{pSym}, "collect:")
+			probeOut, err := pe.execQuot(probeB, q, []peVal{pSym}, opName)
 			probeB.discarded = true
 			pe.steps, pe.tripProduct, pe.disableKnownFold = savedSteps, savedTrip, savedDis
 			if err != nil {
 				return peVal{}, true, err
 			}
 			if probeOut.isQuot {
-				return peVal{}, true, fmt.Errorf("collect: block cannot return a block closure")
+				return peVal{}, true, fmt.Errorf("%s: block cannot return a block closure", opName)
 			}
 			outEl := peMapOutElemShape(probeOut)
 			srcCopy := recv
@@ -4016,23 +4245,23 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}, true, nil
 		}
 
-		// 3. Dynamic runtime `collect:`: partially evaluate block body once with a fresh dynamic parameter.
+		// 3. Dynamic runtime map: partially evaluate block body once with a fresh dynamic parameter.
 		rv, err := emitResidualCollect(b, recv, false)
 		if err != nil {
 			return peVal{}, true, err
 		}
 		return rv, true, nil
 
-	case "with:collect:":
+	case ast.OpWithMap:
 		other, q := args[0], args[1]
 		if other.shape.Kind != KindArray {
-			return peVal{}, true, fmt.Errorf("with:collect: expected array first argument, got %s", other.shape.String())
+			return peVal{}, true, fmt.Errorf("%s: expected array first argument, got %s", opName, other.shape.String())
 		}
 		if recv.shape.ArrayLen != other.shape.ArrayLen || recv.shape.DimSym != other.shape.DimSym {
-			return peVal{}, true, fmt.Errorf("with:collect: length mismatch %s vs %s", recv.shape.String(), other.shape.String())
+			return peVal{}, true, fmt.Errorf("%s: length mismatch %s vs %s", opName, recv.shape.String(), other.shape.String())
 		}
 		if !q.isQuot || len(q.quotParams) != 2 {
-			return peVal{}, true, fmt.Errorf("with:collect: expects a 2-parameter block")
+			return peVal{}, true, fmt.Errorf("%s: expects a 2-parameter block", opName)
 		}
 		var emitResidualZip func(tb *peBuilder, rA, rB peVal, allowLazyFault bool) (peVal, error)
 		emitResidualZip = func(tb *peBuilder, rA, rB peVal, allowLazyFault bool) (peVal, error) {
@@ -4052,7 +4281,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			vb := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pb}, *rB.shape.Elem)
 			savedTrip := pe.tripProduct
 			pe.tripProduct = 1
-			bodyOut, err := pe.execQuot(subB, q, []peVal{va, vb}, "with:collect:")
+			bodyOut, err := pe.execQuot(subB, q, []peVal{va, vb}, opName)
 			pe.tripProduct = savedTrip
 			if err != nil {
 				subB.discarded = true
@@ -4060,7 +4289,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 			if bodyOut.isQuot {
 				subB.discarded = true
-				return peVal{}, fmt.Errorf("with:collect: block cannot return a block closure")
+				return peVal{}, fmt.Errorf("%s: block cannot return a block closure", opName)
 			}
 			outEl := peMapOutElemShape(bodyOut)
 			var outSh Shape
@@ -4119,10 +4348,10 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			return peVal{
 				shape:   outSh,
 				hasExpr: true,
-				expr: astKw(reA, []string{"with:", "collect:"}, []ast.Expr{
+				expr: pe.prim(ast.OpWithMap, reA,
 					reB,
 					astBlock([]string{pa, pb}, subB.finish(outExpr)),
-				}),
+				),
 			}, nil
 		}
 
@@ -4133,12 +4362,12 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				outElems := make([]peVal, n)
 				var uElem Shape
 				for i := 0; i < n; i++ {
-					ev, err := pe.execQuot(foldB, q, []peVal{recv.knownElems[i], other.knownElems[i]}, "with:collect:")
+					ev, err := pe.execQuot(foldB, q, []peVal{recv.knownElems[i], other.knownElems[i]}, opName)
 					if err != nil {
 						return peVal{}, err
 					}
 					if ev.isQuot {
-						return peVal{}, fmt.Errorf("with:collect: block cannot return a block closure")
+						return peVal{}, fmt.Errorf("%s: block cannot return a block closure", opName)
 					}
 					if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(ev) {
 						return peVal{}, errPEFoldNotPure
@@ -4177,7 +4406,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 						return ast.Expr{}, err
 					}
 					if !rv.hasExpr {
-						return ast.Expr{}, fmt.Errorf("with:collect: missing residual expression")
+						return ast.Expr{}, fmt.Errorf("%s: missing residual expression", opName)
 					}
 					return rv.expr, nil
 				})
@@ -4202,12 +4431,12 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					if err != nil {
 						return peVal{}, true, err
 					}
-					ev, err := pe.execQuot(b, q, []peVal{peBindDynamicLeaves(b, ea), peBindDynamicLeaves(b, eb)}, "with:collect:")
+					ev, err := pe.execQuot(b, q, []peVal{peBindDynamicLeaves(b, ea), peBindDynamicLeaves(b, eb)}, opName)
 					if err != nil {
 						return peVal{}, true, err
 					}
 					if ev.isQuot {
-						return peVal{}, true, fmt.Errorf("with:collect: block cannot return a block closure")
+						return peVal{}, true, fmt.Errorf("%s: block cannot return a block closure", opName)
 					}
 					if i == 0 {
 						uElem = ev.shape
@@ -4239,13 +4468,13 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 		}
 		return rv, true, nil
 
-	case "inject:into:":
+	case ast.OpFoldLeft:
 		initVal, q := args[0], args[1]
 		if initVal.isQuot {
-			return peVal{}, true, fmt.Errorf("inject:into: accumulator cannot be a block")
+			return peVal{}, true, fmt.Errorf("%s: accumulator cannot be a block", opName)
 		}
 		if !q.isQuot || len(q.quotParams) != 2 {
-			return peVal{}, true, fmt.Errorf("inject:into: expects a 2-parameter block")
+			return peVal{}, true, fmt.Errorf("%s: expects a 2-parameter block", opName)
 		}
 
 		var emitResidualInject func(tb *peBuilder, rVal, iVal peVal, allowLazyFault bool) (peVal, ast.Expr, error)
@@ -4259,7 +4488,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				savedSteps, savedTrip, savedDis := pe.steps, pe.tripProduct, pe.disableKnownFold
 				pe.tripProduct = 1
 				pe.disableKnownFold = true
-				probeNext, err := pe.execQuot(probeB, q, []peVal{pAcc, pEl}, "inject:into:")
+				probeNext, err := pe.execQuot(probeB, q, []peVal{pAcc, pEl}, opName)
 				probeB.discarded = true
 				pe.steps, pe.tripProduct, pe.disableKnownFold = savedSteps, savedTrip, savedDis
 				if err != nil {
@@ -4267,8 +4496,8 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				u, ok := UnifyShapes(accShape, probeNext.shape)
 				if !ok {
-					return peVal{}, ast.Expr{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-						accShape.String(), probeNext.shape.String())
+					return peVal{}, ast.Expr{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+						opName, accShape.String(), probeNext.shape.String())
 				}
 				accShape = u
 			}
@@ -4284,7 +4513,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			vEl := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pElName}, *rVal.shape.Elem)
 			savedTrip := pe.tripProduct
 			pe.tripProduct = 1
-			stepOut, err := pe.execQuot(subB, q, []peVal{vAcc, vEl}, "inject:into:")
+			stepOut, err := pe.execQuot(subB, q, []peVal{vAcc, vEl}, opName)
 			pe.tripProduct = savedTrip
 			if err != nil {
 				subB.discarded = true
@@ -4293,8 +4522,8 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			u, ok := UnifyShapes(accShape, stepOut.shape)
 			if !ok || !u.Equal(accShape) {
 				subB.discarded = true
-				return peVal{}, ast.Expr{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-					accShape.String(), stepOut.shape.String())
+				return peVal{}, ast.Expr{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+					opName, accShape.String(), stepOut.shape.String())
 			}
 			if !allowLazyFault {
 				if rVal.pull != nil {
@@ -4353,10 +4582,10 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				subB.discarded = true
 				return peVal{}, ast.Expr{}, err
 			}
-			foldExpr := astKw(re, []string{"inject:", "into:"}, []ast.Expr{
+			foldExpr := pe.prim(ast.OpFoldLeft, re,
 				ie,
 				astBlock([]string{pAccName, pElName}, subB.finish(se)),
-			})
+			)
 			return peDynamicFromExpr(tb, foldExpr, accShape), foldExpr, nil
 		}
 
@@ -4366,14 +4595,14 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				acc := initVal
 				accShape := initVal.shape
 				for i, el := range recv.knownElems {
-					next, err := pe.execQuot(foldB, q, []peVal{acc, el}, "inject:into:")
+					next, err := pe.execQuot(foldB, q, []peVal{acc, el}, opName)
 					if err != nil {
 						return peVal{}, err
 					}
 					u, ok := UnifyShapes(accShape, next.shape)
 					if !ok || (i > 0 && !peShapesCompatibleAccStep(accShape, u)) {
-						return peVal{}, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-							accShape.String(), next.shape.String())
+						return peVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+							opName, accShape.String(), next.shape.String())
 					}
 					if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(next) {
 						return peVal{}, errPEFoldNotPure
@@ -4400,7 +4629,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 							return ast.Expr{}, err
 						}
 						if !rv.hasExpr {
-							return ast.Expr{}, fmt.Errorf("inject:into: missing residual expression")
+							return ast.Expr{}, fmt.Errorf("%s: missing residual expression", opName)
 						}
 						return fe, nil
 					})
@@ -4409,7 +4638,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 		}
 
-		// 2. Budgeted literal-fold unrolling (`<= 32` cumulative trip product, `<= 512` expanded AST ops, §4.3 item 4):
+		// 2. Budgeted literal-fold unrolling (`<= 32` cumulative trip product, `<= 512` expanded AST ops):
 		if !pe.disableKnownFold {
 			ctLen, hasCT := recv.compileTimeLen()
 			if !hasCT && pe.opts.UnrollDynamicFixedArrays && recv.shape.Kind == KindArray && recv.shape.ArrayLen > 0 && recv.shape.ArrayLen <= 1024 {
@@ -4439,7 +4668,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 							return peVal{}, true, err
 						}
 						el = peBindDynamicLeaves(b, el)
-						next, err := pe.execQuot(b, q, []peVal{acc, el}, "inject:into:")
+						next, err := pe.execQuot(b, q, []peVal{acc, el}, opName)
 						if err != nil {
 							pe.tripProduct = savedTrip
 							return peVal{}, true, err
@@ -4447,8 +4676,8 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 						u, ok := UnifyShapes(accShape, next.shape)
 						if !ok || (i > 0 && !peShapesCompatibleAccStep(accShape, u)) {
 							pe.tripProduct = savedTrip
-							return peVal{}, true, fmt.Errorf("inject:into: step must preserve accumulator type %s, got %s",
-								accShape.String(), next.shape.String())
+							return peVal{}, true, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+								opName, accShape.String(), next.shape.String())
 						}
 						accShape = DefaultConcreteShape(u)
 						next, err = pe.coerceValToShape(b, next, accShape)
@@ -4464,17 +4693,17 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			}
 		}
 
-		// 3. Keep compact loop (`for` / `inject:into:`) when dynamic array or above unrolling budget:
+		// 3. Keep compact loop when dynamic array or above unrolling budget:
 		rv, _, err := emitResidualInject(b, recv, initVal, false)
 		return rv, true, err
 
-	case "scan:into:":
+	case ast.OpScan:
 		initVal, q := args[0], args[1]
 		if initVal.isQuot {
-			return peVal{}, true, fmt.Errorf("scan:into: accumulator cannot be a block")
+			return peVal{}, true, fmt.Errorf("%s: accumulator cannot be a block", opName)
 		}
 		if !q.isQuot || len(q.quotParams) != 2 {
-			return peVal{}, true, fmt.Errorf("scan:into: expects a 2-parameter block")
+			return peVal{}, true, fmt.Errorf("%s: expects a 2-parameter block", opName)
 		}
 		var emitResidualScan func(tb *peBuilder, rVal, iVal peVal, allowLazyFault bool) (peVal, error)
 		emitResidualScan = func(tb *peBuilder, rVal, iVal peVal, allowLazyFault bool) (peVal, error) {
@@ -4487,7 +4716,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				savedSteps, savedTrip, savedDis := pe.steps, pe.tripProduct, pe.disableKnownFold
 				pe.tripProduct = 1
 				pe.disableKnownFold = true
-				probeNext, err := pe.execQuot(probeB, q, []peVal{pAcc, pEl}, "scan:into:")
+				probeNext, err := pe.execQuot(probeB, q, []peVal{pAcc, pEl}, opName)
 				probeB.discarded = true
 				pe.steps, pe.tripProduct, pe.disableKnownFold = savedSteps, savedTrip, savedDis
 				if err != nil {
@@ -4495,8 +4724,8 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				}
 				u, ok := UnifyShapes(accShape, probeNext.shape)
 				if !ok {
-					return peVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-						accShape.String(), probeNext.shape.String())
+					return peVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+						opName, accShape.String(), probeNext.shape.String())
 				}
 				accShape = u
 			}
@@ -4518,7 +4747,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			vEl := peMakeDynamicParam(ast.Expr{Kind: ast.ExprIdent, Sym: pElName}, *rVal.shape.Elem)
 			savedTrip := pe.tripProduct
 			pe.tripProduct = 1
-			stepOut, err := pe.execQuot(subB, q, []peVal{vAcc, vEl}, "scan:into:")
+			stepOut, err := pe.execQuot(subB, q, []peVal{vAcc, vEl}, opName)
 			pe.tripProduct = savedTrip
 			if err != nil {
 				subB.discarded = true
@@ -4527,8 +4756,8 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			u, ok := UnifyShapes(accShape, stepOut.shape)
 			if !ok || !u.Equal(accShape) {
 				subB.discarded = true
-				return peVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-					accShape.String(), stepOut.shape.String())
+				return peVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+					opName, accShape.String(), stepOut.shape.String())
 			}
 			if !allowLazyFault {
 				if rVal.pull != nil {
@@ -4593,10 +4822,10 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			return peVal{
 				shape:   outSh,
 				hasExpr: true,
-				expr: astKw(re, []string{"scan:", "into:"}, []ast.Expr{
+				expr: pe.prim(ast.OpScan, re,
 					ie,
 					astBlock([]string{pAccName, pElName}, subB.finish(se)),
-				}),
+				),
 			}, nil
 		}
 
@@ -4606,14 +4835,14 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 				accShape := initVal.shape
 				outElems := make([]peVal, len(recv.knownElems))
 				for i, el := range recv.knownElems {
-					next, err := pe.execQuot(foldB, q, []peVal{acc, el}, "scan:into:")
+					next, err := pe.execQuot(foldB, q, []peVal{acc, el}, opName)
 					if err != nil {
 						return peVal{}, err
 					}
 					u, ok := UnifyShapes(accShape, next.shape)
 					if !ok || (i > 0 && !peShapesCompatibleAccStep(accShape, u)) {
-						return peVal{}, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-							accShape.String(), next.shape.String())
+						return peVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+							opName, accShape.String(), next.shape.String())
 					}
 					if len(foldB.assigns) > 0 || !isDeeplyKnownOrFault(next) {
 						return peVal{}, errPEFoldNotPure
@@ -4647,7 +4876,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 						return ast.Expr{}, err
 					}
 					if !rv.hasExpr {
-						return ast.Expr{}, fmt.Errorf("scan:into: missing residual expression")
+						return ast.Expr{}, fmt.Errorf("%s: missing residual expression", opName)
 					}
 					return rv.expr, nil
 				})
@@ -4669,14 +4898,14 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 					if err != nil {
 						return peVal{}, true, err
 					}
-					next, err := pe.execQuot(b, q, []peVal{acc, peBindDynamicLeaves(b, el)}, "scan:into:")
+					next, err := pe.execQuot(b, q, []peVal{acc, peBindDynamicLeaves(b, el)}, opName)
 					if err != nil {
 						return peVal{}, true, err
 					}
 					u, ok := UnifyShapes(accShape, next.shape)
 					if !ok || (i > 0 && !peShapesCompatibleAccStep(accShape, u)) {
-						return peVal{}, true, fmt.Errorf("scan:into: step must preserve accumulator type %s, got %s",
-							accShape.String(), next.shape.String())
+						return peVal{}, true, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+							opName, accShape.String(), next.shape.String())
 					}
 					accShape = DefaultConcreteShape(u)
 					next, err = pe.coerceValToShape(b, next, accShape)

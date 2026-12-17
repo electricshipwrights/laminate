@@ -229,10 +229,10 @@ func (e *layAssocEnv) clone() *layAssocEnv {
 	return cp
 }
 
-func assocScalarZeroExpr(k Kind) ast.Expr {
+func assocScalarZeroExpr(dialect ast.SyntaxDialect, k Kind) ast.Expr {
 	switch k {
 	case KindFloat64:
-		return astUnary(astFloat(0.0), "f64")
+		return astPrimD(dialect, ast.OpToF64, astFloat(0.0))
 	case KindFloat, KindFloatLit:
 		return astFloat(0.0)
 	case KindInt:
@@ -275,34 +275,32 @@ func makeAssocAccVal(s Shape, nextLeaf *int) layAssocVal {
 	}
 }
 
-func makeAssocElemVal(s Shape, expr ast.Expr) layAssocVal {
+func makeAssocElemVal(dialect ast.SyntaxDialect, s Shape, expr ast.Expr) layAssocVal {
 	switch s.Kind {
 	case KindPair:
-		// Unpack right-nested tuple via synthesized projections? We cannot project anonymous tuples with unary sends,
-		// so bind or project via inline destructure block `[ | a b | { a. b } := expr. a ]`!
-		lExpr := astUnary(astBlock(nil, ast.Body{
+		lExpr := astPrimD(dialect, ast.OpApplyQuot, astBlock(nil, ast.Body{
 			Temps:   []string{"assocl", "assocr"},
 			Assigns: []ast.AssignStmt{{TuplePat: []string{"assocl", "assocr"}, Value: expr}},
 			Result:  astIdent("assocl"),
-		}), "value")
-		rExpr := astUnary(astBlock(nil, ast.Body{
+		}))
+		rExpr := astPrimD(dialect, ast.OpApplyQuot, astBlock(nil, ast.Body{
 			Temps:   []string{"assocl", "assocr"},
 			Assigns: []ast.AssignStmt{{TuplePat: []string{"assocl", "assocr"}, Value: expr}},
 			Result:  astIdent("assocr"),
-		}), "value")
-		l := makeAssocElemVal(*s.Left, lExpr)
-		r := makeAssocElemVal(*s.Right, rExpr)
+		}))
+		l := makeAssocElemVal(dialect, *s.Left, lExpr)
+		r := makeAssocElemVal(dialect, *s.Right, rExpr)
 		return layAssocVal{shape: s, left: &l, right: &r}
 	case KindShape:
 		flds := make([]layAssocVal, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {
-			flds[i] = makeAssocElemVal(sl, astUnary(expr, s.SlotNames[i]))
+			flds[i] = makeAssocElemVal(dialect, sl, astSlotRead(expr, s.SlotNames[i]))
 		}
 		return layAssocVal{shape: s, fields: flds}
 	case KindArray:
 		els := make([]layAssocVal, s.ArrayLen)
 		for i := 0; i < s.ArrayLen; i++ {
-			els[i] = makeAssocElemVal(*s.Elem, astKw(expr, []string{"at:"}, []ast.Expr{astInt(i)}))
+			els[i] = makeAssocElemVal(dialect, *s.Elem, astPrimD(dialect, ast.OpAt, expr, astInt(i)))
 		}
 		return layAssocVal{shape: s, elems: els}
 	default:
@@ -351,32 +349,32 @@ func flattenAssocScalars(v layAssocVal, out *[]layAssocVal) {
 	}
 }
 
-func assocCondExpr(cond, tExpr, fExpr ast.Expr, lazy bool) ast.Expr {
+func assocCondExpr(dialect ast.SyntaxDialect, cond, tExpr, fExpr ast.Expr, lazy bool) ast.Expr {
 	if lazy {
-		return astKw(cond, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+		return astPrimD(dialect, ast.OpIf, cond,
 			astBlock(nil, ast.Body{Result: tExpr}),
 			astBlock(nil, ast.Body{Result: fExpr}),
-		})
+		)
 	}
-	return astKw(cond, []string{"select:", "else:"}, []ast.Expr{tExpr, fExpr})
+	return astPrimD(dialect, ast.OpSelect, cond, tExpr, fExpr)
 }
 
-func castAssocPrecision(shapeMap map[string]ast.ShapeDecl, v layAssocVal, toF64 bool, topLevel bool) (layAssocVal, error) {
-	newSh, err := CastShapeFloatPrec(shapeMap, v.shape, toF64, topLevel)
+func castAssocPrecision(dialect ast.SyntaxDialect, shapeMap map[string]ast.ShapeDecl, v layAssocVal, toF64 bool, topLevel bool) (layAssocVal, error) {
+	newSh, err := CastShapeFloatPrecDialect(dialect, shapeMap, v.shape, toF64, topLevel)
 	if err != nil {
 		return layAssocVal{}, err
 	}
-	op := "f32"
+	castOp := ast.OpToF32
 	if toF64 {
-		op = "f64"
+		castOp = ast.OpToF64
 	}
 	switch v.shape.Kind {
 	case KindPair:
-		l, err := castAssocPrecision(shapeMap, *v.left, toF64, false)
+		l, err := castAssocPrecision(dialect, shapeMap, *v.left, toF64, false)
 		if err != nil {
 			return layAssocVal{}, err
 		}
-		r, err := castAssocPrecision(shapeMap, *v.right, toF64, false)
+		r, err := castAssocPrecision(dialect, shapeMap, *v.right, toF64, false)
 		if err != nil {
 			return layAssocVal{}, err
 		}
@@ -385,7 +383,7 @@ func castAssocPrecision(shapeMap map[string]ast.ShapeDecl, v layAssocVal, toF64 
 		flds := make([]layAssocVal, len(v.fields))
 		for i := range v.fields {
 			if !v.fields[i].shape.Equal(newSh.SlotShapes[i]) {
-				cf, err := castAssocPrecision(shapeMap, v.fields[i], toF64, false)
+				cf, err := castAssocPrecision(dialect, shapeMap, v.fields[i], toF64, false)
 				if err != nil {
 					return layAssocVal{}, err
 				}
@@ -398,7 +396,7 @@ func castAssocPrecision(shapeMap map[string]ast.ShapeDecl, v layAssocVal, toF64 
 	case KindArray:
 		els := make([]layAssocVal, len(v.elems))
 		for i := range v.elems {
-			ce, err := castAssocPrecision(shapeMap, v.elems[i], toF64, false)
+			ce, err := castAssocPrecision(dialect, shapeMap, v.elems[i], toF64, false)
 			if err != nil {
 				return layAssocVal{}, err
 			}
@@ -410,20 +408,20 @@ func castAssocPrecision(shapeMap map[string]ast.ShapeDecl, v layAssocVal, toF64 
 			return v, nil
 		}
 		if v.tag == assocElemOnly {
-			return layAssocVal{shape: newSh, tag: assocElemOnly, expr: astUnary(v.expr, op)}, nil
+			return layAssocVal{shape: newSh, tag: assocElemOnly, expr: astPrimD(dialect, castOp, v.expr)}, nil
 		}
-		return layAssocVal{shape: newSh, tag: assocTainted, taintReason: fmt.Sprintf("precision cast %q on accumulator value", op)}, nil
+		return layAssocVal{shape: newSh, tag: assocTainted, taintReason: fmt.Sprintf("precision cast %q on accumulator value", castOp.Format(dialect))}, nil
 	}
 }
 
-func coerceAssocValToShape(v layAssocVal, target Shape) layAssocVal {
+func coerceAssocValToShape(dialect ast.SyntaxDialect, v layAssocVal, target Shape) layAssocVal {
 	if v.shape.Equal(target) {
 		return v
 	}
 	switch target.Kind {
 	case KindFloat64:
 		if v.shape.Kind == KindFloatLit && v.tag == assocElemOnly {
-			return layAssocVal{shape: target, tag: assocElemOnly, expr: astUnary(v.expr, "f64")}
+			return layAssocVal{shape: target, tag: assocElemOnly, expr: astPrimD(dialect, ast.OpToF64, v.expr)}
 		}
 	case KindFloat:
 		if v.shape.Kind == KindFloatLit && v.tag == assocElemOnly {
@@ -431,15 +429,15 @@ func coerceAssocValToShape(v layAssocVal, target Shape) layAssocVal {
 		}
 	case KindPair:
 		if v.shape.Kind == KindPair {
-			l := coerceAssocValToShape(*v.left, *target.Left)
-			r := coerceAssocValToShape(*v.right, *target.Right)
+			l := coerceAssocValToShape(dialect, *v.left, *target.Left)
+			r := coerceAssocValToShape(dialect, *v.right, *target.Right)
 			return layAssocVal{shape: target, left: &l, right: &r}
 		}
 	case KindShape:
 		if v.shape.Kind == KindShape && len(v.fields) == len(target.SlotShapes) {
 			flds := make([]layAssocVal, len(v.fields))
 			for i := range v.fields {
-				flds[i] = coerceAssocValToShape(v.fields[i], target.SlotShapes[i])
+				flds[i] = coerceAssocValToShape(dialect, v.fields[i], target.SlotShapes[i])
 			}
 			return layAssocVal{shape: target, fields: flds}
 		}
@@ -447,7 +445,7 @@ func coerceAssocValToShape(v layAssocVal, target Shape) layAssocVal {
 		if v.shape.Kind == KindArray && len(v.elems) == target.ArrayLen {
 			els := make([]layAssocVal, len(v.elems))
 			for i := range v.elems {
-				els[i] = coerceAssocValToShape(v.elems[i], *target.Elem)
+				els[i] = coerceAssocValToShape(dialect, v.elems[i], *target.Elem)
 			}
 			return layAssocVal{shape: target, elems: els}
 		}
@@ -455,13 +453,13 @@ func coerceAssocValToShape(v layAssocVal, target Shape) layAssocVal {
 	return v
 }
 
-func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error) {
+func mergeAssocCond(dialect ast.SyntaxDialect, cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error) {
 	uSh, ok := UnifyShapes(tVal.shape, fVal.shape)
 	if !ok {
 		return layAssocVal{}, fmt.Errorf("conditional branch type mismatch: %s vs %s", tVal.shape.String(), fVal.shape.String())
 	}
-	tVal = coerceAssocValToShape(tVal, uSh)
-	fVal = coerceAssocValToShape(fVal, uSh)
+	tVal = coerceAssocValToShape(dialect, tVal, uSh)
+	fVal = coerceAssocValToShape(dialect, fVal, uSh)
 
 	var mergeRec func(tv, fv layAssocVal) layAssocVal
 	mergeRec = func(tv, fv layAssocVal) layAssocVal {
@@ -492,12 +490,12 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 				return layAssocVal{
 					shape: tv.shape,
 					tag:   assocElemOnly,
-					expr:  assocCondExpr(cExpr, tv.expr, fv.expr, lazy),
+					expr:  assocCondExpr(dialect, cExpr, tv.expr, fv.expr, lazy),
 				}
 			}
 			// 2. Identity-additive (`AccAdd` / `AccLeaf` on same leaf):
-			tIsAcc, tLeaf, tDelta := asAssocAddLeaf(tv)
-			fIsAcc, fLeaf, fDelta := asAssocAddLeaf(fv)
+			tIsAcc, tLeaf, tDelta := asAssocAddLeaf(dialect, tv)
+			fIsAcc, fLeaf, fDelta := asAssocAddLeaf(dialect, fv)
 			if tIsAcc && fIsAcc && tLeaf == fLeaf {
 				if tv.tag == assocAccLeaf && fv.tag == assocAccLeaf {
 					return tv
@@ -506,7 +504,7 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 					shape:     tv.shape,
 					tag:       assocAdd,
 					leafIdx:   tLeaf,
-					expr:      assocCondExpr(cExpr, tDelta, fDelta, lazy),
+					expr:      assocCondExpr(dialect, cExpr, tDelta, fDelta, lazy),
 					lazyGuard: lazy || tv.lazyGuard || fv.lazyGuard,
 				}
 			}
@@ -526,7 +524,7 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 							shape:     tv.shape,
 							tag:       assocBoolAnd,
 							leafIdx:   tl,
-							expr:      assocCondExpr(cExpr, tp, fp, lazy),
+							expr:      assocCondExpr(dialect, cExpr, tp, fp, lazy),
 							lazyGuard: tv.lazyGuard || fv.lazyGuard,
 						}
 					}
@@ -545,17 +543,17 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 							shape:     tv.shape,
 							tag:       assocBoolOr,
 							leafIdx:   tl,
-							expr:      assocCondExpr(cExpr, tp, fp, lazy),
+							expr:      assocCondExpr(dialect, cExpr, tp, fp, lazy),
 							lazyGuard: tv.lazyGuard || fv.lazyGuard,
 						}
 					}
 				}
 			}
-			// 4. Filtered selection (`cond(a) select: selNode else: AccLeaf(j)` or `cond(a) select: AccLeaf(j) else: selNode`):
+			// 4. Filtered selection:
 			if tv.tag == assocSelect && fv.tag == assocAccLeaf && tv.leafIdx == fv.leafIdx {
 				filt := cExpr
 				if tv.hasFilter {
-					filt = astBin(cExpr, "&", tv.filterExpr)
+					filt = astPrimD(dialect, ast.OpAnd, cExpr, tv.filterExpr)
 				}
 				out := tv
 				out.hasFilter = true
@@ -564,10 +562,10 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 				return out
 			}
 			if fv.tag == assocSelect && tv.tag == assocAccLeaf && fv.leafIdx == tv.leafIdx {
-				notC := astUnary(cExpr, "not")
+				notC := astPrimD(dialect, ast.OpNot, cExpr)
 				filt := notC
 				if fv.hasFilter {
-					filt = astBin(notC, "&", fv.filterExpr)
+					filt = astPrimD(dialect, ast.OpAnd, notC, fv.filterExpr)
 				}
 				out := fv
 				out.hasFilter = true
@@ -623,7 +621,7 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 				pred := tv.expr
 				lg := lazy
 				if cond.tag == assocBoolAnd {
-					pred = assocCondExpr(cond.expr, tv.expr, astBool(false), lazy)
+					pred = assocCondExpr(dialect, cond.expr, tv.expr, astBool(false), lazy)
 					lg = cond.lazyGuard
 				}
 				return layAssocVal{
@@ -640,7 +638,7 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 				pred := fv.expr
 				lg := lazy
 				if cond.tag == assocBoolOr {
-					pred = assocCondExpr(cond.expr, astBool(true), fv.expr, lazy)
+					pred = assocCondExpr(dialect, cond.expr, astBool(true), fv.expr, lazy)
 					lg = cond.lazyGuard
 				}
 				return layAssocVal{
@@ -663,20 +661,20 @@ func mergeAssocCond(cond, tVal, fVal layAssocVal, lazy bool) (layAssocVal, error
 	return mergeRec(tVal, fVal), nil
 }
 
-func asAssocAddLeaf(v layAssocVal) (ok bool, leaf int, delta ast.Expr) {
+func asAssocAddLeaf(dialect ast.SyntaxDialect, v layAssocVal) (ok bool, leaf int, delta ast.Expr) {
 	if v.shape.Kind != KindFloat && v.shape.Kind != KindFloat64 && v.shape.Kind != KindInt {
 		return false, -1, ast.Expr{}
 	}
 	switch v.tag {
 	case assocAccLeaf:
-		return true, v.leafIdx, assocScalarZeroExpr(v.shape.Kind)
+		return true, v.leafIdx, assocScalarZeroExpr(dialect, v.shape.Kind)
 	case assocAdd:
 		return true, v.leafIdx, v.expr
 	}
 	return false, -1, ast.Expr{}
 }
 
-// AnalyzeLayAssociativeFold verifies that a `.lay` `inject:into:` block `[ :accParam :elemParam | blockBody ]`
+// AnalyzeLayAssociativeFold verifies that a `.lay` parallel fold block `[ :accParam :elemParam | blockBody ]`
 // is associative across all scalar leaves of `accShape` (§4.2) and extracts its `LayFoldPlan`.
 func AnalyzeLayAssociativeFold(
 	c *ast.Corpus,
@@ -688,14 +686,16 @@ func AnalyzeLayAssociativeFold(
 	capNames []string,
 	capShapes []Shape,
 ) (*LayFoldPlan, error) {
+	dialect := corpusDialect(c)
+	foldName := ast.OpFoldLeft.Format(dialect)
 	shapeMap := c.ShapeMap()
 	accConcrete := DefaultConcreteShape(accShape)
 	elemConcrete := DefaultConcreteShape(elemShape)
 	if !IsLayValueShape(shapeMap, accConcrete) {
-		return nil, fmt.Errorf(".lay inject:into: accumulator must be a per-thread value type (got %s)", accShape.String())
+		return nil, fmt.Errorf(".lay %s accumulator must be a per-thread value type (got %s)", foldName, accShape.String())
 	}
 	if !IsLayValueShape(shapeMap, elemConcrete) {
-		return nil, fmt.Errorf(".lay inject:into: element must be a per-thread value type (got %s)", elemShape.String())
+		return nil, fmt.Errorf(".lay %s element must be a per-thread value type (got %s)", foldName, elemShape.String())
 	}
 
 	// First run `.lam` PartialEvalBody to verify full `.lam` type safety & absence of unconditional compile-time faults.
@@ -706,13 +706,13 @@ func AnalyzeLayAssociativeFold(
 		ReturnShape:              &accConcrete,
 		ForbidRuntimeBufferLoops: true,
 	}); err != nil {
-		return nil, fmt.Errorf("in .lay inject:into: block: %w", err)
+		return nil, fmt.Errorf("in .lay %s block: %w", foldName, err)
 	}
 
 	leafKinds, leafLabels := FlattenLayValueLeaves(accConcrete, accParam)
 	nextLeaf := 0
 	accVal := makeAssocAccVal(accConcrete, &nextLeaf)
-	elemVal := makeAssocElemVal(elemConcrete, astIdent(elemParam))
+	elemVal := makeAssocElemVal(dialect, elemConcrete, astIdent(elemParam))
 
 	env := &layAssocEnv{
 		vars: map[string]layAssocVal{
@@ -723,10 +723,9 @@ func AnalyzeLayAssociativeFold(
 	for i, cn := range capNames {
 		cs := DefaultConcreteShape(capShapes[i])
 		if cs.Kind == KindArray && cs.ArrayLen == 0 {
-			// Read-only captured `.lay` buffer handle (`at:` / `length` supported on ElemOnly indices).
 			env.vars[cn] = layAssocVal{shape: cs, tag: assocElemOnly, expr: astIdent(cn)}
 		} else {
-			env.vars[cn] = makeAssocElemVal(cs, astIdent(cn))
+			env.vars[cn] = makeAssocElemVal(dialect, cs, astIdent(cn))
 		}
 	}
 
@@ -792,7 +791,7 @@ func AnalyzeLayAssociativeFold(
 					return layAssocVal{}, err
 				}
 				// Reference the top-level constant symbol directly on ElemOnly values.
-				cv = makeAssocElemVal(DefaultConcreteShape(cv.shape), ast.Expr{Kind: ast.ExprIdent, Sym: ex.Sym, IsConst: true})
+				cv = makeAssocElemVal(dialect, DefaultConcreteShape(cv.shape), ast.Expr{Kind: ast.ExprIdent, Sym: ex.Sym, IsConst: true})
 				constCache[ex.Sym] = cv
 				return cv, nil
 			}
@@ -812,7 +811,9 @@ func AnalyzeLayAssociativeFold(
 					return layAssocVal{}, err
 				}
 				l, r := lhs, cur
-				cur = layAssocVal{shape: PairShape(l.shape, r.shape), left: &l, right: &r}
+				pSh := PairShape(l.shape, r.shape)
+				pSh.TupleArity = len(ex.Tuple) - i
+				cur = layAssocVal{shape: pSh, left: &l, right: &r}
 			}
 			return cur, nil
 		case ast.ExprBlock:
@@ -845,7 +846,7 @@ func AnalyzeLayAssociativeFold(
 					return layAssocVal{}, err
 				}
 				for i := range args {
-					args[i] = coerceAssocValToShape(args[i], sh.SlotShapes[i])
+					args[i] = coerceAssocValToShape(dialect, args[i], sh.SlotShapes[i])
 				}
 				return layAssocVal{shape: sh, fields: args}, nil
 
@@ -879,7 +880,7 @@ func AnalyzeLayAssociativeFold(
 					return layAssocVal{}, err
 				}
 				for i := range args {
-					args[i] = coerceAssocValToShape(args[i], sh.SlotShapes[i])
+					args[i] = coerceAssocValToShape(dialect, args[i], sh.SlotShapes[i])
 				}
 				return layAssocVal{shape: sh, fields: args}, nil
 
@@ -890,7 +891,7 @@ func AnalyzeLayAssociativeFold(
 					return layAssocVal{}, fmt.Errorf("unknown module method %q", mk)
 				}
 				if md.IsLay {
-					return layAssocVal{}, fmt.Errorf("per-thread .lay inject:into: block cannot invoke .lay stage method %q", mk)
+					return layAssocVal{}, fmt.Errorf("per-thread .lay %s block cannot invoke .lay stage method %q", foldName, mk)
 				}
 				callee := &layAssocEnv{vars: make(map[string]layAssocVal, len(md.Params))}
 				for i, p := range md.Params {
@@ -903,8 +904,34 @@ func AnalyzeLayAssociativeFold(
 				return evalBody(md.Body, callee)
 			}
 
-			if ast.IsLayOnlySelector(ex.Selector) {
-				return layAssocVal{}, fmt.Errorf("per-thread .lay inject:into: block cannot invoke .lay stage primitive %q", ex.Selector)
+			op := ex.EffectiveOp()
+			if op.IsLayOnly() {
+				return layAssocVal{}, fmt.Errorf("per-thread .lay %s block cannot invoke .lay stage primitive %q",
+					foldName, ast.FormatSendLabel(dialect, ex))
+			}
+
+			if op == ast.OpArrLit {
+				if len(ex.Args) == 0 {
+					return layAssocVal{}, fmt.Errorf("%s: array literal requires at least 1 element", op.Format(dialect))
+				}
+				els := make([]layAssocVal, len(ex.Args))
+				for i, a := range ex.Args {
+					av, err := evalExpr(a, e)
+					if err != nil {
+						return layAssocVal{}, err
+					}
+					els[i] = av
+				}
+				elSh := els[0].shape
+				for i := 1; i < len(els); i++ {
+					if u, ok := UnifyShapes(elSh, els[i].shape); ok {
+						elSh = u
+					}
+				}
+				for i := range els {
+					els[i] = coerceAssocValToShape(dialect, els[i], elSh)
+				}
+				return layAssocVal{shape: ArrayShape(len(els), elSh), elems: els}, nil
 			}
 
 			recv, err := evalExpr(*ex.Receiver, e)
@@ -912,8 +939,23 @@ func AnalyzeLayAssociativeFold(
 				return layAssocVal{}, err
 			}
 
-			// Lazy `ifTrue:ifFalse:` evaluates block arguments rather than value arguments:
-			if recv.shape.Kind == KindBool && ex.Selector == "ifTrue:ifFalse:" && len(ex.Args) == 2 {
+			if op == ast.OpTupleProj {
+				if _, err := ProjectTupleShape(recv.shape, ex.TupleIdx); err != nil {
+					return layAssocVal{}, err
+				}
+				arity := EffectiveTupleArity(recv.shape)
+				cur := recv
+				for step := 1; step < ex.TupleIdx; step++ {
+					cur = *cur.right
+				}
+				if ex.TupleIdx < arity {
+					return *cur.left, nil
+				}
+				return cur, nil
+			}
+
+			// Lazy conditional evaluates block arguments rather than value arguments:
+			if recv.shape.Kind == KindBool && op == ast.OpIf && len(ex.Args) == 2 {
 				tb, err := evalExpr(ex.Args[0], e)
 				if err != nil {
 					return layAssocVal{}, err
@@ -923,7 +965,7 @@ func AnalyzeLayAssociativeFold(
 					return layAssocVal{}, err
 				}
 				if tb.shape.Kind != KindQuot || fb.shape.Kind != KindQuot || len(tb.quotPars) != 0 || len(fb.quotPars) != 0 {
-					return layAssocVal{}, fmt.Errorf("ifTrue:ifFalse: expects 0-arg blocks")
+					return layAssocVal{}, fmt.Errorf("%s expects 0-arg blocks", op.Format(dialect))
 				}
 				tv, err := evalBody(*tb.quotBody, tb.quotEnv)
 				if err != nil {
@@ -933,7 +975,7 @@ func AnalyzeLayAssociativeFold(
 				if err != nil {
 					return layAssocVal{}, err
 				}
-				return mergeAssocCond(recv, tv, fv, true)
+				return mergeAssocCond(dialect, recv, tv, fv, true)
 			}
 
 			args := make([]layAssocVal, len(ex.Args))
@@ -945,13 +987,11 @@ func AnalyzeLayAssociativeFold(
 				args[i] = av
 			}
 
-			// Block unquoting (`value`, `value:`, `value:value:`):
+			// Block unquoting:
 			if recv.shape.Kind == KindQuot {
-				if (ex.Selector == "value" && len(args) == 0) ||
-					(ex.Selector == "value:" && len(args) == 1) ||
-					(ex.Selector == "value:value:" && len(args) == 2) {
+				if op == ast.OpApplyQuot {
 					if len(recv.quotPars) != len(args) {
-						return layAssocVal{}, fmt.Errorf("%s expects %d block parameters", ex.Selector, len(args))
+						return layAssocVal{}, fmt.Errorf("%s expects %d block parameters", ast.FormatSendLabel(dialect, ex), len(args))
 					}
 					qe := recv.quotEnv.clone()
 					for i, p := range recv.quotPars {
@@ -961,54 +1001,60 @@ func AnalyzeLayAssociativeFold(
 				}
 			}
 
-			// Shape slot read & `asTuple`:
+			// Shape slot read & tuple conversion:
 			if recv.shape.Kind == KindShape {
-				if idx := recv.shape.SlotIndex(ex.Selector); idx >= 0 && len(args) == 0 {
-					return recv.fields[idx], nil
+				if ex.Selector != "" {
+					if idx := recv.shape.SlotIndex(ex.Selector); idx >= 0 && len(args) == 0 {
+						return recv.fields[idx], nil
+					}
 				}
-				if ex.Selector == "asTuple" && len(args) == 0 && len(recv.fields) >= 2 {
+				if op == ast.OpAsTuple && len(args) == 0 && len(recv.fields) >= 2 {
 					cur := recv.fields[len(recv.fields)-1]
 					for i := len(recv.fields) - 2; i >= 0; i-- {
 						l, r := recv.fields[i], cur
-						cur = layAssocVal{shape: PairShape(l.shape, r.shape), left: &l, right: &r}
+						pSh := PairShape(l.shape, r.shape)
+						pSh.TupleArity = len(recv.fields) - i
+						cur = layAssocVal{shape: pSh, left: &l, right: &r}
 					}
 					return cur, nil
 				}
 			}
 
 			// User instance method dispatch:
-			if md, ok := c.LookupInstanceMethod(recv.shape.ReceiverTypeName(), ex.Selector); ok {
-				if md.IsLay {
-					return layAssocVal{}, fmt.Errorf("per-thread .lay inject:into: block cannot invoke .lay stage method %q", md.Key())
+			if ex.Selector != "" {
+				if md, ok := c.LookupInstanceMethod(recv.shape.ReceiverTypeName(), ex.Selector); ok {
+					if md.IsLay {
+						return layAssocVal{}, fmt.Errorf("per-thread .lay %s block cannot invoke .lay stage method %q", foldName, md.Key())
+					}
+					callee := &layAssocEnv{
+						vars:    make(map[string]layAssocVal, len(md.Params)),
+						hasSelf: true,
+						self:    recv,
+					}
+					for i, p := range md.Params {
+						callee.vars[p] = args[i]
+					}
+					return evalBody(md.Body, callee)
 				}
-				callee := &layAssocEnv{
-					vars:    make(map[string]layAssocVal, len(md.Params)),
-					hasSelf: true,
-					self:    recv,
-				}
-				for i, p := range md.Params {
-					callee.vars[p] = args[i]
-				}
-				return evalBody(md.Body, callee)
 			}
 
-			// Precision casts `f32` / `f64`:
-			if (ex.Selector == "f32" || ex.Selector == "f64") && len(args) == 0 {
-				return castAssocPrecision(shapeMap, recv, ex.Selector == "f64", true)
+			// Precision casts:
+			if (op == ast.OpToF32 || op == ast.OpToF64) && len(args) == 0 {
+				return castAssocPrecision(dialect, shapeMap, recv, op == ast.OpToF64, true)
 			}
 
-			// `select:else:`:
-			if recv.shape.Kind == KindBool && ex.Selector == "select:else:" && len(args) == 2 {
-				return mergeAssocCond(recv, args[0], args[1], false)
+			// Branchless select:
+			if recv.shape.Kind == KindBool && op == ast.OpSelect && len(args) == 2 {
+				return mergeAssocCond(dialect, recv, args[0], args[1], false)
 			}
 
-			// Array primitives inside per-thread block (literal-sized `.lam` arrays or read-only captured buffer `at:`/`length`):
+			// Array primitives inside per-thread block:
 			if recv.shape.Kind == KindArray {
-				return evalAssocArrayPrim(recv, ex, args, evalBody)
+				return evalAssocArrayPrim(dialect, recv, ex, op, args, evalBody)
 			}
-			if recv.shape.Kind == KindInt && ex.Selector == "iota" && len(args) == 0 {
+			if recv.shape.Kind == KindInt && op == ast.OpIota && len(args) == 0 {
 				if ex.Receiver.Kind != ast.ExprInt || ex.Receiver.IntVal <= 0 {
-					return layAssocVal{}, fmt.Errorf("iota inside .lam block requires a positive integer literal")
+					return layAssocVal{}, fmt.Errorf("%s inside .lam block requires a positive integer literal", op.Format(dialect))
 				}
 				n := int(ex.Receiver.IntVal)
 				els := make([]layAssocVal, n)
@@ -1019,21 +1065,21 @@ func AnalyzeLayAssociativeFold(
 			}
 
 			// Scalar primitives:
-			return evalAssocScalarPrim(recv, ex.Selector, args)
+			return evalAssocScalarPrim(dialect, recv, ex, op, args)
 		}
-		return layAssocVal{}, fmt.Errorf("unsupported expression in .lay inject:into: analysis")
+		return layAssocVal{}, fmt.Errorf("unsupported expression in .lay %s analysis", foldName)
 	}
 
 	res, err := evalBody(blockBody, env)
 	if err != nil {
 		return nil, err
 	}
-	res = coerceAssocValToShape(res, accConcrete)
+	res = coerceAssocValToShape(dialect, res, accConcrete)
 
 	var leaves []layAssocVal
 	flattenAssocScalars(res, &leaves)
 	if len(leaves) != len(leafKinds) {
-		return nil, fmt.Errorf(".lay inject:into: internal leaf count mismatch (%d vs %d)", len(leaves), len(leafKinds))
+		return nil, fmt.Errorf(".lay %s internal leaf count mismatch (%d vs %d)", foldName, len(leaves), len(leafKinds))
 	}
 
 	rules := make([]LayFoldLeafRule, len(leaves))
@@ -1048,15 +1094,15 @@ func AnalyzeLayAssociativeFold(
 		switch lv.tag {
 		case assocAccLeaf:
 			if lv.leafIdx != k {
-				return nil, fmt.Errorf(".lay inject:into: non-associative cross-leaf permutation (%s reads %s)",
-					lbl, leafLabels[lv.leafIdx])
+				return nil, fmt.Errorf(".lay %s non-associative cross-leaf permutation (%s reads %s)",
+					foldName, lbl, leafLabels[lv.leafIdx])
 			}
 			rules[k] = LayFoldLeafRule{Op: LayFoldNoop, LeafKind: lk, Label: lbl, MapSlot: -1, FilterSlot: -1}
 
 		case assocAdd:
 			if lv.leafIdx != k {
-				return nil, fmt.Errorf(".lay inject:into: non-associative cross-leaf sum (%s accumulates %s)",
-					lbl, leafLabels[lv.leafIdx])
+				return nil, fmt.Errorf(".lay %s non-associative cross-leaf sum (%s accumulates %s)",
+					foldName, lbl, leafLabels[lv.leafIdx])
 			}
 			rules[k] = LayFoldLeafRule{
 				Op:         LayFoldAdd,
@@ -1070,8 +1116,8 @@ func AnalyzeLayAssociativeFold(
 
 		case assocBoolAnd:
 			if lv.leafIdx != k {
-				return nil, fmt.Errorf(".lay inject:into: non-associative cross-leaf '&' (%s reads %s)",
-					lbl, leafLabels[lv.leafIdx])
+				return nil, fmt.Errorf(".lay %s non-associative cross-leaf '&' (%s reads %s)",
+					foldName, lbl, leafLabels[lv.leafIdx])
 			}
 			rules[k] = LayFoldLeafRule{
 				Op:         LayFoldBoolAnd,
@@ -1085,8 +1131,8 @@ func AnalyzeLayAssociativeFold(
 
 		case assocBoolOr:
 			if lv.leafIdx != k {
-				return nil, fmt.Errorf(".lay inject:into: non-associative cross-leaf '|' (%s reads %s)",
-					lbl, leafLabels[lv.leafIdx])
+				return nil, fmt.Errorf(".lay %s non-associative cross-leaf '|' (%s reads %s)",
+					foldName, lbl, leafLabels[lv.leafIdx])
 			}
 			rules[k] = LayFoldLeafRule{
 				Op:         LayFoldBoolOr,
@@ -1100,8 +1146,8 @@ func AnalyzeLayAssociativeFold(
 
 		case assocSelect:
 			if lv.leafIdx != k {
-				return nil, fmt.Errorf(".lay inject:into: non-associative cross-leaf selection (%s selects %s)",
-					lbl, leafLabels[lv.leafIdx])
+				return nil, fmt.Errorf(".lay %s non-associative cross-leaf selection (%s selects %s)",
+					foldName, lbl, leafLabels[lv.leafIdx])
 			}
 			hasSelection = true
 			rules[k] = LayFoldLeafRule{
@@ -1119,14 +1165,14 @@ func AnalyzeLayAssociativeFold(
 			}
 
 		case assocElemOnly:
-			return nil, fmt.Errorf(".lay inject:into: non-associative overwrite on %s (result ignores accumulator; tree reduction requires associative +, &/|, or max/min selection)", lbl)
+			return nil, fmt.Errorf(".lay %s non-associative overwrite on %s (result ignores accumulator; tree reduction requires associative +, &/|, or max/min selection)", foldName, lbl)
 
 		default:
 			reason := lv.taintReason
 			if reason == "" {
 				reason = "non-associative dependence on accumulator"
 			}
-			return nil, fmt.Errorf(".lay inject:into: non-associative fold on %s (%s)", lbl, reason)
+			return nil, fmt.Errorf(".lay %s non-associative fold on %s (%s)", foldName, lbl, reason)
 		}
 	}
 
@@ -1138,20 +1184,20 @@ func AnalyzeLayAssociativeFold(
 		}
 		keyIdx := r.KeyLeaf
 		if keyIdx < 0 || keyIdx >= len(rules) {
-			return nil, fmt.Errorf(".lay inject:into: invalid selection key on %s", r.Label)
+			return nil, fmt.Errorf(".lay %s invalid selection key on %s", foldName, r.Label)
 		}
 		kr := rules[keyIdx]
 		if kr.Op != r.Op || kr.KeyLeaf != keyIdx || (k != keyIdx && kr.TieHigh != r.TieHigh) {
-			return nil, fmt.Errorf(".lay inject:into: non-associative selection on %s (key leaf %s does not update with matching max/min comparator and tie-breaking)",
-				r.Label, leafLabels[keyIdx])
+			return nil, fmt.Errorf(".lay %s non-associative selection on %s (key leaf %s does not update with matching max/min comparator and tie-breaking)",
+				foldName, r.Label, leafLabels[keyIdx])
 		}
 		if ast.FormatExpr(kr.Expr) != ast.FormatExpr(leaves[k].candKeyExpr) {
-			return nil, fmt.Errorf(".lay inject:into: non-associative selection on %s (compared %s against %s, but updated %s with %s)",
-				r.Label, leafLabels[keyIdx], ast.FormatExpr(leaves[k].candKeyExpr), leafLabels[keyIdx], ast.FormatExpr(kr.Expr))
+			return nil, fmt.Errorf(".lay %s non-associative selection on %s (compared %s against %s, but updated %s with %s)",
+				foldName, r.Label, leafLabels[keyIdx], ast.FormatExpr(leaves[k].candKeyExpr), leafLabels[keyIdx], ast.FormatExpr(kr.Expr))
 		}
 		if kr.HasFilter != r.HasFilter || (r.HasFilter && ast.FormatExpr(kr.FilterExpr) != ast.FormatExpr(r.FilterExpr)) {
-			return nil, fmt.Errorf(".lay inject:into: selection payload %s and key %s have mismatched filter conditions",
-				r.Label, leafLabels[keyIdx])
+			return nil, fmt.Errorf(".lay %s selection payload %s and key %s have mismatched filter conditions",
+				foldName, r.Label, leafLabels[keyIdx])
 		}
 	}
 
@@ -1165,11 +1211,11 @@ func AnalyzeLayAssociativeFold(
 		Rules:        rules,
 		HasSelection: hasSelection,
 	}
-	buildLayFoldMapBody(plan)
+	buildLayFoldMapBody(dialect, plan)
 	return plan, nil
 }
 
-func buildLayFoldMapBody(plan *LayFoldPlan) {
+func buildLayFoldMapBody(dialect ast.SyntaxDialect, plan *LayFoldPlan) {
 	var exprs []ast.Expr
 	var shapes []Shape
 	filterSlotByCode := map[string]int{}
@@ -1182,7 +1228,7 @@ func buildLayFoldMapBody(plan *LayFoldPlan) {
 		valExpr := r.Expr
 		if (r.Op == LayFoldSelectMax || r.Op == LayFoldSelectMin) && r.HasFilter {
 			// Guard candidate evaluation behind `FilterExpr` so filtered-out elements never raise spurious domain/div-zero faults.
-			valExpr = assocCondExpr(r.FilterExpr, r.Expr, assocScalarZeroExpr(r.LeafKind), r.LazyGuard)
+			valExpr = assocCondExpr(dialect, r.FilterExpr, r.Expr, assocScalarZeroExpr(dialect, r.LeafKind), r.LazyGuard)
 			code := ast.FormatExpr(r.FilterExpr)
 			if slot, ok := filterSlotByCode[code]; ok {
 				r.FilterSlot = slot
@@ -1215,34 +1261,37 @@ func buildLayFoldMapBody(plan *LayFoldPlan) {
 }
 
 func evalAssocArrayPrim(
+	dialect ast.SyntaxDialect,
 	recv layAssocVal,
 	ex ast.Expr,
+	op ast.PrimOp,
 	args []layAssocVal,
 	evalBody func(b ast.Body, e *layAssocEnv) (layAssocVal, error),
 ) (layAssocVal, error) {
-	// Captured runtime `.lay` buffer handle (`ArrayLen == 0`): supports `length` and `at:` when index is ElemOnly!
+	// Captured runtime `.lay` buffer handle (`ArrayLen == 0`): supports size and element read when index is ElemOnly!
 	if recv.shape.ArrayLen == 0 {
-		switch ex.Selector {
-		case "length":
+		switch op {
+		case ast.OpSize:
 			if len(args) == 0 {
-				return layAssocVal{shape: ScalarShape(KindInt), tag: assocElemOnly, expr: astUnary(recv.expr, "length")}, nil
+				return layAssocVal{shape: ScalarShape(KindInt), tag: assocElemOnly, expr: astPrimD(dialect, ast.OpSize, recv.expr)}, nil
 			}
-		case "at:":
+		case ast.OpAt:
 			if len(args) == 1 {
 				if args[0].tag != assocElemOnly {
 					return makeAssocTaintedVal(*recv.shape.Elem, "buffer index depends on accumulator"), nil
 				}
-				return makeAssocElemVal(*recv.shape.Elem, astKw(recv.expr, []string{"at:"}, []ast.Expr{args[0].expr})), nil
+				return makeAssocElemVal(dialect, *recv.shape.Elem, astPrimD(dialect, ast.OpAt, recv.expr, args[0].expr)), nil
 			}
 		}
-		return layAssocVal{}, fmt.Errorf("captured .lay buffer inside inject:into: block only supports read-only 'at:' and 'length' (got %q)", ex.Selector)
+		return layAssocVal{}, fmt.Errorf("captured .lay buffer inside %s block only supports read-only %q and %q (got %q)",
+			ast.OpFoldLeft.Format(dialect), ast.OpAt.Format(dialect), ast.OpSize.Format(dialect), ast.FormatSendLabel(dialect, ex))
 	}
 
 	n := len(recv.elems)
-	switch ex.Selector {
-	case "length":
+	switch op {
+	case ast.OpSize:
 		return layAssocVal{shape: ScalarShape(KindInt), tag: assocElemOnly, expr: astInt(n)}, nil
-	case "at:":
+	case ast.OpAt:
 		if ex.Args[0].Kind == ast.ExprInt {
 			idx := int(ex.Args[0].IntVal)
 			if idx >= 0 && idx < n {
@@ -1264,24 +1313,27 @@ func evalAssocArrayPrim(
 			elemExprs = append(elemExprs, exEl)
 		}
 		if !allElemOnly {
-			return makeAssocTaintedVal(*recv.shape.Elem, "dynamic 'at:' on accumulator-dependent array"), nil
+			return makeAssocTaintedVal(*recv.shape.Elem, "dynamic index on accumulator-dependent array"), nil
 		}
 		// Build bounds-checked select chain for dynamic index so out-of-range indices raise FAULT_OOB:
 		cur := elemExprs[n-1]
 		for i := n - 2; i >= 0; i-- {
-			cur = astKw(astBin(args[0].expr, "=", astInt(i)), []string{"select:", "else:"}, []ast.Expr{elemExprs[i], cur})
+			cur = astPrimD(dialect, ast.OpSelect, astPrimD(dialect, ast.OpEq, args[0].expr, astInt(i)), elemExprs[i], cur)
 		}
-		oobTrap := peLazyFaultTrapExpr(DefaultConcreteShape(*recv.shape.Elem), FaultOOB)
-		inBounds := astBin(astBin(args[0].expr, ">=", astInt(0)), "&", astBin(args[0].expr, "<", astInt(n)))
-		guarded := astKw(inBounds, []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+		oobTrap := peLazyFaultTrapExpr(dialect, DefaultConcreteShape(*recv.shape.Elem), FaultOOB)
+		inBounds := astPrimD(dialect, ast.OpAnd,
+			astPrimD(dialect, ast.OpGe, args[0].expr, astInt(0)),
+			astPrimD(dialect, ast.OpLt, args[0].expr, astInt(n)),
+		)
+		guarded := astPrimD(dialect, ast.OpIf, inBounds,
 			astBlock(nil, ast.Body{Result: cur}),
 			astBlock(nil, ast.Body{Result: oobTrap}),
-		})
-		return makeAssocElemVal(*recv.shape.Elem, guarded), nil
+		)
+		return makeAssocElemVal(dialect, *recv.shape.Elem, guarded), nil
 
-	case "rotate:":
+	case ast.OpRotate:
 		if ex.Args[0].Kind != ast.ExprInt {
-			return makeAssocTaintedVal(recv.shape, "non-literal rotate: inside fold"), nil
+			return makeAssocTaintedVal(recv.shape, "non-literal rotate inside fold"), nil
 		}
 		k := int(ex.Args[0].IntVal) % n
 		if k < 0 {
@@ -1293,18 +1345,31 @@ func evalAssocArrayPrim(
 		}
 		return layAssocVal{shape: recv.shape, elems: els}, nil
 
-	case "sliceFrom:dropLast:":
+	case ast.OpSlice:
 		if ex.Args[0].Kind != ast.ExprInt || ex.Args[1].Kind != ast.ExprInt {
 			return makeAssocTaintedVal(recv.shape, "non-literal slice inside fold"), nil
 		}
 		s, d := int(ex.Args[0].IntVal), int(ex.Args[1].IntVal)
 		if s < 0 || d < 0 || s+d >= n {
-			return layAssocVal{}, fmt.Errorf("invalid sliceFrom: %d dropLast: %d on length %d", s, d, n)
+			return layAssocVal{}, fmt.Errorf("invalid %s (%d, %d) on length %d", op.Format(dialect), s, d, n)
 		}
 		sub := append([]layAssocVal(nil), recv.elems[s:n-d]...)
 		return layAssocVal{shape: ArrayShape(len(sub), *recv.shape.Elem), elems: sub}, nil
 
-	case "collect:":
+	case ast.OpZip:
+		other := args[0]
+		if other.shape.Kind != KindArray || len(other.elems) != n {
+			return layAssocVal{}, fmt.Errorf("%s: length mismatch", op.Format(dialect))
+		}
+		pSh := PairShape(*recv.shape.Elem, *other.shape.Elem)
+		els := make([]layAssocVal, n)
+		for i := 0; i < n; i++ {
+			l, r := recv.elems[i], other.elems[i]
+			els[i] = layAssocVal{shape: pSh, left: &l, right: &r}
+		}
+		return layAssocVal{shape: ArrayShape(n, pSh), elems: els}, nil
+
+	case ast.OpMap:
 		q := args[0]
 		els := make([]layAssocVal, n)
 		for i := 0; i < n; i++ {
@@ -1323,14 +1388,14 @@ func evalAssocArrayPrim(
 			}
 		}
 		for i := range els {
-			els[i] = coerceAssocValToShape(els[i], elSh)
+			els[i] = coerceAssocValToShape(dialect, els[i], elSh)
 		}
 		return layAssocVal{shape: ArrayShape(n, elSh), elems: els}, nil
 
-	case "with:collect:":
+	case ast.OpWithMap:
 		other, q := args[0], args[1]
 		if other.shape.Kind != KindArray || len(other.elems) != n {
-			return layAssocVal{}, fmt.Errorf("with:collect: length mismatch")
+			return layAssocVal{}, fmt.Errorf("%s: length mismatch", op.Format(dialect))
 		}
 		els := make([]layAssocVal, n)
 		for i := 0; i < n; i++ {
@@ -1350,11 +1415,11 @@ func evalAssocArrayPrim(
 			}
 		}
 		for i := range els {
-			els[i] = coerceAssocValToShape(els[i], elSh)
+			els[i] = coerceAssocValToShape(dialect, els[i], elSh)
 		}
 		return layAssocVal{shape: ArrayShape(n, elSh), elems: els}, nil
 
-	case "inject:into:":
+	case ast.OpFoldLeft:
 		cur, q := args[0], args[1]
 		for i := 0; i < n; i++ {
 			qe := q.quotEnv.clone()
@@ -1365,13 +1430,13 @@ func evalAssocArrayPrim(
 				return layAssocVal{}, err
 			}
 			if u, ok := UnifyShapes(cur.shape, ev.shape); ok {
-				ev = coerceAssocValToShape(ev, u)
+				ev = coerceAssocValToShape(dialect, ev, u)
 			}
 			cur = ev
 		}
 		return cur, nil
 
-	case "scan:into:":
+	case ast.OpScan:
 		cur, q := args[0], args[1]
 		els := make([]layAssocVal, n)
 		for i := 0; i < n; i++ {
@@ -1383,14 +1448,14 @@ func evalAssocArrayPrim(
 				return layAssocVal{}, err
 			}
 			if u, ok := UnifyShapes(cur.shape, ev.shape); ok {
-				ev = coerceAssocValToShape(ev, u)
+				ev = coerceAssocValToShape(dialect, ev, u)
 			}
 			cur = ev
 			els[i] = cur
 		}
 		return layAssocVal{shape: ArrayShape(n, cur.shape), elems: els}, nil
 	}
-	return makeAssocTaintedVal(recv.shape, fmt.Sprintf("unsupported array op %q in fold", ex.Selector)), nil
+	return makeAssocTaintedVal(recv.shape, fmt.Sprintf("unsupported array op %q in fold", ast.FormatSendLabel(dialect, ex))), nil
 }
 
 func reconstructElemOnlyExpr(v layAssocVal) (ast.Expr, bool) {
@@ -1438,18 +1503,19 @@ func resolveScalarArithKind(a, b Kind, forceFloat bool) Kind {
 	return KindInt
 }
 
-func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layAssocVal, error) {
+func evalAssocScalarPrim(dialect ast.SyntaxDialect, recv layAssocVal, ex ast.Expr, op ast.PrimOp, args []layAssocVal) (layAssocVal, error) {
+	opLabel := ast.FormatSendLabel(dialect, ex)
 	// Unary scalar ops:
 	if len(args) == 0 {
-		switch sel {
-		case "negated":
+		switch op {
+		case ast.OpNeg:
 			if recv.tag == assocElemOnly {
-				return layAssocVal{shape: recv.shape, tag: assocElemOnly, expr: astUnary(recv.expr, "negated")}, nil
+				return layAssocVal{shape: recv.shape, tag: assocElemOnly, expr: astPrimD(dialect, ast.OpNeg, recv.expr)}, nil
 			}
 			return layAssocVal{shape: recv.shape, tag: assocTainted, taintReason: "negating accumulator is not associative"}, nil
-		case "not":
+		case ast.OpNot:
 			if recv.tag == assocElemOnly {
-				return layAssocVal{shape: ScalarShape(KindBool), tag: assocElemOnly, expr: astUnary(recv.expr, "not")}, nil
+				return layAssocVal{shape: ScalarShape(KindBool), tag: assocElemOnly, expr: astPrimD(dialect, ast.OpNot, recv.expr)}, nil
 			}
 			if recv.tag == assocCmpAccCand {
 				invDir := assocCmpAccLtCand
@@ -1461,67 +1527,67 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 				out.cmpTrueOnTie = !recv.cmpTrueOnTie
 				return out, nil
 			}
-			return layAssocVal{shape: ScalarShape(KindBool), tag: assocTainted, taintReason: "'not' on accumulator boolean is not associative"}, nil
-		case "sin", "cos", "exp", "sqrt":
+			return layAssocVal{shape: ScalarShape(KindBool), tag: assocTainted, taintReason: fmt.Sprintf("%q on accumulator boolean is not associative", opLabel)}, nil
+		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt:
 			outK := recv.shape.Kind
 			if outK == KindInt {
 				outK = KindFloat
 			}
 			if recv.tag == assocElemOnly {
-				return layAssocVal{shape: ScalarShape(outK), tag: assocElemOnly, expr: astUnary(recv.expr, sel)}, nil
+				return layAssocVal{shape: ScalarShape(outK), tag: assocElemOnly, expr: astPrimD(dialect, op, recv.expr)}, nil
 			}
-			return layAssocVal{shape: ScalarShape(outK), tag: assocTainted, taintReason: fmt.Sprintf("nonlinear %q on accumulator", sel)}, nil
+			return layAssocVal{shape: ScalarShape(outK), tag: assocTainted, taintReason: fmt.Sprintf("nonlinear %q on accumulator", opLabel)}, nil
 		}
 	}
 
 	if len(args) == 1 {
 		rhs := args[0]
-		switch sel {
-		case "+", "-", "*", "/", "%":
+		switch op {
+		case ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv, ast.OpMod:
 			outK := resolveScalarArithKind(recv.shape.Kind, rhs.shape.Kind, false)
 			outSh := ScalarShape(outK)
 			coerceElem := func(e ast.Expr, have Kind) ast.Expr {
 				if outK == KindFloat64 && have == KindInt {
-					return astUnary(e, "f64")
+					return astPrimD(dialect, ast.OpToF64, e)
 				}
 				return e
 			}
 			if recv.tag == assocElemOnly && rhs.tag == assocElemOnly {
-				return layAssocVal{shape: outSh, tag: assocElemOnly, expr: astBin(recv.expr, sel, rhs.expr)}, nil
+				return layAssocVal{shape: outSh, tag: assocElemOnly, expr: astPrimD(dialect, op, recv.expr, rhs.expr)}, nil
 			}
-			if sel == "+" {
-				if okL, leafL, deltaL := asAssocAddLeaf(recv); okL && rhs.tag == assocElemOnly {
+			if op == ast.OpAdd {
+				if okL, leafL, deltaL := asAssocAddLeaf(dialect, recv); okL && rhs.tag == assocElemOnly {
 					rhsE := coerceElem(rhs.expr, rhs.shape.Kind)
 					var newDelta ast.Expr
 					if recv.tag == assocAccLeaf {
 						newDelta = rhsE
 					} else {
-						newDelta = astBin(deltaL, "+", rhsE)
+						newDelta = astPrimD(dialect, ast.OpAdd, deltaL, rhsE)
 					}
 					return layAssocVal{shape: outSh, tag: assocAdd, leafIdx: leafL, expr: newDelta, lazyGuard: recv.lazyGuard}, nil
 				}
 				if recv.tag == assocElemOnly {
-					if okR, leafR, deltaR := asAssocAddLeaf(rhs); okR {
+					if okR, leafR, deltaR := asAssocAddLeaf(dialect, rhs); okR {
 						lhsE := coerceElem(recv.expr, recv.shape.Kind)
 						var newDelta ast.Expr
 						if rhs.tag == assocAccLeaf {
 							newDelta = lhsE
 						} else {
-							newDelta = astBin(lhsE, "+", deltaR)
+							newDelta = astPrimD(dialect, ast.OpAdd, lhsE, deltaR)
 						}
 						return layAssocVal{shape: outSh, tag: assocAdd, leafIdx: leafR, expr: newDelta, lazyGuard: rhs.lazyGuard}, nil
 					}
 				}
 			}
-			if sel == "-" {
+			if op == ast.OpSub {
 				// `acc - delta == acc + (-delta)` is identity-additive, whereas `delta - acc` is NOT associative!
-				if okL, leafL, deltaL := asAssocAddLeaf(recv); okL && rhs.tag == assocElemOnly {
-					negRhs := astUnary(coerceElem(rhs.expr, rhs.shape.Kind), "negated")
+				if okL, leafL, deltaL := asAssocAddLeaf(dialect, recv); okL && rhs.tag == assocElemOnly {
+					negRhs := astPrimD(dialect, ast.OpNeg, coerceElem(rhs.expr, rhs.shape.Kind))
 					var newDelta ast.Expr
 					if recv.tag == assocAccLeaf {
 						newDelta = negRhs
 					} else {
-						newDelta = astBin(deltaL, "+", negRhs)
+						newDelta = astPrimD(dialect, ast.OpAdd, deltaL, negRhs)
 					}
 					return layAssocVal{shape: outSh, tag: assocAdd, leafIdx: leafL, expr: newDelta, lazyGuard: recv.lazyGuard}, nil
 				}
@@ -1529,16 +1595,16 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 			return layAssocVal{
 				shape:       outSh,
 				tag:         assocTainted,
-				taintReason: fmt.Sprintf("non-associative '%s' involving accumulator", sel),
+				taintReason: fmt.Sprintf("non-associative '%s' involving accumulator", opLabel),
 			}, nil
 
-		case "&", "|":
+		case ast.OpAnd, ast.OpOr:
 			outSh := ScalarShape(KindBool)
 			if recv.tag == assocElemOnly && rhs.tag == assocElemOnly {
-				return layAssocVal{shape: outSh, tag: assocElemOnly, expr: astBin(recv.expr, sel, rhs.expr)}, nil
+				return layAssocVal{shape: outSh, tag: assocElemOnly, expr: astPrimD(dialect, op, recv.expr, rhs.expr)}, nil
 			}
 			wantTag := assocBoolAnd
-			if sel == "|" {
+			if op == ast.OpOr {
 				wantTag = assocBoolOr
 			}
 			isAccBool := func(v layAssocVal) (bool, int, ast.Expr) {
@@ -1554,7 +1620,7 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 				pred := rhs.expr
 				lg := true
 				if recv.tag == wantTag {
-					pred = astBin(pL, sel, rhs.expr)
+					pred = astPrimD(dialect, op, pL, rhs.expr)
 					lg = recv.lazyGuard
 				}
 				return layAssocVal{shape: outSh, tag: wantTag, leafIdx: leafL, expr: pred, lazyGuard: lg}, nil
@@ -1563,30 +1629,30 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 				if okR, leafR, pR := isAccBool(rhs); okR {
 					pred := recv.expr
 					if rhs.tag == wantTag {
-						pred = astBin(recv.expr, sel, pR)
+						pred = astPrimD(dialect, op, recv.expr, pR)
 					}
 					return layAssocVal{shape: outSh, tag: wantTag, leafIdx: leafR, expr: pred}, nil
 				}
 			}
-			return layAssocVal{shape: outSh, tag: assocTainted, taintReason: fmt.Sprintf("non-associative '%s' on accumulator", sel)}, nil
+			return layAssocVal{shape: outSh, tag: assocTainted, taintReason: fmt.Sprintf("non-associative '%s' on accumulator", opLabel)}, nil
 
-		case "=", "~=", "<", ">", "<=", ">=":
+		case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
 			outSh := ScalarShape(KindBool)
 			if recv.tag == assocElemOnly && rhs.tag == assocElemOnly {
-				return layAssocVal{shape: outSh, tag: assocElemOnly, expr: astBin(recv.expr, sel, rhs.expr)}, nil
+				return layAssocVal{shape: outSh, tag: assocElemOnly, expr: astPrimD(dialect, op, recv.expr, rhs.expr)}, nil
 			}
-			if sel == "<" || sel == "<=" || sel == ">" || sel == ">=" {
-				trueOnTie := sel == "<=" || sel == ">="
+			if op == ast.OpLt || op == ast.OpLe || op == ast.OpGt || op == ast.OpGe {
+				trueOnTie := op == ast.OpLe || op == ast.OpGe
 				if recv.tag == assocAccLeaf && rhs.tag == assocElemOnly {
 					dir := assocCmpAccGtCand
-					if sel == "<" || sel == "<=" {
+					if op == ast.OpLt || op == ast.OpLe {
 						dir = assocCmpAccLtCand
 					}
 					return layAssocVal{
 						shape:        outSh,
 						tag:          assocCmpAccCand,
 						keyLeaf:      recv.leafIdx,
-						candKeyExpr:  coerceCandKeyExpr(rhs.expr, rhs.shape.Kind, recv.shape.Kind),
+						candKeyExpr:  coerceCandKeyExpr(dialect, rhs.expr, rhs.shape.Kind, recv.shape.Kind),
 						cmpDir:       dir,
 						cmpTrueOnTie: trueOnTie,
 					}, nil
@@ -1594,40 +1660,40 @@ func evalAssocScalarPrim(recv layAssocVal, sel string, args []layAssocVal) (layA
 				if recv.tag == assocElemOnly && rhs.tag == assocAccLeaf {
 					// `cand > acc` <=> `acc < cand`; `cand < acc` <=> `acc > cand`
 					dir := assocCmpAccLtCand
-					if sel == "<" || sel == "<=" {
+					if op == ast.OpLt || op == ast.OpLe {
 						dir = assocCmpAccGtCand
 					}
 					return layAssocVal{
 						shape:        outSh,
 						tag:          assocCmpAccCand,
 						keyLeaf:      rhs.leafIdx,
-						candKeyExpr:  coerceCandKeyExpr(recv.expr, recv.shape.Kind, rhs.shape.Kind),
+						candKeyExpr:  coerceCandKeyExpr(dialect, recv.expr, recv.shape.Kind, rhs.shape.Kind),
 						cmpDir:       dir,
 						cmpTrueOnTie: trueOnTie,
 					}, nil
 				}
 			}
-			return layAssocVal{shape: outSh, tag: assocTainted, taintReason: fmt.Sprintf("comparison '%s' on modified accumulator", sel)}, nil
+			return layAssocVal{shape: outSh, tag: assocTainted, taintReason: fmt.Sprintf("comparison '%s' on modified accumulator", opLabel)}, nil
 		}
 	}
 
 	return layAssocVal{
 		shape:       recv.shape,
 		tag:         assocTainted,
-		taintReason: fmt.Sprintf("unsupported operation %q on accumulator", sel),
+		taintReason: fmt.Sprintf("unsupported operation %q on accumulator", opLabel),
 	}, nil
 }
 
-func coerceCandKeyExpr(e ast.Expr, haveKind, wantKind Kind) ast.Expr {
+func coerceCandKeyExpr(dialect ast.SyntaxDialect, e ast.Expr, haveKind, wantKind Kind) ast.Expr {
 	if wantKind == KindFloat64 && haveKind == KindFloatLit {
-		return astUnary(e, "f64")
+		return astPrimD(dialect, ast.OpToF64, e)
 	}
 	if (wantKind == KindFloat || wantKind == KindFloat64) && haveKind == KindInt {
-		op := "f32"
+		castOp := ast.OpToF32
 		if wantKind == KindFloat64 {
-			op = "f64"
+			castOp = ast.OpToF64
 		}
-		return astUnary(e, op)
+		return astPrimD(dialect, castOp, e)
 	}
 	return e
 }

@@ -8,7 +8,7 @@ import (
 // Selection Folds in ANF Value Smalltalk (`max`, `min`, `argmax`, range `(min, max)`,
 // "last element matching a condition"):
 //
-// Recognizes `inject:into:` bodies where every float leaf `k` of the accumulator is
+// Recognizes fold bodies where every float leaf `k` of the accumulator is
 // either kept unchanged (`selS(k)`) or replaced by a value with zero differentiable
 // dependence on the accumulator (`selN` — comparisons against `acc` are allowed).
 // =============================================================================
@@ -216,7 +216,7 @@ func selCoerceExpr(g *astGen, expr ast.Expr, from, to selItem, zeroAccExpr ast.E
 		} else {
 			fExprs = make([]ast.Expr, len(from.Fields))
 			for i, sn := range from.Shape.SlotNames {
-				fExprs[i] = astUnary(v, sn)
+				fExprs[i] = astSlotRead(v, sn)
 			}
 		}
 		cExprs := make([]ast.Expr, len(from.Fields))
@@ -260,7 +260,7 @@ func selPromoteInit(g *astGen, expr ast.Expr, it selItem, fullInitExpr ast.Expr)
 		v := g.bind("pis", expr)
 		parts := make([]ast.Expr, len(it.Fields))
 		for i, sn := range it.Shape.SlotNames {
-			parts[i] = selPromoteInit(g, astUnary(v, sn), it.Fields[i], fullInitExpr)
+			parts[i] = selPromoteInit(g, astSlotRead(v, sn), it.Fields[i], fullInitExpr)
 		}
 		if len(parts) == 1 {
 			return parts[0]
@@ -309,9 +309,9 @@ func selFixStepLeaves(g *astGen, augExpr ast.Expr, it selItem, stepIdxExpr, plai
 	if IsFloatKind(it.Shape.Kind) && it.Tag == selS {
 		val, prov := g.unpackPair(g.bind("fl", augExpr))
 		wOld, _ := g.unpackPair(prov)
-		isNew := astBin(wOld, "=", astInt(-2))
+		isNew := g.prim(ast.OpEq, wOld, astInt(-2))
 		newProv := astTuple2(stepIdxExpr, plainAccExpr)
-		chosenProv := astKw(isNew, []string{"select:", "else:"}, []ast.Expr{newProv, prov})
+		chosenProv := g.prim(ast.OpSelect, isNew, newProv, prov)
 		return astTuple2(val, chosenProv)
 	}
 	return augExpr
@@ -382,7 +382,7 @@ func selMaskCotangent(g *astGen, dv ast.Expr, cotSh Shape, keepLeaf int, curLeaf
 		if idx == keepLeaf {
 			return dv
 		}
-		return astUnary(astFloat(0.0), "f64")
+		return g.prim(ast.OpToF64, astFloat(0.0))
 	case KindPair:
 		l, r := g.unpackPair(g.bind("mp", dv))
 		ml := selMaskCotangent(g, l, *cotSh.Left, keepLeaf, curLeaf)
@@ -392,7 +392,7 @@ func selMaskCotangent(g *astGen, dv ast.Expr, cotSh Shape, keepLeaf int, curLeaf
 		v := g.bind("ms", dv)
 		flds := make([]ast.Expr, len(cotSh.SlotShapes))
 		for i, sl := range cotSh.SlotShapes {
-			flds[i] = selMaskCotangent(g, astUnary(v, cotSh.SlotNames[i]), sl, keepLeaf, curLeaf)
+			flds[i] = selMaskCotangent(g, astSlotRead(v, cotSh.SlotNames[i]), sl, keepLeaf, curLeaf)
 		}
 		return astShapeCtor(cotSh, flds)
 	}
@@ -464,7 +464,7 @@ func tryPlanSelectionReduce(
 			}
 			tags[st.Dst] = m
 		case opBranch:
-			// Keep `opBranch` folds on the general `scan:into:` path for simplicity.
+			// Keep `opBranch` folds on the general sequential scan path for simplicity.
 			return nil, false, nil
 		default:
 			tainted := false
@@ -540,10 +540,7 @@ func tryPlanSelectionReduce(
 			return ast.Expr{}, nil, err
 		}
 		pe, pi := g.freshParam("se"), g.freshParam("si")
-		indexedArr := g.bind("idxa", astKw(arrExpr, []string{"with:", "collect:"}, []ast.Expr{
-			indices,
-			astBlock([]string{pe, pi}, ast.Body{Result: astTuple2(astIdent(pe), astIdent(pi))}),
-		}))
+		indexedArr := g.bind("idxa", g.zipMap(arrExpr, indices, pe, pi, ast.Body{Result: astTuple2(astIdent(pe), astIdent(pi))}))
 
 		initBound := g.bind("ini", initExpr)
 		augInit := g.bind("agini", selPromoteInit(g, initBound, wantAccItem, initBound))
@@ -575,7 +572,7 @@ func tryPlanSelectionReduce(
 				expr = astInt(int(st.IntVal))
 			case opLitFloat:
 				if st.DstShape.Kind == KindFloat64 {
-					expr = astUnary(astFloat(st.FloatVal), "f64")
+					expr = sg.prim(ast.OpToF64, astFloat(st.FloatVal))
 				} else {
 					expr = astFloat(st.FloatVal)
 				}
@@ -619,13 +616,13 @@ func tryPlanSelectionReduce(
 						expr = parts[st.SlotIdx]
 					}
 				} else {
-					expr = astUnary(sEnv[st.Args[0]], srcIt.Shape.SlotNames[st.SlotIdx])
+					expr = astSlotRead(sEnv[st.Args[0]], srcIt.Shape.SlotNames[st.SlotIdx])
 				}
 			case opSelect:
 				mTag := tags[st.Dst]
 				tCoerced := selCoerceExpr(sg, sEnv[st.Args[1]], tags[st.Args[1]], mTag, zeroAccBound)
 				fCoerced := selCoerceExpr(sg, sEnv[st.Args[2]], tags[st.Args[2]], mTag, zeroAccBound)
-				expr = astKw(sEnv[st.Args[0]], []string{"select:", "else:"}, []ast.Expr{tCoerced, fCoerced})
+				expr = sg.prim(ast.OpSelect, sEnv[st.Args[0]], tCoerced, fCoerced)
 			default:
 				// Plain operation: coerce any augmented `selS` operands to plain values first!
 				coercedArgs := make([]ast.Expr, len(st.Args))
@@ -646,10 +643,10 @@ func tryPlanSelectionReduce(
 		rawRes := selCoerceExpr(sg, sEnv[stepFn.Result], resTag, wantAccItem, zeroAccBound)
 		fixedRes := selFixStepLeaves(sg, rawRes, wantAccItem, idxExpr, plainAccBefore)
 
-		finalAug := g.bind("agf", astKw(indexedArr, []string{"inject:", "into:"}, []ast.Expr{
+		finalAug := g.bind("agf", g.prim(ast.OpFoldLeft, indexedArr,
 			augInit,
 			astBlock([]string{pAug, pPair}, sg.finish(fixedRes)),
-		}))
+		))
 		plainOut := g.bind("selout", selCoerceExpr(g, finalAug, wantAccItem, plainTarget, zeroAccBound))
 
 		tapes := append([]ast.Expr{arrExpr, finalAug}, capExprs...)
@@ -716,9 +713,9 @@ func tryPlanSelectionReduce(
 			}
 			initWinTuple := packTapeTupleExpr(append([]ast.Expr{zArrK, dvMasked}, zCaps...))
 
-			// When `wK >= 0` (step `wK` won): evaluate `stepConstAccAD` at `(snapK, arr at: wK, caps...)`!
+			// When `wK >= 0` (step `wK` won): evaluate `stepConstAccAD` at `(snapK, arr(wK), caps...)`!
 			fg := g.subGen()
-			winElem := fg.bind("wel", astKw(arrExpr, []string{"at:"}, []ast.Expr{wK}))
+			winElem := fg.bind("wel", fg.prim(ast.OpAt, arrExpr, wK))
 			stepIns := append([]ast.Expr{snapK, winElem}, capExprs...)
 			_, stepTapes, err := stepConstAccAD.emitFwd(fg, stepIns)
 			if err != nil {
@@ -734,11 +731,11 @@ func tryPlanSelectionReduce(
 				dArrK = astZeroCot()
 			} else {
 				pi := fg.freshParam("i")
-				dArrK = fg.bind("oh", astKw(indices, []string{"collect:"}, []ast.Expr{
+				dArrK = fg.bind("oh", fg.prim(ast.OpMap, indices,
 					astBlock([]string{pi}, ast.Body{
-						Result: astCondMux(astBin(astIdent(pi), "=", wK), dElemWin, zElemBound, elemCotSh),
+						Result: fg.condMux(fg.prim(ast.OpEq, astIdent(pi), wK), dElemWin, zElemBound, elemCotSh),
 					}),
-				}))
+				))
 			}
 			zAccK, err := buildZeroExpr(fg, accCotSh, dimWitness)
 			if err != nil {
@@ -746,10 +743,10 @@ func tryPlanSelectionReduce(
 			}
 			stepWinTuple := packTapeTupleExpr(append([]ast.Expr{dArrK, zAccK}, stepGrads[2:]...))
 
-			leafContrib := g.bind("lfc", astKw(astBin(wK, "=", astInt(-1)), []string{"ifTrue:", "ifFalse:"}, []ast.Expr{
+			leafContrib := g.bind("lfc", g.prim(ast.OpIf, g.prim(ast.OpEq, wK, astInt(-1)),
 				astBlock(nil, tg.finish(initWinTuple)),
 				astBlock(nil, fg.finish(stepWinTuple)),
-			}))
+			))
 			parts := unpackTapeTupleExpr(g, leafContrib, contribShapes)
 			if arrCotSh.Kind != KindZeroCot {
 				dArrTotal = g.bind("dar", buildAddCotExpr(g, arrCotSh, dArrTotal, parts[0]))
@@ -773,40 +770,40 @@ func tryPlanSelectionReduce(
 func emitSinglePlainANFOp(g *astGen, fn *anfFunc, st anfStmt, args []ast.Expr, caps []ast.Expr) ast.Expr {
 	switch st.Op {
 	case opUnary:
-		if st.StrOp == "iota" {
-			return astUnary(astInt(st.Start), "iota")
+		if st.Prim == ast.OpIota {
+			return g.prim(ast.OpIota, astInt(st.Start))
 		}
-		return astUnary(args[0], st.StrOp)
+		return g.prim(st.Prim, args[0])
 	case opBinary:
-		return astBin(args[0], st.StrOp, args[1])
+		return g.prim(st.Prim, args[0], args[1])
 	case opViewAt:
-		return astKw(args[0], []string{"at:"}, []ast.Expr{args[1]})
+		return g.prim(ast.OpAt, args[0], args[1])
 	case opViewRotate:
-		return astKw(args[0], []string{"rotate:"}, []ast.Expr{args[1]})
+		return g.prim(ast.OpRotate, args[0], args[1])
 	case opViewSlice:
-		return astKw(args[0], []string{"sliceFrom:", "dropLast:"}, []ast.Expr{astInt(st.Start), astInt(st.DropLast)})
+		return g.prim(ast.OpSlice, args[0], astInt(st.Start), astInt(st.DropLast))
 	case opViewShift3D:
-		return astKw(args[0], []string{"shift3d:", "by:"}, []ast.Expr{args[1], args[2]})
+		return g.prim(ast.OpShift3D, args[0], args[1], args[2])
 	case opMap:
 		pe := g.freshParam("el")
 		sg := g.subGen()
 		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pe)}, caps...))
-		return astKw(args[0], []string{"collect:"}, []ast.Expr{astBlock([]string{pe}, sg.finish(subOut))})
+		return g.prim(ast.OpMap, args[0], astBlock([]string{pe}, sg.finish(subOut)))
 	case opZip:
 		pa, pb := g.freshParam("ea"), g.freshParam("eb")
 		sg := g.subGen()
 		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pb)}, caps...))
-		return astKw(args[0], []string{"with:", "collect:"}, []ast.Expr{args[1], astBlock([]string{pa, pb}, sg.finish(subOut))})
+		return g.zipMap(args[0], args[1], pa, pb, sg.finish(subOut))
 	case opReduce:
 		pa, pe := g.freshParam("acc"), g.freshParam("el")
 		sg := g.subGen()
 		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pe)}, caps...))
-		return astKw(args[0], []string{"inject:", "into:"}, []ast.Expr{args[1], astBlock([]string{pa, pe}, sg.finish(subOut))})
+		return g.prim(ast.OpFoldLeft, args[0], args[1], astBlock([]string{pa, pe}, sg.finish(subOut)))
 	case opScan:
 		pa, pe := g.freshParam("acc"), g.freshParam("el")
 		sg := g.subGen()
 		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pe)}, caps...))
-		return astKw(args[0], []string{"scan:", "into:"}, []ast.Expr{args[1], astBlock([]string{pa, pe}, sg.finish(subOut))})
+		return g.prim(ast.OpScan, args[0], args[1], astBlock([]string{pa, pe}, sg.finish(subOut)))
 	}
 	_ = fn
 	return astZeroCot()
