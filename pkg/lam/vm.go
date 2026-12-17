@@ -1,6 +1,7 @@
 package lam
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -446,15 +447,17 @@ type vmEnv struct {
 
 // VM executes Value Smalltalk AST programs while recording exact hardware-aligned `W_dyn` op counts.
 type VM struct {
-	Corpus      *ast.Corpus
-	Shapes      map[string]ast.ShapeDecl
-	Consts      map[string]ast.ConstDecl
-	ConstCache  map[string]Value
-	ModMethods  map[string]ast.MethodDecl
-	Steps       int
-	OpHalfUnits int64 // exact dynamic weighted op accumulator in half-units (2 = 1.0, 3 = 1.5, 8 = 4.0)
-	MaxSteps    int
-	depth       int
+	Corpus        *ast.Corpus
+	Shapes        map[string]ast.ShapeDecl
+	Consts        map[string]ast.ConstDecl
+	ConstCache    map[string]Value
+	ModMethods    map[string]ast.MethodDecl
+	Steps         int
+	OpHalfUnits   int64 // exact dynamic weighted op accumulator in half-units (2 = 1.0, 3 = 1.5, 8 = 4.0)
+	MaxSteps      int
+	depth         int
+	peCache       map[string]*PEResult
+	peKnownConsts map[string]Value
 
 	// Untaken-arm shape inference for `ifTrue:ifFalse:` is a symbolic compile of
 	// the arm; it is cached per block and capture signature so a branch inside a
@@ -489,12 +492,13 @@ func NewVM(c *ast.Corpus) *VM {
 		c = &ast.Corpus{Module: "Main"}
 	}
 	return &VM{
-		Corpus:      c,
-		Shapes:      c.ShapeMap(),
-		Consts:      c.ConstMap(),
-		ConstCache:  map[string]Value{},
+		Corpus:     c,
+		Shapes:     c.ShapeMap(),
+		Consts:     c.ConstMap(),
+		ConstCache: map[string]Value{},
 		ModMethods: c.ModuleMethodMap(),
 		MaxSteps:   DefaultMaxSteps,
+		peCache:    map[string]*PEResult{},
 	}
 }
 
@@ -656,21 +660,91 @@ func coerceValueToSymbolicReturn(v Value, retSym Shape) Value {
 	return v
 }
 
+func formatVMShapesCacheKey(prefix string, shapes []Shape) string {
+	var sb strings.Builder
+	sb.WriteString(prefix)
+	sb.WriteByte('(')
+	for i, s := range shapes {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(s.String())
+	}
+	sb.WriteByte(')')
+	return sb.String()
+}
+
+func (vm *VM) vmPEOptions() PEOptions {
+	return PEOptions{
+		HoistInlineConstArrays:   true,
+		EnforceLazyIotaStepLimit: true,
+		MaxSteps:                 vm.MaxSteps,
+	}
+}
+
+func (vm *VM) evalBodyWithPEOverlay(body ast.Body, env *vmEnv, peRes *PEResult) (Value, error) {
+	if peRes == nil {
+		return vm.EvalBody(body, env)
+	}
+	for k, v := range peRes.KnownConsts {
+		if _, declared := vm.Consts[k]; declared {
+			vm.ConstCache[k] = v
+		}
+	}
+	prevOverlay := vm.peKnownConsts
+	vm.peKnownConsts = peRes.KnownConsts
+	res, err := vm.EvalBody(peRes.Body, env)
+	vm.peKnownConsts = prevOverlay
+	return res, err
+}
+
 // EvalKernel executes a typed `kernel` entrypoint on `args` and specializes unconstrained literal constants to `kd.ReturnType`.
 func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 	if len(args) != len(kd.Params) {
 		return Value{}, fmt.Errorf("kernel %s expects %d arguments, got %d", kd.Selector, len(kd.Params), len(args))
 	}
+	paramNames := make([]string, len(kd.Params))
+	paramShapes := make([]Shape, len(kd.Params))
 	env := &vmEnv{vars: make(map[string]Value, len(args))}
 	for i, p := range kd.Params {
+		paramNames[i] = p.Name
+		paramShapes[i] = args[i].Shape
 		env.vars[p.Name] = args[i]
 	}
-	res, err := vm.EvalBody(kd.Body, env)
+	if vm.peCache == nil {
+		vm.peCache = map[string]*PEResult{}
+	}
+	cacheKey := formatVMShapesCacheKey("K:"+kd.Selector, paramShapes)
+	peRes, cached := vm.peCache[cacheKey]
+	anon := 0
+	var retSym Shape
+	var hasRetSym bool
+	if rs, rErr := ResolveTypeExpr(vm.Corpus, kd.ReturnType, nil, &anon, true); rErr == nil {
+		retSym = rs
+		hasRetSym = true
+	}
+	if !cached {
+		var peErr error
+		opts := vm.vmPEOptions()
+		if hasRetSym {
+			opts.ReturnShape = &retSym
+		}
+		peRes, peErr = PartialEvalBody(vm.Corpus, kd.Body, false, Shape{}, paramNames, paramShapes, opts)
+		if peErr != nil {
+			var ctf *CompileTimeFaultError
+			if errors.As(peErr, &ctf) {
+				return Value{}, peErr
+			}
+			peRes = nil
+		}
+		vm.peCache[cacheKey] = peRes
+	}
+
+	res, err := vm.evalBodyWithPEOverlay(kd.Body, env, peRes)
 	if err != nil {
 		return Value{}, err
 	}
-	anon := 0
-	if retSym, rErr := ResolveTypeExpr(vm.Corpus, kd.ReturnType, nil, &anon, true); rErr == nil {
+	if hasRetSym {
 		res = coerceValueToSymbolicReturn(res, retSym)
 	} else {
 		defShape := DefaultConcreteShape(res.Shape)
@@ -686,20 +760,54 @@ func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 func (vm *VM) EvalMethod(md ast.MethodDecl, inputs []Value) (Value, error) {
 	env := &vmEnv{vars: map[string]Value{}}
 	idx := 0
+	var selfShape Shape
 	if md.IsInstance {
 		if len(inputs) != 1+len(md.Params) {
 			return Value{}, fmt.Errorf("%s expects self + %d args, got %d values", md.Key(), len(md.Params), len(inputs))
 		}
 		env.hasSelf = true
 		env.self = inputs[0]
+		selfShape = inputs[0].Shape
 		idx = 1
 	} else if len(inputs) != len(md.Params) {
 		return Value{}, fmt.Errorf("%s expects %d args, got %d", md.Key(), len(md.Params), len(inputs))
 	}
+	hasQuotInput := md.IsInstance && inputs[0].Kind == KindQuot
+	paramShapes := make([]Shape, len(md.Params))
 	for i, p := range md.Params {
-		env.vars[p] = inputs[idx+i]
+		v := inputs[idx+i]
+		if v.Kind == KindQuot {
+			hasQuotInput = true
+		}
+		paramShapes[i] = v.Shape
+		env.vars[p] = v
 	}
-	return vm.EvalBody(md.Body, env)
+	var peRes *PEResult
+	if !hasQuotInput {
+		if vm.peCache == nil {
+			vm.peCache = map[string]*PEResult{}
+		}
+		allSh := paramShapes
+		if md.IsInstance {
+			allSh = append([]Shape{selfShape}, paramShapes...)
+		}
+		cacheKey := formatVMShapesCacheKey("M:"+md.Key(), allSh)
+		var cached bool
+		peRes, cached = vm.peCache[cacheKey]
+		if !cached {
+			var peErr error
+			peRes, peErr = PartialEvalBody(vm.Corpus, md.Body, md.IsInstance, selfShape, md.Params, paramShapes, vm.vmPEOptions())
+			if peErr != nil {
+				var ctf *CompileTimeFaultError
+				if errors.As(peErr, &ctf) {
+					return Value{}, peErr
+				}
+				peRes = nil
+			}
+			vm.peCache[cacheKey] = peRes
+		}
+	}
+	return vm.evalBodyWithPEOverlay(md.Body, env, peRes)
 }
 
 // EvalBodyWithParams evaluates a standalone `ast.Body` binding `paramNames[i] = inputs[i]`.
@@ -708,10 +816,28 @@ func (vm *VM) EvalBodyWithParams(body ast.Body, paramNames []string, inputs []Va
 		return Value{}, fmt.Errorf("expected %d inputs, got %d", len(paramNames), len(inputs))
 	}
 	env := &vmEnv{vars: make(map[string]Value, len(inputs))}
+	hasQuotInput := false
+	paramShapes := make([]Shape, len(inputs))
 	for i, p := range paramNames {
+		if inputs[i].Kind == KindQuot {
+			hasQuotInput = true
+		}
+		paramShapes[i] = inputs[i].Shape
 		env.vars[p] = inputs[i]
 	}
-	return vm.EvalBody(body, env)
+	var peRes *PEResult
+	if !hasQuotInput {
+		var peErr error
+		peRes, peErr = PartialEvalBody(vm.Corpus, body, false, Shape{}, paramNames, paramShapes, vm.vmPEOptions())
+		if peErr != nil {
+			var ctf *CompileTimeFaultError
+			if errors.As(peErr, &ctf) {
+				return Value{}, peErr
+			}
+			peRes = nil
+		}
+	}
+	return vm.evalBodyWithPEOverlay(body, env, peRes)
 }
 
 func (vm *VM) EvalBody(body ast.Body, env *vmEnv) (Value, error) {
@@ -759,6 +885,11 @@ func (vm *VM) EvalBody(body ast.Body, env *vmEnv) (Value, error) {
 }
 
 func (vm *VM) evalConst(name string) (Value, error) {
+	if vm.peKnownConsts != nil {
+		if v, ok := vm.peKnownConsts[name]; ok {
+			return v, nil
+		}
+	}
 	if v, ok := vm.ConstCache[name]; ok {
 		return v, nil
 	}
@@ -1507,6 +1638,18 @@ func (vm *VM) compileBranchArmShape(q Value, concreteInts bool) (Shape, error) {
 	sc.heapScopes = [][]string{nil}
 	sc.polyScopes = []map[polySpecKey]SymVal{{}}
 	sc.nextPolyID = 0
+	if len(vm.ConstCache) > 0 || len(vm.peKnownConsts) > 0 {
+		merged := make(map[string]Value, len(vm.ConstCache)+len(vm.peKnownConsts))
+		for k, v := range vm.ConstCache {
+			merged[k] = v
+		}
+		for k, v := range vm.peKnownConsts {
+			merged[k] = v
+		}
+		sc.knownConsts = merged
+	} else {
+		sc.knownConsts = vm.ConstCache
+	}
 	symQ := valToScratchSymInts(sc, q, concreteInts)
 	out, err := sc.execBlock(symQ, nil, "ifTrue:ifFalse:")
 	if err != nil {
