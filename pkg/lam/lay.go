@@ -393,6 +393,10 @@ type LayStmt struct {
 	CustomArgVals  []LayVal
 	CustomOutVal   LayVal
 	CustomTapeID   string
+
+	// HostConds (populated only for `@grad` synthesis) maps each comparison in `PlyBody` that depends only on host
+	// values, by `hostCondKey`, to the host `Bool` variable holding the same comparison.
+	HostConds map[string]string
 }
 
 // LayLeafABI describes one flattened runtime ABI argument or return slot of a `.lay` `kernel`.
