@@ -2262,3 +2262,20 @@ func (p *scalaLamParser) parsePrimaryExpr(scope map[string]string, used map[stri
 		return Expr{}, p.errAt(tok, "unexpected token %q in expression", tok.Text)
 	}
 }
+
+// ParseScalaBody parses a Scala-lite `.lam` block body expression with `paramNames` in scope
+// (defaulting to `x0..x7` when `paramNames` is empty for expression-level unit tests).
+func ParseScalaBody(src string, paramNames ...string) (Body, error) {
+	if len(paramNames) == 0 {
+		paramNames = []string{"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"}
+	}
+	wrapped := fmt.Sprintf("package probe\ndef probeBody(%s) = {\n%s\n}\n", strings.Join(paramNames, ", "), src)
+	c, err := ParseScalaLam(wrapped)
+	if err != nil {
+		return Body{}, err
+	}
+	if len(c.Methods) == 0 {
+		return Body{}, fmt.Errorf("internal error: missing probeBody method")
+	}
+	return c.Methods[0].Body, nil
+}

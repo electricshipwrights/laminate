@@ -1,0 +1,19 @@
+// Bracketed Pegasus secant root-finder step state in Laminate stdlib (.lam).
+package stdlib.pegasus
+
+import stdlib.math.*
+
+case class PegasusBracket(a, fa, b, fb, steps) {
+  def nextCandidate = {
+    val w = select(fa * fb > 0.0, 0.5, fa / (fa - fb).nonZero)
+    a + (b - a) * w
+  }
+
+  def updateAt(xNew, fNew) = {
+    val sameSign = fb * fNew > 0.0
+    val damp = fb / (fb + fNew).nonZero
+    val nextA = select(sameSign, a, b)
+    val nextFa = select(sameSign, fa * damp, fb)
+    PegasusBracket(nextA, nextFa, xNew, fNew, steps - 1)
+  }
+}

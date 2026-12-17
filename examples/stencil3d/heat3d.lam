@@ -1,20 +1,17 @@
-"Per-cell 3D 7-point Laplacian & explicit Euler plies in Laminate Value Smalltalk (.lam)"
-"heat3d.lam + heat3d.lay form the two halves of module Heat3d."
+// Per-cell 3D 7-point Laplacian & explicit Euler plies in Laminate Scala-lite (.lam).
+// Companion to heat3d.lay as the two halves of package heat3d.
+package heat3d
 
-module Heat3d
+case class HeatCell(u, lap) {
+  def withLapFromNeighbors(xPair, yPair, zPair) = {
+    val (px, mx) = xPair
+    val (py, my) = yPair
+    val (pz, mz) = zPair
+    val nextLap = u * -6.0 + px.u + mx.u + py.u + my.u + pz.u + mz.u
+    HeatCell(u, nextLap)
+  }
 
-shape HeatCell {
-    Float u.
-    Float lap
+  def advance(dtAlpha) = {
+    HeatCell(u + dtAlpha * lap, lap)
+  }
 }
-
-HeatCell >> withLapFromNeighbors: nbs [
-    | px mx py my pz mz lap |
-    { px. mx. py. my. pz. mz } := nbs.
-    lap := (self u * -6.0) + px u + mx u + py u + my u + pz u + mz u.
-    HeatCell u: self u lap: lap
-]
-
-HeatCell >> advanceDtAlpha: dtAlpha [
-    HeatCell u: self u + (dtAlpha * self lap) lap: self lap
-]

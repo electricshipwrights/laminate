@@ -733,6 +733,77 @@ func (e Expr) EffectiveOp() PrimOp {
 	return OpNone
 }
 
+// DefaultScalaLamPrimitives documents the 35 base `.lam` primitives of Laminate Scala-lite (`docs/language.md` §5.1).
+var DefaultScalaLamPrimitives = []PrimitiveInfo{
+	// Scalar Arithmetic (6)
+	{Name: "+", Category: "arith", Effect: "a + b -> Num", Desc: "Addition (I32 + I32 -> I32, else F32/F64; mixed F32+F64 requires .toF64/.toF32)"},
+	{Name: "-", Category: "arith", Effect: "a - b -> Num", Desc: "Subtraction (I32 - I32 -> I32, else F32/F64; mixed F32-F64 requires .toF64/.toF32)"},
+	{Name: "*", Category: "arith", Effect: "a * b -> Num", Desc: "Multiplication (I32 * I32 -> I32, else F32/F64; mixed F32*F64 requires .toF64/.toF32)"},
+	{Name: "/", Category: "arith", Effect: "a / b -> Num", Desc: "Division (Euclidean I32 / I32, or F32/F64 division)"},
+	{Name: "%", Category: "arith", Effect: "a % b -> I32", Desc: "Euclidean integer remainder (I32 % I32)"},
+	{Name: "unary_-", Category: "arith", Effect: "-x -> Num", Desc: "Unary arithmetic negation (-x)"},
+
+	// Transcendentals (4)
+	{Name: "sin", Category: "math", Effect: "x.sin -> Float", Desc: "Sine in radians (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
+	{Name: "cos", Category: "math", Effect: "x.cos -> Float", Desc: "Cosine in radians (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
+	{Name: "exp", Category: "math", Effect: "x.exp -> Float", Desc: "Natural exponential e^x (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
+	{Name: "sqrt", Category: "math", Effect: "x.sqrt -> Float", Desc: "Square root (SFU: 4.0/28.0 W_dyn, clamps tiny [-1e-6, 0] to 0)"},
+
+	// Precision Casts (2)
+	{Name: "toF32", Category: "prec", Effect: "x.toF32 -> Val", Desc: "Scalar & recursive composite precision cast to F32 (0 ops on C99)"},
+	{Name: "toF64", Category: "prec", Effect: "x.toF64 -> Val", Desc: "Scalar & recursive composite precision cast to F64 (double on C99, df64 on Metal)"},
+
+	// Comparisons & Logic (9)
+	{Name: "==", Category: "cmp", Effect: "a == b -> Bool", Desc: "Structural leafwise equality (scalars, tuples, or value case classes)"},
+	{Name: "!=", Category: "cmp", Effect: "a != b -> Bool", Desc: "Structural leafwise inequality (scalars, tuples, or value case classes)"},
+	{Name: "<", Category: "cmp", Effect: "a < b -> Bool", Desc: "Scalar less-than"},
+	{Name: ">", Category: "cmp", Effect: "a > b -> Bool", Desc: "Scalar greater-than"},
+	{Name: "<=", Category: "cmp", Effect: "a <= b -> Bool", Desc: "Scalar less-than-or-equal"},
+	{Name: ">=", Category: "cmp", Effect: "a >= b -> Bool", Desc: "Scalar greater-than-or-equal"},
+	{Name: "!", Category: "logic", Effect: "!b -> Bool", Desc: "Boolean negation"},
+	{Name: "&&", Category: "logic", Effect: "a && b -> Bool", Desc: "Fault-masking boolean AND (select(a, b, false) per-thread)"},
+	{Name: "||", Category: "logic", Effect: "a || b -> Bool", Desc: "Fault-masking boolean OR (select(a, true, b) per-thread)"},
+
+	// Conditionals (2)
+	{Name: "select", Category: "mux", Effect: "select(c, t, f) -> Val", Desc: "Eager branchless MUX discarding unselected fault taints"},
+	{Name: "if", Category: "ctrl", Effect: "if (c) t else f -> Val", Desc: "Structured lazy conditional evaluating only the chosen arm"},
+
+	// Arr Construction & Views (7)
+	{Name: "Arr", Category: "view", Effect: "Arr(e0, e1, ...) -> Arr[T, K]", Desc: "Compile-time fixed-size register array literal (K >= 1)"},
+	{Name: "until", Category: "view", Effect: "0 until K -> Arr[I32, K]", Desc: "0-based register index range [0 .. K-1] (K integer literal)"},
+	{Name: "apply", Category: "view", Effect: "arr(idx) -> T", Desc: "0-based bounds-tainted indexed element read (1.5 W_dyn)"},
+	{Name: "size", Category: "view", Effect: "arr.size -> I32", Desc: "Array length as I32"},
+	{Name: "rotate", Category: "view", Effect: "arr.rotate(k) -> Arr[T, K]", Desc: "Zero-copy cyclic 1D shift out(i) = arr((i + k) mod K)"},
+	{Name: "slice", Category: "view", Effect: "arr.slice(from, dropLast) -> Arr[T, M]", Desc: "Zero-copy subview arr[from : K - dropLast]"},
+	{Name: "shift3d", Category: "view", Effect: "arr.shift3d(dims, delta) -> Arr[T, K]", Desc: "Zero-copy cyclic 3D lattice shift over (nx, ny, nz)"},
+
+	// Arr Combinators & Implicit Equation AD (5)
+	{Name: "map", Category: "soac", Effect: "arr.map { x => ... } -> Arr[B, K]", Desc: "Per-thread pull-array map across elements"},
+	{Name: "zip", Category: "soac", Effect: "a.zip(b) -> Arr[(A, B), K]", Desc: "Per-thread zero-copy pull-array zip"},
+	{Name: "foldLeft", Category: "soac", Effect: "arr.foldLeft(init) { (acc, x) => ... } -> Acc", Desc: "Bounded register fold (parallel sum/selection AD or scan replay)"},
+	{Name: "scan", Category: "soac", Effect: "arr.scan(init) { (acc, x) => ... } -> Arr[Acc, K]", Desc: "K-element post-step prefix scan [s_1, ..., s_K]"},
+	{Name: "solves", Category: "solver", Effect: "x.solves(resTol) { s => ... } -> X", Desc: "O(1)-register Implicit-Function-Theorem AD over 1 <= K <= 4 float unknowns"},
+}
+
+// DefaultScalaLayPrimitives documents the `.lay` runtime-buffer stage primitives of Laminate (`docs/language.md` §5.2).
+var DefaultScalaLayPrimitives = []PrimitiveInfo{
+	{Name: "size", Category: "dim", Effect: "buf.size / view.size -> I32", Desc: "Host/register I32 length witnessing dimension N (0 DRAM)"},
+	{Name: "rows", Category: "dim", Effect: "mat.rows -> I32", Desc: "Row count of Buf2D[T, M, N] witnessing M (0 DRAM)"},
+	{Name: "cols", Category: "dim", Effect: "mat.cols -> I32", Desc: "Column count of Buf2D[T, M, N] witnessing N (0 DRAM)"},
+	{Name: "view", Category: "view", Effect: "buf.view -> View[T, N]", Desc: "Zero-DRAM lazy pull view over Buf[T, N]"},
+	{Name: "until", Category: "view", Effect: "0 until N -> View[I32, N]", Desc: "Zero-DRAM lazy index range over witnessed dimension N"},
+	{Name: "zip", Category: "view", Effect: "a.zip(b) -> View[(A, B), N]", Desc: "Zero-DRAM lazy zip over matching 1D Buf/View"},
+	{Name: "shift3d", Category: "view", Effect: "u.shift3d(dims, delta, Halo.*) -> View[T, N]", Desc: "Zero-copy 3D stencil view with Halo.Periodic or Halo.Zero"},
+	{Name: "map", Category: "stage", Effect: "v.map {...}: View | buf.map {...}: Buf", Desc: "Zero-DRAM View transform, or 1 fused N-thread GPU dispatch on Buf"},
+	{Name: "toBuf", Category: "stage", Effect: "v.toBuf -> Buf[T, N]", Desc: "1 fused N-thread GPU dispatch materializing View[T, N]"},
+	{Name: "unzipToBuf", Category: "stage", Effect: "v.unzipToBuf -> (Buf[T1, N], ...)", Desc: "1 fused N-thread SoA GPU dispatch splitting View[(T1..Tk), N]"},
+	{Name: "tabulate2d", Category: "stage", Effect: "rows.tabulate2d(cols) { (r, c) => ... } -> Buf2D[Out, M, N]", Desc: "1 fused M*N 2D GPU dispatch materializing Buf2D"},
+	{Name: "fold", Category: "stage", Effect: "xs.fold(zero) { (a, b) => ... } -> Acc", Desc: "Deterministic 2-pass GPU tree reduction over recognized associative forms"},
+	{Name: "sum", Category: "stage", Effect: "xs.sum -> Acc", Desc: "Deterministic 2-pass additive GPU tree reduction (sugar for fold(0)(+))"},
+	{Name: "reduce2d", Category: "stage", Effect: "rows.reduce2d(cols, zero) { (r, c) => ... } -> Buf[Acc, M]", Desc: "2D tiled/split-K GPU additive contraction across M*P threads (0 M*P spill)"},
+	{Name: "if", Category: "ctrl", Effect: "if (cond) branchA else branchB -> R", Desc: "Host-dispatched stage conditional over non-View result"},
+}
+
 // DefaultSmalltalkLamPrimitives documents the 36 base `.lam` primitives of Value Smalltalk for CLI help and validation.
 var DefaultSmalltalkLamPrimitives = []PrimitiveInfo{
 	// Scalar Arithmetic (6)

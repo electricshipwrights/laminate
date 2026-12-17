@@ -1,0 +1,19 @@
+// 3D Euclidean vector algebra in Laminate stdlib (.lam).
+package stdlib.vec3
+
+import stdlib.math.*
+
+case class Vec3(x, y, z) {
+  def +(other) = Vec3(x + other.x, y + other.y, z + other.z)
+  def -(other) = Vec3(x - other.x, y - other.y, z - other.z)
+  def *(s) = Vec3(x * s, y * s, z * s)
+  def scale(s) = Vec3(x * s, y * s, z * s)
+  def unary_- = Vec3(-x, -y, -z)
+  def dot(other) = x * other.x + y * other.y + z * other.z
+  def cross(other) = Vec3(
+    y * other.z - z * other.y,
+    z * other.x - x * other.z,
+    x * other.y - y * other.x,
+  )
+  def normSq = x.sq + y.sq + z.sq
+}

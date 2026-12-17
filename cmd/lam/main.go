@@ -64,7 +64,27 @@ func loadCorpus(path string) (*ast.Corpus, error) {
 func countImportedMethods(c *ast.Corpus) int {
 	n := 0
 	for _, m := range c.Methods {
-		if m.ImportedFrom != "" {
+		if !m.IsSynthesized && m.ImportedFrom != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func countUserMethods(c *ast.Corpus) int {
+	n := 0
+	for _, m := range c.Methods {
+		if !m.IsSynthesized {
+			n++
+		}
+	}
+	return n
+}
+
+func countUserKernels(c *ast.Corpus) int {
+	n := 0
+	for _, k := range c.Kernels {
+		if !k.IsSynthesized {
 			n++
 		}
 	}
@@ -139,7 +159,7 @@ func cmdCheck(args []string) error {
 	}
 	led := c.ComputeLedger()
 	fmt.Printf("\nSummary: %d/%d passed | Shapes: %d | Methods: %d (%d [inst], %d [mod]) | Kernels: %d | L_static: %.2f (L_compute: %.2f + L_plumbing: %.2f)\n",
-		passed, len(results), led.ShapeCount, len(c.Methods), led.InstanceMethods, led.ModuleMethods, len(c.Kernels),
+		passed, len(results), led.ShapeCount, countUserMethods(c), led.InstanceMethods, led.ModuleMethods, countUserKernels(c),
 		led.LStatic(), led.LCompute(), led.LPlumbing())
 
 	if *checkGrad {
@@ -193,7 +213,7 @@ func cmdStats(args []string) error {
 	fmt.Printf("=== Laminate Static Cost Ledger (Module: %s) ===\n", c.Module)
 	if len(c.Imports) > 0 {
 		impMethods := countImportedMethods(c)
-		localMethods := len(c.Methods) - impMethods
+		localMethods := countUserMethods(c) - impMethods
 		fmt.Printf("  Imports:             %8d  (%d local methods + %d reachable imported methods)\n",
 			len(c.Imports), localMethods, impMethods)
 	}
@@ -204,9 +224,9 @@ func cmdStats(args []string) error {
 			ast.UnitsToScore(led.ConstCompUnits+led.ConstPlumbUnits), led.ConstCount)
 	}
 	fmt.Printf("  Methods:             %8.2f  (%d methods: %d [inst], %d [mod], +2.00 framing each)\n",
-		ast.UnitsToScore(led.DictCompUnits+led.DictPlumbUnits), len(c.Methods), led.InstanceMethods, led.ModuleMethods)
+		ast.UnitsToScore(led.DictCompUnits+led.DictPlumbUnits), countUserMethods(c), led.InstanceMethods, led.ModuleMethods)
 	fmt.Printf("  Kernels:             %8.2f  (%d kernels, +1.00 framing each)\n",
-		led.LEntry(), len(c.Kernels))
+		led.LEntry(), countUserKernels(c))
 	fmt.Printf("  L_compute:           %8.2f\n", led.LCompute())
 	fmt.Printf("  L_plumbing:          %8.2f  (%d plumbing tokens * 0.05)\n", led.LPlumbing(), led.PlumbingUnits)
 	fmt.Printf("  L_static:            %8.2f\n", led.LStatic())
@@ -234,9 +254,12 @@ func cmdStats(args []string) error {
 		}
 	}
 
-	if c.IsLay && len(c.Kernels) > 0 {
+	if c.IsLay && countUserKernels(c) > 0 {
 		fmt.Printf("\n=== .lay Stage & Memory Ledger ===\n")
 		for _, kd := range c.Kernels {
+			if kd.IsSynthesized {
+				continue
+			}
 			plan, pErr := lam.LowerLayKernel(c, kd)
 			if pErr != nil {
 				return fmt.Errorf("kernel %s: %w", kd.Selector, pErr)
@@ -272,9 +295,12 @@ func cmdStats(args []string) error {
 		}
 	}
 
-	if len(c.Kernels) > 0 {
+	if countUserKernels(c) > 0 {
 		fmt.Printf("\n=== Kernels ===\n")
 		for _, kd := range c.Kernels {
+			if kd.IsSynthesized {
+				continue
+			}
 			eStatic := ast.UnitsToScore(led.EntryUnitsByID[kd.Selector])
 			if dynRep != nil {
 				if ed, ok := dynRep.ByProblem[kd.Selector]; ok {

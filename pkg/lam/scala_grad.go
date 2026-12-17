@@ -448,7 +448,7 @@ func synthesizeOneScalaScalarGrad(c *ast.Corpus, spec *ast.ScalaGradSpec) error 
 		for i, ts := range ad.TapeShapes {
 			cts := DefaultConcreteShape(ts)
 			sn := fmt.Sprintf("s%d", i+1)
-			tapeSlots = append(tapeSlots, ast.SlotDecl{Name: sn, Type: ShapeToTypeExprWithShapes(shapeMap, cts)})
+			tapeSlots = append(tapeSlots, ast.SlotDecl{Name: sn, Type: ShapeToTypeExprWithMap(shapeMap, cts)})
 			tapeSlotNames = append(tapeSlotNames, sn)
 			tapeSlotShapes = append(tapeSlotShapes, cts)
 		}
@@ -1877,7 +1877,7 @@ func compileScalaStagePlanAD(
 			if !ok || meta.Dim.HostVar != "" {
 				return
 			}
-			elTy := ShapeToTypeExprWithShapes(fullShapeMap, DefaultConcreteShape(meta.ElemShape))
+			elTy := ShapeToTypeExprWithMap(fullShapeMap, DefaultConcreteShape(meta.ElemShape))
 			dimSpec := parseDimStringToSpec(meta.Dim.Display())
 			te := ast.TypeExpr{
 				Kind:     ast.TypeArray,
@@ -1904,7 +1904,7 @@ func compileScalaStagePlanAD(
 			tapeItems = append(tapeItems, scalaTapeItem{
 				ssaVar:      sv,
 				origHostVar: origID,
-				typeExpr:    ShapeToTypeExprWithShapes(fullShapeMap, DefaultConcreteShape(sh)),
+				typeExpr:    ShapeToTypeExprWithMap(fullShapeMap, DefaultConcreteShape(sh)),
 			})
 		}
 	}

@@ -1237,7 +1237,7 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 	if v.Kind == LayValHost {
 		return v, nil
 	}
-	if v.Kind == LayValBuf && v.View != nil && v.View.Dim.Concrete > 0 && l.dialect() != ast.DialectScala {
+	if v.Kind == LayValBuf && v.View != nil && v.View.Dim.Concrete > 0 && (l.dialect() != ast.DialectScala || v.IsLazyView) {
 		n := v.View.Dim.Concrete
 		elemSh := DefaultConcreteShape(v.View.ElemShape)
 		physID := l.materializeViewToPhysical(v.View)

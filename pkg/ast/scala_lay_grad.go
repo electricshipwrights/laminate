@@ -336,16 +336,26 @@ func (c *scalaLayChecker) computeCotTypeAllowValVar(t LayType, allowValVar bool)
 
 	case LayTuple:
 		els := make([]LayType, len(t.Elems))
+		anyFloat := false
+		firstNonFloatIdx := -1
 		for i, el := range t.Elems {
 			ct, hf, err := c.computeCotTypeAllowValVar(el, allowValVar)
 			if err != nil {
 				return LayType{}, false, err
 			}
-			if !hf {
-				return LayType{}, false, fmt.Errorf("boundary tuple '%s' mixes non-float slot ._%d ('%s'); declare a named 'case class' instead",
-					t.String(), i+1, el.String())
+			if hf {
+				anyFloat = true
+				els[i] = ct
+			} else if firstNonFloatIdx < 0 {
+				firstNonFloatIdx = i
 			}
-			els[i] = ct
+		}
+		if !anyFloat {
+			return LayType{}, false, nil
+		}
+		if firstNonFloatIdx >= 0 {
+			return LayType{}, false, fmt.Errorf("boundary tuple '%s' mixes non-float slot ._%d ('%s'); declare a named 'case class' instead",
+				t.String(), firstNonFloatIdx+1, t.Elems[firstNonFloatIdx].String())
 		}
 		return LayType{Kind: LayTuple, Elems: els}, true, nil
 

@@ -107,7 +107,7 @@ func layCotTypeExpr(
 			if !shapeHasFloat(sh) {
 				return ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}, false, nil
 			}
-			return ShapeToTypeExpr(sh), true, nil
+			return ShapeToTypeExprWithMap(shapeMap, sh), true, nil
 		}
 
 		// Parameterized `.lay` container shape (`len(sd.DimParams) > 0`):
@@ -1248,7 +1248,7 @@ func compileLayPlanAD(
 			if meta.Dim.HostVar != "" {
 				return
 			}
-			elTy := ShapeToTypeExprWithShapes(fullShapeMap, DefaultConcreteShape(meta.ElemShape))
+			elTy := ShapeToTypeExprWithMap(fullShapeMap, DefaultConcreteShape(meta.ElemShape))
 			dimSpec := parseDimStringToSpec(meta.Dim.Display())
 			seenTapeSSA[sv] = true
 			tapeItems = append(tapeItems, tapeItem{
@@ -1267,7 +1267,7 @@ func compileLayPlanAD(
 				ssaVar:   sv,
 				origID:   origID,
 				isBuf:    false,
-				typeExpr: ShapeToTypeExprWithShapes(fullShapeMap, DefaultConcreteShape(sh)),
+				typeExpr: ShapeToTypeExprWithMap(fullShapeMap, DefaultConcreteShape(sh)),
 			})
 		}
 	}

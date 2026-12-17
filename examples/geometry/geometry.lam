@@ -1,242 +1,105 @@
-"Domain-agnostic 2D/3D computational geometry, special functions, wave-mode plies & Pegasus root-finding in Laminate Value Smalltalk (.lam)"
-"Paired with geometry.lay as the two halves of module Geometry."
+// Domain-agnostic 2D/3D computational geometry, special functions, wave-mode plies
+// & Pegasus root-finding in Laminate Scala-lite (.lam).
+// Companion to geometry.lay as the two halves of package geometry.
+package geometry
 
-module Geometry
+import stdlib.math.*
+import stdlib.complex.*
+import stdlib.vec3.*
+import stdlib.pegasus.*
 
-shape Complex {
-    Float re.
-    Float im
+case class GaussPt(xi, eta, weight)
+
+case class QuadSample(x, y, z, weight)
+
+case class Panel(p0, p1, p2, p3) {
+  def gauss9At(gauss, zFree) = {
+    val s03 = p0 + p3
+    val d03 = p3 - p0
+    val s12 = p1 + p2
+    val d12 = p2 - p1
+    val c00 = (s12 + s03) * 0.25
+    val c10 = (s12 - s03) * 0.25
+    val c01 = (d12 + d03) * 0.25
+    val c11 = (d12 - d03) * 0.25
+    val rawSamples = gauss.map { gp =>
+      val tEta = c01 + c11 * gp.xi
+      val tXi = c10 + c11 * gp.eta
+      val pos = c00 + c10 * gp.xi + tEta * gp.eta
+      val jac = (tXi.cross(tEta).normSq + 1e-24).sqrt
+      val da = gp.weight * jac
+      QuadSample(pos.x, pos.y, pos.z, da)
+    }
+    val totalArea = rawSamples.foldLeft(0.0) { (sum, s) => sum + s.weight }.max(1e-20)
+    rawSamples.map { s =>
+      QuadSample(s.x, s.y, (s.z - zFree).min(0.0), s.weight / totalArea)
+    }
+  }
 }
 
-shape Vec3 {
-    Float x.
-    Float y.
-    Float z
+// Double-precision (F64 / Metal df64) wave-mode x point-source Fourier kernel.
+case class WaveSource(x, y, z, strength)
+
+case class WaveMode(k, cosTheta, sinTheta) {
+  def pairWithSource(src) = {
+    val atten = (k * src.z).exp * src.strength
+    val phase = k * (src.x * cosTheta + src.y * sinTheta)
+    val phasor = phase.cis
+    Complex(phasor.re * atten, phasor.im * atten)
+  }
 }
 
-shape Panel {
-    Vec3 p0.
-    Vec3 p1.
-    Vec3 p2.
-    Vec3 p3
+// Smooth spherical-Bessel ratio 3*j1(u)/u = 3*(sin(u) - u*cos(u))/u^3
+// with Maclaurin crossover at u^2 < 0.04.
+def besselJ1Ratio(k, dz) = {
+  val u = k * dz * 0.5
+  val u2 = u.sq
+  val small = u2 < 0.04
+  val mac = 1.0 + u2 * (-0.1 + u2 * (1.0 / 280.0 + u2 * (-1.0 / 15120.0)))
+  val cs = u.cis
+  val num = (cs.im - u * cs.re) * 3.0
+  val u3 = u * u2
+  val exact = num / select(small, 1.0, u3)
+  val ratio = select(small, mac, exact)
+  (ratio, -u)
 }
 
-shape GaussPt {
-    Float xi.
-    Float eta.
-    Float weight
+// Sutherland-Hodgman / Green's theorem clipped 2D polygon area below horizontal line y' <= h.
+def clippedAreaOf(rotPoly, h) = {
+  val shifted = rotPoly.map { p => Complex(p.re, p.im - h) }
+  val nextEdges = shifted.rotate(1)
+  val rawArea = shifted.zip(nextEdges).map { (a, b) =>
+    val xInt = a.cross(b) / (b.im - a.im).nonZero
+    val intercept = Complex(xInt, 0.0)
+    val aClamped = select(a.im > 0.0, intercept, a)
+    val bClamped = select(b.im > 0.0, intercept, b)
+    aClamped.cross(bClamped)
+  }.foldLeft(0.0) { (acc, term) => acc + term }
+  (rawArea * 0.5).max(0.0)
 }
 
-shape QuadSample {
-    Float x.
-    Float y.
-    Float z.
-    Float weight
+def clippedPolyArea(poly, angle, h) = {
+  val cs = angle.cis
+  val rotPoly = poly.map { p => p.rotateCwBy(cs) }
+  clippedAreaOf(rotPoly, h)
 }
 
-shape PegasusBracket {
-    Float a.
-    Float fa.
-    Float b.
-    Float fb.
-    i32 steps
+// 12-step Pegasus bracketed secant root-finder over `(0 until 12)`.
+def clipLevelRootOf(poly, angle, targetArea) = {
+  val cs = angle.cis
+  val rotPoly = poly.map { p => p.rotateCwBy(cs) }
+  val y0 = rotPoly(0).im
+  val (yMin, yMax) = rotPoly.foldLeft((y0, y0)) { (bounds, p) =>
+    val (lo, hi) = bounds
+    (lo.min(p.im), hi.max(p.im))
+  }
+  val fa0 = clippedAreaOf(rotPoly, yMin) - targetArea
+  val fb0 = clippedAreaOf(rotPoly, yMax) - targetArea
+  val initBracket = PegasusBracket(yMin, fa0, yMax, fb0, 12)
+  val finalBracket = (0 until 12).foldLeft(initBracket) { (br, _) =>
+    val xNew = br.nextCandidate
+    val fNew = clippedAreaOf(rotPoly, xNew) - targetArea
+    br.updateAt(xNew, fNew)
+  }
+  finalBracket.b
 }
-
-shape WaveMode {
-    f64 k.
-    f64 cosTheta.
-    f64 sinTheta
-}
-
-shape WaveSource {
-    f64 x.
-    f64 y.
-    f64 z.
-    f64 strength
-}
-
-Number >> sq [
-    self * self
-]
-
-Float >> max: other [
-    (self > other) select: self else: other
-]
-
-Float >> min: other [
-    (self < other) select: self else: other
-]
-
-Float >> nonZero [
-    (self = 0.0) select: 1.0 else: self
-]
-
-"2D complex phasors & SO(2) rotations"
-Float >> cis [
-    Complex re: self cos im: self sin
-]
-
-Complex >> + other [
-    Complex re: self re + other re im: self im + other im
-]
-
-Complex >> * other [
-    Complex
-        re: self re * other re - (self im * other im)
-        im: self re * other im + (self im * other re)
-]
-
-Complex >> normSq [
-    self re sq + self im sq
-]
-
-Complex >> cross: other [
-    self re * other im - (self im * other re)
-]
-
-Complex >> rotateCwBy: cs [
-    Complex
-        re: self re * cs re + (self im * cs im)
-        im: cs re * self im - (cs im * self re)
-]
-
-"3D vector algebra for bilinear surface quadrature"
-Vec3 >> + other [
-    Vec3 x: self x + other x y: self y + other y z: self z + other z
-]
-
-Vec3 >> - other [
-    Vec3 x: self x - other x y: self y - other y z: self z - other z
-]
-
-Vec3 >> scale: s [
-    Vec3 x: self x * s y: self y * s z: self z * s
-]
-
-Vec3 >> cross: other [
-    Vec3
-        x: self y * other z - (self z * other y)
-        y: self z * other x - (self x * other z)
-        z: self x * other y - (self y * other x)
-]
-
-Vec3 >> normSq [
-    self x sq + self y sq + self z sq
-]
-
-Panel >> gauss9At: gauss zFree: zFree [
-    | s03 d03 s12 d12 c00 c10 c01 c11 rawSamples totalArea |
-    s03 := self p0 + self p3.
-    d03 := self p3 - self p0.
-    s12 := self p1 + self p2.
-    d12 := self p2 - self p1.
-    c00 := (s12 + s03) scale: 0.25.
-    c10 := (s12 - s03) scale: 0.25.
-    c01 := (d12 + d03) scale: 0.25.
-    c11 := (d12 - d03) scale: 0.25.
-    rawSamples := gauss collect: [ :gp |
-        | tEta tXi pos jac da |
-        tEta := c01 + (c11 scale: gp xi).
-        tXi := c10 + (c11 scale: gp eta).
-        pos := c00 + (c10 scale: gp xi) + (tEta scale: gp eta).
-        jac := ((tXi cross: tEta) normSq + 1e-24) sqrt.
-        da := gp weight * jac.
-        QuadSample x: pos x y: pos y z: pos z weight: da
-    ].
-    totalArea := (rawSamples inject: 0.0 into: [ :sum :s | sum + s weight ]) max: 1e-20.
-    rawSamples collect: [ :s |
-        QuadSample
-            x: s x
-            y: s y
-            z: ((s z - zFree) min: 0.0)
-            weight: s weight / totalArea
-    ]
-]
-
-"Double-precision (f64 / Metal df64) wave-mode x point-source Fourier kernel"
-WaveMode >> pairWithSource: src [
-    | atten phase phasor |
-    atten := (self k * src z) exp * src strength.
-    phase := self k * ((src x * self cosTheta) + (src y * self sinTheta)).
-    phasor := phase cis.
-    Complex re: phasor re * atten im: phasor im * atten
-]
-
-"Smooth spherical-Bessel ratio 3*j1(u)/u = 3*(sin(u) - u*cos(u))/u^3 with Maclaurin crossover at u^2 < 0.04"
-besselJ1RatioK: k dz: dz [
-    | u u2 small mac cs num u3 exact ratio |
-    u := k * dz * 0.5.
-    u2 := u sq.
-    small := u2 < 0.04.
-    mac := 1.0 + (u2 * (-0.1 + (u2 * (1.0 / 280.0 + (u2 * (-1.0 / 15120.0)))))).
-    cs := u cis.
-    num := (cs im - (u * cs re)) * 3.0.
-    u3 := u * u2.
-    exact := num / (small select: 1.0 else: u3).
-    ratio := small select: mac else: exact.
-    { ratio. u negated }
-]
-
-"Sutherland-Hodgman / Green's theorem clipped 2D polygon area below horizontal line y' <= h"
-clippedAreaOf: rotPoly below: h [
-    | shifted nextEdges rawArea |
-    shifted := rotPoly collect: [ :p | Complex re: p re im: p im - h ].
-    nextEdges := shifted rotate: 1.
-    rawArea := (shifted with: nextEdges collect: [ :a :b |
-        | xInt intercept aClamped bClamped |
-        xInt := (a cross: b) / (b im - a im) nonZero.
-        intercept := Complex re: xInt im: 0.0.
-        aClamped := (a im > 0.0) select: intercept else: a.
-        bClamped := (b im > 0.0) select: intercept else: b.
-        aClamped cross: bClamped
-    ]) inject: 0.0 into: [ :acc :term | acc + term ].
-    (rawArea * 0.5) max: 0.0
-]
-
-clippedPolyArea: poly angle: angle level: h [
-    | cs rotPoly |
-    cs := angle cis.
-    rotPoly := poly collect: [ :p | p rotateCwBy: cs ].
-    Geometry clippedAreaOf: rotPoly below: h
-]
-
-"12-step Pegasus bracketed secant root-finder over `12 iota`"
-PegasusBracket >> nextCandidate [
-    | w |
-    w := (self fa * self fb > 0.0)
-        select: 0.5
-        else: self fa / (self fa - self fb) nonZero.
-    self a + ((self b - self a) * w)
-]
-
-PegasusBracket >> updateAt: xNew residual: fNew [
-    | sameSign damp nextA nextFa |
-    sameSign := self fb * fNew > 0.0.
-    damp := self fb / (self fb + fNew) nonZero.
-    nextA := sameSign select: self a else: self b.
-    nextFa := sameSign select: self fa * damp else: self fb.
-    PegasusBracket a: nextA fa: nextFa b: xNew fb: fNew steps: self steps - 1
-]
-
-clipLevelRootOf: poly angle: angle targetArea: targetArea [
-    | cs rotPoly y0 minMax yMin yMax fa0 fb0 initBracket finalBracket |
-    cs := angle cis.
-    rotPoly := poly collect: [ :p | p rotateCwBy: cs ].
-    y0 := (rotPoly at: 0) im.
-    minMax := rotPoly inject: { y0. y0 } into: [ :bounds :p |
-        | lo hi |
-        { lo. hi } := bounds.
-        { lo min: p im. hi max: p im }
-    ].
-    { yMin. yMax } := minMax.
-    fa0 := (Geometry clippedAreaOf: rotPoly below: yMin) - targetArea.
-    fb0 := (Geometry clippedAreaOf: rotPoly below: yMax) - targetArea.
-    initBracket := PegasusBracket a: yMin fa: fa0 b: yMax fb: fb0 steps: 12.
-    finalBracket := 12 iota inject: initBracket into: [ :br :step |
-        | xNew fNew |
-        xNew := br nextCandidate.
-        fNew := (Geometry clippedAreaOf: rotPoly below: xNew) - targetArea.
-        br updateAt: xNew residual: fNew
-    ].
-    finalBracket b
-]

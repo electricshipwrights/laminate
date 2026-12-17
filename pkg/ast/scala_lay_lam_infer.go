@@ -2200,12 +2200,16 @@ func (bc *layBodyChecker) checkPrimSend(
 		if _, err := unifyLayTypes(nv.ty, intTy); err != nil {
 			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'0 until n' upper bound must have type I32, got '%s'", nv.ty.String())
 		}
-		if inClosure {
+		wantArr := inClosure || (expected != nil && expected.Deref().Kind == LayArr)
+		if wantArr {
 			if nv.constInt == nil || *nv.constInt < 1 {
-				return layTypedVal{}, bc.errAtExpr(*e, "inside a per-thread closure, '0 until K' requires a positive compile-time integer literal K >= 1")
+				if inClosure {
+					return layTypedVal{}, bc.errAtExpr(*e, "inside a per-thread closure, '0 until K' requires a positive compile-time integer literal K >= 1")
+				}
+			} else {
+				el := LayType{Kind: LayI32}
+				return layTypedVal{ty: LayType{Kind: LayArr, Elem: &el, ArrLen: *nv.constInt}}, nil
 			}
-			el := LayType{Kind: LayI32}
-			return layTypedVal{ty: LayType{Kind: LayArr, Elem: &el, ArrLen: *nv.constInt}}, nil
 		}
 		if nv.constInt != nil && *nv.constInt < 1 {
 			return layTypedVal{}, bc.errAtExpr(*e, "'0 until n' literal length must be >= 1, got %d", *nv.constInt)
@@ -2497,7 +2501,12 @@ func (bc *layBodyChecker) checkPrimSend(
 		return layTypedVal{ty: LayType{Kind: LayArr, Elem: &el, ArrLen: newLen}}, nil
 
 	case OpFoldLeft, OpScan:
-		rv, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
+		var recvExp *LayType
+		if e.Receiver != nil && e.Receiver.Kind == ExprSend && e.Receiver.Op == OpIota {
+			arrHint := LayType{Kind: LayArr}
+			recvExp = &arrHint
+		}
+		rv, err := bc.checkExpr(e.Receiver, env, recvExp, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}

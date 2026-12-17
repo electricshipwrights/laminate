@@ -309,14 +309,21 @@ func ComputeMethodStats(c *Corpus) []MethodStat {
 		countExpr(cd.Value)
 	}
 	for _, md := range c.Methods {
-		countBody(md.Body)
+		if !md.IsSynthesized {
+			countBody(md.Body)
+		}
 	}
 	for _, kd := range c.Kernels {
-		countBody(kd.Body)
+		if !kd.IsSynthesized {
+			countBody(kd.Body)
+		}
 	}
 
 	stats := make([]MethodStat, 0, len(c.Methods))
 	for _, md := range c.Methods {
+		if md.IsSynthesized {
+			continue
+		}
 		selfT := ""
 		name := md.Module + "." + md.Selector
 		tag := "[mod]"
