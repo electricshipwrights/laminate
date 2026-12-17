@@ -1218,12 +1218,15 @@ func (s Shape) SlotIndex(name string) int {
 
 // ShapeToTypeExpr converts a concrete or symbolic Shape back into an AST TypeExpr.
 func ShapeToTypeExpr(s Shape) ast.TypeExpr {
-	return ShapeToTypeExprWithShapes(nil, s)
+	return ShapeToTypeExprWithMap(nil, s)
 }
 
-// ShapeToTypeExprWithShapes converts a Shape back into an AST TypeExpr, reconstructing
-// `ValTypeArgs` on auto-lifted untyped `.lam` `ShapeDecl`s (such as `Dual2[P2]`).
+// ShapeToTypeExprWithShapes converts a Shape back into an AST TypeExpr using `shapeMap`.
 func ShapeToTypeExprWithShapes(shapeMap map[string]ast.ShapeDecl, s Shape) ast.TypeExpr {
+	return ShapeToTypeExprWithMap(shapeMap, s)
+}
+
+func ShapeToTypeExprWithMap(shapeMap map[string]ast.ShapeDecl, s Shape) ast.TypeExpr {
 	switch s.Kind {
 	case KindFloat, KindFloatLit:
 		return ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "f32"}
@@ -1240,49 +1243,50 @@ func ShapeToTypeExprWithShapes(shapeMap map[string]ast.ShapeDecl, s Shape) ast.T
 			elems := make([]ast.TypeExpr, s.TupleArity)
 			cur := &s
 			for i := 0; i < s.TupleArity-1; i++ {
-				elems[i] = ShapeToTypeExprWithShapes(shapeMap, *cur.Left)
+				elems[i] = ShapeToTypeExprWithMap(shapeMap, *cur.Left)
 				cur = cur.Right
 			}
-			elems[s.TupleArity-1] = ShapeToTypeExprWithShapes(shapeMap, *cur)
+			elems[s.TupleArity-1] = ShapeToTypeExprWithMap(shapeMap, *cur)
 			return ast.TypeExpr{Kind: ast.TypeTuple, Tuple: elems}
 		}
 		// Flatten right-nested raw PairShape spine `{ a. { b. c } }` -> `{ a. b. c }` for clean formatting.
 		var elems []ast.TypeExpr
 		cur := &s
 		for cur.Kind == KindPair && cur.TupleArity == 0 {
-			elems = append(elems, ShapeToTypeExprWithShapes(shapeMap, *cur.Left))
+			elems = append(elems, ShapeToTypeExprWithMap(shapeMap, *cur.Left))
 			cur = cur.Right
 		}
 		if cur.Kind == KindPair && cur.TupleArity >= 2 {
-			sub := ShapeToTypeExprWithShapes(shapeMap, *cur)
+			sub := ShapeToTypeExprWithMap(shapeMap, *cur)
 			elems = append(elems, sub.Tuple...)
 		} else {
-			elems = append(elems, ShapeToTypeExprWithShapes(shapeMap, *cur))
+			elems = append(elems, ShapeToTypeExprWithMap(shapeMap, *cur))
 		}
 		return ast.TypeExpr{Kind: ast.TypeTuple, Tuple: elems}
 	case KindShape:
-		if shapeMap != nil && len(s.SlotShapes) > 0 {
-			if sd, ok := shapeMap[s.ShapeName]; ok && sd.Untyped {
-				uniform := true
-				for i := 1; i < len(s.SlotShapes); i++ {
-					if !s.SlotShapes[i].Equal(s.SlotShapes[0]) {
-						uniform = false
-						break
-					}
-				}
-				if uniform {
-					valArg := ShapeToTypeExprWithShapes(shapeMap, s.SlotShapes[0])
-					return ast.TypeExpr{
-						Kind:        ast.TypeNamed,
-						Name:        s.ShapeName,
-						ValTypeArgs: []ast.TypeExpr{valArg},
-					}
-				}
-			}
-		}
 		var targs []ast.DimSpec
 		for _, a := range s.TypeArgs {
 			targs = append(targs, parseDimStringToSpec(a))
+		}
+		if shapeMap != nil {
+			if sd, ok := shapeMap[s.ShapeName]; ok && sd.Untyped && len(s.SlotShapes) > 0 {
+				allEqual := true
+				for i := 1; i < len(s.SlotShapes); i++ {
+					if !s.SlotShapes[0].Equal(s.SlotShapes[i]) {
+						allEqual = false
+						break
+					}
+				}
+				if allEqual {
+					va := ShapeToTypeExprWithMap(shapeMap, s.SlotShapes[0])
+					return ast.TypeExpr{Kind: ast.TypeNamed, Name: s.ShapeName, TypeArgs: targs, ValTypeArgs: []ast.TypeExpr{va}}
+				}
+				vas := make([]ast.TypeExpr, len(s.SlotShapes))
+				for i, sl := range s.SlotShapes {
+					vas[i] = ShapeToTypeExprWithMap(shapeMap, sl)
+				}
+				return ast.TypeExpr{Kind: ast.TypeNamed, Name: s.ShapeName, TypeArgs: targs, ValTypeArgs: vas}
+			}
 		}
 		prec := ""
 		if s.ShapePrec == "f64" {
@@ -1290,7 +1294,7 @@ func ShapeToTypeExprWithShapes(shapeMap map[string]ast.ShapeDecl, s Shape) ast.T
 		}
 		return ast.TypeExpr{Kind: ast.TypeNamed, Name: s.ShapeName, TypeArgs: targs, Prec: prec}
 	case KindArray:
-		el := ShapeToTypeExprWithShapes(shapeMap, *s.Elem)
+		el := ShapeToTypeExprWithMap(shapeMap, *s.Elem)
 		var dim ast.DimSpec
 		if s.ArrayLen > 0 {
 			dim = ast.DimSpec{Atoms: []string{strconv.Itoa(s.ArrayLen)}}
@@ -1488,6 +1492,17 @@ func resolveTypeExprRec(shapeMap map[string]ast.ShapeDecl, ty ast.TypeExpr, dims
 			}
 			return ConstructNominalShape(shapeMap, sd, argShapes)
 		}
+		if sd.Untyped && len(ty.ValTypeArgs) == len(sd.Slots) && len(sd.Slots) > 1 {
+			argShapes := make([]Shape, len(sd.Slots))
+			for i, va := range ty.ValTypeArgs {
+				sh, err := resolveTypeExprRec(shapeMap, va, dims, symSubst, polyFloatKind, anonCounter, allowSymbolic)
+				if err != nil {
+					return Shape{}, err
+				}
+				argShapes[i] = sh
+			}
+			return ConstructNominalShape(shapeMap, sd, argShapes)
+		}
 		if len(sd.DimParams) != len(ty.TypeArgs) {
 			return Shape{}, fmt.Errorf("shape %s expects %d dimension arguments, got %d",
 				sd.Name, len(sd.DimParams), len(ty.TypeArgs))
@@ -1566,22 +1581,6 @@ func resolveTypeExprRec(shapeMap map[string]ast.ShapeDecl, ty ast.TypeExpr, dims
 		return SymbolicArrayShape(sym, elSh), nil
 	}
 	return Shape{}, fmt.Errorf("unsupported TypeExpr %+v", ty)
-}
-
-// ParseShapeSpecWithCorpus parses a Value Smalltalk type annotation string (e.g. `Complex[4]`, `{ f32. f32 }`, `f32`)
-// against `c`'s declared shapes.
-func ParseShapeSpecWithCorpus(c *ast.Corpus, spec string) (Shape, error) {
-	ty, err := ast.ParseTypeExprString(strings.TrimSpace(spec), true)
-	if err != nil {
-		return Shape{}, err
-	}
-	anon := 0
-	return ResolveTypeExpr(c, ty, nil, &anon, false)
-}
-
-// ParseShapeSpec parses a standalone Value Smalltalk type string without custom shapes.
-func ParseShapeSpec(spec string) (Shape, error) {
-	return ParseShapeSpecWithCorpus(nil, spec)
 }
 
 // ParseDimsFlag parses `-dims` specifications like `"N=1024,M=64"` or `"1024"`.

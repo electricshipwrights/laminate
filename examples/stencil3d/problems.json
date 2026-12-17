@@ -1,6 +1,6 @@
 [
   {
-    "id": "laplacian:dims:dtAlpha:",
+    "id": "laplacian",
     "tests": [
       {
         "in": [
@@ -355,7 +355,7 @@
     ]
   },
   {
-    "id": "eulerStep:dims:dtAlpha:",
+    "id": "eulerStep",
     "tests": [
       {
         "in": [
@@ -710,7 +710,7 @@
     ]
   },
   {
-    "id": "heatStep:dims:dtAlpha:",
+    "id": "heatStep",
     "tests": [
       {
         "in": [

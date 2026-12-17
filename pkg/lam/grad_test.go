@@ -9,47 +9,42 @@ import (
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
 
-func TestValueSmalltalkReverseModeAD(t *testing.T) {
+func TestScalaReverseModeAD(t *testing.T) {
 	InitLamPrimitives()
 
-	// 1. Nonlinear scalar + tuple + select:else: AD against central finite differences.
-	src := `
-module TestAD
+	// 1. Nonlinear scalar + tuple + select(...) AD against central finite differences.
+	lamSrc := `
+package testad
 
-Number >> sq [ self * self ]
+extension (x: Num) {
+  def sq = x * x
+}
 
-nonlinearPair: p [
-    | x y num den |
-    { x. y } := p.
-    num := x exp * y sin.
-    den := (y > 0.5) select: y sqrt * 3.0 else: y sq + 2.0.
-    num / den
-]
+def nonlinearPairImpl(p) = {
+  val (x, y) = p
+  val num = x.exp * y.sin
+  val den = select(y > 0.5, y.sqrt * 3.0, y.sq + 2.0)
+  num / den
+}
 `
-	c, err := ast.ParseCorpus(src)
+	laySrc := `
+package testad
+
+@grad
+kernel def nonlinearPair(p: (F32, F32)): F32 = {
+  nonlinearPairImpl(p)
+}
+`
+	c, err := ast.ParseScalaLayWithCompanion(lamSrc, laySrc)
 	if err != nil {
-		t.Fatalf("ParseCorpus: %v", err)
-	}
-	shPair := PairShape(ScalarShape(KindFloat), ScalarShape(KindFloat))
-	g1, err := DifferentiateTarget(c, "TestAD.nonlinearPair:", GradOptions{
-		InShapes: []Shape{shPair},
-		Split:    true,
-	})
-	if err != nil {
-		t.Fatalf("DifferentiateTarget nonlinearPair: %v", err)
-	}
-	c1 := c.Clone()
-	c1.Shapes = append(c1.Shapes, *g1.TapeShapeDecl, g1.GradShapeDecl)
-	c1.Methods = append(c1.Methods, *g1.FwdMethod, *g1.BwdMethod, *g1.VJPMethod)
-	if err := c1.ValidateAndSortDAG(); err != nil {
-		t.Fatalf("ValidateAndSortDAG: %v", err)
+		t.Fatalf("ParseScalaLayWithCompanion: %v", err)
 	}
 
-	origM := c.ModuleMethodMap()["TestAD.nonlinearPair:"]
-	vjpM := c1.ModuleMethodMap()["TestAD.nonlinearPair:vjp:"]
+	origK := c.KernelMap()["nonlinearPair"]
+	vjpK := c.KernelMap()["nonlinearPair.vjp"]
 	for _, pt := range [][2]float32{{0.7, 1.2}, {-0.4, 0.25}} {
 		pVal, _ := PairVal(FloatVal(pt[0]), FloatVal(pt[1]))
-		gotGrad := evalVMMethodFloats(t, c1, vjpM, []Value{pVal, FloatVal(1.0)})
+		gotGrad := evalVMKernelFloats(t, c, vjpK, []Value{pVal, FloatVal(1.0)})
 		if len(gotGrad) != 2 {
 			t.Fatalf("expected 2 gradient components, got %d", len(gotGrad))
 		}
@@ -60,8 +55,8 @@ nonlinearPair: p [
 			pm[d] -= eps
 			vp, _ := PairVal(FloatVal(pp[0]), FloatVal(pp[1]))
 			vmv, _ := PairVal(FloatVal(pm[0]), FloatVal(pm[1]))
-			fp := evalVMMethodFloats(t, c, origM, []Value{vp})[0]
-			fm := evalVMMethodFloats(t, c, origM, []Value{vmv})[0]
+			fp := evalVMKernelFloats(t, c, origK, []Value{vp})[0]
+			fm := evalVMKernelFloats(t, c, origK, []Value{vmv})[0]
 			fd := float64(fp-fm) / (2.0 * float64(eps))
 			if math.Abs(float64(gotGrad[d])-fd) > 2e-3 {
 				t.Fatalf("pt=%v dim=%d: AD=%v vs FD=%v", pt, d, gotGrad[d], fd)
@@ -69,17 +64,17 @@ nonlinearPair: p [
 		}
 	}
 
-	// 2. Differentiate `examples/geometry/geometry.lay` (`Geometry.besselJ1RatioK:dz:` and `kernel.quadGauss9:gauss:zFree:` with `-active 1,0,0`).
-	kc, err := ast.LoadCorpusFileForGrad("../../examples/geometry/geometry.lay", "Geometry.besselJ1RatioK:dz:", "")
+	// 2. Differentiate `examples/geometry/geometry.lay` (`geometry.besselJ1Ratio` and `kernel.quadGauss9` with `-active 1,0,0`).
+	kc, err := ast.LoadCorpusFile("../../examples/geometry/geometry.lay")
 	if err != nil {
 		t.Fatalf("load geometry.lay: %v", err)
 	}
 
-	htGrad, err := DifferentiateTarget(kc, "Geometry.besselJ1RatioK:dz:", GradOptions{
+	htGrad, err := DifferentiateTarget(kc, "geometry.besselJ1Ratio", GradOptions{
 		InShapes: []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat)},
 	})
 	if err != nil {
-		t.Fatalf("DifferentiateTarget besselJ1RatioK:dz:: %v", err)
+		t.Fatalf("DifferentiateTarget geometry.besselJ1Ratio: %v", err)
 	}
 	kcHT := kc.Clone()
 	kcHT.Shapes = append(kcHT.Shapes, htGrad.GradShapeDecl)
@@ -87,8 +82,8 @@ nonlinearPair: p [
 	if err := kcHT.ValidateAndSortDAG(); err != nil {
 		t.Fatalf("ValidateAndSortDAG bessel VJP: %v", err)
 	}
-	origHT := kc.ModuleMethodMap()["Geometry.besselJ1RatioK:dz:"]
-	vjpHT := kcHT.ModuleMethodMap()["Geometry.besselJ1RatioK:dz:vjp:"]
+	origHT := kc.ModuleMethodMap()["geometry.besselJ1Ratio"]
+	vjpHT := kcHT.ModuleMethodMap()[htGrad.VJPMethod.Key()]
 	dOutHT, _ := PairVal(FloatVal(1.7), FloatVal(-0.4))
 	for _, tc := range [][2]float32{{0.18, 0.4}, {1.6, 0.85}} {
 		got := evalVMMethodFloats(t, kcHT, vjpHT, []Value{FloatVal(tc[0]), FloatVal(tc[1]), dOutHT})
@@ -101,19 +96,18 @@ nonlinearPair: p [
 			fm := evalVMMethodFloats(t, kc, origHT, []Value{FloatVal(m[0]), FloatVal(m[1])})
 			fd := (1.7*float64(fp[0]-fm[0]) - 0.4*float64(fp[1]-fm[1])) / (2.0 * float64(eps))
 			if math.Abs(float64(got[d])-fd) > 2e-3 {
-				t.Fatalf("besselJ1RatioK:dz: %v dim=%d: AD=%v vs FD=%v", tc, d, got[d], fd)
+				t.Fatalf("besselJ1Ratio %v dim=%d: AD=%v vs FD=%v", tc, d, got[d], fd)
 			}
 		}
 	}
 
-	// Differentiate `kernel.quadGauss9:gauss:zFree:` polymorphically (no `-in`!), masking inactive params as `ZeroCot`!
-	k1Grad, err := DifferentiateTarget(kc, "kernel.quadGauss9:gauss:zFree:", GradOptions{
+	// Differentiate `kernel.quadGauss9` with ActiveMask `{true, false, false}`, masking inactive params as `ZeroCot`!
+	k1Grad, err := DifferentiateTarget(kc, "kernel.quadGauss9", GradOptions{
 		ActiveMask: []bool{true, false, false},
 	})
 	if err != nil {
-		t.Fatalf("DifferentiateTarget kernel.quadGauss9:gauss:zFree:: %v", err)
+		t.Fatalf("DifferentiateTarget kernel.quadGauss9: %v", err)
 	}
-	// Verify inactive slots have `ZeroCot` type (0 flat floats!):
 	if k1Grad.GradShapeDecl.Slots[1].Type.Name != "ZeroCot" || k1Grad.GradShapeDecl.Slots[2].Type.Name != "ZeroCot" {
 		t.Fatalf("expected ZeroCot for masked-out gauss & zFree slots, got %+v", k1Grad.GradShapeDecl.Slots)
 	}
@@ -122,10 +116,10 @@ nonlinearPair: p [
 	kcQ.Shapes = append(kcQ.Shapes, k1Grad.GradShapeDecl)
 	kcQ.Kernels = append(kcQ.Kernels, *k1Grad.VJPKernel)
 	if err := kcQ.ValidateAndSortDAG(); err != nil {
-		t.Fatalf("ValidateAndSortDAG quadGauss9 VJP: %v\n%s", err, k1Grad.FormatDecls(false))
+		t.Fatalf("ValidateAndSortDAG quadGauss9 masked VJP: %v", err)
 	}
 
-	vjpKD := kcQ.KernelMap()["quadGauss9:gauss:zFree:vjp:"]
+	vjpKD := *k1Grad.VJPKernel
 	vjpInShapes, vjpOutShape, err := SpecializeKernelDims(kcQ, vjpKD, "N=1")
 	if err != nil {
 		t.Fatalf("SpecializeKernelDims(quadGauss9 VJP, N=1): %v", err)
@@ -164,25 +158,33 @@ nonlinearPair: p [
 
 	off = 0
 	qVal := UnflattenValue(vjpInShapes[0], baseCoords, &off)
+	vjpPlan, err := LowerLayKernel(kcQ, vjpKD)
+	if err != nil {
+		t.Fatalf("LowerLayKernel quadGauss9 VJP failed: %v", err)
+	}
 	var ad12 []float32
 	if HasCCompiler() {
-		vjpPlan, err := LowerLayKernel(kcQ, vjpKD)
-		if err != nil {
-			t.Fatalf("LowerLayKernel quadGauss9 VJP failed: %v", err)
-		}
 		batchRes, err := EvalCompiledLayBatch(vjpPlan, [][]Value{{qVal, glVal, FloatVal(0.0), dOutVal}}, TargetC)
 		if err != nil || batchRes[0].Err != nil {
 			t.Fatalf("EvalCompiledLayBatch quadGauss9 VJP failed: %v / %v", err, batchRes)
 		}
 		FlattenValue(batchRes[0].Val, &ad12)
 	} else {
-		ad12 = evalVMKernelFloats(t, kcQ, vjpKD, []Value{qVal, glVal, FloatVal(0.0), dOutVal})
+		valVM, err := EvalLayKernel(vjpPlan, []Value{qVal, glVal, FloatVal(0.0), dOutVal})
+		if err != nil {
+			t.Fatalf("EvalLayKernel quadGauss9 VJP failed: %v", err)
+		}
+		FlattenValue(valVM, &ad12)
 	}
 	if len(ad12) != 12 {
 		t.Fatalf("expected 12 quad vertex gradients, got %d", len(ad12))
 	}
 
-	origKD := kc.KernelMap()["quadGauss9:gauss:zFree:"]
+	origKD := kc.KernelMap()["quadGauss9"]
+	origPlan, err := LowerLayKernel(kc, origKD)
+	if err != nil {
+		t.Fatalf("LowerLayKernel quadGauss9 primal failed: %v", err)
+	}
 	eps := float32(5e-4)
 	for cIdx := 0; cIdx < 12; cIdx++ {
 		cp := append([]float32(nil), baseCoords...)
@@ -192,8 +194,17 @@ nonlinearPair: p [
 		o1, o2 := 0, 0
 		qp := UnflattenValue(vjpInShapes[0], cp, &o1)
 		qm := UnflattenValue(vjpInShapes[0], cm, &o2)
-		fp := evalVMKernelFloats(t, kc, origKD, []Value{qp, glVal, FloatVal(0.0)})
-		fm := evalVMKernelFloats(t, kc, origKD, []Value{qm, glVal, FloatVal(0.0)})
+		vpVal, err := EvalLayKernel(origPlan, []Value{qp, glVal, FloatVal(0.0)})
+		if err != nil {
+			t.Fatalf("EvalLayKernel(+eps): %v", err)
+		}
+		vmVal, err := EvalLayKernel(origPlan, []Value{qm, glVal, FloatVal(0.0)})
+		if err != nil {
+			t.Fatalf("EvalLayKernel(-eps): %v", err)
+		}
+		var fp, fm []float32
+		FlattenValue(vpVal, &fp)
+		FlattenValue(vmVal, &fm)
 		var dot float64
 		for k := range seedFlat {
 			dot += float64(seedFlat[k]) * float64(fp[k]-fm[k]) / (2.0 * float64(eps))
@@ -207,17 +218,20 @@ nonlinearPair: p [
 func TestShift3DAndAdjoint(t *testing.T) {
 	InitLamPrimitives()
 	src := `
-kernel step3d: f32[N] field -> f32[N] [
-    | shifted |
-    shifted := field shift3d: { 2. 3. 4 } by: { 1. 0. -1 }.
-    field with: shifted collect: [ :a :b | a + (b * 0.35) ]
-]
+package shiftad
+
+@grad
+kernel def step3d[N](field: Buf[F32, N]): Buf[F32, N] = {
+  val shifted = field.shift3d((2, 3, 4), (1, 0, -1), Halo.Periodic)
+  field.zip(shifted).map { (a, b) => a + b * 0.35 }.toBuf
+}
 `
-	c, err := ast.ParseCorpus(src)
+	c, err := ast.ParseScalaLay(src)
 	if err != nil {
-		t.Fatalf("ParseCorpus: %v", err)
+		t.Fatalf("ParseScalaLay: %v", err)
 	}
-	kd := c.KernelMap()["step3d:"]
+	kd := c.KernelMap()["step3d"]
+	vjpKD := c.KernelMap()["step3d.vjp"]
 
 	n := 24
 	arrSh := ArrayShape(n, ScalarShape(KindFloat))
@@ -231,49 +245,54 @@ kernel step3d: f32[N] field -> f32[N] [
 	inVal := UnflattenValue(arrSh, base, &o1)
 	dOutVal := UnflattenValue(arrSh, seed, &o2)
 
-	vmOut := evalVMKernelFloats(t, c, kd, []Value{inVal})
+	primalPlan, err := LowerLayKernel(c, kd)
+	if err != nil {
+		t.Fatalf("LowerLayKernel(step3d): %v", err)
+	}
+	vmVal, err := EvalLayKernel(primalPlan, []Value{inVal})
+	if err != nil {
+		t.Fatalf("EvalLayKernel(step3d): %v", err)
+	}
+	var vmOut []float32
+	FlattenValue(vmVal, &vmOut)
+
 	if HasCCompiler() {
-		cOutVal, err := EvalCompiledCKernel(c, kd, []Value{inVal}, arrSh)
-		if err != nil {
-			t.Fatalf("EvalCompiledCKernel shift3d failed: %v", err)
+		batchRes, err := EvalCompiledLayBatch(primalPlan, [][]Value{{inVal}}, TargetC)
+		if err != nil || batchRes[0].Err != nil {
+			t.Fatalf("EvalCompiledLayBatch(TargetC) shift3d failed: %v / %v", err, batchRes)
 		}
 		var cOut []float32
-		FlattenValue(cOutVal, &cOut)
+		FlattenValue(batchRes[0].Val, &cOut)
 		for i := 0; i < n; i++ {
 			if math.Abs(float64(vmOut[i]-cOut[i])) > 1e-6 {
 				t.Fatalf("shift3d VM vs C mismatch at %d: %v vs %v", i, vmOut[i], cOut[i])
 			}
 		}
 	}
-	if _, err := CompileKernel(c, kd, []Shape{arrSh}, arrSh, TargetMetal); err != nil {
-		t.Fatalf("CompileKernel TargetMetal shift3d failed: %v", err)
+	if _, err := CompileLayKernel(c, kd, TargetMetal); err != nil {
+		t.Fatalf("CompileLayKernel TargetMetal shift3d failed: %v", err)
+	}
+	if _, err := CompileLayKernel(c, vjpKD, TargetMetal); err != nil {
+		t.Fatalf("CompileLayKernel TargetMetal shift3d.vjp failed: %v", err)
 	}
 
-	gr, err := DifferentiateTarget(c, "kernel.step3d:", GradOptions{})
+	vjpPlan, err := LowerLayKernel(c, vjpKD)
 	if err != nil {
-		t.Fatalf("DifferentiateTarget step3d: %v", err)
+		t.Fatalf("LowerLayKernel(step3d.vjp): %v", err)
 	}
-	cVJP := c.Clone()
-	cVJP.Shapes = append(cVJP.Shapes, gr.GradShapeDecl)
-	cVJP.Kernels = append(cVJP.Kernels, *gr.VJPKernel)
-	if err := cVJP.ValidateAndSortDAG(); err != nil {
-		t.Fatalf("ValidateAndSortDAG: %v", err)
-	}
-	vjpKD := cVJP.KernelMap()["step3d:vjp:"]
-	_, vjpOutSh, err := SpecializeKernelDims(cVJP, vjpKD, "N=24")
-	if err != nil {
-		t.Fatalf("SpecializeKernelDims: %v", err)
-	}
-
 	var adj []float32
 	if HasCCompiler() {
-		adjVal, err := EvalCompiledCKernel(cVJP, vjpKD, []Value{inVal, dOutVal}, vjpOutSh)
+		batchRes, err := EvalCompiledLayBatch(vjpPlan, [][]Value{{inVal, dOutVal}}, TargetC)
+		if err != nil || batchRes[0].Err != nil {
+			t.Fatalf("EvalCompiledLayBatch(TargetC) shift3d.vjp: %v / %v", err, batchRes)
+		}
+		FlattenValue(batchRes[0].Val, &adj)
+	} else {
+		adjVal, err := EvalLayKernel(vjpPlan, []Value{inVal, dOutVal})
 		if err != nil {
-			t.Fatalf("EvalCompiledCKernel shift3d VJP: %v", err)
+			t.Fatalf("EvalLayKernel(step3d.vjp): %v", err)
 		}
 		FlattenValue(adjVal, &adj)
-	} else {
-		adj = evalVMKernelFloats(t, cVJP, vjpKD, []Value{inVal, dOutVal})
 	}
 	eps := float32(1e-3)
 	for i := 0; i < n; i++ {
@@ -282,8 +301,11 @@ kernel step3d: f32[N] field -> f32[N] [
 		bp[i] += eps
 		bm[i] -= eps
 		op, om := 0, 0
-		fp := evalVMKernelFloats(t, c, kd, []Value{UnflattenValue(arrSh, bp, &op)})
-		fm := evalVMKernelFloats(t, c, kd, []Value{UnflattenValue(arrSh, bm, &om)})
+		vp, _ := EvalLayKernel(primalPlan, []Value{UnflattenValue(arrSh, bp, &op)})
+		vmv, _ := EvalLayKernel(primalPlan, []Value{UnflattenValue(arrSh, bm, &om)})
+		var fp, fm []float32
+		FlattenValue(vp, &fp)
+		FlattenValue(vmv, &fm)
 		var fd float64
 		for k := 0; k < n; k++ {
 			fd += float64(seed[k]) * float64(fp[k]-fm[k]) / (2.0 * float64(eps))
@@ -294,74 +316,50 @@ kernel step3d: f32[N] field -> f32[N] [
 	}
 }
 
-func TestGradEdgeCasesLengthHigherOrderAndStemCollisions(t *testing.T) {
+func TestGradEdgeCasesSizeAndHigherOrder(t *testing.T) {
 	InitLamPrimitives()
 
 	src := `
-module Edge
+package edgead
 
-shape Foo_a { Float x }
-shape Foo { Float x }
+@grad
+def cube(x: F32): F32 = x * x * x
 
-Foo_a >> b [ self x * 2.0 ]
-Foo >> a_b [ self x * 3.0 ]
+@grad
+kernel def secondDerivCube(x: F32): F32 = {
+  cube.vjp(x)(1.0).x
+}
 
-applyTwice: block to: x [
-    block value: (block value: x)
-]
-
-kernel meanSq: f32[N] xs -> f32 [
-    ((xs collect: [ :x | x * x ]) inject: 0.0 into: [ :s :v | s + v ]) / (xs length)
-]
+@grad
+kernel def meanSq[N](xs: Buf[F32, N]): F32 = {
+  xs.map { x => x * x }.sum / xs.size.toF32
+}
 `
-	c, err := ast.ParseCorpus(src)
+	c, err := ast.ParseScalaLay(src)
 	if err != nil {
-		t.Fatalf("ParseCorpus: %v", err)
+		t.Fatalf("ParseScalaLay: %v", err)
 	}
 
-	// 1. Higher-order helper ply taking a block parameter cannot be a standalone `-word` target (§5).
-	if _, err := DifferentiateTarget(c, "Edge.applyTwice:to:", GradOptions{
-		InShapes: []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat)},
-	}); err == nil || !strings.Contains(err.Error(), "higher-order combinator") {
-		t.Fatalf("expected higher-order combinator rejection, got %v", err)
+	// 1. Higher-order AD: d^2/dx^2 (x^3) at x = 2.0 == 6*x == 12.0!
+	sdVJP := c.KernelMap()["secondDerivCube.vjp"]
+	gotD2 := evalVMKernelFloats(t, c, sdVJP, []Value{FloatVal(2.0), FloatVal(1.0)})
+	if len(gotD2) != 1 || math.Abs(float64(gotD2[0])-12.0) > 1e-5 {
+		t.Fatalf("secondDerivCube.vjp(2.0) = %v, want [12.0]", gotD2)
 	}
 
-	// 2. Underscore stem collision (`Foo_a >> b` vs `Foo >> a_b` -> `Foo_a_b_0Grad`), overridable via `-name`.
-	gA, err := DifferentiateTarget(c, "Foo_a.b", GradOptions{
-		InShapes: []Shape{NominalShape("Foo_a", nil, []string{"x"}, []Shape{ScalarShape(KindFloat)})},
-	})
+	// 2. `.size` inside AD (`mean(x^2) = sum(x^2) / xs.size` -> d/dx_i = 2*x_i / 4 = 0.5*x_i).
+	vjpKD := c.KernelMap()["meanSq.vjp"]
+	vjpPlan, err := LowerLayKernel(c, vjpKD)
 	if err != nil {
-		t.Fatalf("DifferentiateTarget(Foo_a.b): %v", err)
+		t.Fatalf("LowerLayKernel(meanSq.vjp): %v", err)
 	}
-	cWithA := c.Clone()
-	cWithA.Shapes = append(cWithA.Shapes, gA.GradShapeDecl)
-	cWithA.Methods = append(cWithA.Methods, *gA.VJPMethod)
-	if err := cWithA.ValidateAndSortDAG(); err != nil {
-		t.Fatalf("ValidateAndSortDAG: %v", err)
-	}
-	fooSh := NominalShape("Foo", nil, []string{"x"}, []Shape{ScalarShape(KindFloat)})
-	if _, err := DifferentiateTarget(cWithA, "Foo.a_b", GradOptions{InShapes: []Shape{fooSh}}); err == nil || !strings.Contains(err.Error(), "stem collision") {
-		t.Fatalf("expected underscore stem collision error, got %v", err)
-	}
-	if _, err := DifferentiateTarget(cWithA, "Foo.a_b", GradOptions{InShapes: []Shape{fooSh}, CustomName: "abDistinctVjp:"}); err != nil {
-		t.Fatalf("expected -name override to resolve stem collision, got %v", err)
-	}
-
-	// 3. `length` inside AD (`mean(x^2) = sum(x^2) / length(x)` -> d/dx_i = 2*x_i / 4 = 0.5*x_i).
-	gr, err := DifferentiateTarget(c, "kernel.meanSq:", GradOptions{})
-	if err != nil {
-		t.Fatalf("DifferentiateTarget(meanSq:): %v", err)
-	}
-	cMean := c.Clone()
-	cMean.Shapes = append(cMean.Shapes, gr.GradShapeDecl)
-	cMean.Kernels = append(cMean.Kernels, *gr.VJPKernel)
-	if err := cMean.ValidateAndSortDAG(); err != nil {
-		t.Fatalf("ValidateAndSortDAG: %v", err)
-	}
-	vjpKD := cMean.KernelMap()["meanSq:vjp:"]
-	_, vjpOutSh, _ := SpecializeKernelDims(cMean, vjpKD, "N=4")
 	inArr, _ := ArrayVal([]Value{FloatVal(1.0), FloatVal(-2.0), FloatVal(3.0), FloatVal(0.5)})
-	gotVM := evalVMKernelFloats(t, cMean, vjpKD, []Value{inArr, FloatVal(1.0)})
+	vmVal, err := EvalLayKernel(vjpPlan, []Value{inArr, FloatVal(1.0)})
+	if err != nil {
+		t.Fatalf("EvalLayKernel(meanSq.vjp): %v", err)
+	}
+	var gotVM []float32
+	FlattenValue(vmVal, &gotVM)
 	want := []float32{0.5, -1.0, 1.5, 0.25}
 	for i := range want {
 		if math.Abs(float64(gotVM[i]-want[i])) > 1e-6 {
@@ -369,12 +367,12 @@ kernel meanSq: f32[N] xs -> f32 [
 		}
 	}
 	if HasCCompiler() {
-		gotCVal, err := EvalCompiledCKernel(cMean, vjpKD, []Value{inArr, FloatVal(1.0)}, vjpOutSh)
-		if err != nil {
-			t.Fatalf("EvalCompiledCKernel(meanSq:vjp:) failed: %v", err)
+		batchRes, err := EvalCompiledLayBatch(vjpPlan, [][]Value{{inArr, FloatVal(1.0)}}, TargetC)
+		if err != nil || batchRes[0].Err != nil {
+			t.Fatalf("EvalCompiledLayBatch(meanSq.vjp) failed: %v / %v", err, batchRes)
 		}
 		var gotC []float32
-		FlattenValue(gotCVal, &gotC)
+		FlattenValue(batchRes[0].Val, &gotC)
 		for i := range want {
 			if math.Abs(float64(gotC[i]-want[i])) > 1e-6 {
 				t.Fatalf("meanSq C grad[%d] = %v, want %v", i, gotC[i], want[i])
@@ -389,21 +387,24 @@ func TestMultiStagePipelineRunner(t *testing.T) {
 	}
 	InitLamPrimitives()
 	src := `
-kernel stageA: f32[N] state ctx: f32 unused -> f32[N] [
-    state collect: [ :x | x + 1.0 ]
-]
-kernel stageB: f32[N] state ctx: f32 unused -> f32[N] [
-    state collect: [ :x | x * 0.5 ]
-]
+package piperunner
+
+kernel def stageA[N](state: Buf[F32, N], unused: F32): Buf[F32, N] = {
+  state.map { x => x + 1.0 }
+}
+
+kernel def stageB[N](state: Buf[F32, N], unused: F32): Buf[F32, N] = {
+  state.map { x => x * 0.5 }
+}
 `
-	c, err := ast.ParseCorpus(src)
+	c, err := ast.ParseScalaLay(src)
 	if err != nil {
-		t.Fatalf("ParseCorpus: %v", err)
+		t.Fatalf("ParseScalaLay: %v", err)
 	}
 	if _, err := ParsePipelineSchedule("stageA:2"); err == nil {
 		t.Fatalf("expected error on v1 schedule syntax without '='")
 	}
-	stages, err := ParsePipelineSchedule("stageA:ctx:=2,stageB:ctx:=1")
+	stages, err := ParsePipelineSchedule("stageA=2,stageB=1")
 	if err != nil {
 		t.Fatalf("ParsePipelineSchedule: %v", err)
 	}

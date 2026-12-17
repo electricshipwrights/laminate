@@ -13,12 +13,12 @@ import (
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
 
-func parseTestCorpus(t *testing.T, src string) *ast.Corpus {
+func parseTestScalaLay(t *testing.T, laySrc string) *ast.Corpus {
 	t.Helper()
 	InitLamPrimitives()
-	c, err := ast.ParseCorpus(src)
+	c, err := ast.ParseScalaLay(laySrc)
 	if err != nil {
-		t.Fatalf("ParseCorpus failed: %v\nSource:\n%s", err, src)
+		t.Fatalf("ParseScalaLay failed: %v\nSource:\n%s", err, laySrc)
 	}
 	if err := c.ValidateAndSortDAG(); err != nil {
 		t.Fatalf("ValidateAndSortDAG failed: %v", err)
@@ -26,38 +26,53 @@ func parseTestCorpus(t *testing.T, src string) *ast.Corpus {
 	return c
 }
 
+func parseTestScalaCompanion(t *testing.T, lamSrc, laySrc string) *ast.Corpus {
+	t.Helper()
+	InitLamPrimitives()
+	c, err := ast.ParseScalaLayWithCompanion(lamSrc, laySrc)
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion failed: %v\n.lam:\n%s\n.lay:\n%s", err, lamSrc, laySrc)
+	}
+	if err := c.ValidateAndSortDAG(); err != nil {
+		t.Fatalf("ValidateAndSortDAG failed: %v", err)
+	}
+	return c
+}
+
+func singleKernelCorpus(c *ast.Corpus) *ast.Corpus {
+	return c.Clone()
+}
+
 // TestDF64NonContractionCAndMetal verifies that TwoProd and TwoSum error-free transforms
 // are NOT contracted or algebraically collapsed by clang -O3 (TargetCEmu) or Apple Metal MSL
 // (TargetMetal under MTLMathModeSafe + MTLMathFloatingPointFunctionsPrecise).
 func TestDF64NonContractionCAndMetal(t *testing.T) {
 	const src = `
-module NonContract
+package nonContract
 
-"1. TwoProd + TwoSum: (1 + u)*(1 + u) - 1 - 2*u == u^2 for u = 2^-20 (0 in f32, exact 2^-40 in df64)"
-kernel twoProdResidual: f64 u -> f64 [
-    | one a sq |
-    one := 1.0 f64.
-    a := one + u.
-    sq := a * a.
-    sq - one - (u + u)
-]
+// 1. TwoProd + TwoSum: (1 + u)*(1 + u) - 1 - 2*u == u^2 for u = 2^-20 (0 in f32, exact 2^-40 in df64)
+kernel def twoProdResidual(u: F64): F64 = {
+  val one = 1.0d
+  val a = one + u
+  val sq = a * a
+  sq - one - (u + u)
+}
 
-"2. TwoSum priest cancellation: ((a + eps) + negA) where a = 1.0, eps = 2^-30, negA = -1.0"
-kernel twoSumResidual: f64 a eps: f64 eps negA: f64 negA -> f64 [
-    | s |
-    s := a + eps.
-    s + negA
-]
+// 2. TwoSum priest cancellation: ((a + eps) + negA) where a = 1.0, eps = 2^-30, negA = -1.0
+kernel def twoSumResidual(a: F64, eps: F64, negA: F64): F64 = {
+  val s = a + eps
+  s + negA
+}
 `
-	c := parseTestCorpus(t, src)
+	c := parseTestScalaLay(t, src)
 	km := c.KernelMap()
 
-	u := math.Ldexp(1.0, -20)    // 2^-20 (exact in f32)
+	u := math.Ldexp(1.0, -20)      // 2^-20 (exact in f32)
 	wantU2 := math.Ldexp(1.0, -40) // 2^-40 = 9.094947017729282e-13 (lost completely in f32!)
-	eps := math.Ldexp(1.0, -30)  // 2^-30 = 9.313225746154785e-10 (lost completely if TwoSum contracts!)
+	eps := math.Ldexp(1.0, -30)    // 2^-30 = 9.313225746154785e-10 (lost completely if TwoSum contracts!)
 
-	kdProd := km["twoProdResidual:"]
-	kdSum := km["twoSumResidual:eps:negA:"]
+	kdProd := km["twoProdResidual"]
+	kdSum := km["twoSumResidual"]
 	f64Sh := ScalarShape(KindFloat64)
 
 	vm := NewVM(c)
@@ -129,14 +144,13 @@ kernel twoSumResidual: f64 a eps: f64 eps negA: f64 negA -> f64 [
 // across signed zero, opposite-sign lo borrow (1 - 2^-25), ~48-bit mantissa values, extremes, and subnormals.
 func TestDF64IEEE64PackUnpackRoundTrip(t *testing.T) {
 	const src = `
-module PackCheck
+package packCheck
 
-kernel roundTrip: f64[N] xs -> f64[N] [
-    xs collect: [ :x | x ]
-]
+kernel def roundTrip[N](xs: Buf[F64, N]): Buf[F64, N] =
+  xs.map { x => x }
 `
-	c := parseTestCorpus(t, src)
-	kd := c.KernelMap()["roundTrip:"]
+	c := parseTestScalaLay(t, src)
+	kd := c.KernelMap()["roundTrip"]
 
 	negZero := math.Copysign(0.0, -1.0)
 	samples := []float64{
@@ -213,103 +227,71 @@ kernel roundTrip: f64[N] xs -> f64[N] [
 
 // TestSplitPrecisionThinPanelAndLargePhaseCancellation verifies that thin-panel vertex cancellation
 // plus large-phase (350 rad) wave evaluation fails G2 (1e-6) in f32 on c-emu/Metal, while widening
-// via shape-recursive `f64` (and `Panel f64` buffer marshaling) passes G2 (< 1e-6) against the 64-bit
-// C99 oracle using the SAME unmodified polymorphic stdlib methods.
+// via shape-recursive `.toF64` (and `Panel[Vec3[F64]]` buffer marshaling) passes G2 (< 1e-6) against
+// the 64-bit C99 oracle using the SAME unmodified polymorphic `.lam` methods.
 func TestSplitPrecisionThinPanelAndLargePhaseCancellation(t *testing.T) {
-	const src = `
-module WavePanel
+	const lamSrc = `
+package wavePanel
 
-shape Complex {
-    Float re.
-    Float im
+case class Complex(re, im)
+
+case class Vec3(x, y, z) {
+  def +(other) = Vec3(x + other.x, y + other.y, z + other.z)
+  def -(other) = Vec3(x - other.x, y - other.y, z - other.z)
+  def scale(s) = Vec3(x * s, y * s, z * s)
+  def cross(other) = Vec3(
+    y * other.z - z * other.y,
+    z * other.x - x * other.z,
+    x * other.y - y * other.x,
+  )
+  def normSq = x.sq + y.sq + z.sq
 }
 
-shape Vec3 {
-    Float x.
-    Float y.
-    Float z
+case class Panel(p0, p1, p2, p3)
+
+case class RibbonSpec(origin, step) {
+  def toPanel = {
+    val ex = Vec3(step.x, 0.0, 0.0)
+    val ey = Vec3(0.0, step.y, 0.0)
+    Panel(origin, origin + ex, origin + ex + ey, origin + ey)
+  }
+  def k = step.z
 }
 
-shape Panel {
-    Vec3 p0.
-    Vec3 p1.
-    Vec3 p2.
-    Vec3 p3
+extension (x: Num) {
+  def sq = x * x
 }
 
-shape RibbonSpec {
-    Vec3 origin.
-    Float dx.
-    Float dy.
-    Float k
+extension (x: Float) {
+  def cis = Complex(x.cos, x.sin)
 }
 
-Number >> sq [
-    self * self
-]
-
-Float >> cis [
-    Complex re: self cos im: self sin
-]
-
-Vec3 >> + other [
-    Vec3 x: self x + other x y: self y + other y z: self z + other z
-]
-
-Vec3 >> - other [
-    Vec3 x: self x - other x y: self y - other y z: self z - other z
-]
-
-Vec3 >> scale: s [
-    Vec3 x: self x * s y: self y * s z: self z * s
-]
-
-Vec3 >> cross: other [
-    Vec3
-        x: self y * other z - (self z * other y)
-        y: self z * other x - (self x * other z)
-        z: self x * other y - (self y * other x)
-]
-
-Vec3 >> normSq [
-    self x sq + self y sq + self z sq
-]
-
-RibbonSpec >> toPanel [
-    | o ex ey |
-    o := self origin.
-    ex := Vec3 x: self dx y: 0.0 z: 0.0.
-    ey := Vec3 x: 0.0 y: self dy z: 0.0.
-    Panel p0: o p1: o + ex p2: o + ex + ey p3: o + ey
-]
-
-panelWaveEval: p waveNum: k [
-    | center d1 d2 area phase cs damp |
-    center := (p p0 + p p1 + p p2 + p p3) scale: 0.25.
-    d1 := p p1 - p p0.
-    d2 := p p3 - p p0.
-    area := ((d1 cross: d2) normSq + 1e-24) sqrt.
-    phase := k * center x.
-    cs := phase cis.
-    damp := (k * center z) exp.
-    Complex re: area * damp * cs re im: area * damp * cs im
-]
-
-kernel evalRibbonF32: RibbonSpec spec -> Complex [
-    WavePanel panelWaveEval: spec toPanel waveNum: spec k
-]
-
-kernel evalRibbonWidenedF64: RibbonSpec spec -> Complex f64 [
-    | s64 |
-    s64 := spec f64.
-    WavePanel panelWaveEval: s64 toPanel waveNum: s64 k
-]
-
-kernel evalPanelBufF64: Panel f64 p waveNum: f64 k -> Complex f64 [
-    WavePanel panelWaveEval: p waveNum: k
-]
+def panelWaveEval(p, k) = {
+  val center = (p.p0 + p.p1 + p.p2 + p.p3).scale(0.25)
+  val d1 = p.p1 - p.p0
+  val d2 = p.p3 - p.p0
+  val area = (d1.cross(d2).normSq + 1e-24).sqrt
+  val phase = k * center.x
+  val cs = phase.cis
+  val damp = (k * center.z).exp
+  Complex(area * damp * cs.re, area * damp * cs.im)
+}
 `
-	c := parseTestCorpus(t, src)
+	const laySrc = `
+package wavePanel
+
+kernel def evalRibbonF32(spec: RibbonSpec[Vec3[F32]]): Complex[F32] =
+  panelWaveEval(spec.toPanel, spec.k)
+
+kernel def evalRibbonWidenedF64(spec: RibbonSpec[Vec3[F32]]): Complex[F64] = {
+  val s64 = spec.toF64
+  panelWaveEval(s64.toPanel, s64.k)
+}
+
+kernel def evalPanelBufF64(p: Panel[Vec3[F64]], k: F64): Complex[F64] =
+  panelWaveEval(p, k)
+`
+	c := parseTestScalaCompanion(t, lamSrc, laySrc)
 	if !HasCCompiler() {
 		t.Skip("C compiler required for split-precision oracle comparison")
 	}
@@ -319,12 +301,8 @@ kernel evalPanelBufF64: Panel f64 p waveNum: f64 k -> Complex f64 [
 	// PLUS `phase = 3.5 * 100.00005 ~ 350 rad` tests large-argument Cody-Waite `df64_sin`/`df64_cos`!
 	dxExactF32 := float64(float32(1e-4))
 	specJSON := map[string]any{
-		"tuple": []any{
-			map[string]any{"tuple": []any{100.0, 0.0, -0.125}},
-			dxExactF32,
-			10000.0,
-			3.5,
-		},
+		"origin": map[string]any{"x": 100.0, "y": 0.0, "z": -0.125},
+		"step":   map[string]any{"x": dxExactF32, "y": 10000.0, "z": 3.5},
 	}
 	panel64JSON := map[string]any{
 		"tuple": []any{
@@ -336,9 +314,9 @@ kernel evalPanelBufF64: Panel f64 p waveNum: f64 k -> Complex f64 [
 	}
 
 	km := c.KernelMap()
-	kd32 := km["evalRibbonF32:"]
-	kdWiden64 := km["evalRibbonWidenedF64:"]
-	kdBuf64 := km["evalPanelBufF64:waveNum:"]
+	kd32 := km["evalRibbonF32"]
+	kdWiden64 := km["evalRibbonWidenedF64"]
+	kdBuf64 := km["evalPanelBufF64"]
 
 	in32, _, _, outSh32, err := SpecializeKernelFromJSON(c, kd32, []any{specJSON}, nil)
 	if err != nil {
@@ -357,7 +335,7 @@ kernel evalPanelBufF64: Panel f64 p waveNum: f64 k -> Complex f64 [
 			oracleC32.String(), emu32.String())
 	}
 
-	// Both `evalRibbonWidenedF64:` (shape-recursive `spec f64`) and `evalPanelBufF64:waveNum:` (`Panel f64` 8-byte double ABI)
+	// Both `evalRibbonWidenedF64` (shape-recursive `spec.toF64`) and `evalPanelBufF64` (`Panel[Vec3[F64]]` 8-byte double ABI)
 	// must match the 64-bit C99 oracle well within G2 (`1e-6`) on VM, C, c-emu, and Metal GPU!
 	inW64, _, _, outW64, err := SpecializeKernelFromJSON(c, kdWiden64, []any{specJSON}, nil)
 	if err != nil {
@@ -379,7 +357,7 @@ kernel evalPanelBufF64: Panel f64 p waveNum: f64 k -> Complex f64 [
 
 	probs64 := []LamProblem{
 		{
-			ID: "evalRibbonWidenedF64:",
+			ID: "evalRibbonWidenedF64",
 			Tests: []LamTestCase{
 				{
 					In:  []any{specJSON},
@@ -388,7 +366,7 @@ kernel evalPanelBufF64: Panel f64 p waveNum: f64 k -> Complex f64 [
 			},
 		},
 		{
-			ID: "evalPanelBufF64:waveNum:",
+			ID: "evalPanelBufF64",
 			Tests: []LamTestCase{
 				{
 					In:  []any{panel64JSON, 3.5},
@@ -397,52 +375,59 @@ kernel evalPanelBufF64: Panel f64 p waveNum: f64 k -> Complex f64 [
 			},
 		},
 	}
-	if _, err := VerifyLamCorpus(c, probs64, false, "both"); err != nil {
+	cSingle := singleKernelCorpus(c)
+	if _, err := VerifyLamCorpus(cSingle, probs64, false, "both"); err != nil {
 		t.Fatalf("VerifyLamCorpus(both) on f64 kernels failed: %v", err)
 	}
-	if _, err := VerifyLamCorpus(c, probs64, false, "c-emu"); err != nil {
+	if _, err := VerifyLamCorpus(cSingle, probs64, false, "c-emu"); err != nil {
 		t.Fatalf("VerifyLamCorpus(c-emu) on f64 kernels failed: %v", err)
 	}
 	if HasMetalDevice() {
-		if _, err := VerifyLamCorpus(c, probs64, false, "all"); err != nil {
+		if _, err := VerifyLamCorpus(cSingle, probs64, false, "all"); err != nil {
 			t.Fatalf("VerifyLamCorpus(all) on f64 kernels failed on live Metal GPU: %v", err)
 		}
 	}
 }
 
 // TestPolymorphicLiteralsUniformShapesAndCastErrors verifies float literal polymorphism across
-// local `:=`, top-level constants, tuples, and shapes, plus strict rejection of mixed runtime f32+f64.
+// local `val`, top-level constants, tuples, and shapes, plus strict rejection of mixed runtime f32+f64.
 func TestPolymorphicLiteralsUniformShapesAndCastErrors(t *testing.T) {
-	const goodSrc = `
-module PolyCheck
+	const goodLamSrc = `
+package polyCheck
 
-shape PairBox {
-    Float a.
-    Float b.
-    i32 tag
+case class PairBox(a, b, tag)
+
+val Tenth = 0.1
+val UnitBox = PairBox(0.1, 0.2, 7)
+
+def atTupleRightRight(t) = {
+  val (_, rest) = t
+  val (i, v) = rest
+  v + i.toF64
 }
 
-Tenth := 0.1.
-UnitBox := PairBox a: 0.1 b: 0.2 tag: 7.
-
-kernel polyReuse: f32 x with64: f64 y -> f64 [
-    | c t b32 b64 |
-    c := 0.1.
-    t := { 0.3. { 5. 0.7 } } f64.
-    b32 := PairBox a: x * c * Tenth + UnitBox a b: x tag: 3.
-    b64 := (b32 f64).
-    (y * c * Tenth) + UnitBox b + b64 a + (t atTupleRightRight)
-]
-
-Tuple >> atTupleRightRight [
-    | a rest i v |
-    { a. rest } := self.
-    { i. v } := rest.
-    v + (i f64)
-]
+def polyReuseHelper(x, y) = {
+  val c32 = 0.1
+  val c64 = 0.1
+  val ub32 = UnitBox
+  val ub64 = UnitBox
+  val z32 = x * 0.0
+  val z64 = y * 0.0
+  val t32 = (z32 + 0.3, (5, z32 + 0.7))
+  val t = t32.toF64
+  val b32 = PairBox(x * c32 * Tenth + ub32.a, x + ub32.b, 3)
+  val b64 = b32.toF64
+  (y * c64 * Tenth) + (z64 + ub64.a * 0.0 + ub64.b) + b64.a + atTupleRightRight(t)
+}
 `
-	c := parseTestCorpus(t, goodSrc)
-	kd := c.KernelMap()["polyReuse:with64:"]
+	const goodLaySrc = `
+package polyCheck
+
+kernel def polyReuse(x: F32, y: F64): F64 =
+  polyReuseHelper(x, y)
+`
+	c := parseTestScalaCompanion(t, goodLamSrc, goodLaySrc)
+	kd := c.KernelMap()["polyReuse"]
 	vm := NewVM(c)
 	inVals := []Value{FloatVal64(2.0), Float64Val(3.0)}
 	vmOut, err := vm.EvalKernel(kd, inVals)
@@ -463,47 +448,36 @@ Tuple >> atTupleRightRight [
 		}
 	}
 
-	// 1. Runtime f32 + f64 without explicit cast must fail:
+	// 1. Runtime F32 + F64 without explicit cast must fail static Pass-1 typechecking:
 	const mixedArithSrc = `
-module BadMix
-kernel bad: f32 x y: f64 y -> f64 [ x + y ]
+package badMix
+kernel def bad(x: F32, y: F64): F64 = x + y
 `
-	cMix := parseTestCorpus(t, mixedArithSrc)
-	kdMix := cMix.KernelMap()["bad:y:"]
-	if _, err := NewVM(cMix).EvalKernel(kdMix, []Value{FloatVal64(1.0), Float64Val(2.0)}); err == nil {
-		t.Fatalf("expected VM error on implicit runtime f32 + f64")
-	}
-	if _, err := CompileKernel(cMix, kdMix, []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat64)}, ScalarShape(KindFloat64), TargetCEmu); err == nil {
-		t.Fatalf("expected compiler error on implicit runtime f32 + f64")
+	if _, err := ast.ParseScalaLay(mixedArithSrc); err == nil {
+		t.Fatalf("expected ParseScalaLay error on implicit runtime F32 + F64")
 	}
 
-	// 2. Non-uniform precision across polymorphic `Float` slots of a `shape` must fail:
-	const mixedShapeSrc = `
-module BadShape
-shape Complex { Float re. Float im }
-kernel bad: f32 x y: f64 y -> Complex f64 [ Complex re: y im: x ]
+	// 2. Non-uniform precision across polymorphic fields of an auto-lifted `.lam` `case class` must fail:
+	const mixedShapeLam = `
+package badShape
+case class Complex(re, im)
 `
-	cSh := parseTestCorpus(t, mixedShapeSrc)
-	kdSh := cSh.KernelMap()["bad:y:"]
-	if _, err := NewVM(cSh).EvalKernel(kdSh, []Value{FloatVal64(1.0), Float64Val(2.0)}); err == nil {
-		t.Fatalf("expected VM error on mixed f64/f32 Complex construction")
-	}
-	cpx64, _ := ResolveTypeExpr(cSh, kdSh.ReturnType, nil, new(int), false)
-	if _, err := CompileKernel(cSh, kdSh, []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat64)}, cpx64, TargetCEmu); err == nil {
-		t.Fatalf("expected compiler error on mixed f64/f32 Complex construction")
+	const mixedShapeLay = `
+package badShape
+kernel def bad(x: F32, y: F64): Complex[F64] = Complex(y, x)
+`
+	if _, err := ast.ParseScalaLayWithCompanion(mixedShapeLam, mixedShapeLay); err == nil {
+		t.Fatalf("expected ParseScalaLayWithCompanion error on mixed F64/F32 Complex construction")
 	}
 
-	// 3. Fixed concrete `f32` slot inside a shape rejects `f64` cast:
+	// 3. Fixed concrete `F32` slot inside a `.lay` `case class` rejects `.toF64` back into `Fixed32`:
 	const fixedSlotSrc = `
-module BadFixed
-shape Fixed32 { f32 x }
-kernel bad: Fixed32 v -> Fixed32 [ v f64 ]
+package badFixed
+case class Fixed32(x: F32)
+kernel def bad(v: Fixed32): Fixed32 = v.toF64
 `
-	cFix := parseTestCorpus(t, fixedSlotSrc)
-	kdFix := cFix.KernelMap()["bad:"]
-	fixSh, _ := ResolveTypeExpr(cFix, kdFix.Params[0].Type, nil, new(int), false)
-	if _, err := CompileKernel(cFix, kdFix, []Shape{fixSh}, fixSh, TargetCEmu); err == nil {
-		t.Fatalf("expected compiler error casting fixed f32 slot shape to f64")
+	if _, err := ast.ParseScalaLay(fixedSlotSrc); err == nil {
+		t.Fatalf("expected ParseScalaLay error casting fixed F32 slot shape to F64 as Fixed32")
 	}
 }
 
@@ -511,24 +485,22 @@ kernel bad: Fixed32 v -> Fixed32 [ v f64 ]
 // f32 ALU = 1.0, f32 SFU = 4.0, f64 ALU = 6.0, f64 SFU = 28.0, and f32/f64 casts = 0.0.
 func TestWDynDF64Weights(t *testing.T) {
 	const src = `
-module CostCheck
+package costCheck
 
-kernel op32: f32 x -> f32 [
-    (x + 1.0) sin
-]
+kernel def op32(x: F32): F32 =
+  (x + 1.0f).sin
 
-kernel op64: f32 x -> f32 [
-    | x64 y64 |
-    x64 := x f64.
-    y64 := (x64 + 1.0) sin.
-    y64 f32
-]
+kernel def op64(x: F32): F32 = {
+  val x64 = x.toF64
+  val y64 = (x64 + 1.0d).sin
+  y64.toF32
+}
 `
-	c := parseTestCorpus(t, src)
+	c := parseTestScalaLay(t, src)
 	km := c.KernelMap()
 
 	vm32 := NewVM(c)
-	if _, err := vm32.EvalKernel(km["op32:"], []Value{FloatVal64(0.5)}); err != nil {
+	if _, err := vm32.EvalKernel(km["op32"], []Value{FloatVal64(0.5)}); err != nil {
 		t.Fatalf("op32 failed: %v", err)
 	}
 	// 1 f32 add (1.0) + 1 f32 sin (4.0) = 5.0
@@ -537,7 +509,7 @@ kernel op64: f32 x -> f32 [
 	}
 
 	vm64 := NewVM(c)
-	if _, err := vm64.EvalKernel(km["op64:"], []Value{FloatVal64(0.5)}); err != nil {
+	if _, err := vm64.EvalKernel(km["op64"], []Value{FloatVal64(0.5)}); err != nil {
 		t.Fatalf("op64 failed: %v", err)
 	}
 	// f64 cast (0.0) + 1 f64 add (6.0) + 1 f64 sin (28.0) + f32 cast (0.0) = 34.0
@@ -546,45 +518,40 @@ kernel op64: f32 x -> f32 [
 	}
 }
 
-// TestGradSplitPrecisionAndCasts verifies reverse-mode AD across f64 kernels, polymorphic stdlib
+// TestGradSplitPrecisionAndCasts verifies reverse-mode AD across f64 kernels, polymorphic `.lam`
 // methods specialized at f64, and f32 <-> f64 shape-recursive casts against 64-bit central FD.
 func TestGradSplitPrecisionAndCasts(t *testing.T) {
-	const src = `
-module SplitAD
+	const lamSrc = `
+package splitAD
 
-shape Vec2 {
-    Float x.
-    Float y
+case class Vec2(x, y)
+
+extension (x: Num) {
+  def sq = x * x
 }
 
-Number >> sq [
-    self * self
-]
-
-"Mixed-precision kernel: widens f32 Vec2[N] inputs to f64 for accumulation/transcendentals, casts result to f32"
-kernel energyCast: Vec2[N] pts scale: f64 alpha -> f32 [
-    | terms sum64 |
-    terms := pts collect: [ :p |
-        | p64 r |
-        p64 := p f64.
-        r := (p64 x sq + p64 y sq + 1e-12) sqrt.
-        (r * alpha) sin + ((p64 x * 0.5) exp / (r + 1.0))
-    ].
-    sum64 := terms inject: 0.0 into: [ :acc :t | acc + t ].
-    sum64 f32
-]
+def pointEnergy(p, alpha) = {
+  val p64 = p.toF64
+  val r = (p64.x.sq + p64.y.sq + 1e-12).sqrt
+  (r * alpha).sin + ((p64.x * 0.5).exp / (r + 1.0))
+}
 `
-	c := parseTestCorpus(t, src)
-	res, err := DifferentiateTarget(c, "energyCast:scale:", GradOptions{Split: true})
-	if err != nil {
-		t.Fatalf("DifferentiateTarget(energyCast:scale:) failed: %v", err)
-	}
-	augSrc := src + "\n" + res.FormatDecls(true)
-	cAug := parseTestCorpus(t, augSrc)
+	const laySrc = `
+package splitAD
+
+// Mixed-precision kernel: widens F32 Vec2 inputs to F64 for accumulation/transcendentals, casts result to F32
+@grad
+kernel def energyCast(pts: Arr[Vec2[F32], 3], alpha: F64): F32 = {
+  val terms = pts.map { p => pointEnergy(p, alpha) }
+  val sum64 = terms.foldLeft(0.0d) { (acc, t) => acc + t }
+  sum64.toF32
+}
+`
+	cAug := parseTestScalaCompanion(t, lamSrc, laySrc)
 
 	km := cAug.KernelMap()
-	primalKD := km["energyCast:scale:"]
-	vjpKD := km["energyCast:scale:vjp:"]
+	primalKD := km["energyCast"]
+	vjpKD := km["energyCast.vjp"]
 
 	ptsJSON := []any{
 		map[string]any{"pair": []any{0.4, -0.7}},
@@ -598,7 +565,7 @@ kernel energyCast: Vec2[N] pts scale: f64 alpha -> f32 [
 	if err != nil {
 		t.Fatalf("Specialize primal: %v", err)
 	}
-	inVJP, _, _, vjpOutSh, err := SpecializeKernelFromJSON(cAug, vjpKD, []any{ptsJSON, alpha, dOut}, nil)
+	inVJP, _, _, _, err := SpecializeKernelFromJSON(cAug, vjpKD, []any{ptsJSON, alpha, dOut}, nil)
 	if err != nil {
 		t.Fatalf("Specialize vjp: %v", err)
 	}
@@ -627,7 +594,7 @@ kernel energyCast: Vec2[N] pts scale: f64 alpha -> f32 [
 
 	baseCoords := [6]float64{0.4, -0.7, -1.1, 0.3, 0.8, 0.9}
 	const h = 1e-6
-	dPts := gradVM.Fields[0] // Vec2[3] (f32 cotangent from `(p f64)† = dP64 f32`!)
+	dPts := gradVM.Fields[0] // Arr[Vec2[F32], 3] (f32 cotangent from `(p.toF64)† = dP64.toF32`!)
 	if dPts.Shape.Elem.SlotShapes[0].Kind != KindFloat {
 		t.Fatalf("expected Vec2[3] cotangent in f32, got %s", dPts.Shape.String())
 	}
@@ -653,27 +620,34 @@ kernel energyCast: Vec2[N] pts scale: f64 alpha -> f32 [
 
 	// Execute synthesized VJP kernel on 64-bit C, c-emu, and live Metal GPU!
 	if HasCCompiler() {
-		gradC, err := EvalCompiledCKernel(cAug, vjpKD, inVJP, vjpOutSh)
+		vjpPlan, err := LowerLayKernel(cAug, vjpKD)
 		if err != nil {
-			t.Fatalf("TargetC VJP failed: %v", err)
+			t.Fatalf("LowerLayKernel(energyCast.vjp): %v", err)
 		}
+		cBatch, err := EvalCompiledLayBatch(vjpPlan, [][]Value{inVJP}, TargetC)
+		if err != nil || cBatch[0].Err != nil {
+			t.Fatalf("TargetC VJP failed: batchErr=%v caseErr=%v", err, cBatch)
+		}
+		gradC := cBatch[0].Val
 		if !ValuesApproxEqual(gradC, gradVM, 1e-13, 1e-13) {
 			t.Fatalf("TargetC vs VM VJP mismatch: c=%s vm=%s", gradC.String(), gradVM.String())
 		}
 
-		gradEmu, err := EvalCompiledCEmuKernel(cAug, vjpKD, inVJP, vjpOutSh)
-		if err != nil {
-			t.Fatalf("TargetCEmu VJP failed: %v", err)
+		emuBatch, err := EvalCompiledLayBatch(vjpPlan, [][]Value{inVJP}, TargetCEmu)
+		if err != nil || emuBatch[0].Err != nil {
+			t.Fatalf("TargetCEmu VJP failed: batchErr=%v caseErr=%v", err, emuBatch)
 		}
+		gradEmu := emuBatch[0].Val
 		if !ValuesApproxEqual(gradEmu, gradC, 1e-6, 1e-6) {
 			t.Fatalf("TargetCEmu vs C VJP mismatch > 1e-6: emu=%s c=%s", gradEmu.String(), gradC.String())
 		}
 
 		if HasMetalDevice() {
-			gradMtl, err := EvalCompiledMetalKernel(cAug, vjpKD, inVJP, vjpOutSh)
-			if err != nil {
-				t.Fatalf("TargetMetal VJP failed: %v", err)
+			mtlBatch, err := EvalCompiledLayBatch(vjpPlan, [][]Value{inVJP}, TargetMetal)
+			if err != nil || mtlBatch[0].Err != nil {
+				t.Fatalf("TargetMetal VJP failed: batchErr=%v caseErr=%v", err, mtlBatch)
 			}
+			gradMtl := mtlBatch[0].Val
 			if !ValuesApproxEqual(gradMtl, gradC, 1e-6, 1e-6) {
 				t.Fatalf("TargetMetal vs C VJP mismatch > 1e-6: metal=%s c=%s", gradMtl.String(), gradC.String())
 			}
@@ -685,15 +659,15 @@ kernel energyCast: Vec2[N] pts scale: f64 alpha -> f32 [
 // requiring a non-empty `g3_budget` string whenever a problem sets `tol > 1e-6`.
 func TestG2AndG3ToleranceBudgetEnforcement(t *testing.T) {
 	const src = `
-module TolCheck
-kernel id32: f32 x -> f32 [ x ]
+package tolCheck
+kernel def id32(x: F32): F32 = x
 `
-	c := parseTestCorpus(t, src)
+	c := singleKernelCorpus(parseTestScalaLay(t, src))
 
 	// 1. Default tol = 1e-6 rejects a 1e-5 perturbation:
 	probsDefault := []LamProblem{
 		{
-			ID:    "id32:",
+			ID:    "id32",
 			Tests: []LamTestCase{{In: []any{1.0}, Out: 1.00001}},
 		},
 	}
@@ -704,7 +678,7 @@ kernel id32: f32 x -> f32 [ x ]
 	// 2. Loosening tol > 1e-6 without g3_budget MUST fail:
 	probsMissingBudget := []LamProblem{
 		{
-			ID:    "id32:",
+			ID:    "id32",
 			Tol:   1e-4,
 			Tests: []LamTestCase{{In: []any{1.0}, Out: 1.00001}},
 		},
@@ -716,7 +690,7 @@ kernel id32: f32 x -> f32 [ x ]
 	// 3. Loosening tol > 1e-6 WITH g3_budget succeeds and flags IsG3:
 	probsWithBudget := []LamProblem{
 		{
-			ID:       "id32:",
+			ID:       "id32",
 			Tol:      1e-4,
 			G3Budget: "docs/budgets/test.md#g3",
 			Tests:    []LamTestCase{{In: []any{1.0}, Out: 1.00001}},
@@ -734,12 +708,11 @@ kernel id32: f32 x -> f32 [ x ]
 func TestPR3ReviewFixes(t *testing.T) {
 	// 1. Large-argument f64 sin/cos (|x| = 1e8, 1e9, 5e9) on c-emu and Metal match 64-bit C/VM well within 1e-10.
 	const srcLargeTrig = `
-module LargeTrig
-kernel trig64: f64 x -> { f64. f64 } [
-    { x sin. x cos }
-]
+package largeTrig
+kernel def trig64(x: F64): (F64, F64) =
+  (x.sin, x.cos)
 `
-	cTrig := parseTestCorpus(t, srcLargeTrig)
+	cTrig := singleKernelCorpus(parseTestScalaLay(t, srcLargeTrig))
 	var trigTests []LamTestCase
 	for _, xv := range []float64{1e8, -1e8, 1e9, 5e9, -5e9} {
 		trigTests = append(trigTests, LamTestCase{
@@ -747,7 +720,7 @@ kernel trig64: f64 x -> { f64. f64 } [
 			Out: map[string]any{"pair": []any{math.Sin(xv), math.Cos(xv)}},
 		})
 	}
-	probsTrig := []LamProblem{{ID: "trig64:", Tests: trigTests}}
+	probsTrig := []LamProblem{{ID: "trig64", Tests: trigTests}}
 	backendTrig := "vm"
 	if HasCCompiler() {
 		backendTrig = "c-emu"
@@ -764,22 +737,18 @@ kernel trig64: f64 x -> { f64. f64 } [
 		}
 	}
 
-	// 2. Parameterized shape with composite slot dim `shape Mat[N] { f32[N*N] a. i32 n }` constructs and runs across backends.
+	// 2. Parameterized container shape `case class Mat[N](a: Buf[F32, N], n: I32)` constructs and runs across backends.
 	const srcMat = `
-module MatComposite
-shape Mat[N] {
-    f32[N*N] a.
-    i32 n
+package matComposite
+case class Mat[N](a: Buf[F32, N], n: I32)
+kernel def trace2x2(flat: Buf[F32, 4]): F32 = {
+  val m = Mat(a = flat, n = 2)
+  (m.a)(0) + (m.a)(3)
 }
-kernel trace2x2: f32[4] flat -> f32 [
-    | m |
-    m := Mat a: flat n: 2.
-    ((m a) at: 0) + ((m a) at: 3)
-]
 `
-	cMat := parseTestCorpus(t, srcMat)
+	cMat := parseTestScalaLay(t, srcMat)
 	probsMat := []LamProblem{{
-		ID:    "trace2x2:",
+		ID:    "trace2x2",
 		Tests: []LamTestCase{{In: []any{[]any{1.5, 2.0, 3.0, 4.5}}, Out: 6.0}},
 	}}
 	backendMat := "vm"
@@ -787,19 +756,18 @@ kernel trace2x2: f32[4] flat -> f32 [
 		backendMat = "both"
 	}
 	if _, err := VerifyLamCorpus(cMat, probsMat, true, backendMat); err != nil {
-		t.Fatalf("Finding #2 composite dim Mat[N] construction failed: %v", err)
+		t.Fatalf("Finding #2 container Mat[N] construction failed: %v", err)
 	}
 
 	// 3. `BuildBenchmarkBinariesFromShapes` writes split binary64 words to `input.bin` matching `input_c.bin` for `f64` inputs.
 	if HasCCompiler() && HasMetalToolchain() {
 		const srcBench64 = `
-module Bench64
-kernel scale64: f64[N] xs factor: f64 k -> f64[N] [
-    xs collect: [ :x | x * k ]
-]
+package bench64
+kernel def scale64[N](xs: Buf[F64, N], k: F64): Buf[F64, N] =
+  xs.map { x => x * k }
 `
-		cB64 := parseTestCorpus(t, srcBench64)
-		kdB64 := cB64.KernelMap()["scale64:factor:"]
+		cB64 := parseTestScalaLay(t, srcBench64)
+		kdB64 := cB64.KernelMap()["scale64"]
 		inSh, outSh, err := SpecializeKernelDims(cB64, kdB64, "N=4")
 		if err != nil {
 			t.Fatalf("SpecializeKernelDims: %v", err)
@@ -829,37 +797,79 @@ kernel scale64: f64[N] xs factor: f64 k -> f64[N] [
 		}
 	}
 
-	// 4. All-literal `inject:into:` and `scan:into:` results default to f32 consistently on VM and compilers,
-	//    while `ifTrue:ifFalse:` with literal arms stays polymorphic `KindFloatLit` (like `select:else:`).
-	for _, bodySrc := range []string{
-		"| a | a := (3 iota) inject: 0.0 into: [ :acc :e | acc + 1.0 ]. a * y",
-		"| s | s := (3 iota) scan: 0.0 into: [ :acc :e | acc + 1.0 ]. (s at: 0) * y",
+	// 4. All-literal `.lam` `foldLeft` and `scan` results stay polymorphic and take the precision of the `F64` peer
+	//    operand at the `.lay` call site (§2.2), on the VM and every compiled backend.
+	for _, tc := range []struct {
+		body string
+		want float64
+	}{
+		{"{ val a = (0 until 3).foldLeft(0.0) { (acc, _) => acc + 0.1 }; a * y }", (0.1 + 0.1 + 0.1) * 2.0},
+		{"{ val s = (0 until 3).scan(0.1) { (acc, _) => acc + 0.1 }; s(1) * y }", (0.1 + 0.1 + 0.1) * 2.0},
 	} {
-		srcMix := "module MixFold\nkernel bad: f64 y -> f64 [ " + bodySrc + " ]\n"
-		cMix := parseTestCorpus(t, srcMix)
-		kdMix := cMix.KernelMap()["bad:"]
-		_, vmErr := NewVM(cMix).EvalKernel(kdMix, []Value{Float64Val(2.0)})
-		_, compErr := CompileKernel(cMix, kdMix, []Shape{ScalarShape(KindFloat64)}, ScalarShape(KindFloat64), TargetCEmu)
-		if vmErr == nil || compErr == nil {
-			t.Fatalf("Finding #4 expected both VM (%v) and compiler (%v) to reject implicit f32 * f64 for %q", vmErr, compErr, bodySrc)
+		cMix := parseTestScalaCompanion(t, "package mixFold\ndef h(y) = "+tc.body+"\n", "package mixFold\nkernel def k(y: F64): F64 = h(y)\n")
+		probs := []LamProblem{{ID: "k", Tol: 1e-12, Tests: []LamTestCase{{In: []any{2.0}, Out: tc.want}}}}
+		if _, err := VerifyLamCorpus(cMix, probs, true, activeGradBackend()); err != nil {
+			t.Fatalf("Finding #4 %q: %v", tc.body, err)
 		}
 	}
 
-	// 5. Literal-only comparisons like `(0.1 + 0.2) = 0.3` evaluate in 64-bit precision identically across VM, C, c-emu, and Metal.
-	const srcLitCmp = `
-module LitCmp
-kernel cmpLit: bool flag -> { bool. bool } [
-    { (0.1 + 0.2) = 0.3. (flag select: (0.1 + 0.2) else: 0.3) = 0.3 }
-]
+
+	// 5. Sub-f32 `F64` literal comparisons AND unsuffixed `(0.1 + 0.2) == 0.3` preserve 64-bit `df64` precision
+	//    identically across VM, C, c-emu, and Metal (never truncating unsuffixed `0.1`, `0.2`, `0.3` through float32).
+	const lamLitCmp = `
+package litCmp
+def untypedTenths(flag) = ((0.1 + 0.2) == 0.3, select(flag, 0.1 + 0.2, 0.3) == 0.3)
 `
-	cCmp := parseTestCorpus(t, srcLitCmp)
-	probsCmp := []LamProblem{{
-		ID: "cmpLit:",
-		Tests: []LamTestCase{
-			{In: []any{true}, Out: map[string]any{"pair": []any{false, false}}},
-			{In: []any{false}, Out: map[string]any{"pair": []any{false, true}}},
+	cLamCmp, err := ast.ParseScalaLam(lamLitCmp)
+	if err != nil {
+		t.Fatalf("Finding #5 ParseScalaLam(untypedTenths): %v", err)
+	}
+	mdTenths := cLamCmp.ModuleMethodMap()["litCmp.untypedTenths"]
+	for _, flagVal := range []bool{true, false} {
+		vmTenths, err := NewVM(cLamCmp).EvalMethod(mdTenths, []Value{BoolVal(flagVal)})
+		if err != nil {
+			t.Fatalf("Finding #5 VM untypedTenths(%v): %v", flagVal, err)
+		}
+		if vmTenths.Left.Bool != false || vmTenths.Right.Bool != !flagVal {
+			t.Fatalf("Finding #5 VM untypedTenths(%v) = (%v, %v), want (false, %v)", flagVal, vmTenths.Left.Bool, vmTenths.Right.Bool, !flagVal)
+		}
+		if HasCCompiler() {
+			cTenths, err := EvalCompiledCMethod(cLamCmp, mdTenths, []Value{BoolVal(flagVal)})
+			if err != nil {
+				t.Fatalf("Finding #5 C untypedTenths(%v): %v", flagVal, err)
+			}
+			if cTenths.Left.Bool != false || cTenths.Right.Bool != !flagVal {
+				t.Fatalf("Finding #5 C untypedTenths(%v) = (%v, %v), want (false, %v)", flagVal, cTenths.Left.Bool, cTenths.Right.Bool, !flagVal)
+			}
+		}
+	}
+
+	const layLitCmp = `
+package litCmp
+kernel def cmpLit(flag: Bool): (Bool, Bool) =
+  ((1.0d + 1e-11d) == 1.0d, select(flag, 1.0d + 1e-11d, 1.0d) == 1.0d)
+kernel def cmpUnsuffixedTenths(flag: Bool): (Bool, Bool) = {
+  val ref: F64 = 0.1
+  ((0.1 + 1e-11) == ref, select(flag, 0.1 + 1e-11, 0.1) == ref)
+}
+`
+	cCmp := singleKernelCorpus(parseTestScalaLay(t, layLitCmp))
+	probsCmp := []LamProblem{
+		{
+			ID: "cmpLit",
+			Tests: []LamTestCase{
+				{In: []any{true}, Out: map[string]any{"pair": []any{false, false}}},
+				{In: []any{false}, Out: map[string]any{"pair": []any{false, true}}},
+			},
 		},
-	}}
+		{
+			ID: "cmpUnsuffixedTenths",
+			Tests: []LamTestCase{
+				{In: []any{true}, Out: map[string]any{"pair": []any{false, false}}},
+				{In: []any{false}, Out: map[string]any{"pair": []any{false, true}}},
+			},
+		},
+	}
 	backendCmp := "vm"
 	if HasCCompiler() {
 		backendCmp = "c-emu"
@@ -871,18 +881,17 @@ kernel cmpLit: bool flag -> { bool. bool } [
 		t.Fatalf("Finding #5 VerifyLamCorpus(%s) literal cmp failed: %v", backendCmp, err)
 	}
 
-	// 6. Amplified 1-ULP Go `math` vs C `libm` transcendental differences (e.g. `((x sin) * 1000000.0) sin`) pass G2 `lam check -backend both`.
+	// 6. Amplified 1-ULP Go `math` vs C `libm` transcendental differences (e.g. `(x.sin * 1000000.0).sin`) pass G2 `lam check -backend both`.
 	if HasCCompiler() {
 		const srcAmp = `
-module AmpTrig
-kernel ampSin: f64 x -> f64 [
-    ((x sin) * 1000000.0) sin
-]
+package ampTrig
+kernel def ampSin(x: F64): F64 =
+  (x.sin * 1000000.0).sin
 `
-		cAmp := parseTestCorpus(t, srcAmp)
+		cAmp := singleKernelCorpus(parseTestScalaLay(t, srcAmp))
 		xv := 0.7
 		probsAmp := []LamProblem{{
-			ID:    "ampSin:",
+			ID:    "ampSin",
 			Tests: []LamTestCase{{In: []any{xv}, Out: math.Sin(math.Sin(xv) * 1000000.0)}},
 		}}
 		if _, err := VerifyLamCorpus(cAmp, probsAmp, true, "both"); err != nil {
@@ -890,23 +899,23 @@ kernel ampSin: f64 x -> f64 [
 		}
 	}
 
-	// 7. `BuildPipelineBinariesFromShapes` rejects multi-stage schedules mixing incompatible stage types (f32[N] vs f64[N]).
+	// 7. `BuildPipelineBinariesFromShapes` rejects multi-stage schedules mixing incompatible stage types (Buf[F32, N] vs Buf[F64, N]).
 	const srcPipeMix = `
-module PipeMix
-kernel step32: f32[N] u rate: f32 r -> f32[N] [ u collect: [ :x | x * r ] ]
-kernel step64: f64[N] u rate: f64 r -> f64[N] [ u collect: [ :x | x * r ] ]
+package pipeMix
+kernel def step32[N](u: Buf[F32, N], r: F32): Buf[F32, N] = u.map { x => x * r }
+kernel def step64[N](u: Buf[F64, N], r: F64): Buf[F64, N] = u.map { x => x * r }
 `
-	cPipe := parseTestCorpus(t, srcPipeMix)
-	inPipe, _, err := SpecializeKernelDims(cPipe, cPipe.KernelMap()["step32:rate:"], "N=4")
+	cPipe := parseTestScalaLay(t, srcPipeMix)
+	inPipe, _, err := SpecializeKernelDims(cPipe, cPipe.KernelMap()["step32"], "N=4")
 	if err != nil {
-		t.Fatalf("SpecializeKernelDims(step32:rate:): %v", err)
+		t.Fatalf("SpecializeKernelDims(step32): %v", err)
 	}
-	stagesMix, err := ParsePipelineSchedule("step32:rate:=1,step64:rate:=1")
+	stagesMix, err := ParsePipelineSchedule("step32=1,step64=1")
 	if err != nil {
 		t.Fatalf("ParsePipelineSchedule: %v", err)
 	}
 	_, err = BuildPipelineBinariesFromShapes(cPipe, stagesMix, inPipe, t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "step64:rate:") {
+	if err == nil || !strings.Contains(err.Error(), "step64") {
 		t.Fatalf("Finding #7 expected BuildPipelineBinariesFromShapes to reject mismatched f64 stage, got %v", err)
 	}
 }
@@ -915,13 +924,13 @@ func TestPR3SecondReviewFixes(t *testing.T) {
 	// 1. Subnormal `lo` limb in `df64_unpack_ieee64` preserves ~49-bit precision near `1e-31 .. 1e-36`.
 	if HasCCompiler() {
 		const srcSubLo = `
-module SubnormalLo
-kernel id64: f64 x -> f64 [ x * 3.0 ]
+package subnormalLo
+kernel def id64(x: F64): F64 = x * 3.0
 `
-		cSub := parseTestCorpus(t, srcSubLo)
+		cSub := parseTestScalaLay(t, srcSubLo)
 		for _, xv := range []float64{3.3333333333333333e-31, -7.777777777777778e-33, 1.123456789012345e-36} {
 			want := xv * 3.0
-			gotEmu, err := EvalCompiledCEmuKernel(cSub, cSub.KernelMap()["id64:"], []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
+			gotEmu, err := EvalCompiledCEmuKernel(cSub, cSub.KernelMap()["id64"], []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
 			if err != nil {
 				t.Fatalf("Finding #2 subnormal lo c-emu failed for %g: %v", xv, err)
 			}
@@ -936,46 +945,35 @@ kernel id64: f64 x -> f64 [ x * 3.0 ]
 		}
 	}
 
-	// 2. Shape mixing polymorphic `Float` slots and fixed `f64` slots (`shape MixedSlot { Float x. f64 y }`)
-	//    casts ONLY `Float` slots under `f32`/`f64` across VM, C, c-emu, and `lam grad`.
+	// 2. Heterogeneous `.lay` `case class MixedSlot(x: F32, y: F64)` mixes `F32` and `F64` fields cleanly
+	//    across VM, C, c-emu, and `@grad`.
 	const srcMixedSlot = `
-module MixedSlotMod
+package mixedSlotMod
 
-shape MixedSlot {
-    Float x.
-    f64 y
+case class MixedSlot(x: F32, y: F64)
+
+kernel def castMixed(a: F64, b: F64): MixedSlot =
+  MixedSlot(x = a.toF32, y = b)
+
+@grad
+kernel def scoreMixed(a: F64, b: F64): F64 = {
+  val m32 = MixedSlot(x = a.toF32, y = b)
+  (m32.x.toF64 * 2.0) + (m32.y * 3.0)
 }
-
-kernel castMixed: f64 a b: f64 b -> MixedSlot [
-    | m64 |
-    m64 := MixedSlot x: a y: b.
-    m64 f32
-]
-
-kernel scoreMixed: f64 a b: f64 b -> f64 [
-    | m32 |
-    m32 := (MixedSlot x: a y: b) f32.
-    ((m32 x) f64 * 2.0) + (m32 y * 3.0)
-]
 `
-	cMS := parseTestCorpus(t, srcMixedSlot)
-	grMS, err := DifferentiateTarget(cMS, "kernel.scoreMixed:b:", GradOptions{Split: true})
-	if err != nil {
-		t.Fatalf("Finding #3 DifferentiateTarget(scoreMixed:b:): %v", err)
-	}
-	cMSAug := parseTestCorpus(t, srcMixedSlot+"\n"+grMS.FormatDecls(true))
+	cMSAug := parseTestScalaLay(t, srcMixedSlot)
 	probsMS := []LamProblem{
-		{ID: "castMixed:b:", Tests: []LamTestCase{{
+		{ID: "castMixed", Tests: []LamTestCase{{
 			In:  []any{1.25, 0.1},
 			Out: map[string]any{"x": 1.25, "y": 0.1},
 		}}},
-		{ID: "scoreMixed:b:", Tests: []LamTestCase{{
+		{ID: "scoreMixed", Tests: []LamTestCase{{
 			In:  []any{1.25, 0.1},
 			Out: 2.5 + 0.3,
 		}}},
-		{ID: "scoreMixed:b:vjp:", Tests: []LamTestCase{{
+		{ID: "scoreMixed.vjp", Tests: []LamTestCase{{
 			In:  []any{1.25, 0.1, 1.0},
-			Out: map[string]any{"dA": 2.0, "dB": 3.0},
+			Out: map[string]any{"a": 2.0, "b": 3.0},
 		}}},
 	}
 	modeEmu := "vm"
@@ -989,33 +987,34 @@ kernel scoreMixed: f64 a b: f64 b -> f64 [
 		t.Fatalf("Finding #3 VerifyLamCorpus(%s) MixedSlot failed: %v", modeEmu, err)
 	}
 
-	// 3. `ifTrue:ifFalse:` with float-literal arms AND `Int` + `FloatLit` arithmetic stay polymorphic `KindFloatLit`
-	//    across VM, C, c-emu, and `lam grad`.
-	const srcPolyIf = `
-module PolyIfInt
+	// 3. `if/else` with float-literal arms AND `Int` + `FloatLit` arithmetic stay polymorphic `KindFloatLit`
+	//    across VM, C, c-emu, and `@grad`.
+	const lamPolyIf = `
+package polyIfInt
 
-kernel polyCalc: f64 x flag: bool c k: i32 k -> f64 [
-    | a b d |
-    a := c ifTrue: [ 0.1 ] ifFalse: [ 0.2 ].
-    b := (x > 0.0) ifTrue: [ | t | t := 2 * 0.1. t + 0.05 ] ifFalse: [ 0 ].
-    d := (k * 0.25) + (c select: 1 else: 0.5).
-    (x * a) + b + d
-]
+def polyCalcHelper(x, c, k) = {
+  val a = if (c) 0.1 else 0.2
+  val b = if (x > 0.0) { val t = 2 * 0.1; t + 0.05 } else 0.0
+  val d = (k * 0.25) + select(c, 1.0, 0.5)
+  (x * a) + b + d
+}
 `
-	cPI := parseTestCorpus(t, srcPolyIf)
-	grPI, err := DifferentiateTarget(cPI, "kernel.polyCalc:flag:k:", GradOptions{})
-	if err != nil {
-		t.Fatalf("Findings #4/#5 DifferentiateTarget(polyCalc:flag:k:): %v", err)
-	}
-	cPIAug := parseTestCorpus(t, srcPolyIf+"\n"+grPI.FormatDecls(false))
+	const layPolyIf = `
+package polyIfInt
+
+@grad
+kernel def polyCalc(x: F64, c: Bool, k: I32): F64 =
+  polyCalcHelper(x, c, k)
+`
+	cPIAug := parseTestScalaCompanion(t, lamPolyIf, layPolyIf)
 	probsPI := []LamProblem{
-		{ID: "polyCalc:flag:k:", Tests: []LamTestCase{
+		{ID: "polyCalc", Tests: []LamTestCase{
 			{In: []any{10.0, true, 3.0}, Out: 10.0*0.1 + 0.25 + (0.75 + 1.0)},
 			{In: []any{-10.0, false, 2.0}, Out: -10.0*0.2 + 0.0 + (0.5 + 0.5)},
 		}},
-		{ID: "polyCalc:flag:k:vjp:", Tests: []LamTestCase{
-			{In: []any{10.0, true, 3.0, 1.0}, Out: map[string]any{"dX": 0.1, "dC": nil, "dK": nil}},
-			{In: []any{-10.0, false, 2.0, 1.0}, Out: map[string]any{"dX": 0.2, "dC": nil, "dK": nil}},
+		{ID: "polyCalc.vjp", Tests: []LamTestCase{
+			{In: []any{10.0, true, 3.0, 1.0}, Out: map[string]any{"x": 0.1}},
+			{In: []any{-10.0, false, 2.0, 1.0}, Out: map[string]any{"x": 0.2}},
 		}},
 	}
 	if HasCCompiler() {
@@ -1027,45 +1026,42 @@ kernel polyCalc: f64 x flag: bool c k: i32 k -> f64 [
 		t.Fatalf("Findings #4/#5 VerifyLamCorpus(%s) failed: %v", modeEmu, err)
 	}
 
-	// 4. Reused `KindFloatLit` DAG (`t1 := t0 + t0 ... t25 := t24 + t24`) compiles in O(N) lines without exponential blowup.
+	// 4. Reused `KindFloatLit` DAG (`t1 = t0 + t0 ... t25 = t24 + t24`) compiles in O(N) lines without exponential blowup.
 	var dagSB strings.Builder
-	dagSB.WriteString("module PolyDAG\nkernel dag64: f64 x flag: bool c -> f64 [\n    | t0")
+	dagSB.WriteString("package polyDAG\ndef dagHelper(x, c) = {\n  val t0 = select(c, 0.25, 0.5)\n")
 	for i := 1; i <= 25; i++ {
-		fmt.Fprintf(&dagSB, " t%d", i)
+		fmt.Fprintf(&dagSB, "  val t%d = t%d + t%d\n", i, i-1, i-1)
 	}
-	dagSB.WriteString(" |\n    t0 := c select: 0.25 else: 0.5.\n")
-	for i := 1; i <= 25; i++ {
-		fmt.Fprintf(&dagSB, "    t%d := t%d + t%d.\n", i, i-1, i-1)
-	}
-	dagSB.WriteString("    x + t25\n]\n")
-	cDAG := parseTestCorpus(t, dagSB.String())
-	kdDAG := cDAG.KernelMap()["dag64:flag:"]
+	dagSB.WriteString("  x + t25\n}\n")
+	const dagLay = "package polyDAG\nkernel def dag64(x: F64, c: Bool): F64 = dagHelper(x, c)\n"
+	cDAG := singleKernelCorpus(parseTestScalaCompanion(t, dagSB.String(), dagLay))
+	kdDAG := cDAG.KernelMap()["dag64"]
 	ckDAG, err := CompileKernel(cDAG, kdDAG, []Shape{ScalarShape(KindFloat64), ScalarShape(KindBool)}, ScalarShape(KindFloat64), TargetCEmu)
 	if err != nil {
-		t.Fatalf("Finding #6 CompileKernel(dag64:flag:) failed: %v", err)
+		t.Fatalf("Finding #6 CompileKernel(dag64) failed: %v", err)
 	}
 	if nLines := strings.Count(ckDAG.Source, "\n"); nLines > 1200 {
 		t.Fatalf("Finding #6 expected O(N) emitted lines for 25-step FloatLit DAG, got %d lines", nLines)
 	}
 	probsDAG := []LamProblem{{
-		ID: "dag64:flag:",
+		ID: "dag64",
 		Tests: []LamTestCase{
 			{In: []any{1.0, true}, Out: 1.0 + 0.25*float64(int(1)<<25)},
 			{In: []any{1.0, false}, Out: 1.0 + 0.5*float64(int(1)<<25)},
 		},
 	}}
 	if _, err := VerifyLamCorpus(cDAG, probsDAG, true, modeEmu); err != nil {
-		t.Fatalf("Finding #6 VerifyLamCorpus(dag64:flag:) failed: %v", err)
+		t.Fatalf("Finding #6 VerifyLamCorpus(dag64) failed: %v", err)
 	}
 
 	// 5. Paired `input.bin` & `input_c.bin` regeneration + `fread` short-read rejection in `bench_c`.
 	if HasCCompiler() && HasMetalToolchain() {
 		const srcBenchCheck = `
-module BenchPair
-kernel addPair: f64[N] xs -> f64[N] [ xs collect: [ :x | x + 1.0 ] ]
+package benchPair
+kernel def addPair[N](xs: Buf[F64, N]): Buf[F64, N] = xs.map { x => x + 1.0 }
 `
-		cBP := parseTestCorpus(t, srcBenchCheck)
-		kdBP := cBP.KernelMap()["addPair:"]
+		cBP := parseTestScalaLay(t, srcBenchCheck)
+		kdBP := cBP.KernelMap()["addPair"]
 		inBP, outBP, err := SpecializeKernelDims(cBP, kdBP, "N=4")
 		if err != nil {
 			t.Fatalf("SpecializeKernelDims: %v", err)
@@ -1105,15 +1101,13 @@ kernel addPair: f64[N] xs -> f64[N] [ xs collect: [ :x | x + 1.0 ] ]
 	//    domain trap beyond `2^33` (`1e22`, `1e30`, `1e100`), AND `1.0 / +Inf == 0.0` in `df64_div_unchecked`.
 	if HasCCompiler() {
 		const srcExtreme = `
-module ExtremeDF64
-kernel extremeTrig: f64 x -> { f64. f64 } [
-    { x sin. x cos }
-]
-kernel divByOverflowExp: f64 x -> f64 [
-    1.0 / (x exp)
-]
+package extremeDF64
+kernel def extremeTrig(x: F64): (F64, F64) =
+  (x.sin, x.cos)
+kernel def divByOverflowExp(x: F64): F64 =
+  1.0 / x.exp
 `
-		cExt := parseTestCorpus(t, srcExtreme)
+		cExt := singleKernelCorpus(parseTestScalaLay(t, srcExtreme))
 		var extTrigTests []LamTestCase
 		for _, xv := range []float64{1e7 + 0.123456789, -5e8 - 0.987654321, 5000000000.125, -8589934592.0} {
 			extTrigTests = append(extTrigTests, LamTestCase{
@@ -1122,8 +1116,8 @@ kernel divByOverflowExp: f64 x -> f64 [
 			})
 		}
 		probsExt := []LamProblem{
-			{ID: "extremeTrig:", Tests: extTrigTests, Tol: 2e-5, G3Budget: "49-bit df64 argument quantization near 2^33 rad"},
-			{ID: "divByOverflowExp:", Tests: []LamTestCase{{In: []any{100.0}, Out: 0.0}}},
+			{ID: "extremeTrig", Tests: extTrigTests, Tol: 2e-5, G3Budget: "49-bit df64 argument quantization near 2^33 rad"},
+			{ID: "divByOverflowExp", Tests: []LamTestCase{{In: []any{100.0}, Out: 0.0}}},
 		}
 		if _, err := VerifyLamCorpus(cExt, probsExt, true, "c-emu"); err != nil {
 			t.Fatalf("Findings #8/#9 large Payne-Hanek trig & 1.0/+Inf div on c-emu failed: %v", err)
@@ -1131,7 +1125,7 @@ kernel divByOverflowExp: f64 x -> f64 [
 		if _, err := VerifyLamCorpus(cExt, probsExt, true, "both"); err != nil {
 			t.Fatalf("Findings #8/#9 VerifyLamCorpus(both) with strict oracleTol failed: %v", err)
 		}
-		kdTrig := cExt.KernelMap()["extremeTrig:"]
+		kdTrig := cExt.KernelMap()["extremeTrig"]
 		outPair := PairShape(ScalarShape(KindFloat64), ScalarShape(KindFloat64))
 		for _, badX := range []float64{8589934593.0, 1e22, -1e30, 3e38} {
 			if _, err := NewVM(cExt).EvalKernel(kdTrig, []Value{Float64Val(badX)}); err == nil || !strings.Contains(err.Error(), "radian domain") {
@@ -1146,30 +1140,30 @@ kernel divByOverflowExp: f64 x -> f64 [
 		}
 	}
 
-	// 7. `lam grad` keeps `(xs collect: [:e | 0.1])` polymorphic `KindFloatLit` when subsequently combined with `f64`.
-	const srcMapLit = `
-module MapLitGrad
-kernel weighted64: i32[N] idx weights: f64[N] ws -> f64 [
-    | ks |
-    ks := idx collect: [ :i | 0.1 ].
-    (ks with: ws collect: [ :k :w | k * w ]) inject: (0.0 f64) into: [ :a :b | a + b ]
-]
+	// 7. `@grad` keeps `.lam` `idx.map { _ => 0.1 }` polymorphic `KindFloatLit` when subsequently combined with `F64`.
+	const lamMapLit = `
+package mapLitGrad
+def weightedHelper(idx, ws) = {
+  val ks = idx.map { _ => 0.1 }
+  ks.zip(ws).map { (k, w) => k * w }.foldLeft(ws(0) * 0.0) { (a, b) => a + b }
+}
 `
-	cML := parseTestCorpus(t, srcMapLit)
-	grML, err := DifferentiateTarget(cML, "kernel.weighted64:weights:", GradOptions{})
-	if err != nil {
-		t.Fatalf("Finding #10 DifferentiateTarget(weighted64:weights:) failed: %v", err)
-	}
-	cMLAug := parseTestCorpus(t, srcMapLit+"\n"+grML.FormatDecls(false))
+	const layMapLit = `
+package mapLitGrad
+@grad
+kernel def weighted64(idx: Arr[I32, 3], ws: Arr[F64, 3]): F64 =
+  weightedHelper(idx, ws)
+`
+	cMLAug := parseTestScalaCompanion(t, lamMapLit, layMapLit)
 	probsML := []LamProblem{{
-		ID: "weighted64:weights:vjp:",
+		ID: "weighted64.vjp",
 		Tests: []LamTestCase{{
 			In:  []any{[]any{0.0, 1.0, 2.0}, []any{2.0, 3.0, 4.0}, 1.0},
-			Out: map[string]any{"dIdx": nil, "dWs": []any{0.1, 0.1, 0.1}},
+			Out: map[string]any{"ws": []any{0.1, 0.1, 0.1}},
 		}},
 	}}
 	if _, err := VerifyLamCorpus(cMLAug, probsML, false, modeEmu); err != nil {
-		t.Fatalf("Finding #10 VerifyLamCorpus(weighted64:weights:vjp:) failed: %v", err)
+		t.Fatalf("Finding #10 VerifyLamCorpus(weighted64.vjp) failed: %v", err)
 	}
 
 	// 8. `metalSafeCompileOptionsObjC` guards `MTLMathModeSafe` behind `__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000`.
@@ -1179,16 +1173,20 @@ kernel weighted64: i32[N] idx weights: f64[N] ws -> f64 [
 }
 
 func TestPR3VerificationReviewFixes(t *testing.T) {
-	// 1. Regression check: literal-arm `ifTrue:ifFalse:` must evaluate arms lazily (`safeBranchDiv` with untaken `1.0 / 0.0`).
-	const srcSafeBranch = `
-module SafeBranchLit
-kernel safeBranchDiv: bool cond -> f32 [
-    cond ifTrue: [ 42.0 ] ifFalse: [ 1.0 / 0.0 ]
-]
+	// 1. Regression check: literal-arm `if/else` must evaluate arms lazily (`safeBranchDiv` with untaken `1.0 / 0.0`).
+	const lamSafeBranch = `
+package safeBranchLit
+def safeBranchHelper(cond) =
+  if (cond) 42.0 else 1.0 / 0.0
 `
-	cSB := parseTestCorpus(t, srcSafeBranch)
+	const laySafeBranch = `
+package safeBranchLit
+kernel def safeBranchDiv(cond: Bool): F32 =
+  safeBranchHelper(cond)
+`
+	cSB := singleKernelCorpus(parseTestScalaCompanion(t, lamSafeBranch, laySafeBranch))
 	probsSB := []LamProblem{{
-		ID:    "safeBranchDiv:",
+		ID:    "safeBranchDiv",
 		Tests: []LamTestCase{{In: []any{true}, Out: 42.0}},
 	}}
 	if _, err := VerifyLamCorpus(cSB, probsSB, true, "vm"); err != nil {
@@ -1212,15 +1210,13 @@ kernel safeBranchDiv: bool cond -> f32 [
 	//    with 0-ULP `<math.h>` parity under the `1e-13` oracle gate, and `oracleTol` scales when `Tol > 1e-6`.
 	if HasCCompiler() {
 		const srcAmpSweep = `
-module AmpSweep
-kernel ampExpCos: f64[N] xs -> f64[N] [
-    xs collect: [ :x | ((x * 0.01) exp * 1000.0) cos ]
-]
-kernel ampSinSin: f64[N] xs -> f64[N] [
-    xs collect: [ :x | ((x sin) * 1000000.0) sin ]
-]
+package ampSweep
+kernel def ampExpCos[N](xs: Buf[F64, N]): Buf[F64, N] =
+  xs.map { x => ((x * 0.01).exp * 1000.0).cos }
+kernel def ampSinSin[N](xs: Buf[F64, N]): Buf[F64, N] =
+  xs.map { x => (x.sin * 1000000.0).sin }
 `
-		cAS := parseTestCorpus(t, srcAmpSweep)
+		cAS := parseTestScalaLay(t, srcAmpSweep)
 		inArr := make([]any, 400)
 		outExpCos := make([]any, 400)
 		outSinSin := make([]any, 400)
@@ -1231,21 +1227,21 @@ kernel ampSinSin: f64[N] xs -> f64[N] [
 			outSinSin[i] = math.Sin(math.Sin(xv) * 1000000.0)
 		}
 		probsAS := []LamProblem{
-			{ID: "ampExpCos:", Tests: []LamTestCase{{In: []any{inArr}, Out: outExpCos}}},
-			{ID: "ampSinSin:", Tests: []LamTestCase{{In: []any{inArr}, Out: outSinSin}}},
+			{ID: "ampExpCos", Tests: []LamTestCase{{In: []any{inArr}, Out: outExpCos}}},
+			{ID: "ampSinSin", Tests: []LamTestCase{{In: []any{inArr}, Out: outSinSin}}},
 		}
 		if _, err := VerifyLamCorpus(cAS, probsAS, true, "both"); err != nil {
 			t.Fatalf("400-element amplified transcendental sweep failed VerifyLamCorpus(both): %v", err)
 		}
 	}
 
-	// 3. `1e22 sin` and `1e100 sin` trap cleanly across `vm`, `c`, and `c-emu` (outside `[-2^33, 2^33]`), and return `0.0` on Metal.
+	// 3. `1e22.sin` and `1e100.sin` trap cleanly across `vm`, `c`, and `c-emu` (outside `[-2^33, 2^33]`), and return `0.0` on Metal.
 	const srcOOD = `
-module OutOfDomainTrig
-kernel badSin: f64 x -> f64 [ x sin ]
+package outOfDomainTrig
+kernel def badSin(x: F64): F64 = x.sin
 `
-	cOOD := parseTestCorpus(t, srcOOD)
-	kdOOD := cOOD.KernelMap()["badSin:"]
+	cOOD := parseTestScalaLay(t, srcOOD)
+	kdOOD := cOOD.KernelMap()["badSin"]
 	for _, xv := range []float64{1e22, -1e30, 3e38, 1e100} {
 		wantDF64Fault := FaultDomain
 		if math.Abs(xv) > math.MaxFloat32 {
@@ -1274,11 +1270,11 @@ kernel badSin: f64 x -> f64 [ x sin ]
 	// 4. Subnormal `lo` limb preservation across `df64_load_ieee64` -> `df64_store_ieee64` on BOTH `c-emu` and live Apple Metal GPU
 	//    (where GPU FP32 hardware has Denormals-Are-Zero FTZ/DAZ).
 	const srcId64 = `
-module SubnormalIdentity
-kernel id: f64 x -> f64 [ x ]
+package subnormalIdentity
+kernel def id(x: F64): F64 = x
 `
-	cId := parseTestCorpus(t, srcId64)
-	kdId := cId.KernelMap()["id:"]
+	cId := parseTestScalaLay(t, srcId64)
+	kdId := cId.KernelMap()["id"]
 	for _, xv := range []float64{3.3333333333333333e-31, -7.777777777777778e-33, 1.1e-36} {
 		maxAbs := math.Max(1e-13*math.Abs(xv), 2.0*float64(math.SmallestNonzeroFloat32))
 		if HasCCompiler() {
@@ -1307,19 +1303,22 @@ func TestPR3ReReviewFixes(t *testing.T) {
 	InitLamPrimitives()
 
 	// 1. Out-of-domain `sin`/`cos` inside literal comparisons must NOT fold silently on compiled backends:
-	//    unconditional top-level `1e10 sin` raises `CompileTimeFaultError(FAULT_DOMAIN)` in partial evaluation,
+	//    unconditional top-level `1e10.sin` raises `CompileTimeFaultError(FAULT_DOMAIN)` in partial evaluation,
 	//    and inside a taken runtime branch arm VM, C, and `c-emu` trap while Metal uses its `0.0` fallback (`4.0`).
 	const srcCmpLit = `
-module CmpLit
-kernel cmpSinTop: f64 x -> f64 [ ((1e10 sin) < 0.0) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ]
-kernel cmpSinArm: f64 x -> f64 [ (x > 0.0) ifTrue: [ ((1e10 sin) < 0.0) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ] ifFalse: [ 0.0 ] ]
-kernel cmpCosArm: f64 x -> f64 [ (x > 0.0) ifTrue: [ ((1e10 cos) > 0.5) ifTrue: [ x ] ifFalse: [ x + 1.0 ] ] ifFalse: [ 0.0 ] ]
+package cmpLit
+kernel def cmpSinTop(x: F64): F64 =
+  if (1e10d.sin < 0.0d) x else x + 1.0d
+kernel def cmpSinArm(x: F64): F64 =
+  if (x > 0.0d) (if (1e10d.sin < 0.0d) x else x + 1.0d) else 0.0d
+kernel def cmpCosArm(x: F64): F64 =
+  if (x > 0.0d) (if (1e10d.cos > 0.5d) x else x + 1.0d) else 0.0d
 `
-	cCmp := parseTestCorpus(t, srcCmpLit)
-	if _, err := NewVM(cCmp).EvalKernel(cCmp.KernelMap()["cmpSinTop:"], []Value{Float64Val(3.0)}); err == nil {
-		t.Fatalf("cmpSinTop:: expected compile-time fault on unconditional out-of-domain literal trig comparison")
+	cCmp := parseTestScalaLay(t, srcCmpLit)
+	if _, err := NewVM(cCmp).EvalKernel(cCmp.KernelMap()["cmpSinTop"], []Value{Float64Val(3.0)}); err == nil {
+		t.Fatalf("cmpSinTop: expected compile-time fault on unconditional out-of-domain literal trig comparison")
 	}
-	for _, sel := range []string{"cmpSinArm:", "cmpCosArm:"} {
+	for _, sel := range []string{"cmpSinArm", "cmpCosArm"} {
 		kd := cCmp.KernelMap()[sel]
 		if _, err := NewVM(cCmp).EvalKernel(kd, []Value{Float64Val(3.0)}); err == nil {
 			t.Fatalf("%s: expected VM trap on out-of-domain literal trig comparison", sel)
@@ -1343,12 +1342,12 @@ kernel cmpCosArm: f64 x -> f64 [ (x > 0.0) ifTrue: [ ((1e10 cos) > 0.5) ifTrue: 
 	// 2. Subnormal `exp` 0-ULP bit-identical parity between Go VM and `TargetC` (`x = -709.94359460922635` + 4096 subnormal sweep).
 	if HasCCompiler() {
 		const srcSubExp = `
-module SubExp
-kernel e64: f64 x -> f64 [ x exp ]
-kernel e64Sweep: f64[N] xs -> f64[N] [ xs collect: [ :x | x exp ] ]
+package subExp
+kernel def e64(x: F64): F64 = x.exp
+kernel def e64Sweep[N](xs: Buf[F64, N]): Buf[F64, N] = xs.map { x => x.exp }
 `
-		cExp := parseTestCorpus(t, srcSubExp)
-		kdE := cExp.KernelMap()["e64:"]
+		cExp := parseTestScalaLay(t, srcSubExp)
+		kdE := cExp.KernelMap()["e64"]
 		xProbe := -709.94359460922635
 		vmProbe, err := NewVM(cExp).EvalKernel(kdE, []Value{Float64Val(xProbe)})
 		if err != nil {
@@ -1370,7 +1369,7 @@ kernel e64Sweep: f64[N] xs -> f64[N] [ xs collect: [ :x | x exp ] ]
 			elems[i] = Float64Val(-745.2 + (float64(i)/float64(nSweep-1))*37.2)
 		}
 		inArr, _ := ArrayVal(elems)
-		kdSweep := cExp.KernelMap()["e64Sweep:"]
+		kdSweep := cExp.KernelMap()["e64Sweep"]
 		vmSweep, err := NewVM(cExp).EvalKernel(kdSweep, []Value{inArr})
 		if err != nil {
 			t.Fatalf("VM e64Sweep: %v", err)

@@ -95,6 +95,8 @@ func (p *scalaLayParser) checkTargetedTokenDiag(tok scalaToken) error {
 	switch tok.Kind {
 	case sTokVar:
 		return p.errAt(tok, "'var' mutable variables are not supported in Laminate; use immutable 'val' bindings (or 'Solver.evolve' / '.fold' for stage state)")
+	case sTokEq:
+		return p.errAt(tok, "mutable assignment '=' is not supported in Laminate (all bindings are immutable 'val's; use '==' for equality)")
 	case sTokWhile:
 		return p.errAt(tok, "'while' loops are not supported in Laminate; use 'Solver.converge', 'Solver.evolve', or associative '.fold'")
 	case sTokFor:

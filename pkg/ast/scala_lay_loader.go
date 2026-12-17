@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/electricshipwrights/laminate/stdlib"
 )
 
 // ParseScalaLay parses, statically typechecks (Pass 0 & Pass 1), and monomorphizes an in-memory
@@ -210,6 +212,10 @@ func resolveScalaAnyPackageFiles(pkgPath string, roots []string, cfg ScalaLoadOp
 		}
 	}
 
+	if vfiles := stdlib.ResolveVirtualLamFiles(segs); len(vfiles) > 0 {
+		return vfiles, nil, nil
+	}
+
 	return nil, nil, fmt.Errorf("cannot find package %q", pkgPath)
 }
 
@@ -302,6 +308,9 @@ func loadScalaLayRoot(
 					if _, dup := lp.lamDefs[md.Selector]; dup {
 						return nil, fmt.Errorf("in %s: duplicate top-level def %q in package %s", lf.Label, md.Selector, pkgName)
 					}
+					if _, dup := lp.lamShapes[md.Selector]; dup {
+						return nil, fmt.Errorf("in %s: top-level def %q collides with case class %q in package %s", lf.Label, md.Selector, md.Selector, pkgName)
+					}
 					lp.lamDefs[md.Selector] = *md
 				}
 			}
@@ -387,6 +396,12 @@ func loadScalaLayRoot(
 				if _, dup := lp.lamDefs[dd.Name]; dup {
 					return nil, fmt.Errorf("%s:%d:%d: top-level def %q in .lay collides with companion .lam def %q", yf.Label, dd.Line, dd.Col, dd.Name, dd.Name)
 				}
+				if _, dup := lp.lamShapes[dd.Name]; dup {
+					return nil, fmt.Errorf("%s:%d:%d: top-level def %q collides with case class %q", yf.Label, dd.Line, dd.Col, dd.Name, dd.Name)
+				}
+				if _, dup := lp.layClasses[dd.Name]; dup {
+					return nil, fmt.Errorf("%s:%d:%d: top-level def %q collides with case class %q", yf.Label, dd.Line, dd.Col, dd.Name, dd.Name)
+				}
 				lp.layDefs[dd.Name] = dd
 			}
 
@@ -429,7 +444,7 @@ func loadScalaLayRoot(
 		var parsedLays []*rawScalaLayFile
 		effectivePkgName := pkgPath
 		for _, fp := range lamPaths {
-			data, rErr := os.ReadFile(fp)
+			data, rErr := readScalaSourceBytes(fp)
 			if rErr != nil {
 				visiting[pkgKey] = false
 				return nil, fmt.Errorf("reading %s: %w", fp, rErr)
@@ -442,7 +457,7 @@ func loadScalaLayRoot(
 			parsedLams = append(parsedLams, lf)
 		}
 		for _, fp := range layPaths {
-			data, rErr := os.ReadFile(fp)
+			data, rErr := readScalaSourceBytes(fp)
 			if rErr != nil {
 				visiting[pkgKey] = false
 				return nil, fmt.Errorf("reading %s: %w", fp, rErr)

@@ -2,8 +2,6 @@ package lam
 
 import (
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -24,24 +22,19 @@ func TestLayRuntimeDimsAndNativeI32MultiBufferABI(t *testing.T) {
 	InitLamPrimitives()
 
 	src := `
-module RuntimeABI
+package runtimeabi
 
-kernel weightedI32Check: i32[N] ids scaleBy: f32[N] ws offset: i32 base -> { i32[N]. f32 } [
-    | shifted weighted |
-    shifted := ids collect: [ :id | id + base ].
-    weighted := { ids. ws } inject: 0.0 into: [ :acc :iw |
-        | id w |
-        { id. w } := iw.
-        acc + (((id % 1000) f32) * w)
-    ].
-    { shifted. weighted }
-]
+kernel def weightedI32Check[N](ids: Buf[I32, N], ws: Buf[F32, N], base: I32): (Buf[I32, N], F32) = {
+  val shifted = ids.map { id => id + base }
+  val weighted = ids.zip(ws).map { (id, w) => (id % 1000).toF32 * w }.sum
+  (shifted, weighted)
+}
 `
-	c, err := ast.ParseCorpusLay(src)
+	c, err := ast.ParseScalaLay(src)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay: %v", err)
+		t.Fatalf("ParseScalaLay: %v", err)
 	}
-	kd := c.KernelMap()["weightedI32Check:scaleBy:offset:"]
+	kd := c.KernelMap()["weightedI32Check"]
 	plan, err := LowerLayKernel(c, kd)
 	if err != nil {
 		t.Fatalf("LowerLayKernel: %v", err)
@@ -50,8 +43,6 @@ kernel weightedI32Check: i32[N] ids scaleBy: f32[N] ws offset: i32 base -> { i32
 		t.Fatalf("expected 1 runtime dimension param [N], got %v", plan.DimParams)
 	}
 
-	// Build 3 fixtures of DIFFERENT runtime sizes (`N = 4`, `N = 17`, and `N = 600` > 256 multi-group tree reduction),
-	// including 32-bit integers > 2^24 (`16777217`, `2147483646`, `-2147483647`) that v1's float32 ABI could not represent!
 	makeCase := func(rawIDs []int32, base int32) ([]Value, []int32, float64) {
 		idVals := make([]Value, len(rawIDs))
 		wVals := make([]Value, len(rawIDs))
@@ -116,7 +107,6 @@ kernel weightedI32Check: i32[N] ids scaleBy: f32[N] ws offset: i32 base -> { i32
 	}
 
 	if HasCCompiler() {
-		// ONE compiled C99 binary & ONE compiled c-emu binary run all 3 sizes (4, 17, 600)!
 		for _, tgt := range []Target{TargetC, TargetCEmu} {
 			res, err := EvalCompiledLayBatch(plan, batchIns, tgt)
 			if err != nil {
@@ -143,7 +133,6 @@ kernel weightedI32Check: i32[N] ids scaleBy: f32[N] ws offset: i32 base -> { i32
 		}
 	}
 
-	// Verify runtime dimension mismatch is rejected cleanly:
 	shortW, _ := ArrayVal([]Value{FloatVal(1.0), FloatVal(2.0)})
 	if _, _, _, _, _, err := BindLayRuntimeDimsAndLeaves(plan, []Value{in4[0], shortW, IntVal(0)}); err == nil || !strings.Contains(err.Error(), "dimension N mismatch") {
 		t.Fatalf("expected runtime dimension N mismatch error, got %v", err)
@@ -154,103 +143,60 @@ func TestLayParameterizedContainersAndCotShapeSynthesis(t *testing.T) {
 	InitLamPrimitives()
 
 	src := `
-module ContainerDemo
+package containerdemo
 
-shape AMRMesh[C, F] {
-    i32[C] level.
-    i32[F] faceOwner
+case class AMRMesh[C, F](level: Buf[I32, C], faceOwner: Buf[I32, F])
+case class VOFState[C](u: Buf[F32, C], alpha: Buf[F32, C])
+case class CutMesh[C, F](vol: Buf[F32, C], owners: Buf[I32, F], wet: Buf[Bool, C])
+
+@grad
+kernel def fluxOnAMR[C, F](mesh: AMRMesh[C, F], st: VOFState[C], cut: CutMesh[C, F]): F32 = {
+  st.u.zip(st.alpha).zip(cut.vol).zip(cut.wet).zip(mesh.level).map { (quad, lvl) =>
+    val (((u, a), v), wet) = quad
+    select(wet, u * a * v * (lvl + 1).toF32, 0.0)
+  }.sum
 }
 
-shape VOFState[C] {
-    f32[C] u.
-    f32[C] alpha
+@grad
+kernel def scaleCutVol[C, F](cut: CutMesh[C, F], factor: F32): Buf[F32, C] = {
+  cut.vol.zip(cut.wet).map { (v, w) => select(w, v * factor, 0.0) }.toBuf
 }
-
-shape CutMesh[C, F] {
-    f32[C] vol.
-    i32[F] owners.
-    bool[C] wet
-}
-
-kernel fluxOnAMR: AMRMesh[C, F] mesh state: VOFState[C] st cut: CutMesh[C, F] cut -> f32 [
-    { st u. st alpha. cut vol. cut wet. mesh level } inject: 0.0 into: [ :sum :row |
-        | u a v wet lvl |
-        { u. a. v. wet. lvl } := row.
-        sum + (wet select: (u * a * v * ((lvl + 1) f32)) else: 0.0)
-    ]
-]
-
-kernel scaleCutVol: CutMesh[C, F] cut by: f32 factor -> f32[C] [
-    { cut vol. cut wet } collect: [ :vw |
-        | v w |
-        { v. w } := vw.
-        w select: (v * factor) else: 0.0
-    ]
-]
 `
-	c, err := ast.ParseCorpusLay(src)
+	c, err := ast.ParseScalaLay(src)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay: %v", err)
+		t.Fatalf("ParseScalaLay: %v", err)
 	}
 
-	// Differentiate `fluxOnAMR:state:cut:` and inspect container cotangent types (§5):
-	gr, err := DifferentiateTarget(c, "kernel.fluxOnAMR:state:cut:", GradOptions{Split: true})
-	if err != nil {
-		t.Fatalf("DifferentiateTarget(fluxOnAMR:state:cut:): %v", err)
-	}
-	slots := gr.GradShapeDecl.Slots
-	if len(slots) != 3 {
-		t.Fatalf("expected 3 Grad slots, got %d", len(slots))
-	}
-	// 1. `AMRMesh[C, F]` has 0 float leaves -> `ZeroCot`!
-	if ast.FormatTypeExpr(slots[0].Type) != "ZeroCot" {
-		t.Fatalf("expected dMesh to be ZeroCot, got %s", ast.FormatTypeExpr(slots[0].Type))
-	}
+	// Verify Pass-0 uniform float-only `Cot(T)` synthesis (§7.1):
+	// 1. `AMRMesh[C, F]` has 0 float leaves -> omitted completely from `fluxOnAMR__Grad`!
 	// 2. `VOFState[C]` has ONLY float leaves -> `VOFState[C]` itself!
-	if ast.FormatTypeExpr(slots[1].Type) != "VOFState[C]" {
-		t.Fatalf("expected dSt to be VOFState[C], got %s", ast.FormatTypeExpr(slots[1].Type))
+	// 3. `CutMesh[C, F]` mixes `Buf[F32, C]` with `Buf[I32, F]` & `Buf[Bool, C]` -> canonical `CutMesh__Cot[C]` (shared across both `@grad` kernels)!
+	gradSD, ok := c.ShapeMap()["fluxOnAMR__Grad"]
+	if !ok {
+		t.Fatalf("missing synthesized fluxOnAMR__Grad shape")
 	}
-	// 3. `CutMesh[C, F]` mixes `f32[C]` with `i32[F]` & `bool[C]` -> synthesized `CutMeshCot[C]` (omitting unused `F`)!
-	if ast.FormatTypeExpr(slots[2].Type) != "CutMeshCot[C]" {
-		t.Fatalf("expected dCut to be CutMeshCot[C], got %s", ast.FormatTypeExpr(slots[2].Type))
+	if len(gradSD.Slots) != 2 {
+		t.Fatalf("expected 2 float-only Grad slots (st, cut), got %+v", gradSD.Slots)
 	}
-	if len(gr.AuxShapeDecls) != 1 || gr.AuxShapeDecls[0].Name != "CutMeshCot" {
-		t.Fatalf("expected AuxShapeDecls=[CutMeshCot], got %+v", gr.AuxShapeDecls)
+	if gradSD.Slots[0].Name != "st" || ast.FormatTypeExpr(gradSD.Slots[0].Type) != "VOFState[C]" {
+		t.Fatalf("expected st: VOFState[C], got %+v", gradSD.Slots[0])
 	}
-
-	// Verify idempotent `WriteGradToFile` across TWO kernels sharing `CutMeshCot[C]` produces zero duplicate shape decls!
-	tmpDir := t.TempDir()
-	layPath := filepath.Join(tmpDir, "container_demo.lay")
-	if err := os.WriteFile(layPath, []byte(src), 0644); err != nil {
-		t.Fatal(err)
+	if gradSD.Slots[1].Name != "cut" || ast.FormatTypeExpr(gradSD.Slots[1].Type) != "CutMesh__Cot[C]" {
+		t.Fatalf("expected cut: CutMesh__Cot[C], got %+v", gradSD.Slots[1])
 	}
-	for pass := 0; pass < 2; pass++ {
-		for _, target := range []string{"kernel.fluxOnAMR:state:cut:", "kernel.scaleCutVol:by:"} {
-			cForGrad, err := ast.LoadCorpusFileForGrad(layPath, target, "")
-			if err != nil {
-				t.Fatalf("LoadCorpusFileForGrad(%s): %v", target, err)
-			}
-			res, err := DifferentiateTarget(cForGrad, target, GradOptions{Split: true})
-			if err != nil {
-				t.Fatalf("DifferentiateTarget(%s): %v", target, err)
-			}
-			if _, err := WriteGradToFile(layPath, res, true); err != nil {
-				t.Fatalf("WriteGradToFile(%s pass %d): %v", target, pass, err)
-			}
+	cotCount := 0
+	for _, s := range c.Shapes {
+		if s.Name == "CutMesh__Cot" {
+			cotCount++
 		}
 	}
-	writtenSrcBytes, err := os.ReadFile(layPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cnt := strings.Count(string(writtenSrcBytes), "shape CutMeshCot[C]"); cnt != 1 {
-		t.Fatalf("expected exactly 1 'shape CutMeshCot[C]' declaration after multi-kernel -write, got %d:\n%s", cnt, string(writtenSrcBytes))
+	if cotCount != 1 {
+		t.Fatalf("expected canonical CutMesh__Cot synthesized exactly once across 2 @grad kernels, got %d", cotCount)
 	}
 
-	// Run primal + exhaustive central-FD gradient check on `fluxOnAMR:state:cut:` across multi-size `(C=3, F=5)` and `(C=4, F=2)`:
 	probs := []LamProblem{
 		{
-			ID: "fluxOnAMR:state:cut:",
+			ID: "fluxOnAMR",
 			Tests: []LamTestCase{
 				{
 					In: []any{
@@ -291,11 +237,11 @@ kernel scaleCutVol: CutMesh[C, F] cut by: f32 factor -> f32[C] [
 		backend = "all"
 	}
 	if _, err := VerifyLamCorpus(c, probs, false, backend); err != nil {
-		t.Fatalf("VerifyLamCorpus(ContainerDemo [%s]): %v", backend, err)
+		t.Fatalf("VerifyLamCorpus(containerdemo [%s]): %v", backend, err)
 	}
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpusGrad(c, probs, false, backend); err != nil {
-			t.Fatalf("VerifyLamCorpusGrad(ContainerDemo [%s]): %v", backend, err)
+			t.Fatalf("VerifyLamCorpusGrad(containerdemo [%s]): %v", backend, err)
 		}
 	}
 }
@@ -303,6 +249,8 @@ kernel scaleCutVol: CutMesh[C, F] cut by: f32 factor -> f32[C] [
 func TestLayAssociativityRejectionsAndTreeReductions(t *testing.T) {
 	InitLamPrimitives()
 
+	// Note: in Scala `.lay`, `xs.fold(zero) { (a, b) => ... }` requires both combiner arguments `(a, b)`
+	// to have type `Acc` (and `xs: View[Acc, N] | Buf[Acc, N]`), so element pre-maps run in `.view.map` ahead of `.fold`!
 	badCases := []struct {
 		name string
 		src  string
@@ -310,47 +258,54 @@ func TestLayAssociativityRejectionsAndTreeReductions(t *testing.T) {
 		{
 			name: "EMA decay acc * 0.9 + x",
 			src: `
-kernel badEma: f32[N] xs -> f32 [
-    xs inject: 0.0 into: [ :acc :x | (acc * 0.9) + x ]
-]`,
+package bad1
+kernel def badEma[N](xs: Buf[F32, N]): F32 = {
+  xs.fold(0.0) { (acc, x) => acc * 0.9 + x }
+}`,
 		},
 		{
 			name: "non-associative x - acc",
 			src: `
-kernel badSub: f32[N] xs -> f32 [
-    xs inject: 0.0 into: [ :acc :x | x - acc ]
-]`,
+package bad2
+kernel def badSub[N](xs: Buf[F32, N]): F32 = {
+  xs.fold(0.0) { (acc, x) => x - acc }
+}`,
 		},
 		{
 			name: "mismatched selection comparator vs update",
 			src: `
-shape PairF { Float re. Float im }
-kernel badSel: PairF[N] xs -> f32 [
-    xs inject: 0.0 into: [ :acc :a | (a im > acc) select: a re else: acc ]
-]`,
+package bad3
+case class PairF(re: F32, im: F32)
+kernel def badSel[N](xs: Buf[PairF, N]): PairF = {
+  xs.fold(PairF(0.0, 0.0)) { (acc, a) =>
+    PairF(select(a.im > acc.re, a.re, acc.re), acc.im + a.im)
+  }
+}`,
 		},
 		{
 			name: "accumulator overwrite ignoring acc",
 			src: `
-kernel badOverwrite: f32[N] xs -> f32 [
-    xs inject: 0.0 into: [ :acc :x | x * 2.0 ]
-]`,
+package bad4
+kernel def badOverwrite[N](xs: Buf[F32, N]): F32 = {
+  xs.fold(0.0) { (acc, x) => x * 2.0 }
+}`,
 		},
 		{
 			name: "cross-leaf tuple permutation",
 			src: `
-kernel badPerm: f32[N] xs -> { f32. f32 } [
-    xs inject: { 0.0. 0.0 } into: [ :acc :x |
-        | a b |
-        { a. b } := acc.
-        { b + x. a + x }
-    ]
-]`,
+package bad5
+kernel def badPerm[N](xs: Buf[(F32, F32), N]): (F32, F32) = {
+  xs.fold((0.0, 0.0)) { (acc, x) =>
+    val (a, b) = acc
+    val (u, v) = x
+    (b + u, a + v)
+  }
+}`,
 		},
 	}
 
 	for _, tc := range badCases {
-		c, err := ast.ParseCorpusLay(tc.src)
+		c, err := ast.ParseScalaLay(tc.src)
 		if err != nil {
 			t.Fatalf("%s: unexpected parse error: %v", tc.name, err)
 		}
@@ -359,46 +314,45 @@ kernel badPerm: f32[N] xs -> { f32. f32 } [
 		}
 	}
 
-	// Valid associative reductions: `+`, `acc - x`, `bool` `&`/`|`, lower-index tie-broken argmax, and differentiable min/max!
+	// Valid associative reductions: `+`, `bool` `&&`/`||`, lower-index tie-broken argmax, and differentiable min/max!
 	goodSrc := `
-module AssocGood
+package assocgood
 
-kernel boolAndOr: bool[N] flags -> { bool. bool } [
-    | allTrue anyTrue |
-    allTrue := flags inject: true into: [ :acc :b | acc & b ].
-    anyTrue := flags inject: false into: [ :acc :b | acc | b ].
-    { allTrue. anyTrue }
-]
+kernel def boolAndOr[N](flags: Buf[Bool, N]): (Bool, Bool) = {
+  val allTrue = flags.fold(true) { (acc, b) => acc && b }
+  val anyTrue = flags.fold(false) { (acc, b) => acc || b }
+  (allTrue, anyTrue)
+}
 
-kernel tieArgmax: f32[N] keys payloads: i32[N] vals -> { f32. i32 } [
-    { keys. vals } inject: { -1000.0. -1 } into: [ :best :kv |
-        | bk bi k v |
-        { bk. bi } := best.
-        { k. v } := kv.
-        (k > bk) select: { k. v } else: { bk. bi }
-    ]
-]
+kernel def tieArgmax[N](keys: Buf[F32, N], vals: Buf[I32, N]): (F32, I32) = {
+  keys.zip(vals).fold((-1000.0, -1)) { (best, kv) =>
+    val (bk, bi) = best
+    val (k, v) = kv
+    select(k > bk, (k, v), (bk, bi))
+  }
+}
 
-kernel smoothMinMaxSpan: f32[N] xs scale: f32 s -> f32 [
-    | loHi lo hi |
-    loHi := xs inject: { 100.0. -100.0 } into: [ :acc :x |
-        | mn mx v |
-        { mn. mx } := acc.
-        v := (x * s) + (0.1 * x * x).
-        { (v < mn) select: v else: mn. (v > mx) select: v else: mx }
-    ].
-    { lo. hi } := loHi.
-    hi - lo
-]
+@grad
+kernel def smoothMinMaxSpan[N](xs: Buf[F32, N], s: F32): F32 = {
+  val (lo, hi) = xs.view.map { x =>
+    val v = x * s + 0.1 * x * x
+    (v, v)
+  }.fold((100.0, -100.0)) { (acc, elem) =>
+    val (mn, mx) = acc
+    val (vLo, vHi) = elem
+    (select(vLo < mn, vLo, mn), select(vHi > mx, vHi, mx))
+  }
+  hi - lo
+}
 `
-	cGood, err := ast.ParseCorpusLay(goodSrc)
+	cGood, err := ast.ParseScalaLay(goodSrc)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay(goodSrc): %v", err)
+		t.Fatalf("ParseScalaLay(goodSrc): %v", err)
 	}
 	probs := []LamProblem{
 		{
-			ID:        "boolAndOr:",
-			GradSkip:  true,
+			ID:             "boolAndOr",
+			GradSkip:       true,
 			GradSkipReason: "boolean-only kernel has 0 float leaves",
 			Tests: []LamTestCase{
 				{In: []any{[]any{true, true, false, true}}, Out: map[string]any{"pair": []any{false, true}}},
@@ -406,11 +360,10 @@ kernel smoothMinMaxSpan: f32[N] xs scale: f32 s -> f32 [
 			},
 		},
 		{
-			ID:        "tieArgmax:payloads:",
-			GradSkip:  true,
+			ID:             "tieArgmax",
+			GradSkip:       true,
 			GradSkipReason: "exact equal-key tie fixture tests discrete G5 lower-index tie-breaking",
 			Tests: []LamTestCase{
-				// Keys 5.0 tie at indices 1 (payload 20) and 3 (payload 40) -> lower index 1 (payload 20) MUST win!
 				{
 					In: []any{
 						[]any{1.0, 5.0, 3.0, 5.0, 2.0},
@@ -421,7 +374,7 @@ kernel smoothMinMaxSpan: f32[N] xs scale: f32 s -> f32 [
 			},
 		},
 		{
-			ID: "smoothMinMaxSpan:scale:",
+			ID: "smoothMinMaxSpan",
 			Tests: []LamTestCase{
 				{
 					In:  []any{[]any{-1.5, 0.4, 2.2, -0.3, 1.1}, 1.3},
@@ -433,11 +386,11 @@ kernel smoothMinMaxSpan: f32[N] xs scale: f32 s -> f32 [
 
 	backend := activeLayTestBackend()
 	if _, err := VerifyLamCorpus(cGood, probs, true, backend); err != nil {
-		t.Fatalf("VerifyLamCorpus(AssocGood [%s]): %v", backend, err)
+		t.Fatalf("VerifyLamCorpus(assocgood [%s]): %v", backend, err)
 	}
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpusGrad(cGood, probs, true, backend); err != nil {
-			t.Fatalf("VerifyLamCorpusGrad(AssocGood [%s]): %v", backend, err)
+			t.Fatalf("VerifyLamCorpusGrad(assocgood [%s]): %v", backend, err)
 		}
 	}
 }
@@ -445,45 +398,36 @@ kernel smoothMinMaxSpan: f32[N] xs scale: f32 s -> f32 [
 func TestLayReduce2DF64TransposedAdjointAndSplitTape(t *testing.T) {
 	InitLamPrimitives()
 
-	// Test `reduce2dWith:init:into:` with `P = 300 > 256` (multi-tile split-K tree reduction in `df64`!)
-	// plus `-split` `Fwd` / `Bwd` verification (`O(M + P)` tape, zero `M*P` buffer!).
 	src := `
-module KochinMini
+package kochinmini
 
-shape Mode { f64 k. f64 dir }
-shape Src  { f64 x. f64 amp }
+case class Mode(k: F64, dir: F64)
+case class Src(x: F64, amp: F64)
 
-kernel eval2d: Mode[M] modes srcs: Src[P] srcs bias: f64 bias -> f64[M] [
-    modes reduce2dWith: srcs init: bias into: [ :m :s |
-        ((m k * s x * m dir) cos) * s amp
-    ]
-]
+@grad
+kernel def eval2d[M, P](modes: Buf[Mode, M], srcs: Buf[Src, P], bias: F64): Buf[F64, M] = {
+  modes.reduce2d(srcs, bias) { (m, s) =>
+    (m.k * s.x * m.dir).cos * s.amp
+  }
+}
 `
-	c, err := ast.ParseCorpusLay(src)
+	c, err := ast.ParseScalaLay(src)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay: %v", err)
+		t.Fatalf("ParseScalaLay: %v", err)
 	}
 
-	// Verify `-split` synthesizes an `O(M + P)` Tape (no `M*P` slot!) and `Fwd` + `Bwd` matches combined `VJP`!
-	gr, err := DifferentiateTarget(c, "kernel.eval2d:srcs:bias:", GradOptions{Split: true})
-	if err != nil {
-		t.Fatalf("DifferentiateTarget(-split): %v", err)
+	// Verify synthesized `eval2d__Tape` uses O(M + P) storage (no `M*P` product buffer!):
+	tapeSD, ok := c.ShapeMap()["eval2d__Tape"]
+	if !ok {
+		t.Fatalf("missing synthesized eval2d__Tape shape")
 	}
-	for _, sl := range gr.TapeShapeDecl.Slots {
+	for _, sl := range tapeSD.Slots {
 		tyStr := ast.FormatTypeExpr(sl.Type)
 		if strings.Contains(tyStr, "M*P") || strings.Contains(tyStr, "P*M") {
 			t.Fatalf("expected O(M + P) Tape without M*P product buffer, got slot %s %s", sl.Name, tyStr)
 		}
 	}
 
-	cSplit := c.Clone()
-	cSplit.Shapes = append(cSplit.Shapes, *gr.TapeShapeDecl, gr.GradShapeDecl)
-	cSplit.Kernels = append(cSplit.Kernels, *gr.FwdKernel, *gr.BwdKernel, *gr.VJPKernel)
-	if err := cSplit.ValidateAndSortDAG(); err != nil {
-		t.Fatalf("cSplit ValidateAndSortDAG: %v\n%s", err, gr.FormatDecls(true))
-	}
-
-	// Build `M = 3, P = 300` (> 256 threads/group!) fixture for primal parity, and `M = 3, P = 6` for fast exhaustive FD:
 	buildModes := func(m int) []any {
 		out := make([]any, m)
 		for i := 0; i < m; i++ {
@@ -520,7 +464,7 @@ kernel eval2d: Mode[M] modes srcs: Src[P] srcs bias: f64 bias -> f64[M] [
 
 	probs := []LamProblem{
 		{
-			ID: "eval2d:srcs:bias:",
+			ID: "eval2d",
 			Tests: []LamTestCase{
 				{In: []any{m3, s6, 0.15}, Out: computeExact(m3, s6, 0.15)},
 				{
@@ -535,36 +479,47 @@ kernel eval2d: Mode[M] modes srcs: Src[P] srcs bias: f64 bias -> f64[M] [
 
 	backend := activeLayTestBackend()
 	if _, err := VerifyLamCorpus(c, probs, true, backend); err != nil {
-		t.Fatalf("VerifyLamCorpus(KochinMini [%s]): %v", backend, err)
+		t.Fatalf("VerifyLamCorpus(kochinmini [%s]): %v", backend, err)
 	}
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpusGrad(c, probs, true, backend); err != nil {
-			t.Fatalf("VerifyLamCorpusGrad(KochinMini [%s]): %v", backend, err)
+			t.Fatalf("VerifyLamCorpusGrad(kochinmini [%s]): %v", backend, err)
 		}
 	}
 
-	// Verify split `Fwd` -> `Bwd` matches combined `VJP` on `M = 3, P = 6`:
-	km := cSplit.KernelMap()
-	inVals, _, _, outSh, err := SpecializeKernelFromJSON(cSplit, km["eval2d:srcs:bias:"], probs[0].Tests[0].In, probs[0].Tests[0].Out)
+	// Verify split `eval2d.fwd` -> `eval2d.bwd` matches combined `eval2d.vjp` on `M = 3, P = 6`:
+	km := c.KernelMap()
+	inVals, _, _, outSh, err := SpecializeKernelFromJSON(c, km["eval2d"], probs[0].Tests[0].In, probs[0].Tests[0].Out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dOutVal, _, _ := buildDeterministicCotangentSeed(outSh)
-	vm := NewVM(cSplit)
-	fwdPair, err := vm.EvalKernel(km[gr.FwdKernel.Selector], inVals)
+	fwdPlan, err := LowerLayKernel(c, km["eval2d.fwd"])
 	if err != nil {
-		t.Fatalf("FwdKernel eval: %v", err)
+		t.Fatalf("LowerLayKernel(eval2d.fwd): %v", err)
 	}
-	bwdGrad, err := vm.EvalKernel(km[gr.BwdKernel.Selector], []Value{*fwdPair.Right, dOutVal})
+	bwdPlan, err := LowerLayKernel(c, km["eval2d.bwd"])
 	if err != nil {
-		t.Fatalf("BwdKernel eval: %v", err)
+		t.Fatalf("LowerLayKernel(eval2d.bwd): %v", err)
 	}
-	vjpGrad, err := vm.EvalKernel(km[gr.VJPKernel.Selector], append(append([]Value(nil), inVals...), dOutVal))
+	vjpPlan, err := LowerLayKernel(c, km["eval2d.vjp"])
 	if err != nil {
-		t.Fatalf("VJPKernel eval: %v", err)
+		t.Fatalf("LowerLayKernel(eval2d.vjp): %v", err)
+	}
+	fwdPair, err := EvalLayKernel(fwdPlan, inVals)
+	if err != nil {
+		t.Fatalf("eval2d.fwd eval: %v", err)
+	}
+	bwdGrad, err := EvalLayKernel(bwdPlan, []Value{*fwdPair.Right, dOutVal})
+	if err != nil {
+		t.Fatalf("eval2d.bwd eval: %v", err)
+	}
+	vjpGrad, err := EvalLayKernel(vjpPlan, append(append([]Value(nil), inVals...), dOutVal))
+	if err != nil {
+		t.Fatalf("eval2d.vjp eval: %v", err)
 	}
 	if !ValuesApproxEqual(bwdGrad, vjpGrad, 1e-12, 1e-12) {
-		t.Fatalf("split Fwd+Bwd != combined VJP:\nbwd=%s\nvjp=%s", bwdGrad.String(), vjpGrad.String())
+		t.Fatalf("split fwd+bwd != combined vjp:\nbwd=%s\nvjp=%s", bwdGrad.String(), vjpGrad.String())
 	}
 }
 
@@ -572,44 +527,35 @@ func TestLayShift3DPeriodicAndZeroHaloAnd2DispatchAdjoint(t *testing.T) {
 	InitLamPrimitives()
 
 	src := `
-module StencilHalo
+package stencilhalo
 
-kernel nonlinearZeroHalo: f32[N] u dims: { i32. i32. i32 } dims -> f32[N] [
-    | px mx py |
-    px := u shift3d: dims by: { 1. 0. 0 } halo: #zero.
-    mx := u shift3d: dims by: { -1. 0. 0 } halo: #zero.
-    py := u shift3d: dims by: { 0. 1. 0 } halo: #zero.
-    { u. px. mx. py } collect: [ :q |
-        | c a b d |
-        { c. a. b. d } := q.
-        (c * c) + (0.3 * c * a) - (0.2 * b * d)
-    ]
-]
+@grad
+kernel def nonlinearZeroHalo[N](u: Buf[F32, N], dims: (I32, I32, I32)): Buf[F32, N] = {
+  val px = u.shift3d(dims, (1, 0, 0), Halo.Zero)
+  val mx = u.shift3d(dims, (-1, 0, 0), Halo.Zero)
+  val py = u.shift3d(dims, (0, 1, 0), Halo.Zero)
+  u.zip(px).zip(mx).zip(py).map { (cab, d) =>
+    val ((c, a), b) = cab
+    c * c + 0.3 * c * a - 0.2 * b * d
+  }.toBuf
+}
 `
-	c, err := ast.ParseCorpusLay(src)
+	c, err := ast.ParseScalaLay(src)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay: %v", err)
+		t.Fatalf("ParseScalaLay: %v", err)
 	}
 
-	// Verify VJP of nonlinear K-view 3D stencil uses exactly 2 stage dispatches and 1 `(T^K)[N]` intermediate buffer!
-	gr, err := DifferentiateTarget(c, "kernel.nonlinearZeroHalo:dims:", GradOptions{})
+	// Verify VJP of nonlinear K-view 3D stencil uses exactly 2 stage dispatches and 1 intermediate buffer!
+	vjpPlan, err := LowerLayKernel(c, c.KernelMap()["nonlinearZeroHalo.vjp"])
 	if err != nil {
-		t.Fatalf("DifferentiateTarget: %v", err)
-	}
-	cVJP := c.Clone()
-	cVJP.Shapes = append(cVJP.Shapes, gr.GradShapeDecl)
-	cVJP.Kernels = append(cVJP.Kernels, *gr.VJPKernel)
-	vjpPlan, err := LowerLayKernel(cVJP, *gr.VJPKernel)
-	if err != nil {
-		t.Fatalf("LowerLayKernel(VJP): %v", err)
+		t.Fatalf("LowerLayKernel(nonlinearZeroHalo.vjp): %v", err)
 	}
 	stStats := ComputeLayStaticKernelStats(vjpPlan)
 	if stStats.MaxDispatches != 2 || len(stStats.IntermediateBuffers) != 1 {
-		t.Fatalf("expected 2 dispatches and 1 (T^K)[N] intermediate buffer for nonlinear stencil VJP, got dispatches=%d intermediates=%v",
+		t.Fatalf("expected 2 dispatches and 1 intermediate buffer for nonlinear stencil VJP, got dispatches=%d intermediates=%v",
 			stStats.MaxDispatches, stStats.IntermediateBuffers)
 	}
 
-	// Compute expected output for `2 x 2 x 2` grid (`N = 8`) with `#zero` halo:
 	uIn := []float64{0.5, -0.4, 1.1, 0.3, -0.7, 0.8, 0.2, -0.9}
 	atZero := func(ix, iy, iz int) float64 {
 		if ix < 0 || ix >= 2 || iy < 0 || iy >= 2 || iz < 0 || iz >= 2 {
@@ -633,7 +579,7 @@ kernel nonlinearZeroHalo: f32[N] u dims: { i32. i32. i32 } dims -> f32[N] [
 
 	probs := []LamProblem{
 		{
-			ID: "nonlinearZeroHalo:dims:",
+			ID: "nonlinearZeroHalo",
 			Tests: []LamTestCase{
 				{
 					In: []any{
@@ -648,44 +594,39 @@ kernel nonlinearZeroHalo: f32[N] u dims: { i32. i32. i32 } dims -> f32[N] [
 
 	backend := activeLayTestBackend()
 	if _, err := VerifyLamCorpus(c, probs, true, backend); err != nil {
-		t.Fatalf("VerifyLamCorpus(#zero stencil [%s]): %v", backend, err)
+		t.Fatalf("VerifyLamCorpus(Halo.Zero stencil [%s]): %v", backend, err)
 	}
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpusGrad(c, probs, true, backend); err != nil {
-			t.Fatalf("VerifyLamCorpusGrad(#zero stencil [%s]): %v", backend, err)
+			t.Fatalf("VerifyLamCorpusGrad(Halo.Zero stencil [%s]): %v", backend, err)
 		}
 	}
 }
 
-func TestLayHostIfTrueIfFalseAndStratification(t *testing.T) {
+func TestLayHostIfElseAndStratification(t *testing.T) {
 	InitLamPrimitives()
 
-	// 1. Host-dispatched `.lay` `ifTrue:ifFalse:`: untaken arm with div-by-zero does NOT fault or dispatch,
-	// and VJP differentiates both `true` and `false` branches cleanly!
 	ifSrc := `
-module HostBranch
+package hostbranch
 
-kernel guardedBranch: f32[N] xs useQuad: bool useQuad denom: f32 denom -> f32[N] [
-    useQuad
-        ifTrue: [
-            | tmp |
-            tmp := xs collect: [ :x | x * x ].
-            tmp collect: [ :v | v + denom ]
-        ]
-        ifFalse: [
-            xs collect: [ :x | x / denom ]
-        ]
-]
+@grad
+kernel def guardedBranch[N](xs: Buf[F32, N], useQuad: Bool, denom: F32): Buf[F32, N] = {
+  if (useQuad) {
+    val tmp = xs.map { x => x * x }
+    tmp.map { v => v + denom }
+  } else {
+    xs.map { x => x / denom }
+  }
+}
 `
-	cIf, err := ast.ParseCorpusLay(ifSrc)
+	cIf, err := ast.ParseScalaLay(ifSrc)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay(ifSrc): %v", err)
+		t.Fatalf("ParseScalaLay(ifSrc): %v", err)
 	}
-	planIf, err := LowerLayKernel(cIf, cIf.Kernels[0])
+	planIf, err := LowerLayKernel(cIf, cIf.KernelMap()["guardedBranch"])
 	if err != nil {
 		t.Fatalf("LowerLayKernel(guardedBranch): %v", err)
 	}
-	// When `useQuad = true` and `denom = 0.0`, the `ifFalse:` arm (`x / 0.0`) is NEVER dispatched -> 2 dispatches, 0 fault!
 	arr3, _ := ArrayVal([]Value{FloatVal(2.0), FloatVal(-3.0), FloatVal(1.5)})
 	gotTrue, stTrue, err := EvalLayKernelWithStats(planIf, []Value{arr3, BoolVal(true), FloatVal(0.0)})
 	if err != nil {
@@ -694,7 +635,6 @@ kernel guardedBranch: f32[N] xs useQuad: bool useQuad denom: f32 denom -> f32[N]
 	if stTrue.Dispatches != 2 || math.Abs(gotTrue.Elems[0].AsF64()-4.0) > 1e-6 {
 		t.Fatalf("expected 2 dispatches on true arm and gotTrue[0]=4.0, got dispatches=%d val=%s", stTrue.Dispatches, gotTrue.String())
 	}
-	// When `useQuad = false` and `denom = 2.0` -> 1 dispatch!
 	_, stFalse, err := EvalLayKernelWithStats(planIf, []Value{arr3, BoolVal(false), FloatVal(2.0)})
 	if err != nil || stFalse.Dispatches != 1 {
 		t.Fatalf("expected 1 dispatch on false arm, got dispatches=%d err=%v", stFalse.Dispatches, err)
@@ -702,7 +642,7 @@ kernel guardedBranch: f32[N] xs useQuad: bool useQuad denom: f32 denom -> f32[N]
 
 	probsIf := []LamProblem{
 		{
-			ID: "guardedBranch:useQuad:denom:",
+			ID: "guardedBranch",
 			Tests: []LamTestCase{
 				{In: []any{[]any{2.0, -3.0, 1.5}, true, 0.5}, Out: []any{4.5, 9.5, 2.75}},
 				{In: []any{[]any{2.0, -3.0, 1.5}, false, 2.0}, Out: []any{1.0, -1.5, 0.75}},
@@ -711,66 +651,51 @@ kernel guardedBranch: f32[N] xs useQuad: bool useQuad denom: f32 denom -> f32[N]
 	}
 	backend := activeLayTestBackend()
 	if _, err := VerifyLamCorpus(cIf, probsIf, true, backend); err != nil {
-		t.Fatalf("VerifyLamCorpus(HostBranch [%s]): %v", backend, err)
+		t.Fatalf("VerifyLamCorpus(hostbranch [%s]): %v", backend, err)
 	}
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpusGrad(cIf, probsIf, true, backend); err != nil {
-			t.Fatalf("VerifyLamCorpusGrad(HostBranch [%s]): %v", backend, err)
+			t.Fatalf("VerifyLamCorpusGrad(hostbranch [%s]): %v", backend, err)
 		}
 	}
 
-	// 2. Stratification & `.lay` type-system rejections:
-	if _, err := ast.ParseCorpus(`Buffer >> foo [ self ]`); err == nil {
-		t.Fatalf("expected .lam to reject 'Buffer >>' declaration")
+	// Stratification & `.lay` type-system rejections:
+	if _, err := ast.ParseScalaLam(`
+package p
+extension (b: Buf) { def foo = b }
+`); err == nil {
+		t.Fatalf("expected .lam to reject 'extension (b: Buf)'")
 	}
-	if _, err := ast.ParseCorpus(`
-kernel badLamStage: f32[N] a with: f32[M] b -> f32[N] [
-    a reduce2dWith: b init: 0.0 into: [ :x :y | x * y ]
-]`); err == nil {
-		t.Fatalf("expected .lam to reject .lay-only reduce2dWith:init:into:")
+	if _, err := ast.ParseScalaLam(`
+package p
+def badLamStage(a, b) = a.reduce2d(b, 0.0) { (x, y) => x * y }
+`); err == nil {
+		t.Fatalf("expected .lam to reject .lay-only reduce2d")
 	}
-
-	cDirectAdd, err := ast.ParseCorpusLay(`
-kernel badAdd: f32[N] a with: f32[N] b -> f32[N] [ a + b ]
-`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LowerLayKernel(cDirectAdd, cDirectAdd.Kernels[0]); err == nil || !strings.Contains(err.Error(), "Buffer") {
+	if _, err := ast.ParseScalaLay(`
+package p
+kernel def badAdd[N](a: Buf[F32, N], b: Buf[F32, N]): Buf[F32, N] = a + b
+`); err == nil || !strings.Contains(err.Error(), "+") {
 		t.Fatalf("expected .lay to reject direct buffer arithmetic 'a + b', got %v", err)
 	}
-
-	cEagerMux, err := ast.ParseCorpusLay(`
-kernel badMux: bool c a: f32[N] a b: f32[N] b -> f32[N] [ c select: a else: b ]
-`)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := ast.ParseScalaLay(`
+package p
+kernel def badMux[N](c: Bool, a: Buf[F32, N], b: Buf[F32, N]): Buf[F32, N] = select(c, a, b)
+`); err == nil || !strings.Contains(err.Error(), "select") {
+		t.Fatalf("expected .lay to reject eager 'select' on runtime Buffers, got %v", err)
 	}
-	if _, err := LowerLayKernel(cEagerMux, cEagerMux.Kernels[0]); err == nil || !strings.Contains(err.Error(), "ifTrue:ifFalse:") {
-		t.Fatalf("expected .lay to reject eager 'select:else:' on runtime Buffers, got %v", err)
+	if _, err := ast.ParseScalaLay(`
+package p
+kernel def badNested[M, N](mat: Buf[Buf[F32, N], M]): F32 = 0.0
+`); err == nil || !strings.Contains(err.Error(), "Buf") {
+		t.Fatalf("expected .lay to reject nested runtime buffer Buf[Buf[F32, N], M], got %v", err)
 	}
-
-	cNestedBuf, err := ast.ParseCorpusLay(`
-kernel badNested: f32[N][M] mat -> f32 [ 0.0 ]
-`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LowerLayKernel(cNestedBuf, cNestedBuf.Kernels[0]); err == nil || !strings.Contains(err.Error(), "nested runtime-sized buffer") {
-		t.Fatalf("expected .lay to reject nested runtime buffer f32[N][M], got %v", err)
-	}
-
-	cInnerLoopOnCapBuf, err := ast.ParseCorpusLay(`
-kernel badInnerLoop: f32[N] xs table: f32[M] tbl -> f32[N] [
-    xs collect: [ :x |
-        (tbl collect: [ :t | t + x ]) inject: 0.0 into: [ :s :v | s + v ]
-    ]
-]
-`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LowerLayKernel(cInnerLoopOnCapBuf, cInnerLoopOnCapBuf.Kernels[0]); err == nil || !strings.Contains(err.Error(), "at:") {
-		t.Fatalf("expected .lay to reject inner collect: over captured runtime buffer inside per-thread ply, got %v", err)
+	if _, err := ast.ParseScalaLay(`
+package p
+kernel def badInnerLoop[N, M](xs: Buf[F32, N], tbl: Buf[F32, M]): Buf[F32, N] = {
+  xs.map { x => tbl.map { t => t + x }.foldLeft(0.0f) { (a, b) => a + b } }
+}
+`); err == nil || (!strings.Contains(err.Error(), "captured") && !strings.Contains(err.Error(), "closure")) {
+		t.Fatalf("expected .lay to reject inner .map over captured runtime buffer inside per-thread closure, got %v", err)
 	}
 }

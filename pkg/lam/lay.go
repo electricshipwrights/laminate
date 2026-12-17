@@ -1,6 +1,7 @@
 package lam
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -10,7 +11,7 @@ import (
 )
 
 // LayPrimitives documents the `.lay` runtime-buffer stage primitives for `lam primitives`.
-var LayPrimitives = ast.DefaultSmalltalkLayPrimitives
+var LayPrimitives = ast.DefaultScalaLayPrimitives
 
 // LayDim represents a runtime or compile-time buffer length in `.lay` (`N`, `M`, `N*M`, `9`, or a host `i32` variable).
 type LayDim struct {
@@ -730,9 +731,14 @@ func LowerLayKernel(c *ast.Corpus, kd ast.KernelDecl) (*LayKernelPlan, error) {
 		env.vars[p.Name] = pv
 	}
 
-	res, err := l.evalBody(kd.Body, env)
+	res, fast, err := l.tryPureHostFastPath(kd, env)
 	if err != nil {
 		return nil, fmt.Errorf("in kernel %s: %w", kd.Selector, err)
+	}
+	if !fast {
+		if res, err = l.evalBody(kd.Body, env); err != nil {
+			return nil, fmt.Errorf("in kernel %s: %w", kd.Selector, err)
+		}
 	}
 	if res.Kind == LayValQuot || res.Kind == LayValSymbol {
 		return nil, fmt.Errorf("kernel %s cannot return %s", kd.Selector, res.TypeString())
@@ -759,6 +765,164 @@ func LowerLayKernel(c *ast.Corpus, kd ast.KernelDecl) (*LayKernelPlan, error) {
 		Stmts:           l.stmts,
 		Result:          resCoerced,
 	}, nil
+}
+
+// maxPureHostFastPathNodes bounds how large a whole-kernel partially evaluated body may grow before `LowerLayKernel`
+// falls back to statement-by-statement lowering (which keeps each compiled host statement within its SSA budget).
+const maxPureHostFastPathNodes = 20000
+
+func astBodyNodeCount(b ast.Body, limit int) int {
+	n := 0
+	var walkExpr func(e ast.Expr)
+	var walkBody func(b ast.Body)
+	walkExpr = func(e ast.Expr) {
+		n++
+		if n > limit {
+			return
+		}
+		for _, el := range e.Tuple {
+			walkExpr(el)
+		}
+		if e.BlockBody != nil {
+			walkBody(*e.BlockBody)
+		}
+		if e.Receiver != nil {
+			walkExpr(*e.Receiver)
+		}
+		for _, a := range e.Args {
+			walkExpr(a)
+		}
+	}
+	walkBody = func(b ast.Body) {
+		for _, a := range b.Assigns {
+			walkExpr(a.Value)
+		}
+		walkExpr(b.Result)
+	}
+	walkBody(b)
+	return n
+}
+
+// tryPureHostFastPath lowers a kernel with only host inputs, no symbolic dimensions, and no stage ops as one host
+// statement, so constants fold and dead faults drop across the whole body. It reports ok=false when partial evaluation
+// fails or the residual is too large, and the caller then lowers statement by statement with per-leaf faults.
+// The only error it returns is a constant fault that no runtime condition can discard.
+func (l *layLowerer) tryPureHostFastPath(kd ast.KernelDecl, env *layEnv) (LayVal, bool, error) {
+	if len(l.dimHostVars) > 0 || bodyContainsLayStageOp(l.corpus, kd.Body) {
+		return LayVal{}, false, nil
+	}
+	inVars := make([]string, len(kd.Params))
+	inShapes := make([]Shape, len(kd.Params))
+	paramSubst := make(map[string]ast.Expr, len(kd.Params))
+	for i, p := range kd.Params {
+		pv := env.vars[p.Name]
+		if pv.Kind != LayValHost {
+			return LayVal{}, false, nil
+		}
+		paramSubst[p.Name] = astIdent(pv.HostVar)
+		inVars[i] = pv.HostVar
+		inShapes[i] = DefaultConcreteShape(pv.HostShape)
+	}
+	if hasBuf, err := l.typeExprHasRuntimeBuffer(kd.ReturnType, nil); err != nil || hasBuf {
+		return LayVal{}, false, nil
+	}
+	if isCont, _ := l.isContainerTypeExpr(kd.ReturnType); isCont {
+		return LayVal{}, false, nil
+	}
+	anonRet := 0
+	retSh, err := ResolveTypeExpr(l.corpus, kd.ReturnType, nil, &anonRet, false)
+	if err != nil {
+		return LayVal{}, false, nil
+	}
+	retConcrete := DefaultConcreteShape(retSh)
+	opts := PEOptions{
+		HoistInlineConstArrays:   false,
+		ReturnShape:              &retConcrete,
+		ForbidRuntimeBufferLoops: true,
+	}
+	body := substIdentsInBody(kd.Body, paramSubst, nil)
+	peRes, err := PartialEvalBody(l.corpus, body.Clone(), false, Shape{}, inVars, inShapes, opts)
+	var ctf *CompileTimeFaultError
+	if errors.As(err, &ctf) {
+		// Retry to tell an unconditional fault (a compile error) from one that a runtime `select` may discard.
+		opts.KeepDynamicSelectFaults = true
+		if _, err2 := PartialEvalBody(l.corpus, body, false, Shape{}, inVars, inShapes, opts); errors.As(err2, &ctf) {
+			return LayVal{}, false, err2
+		}
+	}
+	if err != nil {
+		return LayVal{}, false, nil
+	}
+	if astBodyNodeCount(peRes.Body, maxPureHostFastPathNodes) > maxPureHostFastPathNodes {
+		return LayVal{}, false, nil
+	}
+	hostExpr := peRes.Body.Result
+	if len(peRes.Body.Assigns) > 0 {
+		hostExpr = l.prim(ast.OpApplyQuot, astBlock(nil, peRes.Body))
+	}
+	outSh := DefaultConcreteShape(peRes.OutShape)
+	outSh.TupleArity = retConcrete.TupleArity
+	return l.emitHostExpr(hostExpr, inVars, inShapes, nil, outSh), true, nil
+}
+
+func bodyContainsLayStageOp(c *ast.Corpus, b ast.Body) bool {
+	var modMethods map[string]ast.MethodDecl
+	if c != nil {
+		modMethods = c.ModuleMethodMap()
+	}
+	visited := map[string]bool{}
+	var walkBody func(body ast.Body) bool
+	var walkExpr func(e ast.Expr) bool
+	walkExpr = func(e ast.Expr) bool {
+		switch e.Kind {
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				if walkExpr(el) {
+					return true
+				}
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil && walkBody(*e.BlockBody) {
+				return true
+			}
+		case ast.ExprSend:
+			if e.EffectiveOp().IsLayOnly() {
+				return true
+			}
+			if e.SendKind == ast.SendModuleMethod && modMethods != nil {
+				mk := e.TargetModule + "." + e.Selector
+				if md, ok := modMethods[mk]; ok {
+					if md.IsLay {
+						return true
+					}
+					if !visited[mk] {
+						visited[mk] = true
+						if walkBody(md.Body) {
+							return true
+						}
+					}
+				}
+			}
+			if e.Receiver != nil && walkExpr(*e.Receiver) {
+				return true
+			}
+			for _, a := range e.Args {
+				if walkExpr(a) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	walkBody = func(body ast.Body) bool {
+		for _, a := range body.Assigns {
+			if walkExpr(a.Value) {
+				return true
+			}
+		}
+		return walkExpr(body.Result)
+	}
+	return walkBody(b)
 }
 
 func shapeDeclHasLayBufSlot(sd ast.ShapeDecl) bool {
@@ -1237,8 +1401,11 @@ func (l *layLowerer) packHostVal(v LayVal) (LayVal, error) {
 	if v.Kind == LayValHost {
 		return v, nil
 	}
-	if v.Kind == LayValBuf && v.View != nil && v.View.Dim.Concrete > 0 && l.dialect() != ast.DialectScala {
+	if v.Kind == LayValBuf && v.View != nil && v.View.Dim.Concrete > 0 && (l.dialect() != ast.DialectScala || v.IsLazyView) {
 		n := v.View.Dim.Concrete
+		if v.View.Kind == LayViewIota {
+			return l.emitHostExpr(l.prim(ast.OpIota, astInt(n)), nil, nil, nil, ArrayShape(n, ScalarShape(KindInt))), nil
+		}
 		elemSh := DefaultConcreteShape(v.View.ElemShape)
 		physID := l.materializeViewToPhysical(v.View)
 		capVar := "hbuf_" + physID
@@ -2176,7 +2343,7 @@ func (l *layLowerer) evalPureHostPrimitive(recv LayVal, e ast.Expr, op ast.PrimO
 		if err != nil {
 			return LayVal{}, fmt.Errorf("argument %d to %q expects host value, got %s", i+1, label, av.TypeString())
 		}
-		if ah.ConstExpr != nil && ah.HostShape.Kind == KindFloatLit {
+		if ah.ConstExpr != nil && (ah.HostShape.Kind == KindFloatLit || (op == ast.OpSlice && ah.ConstExpr.Kind == ast.ExprInt)) {
 			argExprs[i] = *ah.ConstExpr
 		} else {
 			ac := DefaultConcreteShape(ah.HostShape)
@@ -2446,12 +2613,21 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		if len(args) != 2 || args[1].Kind != LayValQuot || len(args[1].BlockPars) != 2 {
 			return LayVal{}, fmt.Errorf("%s expects an initial host value and a 2-parameter block", ast.FormatReceiverOp(dialect, "Buffer", op))
 		}
+		if dialect == ast.DialectScala && op == ast.OpFoldLeft && recv.IsLazyView && view.Kind == LayViewIota && view.Dim.Concrete > 0 {
+			return l.evalPureHostPrimitive(recv, e, op, args)
+		}
 		res, injErr := l.lowerLayInject(view, args[0], args[1])
 		if injErr != nil && op == ast.OpFoldLeft && view.Dim.Concrete > 0 && view.Dim.Concrete <= 32 {
 			// Literal-length `<= 32` unrolled sequential fold runs on the host!
 			return l.evalPureHostPrimitive(recv, e, op, args)
 		}
 		return res, injErr
+
+	case ast.OpScan:
+		if dialect == ast.DialectScala && recv.IsLazyView && view.Kind == LayViewIota && view.Dim.Concrete > 0 {
+			return l.evalPureHostPrimitive(recv, e, op, args)
+		}
+		return LayVal{}, fmt.Errorf("%s is only valid on fixed-size register Arr[T, K]", ast.FormatReceiverOp(dialect, "Buffer", op))
 
 	case ast.OpReduce2D:
 		opName := ast.OpReduce2D.Format(dialect)

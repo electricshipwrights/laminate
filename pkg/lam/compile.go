@@ -5774,9 +5774,13 @@ inline float lam_cos32_safe(float x) {
 `
 
 // CompileKernel compiles a typed `KernelDecl` specialized for `inShapes` and `expectedOut` into C99, c-emu, or Metal MSL,
-// using the §1.2 mangled symbol `lam_<mangledWords>_<arity>`.
+// using the §8.1 mangled symbol `lam_<mangled_pkg>__<fn>`.
 func CompileKernel(corpus *ast.Corpus, kd ast.KernelDecl, inShapes []Shape, expectedOut Shape, target Target) (*CompiledKernel, error) {
-	return CompileKernelNamed(corpus, kd, inShapes, expectedOut, target, ast.KernelSymbolName(kd.Selector), true)
+	pkgName := ""
+	if corpus != nil {
+		pkgName = corpus.Package
+	}
+	return CompileKernelNamed(corpus, kd, inShapes, expectedOut, target, ast.ScalaKernelSymbolName(pkgName, kd.Selector), true)
 }
 
 // CompileKernelNamed compiles `kd` under a custom C/Metal function symbol `fnName`.
@@ -5793,7 +5797,11 @@ func CompileKernelNamed(corpus *ast.Corpus, kd ast.KernelDecl, inShapes []Shape,
 
 // CompileMethod compiles a standalone `MethodDecl` (with concrete `inShapes`) into C99, c-emu, or Metal MSL.
 func CompileMethod(corpus *ast.Corpus, md ast.MethodDecl, inShapes []Shape, target Target) (*CompiledKernel, error) {
-	fnName := ast.KernelSymbolName(md.Selector)
+	pkgName := ""
+	if corpus != nil {
+		pkgName = corpus.Package
+	}
+	fnName := ast.ScalaKernelSymbolName(pkgName, md.Selector)
 	if md.IsInstance {
 		if len(inShapes) != 1+len(md.Params) {
 			return nil, fmt.Errorf("%s expects 1 + %d input shapes, got %d", md.Key(), len(md.Params), len(inShapes))

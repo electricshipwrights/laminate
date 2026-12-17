@@ -25,19 +25,83 @@ type CompiledLayKernel struct {
 }
 
 type layCTypeReg struct {
-	target    Target
-	byKey     map[string]string
-	decls     []string
-	nextTupID int
-	nextArrID int
-	nextShID  int
+	target      Target
+	byKey       map[string]string
+	decls       []string
+	faultByKey  map[string]string
+	faultDecls  []string
+	nextTupID   int
+	nextArrID   int
+	nextShID    int
+	nextFaultID int
 }
 
 func newLayCTypeReg(target Target) *layCTypeReg {
 	return &layCTypeReg{
-		target: target,
-		byKey:  map[string]string{},
+		target:     target,
+		byKey:      map[string]string{},
+		faultByKey: map[string]string{},
 	}
+}
+
+func isCompositeHostFaultShape(s Shape) bool {
+	s = DefaultConcreteShape(s)
+	return s.Kind == KindPair || s.Kind == KindShape || s.Kind == KindArray
+}
+
+func (r *layCTypeReg) faultWordType() string {
+	if r.target == TargetMetal {
+		return "uint"
+	}
+	return "uint32_t"
+}
+
+func (r *layCTypeReg) faultType(s Shape) string {
+	s = DefaultConcreteShape(s)
+	fw := r.faultWordType()
+	if !isCompositeHostFaultShape(s) {
+		return fw
+	}
+	key := layShapeCTypeKey(s)
+	if existing, ok := r.faultByKey[key]; ok {
+		return existing
+	}
+	switch s.Kind {
+	case KindPair:
+		lt := r.faultType(*s.Left)
+		rt := r.faultType(*s.Right)
+		r.nextFaultID++
+		name := fmt.Sprintf("lam_ftup_%d_t", r.nextFaultID)
+		decl := fmt.Sprintf("typedef struct {\n    %s top;\n    %s f0;\n    %s f1;\n} %s;", fw, lt, rt, name)
+		r.faultByKey[key] = name
+		r.faultDecls = append(r.faultDecls, decl)
+		return name
+	case KindShape:
+		fieldTys := make([]string, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fieldTys[i] = r.faultType(sl)
+		}
+		r.nextFaultID++
+		name := fmt.Sprintf("lam_fsh_%s_%d_t", sanitizeABIIdent(s.ShapeName), r.nextFaultID)
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "typedef struct {\n    %s top;\n", fw)
+		for i, sn := range s.SlotNames {
+			fmt.Fprintf(&sb, "    %s f_%s;\n", fieldTys[i], sanitizeABIIdent(sn))
+		}
+		fmt.Fprintf(&sb, "} %s;", name)
+		r.faultByKey[key] = name
+		r.faultDecls = append(r.faultDecls, sb.String())
+		return name
+	case KindArray:
+		et := r.faultType(*s.Elem)
+		r.nextFaultID++
+		name := fmt.Sprintf("lam_farr_%d_t", r.nextFaultID)
+		decl := fmt.Sprintf("typedef struct {\n    %s top;\n    %s el[%d];\n} %s;", fw, et, s.ArrayLen, name)
+		r.faultByKey[key] = name
+		r.faultDecls = append(r.faultDecls, decl)
+		return name
+	}
+	return fw
 }
 
 func (r *layCTypeReg) scalarType(k Kind) string {
@@ -189,10 +253,11 @@ func (r *layCTypeReg) cType(s Shape) string {
 }
 
 func defaultLayKernelSymbol(corpus *ast.Corpus, kd ast.KernelDecl) string {
-	if corpus != nil && corpus.Dialect == ast.DialectScala {
-		return ast.ScalaKernelSymbolName(corpus.Package, kd.Selector)
+	pkgName := ""
+	if corpus != nil {
+		pkgName = corpus.Package
 	}
-	return ast.KernelSymbolName(kd.Selector)
+	return ast.ScalaKernelSymbolName(pkgName, kd.Selector)
 }
 
 // CompileLayKernel compiles a `.lay` `KernelDecl` with symbolic runtime `int32_t` dimension parameters (`C2`)
@@ -390,6 +455,170 @@ func writeSymToTypedLVal(comp *compiler, lval string, v SymVal, s Shape, faults 
 		*faults = append(*faults, arrFltVar)
 		return nil
 	}
+	return nil
+}
+
+func readTypedLValToSymWithLeafFault(comp *compiler, lval, flval string, s Shape) SymVal {
+	s = DefaultConcreteShape(s)
+	if !isCompositeHostFaultShape(s) {
+		return comp.attachFaultToSym(readTypedLValToSym(comp, lval, s), flval)
+	}
+	topFlt := fmt.Sprintf("(%s).top", flval)
+	switch s.Kind {
+	case KindPair:
+		lv := readTypedLValToSymWithLeafFault(comp, fmt.Sprintf("(%s).f0", lval), fmt.Sprintf("(%s).f0", flval), *s.Left)
+		rv := readTypedLValToSymWithLeafFault(comp, fmt.Sprintf("(%s).f1", lval), fmt.Sprintf("(%s).f1", flval), *s.Right)
+		return comp.attachFaultToSym(SymVal{Kind: KindPair, Shape: s, Left: &lv, Right: &rv}, topFlt)
+	case KindShape:
+		fields := make([]SymVal, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fn := sanitizeABIIdent(s.SlotNames[i])
+			fields[i] = readTypedLValToSymWithLeafFault(comp, fmt.Sprintf("(%s).f_%s", lval, fn), fmt.Sprintf("(%s).f_%s", flval, fn), sl)
+		}
+		return comp.attachFaultToSym(SymVal{Kind: KindShape, Shape: s, Fields: fields}, topFlt)
+	case KindArray:
+		elSh := *s.Elem
+		arr := &SymArray{
+			Len:       s.ArrayLen,
+			ElemShape: elSh,
+			ArrFault:  topFlt,
+			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				el := readTypedLValToSymWithLeafFault(cc, fmt.Sprintf("(%s).el[%s]", lval, idxExpr), fmt.Sprintf("(%s).el[%s]", flval, idxExpr), elSh)
+				return cc.attachFaultToSym(el, topFlt), nil
+			},
+		}
+		return SymVal{Kind: KindArray, Shape: s, FaultExpr: topFlt, Arr: arr}
+	}
+	return comp.attachFaultToSym(readTypedLValToSym(comp, lval, s), flval)
+}
+
+func readHostVarSym(comp *compiler, hvExpr, fltExpr, efltExpr string, s Shape) SymVal {
+	s = DefaultConcreteShape(s)
+	if !isCompositeHostFaultShape(s) {
+		return comp.attachFaultToSym(readTypedLValToSym(comp, hvExpr, s), fltExpr)
+	}
+	return readTypedLValToSymWithLeafFault(comp, hvExpr, efltExpr, s)
+}
+
+func writeSymToTypedLValWithLeafFault(comp *compiler, lval, flval string, v SymVal, s Shape, allFaults *[]string) error {
+	s = DefaultConcreteShape(s)
+	if !isCompositeHostFaultShape(s) {
+		var lf []string
+		sz, _ := LayElemLayout(s, comp.target)
+		if sz > 0 {
+			if err := writeSymToTypedLVal(comp, lval, v, s, &lf); err != nil {
+				return err
+			}
+		} else if v.FaultExpr != "" {
+			lf = append(lf, v.FaultExpr)
+		}
+		lfe := comp.orFaultExprs(lf...)
+		if lfe == "" {
+			lfe = "0u"
+		}
+		comp.emit("%s = %s;", flval, lfe)
+		if lfe != "0u" {
+			*allFaults = append(*allFaults, flval)
+		}
+		return nil
+	}
+	var err error
+	v, err = comp.coerceSymToShape(v, s)
+	if err != nil {
+		return err
+	}
+	switch s.Kind {
+	case KindPair:
+		tf := v.FaultExpr
+		if tf == "" {
+			tf = "0u"
+		}
+		comp.emit("(%s).top = %s;", flval, tf)
+		if tf != "0u" {
+			*allFaults = append(*allFaults, fmt.Sprintf("(%s).top", flval))
+		}
+		if err := writeSymToTypedLValWithLeafFault(comp, fmt.Sprintf("(%s).f0", lval), fmt.Sprintf("(%s).f0", flval), *v.Left, *s.Left, allFaults); err != nil {
+			return err
+		}
+		return writeSymToTypedLValWithLeafFault(comp, fmt.Sprintf("(%s).f1", lval), fmt.Sprintf("(%s).f1", flval), *v.Right, *s.Right, allFaults)
+
+	case KindShape:
+		tf := v.FaultExpr
+		if tf == "" {
+			tf = "0u"
+		}
+		comp.emit("(%s).top = %s;", flval, tf)
+		if tf != "0u" {
+			*allFaults = append(*allFaults, fmt.Sprintf("(%s).top", flval))
+		}
+		for i, sl := range s.SlotShapes {
+			fn := sanitizeABIIdent(s.SlotNames[i])
+			if err := writeSymToTypedLValWithLeafFault(comp, fmt.Sprintf("(%s).f_%s", lval, fn), fmt.Sprintf("(%s).f_%s", flval, fn), v.Fields[i], sl, allFaults); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case KindArray:
+		tf := comp.orFaultExprs(v.FaultExpr, v.Arr.ArrFault)
+		if tf == "" {
+			tf = "0u"
+		}
+		comp.emit("(%s).top = %s;", flval, tf)
+		arrFltVar := comp.fresh("laflt")
+		comp.emit("%s %s = (%s).top;", comp.faultUintType(), arrFltVar, flval)
+		idxVar := comp.fresh("lai")
+		comp.emit("for (int %s = 0; %s < %d; %s++) {", idxVar, idxVar, s.ArrayLen, idxVar)
+		comp.indent++
+		comp.pushHeapScope()
+		el, err := v.Arr.ElemAt(comp, idxVar)
+		if err != nil {
+			return err
+		}
+		var elemFaults []string
+		if err := writeSymToTypedLValWithLeafFault(comp, fmt.Sprintf("(%s).el[%s]", lval, idxVar), fmt.Sprintf("(%s).el[%s]", flval, idxVar), el, *s.Elem, &elemFaults); err != nil {
+			return err
+		}
+		if ef := comp.orFaultExprs(elemFaults...); ef != "" {
+			comp.emit("%s |= %s;", arrFltVar, ef)
+		}
+		comp.popAndEmitHeapScope()
+		comp.indent--
+		comp.emit("}")
+		*allFaults = append(*allFaults, arrFltVar)
+		return nil
+	}
+	return nil
+}
+
+func writeHostVarSym(comp *compiler, hvLVal, fltLVal, efltLVal string, v SymVal, s Shape) error {
+	s = DefaultConcreteShape(s)
+	if !isCompositeHostFaultShape(s) {
+		var faults []string
+		outSz, _ := LayElemLayout(s, comp.target)
+		if outSz > 0 {
+			if err := writeSymToTypedLVal(comp, hvLVal, v, s, &faults); err != nil {
+				return err
+			}
+		} else if v.FaultExpr != "" {
+			faults = append(faults, v.FaultExpr)
+		}
+		fe := comp.orFaultExprs(faults...)
+		if fe == "" {
+			fe = "0u"
+		}
+		comp.emit("%s = %s;", fltLVal, fe)
+		return nil
+	}
+	var allFaults []string
+	if err := writeSymToTypedLValWithLeafFault(comp, hvLVal, efltLVal, v, s, &allFaults); err != nil {
+		return err
+	}
+	fe := comp.orFaultExprs(allFaults...)
+	if fe == "" {
+		fe = "0u"
+	}
+	comp.emit("%s = %s;", fltLVal, fe)
 	return nil
 }
 
@@ -689,8 +918,7 @@ func readLayViewElemSym(
 
 		env := &symEnv{vars: map[string]SymVal{v.MapPar: baseSym}}
 		for i, hc := range v.MapHostCaps {
-			hs := readTypedLValToSym(comp, hostVarExpr(hc), v.MapCapShapes[i])
-			env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, hostVarExpr(hc)+"_flt")
+			env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hostVarExpr(hc), hostVarExpr(hc)+"_flt", hostVarExpr(hc)+"_eflt", v.MapCapShapes[i])
 		}
 		for _, bc := range v.MapBufCaps {
 			bLen := layDimShaderExpr(comp, bc.Dim, hostVarExpr)
@@ -879,6 +1107,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 		if sz, _ := LayElemLayout(shC, target); sz > 0 {
 			reg.cType(shC)
 		}
+		if isCompositeHostFaultShape(shC) {
+			reg.faultType(shC)
+		}
 	}
 
 	var fileConstDecls []string
@@ -1006,8 +1237,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 
 				env := &symEnv{vars: make(map[string]SymVal, len(st.HostInVars)+len(st.HostBufCaps))}
 				for i, hv := range st.HostInVars {
-					env.vars[hv] = readTypedLValToSym(comp, hv, peShapes[i])
-					env.vars[hv] = comp.attachFaultToSym(env.vars[hv], hv+"_flt")
+					env.vars[hv] = readHostVarSym(comp, hv, hv+"_flt", hv+"_eflt", peShapes[i])
 				}
 				for _, bc := range st.HostBufCaps {
 					bLen := layDimCExpr(bc.Dim, hostExprC)
@@ -1030,20 +1260,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				if err != nil {
 					return err
 				}
-				var faults []string
-				outSz, _ := LayElemLayout(outConcrete, target)
-				if outSz > 0 {
-					if err := writeSymToTypedLVal(comp, st.OutHostVar, resSym, outConcrete, &faults); err != nil {
-						return err
-					}
-				} else if resSym.FaultExpr != "" {
-					faults = append(faults, resSym.FaultExpr)
+				if err := writeHostVarSym(comp, st.OutHostVar, st.OutHostVar+"_flt", st.OutHostVar+"_eflt", resSym, outConcrete); err != nil {
+					return err
 				}
-				fltExpr := comp.orFaultExprs(faults...)
-				if fltExpr == "" {
-					fltExpr = "0u"
-				}
-				comp.emit("%s_flt = %s;", st.OutHostVar, fltExpr)
 				addConstDecls(comp)
 
 				emitBody(indent, "{")
@@ -1184,8 +1403,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 					env.vars[bp] = vs
 				}
 				for i, hc := range st.HostCaps {
-					hs := readTypedLValToSym(comp, hc, st.HostCapShapes[i])
-					env.vars[layHostCapParam(hc)] = comp.attachFaultToSym(hs, hc+"_flt")
+					env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hc, hc+"_flt", hc+"_eflt", st.HostCapShapes[i])
 				}
 				for _, bc := range st.BufCaps {
 					bLen := layDimCExpr(bc.Dim, hostExprC)
@@ -1258,6 +1476,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				}
 				stageHelpers = append(stageHelpers, helperCode)
 				emitBody(indent, "%s", callLine)
+				if isCompositeHostFaultShape(st.AccShape) {
+					emitBody(indent, "memset(&%s_eflt, 0, sizeof(%s_eflt)); %s_eflt.top = %s_flt;", st.OutHostVar, st.OutHostVar, st.OutHostVar, st.OutHostVar)
+				}
 
 			case LayStmtReduce2D:
 				ensureBufAllocatedC(indent, st.OutBufID, st.AccShape, st.OuterView.Dim)
@@ -1297,6 +1518,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 							emitBody(indent+1, "%s = %s;", bs.OutID, bs.ThenID)
 						}
 						emitBody(indent+1, "%s_flt = %s_flt | %s_flt;", bs.OutID, bs.ThenID, st.CondHostVar)
+						if isCompositeHostFaultShape(bs.HostShape) {
+							emitBody(indent+1, "%s_eflt = %s_eflt; %s_eflt.top |= %s_flt;", bs.OutID, bs.ThenID, bs.OutID, st.CondHostVar)
+						}
 					}
 				}
 				emitBody(indent, "} else {")
@@ -1316,6 +1540,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 							emitBody(indent+1, "%s = %s;", bs.OutID, bs.ElseID)
 						}
 						emitBody(indent+1, "%s_flt = %s_flt | %s_flt;", bs.OutID, bs.ElseID, st.CondHostVar)
+						if isCompositeHostFaultShape(bs.HostShape) {
+							emitBody(indent+1, "%s_eflt = %s_eflt; %s_eflt.top |= %s_flt;", bs.OutID, bs.ElseID, bs.OutID, st.CondHostVar)
+						}
 					}
 				}
 				emitBody(indent, "}")
@@ -1412,6 +1639,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	for _, td := range reg.decls {
 		src.WriteString(td + "\n\n")
 	}
+	for _, fd := range reg.faultDecls {
+		src.WriteString(fd + "\n\n")
+	}
 	for _, cd := range fileConstDecls {
 		src.WriteString(cd + "\n")
 	}
@@ -1465,6 +1695,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 			}
 		}
 		fmt.Fprintf(&src, "    uint32_t %s_flt = 0u;\n", hv)
+		if isCompositeHostFaultShape(shC) {
+			fmt.Fprintf(&src, "    %s %s_eflt;\n    memset(&%s_eflt, 0, sizeof(%s_eflt));\n", reg.faultType(shC), hv, hv, hv)
+		}
 	}
 	for _, dp := range plan.DimParams {
 		if hv, ok := plan.DimHostVars[dp]; ok {

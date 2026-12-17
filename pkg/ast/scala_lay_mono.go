@@ -247,12 +247,16 @@ func (bc *layBodyChecker) verifyAdditiveSumType(t LayType, site Expr) error {
 // =============================================================================
 
 type lamInferVal struct {
-	ty       LayType
-	constInt *int
-	isQuot   bool
-	quotPars []string
-	quotBody *Body
-	quotEnv  *lamInferEnv
+	ty            LayType
+	constInt      *int
+	isQuot        bool
+	quotPars      []string
+	quotBody      *Body
+	quotEnv       *lamInferEnv
+	quotStack     map[string]bool
+	quotSpecLits  map[*Expr]*layFloatMeta
+	quotSpecConst map[*Expr]LayType
+	quotSpecCalls map[*Expr]lamCallSpecRecord
 }
 
 type lamInferEnv struct {
@@ -381,6 +385,66 @@ func (bc *layBodyChecker) inferLamConstAtSite(pkg *scalaLayPkg, cd ConstDecl, ex
 	return outTy.Deref(), nil
 }
 
+func unifyLamBranchTypes(a, b LayType) (LayType, error) {
+	a = a.Deref()
+	b = b.Deref()
+	if a.Kind == LayI32 && b.IsFloatScalar() {
+		return b, nil
+	}
+	if b.Kind == LayI32 && a.IsFloatScalar() {
+		return a, nil
+	}
+	if a.Kind == LayTuple && b.Kind == LayTuple && len(a.Elems) == len(b.Elems) {
+		els := make([]LayType, len(a.Elems))
+		for i := range a.Elems {
+			u, err := unifyLamBranchTypes(a.Elems[i], b.Elems[i])
+			if err != nil {
+				return LayType{}, err
+			}
+			els[i] = u
+		}
+		return LayType{Kind: LayTuple, Elems: els}, nil
+	}
+	if a.Kind == LayArr && b.Kind == LayArr && a.ArrLen == b.ArrLen {
+		el, err := unifyLamBranchTypes(*a.Elem, *b.Elem)
+		if err != nil {
+			return LayType{}, err
+		}
+		return LayType{Kind: LayArr, Elem: &el, ArrLen: a.ArrLen}, nil
+	}
+	return unifyLayTypes(a, b)
+}
+
+func (bc *layBodyChecker) cloneLamCallStack() map[string]bool {
+	out := make(map[string]bool, len(bc.lamCallStack))
+	for k, v := range bc.lamCallStack {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func (bc *layBodyChecker) evalQuotBodyAbstract(q lamInferVal, qe *lamInferEnv, site Expr) (lamInferVal, error) {
+	if q.quotStack != nil {
+		prev := bc.lamCallStack
+		next := make(map[string]bool, len(q.quotStack))
+		for k, v := range q.quotStack {
+			if v {
+				next[k] = true
+			}
+		}
+		bc.lamCallStack = next
+		defer func() { bc.lamCallStack = prev }()
+	}
+	prevLits, prevConsts, prevCalls := bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls
+	bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = q.quotSpecLits, q.quotSpecConst, q.quotSpecCalls
+	defer func() {
+		bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = prevLits, prevConsts, prevCalls
+	}()
+	return bc.evalLamBodyAbstract(q.quotBody, qe, site)
+}
+
 func (bc *layBodyChecker) inferLamMethodAtSite(
 	pkg *scalaLayPkg,
 	md MethodDecl,
@@ -390,12 +454,28 @@ func (bc *layBodyChecker) inferLamMethodAtSite(
 	expected *LayType,
 	site Expr,
 ) (LayType, error) {
+	argVals := make([]lamInferVal, len(argTypes))
+	for i, t := range argTypes {
+		argVals[i] = lamInferVal{ty: t}
+	}
+	return bc.inferLamMethodValsAtSite(pkg, md, hasSelf, selfTy, argVals, expected, site)
+}
+
+func (bc *layBodyChecker) inferLamMethodValsAtSite(
+	pkg *scalaLayPkg,
+	md MethodDecl,
+	hasSelf bool,
+	selfTy LayType,
+	argVals []lamInferVal,
+	expected *LayType,
+	site Expr,
+) (LayType, error) {
 	key := md.Key()
 	if bc.lamCallStack[key] {
 		return LayType{}, bc.errAtExpr(site, "recursive .lam call cycle involving %q", key)
 	}
-	if len(argTypes) != len(md.Params) {
-		return LayType{}, bc.errAtExpr(site, ".lam function %q expects %d arguments, got %d", md.Selector, len(md.Params), len(argTypes))
+	if len(argVals) != len(md.Params) {
+		return LayType{}, bc.errAtExpr(site, ".lam function %q expects %d arguments, got %d", md.Selector, len(md.Params), len(argVals))
 	}
 	bc.lamCallStack[key] = true
 	defer func() { bc.lamCallStack[key] = false }()
@@ -407,7 +487,7 @@ func (bc *layBodyChecker) inferLamMethodAtSite(
 		env.self = lamInferVal{ty: selfTy}
 	}
 	for i, pn := range md.Params {
-		env.vars[pn] = lamInferVal{ty: argTypes[i]}
+		env.vars[pn] = argVals[i]
 	}
 	bodyCopy := md.Body.Clone()
 	res, err := bc.evalLamBodyAbstract(&bodyCopy, env, site)
@@ -420,12 +500,16 @@ func (bc *layBodyChecker) inferLamMethodAtSite(
 			outTy = u
 		}
 	}
-	// §2.2 line 53: if any `FloatLit` leaves remain unconstrained on the return value, fall back to the call's ambient float precision if all float inputs agree!
+	// §2.2 line 53: if any `FloatLit` leaves remain unconstrained on the return value or internal .lam bindings, fall back to the call's ambient float precision if all float inputs agree!
 	var ambientInputs []LayType
 	if hasSelf {
 		ambientInputs = append(ambientInputs, selfTy)
 	}
-	ambientInputs = append(ambientInputs, argTypes...)
+	for _, av := range argVals {
+		if !av.isQuot {
+			ambientInputs = append(ambientInputs, av.ty)
+		}
+	}
 	if expected != nil {
 		ambientInputs = append(ambientInputs, *expected)
 	}
@@ -667,10 +751,14 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			bp = &empty
 		}
 		return lamInferVal{
-			isQuot:   true,
-			quotPars: ep.BlockPars,
-			quotBody: bp,
-			quotEnv:  env.clone(),
+			isQuot:        true,
+			quotPars:      ep.BlockPars,
+			quotBody:      bp,
+			quotEnv:       env.clone(),
+			quotStack:     bc.cloneLamCallStack(),
+			quotSpecLits:  bc.lamSpecLits,
+			quotSpecConst: bc.lamSpecConsts,
+			quotSpecCalls: bc.lamSpecCalls,
 		}, nil
 
 	case ExprSend:
@@ -695,23 +783,37 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			if !ok {
 				return lamInferVal{}, fmt.Errorf("unknown .lam function '%s.%s'", ep.TargetModule, ep.Selector)
 			}
-			argTypes := make([]LayType, len(ep.Args))
+			argVals := make([]lamInferVal, len(ep.Args))
 			for i := range ep.Args {
 				av, err := bc.evalLamExprAbstract(&ep.Args[i], env, site)
 				if err != nil {
 					return lamInferVal{}, err
 				}
-				argTypes[i] = av.ty
+				argVals[i] = av
+			}
+			callArgs, err := ReorderNamedArgs(md.Params, argVals, ep.ArgNames, md.Key())
+			if err != nil {
+				return lamInferVal{}, err
 			}
 			savedLits, savedConsts, savedCalls := bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls
 			bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = nil, nil, nil
-			retTy, err := bc.inferLamMethodAtSite(pkg, md, false, LayType{}, argTypes, nil, site)
+			retTy, err := bc.inferLamMethodValsAtSite(pkg, md, false, LayType{}, callArgs, nil, site)
 			bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = savedLits, savedConsts, savedCalls
 			if err != nil {
 				return lamInferVal{}, err
 			}
 			if bc.lamSpecCalls != nil {
-				bc.lamSpecCalls[ep] = lamCallSpecRecord{md: md, argTypes: argTypes, retTy: retTy}
+				anyQuot := false
+				argTypes := make([]LayType, len(callArgs))
+				for i, ca := range callArgs {
+					if ca.isQuot {
+						anyQuot = true
+					}
+					argTypes[i] = ca.ty
+				}
+				if !anyQuot {
+					bc.lamSpecCalls[ep] = lamCallSpecRecord{md: md, argTypes: argTypes, retTy: retTy}
+				}
 			}
 			return lamInferVal{ty: retTy}, nil
 		}
@@ -770,7 +872,7 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			if err != nil {
 				return lamInferVal{}, err
 			}
-			u, err := unifyLayTypes(tv.ty, fv.ty)
+			u, err := unifyLamBranchTypes(tv.ty, fv.ty)
 			if err != nil {
 				return lamInferVal{}, err
 			}
@@ -794,7 +896,7 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			for i, p := range recv.quotPars {
 				qe.vars[p] = args[i]
 			}
-			return bc.evalLamBodyAbstract(recv.quotBody, qe, site)
+			return bc.evalQuotBodyAbstract(recv, qe, site)
 		}
 
 		if op == OpCopy {
@@ -842,24 +944,30 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 				lookupSel = "unary_-"
 			}
 			if md, ok := bc.chk.lookupLamInstanceMethod(rt, lookupSel); ok {
-				argTypes := make([]LayType, len(args))
-				for i, av := range args {
-					argTypes[i] = av.ty
-				}
-				callArgs, err := ReorderNamedArgs(md.Params, argTypes, ep.ArgNames, md.Key())
+				callArgs, err := ReorderNamedArgs(md.Params, args, ep.ArgNames, md.Key())
 				if err != nil {
 					return lamInferVal{}, err
 				}
 				ownerPkg := bc.chk.findPkgByModName(md.Module)
 				savedLits, savedConsts, savedCalls := bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls
 				bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = nil, nil, nil
-				retTy, err := bc.inferLamMethodAtSite(ownerPkg, md, true, rt, callArgs, nil, site)
+				retTy, err := bc.inferLamMethodValsAtSite(ownerPkg, md, true, rt, callArgs, nil, site)
 				bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = savedLits, savedConsts, savedCalls
 				if err != nil {
 					return lamInferVal{}, err
 				}
 				if bc.lamSpecCalls != nil {
-					bc.lamSpecCalls[ep] = lamCallSpecRecord{md: md, hasSelf: true, selfTy: rt, argTypes: callArgs, retTy: retTy}
+					anyQuot := false
+					argTypes := make([]LayType, len(callArgs))
+					for i, ca := range callArgs {
+						if ca.isQuot {
+							anyQuot = true
+						}
+						argTypes[i] = ca.ty
+					}
+					if !anyQuot {
+						bc.lamSpecCalls[ep] = lamCallSpecRecord{md: md, hasSelf: true, selfTy: rt, argTypes: argTypes, retTy: retTy}
+					}
 				}
 				return lamInferVal{ty: retTy}, nil
 			}
@@ -912,7 +1020,7 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			if _, err := unifyLayTypes(rt, LayType{Kind: LayBool}); err != nil {
 				return lamInferVal{}, err
 			}
-			u, err := unifyLayTypes(args[0].ty, args[1].ty)
+			u, err := unifyLamBranchTypes(args[0].ty, args[1].ty)
 			return lamInferVal{ty: u}, err
 
 		case OpAdd, OpSub, OpMul, OpDiv, OpMod:
@@ -990,7 +1098,7 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			}
 			qe := args[0].quotEnv.clone()
 			qe.vars[args[0].quotPars[0]] = lamInferVal{ty: rt.Elem.Deref()}
-			ov, err := bc.evalLamBodyAbstract(args[0].quotBody, qe, site)
+			ov, err := bc.evalQuotBodyAbstract(args[0], qe, site)
 			if err != nil {
 				return lamInferVal{}, err
 			}
@@ -1006,7 +1114,7 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 				qe := args[1].quotEnv.clone()
 				qe.vars[args[1].quotPars[0]] = lamInferVal{ty: accTy}
 				qe.vars[args[1].quotPars[1]] = lamInferVal{ty: rt.Elem.Deref()}
-				ov, err := bc.evalLamBodyAbstract(args[1].quotBody, qe, site)
+				ov, err := bc.evalQuotBodyAbstract(args[1], qe, site)
 				if err != nil {
 					return lamInferVal{}, err
 				}
@@ -1033,7 +1141,7 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			rt = specializeUnconstrainedLamFloatLits(rt, uPrec)
 			qe := args[1].quotEnv.clone()
 			qe.vars[args[1].quotPars[0]] = lamInferVal{ty: rt}
-			ov, err := bc.evalLamBodyAbstract(args[1].quotBody, qe, site)
+			ov, err := bc.evalQuotBodyAbstract(args[1], qe, site)
 			if err != nil {
 				return lamInferVal{}, err
 			}

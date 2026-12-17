@@ -733,71 +733,74 @@ func (e Expr) EffectiveOp() PrimOp {
 	return OpNone
 }
 
-// DefaultSmalltalkLamPrimitives documents the 36 base `.lam` primitives of Value Smalltalk for CLI help and validation.
-var DefaultSmalltalkLamPrimitives = []PrimitiveInfo{
+// DefaultScalaLamPrimitives documents the 34 base `.lam` primitives of Laminate Scala-lite (`docs/language.md` §5.1).
+var DefaultScalaLamPrimitives = []PrimitiveInfo{
 	// Scalar Arithmetic (6)
-	{Name: "+", Category: "arith", Effect: "a + b -> Number", Desc: "Addition (i32 + i32 -> i32, else f32/f64; mixed f32+f64 requires cast)"},
-	{Name: "-", Category: "arith", Effect: "a - b -> Number", Desc: "Subtraction (i32 - i32 -> i32, else f32/f64; mixed f32-f64 requires cast)"},
-	{Name: "*", Category: "arith", Effect: "a * b -> Number", Desc: "Multiplication (i32 * i32 -> i32, else f32/f64; mixed f32*f64 requires cast)"},
-	{Name: "/", Category: "arith", Effect: "a / b -> Number", Desc: "Division (Euclidean i32 / i32, or f32/f64 division)"},
-	{Name: "%", Category: "arith", Effect: "a % b -> i32", Desc: "Euclidean integer remainder (i32 % i32)"},
-	{Name: "negated", Category: "arith", Effect: "x negated -> Number", Desc: "Unary arithmetic negation (-x)"},
+	{Name: "+", Category: "arith", Effect: "a + b -> Num", Desc: "Addition (I32 + I32 -> I32, else F32/F64; mixed F32+F64 requires .toF64/.toF32)"},
+	{Name: "-", Category: "arith", Effect: "a - b -> Num", Desc: "Subtraction (I32 - I32 -> I32, else F32/F64; mixed F32-F64 requires .toF64/.toF32)"},
+	{Name: "*", Category: "arith", Effect: "a * b -> Num", Desc: "Multiplication (I32 * I32 -> I32, else F32/F64; mixed F32*F64 requires .toF64/.toF32)"},
+	{Name: "/", Category: "arith", Effect: "a / b -> Num", Desc: "Division (Euclidean I32 / I32, or F32/F64 division)"},
+	{Name: "%", Category: "arith", Effect: "a % b -> I32", Desc: "Euclidean integer remainder (I32 % I32)"},
+	{Name: "unary_-", Category: "arith", Effect: "-x -> Num", Desc: "Unary arithmetic negation (-x)"},
 
 	// Transcendentals (4)
-	{Name: "sin", Category: "math", Effect: "x sin -> Float", Desc: "Sine in radians (SFU: 4.0 W_dyn in f32, 28.0 in f64)"},
-	{Name: "cos", Category: "math", Effect: "x cos -> Float", Desc: "Cosine in radians (SFU: 4.0 W_dyn in f32, 28.0 in f64)"},
-	{Name: "exp", Category: "math", Effect: "x exp -> Float", Desc: "Natural exponential e^x (SFU: 4.0 W_dyn in f32, 28.0 in f64)"},
-	{Name: "sqrt", Category: "math", Effect: "x sqrt -> Float", Desc: "Square root (SFU: 4.0/28.0 W_dyn, clamps tiny [-1e-6, 0] to 0)"},
+	{Name: "sin", Category: "math", Effect: "x.sin -> Float", Desc: "Sine in radians (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
+	{Name: "cos", Category: "math", Effect: "x.cos -> Float", Desc: "Cosine in radians (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
+	{Name: "exp", Category: "math", Effect: "x.exp -> Float", Desc: "Natural exponential e^x (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
+	{Name: "sqrt", Category: "math", Effect: "x.sqrt -> Float", Desc: "Square root (SFU: 4.0/28.0 W_dyn, clamps tiny [-1e-6, 0] to 0)"},
 
 	// Precision Casts (2)
-	{Name: "f32", Category: "prec", Effect: "x f32 -> Val", Desc: "Shape-/tuple-recursive precision cast to f32 (0 ops on C99)"},
-	{Name: "f64", Category: "prec", Effect: "x f64 -> Val", Desc: "Shape-/tuple-recursive precision cast to f64 (double on C99, df64 on Metal)"},
+	{Name: "toF32", Category: "prec", Effect: "x.toF32 -> Val", Desc: "Scalar & recursive composite precision cast to F32 (0 ops on C99)"},
+	{Name: "toF64", Category: "prec", Effect: "x.toF64 -> Val", Desc: "Scalar & recursive composite precision cast to F64 (double on C99, df64 on Metal)"},
 
 	// Comparisons & Logic (9)
-	{Name: "=", Category: "cmp", Effect: "a = b -> bool", Desc: "Scalar equality (numbers or booleans)"},
-	{Name: "~=", Category: "cmp", Effect: "a ~= b -> bool", Desc: "Scalar inequality (numbers or booleans)"},
-	{Name: "<", Category: "cmp", Effect: "a < b -> bool", Desc: "Scalar less-than"},
-	{Name: ">", Category: "cmp", Effect: "a > b -> bool", Desc: "Scalar greater-than"},
-	{Name: "<=", Category: "cmp", Effect: "a <= b -> bool", Desc: "Scalar less-than-or-equal"},
-	{Name: ">=", Category: "cmp", Effect: "a >= b -> bool", Desc: "Scalar greater-than-or-equal"},
-	{Name: "not", Category: "logic", Effect: "b not -> bool", Desc: "Boolean negation"},
-	{Name: "&", Category: "logic", Effect: "a & b -> bool", Desc: "Eager boolean AND"},
-	{Name: "|", Category: "logic", Effect: "a | b -> bool", Desc: "Eager boolean OR"},
+	{Name: "==", Category: "cmp", Effect: "a == b -> Bool", Desc: "Structural leafwise equality (scalars, tuples, or value case classes)"},
+	{Name: "!=", Category: "cmp", Effect: "a != b -> Bool", Desc: "Structural leafwise inequality (scalars, tuples, or value case classes)"},
+	{Name: "<", Category: "cmp", Effect: "a < b -> Bool", Desc: "Scalar less-than"},
+	{Name: ">", Category: "cmp", Effect: "a > b -> Bool", Desc: "Scalar greater-than"},
+	{Name: "<=", Category: "cmp", Effect: "a <= b -> Bool", Desc: "Scalar less-than-or-equal"},
+	{Name: ">=", Category: "cmp", Effect: "a >= b -> Bool", Desc: "Scalar greater-than-or-equal"},
+	{Name: "!", Category: "logic", Effect: "!b -> Bool", Desc: "Boolean negation"},
+	{Name: "&&", Category: "logic", Effect: "a && b -> Bool", Desc: "Fault-masking boolean AND (select(a, b, false) per-thread)"},
+	{Name: "||", Category: "logic", Effect: "a || b -> Bool", Desc: "Fault-masking boolean OR (select(a, true, b) per-thread)"},
 
 	// Conditionals (2)
-	{Name: "select:else:", Category: "mux", Effect: "b select: t else: f -> Val", Desc: "Eager branchless MUX on scalars, tuples, or value shapes"},
-	{Name: "ifTrue:ifFalse:", Category: "ctrl", Effect: "b ifTrue: [T] ifFalse: [F] -> Val", Desc: "Structured conditional evaluating only the chosen arm"},
+	{Name: "select", Category: "mux", Effect: "select(c, t, f) -> Val", Desc: "Eager branchless MUX discarding unselected fault taints"},
+	{Name: "if", Category: "ctrl", Effect: "if (c) t else f -> Val", Desc: "Structured lazy conditional evaluating only the chosen arm"},
 
-	// Block Unquoting (3)
-	{Name: "value", Category: "comb", Effect: "q value -> Val", Desc: "Inline 0-parameter compile-time block"},
-	{Name: "value:", Category: "comb", Effect: "q value: x -> Val", Desc: "Inline 1-parameter compile-time block"},
-	{Name: "value:value:", Category: "comb", Effect: "q value: x value: y -> Val", Desc: "Inline 2-parameter compile-time block"},
+	// Arr Construction & Views (6)
+	{Name: "Arr", Category: "view", Effect: "Arr(e0, e1, ...) -> Arr[T, K]", Desc: "Compile-time fixed-size register array literal (K >= 1)"},
+	{Name: "until", Category: "view", Effect: "0 until K -> Arr[I32, K]", Desc: "0-based register index range [0 .. K-1] (K integer literal)"},
+	{Name: "apply", Category: "view", Effect: "arr(idx) -> T", Desc: "0-based bounds-tainted indexed element read (1.5 W_dyn)"},
+	{Name: "size", Category: "view", Effect: "arr.size -> I32", Desc: "Array length as I32"},
+	{Name: "rotate", Category: "view", Effect: "arr.rotate(k) -> Arr[T, K]", Desc: "Zero-copy cyclic 1D shift out(i) = arr((i + k) mod K)"},
+	{Name: "slice", Category: "view", Effect: "arr.slice(from, dropLast) -> Arr[T, M]", Desc: "Zero-copy subview arr[from : K - dropLast]"},
 
-	// Views & Indexing (6)
-	{Name: "iota", Category: "view", Effect: "n iota -> i32[n]", Desc: "0-based index array [0 .. n-1] (n positive integer literal)"},
-	{Name: "length", Category: "view", Effect: "arr length -> i32", Desc: "Array length as i32"},
-	{Name: "at:", Category: "view", Effect: "arr at: idx -> Elem", Desc: "0-based indexed element read arr[idx] (1.5 W_dyn)"},
-	{Name: "rotate:", Category: "view", Effect: "arr rotate: k -> T[N]", Desc: "Zero-copy cyclic 1D shift out[i] = arr[(i + k) mod N]"},
-	{Name: "sliceFrom:dropLast:", Category: "view", Effect: "arr sliceFrom: s dropLast: d -> T[M]", Desc: "Zero-copy subview arr[s : N - d] (s, d integer literals)"},
-	{Name: "shift3d:by:", Category: "view", Effect: "arr shift3d: dims by: delta -> T[N]", Desc: "Zero-copy cyclic 3D lattice shift over {nx. ny. nz}"},
-
-	// Second-Order Array Combinators (4)
-	{Name: "collect:", Category: "soac", Effect: "arr collect: [:x | ...] -> B[N]", Desc: "Parallel map across array elements"},
-	{Name: "with:collect:", Category: "soac", Effect: "a with: b collect: [:x :y | ...] -> C[N]", Desc: "Parallel zip across two equal-length arrays"},
-	{Name: "inject:into:", Category: "soac", Effect: "arr inject: init into: [:acc :x | ...] -> Acc", Desc: "Fold preserving init's static shape"},
-	{Name: "scan:into:", Category: "soac", Effect: "arr scan: init into: [:acc :x | ...] -> Acc[N]", Desc: "Running prefix fold returning accumulator after each step"},
+	// Arr Combinators & Implicit Equation AD (5)
+	{Name: "map", Category: "soac", Effect: "arr.map { x => ... } -> Arr[B, K]", Desc: "Per-thread pull-array map across elements"},
+	{Name: "zip", Category: "soac", Effect: "a.zip(b) -> Arr[(A, B), K]", Desc: "Per-thread zero-copy pull-array zip"},
+	{Name: "foldLeft", Category: "soac", Effect: "arr.foldLeft(init) { (acc, x) => ... } -> Acc", Desc: "Bounded register fold (parallel sum/selection AD or scan replay)"},
+	{Name: "scan", Category: "soac", Effect: "arr.scan(init) { (acc, x) => ... } -> Arr[Acc, K]", Desc: "K-element post-step prefix scan [s_1, ..., s_K]"},
+	{Name: "solves", Category: "solver", Effect: "x.solves(resTol) { s => ... } -> X", Desc: "O(1)-register Implicit-Function-Theorem AD over 1 <= K <= 4 float unknowns"},
 }
 
-// DefaultSmalltalkLayPrimitives documents the `.lay` runtime-buffer stage primitives of Value Smalltalk for CLI help.
-var DefaultSmalltalkLayPrimitives = []PrimitiveInfo{
-	{Name: "length", Category: "stage", Effect: "buf length -> i32", Desc: "Runtime buffer element count as host i32"},
-	{Name: "iota", Category: "view", Effect: "n iota -> i32[N]", Desc: "Zero-DRAM lazy runtime index range [0 .. n-1]"},
-	{Name: "shift3d:by:halo:", Category: "view", Effect: "buf shift3d: dims by: delta halo: #periodic|#zero -> A[N]", Desc: "Zero-copy 3D stencil view (adjoint: delta negated)"},
-	{Name: "collect:", Category: "stage", Effect: "buf collect: [:a | ...] -> B[N]", Desc: "1 fused N-thread GPU/SIMD dispatch (accepts buffer, iota, shift3d:, or {...} zip-tuple)"},
-	{Name: "with:collect:", Category: "stage", Effect: "bufA with: bufB collect: [:a :b | ...] -> C[N]", Desc: "1 fused N-thread zip dispatch"},
-	{Name: "inject:into:", Category: "stage", Effect: "buf inject: init into: [:acc :a | ...] -> Acc", Desc: "Verified associative 2-pass SIMD/threadgroup GPU tree reduction"},
-	{Name: "reduce2dWith:init:into:", Category: "stage", Effect: "modes reduce2dWith: panels init: z into: [:m :p | ...] -> Acc[M]", Desc: "Additive 2D tiled/split-K GPU tree reduction across M*P threads (0 M*P DRAM spill)"},
-	{Name: "ifTrue:ifFalse:", Category: "ctrl", Effect: "cond ifTrue: [...] ifFalse: [...] -> R", Desc: "Host-dispatched structured stage conditional (only dispatches chosen arm)"},
+// DefaultScalaLayPrimitives documents the `.lay` runtime-buffer stage primitives of Laminate (`docs/language.md` §5.2).
+var DefaultScalaLayPrimitives = []PrimitiveInfo{
+	{Name: "size", Category: "dim", Effect: "buf.size / view.size -> I32", Desc: "Host/register I32 length witnessing dimension N (0 DRAM)"},
+	{Name: "rows", Category: "dim", Effect: "mat.rows -> I32", Desc: "Row count of Buf2D[T, M, N] witnessing M (0 DRAM)"},
+	{Name: "cols", Category: "dim", Effect: "mat.cols -> I32", Desc: "Column count of Buf2D[T, M, N] witnessing N (0 DRAM)"},
+	{Name: "view", Category: "view", Effect: "buf.view -> View[T, N]", Desc: "Zero-DRAM lazy pull view over Buf[T, N]"},
+	{Name: "until", Category: "view", Effect: "0 until N -> View[I32, N]", Desc: "Zero-DRAM lazy index range over witnessed dimension N"},
+	{Name: "zip", Category: "view", Effect: "a.zip(b) -> View[(A, B), N]", Desc: "Zero-DRAM lazy zip over matching 1D Buf/View"},
+	{Name: "shift3d", Category: "view", Effect: "u.shift3d(dims, delta, Halo.*) -> View[T, N]", Desc: "Zero-copy 3D stencil view with Halo.Periodic or Halo.Zero"},
+	{Name: "map", Category: "stage", Effect: "v.map {...}: View | buf.map {...}: Buf", Desc: "Zero-DRAM View transform, or 1 fused N-thread GPU dispatch on Buf"},
+	{Name: "toBuf", Category: "stage", Effect: "v.toBuf -> Buf[T, N]", Desc: "1 fused N-thread GPU dispatch materializing View[T, N]"},
+	{Name: "unzipToBuf", Category: "stage", Effect: "v.unzipToBuf -> (Buf[T1, N], ...)", Desc: "1 fused N-thread SoA GPU dispatch splitting View[(T1..Tk), N]"},
+	{Name: "tabulate2d", Category: "stage", Effect: "rows.tabulate2d(cols) { (r, c) => ... } -> Buf2D[Out, M, N]", Desc: "1 fused M*N 2D GPU dispatch materializing Buf2D"},
+	{Name: "fold", Category: "stage", Effect: "xs.fold(zero) { (a, b) => ... } -> Acc", Desc: "Deterministic 2-pass GPU tree reduction over recognized associative forms"},
+	{Name: "sum", Category: "stage", Effect: "xs.sum -> Acc", Desc: "Deterministic 2-pass additive GPU tree reduction (sugar for fold(0)(+))"},
+	{Name: "reduce2d", Category: "stage", Effect: "rows.reduce2d(cols, zero) { (r, c) => ... } -> Buf[Acc, M]", Desc: "2D tiled/split-K GPU additive contraction across M*P threads (0 M*P spill)"},
+	{Name: "if", Category: "ctrl", Effect: "if (cond) branchA else branchB -> R", Desc: "Host-dispatched stage conditional over non-View result"},
 }
 
 // PrimOpCostUnits returns `(computeUnits, plumbingUnits, true)` for a built-in PrimOp (20 units = 1.00).

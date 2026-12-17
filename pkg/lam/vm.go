@@ -549,13 +549,11 @@ func ValuesApproxEqual(got, want Value, absTol, relTol float64) bool {
 // DefaultMaxSteps is the default execution step / loop-iteration budget shared by the VM and compiled backends.
 const DefaultMaxSteps = 25_000_000
 
-// LamPrimitives aliases DefaultSmalltalkLamPrimitives for CLI documentation and validation.
-var LamPrimitives = ast.DefaultSmalltalkLamPrimitives
+// LamPrimitives aliases DefaultScalaLamPrimitives for CLI documentation and validation.
+var LamPrimitives = ast.DefaultScalaLamPrimitives
 
-// InitLamPrimitives activates LamPrimitives in pkg/ast so ParseCorpus and DAG validation use Laminate's vocabulary.
-func InitLamPrimitives() {
-	ast.SetActivePrimitives(LamPrimitives)
-}
+// InitLamPrimitives is retained as a no-op hook; Scala `.lam`/`.lay` primitives are initialized statically in `pkg/ast`.
+func InitLamPrimitives() {}
 
 type vmEnv struct {
 	vars    map[string]Value
@@ -879,7 +877,7 @@ func (vm *VM) EvalKernel(kd ast.KernelDecl, args []Value) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		val, stats, err := EvalLayKernelWithStats(plan, args)
+		val, stats, err := evalLayKernelWithStatsAndDimsOnVM(vm, plan, nil, args)
 		vm.OpHalfUnits += int64(math.Round(stats.RawOps * 2.0))
 		return val, err
 	}
@@ -1133,7 +1131,7 @@ func (vm *VM) evalExpr(e ast.Expr, env *vmEnv) (Value, error) {
 		return IntVal(int32(e.IntVal)), nil
 	case ast.ExprFloat:
 		fv := FloatLitVal(e.FloatVal)
-		if corpusDialect(vm.Corpus) == ast.DialectScala && e.FloatVal != 0 {
+		if corpusDialect(vm.Corpus) == ast.DialectScala && e.FloatVal != 0 && !e.FloatFolded {
 			absV := math.Abs(e.FloatVal)
 			if absV < 1e-28 || absV > 1e35 {
 				fv.HasOutOfDF64Lit = true

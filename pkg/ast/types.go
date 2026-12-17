@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// PrimitiveInfo documents a base Value Smalltalk primitive for CLI inspection and validation.
+// PrimitiveInfo documents a base Laminate `.lam` or `.lay` primitive for CLI inspection and validation.
 type PrimitiveInfo struct {
 	Name     string
 	Category string
@@ -16,23 +16,32 @@ type PrimitiveInfo struct {
 	Desc     string
 }
 
-var (
-	BasePrimitives []PrimitiveInfo
-	primitiveSet   = map[string]bool{}
-)
-
-// SetActivePrimitives configures the primitive message vocabulary recognized by the validator.
-func SetActivePrimitives(prims []PrimitiveInfo) {
-	BasePrimitives = prims
-	m := make(map[string]bool, len(prims))
-	for _, p := range prims {
+var primitiveSet = func() map[string]bool {
+	m := make(map[string]bool, len(DefaultScalaLamPrimitives))
+	for _, p := range DefaultScalaLamPrimitives {
 		m[p.Name] = true
 	}
-	primitiveSet = m
-}
+	return m
+}()
 
 func IsPrimitive(selector string) bool {
 	return primitiveSet[selector]
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIILower(b byte) bool {
+	return b >= 'a' && b <= 'z'
+}
+
+func isASCIIUpper(b byte) bool {
+	return b >= 'A' && b <= 'Z'
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
 }
 
 // BuiltinCapitalizedNames are the 9 built-in receiver/type names in the global capitalized table (§1.2).
@@ -275,23 +284,18 @@ func SelectorWordsAndArity(selector string) ([]string, int) {
 	return parts, len(parts)
 }
 
-// KernelSymbolName computes the injective C99 & Metal function symbol `lam_<mangledWords>_<arity>` (§1.2):
-// literal `_` inside selector words is escaped as `__`, words are joined with `_`, and `_<arity>` is appended.
-func KernelSymbolName(selector string) string {
-	words, arity := SelectorWordsAndArity(selector)
-	mangled := make([]string, len(words))
-	for i, w := range words {
-		mangled[i] = strings.ReplaceAll(w, "_", "__")
-	}
-	return fmt.Sprintf("lam_%s_%d", strings.Join(mangled, "_"), arity)
-}
-
 // ScalaKernelSymbolName computes the injective v2 C99 & Metal function symbol `lam_<mangled_pkg>__<fn>` (§8.1),
 // mapping `@grad` kernel projections `<fn>.fwd` / `<fn>.bwd` / `<fn>.vjp` to `lam_<mangled_pkg>__<fn>__fwd` etc.
 func ScalaKernelSymbolName(pkgName, fnName string) string {
 	mPkg := ManglePackageName(pkgName)
 	if mPkg == "" {
 		mPkg = "main"
+	}
+	if alias, isBin := BinaryOpAlias(fnName); isBin {
+		fnName = strings.TrimSuffix(alias, ":")
+	} else if strings.Contains(fnName, ":") {
+		words, arity := SelectorWordsAndArity(fnName)
+		fnName = fmt.Sprintf("%s_%d", strings.Join(words, "_"), arity)
 	}
 	return fmt.Sprintf("lam_%s__%s", mPkg, strings.ReplaceAll(fnName, ".", "__"))
 }
@@ -690,6 +694,7 @@ type Expr struct {
 	IntVal      int64
 	FloatVal    float64
 	FloatSuffix byte // 0, 'f' (F32), or 'd' (F64) on Scala `.lay` float literals
+	FloatFolded bool // compiler-folded constant of known precision: exempt from the source literal range guard
 	BoolVal     bool
 	Sym         string // ExprSymbol or ExprIdent name
 	IsConst     bool   // true when ExprIdent resolves to a top-level ConstDecl
@@ -1125,10 +1130,29 @@ func FormatExpr(e Expr) string {
 			return recvStr + " " + e.Selector + " " + argStr
 		}
 		if len(e.Args) == 0 {
+			if e.SendKind == SendModuleMethod {
+				return e.TargetModule + "." + e.Selector + "()"
+			}
 			if recvTier > 2 {
 				recvStr = "(" + recvStr + ")"
 			}
 			return recvStr + " " + e.Selector
+		}
+		if len(e.Keywords) == 0 {
+			argParts := make([]string, len(e.Args))
+			for i, a := range e.Args {
+				argParts[i] = FormatExpr(a)
+			}
+			if e.SendKind == SendShapeCtor && e.TargetShape != "" {
+				return e.TargetShape + "(" + strings.Join(argParts, ", ") + ")"
+			}
+			if e.SendKind == SendModuleMethod && e.TargetModule != "" {
+				return e.TargetModule + "." + e.Selector + "(" + strings.Join(argParts, ", ") + ")"
+			}
+			if recvTier > 2 {
+				recvStr = "(" + recvStr + ")"
+			}
+			return recvStr + "." + e.Selector + "(" + strings.Join(argParts, ", ") + ")"
 		}
 		// Keyword send (tier 7)
 		if recvTier >= 7 {

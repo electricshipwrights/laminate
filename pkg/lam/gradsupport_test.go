@@ -2,74 +2,76 @@ package lam
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
 
-// TestGradSupportTableMatchesBehavior keeps the documented `lam grad` support table honest:
-// every base Value Smalltalk `.lam` primitive must have an entry, and `DifferentiateBody`
+// TestGradSupportTableMatchesBehavior keeps the documented `lam primitives` GRAD table honest:
+// every base Scala-lite `.lam` primitive must have an entry, and `DifferentiateBody`
 // must accept a probe program exercising that primitive.
 func TestGradSupportTableMatchesBehavior(t *testing.T) {
 	InitLamPrimitives()
 
-	// Map each of the 34 `.lam` primitives to `(bodySource, paramTypes)` where parameters are `x0`, `x1`, ...
-	probes := map[string][2]string{
-		"+":                   {"x0 + x1", "f32; f32"},
-		"-":                   {"x0 - x1", "f32; f32"},
-		"*":                   {"x0 * x1", "f32; f32"},
-		"/":                   {"x0 / x1", "f32; f32"},
-		"%":                   {"x0 % 3", "i32"},
-		"negated":             {"x0 negated", "f32"},
-		"sin":                 {"x0 sin", "f32"},
-		"cos":                 {"x0 cos", "f32"},
-		"exp":                 {"x0 exp", "f32"},
-		"sqrt":                {"x0 sqrt", "f32"},
-		"f32":                 {"(x0 * x0) f32", "f64"},
-		"f64":                 {"(x0 f64) * (x0 f64)", "f32"},
-		"=":                   {"x0 = 0.0", "f32"},
-		"~=":                  {"x0 ~= 0.0", "f32"},
-		"<":                   {"x0 < 0.0", "f32"},
-		">":                   {"x0 > 0.0", "f32"},
-		"<=":                  {"x0 <= 0.0", "f32"},
-		">=":                  {"x0 >= 0.0", "f32"},
-		"not":                 {"(x0 > 0.0) not", "f32"},
-		"&":                   {"(x0 > 0.0) & (x0 < 1.0)", "f32"},
-		"|":                   {"(x0 < 0.0) | (x0 > 1.0)", "f32"},
-		"select:else:":        {"(x0 > 0.0) select: x0 * x0 else: x0 * -1.0", "f32"},
-		"ifTrue:ifFalse:":     {"(x0 > 0.0) ifTrue: [ x0 * x0 ] ifFalse: [ x0 * -1.0 ]", "f32"},
-		"value":               {"| q | q := [ x0 * x0 ]. q value", "f32"},
-		"value:":              {"| q | q := [ :a | a * a ]. q value: x0", "f32"},
-		"value:value:":        {"| q | q := [ :a :b | a * b ]. q value: x0 value: x1", "f32; f32"},
-		"iota":                {"(x0 with: 4 iota collect: [ :v :i | (i = 2) select: v else: 0.0 ]) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
-		"length":              {"(x0 inject: 0.0 into: [ :s :e | s + e ]) / (x0 length)", "f32[4]"},
-		"at:":                 {"x0 at: 2", "f32[4]"},
-		"rotate:":             {"((x0 rotate: 1) collect: [ :e | e * e ]) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
-		"sliceFrom:dropLast:": {"(x0 sliceFrom: 1 dropLast: 0) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
-		"shift3d:by:":         {"((x0 shift3d: { 2. 2. 1 } by: { 1. 0. 0 }) collect: [ :e | e * e ]) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
-		"collect:":            {"(x0 collect: [ :e | e * e ]) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
-		"with:collect:":       {"(x0 with: x0 collect: [ :a :b | a * b ]) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
-		"inject:into:":        {"x0 inject: 1.0 into: [ :acc :e | acc * e ]", "f32[4]"},
-		"scan:into:":          {"(x0 scan: 0.0 into: [ :acc :e | acc + e ]) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
+	f32 := ScalarShape(KindFloat)
+	f64 := ScalarShape(KindFloat64)
+	i32 := ScalarShape(KindInt)
+	arr4 := ArrayShape(4, f32)
+	pairF32 := PairShape(f32, f32)
+	arr3x2 := ArrayShape(3, ArrayShape(2, f32))
+
+	type probeSpec struct {
+		src    string
+		shapes []Shape
 	}
 
-	tryGrad := func(bodySrc, shapesSpec string) error {
-		var inShapes []Shape
-		var paramNames []string
-		for idx, p := range strings.Split(shapesSpec, ";") {
-			sh, err := ParseShapeSpec(p)
-			if err != nil {
-				t.Fatalf("shape %q: %v", p, err)
-			}
-			inShapes = append(inShapes, sh)
-			paramNames = append(paramNames, fmt.Sprintf("x%d", idx))
+	probes := map[string]probeSpec{
+		"+":        {"x0 + x1", []Shape{f32, f32}},
+		"-":        {"x0 - x1", []Shape{f32, f32}},
+		"*":        {"x0 * x1", []Shape{f32, f32}},
+		"/":        {"x0 / x1", []Shape{f32, f32}},
+		"%":        {"x0 % 3", []Shape{i32}},
+		"unary_-":  {"-x0", []Shape{f32}},
+		"sin":      {"x0.sin", []Shape{f32}},
+		"cos":      {"x0.cos", []Shape{f32}},
+		"exp":      {"x0.exp", []Shape{f32}},
+		"sqrt":     {"x0.sqrt", []Shape{f32}},
+		"toF32":    {"(x0 * x0).toF32", []Shape{f64}},
+		"toF64":    {"x0.toF64 * x0.toF64", []Shape{f32}},
+		"==":       {"x0 == 0.0", []Shape{f32}},
+		"!=":       {"x0 != 0.0", []Shape{f32}},
+		"<":        {"x0 < 0.0", []Shape{f32}},
+		">":        {"x0 > 0.0", []Shape{f32}},
+		"<=":       {"x0 <= 0.0", []Shape{f32}},
+		">=":       {"x0 >= 0.0", []Shape{f32}},
+		"!":        {"!(x0 > 0.0)", []Shape{f32}},
+		"&&":       {"(x0 > 0.0) && (x0 < 1.0)", []Shape{f32}},
+		"||":       {"(x0 < 0.0) || (x0 > 1.0)", []Shape{f32}},
+		"select":   {"select(x0 > 0.0, x0 * x0, x0 * -1.0)", []Shape{f32}},
+		"if":       {"if (x0 > 0.0) x0 * x0 else x0 * -1.0", []Shape{f32}},
+		"Arr":      {"Arr(x0, x0 * 2.0)(1)", []Shape{f32}},
+		"until":    {"x0.zip(0 until 4).map { (v, i) => select(i == 2, v, 0.0) }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
+		"size":     {"x0.foldLeft(0.0) { (s, e) => s + e } / x0.size", []Shape{arr4}},
+		"apply":    {"x0(2)", []Shape{arr4}},
+		"rotate":   {"x0.rotate(1).map { e => e * e }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
+		"slice":    {"x0.slice(1, 0).foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
+		"map":      {"x0.map { e => e * e }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
+		"zip":      {"x0.zip(x0).map { (a, b) => a * b }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
+		"foldLeft": {"x0.foldLeft(1.0) { (acc, e) => acc * e }", []Shape{arr4}},
+		"scan":     {"x0.scan(0.0) { (acc, e) => acc + e }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
+		"solves":   {"x0.solves(1e-6) { s => s - x0 }", []Shape{f32}},
+	}
+
+	tryGrad := func(bodySrc string, inShapes []Shape) error {
+		paramNames := make([]string, len(inShapes))
+		for idx := range inShapes {
+			paramNames[idx] = fmt.Sprintf("x%d", idx)
 		}
-		body, err := ast.ParseBody(bodySrc)
+		body, err := ast.ParseScalaBody(bodySrc, paramNames...)
 		if err != nil {
 			t.Fatalf("parse %q: %v", bodySrc, err)
 		}
-		_, err = DifferentiateBody(&ast.Corpus{Module: "Main"}, body, paramNames, GradOptions{InShapes: inShapes})
+		_, err = DifferentiateBody(&ast.Corpus{Module: "probe", Dialect: ast.DialectScala}, body, paramNames, GradOptions{InShapes: inShapes})
 		return err
 	}
 
@@ -84,26 +86,26 @@ func TestGradSupportTableMatchesBehavior(t *testing.T) {
 			t.Errorf("primitive %q has no grad probe program", p.Name)
 			continue
 		}
-		if err := tryGrad(probe[0], probe[1]); err != nil {
-			t.Errorf("%q is documented as %s but `%s` was rejected: %v", p.Name, info.Status, probe[0], err)
+		if err := tryGrad(probe.src, probe.shapes); err != nil {
+			t.Errorf("%q is documented as %s but `%s` was rejected: %v", p.Name, info.Status, probe.src, err)
 		}
 	}
 	if len(GradSupport) != len(LamPrimitives) {
 		t.Errorf("GradSupport has %d entries for %d primitives", len(GradSupport), len(LamPrimitives))
 	}
 
-	// Additional complex control-flow, nested-array, and fold forms that `lam grad` must always accept:
-	for _, pc := range []struct{ src, shapes string }{
-		{"| a b | { a. b } := x0. (b > 0.0) ifTrue: [ a * b ] ifFalse: [ a + b ]", "{ f32. f32 }"},
-		{"(x0 collect: [ :v | (v > 0.0) ifTrue: [ v * v ] ifFalse: [ v sin ] ]) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
-		{"(((x0 at: 0) > 0.0) ifTrue: [ x0 collect: [ :v | v * v ] ] ifFalse: [ x0 collect: [ :v | v * 2.0 ] ]) inject: 0.0 into: [ :s :e | s + e ]", "f32[4]"},
-		{"x0 inject: -1e30 into: [ :acc :e | (acc > e) select: acc else: e ]", "f32[4]"},
-		{"x0 inject: 0.0 into: [ :acc :e | acc * 0.9 + e ]", "f32[4]"},
-		{"12 iota inject: x0 into: [ :s :i | s sin ]", "f32"},
-		{"(x0 at: 1) at: 0", "f32[3][2]"},
+	// Additional complex control-flow, nested-array, and fold forms that reverse-mode AD must always accept:
+	for _, pc := range []probeSpec{
+		{"val (a, b) = x0; if (b > 0.0) a * b else a + b", []Shape{pairF32}},
+		{"x0.map { v => if (v > 0.0) v * v else v.sin }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
+		{"(if (x0(0) > 0.0) x0.map { v => v * v } else x0.map { v => v * 2.0 }).foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
+		{"x0.foldLeft(-1e30) { (acc, e) => select(acc > e, acc, e) }", []Shape{arr4}},
+		{"x0.foldLeft(0.0) { (acc, e) => acc * 0.9 + e }", []Shape{arr4}},
+		{"(0 until 12).foldLeft(x0) { (s, _) => s.sin }", []Shape{f32}},
+		{"x0(1)(0)", []Shape{arr3x2}},
 	} {
 		if err := tryGrad(pc.src, pc.shapes); err != nil {
-			t.Errorf("`%s` should be accepted by lam grad: %v", pc.src, err)
+			t.Errorf("`%s` should be accepted by AD: %v", pc.src, err)
 		}
 	}
 }

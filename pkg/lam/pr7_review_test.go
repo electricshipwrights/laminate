@@ -11,71 +11,45 @@ import (
 func TestPR7ReviewRegressions(t *testing.T) {
 	InitLamPrimitives()
 
-	backend := "vm"
-	if HasCCompiler() {
-		backend = "c-emu"
-	}
-	if HasCCompiler() && HasMetalDevice() {
-		backend = "all"
-	}
+	backend := activeGradBackend()
 
-	// 1. Duplicate host scalar returned in multiple output slots + keyword struct fields + parameter name collision + view .length:
+	// 1. Duplicate host scalar returned in multiple output slots + keyword struct fields + parameter name collision + view .size:
 	src1 := `
-module PR7Misc
+package pr7misc
 
-shape Kw {
-    f32 half.
-    f32 short.
-    f32 device.
-    f32 thread
+case class Kw(half: F32, short: F32, device: F32, thread: F32)
+
+case class Mesh[N](cells: Buf[F32, N], w: F32)
+
+kernel def dupScalar[N](xs: Buf[F32, N]): (Buf[F32, N], F32, F32) = {
+  val s = xs.view.fold(0.0f) { (a, b) => a + b }
+  (xs.view.map { x => x / s }.toBuf, s, s)
 }
 
-shape Mesh [N] {
-    f32[N] cells.
-    f32 w
-}
+kernel def kwFields[N](ks: Buf[Kw, N]): F32 =
+  ks.view.fold(0.0f) { (acc, k) => acc + k.half + k.short + k.device + k.thread }
 
-kernel dupScalar: f32[N] xs -> { f32[N]. f32. f32 } [
-    | s |
-    s := xs inject: 0.0 into: [ :a :b | a + b ].
-    { xs collect: [ :x | x / s ]. s. s }
-]
+kernel def paramCollide[N](mesh: Mesh[N], mesh_w: F32): F32 =
+  mesh.cells.view.fold(0.0f) { (a, b) => a + b } * mesh.w + mesh_w
 
-kernel kwFields: Kw[N] ks -> f32 [
-    ks inject: 0.0 into: [ :acc :k | acc + k half + k short + k device + k thread ]
-]
-
-kernel paramCollide: Mesh[N] mesh mesh_w: f32 mesh_w -> f32 [
-    ((mesh cells) inject: 0.0 into: [ :a :b | a + b ]) * (mesh w) + mesh_w
-]
-
-kernel lazyViewLen: i32[N] xs -> i32 [
-    (xs shift3d: { 99. 99. 99 } by: { 1. 0. 0 } halo: #periodic) length
-]
+kernel def lazyViewLen[N](xs: Buf[I32, N]): I32 =
+  xs.view.shift3d((99, 99, 99), (1, 0, 0), Halo.Periodic).size
 `
-	c1, err := ast.ParseCorpusLay(src1)
+	c1, err := ast.ParseScalaLay(src1)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay(PR7Misc): %v", err)
+		t.Fatalf("ParseScalaLay(pr7misc): %v", err)
 	}
 	var probs1 []LamProblem
 	if err := json.Unmarshal([]byte(`[
-		{"id":"dupScalar:","tests":[{"in":[[1.0,3.0]],"out":{"tuple":[[0.25,0.75],4.0,4.0]}}]},
-		{"id":"kwFields:","tests":[{"in":[[{"half":1.0,"short":2.0,"device":3.0,"thread":4.0}]],"out":10.0}]},
-		{"id":"paramCollide:mesh_w:","tests":[{"in":[{"cells":[1.0,2.0],"w":3.0},5.0],"out":14.0}]},
-		{"id":"lazyViewLen:","tests":[{"in":[[10,0,20]],"out":3}]}
+		{"id":"dupScalar","tests":[{"in":[[1.0,3.0]],"out":{"tuple":[[0.25,0.75],4.0,4.0]}}]},
+		{"id":"kwFields","tests":[{"in":[[{"half":1.0,"short":2.0,"device":3.0,"thread":4.0}]],"out":10.0}]},
+		{"id":"paramCollide","tests":[{"in":[{"cells":[1.0,2.0],"w":3.0},5.0],"out":14.0}]},
+		{"id":"lazyViewLen","tests":[{"in":[[10,0,20]],"out":3}]}
 	]`), &probs1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyLamCorpus(c1, probs1, true, "vm"); err != nil {
-		t.Fatalf("VerifyLamCorpus(PR7Misc vm): %v", err)
-	}
-	if HasCCompiler() {
-		if _, err := VerifyLamCorpus(c1, probs1, true, "both"); err != nil {
-			t.Fatalf("VerifyLamCorpus(PR7Misc both): %v", err)
-		}
-		if _, err := VerifyLamCorpus(c1, probs1, true, "c-emu"); err != nil {
-			t.Fatalf("VerifyLamCorpus(PR7Misc c-emu): %v", err)
-		}
+	if _, err := VerifyLamCorpus(c1, probs1, true, backend); err != nil {
+		t.Fatalf("VerifyLamCorpus(pr7misc [%s]): %v", backend, err)
 	}
 	// Ensure Metal codegen compiles Kw struct (`f_half`, `f_device`, `f_thread`) and >4096B `lam_bind_args`:
 	for _, kd := range c1.Kernels {
@@ -84,11 +58,11 @@ kernel lazyViewLen: i32[N] xs -> i32 [
 		}
 	}
 
-	cBigHost, err := ast.ParseCorpusLay(`
-module PR7BigHost
-kernel bigHost: f32[N] xs table: f32[1100] t -> f32[N] [
-    xs collect: [ :x | x + (t at: 1099) ]
-]
+	cBigHost, err := ast.ParseScalaLay(`
+package pr7bighost
+
+kernel def bigHost[N](xs: Buf[F32, N], t: Arr[F32, 1100]): Buf[F32, N] =
+  xs.view.map { x => x + t(1099) }.toBuf
 `)
 	if err != nil {
 		t.Fatal(err)
@@ -103,97 +77,92 @@ kernel bigHost: f32[N] xs table: f32[1100] t -> f32[N] [
 
 	// 2. Selection `<=` tie-breaking + losing payload fault isolation + dynamic Arr OOB inside fold:
 	src2 := `
-module PR7Folds
+package pr7folds
 
-kernel tieHighMax: f32[N] keys initKey: f32 ik -> { f32. i32 } [
-    { keys. (keys length) iota } inject: { ik. -1 } into: [ :a :b |
-        | ak ai bk bi |
-        { ak. ai } := a.
-        { bk. bi } := b.
-        (ak <= bk) select: b else: a
-    ]
-]
+kernel def tieHighMax[N](keys: Buf[F32, N], ik: F32): (F32, I32) =
+  keys.view.zip(0 until N).fold((ik, -1)) { (a, b) =>
+    val (ak, ai) = a
+    val (bk, bi) = b
+    select(ak <= bk, b, a)
+  }
 
-kernel selPayloadFault: f32[N] ks den: f32[N] ds -> { f32. f32 } [
-    { ks. ds } inject: { 0.0. 0.0 } into: [ :a :b |
-        | ak ap bk bd |
-        { ak. ap } := a.
-        { bk. bd } := b.
-        (bk > ak) select: { bk. 1.0 / bd } else: a
-    ]
-]
+kernel def selPayloadFault[N](ks: Buf[F32, N], ds: Buf[F32, N]): (F32, F32) =
+  ks.view.zip(ds.view).fold((0.0f, 0.0f)) { (a, b) =>
+    val (ak, ap) = a
+    val (bk, bd) = b
+    select(bk > ak, (bk, 1.0f / bd), a)
+  }
 
-kernel dynArrFoldOOB: i32[N] xs a: f32 a b: f32 b -> f32 [
-    | arr |
-    arr := 2 iota collect: [ :k | (k = 0) select: a else: b ].
-    xs inject: 0.0 into: [ :acc :i | acc + (arr at: i) ]
-]
+kernel def dynArrFoldOOB[N](xs: Buf[I32, N], a: F32, b: F32): F32 = {
+  val arr = Arr(a, b)
+  xs.view.fold(0.0f) { (acc, i) => acc + arr(i) }
+}
 `
-	c2, err := ast.ParseCorpusLay(src2)
+	c2, err := ast.ParseScalaLay(src2)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay(PR7Folds): %v", err)
+		t.Fatalf("ParseScalaLay(pr7folds): %v", err)
 	}
 	var probs2 []LamProblem
 	if err := json.Unmarshal([]byte(`[
-		{"id":"tieHighMax:initKey:","tests":[
+		{"id":"tieHighMax","tests":[
 			{"in":[[1.0,3.0,3.0,2.0],-1.0],"out":{"tuple":[3.0,2]}},
 			{"in":[[1.0,3.0,3.0,2.0],3.0],"out":{"tuple":[3.0,2]}}
 		]},
-		{"id":"selPayloadFault:den:","tests":[
+		{"id":"selPayloadFault","tests":[
 			{"in":[[3.0,2.0],[2.0,0.0]],"out":{"tuple":[3.0,0.5]}},
 			{"in":[[2.0,3.0],[2.0,0.0]],"fault":"FAULT_DIV_ZERO"}
 		]},
-		{"id":"dynArrFoldOOB:a:b:","tests":[
+		{"id":"dynArrFoldOOB","tests":[
 			{"in":[[0,1],1.0,2.0],"out":3.0},
 			{"in":[[0,5],1.0,2.0],"fault":"FAULT_OOB"}
 		]}
 	]`), &probs2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyLamCorpus(c2, probs2, true, "vm"); err != nil {
-		t.Fatalf("VerifyLamCorpus(PR7Folds vm): %v", err)
-	}
-	if HasCCompiler() {
-		if _, err := VerifyLamCorpus(c2, probs2, true, "both"); err != nil {
-			t.Fatalf("VerifyLamCorpus(PR7Folds both): %v", err)
-		}
-		if _, err := VerifyLamCorpus(c2, probs2, true, "c-emu"); err != nil {
-			t.Fatalf("VerifyLamCorpus(PR7Folds c-emu): %v", err)
-		}
+	if _, err := VerifyLamCorpus(c2, probs2, true, backend); err != nil {
+		t.Fatalf("VerifyLamCorpus(pr7folds [%s]): %v", backend, err)
 	}
 
-	// 3. Hand-written VJP ignoring `dOut` (or hardcoding 0.734375) MUST fail `VerifyLamCorpusGrad`:
+	// 3. Hand-written custom `grad` override ignoring `dOut` (or hardcoding 0.734375) MUST fail `VerifyLamCorpusGrad`:
 	if HasCCompiler() {
-		cBadDOut, err := ast.ParseCorpusLay(`
-module PR7BadDOut
-shape SqGrad [N] { f64[N] x }
-kernel sqSum: f64[N] x -> f64 [
-    (x collect: [ :a | a * a ]) inject: 0.0 f64 into: [ :s :v | s + v ]
-]
-kernel sqSum: f64[N] x vjp: f64 dOut -> SqGrad[N] [
-    SqGrad x: (x collect: [ :a | a * (2.0 f64) ])
-]
+		cBadDOut, err := ast.ParseScalaLay(`
+package pr7baddout
+
+@grad
+kernel def sqSum[N](x: Buf[F64, N]): F64 =
+  x.view.map { a => a * a }.sum
+
+grad sqSum[N] {
+  opaque type Tape = Buf[F64, N]
+  case class Grad(x: Buf[F64, N])
+  def fwd(x: Buf[F64, N]): (F64, Tape) = (x.view.map { a => a * a }.sum, x)
+  def bwd(tape: Tape, dOut: F64): Grad = Grad(x = tape.view.map { a => a * 2.0 }.toBuf)
+}
 `)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var probsBad []LamProblem
-		if err := json.Unmarshal([]byte(`[{"id":"sqSum:","tests":[{"in":[[1.0,2.0,3.0]],"out":14.0}]}]`), &probsBad); err != nil {
+		if err := json.Unmarshal([]byte(`[{"id":"sqSum","tests":[{"in":[[1.0,2.0,3.0]],"out":14.0}]}]`), &probsBad); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := VerifyLamCorpusGrad(cBadDOut, probsBad, true, "c"); err == nil {
 			t.Fatalf("expected VerifyLamCorpusGrad to reject VJP that ignores dOut")
 		}
 
-		cConstSeed, err := ast.ParseCorpusLay(`
-module PR7ConstSeed
-shape SqGrad [N] { f64[N] x }
-kernel sqSum: f64[N] x -> f64 [
-    (x collect: [ :a | a * a ]) inject: 0.0 f64 into: [ :s :v | s + v ]
-]
-kernel sqSum: f64[N] x vjp: f64 dOut -> SqGrad[N] [
-    SqGrad x: (x collect: [ :a | a * (2.0 f64) * (0.734375 f64) ])
-]
+		cConstSeed, err := ast.ParseScalaLay(`
+package pr7constseed
+
+@grad
+kernel def sqSum[N](x: Buf[F64, N]): F64 =
+  x.view.map { a => a * a }.sum
+
+grad sqSum[N] {
+  opaque type Tape = Buf[F64, N]
+  case class Grad(x: Buf[F64, N])
+  def fwd(x: Buf[F64, N]): (F64, Tape) = (x.view.map { a => a * a }.sum, x)
+  def bwd(tape: Tape, dOut: F64): Grad = Grad(x = tape.view.map { a => a * 2.0 * 0.734375 }.toBuf)
+}
 `)
 		if err != nil {
 			t.Fatal(err)
@@ -203,69 +172,58 @@ kernel sqSum: f64[N] x vjp: f64 dOut -> SqGrad[N] [
 		}
 	}
 
-	// 4. Filtered max fold AD, host `iota` fold reading `x at: i` AD, and host read from active `Buf[Arr[F64,2], N]` AD:
+	// 4. Filtered max fold AD, host `Arr` fold reading `x(i)` AD, and host read from active `Buf[Arr[F64, 2], N]` AD:
 	srcAD := `
-module PR7AD
+package pr7ad
 
-Idx := 3 iota.
-Weights := 3 iota collect: [ :k | (k f64) + (1.0 f64) ].
+val Idx: Arr[I32, 3] = Arr(0, 1, 2)
+val Weights: Arr[F64, 3] = Arr(1.0d, 2.0d, 3.0d)
 
-kernel filtMax: f64[N] x -> f64 [
-    x inject: 0.0 f64 into: [ :a :b |
-        (b > (0.0 f64)) ifTrue: [
-            ((b sqrt) > a) select: (b sqrt) else: a
-        ] ifFalse: [ a ]
-    ]
-]
+@grad
+kernel def filtMax[N](x: Buf[F64, N]): F64 =
+  x.view.fold(0.0d) { (a, b) =>
+    if (b > 0.0d) select(b.sqrt > a, b.sqrt, a) else a
+  }
 
-kernel hostFoldConstAt: f64[N] x -> f64 [
-    Weights inject: 0.0 f64 into: [ :a :y |
-        | z |
-        z := x at: 0.
-        a + (y * z)
-    ]
-]
+@grad
+kernel def hostFoldConstAt[N](x: Buf[F64, N]): F64 =
+  Weights.foldLeft(0.0d) { (a, y) =>
+    val z = x(0)
+    a + y * z
+  }
 
-kernel hostFoldDynAt: f64[N] x -> f64 [
-    Idx inject: 0.0 f64 into: [ :a :i |
-        a + ((x at: i) * (x at: i))
-    ]
-]
+@grad
+kernel def hostFoldDynAt[N](x: Buf[F64, N]): F64 =
+  Idx.foldLeft(0.0d) { (a, i) =>
+    a + x(i) * x(i)
+  }
 
-kernel hostAtArr: f64[N][2] x idx: i32 i -> f64 [
-    | p p0 |
-    p := x at: i.
-    p0 := x at: 0.
-    (p at: 1) * (p0 at: 1)
-]
+@grad
+kernel def hostAtArr[N](x: Buf[Arr[F64, 2], N], i: I32): F64 = {
+  val p = x(i)
+  val p0 = x(0)
+  p(1) * p0(1)
+}
 `
-	cAD, err := ast.ParseCorpusLay(srcAD)
+	cAD, err := ast.ParseScalaLay(srcAD)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay(PR7AD): %v", err)
-	}
-	for _, kd := range append([]ast.KernelDecl(nil), cAD.Kernels...) {
-		gr, err := DifferentiateTarget(cAD, "kernel."+kd.Selector, GradOptions{})
-		if err != nil {
-			t.Fatalf("DifferentiateTarget(%s): %v", kd.Selector, err)
-		}
-		cAD.Shapes = append(cAD.Shapes, gr.GradShapeDecl)
-		cAD.Kernels = append(cAD.Kernels, *gr.VJPKernel)
+		t.Fatalf("ParseScalaLay(pr7ad): %v", err)
 	}
 	var probsAD []LamProblem
 	if err := json.Unmarshal([]byte(`[
-		{"id":"filtMax:","tests":[{"in":[[0.5,-1.25,2.0,0.75]],"out":1.4142135623730951}]},
-		{"id":"hostFoldConstAt:","tests":[{"in":[[2.5,1.0,4.0]],"out":15.0}]},
-		{"id":"hostFoldDynAt:","tests":[{"in":[[1.5,-2.0,0.5,9.0]],"out":6.5}]},
-		{"id":"hostAtArr:idx:","tests":[{"in":[[[1.0,2.0],[3.0,4.0],[5.0,6.0]],2],"out":12.0}]}
+		{"id":"filtMax","tests":[{"in":[[0.5,-1.25,2.0,0.75]],"out":1.4142135623730951}]},
+		{"id":"hostFoldConstAt","tests":[{"in":[[2.5,1.0,4.0]],"out":15.0}]},
+		{"id":"hostFoldDynAt","tests":[{"in":[[1.5,-2.0,0.5,9.0]],"out":6.5}]},
+		{"id":"hostAtArr","tests":[{"in":[[[1.0,2.0],[3.0,4.0],[5.0,6.0]],2],"out":12.0}]}
 	]`), &probsAD); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyLamCorpus(cAD, probsAD, true, backend); err != nil {
-		t.Fatalf("VerifyLamCorpus(PR7AD [%s]): %v", backend, err)
+	if _, err := VerifyLamCorpus(cAD.Clone(), probsAD, true, backend); err != nil {
+		t.Fatalf("VerifyLamCorpus(pr7ad [%s]): %v", backend, err)
 	}
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpusGrad(cAD, probsAD, true, backend); err != nil {
-			t.Fatalf("VerifyLamCorpusGrad(PR7AD [%s]): %v", backend, err)
+			t.Fatalf("VerifyLamCorpusGrad(pr7ad [%s]): %v", backend, err)
 		}
 	}
 }
@@ -283,56 +241,52 @@ func TestPR7SecondReviewRegressions(t *testing.T) {
 
 	// 1. Negated comparison tie-breaking, wide Arr[F32, 39] selection fold on Metal, zipped shift3d dim fault, and short-circuit `acc && pred(x)`:
 	srcPrimal := `
-module PR7SecondPrimal
+package pr7secondprimal
 
-kernel negLeMax: f32[N] keys -> { f32. i32 } [
-    { keys. (keys length) iota } inject: { -1.0. -1 } into: [ :a :b |
-        | ak ai bk bi |
-        { ak. ai } := a.
-        { bk. bi } := b.
-        ((bk <= ak) not) select: b else: a
-    ]
-]
+val Idx39: Arr[I32, 39] = Arr(
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+  13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+  26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
+)
 
-kernel negLtMax: f32[N] keys -> { f32. i32 } [
-    { keys. (keys length) iota } inject: { -1.0. -1 } into: [ :a :b |
-        | ak ai bk bi |
-        { ak. ai } := a.
-        { bk. bi } := b.
-        ((bk < ak) not) select: b else: a
-    ]
-]
+kernel def negLeMax[N](keys: Buf[F32, N]): (F32, I32) =
+  keys.view.zip(0 until N).fold((-1.0f, -1)) { (a, b) =>
+    val (ak, ai) = a
+    val (bk, bi) = b
+    select(!(bk <= ak), (bk, bi), (ak, ai))
+  }
 
-kernel wideSel39: f32[N] keys -> { f32. f32[39] } [
-    | z39 |
-    z39 := 39 iota collect: [ :k | 0.0 ].
-    keys inject: { -1000.0. z39 } into: [ :a :x |
-        | ak ap cand |
-        { ak. ap } := a.
-        cand := 39 iota collect: [ :k | x + (k f32) ].
-        (x > ak) ifTrue: [ { x. cand } ] ifFalse: [ a ]
-    ]
-]
+kernel def negLtMax[N](keys: Buf[F32, N]): (F32, I32) =
+  keys.view.zip(0 until N).fold((-1.0f, -1)) { (a, b) =>
+    val (ak, ai) = a
+    val (bk, bi) = b
+    select(!(bk < ak), (bk, bi), (ak, ai))
+  }
 
-kernel zipShiftDimFault: f32[N] xs dimX: i32 d -> f32[N] [
-    { xs shift3d: { d. 1. 1 } by: { 1. 0. 0 } halo: #zero. xs } collect: [ :p |
-        | a b |
-        { a. b } := p.
-        b
-    ]
-]
+kernel def wideSel39[N](keys: Buf[F32, N]): (F32, Arr[F32, 39]) = {
+  val z39 = Idx39.map { k => 0.0f }
+  keys.view.fold((-1000.0f, z39)) { (a, x) =>
+    val (ak, _) = a
+    val cand = Idx39.map { k => x + k.toF32 }
+    if (x > ak) (x, cand) else a
+  }
+}
 
-kernel shortCircuitAnd: i32[N] xs initB: bool ib -> bool [
-    xs inject: ib into: [ :a :b | a & ((10 / b) > 1) ]
-]
+kernel def zipShiftDimFault[N](xs: Buf[F32, N], d: I32): Buf[F32, N] =
+  xs.view.shift3d((d, 1, 1), (1, 0, 0), Halo.Zero).zip(xs.view).map { p =>
+    val (_, b) = p
+    b
+  }.toBuf
 
-kernel shortCircuitIfAnd: i32[N] xs -> bool [
-    xs inject: true into: [ :a :b | a ifTrue: [ (10 / b) > 1 ] ifFalse: [ false ] ]
-]
+kernel def shortCircuitAnd[N](xs: Buf[I32, N], ib: Bool): Bool =
+  xs.view.fold(ib) { (a, b) => a && ((10 / b) > 1) }
+
+kernel def shortCircuitIfAnd[N](xs: Buf[I32, N]): Bool =
+  xs.view.fold(true) { (a, b) => if (a) (10 / b) > 1 else false }
 `
-	cPrimal, err := ast.ParseCorpusLay(srcPrimal)
+	cPrimal, err := ast.ParseScalaLay(srcPrimal)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay(PR7SecondPrimal): %v", err)
+		t.Fatalf("ParseScalaLay(pr7secondprimal): %v", err)
 	}
 	want39 := make([]float64, 39)
 	for k := 0; k < 39; k++ {
@@ -341,19 +295,19 @@ kernel shortCircuitIfAnd: i32[N] xs -> bool [
 	want39JSON, _ := json.Marshal(want39)
 	var probsPrimal []LamProblem
 	if err := json.Unmarshal([]byte(`[
-		{"id":"negLeMax:","tests":[{"in":[[1.0,3.0,3.0,2.0]],"out":{"tuple":[3.0,1]}}]},
-		{"id":"negLtMax:","tests":[{"in":[[1.0,3.0,3.0,2.0]],"out":{"tuple":[3.0,2]}}]},
-		{"id":"wideSel39:","tests":[{"in":[[2.0,7.0,4.0]],"out":{"tuple":[7.0,`+string(want39JSON)+`]}}]},
-		{"id":"zipShiftDimFault:dimX:","tests":[
+		{"id":"negLeMax","tests":[{"in":[[1.0,3.0,3.0,2.0]],"out":{"tuple":[3.0,1]}}]},
+		{"id":"negLtMax","tests":[{"in":[[1.0,3.0,3.0,2.0]],"out":{"tuple":[3.0,2]}}]},
+		{"id":"wideSel39","tests":[{"in":[[2.0,7.0,4.0]],"out":{"tuple":[7.0,`+string(want39JSON)+`]}}]},
+		{"id":"zipShiftDimFault","tests":[
 			{"in":[[1.0,2.0,3.0],3],"out":[1.0,2.0,3.0]},
 			{"in":[[1.0,2.0,3.0],5],"fault":"FAULT_OOB"}
 		]},
-		{"id":"shortCircuitAnd:initB:","tests":[
+		{"id":"shortCircuitAnd","tests":[
 			{"in":[[100,0,2],true],"out":false},
 			{"in":[[0,2],false],"out":false},
 			{"in":[[2,0,100],true],"fault":"FAULT_DIV_ZERO"}
 		]},
-		{"id":"shortCircuitIfAnd:","tests":[
+		{"id":"shortCircuitIfAnd","tests":[
 			{"in":[[100,0,2]],"out":false},
 			{"in":[[2,0,100]],"fault":"FAULT_DIV_ZERO"}
 		]}
@@ -361,26 +315,34 @@ kernel shortCircuitIfAnd: i32[N] xs -> bool [
 		t.Fatal(err)
 	}
 	if _, err := VerifyLamCorpus(cPrimal, probsPrimal, true, backend); err != nil {
-		t.Fatalf("VerifyLamCorpus(PR7SecondPrimal [%s]): %v", backend, err)
+		t.Fatalf("VerifyLamCorpus(pr7secondprimal [%s]): %v", backend, err)
 	}
 
 	// 2. Linearity probe must also run on `-backend c-emu` without VM:
 	if HasCCompiler() {
-		cConstSeed, err := ast.ParseCorpusLay(`
-module PR7ConstSeedCEmu
-shape SqGrad [N] { f64[N] x }
-kernel sqSum: f64[N] x -> f64 [
-    (x collect: [ :a | a * a ]) inject: 0.0 f64 into: [ :s :v | s + v ]
-]
-kernel sqSum: f64[N] x vjp: f64 dOut -> SqGrad[N] [
-    SqGrad x: (x collect: [ :a | a * (2.0 f64) * (0.734375 f64) ])
-]
+		cConstSeed, err := ast.ParseScalaLay(`
+package pr7constseed
+
+@grad
+kernel def sqSum[N](x: Buf[F64, N]): F64 =
+  x.view.map { a => a * a }.fold(0.0) { (s, v) => s + v }
+
+grad sqSum[N] {
+  opaque type Tape = Buf[F64, N]
+  case class Grad(x: Buf[F64, N])
+  def fwd(x: Buf[F64, N]): (F64, Tape) =
+    (x.view.map { a => a * a }.fold(0.0) { (s, v) => s + v }, x)
+  def bwd(tape: Tape, dOut: F64): Grad =
+    Grad(x = tape.view.map { a => a * 2.0 * 0.734375 }.toBuf)
+  def vjp(x: Buf[F64, N])(dOut: F64): Grad =
+    Grad(x = x.view.map { a => a * 2.0 * 0.734375 }.toBuf)
+}
 `)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var probsBad []LamProblem
-		if err := json.Unmarshal([]byte(`[{"id":"sqSum:","tests":[{"in":[[1.0,2.0,3.0]],"out":14.0}]}]`), &probsBad); err != nil {
+		if err := json.Unmarshal([]byte(`[{"id":"sqSum","tests":[{"in":[[1.0,2.0,3.0]],"out":14.0}]}]`), &probsBad); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := VerifyLamCorpusGrad(cConstSeed, probsBad, true, "c-emu"); err == nil || !strings.Contains(err.Error(), "non-linear in dOut") {
@@ -390,83 +352,69 @@ kernel sqSum: f64[N] x vjp: f64 dOut -> SqGrad[N] [
 
 	// 3. Selection VJP with losing fault, parameter name-collision AD, host fold with active-buffer condition, Arr.map, and 33-element Arr.foldLeft:
 	srcAD := `
-module PR7SecondAD
+package pr7secondad
 
-shape Mesh [N] {
-    f64[N] cells.
-    f64 w
-}
+case class Mesh[N](cells: Buf[F64, N], w: F64)
 
-Idx3 := 3 iota.
-Idx2 := 2 iota.
-Idx33 := 33 iota.
+val Idx3: Arr[I32, 3] = Arr(0, 1, 2)
+val Idx2: Arr[I32, 2] = Arr(0, 1)
+val Idx33: Arr[I32, 33] = Arr(
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+  11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+  22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+)
 
-kernel selLoseGrad: f64[N] x y: f64[N] y -> { f64. f64 } [
-    { x. y } inject: { 0.0 f64. 0.0 f64 } into: [ :a :b |
-        | ak ap bx by |
-        { ak. ap } := a.
-        { bx. by } := b.
-        (bx > ak) select: { bx. (1.0 f64) / by } else: a
-    ]
-]
+@grad
+kernel def selLoseGrad[N](x: Buf[F64, N], y: Buf[F64, N]): (F64, F64) =
+  x.view.zip(y.view).fold((0.0, 0.0)) { (a, b) =>
+    val (ak, _) = a
+    val (bx, by) = b
+    select(bx > ak, (bx, 1.0 / by), a)
+  }
 
-kernel paramCollideGrad: Mesh[N] mesh mesh_w: f64 mesh_w -> f64 [
-    (((mesh cells) inject: 0.0 f64 into: [ :a :b | a + (b * b) ]) * (mesh w)) + (mesh_w * mesh_w)
-]
+@grad
+kernel def paramCollideGrad[N](mesh: Mesh[N], mesh_w: F64): F64 =
+  mesh.cells.view.fold(0.0) { (a, b) => a + b * b } * mesh.w + mesh_w * mesh_w
 
-kernel hostCondBufAt: f64[N] x -> f64 [
-    Idx3 inject: 0.0 f64 into: [ :a :i |
-        a + (((x at: i) > (1.0 f64)) ifTrue: [ (x at: i) * (x at: i) ] ifFalse: [ 0.0 f64 ])
-    ]
-]
+@grad
+kernel def hostCondBufAt[N](x: Buf[F64, N]): F64 =
+  Idx3.foldLeft(0.0) { (a, i) =>
+    a + (if (x(i) > 1.0) x(i) * x(i) else 0.0)
+  }
 
-kernel hostMapBufAt: f64[N] x -> f64[2] [
-    Idx2 collect: [ :i | (x at: i) * (x at: i) ]
-]
+@grad
+kernel def hostMapBufAt[N](x: Buf[F64, N]): Arr[F64, 2] =
+  Idx2.map { i => x(i) * x(i) }
 
-kernel hostFold33BufAt: f64[N] x -> f64 [
-    Idx33 inject: 0.0 f64 into: [ :a :i |
-        a + ((x at: (i % 3)) * (x at: (i % 3)))
-    ]
-]
+@grad
+kernel def hostFold33BufAt[N](x: Buf[F64, N]): F64 =
+  Idx33.foldLeft(0.0) { (a, i) =>
+    a + x(i % 3) * x(i % 3)
+  }
 `
-	cAD, err := ast.ParseCorpusLay(srcAD)
+	cAD, err := ast.ParseScalaLay(srcAD)
 	if err != nil {
-		t.Fatalf("ParseCorpusLay(PR7SecondAD): %v", err)
+		t.Fatalf("ParseScalaLay(pr7secondad): %v", err)
 	}
-	for _, kd := range append([]ast.KernelDecl(nil), cAD.Kernels...) {
-		gr, err := DifferentiateTarget(cAD, "kernel."+kd.Selector, GradOptions{Split: true})
-		if err != nil {
-			t.Fatalf("DifferentiateTarget(%s): %v", kd.Selector, err)
-		}
-		cAD.Shapes = append(cAD.Shapes, gr.GradShapeDecl)
-		if gr.TapeShapeDecl != nil {
-			cAD.Shapes = append(cAD.Shapes, *gr.TapeShapeDecl)
-		}
-		cAD.Kernels = append(cAD.Kernels, *gr.VJPKernel)
-		if gr.FwdKernel != nil && gr.BwdKernel != nil {
-			cAD.Kernels = append(cAD.Kernels, *gr.FwdKernel, *gr.BwdKernel)
-		}
-	}
-	if _, err := ast.ParseCorpusLay(ast.FormatCorpus(cAD)); err != nil {
-		t.Fatalf("re-parse synthesized PR7SecondAD corpus failed: %v", err)
+	if err := SynthesizeScalaCorpusGrads(cAD); err != nil {
+		t.Fatalf("SynthesizeScalaCorpusGrads(pr7secondad): %v", err)
 	}
 	var probsAD []LamProblem
 	if err := json.Unmarshal([]byte(`[
-		{"id":"selLoseGrad:y:","tests":[{"in":[[3.0,2.0],[2.0,0.0]],"out":{"tuple":[3.0,0.5]}}]},
-		{"id":"paramCollideGrad:mesh_w:","tests":[{"in":[{"cells":[1.5,2.0],"w":3.0},2.5],"out":25.0}]},
-		{"id":"hostCondBufAt:","tests":[{"in":[[0.5,2.0,3.0]],"out":13.0}]},
-		{"id":"hostMapBufAt:","tests":[{"in":[[1.5,-2.0,4.0]],"out":[2.25,4.0]}]},
-		{"id":"hostFold33BufAt:","tests":[{"in":[[1.0,2.0,3.0]],"out":154.0}]}
+		{"id":"selLoseGrad","tests":[{"in":[[3.0,2.0],[2.0,0.0]],"out":{"tuple":[3.0,0.5]}}]},
+		{"id":"paramCollideGrad","tests":[{"in":[{"cells":[1.5,2.0],"w":3.0},2.5],"out":25.0}]},
+		{"id":"hostCondBufAt","tests":[{"in":[[0.5,2.0,3.0]],"out":13.0}]},
+		{"id":"hostMapBufAt","tests":[{"in":[[1.5,-2.0,4.0]],"out":[2.25,4.0]}]},
+		{"id":"hostFold33BufAt","tests":[{"in":[[1.0,2.0,3.0]],"out":154.0}]}
 	]`), &probsAD); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := VerifyLamCorpus(cAD, probsAD, true, backend); err != nil {
-		t.Fatalf("VerifyLamCorpus(PR7SecondAD [%s]): %v", backend, err)
+		t.Fatalf("VerifyLamCorpus(pr7secondad [%s]): %v", backend, err)
 	}
 	if HasCCompiler() {
 		if _, err := VerifyLamCorpusGrad(cAD, probsAD, true, backend); err != nil {
-			t.Fatalf("VerifyLamCorpusGrad(PR7SecondAD [%s]): %v", backend, err)
+			t.Fatalf("VerifyLamCorpusGrad(pr7secondad [%s]): %v", backend, err)
 		}
 	}
 }

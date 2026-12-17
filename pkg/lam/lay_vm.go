@@ -595,6 +595,55 @@ func BindLayRuntimeDimsAndLeavesWithDims(plan *LayKernelPlan, explicitDims map[s
 		return nil
 	}
 
+	solveSingleUnknownDim := func(d LayDim, n int) error {
+		if d.Concrete > 0 || len(d.Atoms) <= 1 {
+			return nil
+		}
+		knownProd := 1
+		unknownSym := ""
+		unknownPow := 0
+		for _, atom := range d.Atoms {
+			if lit, convErr := strconv.Atoi(atom); convErr == nil {
+				knownProd *= lit
+			} else if boundVal, exists := dimMap[atom]; exists {
+				knownProd *= boundVal
+			} else if unknownSym == "" || unknownSym == atom {
+				unknownSym = atom
+				unknownPow++
+			} else {
+				return nil // multiple distinct unbound symbols; cannot solve from this buffer alone
+			}
+		}
+		if unknownSym == "" || unknownPow == 0 || knownProd <= 0 {
+			return nil
+		}
+		if n%knownProd != 0 {
+			return fmt.Errorf("buffer length %d does not fit dimension %s", n, d.Display())
+		}
+		targetPow := n / knownProd
+		var solved int
+		if targetPow == 0 {
+			solved = 0
+		} else if unknownPow == 1 {
+			solved = targetPow
+		} else {
+			est := int(math.Round(math.Pow(float64(targetPow), 1.0/float64(unknownPow))))
+			check := 1
+			for p := 0; p < unknownPow; p++ {
+				check *= est
+			}
+			if check != targetPow {
+				return fmt.Errorf("buffer length %d does not fit dimension %s", n, d.Display())
+			}
+			solved = est
+		}
+		dimMap[unknownSym] = solved
+		if primaryN == 0 && solved > 0 {
+			primaryN = solved
+		}
+		return nil
+	}
+
 	var unpackParam func(ty ast.TypeExpr, v Value, cPrefix string, subst map[string]LayDim, pass int) error
 	unpackParam = func(ty ast.TypeExpr, v Value, cPrefix string, subst map[string]LayDim, pass int) error {
 		if ty.Kind == ast.TypeArray && ty.Elem != nil && ty.Elem.Kind == ast.TypeNamed && len(ty.Elem.TypeArgs) == 0 {
@@ -668,6 +717,9 @@ func BindLayRuntimeDimsAndLeavesWithDims(plan *LayKernelPlan, explicitDims map[s
 			if pass == 0 {
 				return bindDimValue(d, len(v.Elems))
 			}
+			if pass == 2 {
+				return solveSingleUnknownDim(d, len(v.Elems))
+			}
 			// Pass 1: verify product dimensions (`N*N`, `M*N`, `2*N`) now that all linear input dimensions are bound!
 			wantLen, evalErr := evalLayDimConcreteMode(d, dimMap, nil, allowZero)
 			if evalErr != nil {
@@ -692,10 +744,16 @@ func BindLayRuntimeDimsAndLeavesWithDims(plan *LayKernelPlan, explicitDims map[s
 		return nil
 	}
 
-	// Pass 0 binds linear symbolic dimensions; Pass 1 verifies all product dimensions and populates `hostEnv` / `bufEnv`.
+	// Pass 0 binds linear symbolic dimensions; Pass 2 solves single-unknown monomials (`N*N`, `2*N`); Pass 1 verifies all product dimensions and populates `hostEnv` / `bufEnv`.
 	anonIn = 0
 	for i, p := range plan.Kernel.Params {
 		if err := unpackParam(p.Type, inVals[i], p.Name, nil, 0); err != nil {
+			return nil, nil, nil, nil, 0, fmt.Errorf("parameter %q: %w", p.Name, err)
+		}
+	}
+	anonIn = 0
+	for i, p := range plan.Kernel.Params {
+		if err := unpackParam(p.Type, inVals[i], p.Name, nil, 2); err != nil {
 			return nil, nil, nil, nil, 0, fmt.Errorf("parameter %q: %w", p.Name, err)
 		}
 	}
@@ -833,6 +891,10 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 
 // EvalLayKernelWithStatsAndDims evaluates `plan` on the 64-bit VM with explicit runtime dimension overrides.
 func EvalLayKernelWithStatsAndDims(plan *LayKernelPlan, explicitDims map[string]int, inVals []Value) (Value, LayDynamicExecStats, error) {
+	return evalLayKernelWithStatsAndDimsOnVM(nil, plan, explicitDims, inVals)
+}
+
+func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explicitDims map[string]int, inVals []Value) (Value, LayDynamicExecStats, error) {
 	allowZero := plan.Corpus != nil && plan.Corpus.Dialect == ast.DialectScala
 	dimMap, _, hostEnv, bufEnv, primaryN, err := BindLayRuntimeDimsAndLeavesWithDims(plan, explicitDims, inVals)
 	if err != nil {
@@ -840,6 +902,12 @@ func EvalLayKernelWithStatsAndDims(plan *LayKernelPlan, explicitDims map[string]
 	}
 
 	vm := NewVM(plan.Corpus)
+	if parentVM != nil {
+		vm.branchShapeCache = parentVM.branchShapeCache
+		defer func() {
+			parentVM.branchShapeCache = vm.branchShapeCache
+		}()
+	}
 	stats := LayDynamicExecStats{PrimaryN: primaryN}
 	var committedStageFault FaultMask
 	var liveIntermediateBytes int64
@@ -1106,6 +1174,14 @@ func EvalLayKernelWithStatsAndDims(plan *LayKernelPlan, explicitDims map[string]
 					env.vars[bc.VarName] = attachFaultToValue(av, rb.fault)
 				}
 				hv, err := subVM.EvalBody(peRes.Body, env)
+				if len(subVM.branchShapeCache) > 0 {
+					if vm.branchShapeCache == nil {
+						vm.branchShapeCache = make(map[branchShapeKey]branchShapeEntry, len(subVM.branchShapeCache))
+					}
+					for bk, bv := range subVM.branchShapeCache {
+						vm.branchShapeCache[bk] = bv
+					}
+				}
 				if err != nil {
 					return err
 				}

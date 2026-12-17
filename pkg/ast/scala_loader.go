@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/electricshipwrights/laminate/stdlib"
 )
 
 // ScalaLoadOptions configures package search roots and tree-shaking for Scala `.lam` / `.lay` loading.
@@ -208,6 +210,13 @@ func buildScalaSearchRoots(baseDir string, cfg ScalaLoadOptions) (workspaceRoot 
 	return workspaceRoot, roots
 }
 
+func readScalaSourceBytes(path string) ([]byte, error) {
+	if data, ok, err := stdlib.ReadVirtualFile(path); ok {
+		return data, err
+	}
+	return os.ReadFile(path)
+}
+
 // resolveScalaLamPackageFiles locates the `.lam` file(s) for `pkgPath` (e.g. `stdlib.complex`).
 func resolveScalaLamPackageFiles(pkgPath, baseDir string, roots []string, cfg ScalaLoadOptions) ([]string, error) {
 	segs := strings.Split(pkgPath, ".")
@@ -272,6 +281,9 @@ func resolveScalaLamPackageFiles(pkgPath, baseDir string, roots []string, cfg Sc
 		}
 	}
 
+	if vfiles := stdlib.ResolveVirtualLamFiles(segs); len(vfiles) > 0 {
+		return vfiles, nil
+	}
 	if foundLayOnly != "" {
 		return nil, fmt.Errorf("cannot import .lay-only package %q (%s) from a .lam file (stratification violation: .lam never depends on .lay)", pkgPath, foundLayOnly)
 	}
@@ -318,6 +330,9 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 				if _, dup := lp.consts[s.Name]; dup {
 					return nil, fmt.Errorf("in %s: case class %q collides with top-level val %q in package %s", rf.Label, s.Name, s.Name, pkgName)
 				}
+				if _, dup := lp.defs[s.Name]; dup {
+					return nil, fmt.Errorf("in %s: case class %q collides with top-level def %q in package %s", rf.Label, s.Name, s.Name, pkgName)
+				}
 				lp.shapes[s.Name] = *s
 			}
 			for i := range rf.Consts {
@@ -343,6 +358,9 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 				} else {
 					if _, dup := lp.defs[md.Selector]; dup {
 						return nil, fmt.Errorf("in %s: duplicate top-level def %q in package %s", rf.Label, md.Selector, pkgName)
+					}
+					if _, dup := lp.shapes[md.Selector]; dup {
+						return nil, fmt.Errorf("in %s: top-level def %q collides with case class %q in package %s", rf.Label, md.Selector, md.Selector, pkgName)
 					}
 					lp.defs[md.Selector] = *md
 				}
@@ -373,7 +391,7 @@ func loadScalaLamRoot(rootFiles []*rawScalaLamFile, baseDir, rootLabel string, c
 		visiting[pkgKey] = true
 		var parsedFiles []*rawScalaLamFile
 		for _, fp := range filePaths {
-			data, rErr := os.ReadFile(fp)
+			data, rErr := readScalaSourceBytes(fp)
 			if rErr != nil {
 				visiting[pkgKey] = false
 				return nil, fmt.Errorf("reading %s: %w", fp, rErr)

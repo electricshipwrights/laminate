@@ -1,0 +1,12 @@
+// Core precision-polymorphic scalar extensions in Laminate stdlib (.lam).
+package stdlib.math
+
+extension (x: Num) {
+  def sq = x * x
+}
+
+extension (x: Float) {
+  def max(other) = select(x > other, x, other)
+  def min(other) = select(x < other, x, other)
+  def nonZero = select(x == 0.0, 1.0, x)
+}

@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/electricshipwrights/laminate/pkg/ast"
@@ -46,14 +45,14 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`lam — Laminate Value Smalltalk Ply (.lam) & Layup (.lay) Reverse-Mode AD Compiler (C99 SIMD + Apple Metal MSL)
+	fmt.Println(`lam — Laminate Ply (.lam) & Layup (.lay) Reverse-Mode AD Compiler (C99 SIMD + Apple Metal MSL)
 
 Commands:
-  primitives   List the 36 Value Smalltalk .lam primitives + .lay stage primitives and their reverse-mode AD status
+  primitives   List the 34 .lam value primitives + .lay stage primitives and their reverse-mode AD status
   check        Verify acyclic DAG, shape/kernel types, fault parity (G6), and optional -grad central FD (G4) (-backend vm|c|c-emu|metal|both|all)
   stats        Report static ledger (L_compute + L_plumbing), .lay stage dispatches/DRAM/peak RAM, and dynamic op cost (W_dyn)
   compile      Compile a typed .lay (runtime-[N]) or .lam (-dims N=1024) kernel entrypoint to standalone C99 (-O3) and Apple Metal
-  grad         Source-to-source coupled .lay + .lam Value Smalltalk reverse-mode AD (Grad/Tape shapes + VJP / Fwd+Bwd)`)
+  grad         Print paste-safe @synthesized reverse-mode AD inspection dumps (Tape, Grad, .fwd, .bwd, .vjp) for @grad functions`)
 }
 
 func loadCorpus(path string) (*ast.Corpus, error) {
@@ -64,7 +63,27 @@ func loadCorpus(path string) (*ast.Corpus, error) {
 func countImportedMethods(c *ast.Corpus) int {
 	n := 0
 	for _, m := range c.Methods {
-		if m.ImportedFrom != "" {
+		if !m.IsSynthesized && m.ImportedFrom != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func countUserMethods(c *ast.Corpus) int {
+	n := 0
+	for _, m := range c.Methods {
+		if !m.IsSynthesized {
+			n++
+		}
+	}
+	return n
+}
+
+func countUserKernels(c *ast.Corpus) int {
+	n := 0
+	for _, k := range c.Kernels {
+		if !k.IsSynthesized {
 			n++
 		}
 	}
@@ -72,33 +91,36 @@ func countImportedMethods(c *ast.Corpus) int {
 }
 
 func cmdPrimitives() {
-	fmt.Printf("Laminate Value Smalltalk .lam Primitives (%d total):\n\n", len(lam.LamPrimitives))
-	fmt.Printf("  %-20s %-7s %-6s %-44s %s\n", "SELECTOR", "KIND", "GRAD", "SIGNATURE", "DESCRIPTION")
-	fmt.Printf("  %-20s %-7s %-6s %-44s %s\n", "--------", "----", "----", "---------", "-----------")
+	fmt.Printf("Laminate .lam Value Primitives (%d total):\n\n", len(lam.LamPrimitives))
+	fmt.Printf("  %-20s %-7s %-6s %-48s %s\n", "PRIMITIVE", "KIND", "GRAD", "SIGNATURE", "DESCRIPTION")
+	fmt.Printf("  %-20s %-7s %-6s %-48s %s\n", "---------", "----", "----", "---------", "-----------")
 	for _, p := range lam.LamPrimitives {
-		fmt.Printf("  %-20s %-7s %-6s %-44s %s\n", p.Name, p.Category, lam.GradSupport[p.Name].Status, p.Effect, p.Desc)
+		fmt.Printf("  %-20s %-7s %-6s %-48s %s\n", p.Name, p.Category, lam.GradSupport[p.Name].Status, p.Effect, p.Desc)
 	}
-	fmt.Printf("\nLaminate Value Smalltalk .lay Stage Primitives (%d total):\n\n", len(lam.LayPrimitives))
-	fmt.Printf("  %-24s %-7s %-6s %-48s %s\n", "SELECTOR", "KIND", "GRAD", "SIGNATURE", "DESCRIPTION")
-	fmt.Printf("  %-24s %-7s %-6s %-48s %s\n", "--------", "----", "----", "---------", "-----------")
+	fmt.Printf("\nLaminate .lay Stage Primitives (%d total):\n\n", len(lam.LayPrimitives))
+	fmt.Printf("  %-24s %-7s %-6s %-56s %s\n", "PRIMITIVE", "KIND", "GRAD", "SIGNATURE", "DESCRIPTION")
+	fmt.Printf("  %-24s %-7s %-6s %-56s %s\n", "---------", "----", "----", "---------", "-----------")
 	for _, p := range lam.LayPrimitives {
-		fmt.Printf("  %-24s %-7s %-6s %-48s %s\n", p.Name, p.Category, "yes", p.Effect, p.Desc)
+		fmt.Printf("  %-24s %-7s %-6s %-56s %s\n", p.Name, p.Category, "yes", p.Effect, p.Desc)
 	}
-	fmt.Printf("\nGRAD column (`lam grad` reverse-mode AD support):\n")
+	fmt.Printf("\nGRAD column (`@grad` reverse-mode AD support):\n")
 	fmt.Printf("  yes      differentiated\n")
 	fmt.Printf("  zero     accepted; integer/bool result carries ZeroCot (0 bytes)\n")
-	fmt.Printf("  Every .lam and .lay primitive is differentiable; see `lam grad -h` for fold and target conventions.\n")
+	fmt.Printf("  Every .lam and .lay primitive is differentiable; see `lam grad -h` for @synthesized inspection options.\n")
 }
 
 func cmdCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lam", "path to .lam corpus")
+	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay corpus")
 	probsPath := fs.String("problems", "problems.json", "path to problems .json")
 	requireAll := fs.Bool("all", false, "require all problems solved")
 	backend := fs.String("backend", "vm", "execution backend: vm (64-bit), c (64-bit oracle), c-emu (CPU f32/df64), metal (Apple Metal GPU), both (VM + C), or all (VM + C + c-emu + Metal)")
 	checkGrad := fs.Bool("grad", false, "run exhaustive full-coordinate step-scanned central-FD gradient verification (G4 <=1e-5 median, <=1e-4 max vs 64-bit C99) and VJP backend parity (G2/G5/G6)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) %v (flags must precede values)", fs.Args())
 	}
 	c, err := loadCorpus(*corpusPath)
 	if err != nil {
@@ -139,7 +161,7 @@ func cmdCheck(args []string) error {
 	}
 	led := c.ComputeLedger()
 	fmt.Printf("\nSummary: %d/%d passed | Shapes: %d | Methods: %d (%d [inst], %d [mod]) | Kernels: %d | L_static: %.2f (L_compute: %.2f + L_plumbing: %.2f)\n",
-		passed, len(results), led.ShapeCount, len(c.Methods), led.InstanceMethods, led.ModuleMethods, len(c.Kernels),
+		passed, len(results), led.ShapeCount, countUserMethods(c), led.InstanceMethods, led.ModuleMethods, countUserKernels(c),
 		led.LStatic(), led.LCompute(), led.LPlumbing())
 
 	if *checkGrad {
@@ -179,10 +201,13 @@ func cmdCheck(args []string) error {
 
 func cmdStats(args []string) error {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lam", "path to .lam corpus")
+	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay corpus")
 	probsPath := fs.String("problems", "", "optional problems.json to evaluate dynamic op cost (W_dyn)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) %v (flags must precede values)", fs.Args())
 	}
 	c, err := loadCorpus(*corpusPath)
 	if err != nil {
@@ -193,7 +218,7 @@ func cmdStats(args []string) error {
 	fmt.Printf("=== Laminate Static Cost Ledger (Module: %s) ===\n", c.Module)
 	if len(c.Imports) > 0 {
 		impMethods := countImportedMethods(c)
-		localMethods := len(c.Methods) - impMethods
+		localMethods := countUserMethods(c) - impMethods
 		fmt.Printf("  Imports:             %8d  (%d local methods + %d reachable imported methods)\n",
 			len(c.Imports), localMethods, impMethods)
 	}
@@ -204,9 +229,9 @@ func cmdStats(args []string) error {
 			ast.UnitsToScore(led.ConstCompUnits+led.ConstPlumbUnits), led.ConstCount)
 	}
 	fmt.Printf("  Methods:             %8.2f  (%d methods: %d [inst], %d [mod], +2.00 framing each)\n",
-		ast.UnitsToScore(led.DictCompUnits+led.DictPlumbUnits), len(c.Methods), led.InstanceMethods, led.ModuleMethods)
+		ast.UnitsToScore(led.DictCompUnits+led.DictPlumbUnits), countUserMethods(c), led.InstanceMethods, led.ModuleMethods)
 	fmt.Printf("  Kernels:             %8.2f  (%d kernels, +1.00 framing each)\n",
-		led.LEntry(), len(c.Kernels))
+		led.LEntry(), countUserKernels(c))
 	fmt.Printf("  L_compute:           %8.2f\n", led.LCompute())
 	fmt.Printf("  L_plumbing:          %8.2f  (%d plumbing tokens * 0.05)\n", led.LPlumbing(), led.PlumbingUnits)
 	fmt.Printf("  L_static:            %8.2f\n", led.LStatic())
@@ -234,9 +259,12 @@ func cmdStats(args []string) error {
 		}
 	}
 
-	if c.IsLay && len(c.Kernels) > 0 {
+	if c.IsLay && countUserKernels(c) > 0 {
 		fmt.Printf("\n=== .lay Stage & Memory Ledger ===\n")
 		for _, kd := range c.Kernels {
+			if kd.IsSynthesized {
+				continue
+			}
 			plan, pErr := lam.LowerLayKernel(c, kd)
 			if pErr != nil {
 				return fmt.Errorf("kernel %s: %w", kd.Selector, pErr)
@@ -272,9 +300,12 @@ func cmdStats(args []string) error {
 		}
 	}
 
-	if len(c.Kernels) > 0 {
+	if countUserKernels(c) > 0 {
 		fmt.Printf("\n=== Kernels ===\n")
 		for _, kd := range c.Kernels {
+			if kd.IsSynthesized {
+				continue
+			}
 			eStatic := ast.UnitsToScore(led.EntryUnitsByID[kd.Selector])
 			if dynRep != nil {
 				if ed, ok := dynRep.ByProblem[kd.Selector]; ok {
@@ -292,15 +323,15 @@ func cmdStats(args []string) error {
 
 func cmdCompile(args []string) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lam", "path to .lam corpus")
-	entry := fs.String("entry", "", "kernel Smalltalk selector (e.g. \"rotatePoints:by:\")")
-	dimsSpec := fs.String("dims", "", "symbolic dimension specialization, e.g. \"N=1024\" or \"1024\" (no problems.json needed)")
-	probsPath := fs.String("problems", "", "optional problems.json to dump test fixture input.bin")
-	testIdx := fs.Int("test", 1, "1-based test index when -problems is provided")
-	resizeN := fs.Int("resize-arrays", 0, "optional new primary grid length N when -problems is provided")
-	outDir := fs.String("out", "/tmp/lam_build", "output directory for kernel.c, kernel.metal, bench_c, bench_metal")
+	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay corpus")
+	entry := fs.String("entry", "", "kernel name (e.g. \"rotatePoints\" or \"rotatePoints.vjp\")")
+	dimsSpec := fs.String("dims", "", "optional symbolic dimension hint for synthetic benchmark input.bin, e.g. \"N=1024\" or \"1024\"")
+	outDir := fs.String("out", "/tmp/lam_build", "output directory for kernel.h, kernel.c, kernel.metal, bench_c, bench_metal")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) %v (flags must precede values)", fs.Args())
 	}
 	if *entry == "" {
 		return fmt.Errorf("-entry <kernel_selector> is required")
@@ -315,217 +346,94 @@ func cmdCompile(args []string) error {
 		return fmt.Errorf("kernel %q not found in %s", sel, *corpusPath)
 	}
 
-	if c.IsLay {
-		ck, mk, err := lam.BuildLayBenchmarkBinaries(c, kd, *dimsSpec, *outDir)
-		if err != nil {
-			return err
-		}
-		dimsLabel := "(host-only)"
-		if len(mk.DimParams) > 0 {
-			dimsLabel = strings.Join(mk.DimParams, ", ")
-		}
-		fmt.Printf("Compiled runtime-[N] .lay kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)
-		fmt.Printf("  Runtime Dims: [%s]  |  GPU Dispatches: %d  |  Inputs: %d  |  Outputs: %d\n",
-			dimsLabel, len(mk.StageNames), len(mk.Inputs), len(mk.Outputs))
-		fmt.Printf("  C99 header:   %s/kernel.h\n", *outDir)
-		fmt.Printf("  C99 source:   %s/kernel.c (%d lines) -> %s/bench_c\n",
-			*outDir, strings.Count(ck.Source, "\n"), *outDir)
-		fmt.Printf("  Metal source: %s/kernel.metal (%d lines) -> %s/bench_metal\n",
-			*outDir, strings.Count(mk.Source, "\n"), *outDir)
-		return nil
+	ck, mk, err := lam.BuildLayBenchmarkBinaries(c, kd, *dimsSpec, *outDir)
+	if err != nil {
+		return err
 	}
-
-	var ck, mk *lam.CompiledKernel
-	synthInput := false
-	if *probsPath != "" && *dimsSpec == "" {
-		probs, err := lam.LoadLamProblems(*probsPath)
-		if err != nil {
-			return err
-		}
-		var prob *lam.LamProblem
-		for i := range probs {
-			if probs[i].ID == sel {
-				prob = &probs[i]
-				break
-			}
-		}
-		if prob == nil || *testIdx < 1 || *testIdx > len(prob.Tests) {
-			return fmt.Errorf("problem %q or test #%d not found in %s", sel, *testIdx, *probsPath)
-		}
-		tc := prob.Tests[*testIdx-1]
-		if *resizeN > 0 {
-			inShapes, outShape, rErr := lam.ResizeKernelFromJSON(c, kd, tc.In, *resizeN)
-			if rErr != nil {
-				return rErr
-			}
-			synthInput = true
-			ck, mk, err = lam.BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, *outDir)
-		} else {
-			inVals, _, _, outShape, sErr := lam.SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
-			if sErr != nil {
-				return sErr
-			}
-			ck, mk, err = lam.BuildBenchmarkBinaries(c, kd, inVals, outShape, *outDir)
-		}
-		if err != nil {
-			return err
-		}
-	} else {
-		inShapes, outShape, err := lam.SpecializeKernelDims(c, kd, *dimsSpec)
-		if err != nil {
-			return err
-		}
-		synthInput = true
-		ck, mk, err = lam.BuildBenchmarkBinariesFromShapes(c, kd, inShapes, outShape, *outDir)
-		if err != nil {
-			return err
-		}
+	dimsLabel := "(host-only)"
+	if len(mk.DimParams) > 0 {
+		dimsLabel = strings.Join(mk.DimParams, ", ")
 	}
-	if synthInput && lam.ShapesHaveNonFloatLeaves(ck.InShapes) {
-		fmt.Fprintf(os.Stderr, "warning: kernel %s has i32/bool inputs; synthetic input.bin fills {i32. i32. i32} triples with factors of N, other i32 slots with 1 (or 0 for length-1 arrays), and bool slots with true.\n"+
-			"         If those inputs must satisfy a custom relation (e.g. non-cubic lattice dims, indices, or counts), the benchmark\n"+
-			"         may trap or time the wrong path: build from a fixture instead with -problems <file> (and no -dims).\n", sel)
-	}
-
-	fmt.Printf("Compiled kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)
-	fmt.Printf("  Grid Threads: %d  |  InFloats: %d  |  OutFloats: %d  |  OutType: %s\n",
-		mk.GridThreads, mk.InFloats, mk.OutFloats, mk.OutShape.String())
+	fmt.Printf("Compiled runtime-[N] .lay kernel %s (%s) into %s:\n", sel, mk.FnName, *outDir)
+	fmt.Printf("  Runtime Dims: [%s]  |  GPU Dispatches: %d  |  Inputs: %d  |  Outputs: %d\n",
+		dimsLabel, len(mk.StageNames), len(mk.Inputs), len(mk.Outputs))
+	fmt.Printf("  C99 header:   %s/kernel.h\n", *outDir)
 	fmt.Printf("  C99 source:   %s/kernel.c (%d lines) -> %s/bench_c\n",
 		*outDir, strings.Count(ck.Source, "\n"), *outDir)
 	fmt.Printf("  Metal source: %s/kernel.metal (%d lines) -> %s/bench_metal\n",
 		*outDir, strings.Count(mk.Source, "\n"), *outDir)
-	if len(mk.InShapes) >= 1 && mk.OutShape.Equal(mk.InShapes[0]) {
-		fmt.Printf("  Ping-pong:    %s/sim_c & %s/sim_metal (GPU-resident multi-step MLUPS runner)\n", *outDir, *outDir)
-	}
 	return nil
+}
+
+func reorderGradFlags(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && (a == "-corpus" || a == "--corpus" || a == "-out" || a == "--out" || a == "-word" || a == "--word") && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func cmdGrad(args []string) error {
 	fs := flag.NewFlagSet("grad", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "", "path to .lay or .lam corpus (may also be passed as positional argument: lam grad path/to/foo.lay)")
-	outPath := fs.String("out", "", "optional output file path for @synthesized Scala .lay inspection dump")
-	target := fs.String("word", "", "optional target function/kernel filter (required for legacy Smalltalk .lam/.lay)")
-	inSpec := fs.String("in", "", "semicolon-separated input types for legacy Smalltalk helper plies")
-	activeSpec := fs.String("active", "", "optional comma-separated 1/0 activity mask (legacy Smalltalk)")
-	outName := fs.String("name", "", "optional custom VJP selector (legacy Smalltalk)")
-	split := fs.Bool("split", false, "also emit nominal Tape shape, Fwd method/kernel, and Bwd method/kernel (legacy Smalltalk)")
-	keepPrimal := fs.Bool("keep-primal", false, "return { primalOut. gradShape } from combined VJP (legacy Smalltalk)")
-	writeInPlace := fs.Bool("write", false, "idempotently write or replace generated declarations in place (legacy Smalltalk only)")
+	corpusPath := fs.String("corpus", "", "path to .lay corpus (may also be passed as positional argument)")
+	outPath := fs.String("out", "", "optional output file path for @synthesized .lay inspection dump")
+	target := fs.String("word", "", "optional @grad function/kernel filter")
+	writeInPlace := fs.Bool("write", false, "retired sidecar flag (adjoints are synthesized in memory from @grad)")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage of grad:\n  lam grad path/to/foo.lay [-out dump.lay] [-word <fn>]\n\nFlags:\n")
+		fmt.Fprintf(fs.Output(), "Usage of grad:\n  lam grad [-word <fn>] [-out dump.lay] path/to/foo.lay\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderGradFlags(args)); err != nil {
 		return err
 	}
+	if *writeInPlace {
+		return fmt.Errorf("-write is retired for Scala .lay packages: @grad synthesizes adjoints in memory with zero sidecar files (use -out <path> to save an @synthesized inspection dump)")
+	}
 	cPath := strings.TrimSpace(*corpusPath)
-	if cPath == "" && fs.NArg() > 0 {
-		cPath = fs.Arg(0)
+	if cPath != "" && fs.NArg() > 0 {
+		return fmt.Errorf("unexpected extra argument(s) %v alongside -corpus %q", fs.Args(), cPath)
 	}
 	if cPath == "" {
-		cPath = "corpus.lam"
+		if fs.NArg() > 1 {
+			return fmt.Errorf("unexpected extra positional argument(s) %v (usage: lam grad [-word <fn>] [-out dump.lay] path/to/foo.lay)", fs.Args()[1:])
+		}
+		if fs.NArg() == 1 {
+			cPath = fs.Arg(0)
+		}
+	}
+	if cPath == "" {
+		return fmt.Errorf("usage: lam grad [-word <fn>] [-out dump.lay] path/to/foo.lay")
 	}
 
 	lam.InitLamPrimitives()
-
-	// Peek dialect via `LoadCorpusFile` first when `-word` is omitted or file is Scala `.lay`/`.lam`:
-	if cProbe, probeErr := ast.LoadCorpusFile(cPath); probeErr == nil && cProbe.Dialect == ast.DialectScala {
-		if *writeInPlace {
-			return fmt.Errorf("-write is retired for Scala .lay packages: @grad synthesizes adjoints in memory with zero sidecar files (use -out <path> to save an @synthesized inspection dump)")
-		}
-		dump, err := lam.FormatScalaSynthesizedGrad(cProbe, *target)
-		if err != nil {
-			return err
-		}
-		if strings.TrimSpace(*outPath) != "" {
-			if err := os.WriteFile(*outPath, []byte(dump), 0644); err != nil {
-				return err
-			}
-			return nil
-		}
-		fmt.Print(dump)
-		return nil
-	} else if probeErr != nil && *target == "" {
-		return probeErr
-	}
-
-	if *target == "" {
-		return fmt.Errorf("usage: lam grad path/to/foo.lay [-out dump.lay] (or legacy Smalltalk: lam grad -corpus <file.lam> -word <target>)")
-	}
-
-	c, err := ast.LoadCorpusFileForGrad(cPath, *target, *outName)
+	c, err := ast.LoadCorpusFile(cPath)
 	if err != nil {
 		return err
 	}
-	if c.Dialect == ast.DialectScala {
-		if *writeInPlace {
-			return fmt.Errorf("-write is retired for Scala .lay packages: @grad synthesizes adjoints in memory with zero sidecar files (use -out <path> to save an @synthesized inspection dump)")
-		}
-		dump, err := lam.FormatScalaSynthesizedGrad(c, *target)
-		if err != nil {
-			return err
-		}
-		if strings.TrimSpace(*outPath) != "" {
-			return os.WriteFile(*outPath, []byte(dump), 0644)
-		}
-		fmt.Print(dump)
-		return nil
-	}
-
-	var inShapes []lam.Shape
-	if strings.TrimSpace(*inSpec) != "" {
-		for _, p := range strings.Split(*inSpec, ";") {
-			if strings.TrimSpace(p) == "" {
-				continue
-			}
-			sh, err := lam.ParseShapeSpecWithCorpus(c, p)
-			if err != nil {
-				return err
-			}
-			inShapes = append(inShapes, sh)
-		}
-	}
-
-	var actMask []bool
-	if strings.TrimSpace(*activeSpec) != "" {
-		for _, tok := range strings.Split(*activeSpec, ",") {
-			t := strings.TrimSpace(tok)
-			actMask = append(actMask, t == "1" || t == "true")
-		}
-	}
-
-	res, err := lam.DifferentiateTarget(c, *target, lam.GradOptions{
-		InShapes:   inShapes,
-		ActiveMask: actMask,
-		CustomName: strings.TrimSpace(*outName),
-		Split:      *split,
-		KeepPrimal: *keepPrimal,
-	})
+	dump, err := lam.FormatScalaSynthesizedGrad(c, *target)
 	if err != nil {
 		return err
 	}
-
-	if *writeInPlace {
-		canonCorpus, err := filepath.Abs(cPath)
-		if err != nil {
-			return err
-		}
-		writtenPath, err := lam.WriteGradToFile(canonCorpus, res, *split)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("Wrote %sGrad (hasTape=%v) into %s\n", res.Stem, res.HasTape, writtenPath)
-		return nil
-	}
-
-	outStr := res.FormatDecls(*split)
 	if strings.TrimSpace(*outPath) != "" {
-		return os.WriteFile(*outPath, []byte(outStr), 0644)
+		return os.WriteFile(*outPath, []byte(dump), 0644)
 	}
-	fmt.Print(outStr)
+	fmt.Print(dump)
 	return nil
 }
 
 func cmdPipeline(_ []string) error {
-	return fmt.Errorf("`lam pipeline -schedule` has been retired in Phase 1 Step 5: express multi-stage pipelines directly as `.lay` kernels (e.g. `shift3d:by:halo:`, `collect:`, `inject:into:`, `reduce2dWith:init:into:`, `ifTrue:ifFalse:`) and compile them with `lam compile -corpus <file.lay> -entry <kernel>` (no -dims specialization needed)")
+	return fmt.Errorf("`lam pipeline -schedule` has been retired in Phase 1 Step 5: express multi-stage pipelines directly as `.lay` kernels (e.g. `.shift3d`, `.map`, `.fold`, `.reduce2d`, `if (...) ... else ...`) and compile them with `lam compile -corpus <file.lay> -entry <kernel>`")
 }

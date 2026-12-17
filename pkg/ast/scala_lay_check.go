@@ -1772,6 +1772,9 @@ func (c *scalaLayChecker) makeIdentityClassType(ci *scalaLayClassInfo) LayType {
 
 func checkGradBoundaryTuples(t LayType, where string) error {
 	t = t.Deref()
+	if !t.HasFloatLeaves() {
+		return nil
+	}
 	switch t.Kind {
 	case LayTuple:
 		for i, el := range t.Elems {

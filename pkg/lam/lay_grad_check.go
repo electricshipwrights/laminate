@@ -339,19 +339,18 @@ func verifyLayProblemGrad(
 			return nil
 		}
 		if cWork.Dialect == ast.DialectScala {
-			activeParamCount := 0
+			floatParamCount := 0
 			for pi := range inShapes {
-				isAct := (len(p.GradActive) == 0 || p.GradActive[pi]) && countTotalFloatLeaves(inShapes[pi]) > 0
-				if isAct {
-					activeParamCount++
+				if countTotalFloatLeaves(inShapes[pi]) > 0 {
+					floatParamCount++
 				}
 			}
 			validSlots := vjpOutShape.Kind == KindShape &&
-				((activeParamCount > 0 && len(vjpOutShape.SlotShapes) == activeParamCount) ||
-					(activeParamCount == 0 && len(vjpOutShape.SlotShapes) == 1 && vjpOutShape.SlotShapes[0].Kind == KindZeroCot))
+				((floatParamCount > 0 && len(vjpOutShape.SlotShapes) == floatParamCount) ||
+					(floatParamCount == 0 && len(vjpOutShape.SlotShapes) == 1 && vjpOutShape.SlotShapes[0].Kind == KindZeroCot))
 			if !validSlots {
-				res.Error = fmt.Sprintf("test #%d: VJP %s return type %s does not match %d active float-bearing parameters",
-					tIdx+1, vjpKD.Selector, vjpOutShape.String(), activeParamCount)
+				res.Error = fmt.Sprintf("test #%d: VJP %s return type %s does not match %d float-bearing parameters",
+					tIdx+1, vjpKD.Selector, vjpOutShape.String(), floatParamCount)
 				return nil
 			}
 		} else if vjpOutShape.Kind != KindShape || len(vjpOutShape.SlotShapes) != len(inShapes) {
@@ -461,7 +460,9 @@ func verifyLayProblemGrad(
 
 				isActive := len(p.GradActive) == 0 || p.GradActive[pi]
 				if !isActive {
-					if cWork.Dialect != ast.DialectScala && vjpOutShape.SlotShapes[pi].Kind != KindZeroCot {
+					if cWork.Dialect == ast.DialectScala {
+						gCursor += len(inS)
+					} else if vjpOutShape.SlotShapes[pi].Kind != KindZeroCot {
 						res.Error = fmt.Sprintf("test #%d: inactive parameter %q expected ZeroCot slot, got %s",
 							tIdx+1, kd.Params[pi].Name, vjpOutShape.SlotShapes[pi].String())
 						return nil

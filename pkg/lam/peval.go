@@ -98,6 +98,9 @@ type PEOptions struct {
 	// `SendModuleMethod` calls instead of inlining their primal bodies (used during AD lowering so custom
 	// `grad` overrides fire at every transitive call site per §7.2).
 	OpaqueMethods map[string]PEOpaqueMethodSig
+	// KeepDynamicSelectFaults leaves a constant fault in one arm of a `select` with a runtime condition as a residual
+	// runtime fault (§6.2 discards it when that arm is not chosen) instead of reporting it at compile time.
+	KeepDynamicSelectFaults bool
 }
 
 // PEOpaqueMethodSig describes the concrete parameter and return shapes of an opaque module method in `PEOptions`.
@@ -1564,7 +1567,7 @@ func buildInRangeFloatExpr(dialect ast.SyntaxDialect, fk Kind, val float64, expl
 }
 
 func peFloatExpr(dialect ast.SyntaxDialect, fk Kind, val float64) ast.Expr {
-	lit := ast.Expr{Kind: ast.ExprFloat, FloatVal: val}
+	lit := ast.Expr{Kind: ast.ExprFloat, FloatVal: val, FloatFolded: fk == KindFloat || fk == KindFloat64}
 	switch fk {
 	case KindFloat64:
 		return astPrimD(dialect, ast.OpToF64, lit)
@@ -2067,7 +2070,7 @@ func (pe *partialEvaluator) evalExpr(b *peBuilder, e ast.Expr, env *peEnv) (peVa
 		return peKnownInt(int32(e.IntVal)), nil
 	case ast.ExprFloat:
 		fv := peKnownFloat(KindFloatLit, e.FloatVal)
-		if pe.dialect() == ast.DialectScala && e.FloatVal != 0 {
+		if pe.dialect() == ast.DialectScala && e.FloatVal != 0 && !e.FloatFolded {
 			absV := math.Abs(e.FloatVal)
 			if absV < 1e-28 || absV > 1e35 {
 				fv.hasOutOfDF64Lit = true
@@ -4051,6 +4054,17 @@ func (pe *partialEvaluator) evalSelect(b *peBuilder, cond, tVal, fVal peVal) (pe
 	}
 	// Dynamic condition: if any leaf of either arm carries a compile-time `KnownFault`, that `KnownFault` remains live
 	// behind a dynamic branchless `select` condition.
+	if pe.opts.KeepDynamicSelectFaults {
+		tf, _ := firstFaultInVal(tv)
+		ff, _ := firstFaultInVal(fv)
+		if tf != FaultNone || ff != FaultNone {
+			e, err := makeLazySelectExpr(cond, tVal, fVal)(b)
+			if err != nil {
+				return peVal{}, err
+			}
+			return peDynamicFromExpr(b, e, uShape), nil
+		}
+	}
 	if mf, fmsg := firstFaultInVal(tv); mf != FaultNone {
 		mf2, _ := firstFaultInVal(fv)
 		return peAttachLazyExprToFaultVal(peFaultWithShape(uShape, mf|mf2, fmsg), makeLazySelectExpr(cond, tVal, fVal)), nil
