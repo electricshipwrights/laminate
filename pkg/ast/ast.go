@@ -721,7 +721,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				if !ok {
 					return fmt.Errorf("shape %s references unknown shape %q", s.Name, t.Name)
 				}
-				if len(depSh.DimParams) > 0 && len(s.DimParams) == 0 {
+				if len(depSh.DimParams) > 0 && len(s.DimParams) == 0 && !(s.IsSynthesized && typeArgsAllLiteral(t)) {
+					// A synthesized `Grad`/`Tape` for a kernel with no symbolic dimensions may hold a
+					// fixed-size container such as `Lt[3]` (#18); it is never a buffer element.
 					return fmt.Errorf("value shape %s cannot contain parameterized container shape %s", s.Name, depSh.Name)
 				}
 				for _, arg := range t.TypeArgs {
@@ -2153,4 +2155,17 @@ func IsGeneratedADKernel(c *Corpus, kd KernelDecl) bool {
 		}
 	}
 	return len(reserved) > 0 && KernelReferencesShapes(kd, reserved)
+}
+
+// typeArgsAllLiteral reports whether every dimension argument of t is a
+// literal size (`Lt[3]`), with no symbolic dimension (`Lt[N]`).
+func typeArgsAllLiteral(t TypeExpr) bool {
+	for _, arg := range t.TypeArgs {
+		for _, atom := range arg.Atoms {
+			if atom == "" || isASCIIUpper(atom[0]) {
+				return false
+			}
+		}
+	}
+	return true
 }

@@ -949,6 +949,11 @@ func shapeDeclHasLayBufSlot(sd ast.ShapeDecl) bool {
 					return true
 				}
 			}
+		case ast.TypeNamed:
+			// Only container shapes take dimension arguments (`Lt[3]`, `Lt[N]`); value
+			// shapes carry precision in Prec / ValTypeArgs. A slot holding one makes
+			// this shape a container too, e.g. a synthesized Grad for `st: Lt[3]` (#18).
+			return len(t.TypeArgs) > 0
 		}
 		return false
 	}
