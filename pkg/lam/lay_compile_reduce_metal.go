@@ -1864,7 +1864,7 @@ func buildMetalUnzip1DStage(
 	for _, bl := range bindLines {
 		hostLines = append(hostLines, "    "+bl)
 	}
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setBytes:&_a length:sizeof(_a) atIndex:%d];", argsSlot))
+	hostLines = append(hostLines, fmt.Sprintf("    lam_bind_args(enc, dev, &_a, sizeof(_a), %d);", argsSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:fault_buf offset:0 atIndex:%d];", fltSlot))
 	hostLines = append(hostLines, fmt.Sprintf("    NSUInteger _tg = psos[%d].maxTotalThreadsPerThreadgroup; if (_tg > 256) _tg = 256; if (_tg == 0) _tg = 1;", psoIdx))
 	hostLines = append(hostLines, "    [enc dispatchThreads:MTLSizeMake((NSUInteger)_a._stage_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(_tg, 1, 1)];")

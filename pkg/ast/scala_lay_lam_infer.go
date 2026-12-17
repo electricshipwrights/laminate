@@ -57,21 +57,26 @@ type lamCallSpecRecord struct {
 }
 
 type layBodyChecker struct {
-	chk             *scalaLayChecker
-	pkg             *scalaLayPkg
-	scope           *scalaLayFileScope
-	tEnv            layTypeParamEnv
-	defaultFile     string
-	sawStageOp      bool
-	closureLayCalls []closureLayCallSite
-	metas           []*layFloatMeta
-	litMetaByExpr   map[*Expr]*layFloatMeta
-	genericCalls    map[*Expr]*layGenericCallRecord
-	sumElemTypes    map[*Expr]LayType
-	lamConstSites   map[*Expr]LayType
-	lamCallSites    map[*Expr]lamCallSpecRecord
-	castResultTypes map[*Expr]LayType
-	lamCallStack    map[string]bool
+	chk              *scalaLayChecker
+	pkg              *scalaLayPkg
+	scope            *scalaLayFileScope
+	tEnv             layTypeParamEnv
+	defaultFile      string
+	sawStageOp       bool
+	closureLayCalls  []closureLayCallSite
+	metas            []*layFloatMeta
+	litMetaByExpr    map[*Expr]*layFloatMeta
+	genericCalls     map[*Expr]*layGenericCallRecord
+	sumElemTypes     map[*Expr]LayType
+	lamConstSites    map[*Expr]LayType
+	lamCallSites     map[*Expr]lamCallSpecRecord
+	castResultTypes  map[*Expr]LayType
+	lamCallStack     map[string]bool
+	lamAbstractDepth int
+	calledMonoKeys   []string
+	lamSpecLits      map[*Expr]*layFloatMeta
+	lamSpecConsts    map[*Expr]LayType
+	lamSpecCalls     map[*Expr]lamCallSpecRecord
 }
 
 func (c *scalaLayChecker) newBodyChecker(pkg *scalaLayPkg, sc *scalaLayFileScope, tps []ScalaTypeParam, file string) *layBodyChecker {
@@ -1726,9 +1731,14 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 	mName := base.Selector
 
 	// 1. `case class` field access (`z.re`, `mesh.cells`, `arrHolder.arr(i)`):
-	if (rt.Kind == LayStruct || rt.Kind == LayContainer) && len(base.Args) == 0 && len(base.CallTypeArgs) == 0 {
+	if (rt.Kind == LayStruct || rt.Kind == LayContainer) && len(base.CallTypeArgs) == 0 {
 		for _, f := range rt.Fields {
 			if f.Name == mName {
+				ftk := f.Type.Deref().Kind
+				isIndexableField := ftk == LayArr || ftk == LayBuf || ftk == LayBuf2D || ftk == LayView
+				if len(base.Args) > 0 && !isIndexableField {
+					break
+				}
 				fldSend := Expr{
 					Kind:     ExprSend,
 					Receiver: base.Receiver,
@@ -1737,7 +1747,15 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 					Line:     base.Line,
 					Col:      base.Col,
 				}
-				resE, resV, err := bc.applyIndexingChain(fldSend, layTypedVal{ty: f.Type}, extra, env, expected, inClosure)
+				clauses := extra
+				if len(base.Args) > 0 {
+					clauses = append([]pendingClause{{
+						args:       base.Args,
+						argNames:   base.ArgNames,
+						namedCount: base.NamedArgCount,
+					}}, extra...)
+				}
+				resE, resV, err := bc.applyIndexingChain(fldSend, layTypedVal{ty: f.Type}, clauses, env, expected, inClosure)
 				if err != nil {
 					return layTypedVal{}, err
 				}

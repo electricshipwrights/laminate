@@ -674,3 +674,195 @@ kernel def evalBoth[N](xs32: Buf[F32, N], xs64: Buf[F64, N]): (F32, F64) = {
 		t.Fatalf("s64 got %.15g, want 31.25", outs[0].Right.AsF64())
 	}
 }
+
+func TestPR11SecondReviewRegressions(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "laminate.toml"), []byte("[project]\nname = \"pr11rev\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := filepath.Join(ws, "s1")
+	if err := os.MkdirAll(pkgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	lamSrc := `
+package s1
+
+val Tenth = 0.1
+val Tab = Arr(0.1, 0.2, 0.3)
+def pt(i) = if (i > 0) Tenth else Tab(i)
+def fCast(x) = (x * 0.1).toF64
+
+case class Vec2(x, y) {
+  def norm = (x * x + y * y).sqrt
+}
+def ff(v) = v.norm
+`
+	laySrc := `
+package s1
+
+case class Container[N](pts: Buf[F64, N])
+extension [N](m: Container[N]) {
+  def norm: F64 = m.pts.view.sum
+}
+
+case class Holder(v: Arr[F64, 3], y: I32)
+
+kernel def k1(a: F64): F64 = (a * Tab(2) - 0.3) * 1000000000.0
+
+kernel def k3[N](v: Buf[F64, N], i: I32): Buf[F64, N] =
+  v.view.map { x => (x * pt(i) - 0.1) * 1000000000.0 }.toBuf
+
+kernel def kCast(a: F32): F64 = fCast(a)
+
+kernel def kStrat[N](m: Container[N]): F64 =
+  m.norm + m.pts.view.map { x => ff(Vec2(x, 0.0)) }.sum
+
+kernel def kUnzipBig[N](xs: Buf[F32, N], t: Arr[F32, 1100]): (Buf[F32, N], Buf[F32, N]) =
+  xs.view.map { x => (x + t(1099), x) }.unzipToBuf
+
+kernel def kMappedSize[N](xs: Buf[I32, N]): I32 =
+  xs.view.map { x => 10 / x }.size
+
+kernel def kArrFieldIdx(s: Holder): F64 =
+  s.v(1) + s.y.toF64
+`
+	if err := os.WriteFile(filepath.Join(pkgDir, "s1.lam"), []byte(lamSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	layPath := filepath.Join(pkgDir, "s1.lay")
+	if err := os.WriteFile(layPath, []byte(laySrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := ast.LoadScalaLayFile(layPath)
+	if err != nil {
+		t.Fatalf("LoadScalaLayFile: %v", err)
+	}
+	km := c.KernelMap()
+
+	// 1. F64 uses of `.lam` constants must NOT round to F32 on c-emu or Metal (`1e9`-amplified error == 0).
+	t.Run("lam_constants_true_f64_precision", func(t *testing.T) {
+		planK1, err := LowerLayKernel(c, km["k1"])
+		if err != nil {
+			t.Fatalf("LowerLayKernel(k1): %v", err)
+		}
+		outsK1 := runScalaLay4Backends(t, planK1, nil, [][]Value{{Float64Val(1.0)}}, 1e-4, 1e-4)
+		if math.Abs(outsK1[0].AsF64()) > 1e-4 {
+			t.Fatalf("k1(1.0) rounded Tab(2) to F32: got %.15g, want 0", outsK1[0].AsF64())
+		}
+
+		planK3, err := LowerLayKernel(c, km["k3"])
+		if err != nil {
+			t.Fatalf("LowerLayKernel(k3): %v", err)
+		}
+		v1, _ := ArrayVal([]Value{Float64Val(1.0)})
+		outsK3 := runScalaLay4Backends(t, planK3, nil, [][]Value{
+			{v1, IntVal(1)},
+			{v1, IntVal(0)},
+		}, 1e-4, 1e-4)
+		if math.Abs(outsK3[0].Elems[0].AsF64()) > 1e-4 {
+			t.Fatalf("k3([1.0], 1) rounded Tenth to F32: got %.15g, want 0", outsK3[0].Elems[0].AsF64())
+		}
+		if math.Abs(outsK3[1].Elems[0].AsF64()) > 1e-4 {
+			t.Fatalf("k3([1.0], 0) rounded Tab(0) to F32: got %.15g, want 0", outsK3[1].Elems[0].AsF64())
+		}
+	})
+
+	// 2. `def f(x) = (x * 0.1).toF64` called with `a: F32`.
+	t.Run("lam_f32_to_f64_cast_helper", func(t *testing.T) {
+		plan, err := LowerLayKernel(c, km["kCast"])
+		if err != nil {
+			t.Fatalf("LowerLayKernel(kCast): %v", err)
+		}
+		outs := runScalaLay4Backends(t, plan, nil, [][]Value{{FloatVal(2.0)}}, 1e-6, 1e-6)
+		want := float64(float32(2.0) * float32(0.1))
+		if math.Abs(outs[0].AsF64()-want) > 1e-7 {
+			t.Fatalf("kCast(2.0f) = %.15g, want %.15g", outs[0].AsF64(), want)
+		}
+	})
+
+	// 3. Stage extension `Container.norm` must not block per-thread `Vec2.norm`.
+	t.Run("stage_extension_receiver_scoped_stratification", func(t *testing.T) {
+		plan, err := LowerLayKernel(c, km["kStrat"])
+		if err != nil {
+			t.Fatalf("LowerLayKernel(kStrat): %v", err)
+		}
+		pts, _ := ArrayVal([]Value{Float64Val(3.0), Float64Val(4.0)})
+		cont, err := ShapeVal(NominalShape("Container", []string{"2"}, []string{"pts"}, []Shape{pts.Shape}), []Value{pts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		outs := runScalaLay4Backends(t, plan, nil, [][]Value{{cont}}, 1e-12, 1e-12)
+		if math.Abs(outs[0].AsF64()-14.0) > 1e-12 {
+			t.Fatalf("kStrat = %.15g, want 14.0", outs[0].AsF64())
+		}
+	})
+
+	// 4. `unzipToBuf` with >4 KB captured `Arr[F32, 1100]`.
+	t.Run("unzip_to_buf_large_capture_over_4kb", func(t *testing.T) {
+		plan, err := LowerLayKernel(c, km["kUnzipBig"])
+		if err != nil {
+			t.Fatalf("LowerLayKernel(kUnzipBig): %v", err)
+		}
+		xs, _ := ArrayVal([]Value{FloatVal(1.0), FloatVal(2.0)})
+		tElems := make([]Value, 1100)
+		for i := range tElems {
+			tElems[i] = FloatVal(float32(i))
+		}
+		tArr, _ := ArrayVal(tElems)
+		outs := runScalaLay4Backends(t, plan, nil, [][]Value{{xs, tArr}}, 1e-5, 1e-5)
+		if math.Abs(outs[0].Left.Elems[0].AsF64()-1100.0) > 1e-5 || math.Abs(outs[0].Right.Elems[1].AsF64()-2.0) > 1e-5 {
+			t.Fatalf("kUnzipBig unexpected output: %s", outs[0].String())
+		}
+	})
+
+	// 5. `.size` on `LayViewMap` must not evaluate mapped elements or fault on C / Metal.
+	t.Run("mapped_view_size_no_element_eval", func(t *testing.T) {
+		plan, err := LowerLayKernel(c, km["kMappedSize"])
+		if err != nil {
+			t.Fatalf("LowerLayKernel(kMappedSize): %v", err)
+		}
+		xs, _ := ArrayVal([]Value{IntVal(1), IntVal(0), IntVal(2)})
+		outs := runScalaLay4Backends(t, plan, nil, [][]Value{{xs}}, 0, 0)
+		if outs[0].I32 != 3 {
+			t.Fatalf("kMappedSize([1,0,2]) = %d, want 3", outs[0].I32)
+		}
+	})
+
+	// 6. Direct `Arr`-field indexing `s.v(1)`.
+	t.Run("direct_arr_field_indexing", func(t *testing.T) {
+		plan, err := LowerLayKernel(c, km["kArrFieldIdx"])
+		if err != nil {
+			t.Fatalf("LowerLayKernel(kArrFieldIdx): %v", err)
+		}
+		arr3, _ := ArrayVal([]Value{Float64Val(10.0), Float64Val(25.5), Float64Val(30.0)})
+		hSh := NominalShape("Holder", nil, []string{"v", "y"}, []Shape{arr3.Shape, ScalarShape(KindInt)})
+		holder, err := ShapeVal(hSh, []Value{arr3, IntVal(4)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		outs := runScalaLay4Backends(t, plan, nil, [][]Value{{holder}}, 1e-12, 1e-12)
+		if math.Abs(outs[0].AsF64()-29.5) > 1e-12 {
+			t.Fatalf("kArrFieldIdx = %.15g, want 29.5", outs[0].AsF64())
+		}
+	})
+
+	// 7. Self-applied block `sapp { g => g(g) }` must return a normal error rather than overflowing stack.
+	t.Run("self_applied_block_depth_guard", func(t *testing.T) {
+		badDir := filepath.Join(ws, "badomega")
+		if err := os.MkdirAll(badDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badDir, "b.lam"), []byte("package badomega\ndef sapp(f) = f(f)\ndef omega(x) = sapp { g => g(g) } + x\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		badLay := filepath.Join(badDir, "b.lay")
+		if err := os.WriteFile(badLay, []byte("package badomega\nkernel def k(x: F64): F64 = omega(x)\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ast.LoadScalaLayFile(badLay); err == nil {
+			t.Fatalf("expected error on self-applied closure sapp { g => g(g) }, got nil")
+		}
+	})
+}

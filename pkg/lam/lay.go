@@ -636,7 +636,7 @@ func firstPhysicalLeafOfView(v *LayBufView) *LayBufView {
 	switch v.Kind {
 	case LayViewPhysical:
 		return v
-	case LayViewShift3D:
+	case LayViewShift3D, LayViewMap:
 		return firstPhysicalLeafOfView(v.Base)
 	case LayViewZip:
 		if l := firstPhysicalLeafOfView(v.Left); l != nil {
@@ -2159,6 +2159,8 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		var capBuf LayCapturedBuf
 		if physLeaf := firstPhysicalLeafOfView(view); physLeaf != nil {
 			capBuf = LayCapturedBuf{VarName: "_len_buf", BufID: physLeaf.BufID, ElemShape: physLeaf.ElemShape, Dim: physLeaf.Dim}
+		} else if len(l.dimHostVars) > 0 {
+			return l.emitLayDimHostVal(view.Dim), nil
 		} else {
 			physID := l.materializeViewToPhysical(view)
 			capBuf = LayCapturedBuf{VarName: "_len_buf", BufID: physID, ElemShape: view.ElemShape, Dim: view.Dim}

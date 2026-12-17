@@ -680,12 +680,16 @@ type scalaLayChecker struct {
 	classVisiting map[string]bool
 
 	// Monomorphization state:
-	nextMetaID      int
-	monoLayStructs  map[string]ShapeDecl // key -> concrete `ShapeDecl` for parameterized `.lay`-only value structs
-	monoLayMethods  map[string]MethodDecl
-	extraLamMethods map[string]MethodDecl
-	monoVisiting    map[string]bool
-	monoQueue       []func() error
+	nextMetaID        int
+	monoLayStructs    map[string]ShapeDecl // key -> concrete `ShapeDecl` for parameterized `.lay`-only value structs
+	monoLayMethods    map[string]MethodDecl
+	monoCalleeKeys    map[string][]string
+	extraLamConsts    map[string]ConstDecl
+	extraLamMethods   map[string]MethodDecl
+	f64LamConstCache  map[string]string
+	f64LamMethodCache map[string]string
+	monoVisiting      map[string]bool
+	monoQueue         []func() error
 }
 
 func checkAndMonomorphizeScalaLay(
@@ -710,7 +714,11 @@ func checkAndMonomorphizeScalaLay(
 		classVisiting:     map[string]bool{},
 		monoLayStructs:    map[string]ShapeDecl{},
 		monoLayMethods:    map[string]MethodDecl{},
+		monoCalleeKeys:    map[string][]string{},
+		extraLamConsts:    map[string]ConstDecl{},
 		extraLamMethods:   map[string]MethodDecl{},
+		f64LamConstCache:  map[string]string{},
+		f64LamMethodCache: map[string]string{},
 		monoVisiting:      map[string]bool{},
 	}
 
