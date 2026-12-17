@@ -1092,7 +1092,12 @@ kernel sumSq: f32 x -> f32 [ x * x ]
 		}
 	}
 
-	// 9. Also-Noticed #2: `lam check -backend both` accepts matching `vm=+Inf, c=+Inf` without reporting a mismatch.
+	// 9. Also-Noticed #2: `ValuesApproxEqual` matches `+Inf == +Inf` / `-Inf == -Inf`, and `makeInf:` raises unified `FAULT_NONFINITE`.
+	if !ValuesApproxEqual(FloatVal64(math.Inf(1)), FloatVal64(math.Inf(1)), 1e-13, 1e-13) ||
+		!ValuesApproxEqual(FloatVal64(math.Inf(-1)), FloatVal64(math.Inf(-1)), 1e-13, 1e-13) ||
+		ValuesApproxEqual(FloatVal64(math.Inf(1)), FloatVal64(math.Inf(-1)), 1e-13, 1e-13) {
+		t.Fatalf("Also-Noticed #2: expected ValuesApproxEqual to match identical signed infinities only")
+	}
 	cInf, err := ast.ParseCorpus(`
 kernel makeInf: f32 x -> f32 [ x exp ]
 `)
@@ -1101,9 +1106,9 @@ kernel makeInf: f32 x -> f32 [ x exp ]
 	}
 	if _, err := VerifyLamCorpus(cInf, []LamProblem{{
 		ID:    "makeInf:",
-		Tests: []LamTestCase{{In: []any{1000.0}, Out: []any{}}},
+		Tests: []LamTestCase{{In: []any{1000.0}, Fault: "FAULT_NONFINITE"}},
 	}}, true, checkMode); err != nil {
-		t.Fatalf("Also-Noticed #2: expected vm=+Inf, c=+Inf to match, got %v", err)
+		t.Fatalf("Also-Noticed #2: expected makeInf FAULT_NONFINITE parity across %s, got %v", checkMode, err)
 	}
 
 	// 10. Also-Noticed #3: `i32` inputs and results above `2^24` (`2082717209`, `-1`, `INT32_MAX`, `INT32_MIN`) preserve exact 32-bit values!
@@ -1236,11 +1241,12 @@ kernel threeScans: f32[N] xs -> f32[N] [
 				t.Fatalf("Inline #2 live Metal twoScans: N=7000 got (%v, err=%v), want last=21000", got7k.Elems[6999].F32, err)
 			}
 		}
-		// Cumulative overflow (3 * 7000 = 21000 > 16000) reports running total AND still writes `kernel.c`!
+		// Metal scratch overflow (N=18000 > 16000) fails Metal while still writing `kernel.c`!
 		overDir := filepath.Join(tmpDir, "over_bench")
-		_, _, overErr := BuildBenchmarkBinariesFromShapes(cChainScan, cChainScan.KernelMap()["threeScans:"], []Shape{sh7000}, sh7000, overDir)
-		if overErr == nil || !strings.Contains(overErr.Error(), "pushes total scratch") {
-			t.Fatalf("Inline #2: expected cumulative scratch overflow message 'pushes total scratch', got %v", overErr)
+		sh18k := ArrayShape(18000, ScalarShape(KindFloat))
+		_, _, overErr := BuildBenchmarkBinariesFromShapes(cChainScan, cChainScan.KernelMap()["threeScans:"], []Shape{sh18k}, sh18k, overDir)
+		if overErr == nil || !strings.Contains(overErr.Error(), "Metal per-thread memory limit") {
+			t.Fatalf("Inline #2: expected Metal scratch overflow error, got %v", overErr)
 		}
 		if _, statErr := os.Stat(filepath.Join(overDir, "kernel.c")); statErr != nil {
 			t.Fatalf("Inline #2: expected kernel.c to be written even when Metal scratch limit fails: %v", statErr)

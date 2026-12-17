@@ -205,8 +205,11 @@ func metalCompileCommand(binPath, srcPath string) (*exec.Cmd, error) {
 }
 
 type LamTestCase struct {
-	In  []any `json:"in"`
-	Out any   `json:"out"`
+	In             []any  `json:"in"`
+	Out            any    `json:"out,omitempty"`
+	Fault          string `json:"fault,omitempty"`
+	GradSkip       bool   `json:"grad_skip,omitempty"`
+	GradSkipReason string `json:"grad_skip_reason,omitempty"`
 }
 
 // DefaultG2Tol is the default relative/absolute parity tolerance (`1e-6`, G2).
@@ -216,13 +219,16 @@ const DefaultG2Tol = 1e-6
 const OracleVMvsCTol = 1e-13
 
 type LamProblem struct {
-	ID          string        `json:"id"`
-	Title       string        `json:"title"`
-	Effect      string        `json:"effect"`
-	Description string        `json:"description"`
-	Tol         float64       `json:"tol,omitempty"`
-	G3Budget    string        `json:"g3_budget,omitempty"`
-	Tests       []LamTestCase `json:"tests"`
+	ID             string        `json:"id"`
+	Title          string        `json:"title"`
+	Effect         string        `json:"effect"`
+	Description    string        `json:"description"`
+	Tol            float64       `json:"tol,omitempty"`
+	G3Budget       string        `json:"g3_budget,omitempty"`
+	GradActive     []bool        `json:"grad_active,omitempty"`
+	GradSkip       bool          `json:"grad_skip,omitempty"`
+	GradSkipReason string        `json:"grad_skip_reason,omitempty"`
+	Tests          []LamTestCase `json:"tests"`
 }
 
 type LamResult struct {
@@ -250,9 +256,10 @@ func LoadLamProblems(path string) ([]LamProblem, error) {
 
 // ParseJSONValue decodes an untyped Laminate Value from raw JSON (used by unit tests without a target Shape).
 func ParseJSONValue(raw any) (Value, error) {
+	if f, ok := parseSpecialJSONFloat(raw); ok {
+		return FloatVal64(f), nil
+	}
 	switch v := raw.(type) {
-	case float64:
-		return FloatVal64(v), nil
 	case bool:
 		return BoolVal(v), nil
 	case map[string]any:
@@ -396,20 +403,137 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 		}
 
 		for tIdx, tc := range p.Tests {
-			if tc.Out == nil {
+			var wantFault FaultMask
+			expectFault := strings.TrimSpace(tc.Fault) != ""
+			if expectFault {
+				var fErr error
+				wantFault, fErr = ParseFaultMask(tc.Fault)
+				if fErr != nil {
+					return nil, fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, fErr)
+				}
+			} else if tc.Out == nil {
 				res.Error = fmt.Sprintf("test #%d: missing expected \"out\" field in test fixture (use \"out\": [] for W_dyn-only probes)", tIdx+1)
 				if firstErr == nil {
 					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
 				break
 			}
-			inVals, inShapes, wantVal, outShape, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
+			rawOut := tc.Out
+			if expectFault {
+				rawOut = nil
+			}
+			inVals, inShapes, wantVal, outShape, err := SpecializeKernelFromJSON(c, kd, tc.In, rawOut)
 			if err != nil {
 				res.Error = fmt.Sprintf("test #%d: %v", tIdx+1, err)
 				if firstErr == nil {
 					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
 				break
+			}
+
+			checkCompileOnly := func(allowExpectedCompileFault bool) string {
+				checkErr := func(bLabel string, cErr error) string {
+					if cErr == nil {
+						return ""
+					}
+					if allowExpectedCompileFault {
+						if fm, ok := ExtractRuntimeFault(cErr); ok && fm == wantFault {
+							return ""
+						}
+					}
+					return fmt.Sprintf("test #%d: %s compiler rejected shape: %v", tIdx+1, bLabel, cErr)
+				}
+				if !runC {
+					if _, cErr := CompileKernel(c, kd, inShapes, outShape, TargetC); cErr != nil {
+						if msg := checkErr("C", cErr); msg != "" {
+							return msg
+						}
+					}
+				}
+				if !runCEmu {
+					if _, ceErr := CompileKernel(c, kd, inShapes, outShape, TargetCEmu); ceErr != nil {
+						if msg := checkErr("c-emu", ceErr); msg != "" {
+							return msg
+						}
+					}
+				}
+				if !runMetal {
+					if _, mErr := CompileKernel(c, kd, inShapes, outShape, TargetMetal); mErr != nil {
+						if msg := checkErr("Metal", mErr); msg != "" {
+							return msg
+						}
+					}
+				}
+				return ""
+			}
+
+			if expectFault {
+				if compMsg := checkCompileOnly(true); compMsg != "" {
+					res.Error = compMsg
+					if firstErr == nil {
+						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+					}
+					break
+				}
+				checkExpectedFault := func(bName string, val Value, bErr error) string {
+					if bErr == nil {
+						return fmt.Sprintf("test #%d (%s G6 fault parity): expected %s, got non-fault output %s",
+							tIdx+1, bName, wantFault.String(), val.String())
+					}
+					gotFault, ok := ExtractRuntimeFault(bErr)
+					if !ok {
+						return fmt.Sprintf("test #%d (%s G6 fault parity): expected %s, got non-fault error: %v",
+							tIdx+1, bName, wantFault.String(), bErr)
+					}
+					if gotFault != wantFault {
+						return fmt.Sprintf("test #%d (%s G6 fault parity): expected %s, got %s",
+							tIdx+1, bName, wantFault.String(), gotFault.String())
+					}
+					return ""
+				}
+				if runVM {
+					vm := NewVM(c)
+					v, bErr := vm.EvalKernel(kd, inVals)
+					if msg := checkExpectedFault("vm", v, bErr); msg != "" {
+						res.Error = msg
+						if firstErr == nil {
+							firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+						}
+						break
+					}
+				}
+				if runC {
+					v, bErr := EvalCompiledCKernel(c, kd, inVals, outShape)
+					if msg := checkExpectedFault("c", v, bErr); msg != "" {
+						res.Error = msg
+						if firstErr == nil {
+							firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+						}
+						break
+					}
+				}
+				if runCEmu {
+					v, bErr := EvalCompiledCEmuKernel(c, kd, inVals, outShape)
+					if msg := checkExpectedFault("c-emu", v, bErr); msg != "" {
+						res.Error = msg
+						if firstErr == nil {
+							firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+						}
+						break
+					}
+				}
+				if runMetal {
+					v, bErr := EvalCompiledMetalKernel(c, kd, inVals, outShape)
+					if msg := checkExpectedFault("metal", v, bErr); msg != "" {
+						res.Error = msg
+						if firstErr == nil {
+							firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+						}
+						break
+					}
+				}
+				res.Passed++
+				continue
 			}
 
 			var vmVal, cVal, cEmuVal, metalVal Value
@@ -438,28 +562,28 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 					}
 					break
 				}
-			} else {
-				if _, cErr := CompileKernel(c, kd, inShapes, outShape, TargetC); cErr != nil {
-					res.Error = fmt.Sprintf("test #%d: C compiler rejected shape: %v", tIdx+1, cErr)
-					if firstErr == nil {
-						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
-					}
-					break
+			}
+
+			if compMsg := checkCompileOnly(false); compMsg != "" {
+				res.Error = compMsg
+				if firstErr == nil {
+					firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 				}
+				break
+			}
+
+			formatSplitBackendFault := func(bName string, bErr error) string {
+				if fm, ok := ExtractRuntimeFault(bErr); ok && runC && (fm&(FaultNonFinite|FaultDivZero)) != 0 {
+					return fmt.Sprintf("test #%d (%s G6 fault parity): raised %s while 64-bit C oracle succeeded — check for missing 'f64' widening on cancellation or f32 overflow (%v)",
+						tIdx+1, bName, fm.String(), bErr)
+				}
+				return fmt.Sprintf("test #%d (%s): %v", tIdx+1, bName, bErr)
 			}
 
 			if runCEmu {
 				cEmuVal, err = EvalCompiledCEmuKernel(c, kd, inVals, outShape)
 				if err != nil {
-					res.Error = fmt.Sprintf("test #%d (c-emu): %v", tIdx+1, err)
-					if firstErr == nil {
-						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
-					}
-					break
-				}
-			} else {
-				if _, ceErr := CompileKernel(c, kd, inShapes, outShape, TargetCEmu); ceErr != nil {
-					res.Error = fmt.Sprintf("test #%d: c-emu compiler rejected shape: %v", tIdx+1, ceErr)
+					res.Error = formatSplitBackendFault("c-emu", err)
 					if firstErr == nil {
 						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
@@ -470,15 +594,7 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 			if runMetal {
 				metalVal, err = EvalCompiledMetalKernel(c, kd, inVals, outShape)
 				if err != nil {
-					res.Error = fmt.Sprintf("test #%d (metal): %v", tIdx+1, err)
-					if firstErr == nil {
-						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
-					}
-					break
-				}
-			} else {
-				if _, mErr := CompileKernel(c, kd, inShapes, outShape, TargetMetal); mErr != nil {
-					res.Error = fmt.Sprintf("test #%d: Metal compiler rejected shape: %v", tIdx+1, mErr)
+					res.Error = formatSplitBackendFault("metal", err)
 					if firstErr == nil {
 						firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
 					}
@@ -694,9 +810,12 @@ func runCompiledCKernel(ck *CompiledKernel, inVals []Value) (Value, error) {
 	driverSrc := ck.Source + fmt.Sprintf(`
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
 int main(int argc, char** argv) {
     double* in_buf = (double*)calloc(%d, sizeof(double));
     double* out_buf = (double*)calloc(%d, sizeof(double));
+    double* out_buf2 = (double*)calloc(%d, sizeof(double));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
     if (%d > 0 && (fread(in_buf, sizeof(double), %d, fi) != %d || fgetc(fi) != EOF)) {
@@ -705,14 +824,29 @@ int main(int argc, char** argv) {
         return 3;
     }
     fclose(fi);
-    %s(in_buf, out_buf);
+    uint32_t fault1 = 0u, fault2 = 0u;
+    %s(in_buf, out_buf, &fault1);
+    %s(in_buf, out_buf2, &fault2);
+    if (fault1 != fault2) {
+        fprintf(stderr, "LAM_G5_MISMATCH: fault1=0x%%x fault2=0x%%x\n", fault1, fault2);
+        return 71;
+    }
+    if (fault1 != 0u) {
+        fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault1);
+        return 70;
+    }
+    if (%d > 0 && memcmp(out_buf, out_buf2, (size_t)%d * sizeof(double)) != 0) {
+        fprintf(stderr, "LAM_G5_MISMATCH: repeat C99 output bytes differed\n");
+        return 71;
+    }
     FILE* fo = fopen(argv[2], "wb");
     if (!fo) return 2;
     if (%d > 0) fwrite(out_buf, sizeof(double), %d, fo);
     fclose(fo);
     return 0;
 }
-`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), ck.InFloats, ck.InFloats, ck.InFloats, ck.InFloats, ck.FnName, ck.OutFloats, ck.OutFloats)
+`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), maxInt(1, ck.OutFloats),
+		ck.InFloats, ck.InFloats, ck.InFloats, ck.InFloats, ck.FnName, ck.FnName, ck.OutFloats, ck.OutFloats, ck.OutFloats, ck.OutFloats)
 
 	cPath := filepath.Join(tmpDir, "kern.c")
 	binPath := filepath.Join(tmpDir, "kern")
@@ -728,6 +862,9 @@ int main(int argc, char** argv) {
 	}
 	runCmd := exec.Command(binPath, inPath, outPath)
 	if out, err := runCmd.CombinedOutput(); err != nil {
+		if fErr := parseRunnerFaultOutput("c", string(out)); fErr != nil {
+			return Value{}, fErr
+		}
 		return Value{}, fmt.Errorf("C kernel execution failed: %v (%s)", err, string(out))
 	}
 	outFlat, err := readFloat64File(outPath, ck.OutFloats)
@@ -758,9 +895,12 @@ func runCompiledCEmuKernel(ck *CompiledKernel, inVals []Value) (Value, error) {
 	driverSrc := ck.Source + fmt.Sprintf(`
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
 int main(int argc, char** argv) {
     float* in_buf = (float*)calloc(%d, sizeof(float));
     float* out_buf = (float*)calloc(%d, sizeof(float));
+    float* out_buf2 = (float*)calloc(%d, sizeof(float));
     FILE* fi = fopen(argv[1], "rb");
     if (!fi) return 1;
     if (%d > 0 && (fread(in_buf, sizeof(float), %d, fi) != %d || fgetc(fi) != EOF)) {
@@ -769,14 +909,29 @@ int main(int argc, char** argv) {
         return 3;
     }
     fclose(fi);
-    %s(in_buf, out_buf);
+    uint32_t fault1 = 0u, fault2 = 0u;
+    %s(in_buf, out_buf, &fault1);
+    %s(in_buf, out_buf2, &fault2);
+    if (fault1 != fault2) {
+        fprintf(stderr, "LAM_G5_MISMATCH: fault1=0x%%x fault2=0x%%x\n", fault1, fault2);
+        return 71;
+    }
+    if (fault1 != 0u) {
+        fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault1);
+        return 70;
+    }
+    if (%d > 0 && memcmp(out_buf, out_buf2, (size_t)%d * sizeof(float)) != 0) {
+        fprintf(stderr, "LAM_G5_MISMATCH: repeat c-emu output bytes differed\n");
+        return 71;
+    }
     FILE* fo = fopen(argv[2], "wb");
     if (!fo) return 2;
     if (%d > 0) fwrite(out_buf, sizeof(float), %d, fo);
     fclose(fo);
     return 0;
 }
-`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), ck.InFloats, ck.InFloats, ck.InFloats, ck.InFloats, ck.FnName, ck.OutFloats, ck.OutFloats)
+`, maxInt(1, ck.InFloats), maxInt(1, ck.OutFloats), maxInt(1, ck.OutFloats),
+		ck.InFloats, ck.InFloats, ck.InFloats, ck.InFloats, ck.FnName, ck.FnName, ck.OutFloats, ck.OutFloats, ck.OutFloats, ck.OutFloats)
 
 	cPath := filepath.Join(tmpDir, "kern_emu.c")
 	binPath := filepath.Join(tmpDir, "kern_emu")
@@ -792,6 +947,9 @@ int main(int argc, char** argv) {
 	}
 	runCmd := exec.Command(binPath, inPath, outPath)
 	if out, err := runCmd.CombinedOutput(); err != nil {
+		if fErr := parseRunnerFaultOutput("c-emu", string(out)); fErr != nil {
+			return Value{}, fErr
+		}
 		return Value{}, fmt.Errorf("c-emu kernel execution failed: %v (%s)", err, string(out))
 	}
 	outWords, err := readWordsFile(outPath, ck.OutFloats)
@@ -827,6 +985,8 @@ func runCompiledMetalKernel(mKern *CompiledKernel, inVals []Value) (Value, error
 #import <Metal/Metal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
 
 static const char* kMetalSrc = "%s";
 
@@ -847,6 +1007,13 @@ int main(int argc, char** argv) {
         size_t outBytes = %d * sizeof(float);
         id<MTLBuffer> bIn = [dev newBufferWithLength:inBytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bOut = [dev newBufferWithLength:outBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bOut2 = [dev newBufferWithLength:outBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bFault1 = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bFault2 = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        memset([bOut contents], 0, outBytes);
+        memset([bOut2 contents], 0, outBytes);
+        *(uint32_t*)[bFault1 contents] = 0u;
+        *(uint32_t*)[bFault2 contents] = 0u;
 
         if (%d > 0) {
             FILE* fi = fopen(argv[1], "rb");
@@ -864,18 +1031,36 @@ int main(int argc, char** argv) {
         if (tgSize > nThreads) tgSize = nThreads;
         if (tgSize == 0) tgSize = 1;
 
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:bIn offset:0 atIndex:0];
-        [enc setBuffer:bOut offset:0 atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(nThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError) {
-            fprintf(stderr, "Metal execution error: %%s\n", [[cb.error localizedDescription] UTF8String]);
-            return 5;
+        for (int pass = 0; pass < 2; pass++) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bIn offset:0 atIndex:0];
+            [enc setBuffer:(pass == 0 ? bOut : bOut2) offset:0 atIndex:1];
+            [enc setBuffer:(pass == 0 ? bFault1 : bFault2) offset:0 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(nThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                fprintf(stderr, "Metal execution error: %%s\n", [[cb.error localizedDescription] UTF8String]);
+                return 5;
+            }
+        }
+
+        uint32_t fault1 = *(uint32_t*)[bFault1 contents];
+        uint32_t fault2 = *(uint32_t*)[bFault2 contents];
+        if (fault1 != fault2) {
+            fprintf(stderr, "LAM_G5_MISMATCH: fault1=0x%%x fault2=0x%%x\n", fault1, fault2);
+            return 71;
+        }
+        if (fault1 != 0u) {
+            fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault1);
+            return 70;
+        }
+        if (%d > 0 && memcmp([bOut contents], [bOut2 contents], (size_t)%d * sizeof(float)) != 0) {
+            fprintf(stderr, "LAM_G5_MISMATCH: repeat Metal GPU output bytes differed\n");
+            return 71;
         }
 
         FILE* fo = fopen(argv[2], "wb");
@@ -887,7 +1072,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 }
-`, escapedMSL, metalSafeCompileOptionsObjC, mKern.FnName, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats), mKern.InFloats, mKern.InFloats, mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.OutFloats, mKern.OutFloats)
+`, escapedMSL, metalSafeCompileOptionsObjC, mKern.FnName, maxInt(1, mKern.InFloats), maxInt(1, mKern.OutFloats),
+		mKern.InFloats, mKern.InFloats, mKern.InFloats, mKern.InFloats, maxInt(1, mKern.GridThreads), mKern.OutFloats, mKern.OutFloats, mKern.OutFloats, mKern.OutFloats)
 
 	mPath := filepath.Join(tmpDir, "run.m")
 	binPath := filepath.Join(tmpDir, "run_metal")
@@ -903,6 +1089,9 @@ int main(int argc, char** argv) {
 	}
 	runCmd := exec.Command(binPath, inPath, outPath)
 	if out, err := runCmd.CombinedOutput(); err != nil {
+		if fErr := parseRunnerFaultOutput("metal", string(out)); fErr != nil {
+			return Value{}, fErr
+		}
 		return Value{}, fmt.Errorf("Metal kernel execution failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	outWords, err := readWordsFile(outPath, mKern.OutFloats)
@@ -1308,6 +1497,7 @@ func buildBenchmarkBinariesInternal(c *ast.Corpus, kd ast.KernelDecl, inShapes [
 	cBenchSrc := cKern.Source + fmt.Sprintf(`
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <time.h>
 int main(int argc, char** argv) {
     int iters = (argc > 3) ? atoi(argv[3]) : 100;
@@ -1321,13 +1511,22 @@ int main(int argc, char** argv) {
         return 3;
     }
     fclose(fi);
-    %s(in_buf, out_buf);
+    uint32_t fault_bits = 0u;
+    %s(in_buf, out_buf, &fault_bits);
+    if (fault_bits != 0u) {
+        fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault_bits);
+        return 70;
+    }
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int it = 0; it < iters; it++) {
-        %s(in_buf, out_buf);
+        %s(in_buf, out_buf, &fault_bits);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (fault_bits != 0u) {
+        fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault_bits);
+        return 70;
+    }
     double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     printf("C_O3: iters=%%d grid_items=%d total_ms=%%.3f per_iter_ms=%%.4f items_per_sec=%%.0f\n",
            iters, elapsed_ms, elapsed_ms / iters, ((double)iters * %d) / (elapsed_ms / 1000.0));
@@ -1390,6 +1589,8 @@ int main(int argc, char** argv) {
         size_t outBytes = %d * sizeof(float);
         id<MTLBuffer> bIn = [dev newBufferWithLength:inBytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bOut = [dev newBufferWithLength:outBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bFault = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        *(uint32_t*)[bFault contents] = 0u;
 
         FILE* fi = fopen(argv[1], "rb");
         if (!fi) return 4;
@@ -1411,10 +1612,16 @@ int main(int argc, char** argv) {
             [enc setComputePipelineState:pso];
             [enc setBuffer:bIn offset:0 atIndex:0];
             [enc setBuffer:bOut offset:0 atIndex:1];
+            [enc setBuffer:bFault offset:0 atIndex:2];
             [enc dispatchThreads:MTLSizeMake(nThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            uint32_t fb = *(uint32_t*)[bFault contents];
+            if (fb != 0u) {
+                fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fb);
+                return 70;
+            }
         }
 
         double t0 = CACurrentMediaTime();
@@ -1425,12 +1632,18 @@ int main(int argc, char** argv) {
             [enc setComputePipelineState:pso];
             [enc setBuffer:bIn offset:0 atIndex:0];
             [enc setBuffer:bOut offset:0 atIndex:1];
+            [enc setBuffer:bFault offset:0 atIndex:2];
             [enc dispatchThreads:MTLSizeMake(nThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
             [enc endEncoding];
         }
         [cb commit];
         [cb waitUntilCompleted];
         double t1 = CACurrentMediaTime();
+        uint32_t fb = *(uint32_t*)[bFault contents];
+        if (fb != 0u) {
+            fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fb);
+            return 70;
+        }
         gpuTimeSec = cb.GPUEndTime - cb.GPUStartTime;
         double wallMs = (t1 - t0) * 1000.0;
         double gpuMs = gpuTimeSec * 1000.0;
@@ -1475,6 +1688,7 @@ int main(int argc, char** argv) {
 		cSimSrc := cKern.Source + fmt.Sprintf(`
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 int main(int argc, char** argv) {
@@ -1492,15 +1706,20 @@ int main(int argc, char** argv) {
     if (%d > 0) {
         memcpy(buf_b + %d, buf_a + %d, (size_t)%d * sizeof(double));
     }
+    uint32_t fault_bits = 0u;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     double* src = buf_a;
     double* dst = buf_b;
     for (int t = 0; t < steps; t++) {
-        %s(src, dst);
+        %s(src, dst, &fault_bits);
         double* tmp = src; src = dst; dst = tmp;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (fault_bits != 0u) {
+        fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault_bits);
+        return 70;
+    }
     double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     double mlups = ((double)steps * %d) / (elapsed_ms * 1000.0);
     printf("SIM_C_O3: steps=%%d cells=%d total_ms=%%.3f ms_per_step=%%.4f MLUPS=%%.2f\n",
@@ -1552,6 +1771,8 @@ int main(int argc, char** argv) {
         size_t bufBytes = %d * sizeof(float);
         id<MTLBuffer> bA = [dev newBufferWithLength:bufBytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bB = [dev newBufferWithLength:bufBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bFault = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        *(uint32_t*)[bFault contents] = 0u;
 
         FILE* fi = fopen(argv[1], "rb");
         if (!fi) return 4;
@@ -1576,10 +1797,16 @@ int main(int argc, char** argv) {
             [enc setComputePipelineState:pso];
             [enc setBuffer:bA offset:0 atIndex:0];
             [enc setBuffer:bB offset:0 atIndex:1];
+            [enc setBuffer:bFault offset:0 atIndex:2];
             [enc dispatchThreads:MTLSizeMake(nThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            uint32_t fb = *(uint32_t*)[bFault contents];
+            if (fb != 0u) {
+                fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fb);
+                return 70;
+            }
         }
 
         double t0 = CACurrentMediaTime();
@@ -1596,6 +1823,7 @@ int main(int argc, char** argv) {
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:src offset:0 atIndex:0];
                 [enc setBuffer:dst offset:0 atIndex:1];
+                [enc setBuffer:bFault offset:0 atIndex:2];
                 [enc dispatchThreads:MTLSizeMake(nThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
                 [enc endEncoding];
             }
@@ -1604,6 +1832,11 @@ int main(int argc, char** argv) {
             gpuTimeSec += (cb.GPUEndTime - cb.GPUStartTime);
         }
         double t1 = CACurrentMediaTime();
+        uint32_t fb = *(uint32_t*)[bFault contents];
+        if (fb != 0u) {
+            fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fb);
+            return 70;
+        }
         double wallMs = (t1 - t0) * 1000.0;
         double gpuMs = gpuTimeSec * 1000.0;
         if (gpuMs <= 0.0) gpuMs = wallMs;
@@ -1812,10 +2045,11 @@ func BuildPipelineBinariesFromShapes(c *ast.Corpus, stages []PipelineStage, inSh
 	cPipeSrc := cFullSrc + fmt.Sprintf(`
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 
-typedef void (*stage_fn_t)(const double* restrict, double* restrict);
+typedef void (*stage_fn_t)(const double* restrict, double* restrict, uint32_t* restrict);
 static const stage_fn_t kStages[%d] = { %s };
 static const int kSchedule[%d] = { %s };
 
@@ -1834,17 +2068,22 @@ int main(int argc, char** argv) {
     if (%d > 0) {
         memcpy(buf_b + %d, buf_a + %d, (size_t)%d * sizeof(double));
     }
+    uint32_t fault_bits = 0u;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     double* src = buf_a;
     double* dst = buf_b;
     for (int t = 0; t < steps; t++) {
         for (int s = 0; s < %d; s++) {
-            kStages[kSchedule[s]](src, dst);
+            kStages[kSchedule[s]](src, dst, &fault_bits);
             double* tmp = src; src = dst; dst = tmp;
         }
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (fault_bits != 0u) {
+        fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fault_bits);
+        return 70;
+    }
     double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     double mcups = ((double)steps * %d) / (elapsed_ms * 1000.0);
     double mdups = mcups * %d;
@@ -1922,6 +2161,8 @@ int main(int argc, char** argv) {
         size_t bufBytes = %d * sizeof(float);
         id<MTLBuffer> bA = [dev newBufferWithLength:bufBytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bB = [dev newBufferWithLength:bufBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bFault = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        *(uint32_t*)[bFault contents] = 0u;
 
         FILE* fi = fopen(argv[1], "rb");
         if (!fi) return 4;
@@ -1942,11 +2183,17 @@ int main(int argc, char** argv) {
                 [enc setComputePipelineState:psos[u]];
                 [enc setBuffer:bA offset:0 atIndex:0];
                 [enc setBuffer:bB offset:0 atIndex:1];
+                [enc setBuffer:bFault offset:0 atIndex:2];
                 [enc dispatchThreads:MTLSizeMake(nThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSizes[u], 1, 1)];
                 [enc endEncoding];
             }
             [cb commit];
             [cb waitUntilCompleted];
+            uint32_t fb = *(uint32_t*)[bFault contents];
+            if (fb != 0u) {
+                fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fb);
+                return 70;
+            }
         }
 
         double t0 = CACurrentMediaTime();
@@ -1967,6 +2214,7 @@ int main(int argc, char** argv) {
                     [enc setComputePipelineState:psos[u]];
                     [enc setBuffer:src offset:0 atIndex:0];
                     [enc setBuffer:dst offset:0 atIndex:1];
+                    [enc setBuffer:bFault offset:0 atIndex:2];
                     [enc dispatchThreads:MTLSizeMake(nThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSizes[u], 1, 1)];
                     [enc endEncoding];
                 }
@@ -1976,6 +2224,11 @@ int main(int argc, char** argv) {
             gpuTimeSec += (cb.GPUEndTime - cb.GPUStartTime);
         }
         double t1 = CACurrentMediaTime();
+        uint32_t fb = *(uint32_t*)[bFault contents];
+        if (fb != 0u) {
+            fprintf(stderr, "LAM_FAULT_BITS=0x%%x\n", fb);
+            return 70;
+        }
         double wallMs = (t1 - t0) * 1000.0;
         double gpuMs = gpuTimeSec * 1000.0;
         if (gpuMs <= 0.0) gpuMs = wallMs;
@@ -2088,7 +2341,11 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 		}
 		var sumWDyn, sumRaw, sumN float64
 		var probErr error
+		validTests := 0
 		for tIdx, tc := range p.Tests {
+			if strings.TrimSpace(tc.Fault) != "" {
+				continue
+			}
 			inVals, inShapes, _, _, err := SpecializeKernelFromJSON(c, kd, tc.In, tc.Out)
 			if err != nil {
 				probErr = fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
@@ -2100,6 +2357,7 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 				probErr = fmt.Errorf("kernel %s test #%d: %w", p.ID, tIdx+1, err)
 				break
 			}
+			validTests++
 			nPrim := PrimaryItemCount(inShapes, outVal.Shape)
 			rawOps := vm.DynamicOpCost()
 			sumRaw += rawOps
@@ -2112,10 +2370,13 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 			}
 			continue
 		}
-		nt := float64(len(p.Tests))
+		if validTests == 0 {
+			continue
+		}
+		nt := float64(validTests)
 		st := EntryDynamicStat{
 			ProblemID:      p.ID,
-			TestsEvaluated: len(p.Tests),
+			TestsEvaluated: validTests,
 			MeanRawOps:     sumRaw / nt,
 			MeanPrimaryN:   sumN / nt,
 			WDyn:           sumWDyn / nt,

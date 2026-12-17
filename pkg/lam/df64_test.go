@@ -1133,7 +1133,7 @@ kernel divByOverflowExp: f64 x -> f64 [
 		}
 		kdTrig := cExt.KernelMap()["extremeTrig:"]
 		outPair := PairShape(ScalarShape(KindFloat64), ScalarShape(KindFloat64))
-		for _, badX := range []float64{8589934593.0, 1e22, -1e30, 1e100} {
+		for _, badX := range []float64{8589934593.0, 1e22, -1e30, 3e38} {
 			if _, err := NewVM(cExt).EvalKernel(kdTrig, []Value{Float64Val(badX)}); err == nil || !strings.Contains(err.Error(), "radian domain") {
 				t.Fatalf("expected VM to trap out-of-domain trig arg %g, got %v", badX, err)
 			}
@@ -1246,22 +1246,27 @@ kernel badSin: f64 x -> f64 [ x sin ]
 `
 	cOOD := parseTestCorpus(t, srcOOD)
 	kdOOD := cOOD.KernelMap()["badSin:"]
-	for _, xv := range []float64{1e22, -1e30, 1e100} {
+	for _, xv := range []float64{1e22, -1e30, 3e38, 1e100} {
+		wantDF64Fault := FaultDomain
+		if math.Abs(xv) > math.MaxFloat32 {
+			wantDF64Fault = FaultNonFinite
+		}
 		if _, err := NewVM(cOOD).EvalKernel(kdOOD, []Value{Float64Val(xv)}); err == nil {
-			t.Fatalf("expected VM trap on %g sin", xv)
+			t.Fatalf("expected VM fault on %g sin", xv)
 		}
 		if HasCCompiler() {
 			if _, err := EvalCompiledCKernel(cOOD, kdOOD, []Value{Float64Val(xv)}, ScalarShape(KindFloat64)); err == nil {
-				t.Fatalf("expected TargetC trap on %g sin", xv)
+				t.Fatalf("expected TargetC fault on %g sin", xv)
 			}
-			if _, err := EvalCompiledCEmuKernel(cOOD, kdOOD, []Value{Float64Val(xv)}, ScalarShape(KindFloat64)); err == nil {
-				t.Fatalf("expected TargetCEmu trap on %g sin", xv)
+			_, ceErr := EvalCompiledCEmuKernel(cOOD, kdOOD, []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
+			if fm, ok := ExtractRuntimeFault(ceErr); !ok || fm != wantDF64Fault {
+				t.Fatalf("expected TargetCEmu %g sin -> %s, got %v", xv, wantDF64Fault.String(), ceErr)
 			}
 		}
 		if HasMetalDevice() {
-			mtlVal, err := EvalCompiledMetalKernel(cOOD, kdOOD, []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
-			if err != nil || mtlVal.AsF64() != 0.0 {
-				t.Fatalf("expected TargetMetal %g sin -> 0.0 (err=nil), got val=%v err=%v", xv, mtlVal, err)
+			_, err := EvalCompiledMetalKernel(cOOD, kdOOD, []Value{Float64Val(xv)}, ScalarShape(KindFloat64))
+			if fm, ok := ExtractRuntimeFault(err); !ok || fm != wantDF64Fault {
+				t.Fatalf("expected TargetMetal %g sin -> %s, got err=%v", xv, wantDF64Fault.String(), err)
 			}
 		}
 	}
@@ -1328,9 +1333,9 @@ kernel cmpCosArm: f64 x -> f64 [ (x > 0.0) ifTrue: [ ((1e10 cos) > 0.5) ifTrue: 
 			}
 		}
 		if HasMetalDevice() {
-			gotMtl, err := EvalCompiledMetalKernel(cCmp, kd, []Value{Float64Val(3.0)}, ScalarShape(KindFloat64))
-			if err != nil || gotMtl.AsF64() != 4.0 {
-				t.Fatalf("%s: expected Metal fallback 0.0 -> false branch 4.0, got (%v, err=%v)", sel, gotMtl.AsF64(), err)
+			_, err := EvalCompiledMetalKernel(cCmp, kd, []Value{Float64Val(3.0)}, ScalarShape(KindFloat64))
+			if fm, ok := ExtractRuntimeFault(err); !ok || fm != FaultDomain {
+				t.Fatalf("%s: expected TargetMetal FAULT_DOMAIN on out-of-domain literal trig comparison, got err=%v", sel, err)
 			}
 		}
 	}

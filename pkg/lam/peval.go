@@ -2536,7 +2536,18 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, sel strin
 			}
 			if recv.isKnown {
 				xf := recv.asF64()
-				if xf < -1e-6 {
+				if fk == KindFloatLit && xf < -1e-6 && float32(xf) >= float32(-1e-6) {
+					re, err := pe.valToExpr(b, recv, false)
+					if err != nil {
+						return true, peVal{}, err
+					}
+					return true, peVal{shape: outSh, hasExpr: true, expr: astUnary(re, "sqrt")}, nil
+				}
+				isDomainFault := xf < -1e-6
+				if fk == KindFloat {
+					isDomainFault = float32(xf) < float32(-1e-6)
+				}
+				if isDomainFault {
 					return true, pe.makeUnaryFault(outSh, FaultDomain, fmt.Sprintf("sqrt: negative argument %v", xf), recv, "sqrt"), nil
 				}
 				if xf < 0 {
@@ -3641,9 +3652,12 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, sel 
 			return peVal{}, true, err
 		}
 		if dimsKnown && recv.shape.ArrayLen > 0 {
-			if nx <= 0 || ny <= 0 || nz <= 0 || nx*ny*nz != recv.shape.ArrayLen {
-				return peVal{}, true, fmt.Errorf("shift3d:by: dims (%d, %d, %d) != array length %d",
-					nx, ny, nz, recv.shape.ArrayLen)
+			arrLen := recv.shape.ArrayLen
+			if nx <= 0 || ny <= 0 || nz <= 0 || nx > arrLen || ny > arrLen/nx || nx*ny*nz != arrLen {
+				fmDims |= FaultOOB
+				if msgDims == "" {
+					msgDims = fmt.Sprintf("shift3d:by: dims (%d, %d, %d) != array length %d", nx, ny, nz, arrLen)
+				}
 			}
 		}
 		if recv.pull != nil {

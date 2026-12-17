@@ -64,18 +64,23 @@ static inline df64 df64_make(float hi, float lo) {
     return r;
 }
 ` + df64SharedCoreCAndMetal + `
-static inline df64 df64_div(df64 a, df64 b) {
-    if (__builtin_expect(b.hi == 0.0f && b.lo == 0.0f, 0)) lam_trap("/: float division by zero");
+static inline df64 df64_div_safe(df64 a, df64 b) {
+    if (__builtin_expect(b.hi == 0.0f && b.lo == 0.0f, 0)) return a;
     return df64_div_unchecked(a, b);
 }
-static inline df64 df64_sqrt(df64 a) {
+static inline df64 df64_sqrt_safe(df64 a) {
     if (a.hi < 0.0f || (a.hi == 0.0f && a.lo < 0.0f)) {
-        if (a.hi >= -1e-6f && (a.hi > -1e-6f || a.lo >= 0.0f)) {
-            return df64_make(0.0f, 0.0f);
-        }
-        lam_trap("sqrt: negative argument");
+        return df64_make(0.0f, 0.0f);
     }
     return df64_sqrt_nonneg(a);
+}
+static inline uint32_t lam_df64_sqrt_fault(df64 a) {
+    const float neg1e6_hi = lam_u32_to_f32(0xb58637bdu); // -9.999999974752427e-07f
+    const float neg1e6_lo = lam_u32_to_f32(0xa735ed8du); // -2.524757246870664e-15f
+    return (a.hi < neg1e6_hi || (a.hi == neg1e6_hi && a.lo < neg1e6_lo)) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline bool df64_isfinite(df64 a) {
+    return lam_isfinite32(a.hi) && lam_isfinite32(a.lo);
 }
 static inline df64 df64_load_ieee64(const float* buf, int off) {
     uint32_t lo = lam_f32_to_u32(buf[off]);
@@ -126,17 +131,25 @@ inline df64 df64_make(float hi, float lo) {
     return r;
 }
 ` + df64SharedCoreMetalWrapper + `
-inline df64 df64_div(df64 a, df64 b) {
+inline df64 df64_div_safe(df64 a, df64 b) {
     if (b.hi == 0.0f && b.lo == 0.0f) {
-        return df64_make(a.hi / b.hi, 0.0f);
+        return a;
     }
     return df64_div_unchecked(a, b);
 }
-inline df64 df64_sqrt(df64 a) {
-    if (a.hi < 0.0f || (a.hi == 0.0f && a.lo <= 0.0f)) {
+inline df64 df64_sqrt_safe(df64 a) {
+    if (a.hi < 0.0f || (a.hi == 0.0f && a.lo < 0.0f)) {
         return df64_make(0.0f, 0.0f);
     }
     return df64_sqrt_nonneg(a);
+}
+inline uint lam_df64_sqrt_fault(df64 a) {
+    const float neg1e6_hi = lam_u32_to_f32(0xb58637bdu); // -9.999999974752427e-07f
+    const float neg1e6_lo = lam_u32_to_f32(0xa735ed8du); // -2.524757246870664e-15f
+    return (a.hi < neg1e6_hi || (a.hi == neg1e6_hi && a.lo < neg1e6_lo)) ? LAM_FAULT_DOMAIN : 0u;
+}
+inline bool df64_isfinite(df64 a) {
+    return lam_isfinite32(a.hi) && lam_isfinite32(a.lo);
 }
 inline df64 df64_load_ieee64(device const float* buf, int off) {
     device const uint32_t* ubuf = (device const uint32_t*)buf;
