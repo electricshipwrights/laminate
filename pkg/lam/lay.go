@@ -1837,6 +1837,16 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 		return l.lowerLayIf(recv.HostVar, tb, fb)
 	}
 
+	// A host-level `select` whose arm launches a stage is evaluated like `if`, so
+	// only the chosen arm runs and the other arm's faults are discarded (§6.2, #17).
+	// Per-thread `select` is unaffected: closures are not lowered here.
+	if op == ast.OpSelect && len(e.Args) == 2 && recv.Kind == LayValHost && recv.HostShape.Kind == KindBool && l.armsLaunchStage(e.Args, env) {
+		arm := func(a ast.Expr) LayVal {
+			return LayVal{Kind: LayValQuot, BlockBody: &ast.Body{Result: a}, BlockEnv: env.clone()}
+		}
+		return l.lowerLayIf(recv.HostVar, arm(e.Args[0]), arm(e.Args[1]))
+	}
+
 	args := make([]LayVal, len(e.Args))
 	for i, a := range e.Args {
 		av, err := l.evalExpr(a, env)
@@ -3370,6 +3380,47 @@ func (l *layLowerer) lowerLayReduce2D(outerView, innerView *LayBufView, initVal 
 			BufID:     outID,
 		},
 	}, nil
+}
+
+// armsLaunchStage lowers exprs on trial and reports whether any of them emits
+// a stage (anything but a host statement). The lowerer is restored afterwards,
+// so the trial leaves no statements, buffers or names behind. A trial that
+// fails reports false, and the normal path reports the error.
+func (l *layLowerer) armsLaunchStage(exprs []ast.Expr, env *layEnv) bool {
+	saved := *l
+	saved.bufs = make(map[string]LayBufMeta, len(l.bufs))
+	for k, v := range l.bufs {
+		saved.bufs[k] = v
+	}
+	saved.hostShapes = make(map[string]Shape, len(l.hostShapes))
+	for k, v := range l.hostShapes {
+		saved.hostShapes[k] = v
+	}
+	saved.dimHostVars = make(map[string]string, len(l.dimHostVars))
+	for k, v := range l.dimHostVars {
+		saved.dimHostVars[k] = v
+	}
+	saved.usedABINames = make(map[string]bool, len(l.usedABINames))
+	for k, v := range l.usedABINames {
+		saved.usedABINames[k] = v
+	}
+	saved.stmts = append([]LayStmt(nil), l.stmts...)
+	saved.bufOrder = append([]string(nil), l.bufOrder...)
+	saved.allInputLeafIDs = append([]string(nil), l.allInputLeafIDs...)
+	defer func() { *l = saved }()
+
+	l.stmts = nil
+	for _, a := range exprs {
+		if _, err := l.evalExpr(a, env.clone()); err != nil {
+			return false
+		}
+	}
+	for _, st := range l.stmts {
+		if st.Kind != LayStmtHost {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *layLowerer) lowerLayIf(condHostVar string, tb, fb LayVal) (LayVal, error) {
