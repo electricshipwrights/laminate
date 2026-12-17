@@ -48,6 +48,7 @@ func unpackUnboundScalaIdent(e Expr) (string, bool) {
 
 type rawScalaLamFile struct {
 	Label      string
+	Source     string
 	Package    string // dotted package name ("" if omitted in source)
 	HasPackage bool
 	Imports    []scalaImport
@@ -94,7 +95,12 @@ func parseRawScalaLamFile(src string, label string) (*rawScalaLamFile, error) {
 		toks:       toks,
 		pkgAliases: map[string]bool{},
 	}
-	return p.parseFile()
+	rf, err := p.parseFile()
+	if err != nil {
+		return nil, err
+	}
+	rf.Source = src
+	return rf, nil
 }
 
 func (p *scalaLamParser) cur() scalaToken {

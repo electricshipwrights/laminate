@@ -609,11 +609,50 @@ func coerceSlotToCotShape(g *astGen, expr ast.Expr, slotSh, cotSh Shape) ast.Exp
 	return expr
 }
 
-// buildAddCotExpr synthesizes leafwise cotangent addition `a + b` for cotangent shape `s`
-// (preserving typed zero values on non-float leaves of mixed shapes like `PegasusBracket` or `Cell`).
-func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
-	if !shapeHasFloat(s) || s.Kind == KindZeroCot {
+func buildNonFloatCotAddExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
+	switch s.Kind {
+	case KindInt:
+		return g.prim(ast.OpAdd, a, b)
+	case KindBool:
+		return g.prim(ast.OpOr, a, b)
+	case KindZeroCot:
 		return astZeroCot()
+	case KindPair:
+		children := TupleChildShapes(s)
+		aParts := g.unpackTupleForShape(g.bind("zpa", a), s)
+		bParts := g.unpackTupleForShape(g.bind("zpb", b), s)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			elems[i] = buildNonFloatCotAddExpr(g, ch, aParts[i], bParts[i])
+		}
+		return astMakeTuple(elems)
+	case KindShape:
+		va := g.bind("zsa", a)
+		vb := g.bind("zsb", b)
+		fields := make([]ast.Expr, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			sn := s.SlotNames[i]
+			fields[i] = buildNonFloatCotAddExpr(g, sl, astSlotRead(va, sn), astSlotRead(vb, sn))
+		}
+		return astShapeCtor(s, fields)
+	case KindArray:
+		px := g.freshParam("zax")
+		py := g.freshParam("zay")
+		subG := g.subGen()
+		elAdd := buildNonFloatCotAddExpr(subG, *s.Elem, astIdent(px), astIdent(py))
+		return g.zipMap(a, b, px, py, subG.finish(elAdd))
+	}
+	return astZeroCot()
+}
+
+// buildAddCotExpr synthesizes associative leafwise cotangent addition `a + b` for cotangent shape `s`
+// (`+` on float/int leaves, `||` on bool leaves so `.lay` tree reductions recognize every leaf as associative with zero identity).
+func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
+	if s.Kind == KindZeroCot {
+		return astZeroCot()
+	}
+	if !shapeHasFloat(s) {
+		return buildNonFloatCotAddExpr(g, s, a, b)
 	}
 	switch s.Kind {
 	case KindFloat, KindFloat64, KindFloatLit:
@@ -624,11 +663,7 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 		bParts := g.unpackTupleForShape(g.bind("pb", b), s)
 		elems := make([]ast.Expr, len(children))
 		for i, ch := range children {
-			if !shapeHasFloat(ch) {
-				elems[i] = buildNonFloatCotZeroExpr(g, ch, aParts[i])
-			} else {
-				elems[i] = buildAddCotExpr(g, ch, aParts[i], bParts[i])
-			}
+			elems[i] = buildAddCotExpr(g, ch, aParts[i], bParts[i])
 		}
 		return astMakeTuple(elems)
 	case KindShape:
@@ -637,10 +672,6 @@ func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
 		fields := make([]ast.Expr, len(s.SlotShapes))
 		for i, sl := range s.SlotShapes {
 			sn := s.SlotNames[i]
-			if !shapeHasFloat(sl) {
-				fields[i] = buildNonFloatCotZeroExpr(g, sl, astSlotRead(va, sn))
-				continue
-			}
 			fields[i] = buildAddCotExpr(g, sl, astSlotRead(va, sn), astSlotRead(vb, sn))
 		}
 		return astShapeCtor(s, fields)

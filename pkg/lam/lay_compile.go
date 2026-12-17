@@ -1610,7 +1610,10 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 
 	proto := fmt.Sprintf("void %s(%s)", fnName, strings.Join(sigParams, ", "))
 
+	provHdr := FormatProvenanceHeader(plan.Corpus)
+
 	var hdr strings.Builder
+	hdr.WriteString(provHdr)
 	hdr.WriteString("#include <stdint.h>\n#include <stdbool.h>\n\n")
 	for _, td := range reg.decls {
 		hdr.WriteString(td + "\n\n")
@@ -1618,6 +1621,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	hdr.WriteString(proto + ";\n")
 
 	var src strings.Builder
+	src.WriteString(provHdr)
 	src.WriteString("#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
 	for _, sh := range stageHelpers {
 		if strings.Contains(sh, "lam_sin64_safe") || strings.Contains(sh, "lam_cos64_safe") || strings.Contains(sh, "lam_exp64") || strings.Contains(sh, "lam_trig64_fault") {

@@ -233,6 +233,7 @@ type scalaLayGradBlock struct {
 
 type rawScalaLayFile struct {
 	Label       string
+	Source      string
 	Package     string
 	HasPackage  bool
 	Imports     []scalaImport

@@ -1,9 +1,12 @@
 package ast
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -899,18 +902,74 @@ func (s ScalaGradSpec) Clone() ScalaGradSpec {
 	return out
 }
 
-// Corpus holds a parsed, import-resolved, and DAG-sorted Value Smalltalk or Scala `.lam`/`.lay` program.
+// SourceFileEntry records one file in a `Corpus`'s transitive `.lam`/`.lay` source closure for G1 provenance headers (§8.1).
+// `Key` uses the machine-independent canonical form `"<package>/<basename>"` so generated SHA-256 provenance headers
+// are byte-for-byte identical across machines and CI checkouts.
+type SourceFileEntry struct {
+	Key    string
+	SHA256 string
+}
+
+// ComputeSourceSHA256Hex returns the lowercase 64-character hex SHA-256 digest of `src`.
+func ComputeSourceSHA256Hex(src string) string {
+	sum := sha256.Sum256([]byte(src))
+	return hex.EncodeToString(sum[:])
+}
+
+// BuildSourceFileKey computes the canonical machine-independent provenance key `"<pkgName>/<basename>"`.
+func BuildSourceFileKey(pkgName, label, defaultExt string) string {
+	pkg := strings.TrimSpace(pkgName)
+	if pkg == "" {
+		pkg = "main"
+	}
+	base := filepath.Base(strings.TrimSpace(label))
+	if base == "" || base == "." || base == "/" || strings.HasPrefix(base, "<") {
+		base = pkg + defaultExt
+	}
+	return pkg + "/" + base
+}
+
+// NormalizeSourceFiles deduplicates identical `(Key, SHA256)` pairs and lexicographically sorts `entries`
+// by `(Key, SHA256)` so distinct files can never overwrite each other in the G1 provenance closure.
+func NormalizeSourceFiles(entries []SourceFileEntry) []SourceFileEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	type pairKey struct {
+		key string
+		sha string
+	}
+	seen := make(map[pairKey]bool, len(entries))
+	out := make([]SourceFileEntry, 0, len(entries))
+	for _, e := range entries {
+		pk := pairKey{key: e.Key, sha: e.SHA256}
+		if !seen[pk] {
+			seen[pk] = true
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Key != out[j].Key {
+			return out[i].Key < out[j].Key
+		}
+		return out[i].SHA256 < out[j].SHA256
+	})
+	return out
+}
+
+// Corpus holds a parsed, import-resolved, and DAG-sorted Scala `.lam`/`.lay` program.
 type Corpus struct {
-	Dialect   SyntaxDialect
-	Package   string // dotted Scala package name (e.g. "stdlib.complex", "hydro.kochin")
-	Module    string
-	IsLay     bool
-	Imports   []ImportDecl
-	Shapes    []ShapeDecl
-	Consts    []ConstDecl
-	Methods   []MethodDecl
-	Kernels   []KernelDecl
-	AliasMap  map[string]string // root file's qualifier -> canonical `<ModuleName>`
+	Dialect     SyntaxDialect
+	Package     string // dotted Scala package name (e.g. "stdlib.complex", "hydro.kochin")
+	Module      string
+	IsLay       bool
+	Imports     []ImportDecl
+	Shapes      []ShapeDecl
+	Consts      []ConstDecl
+	Methods     []MethodDecl
+	Kernels     []KernelDecl
+	AliasMap    map[string]string // root file's qualifier -> canonical `<ModuleName>`
+	SourceFiles []SourceFileEntry // sorted transitive `.lam`/`.lay` source closure for G1 provenance (§8.1)
 
 	// Concrete Scala `@grad` specifications (ordered bottom-up along the call DAG).
 	ScalaGradSpecs      []ScalaGradSpec
@@ -929,6 +988,7 @@ func (c *Corpus) Clone() *Corpus {
 		Module:              c.Module,
 		IsLay:               c.IsLay,
 		Imports:             append([]ImportDecl(nil), c.Imports...),
+		SourceFiles:         append([]SourceFileEntry(nil), c.SourceFiles...),
 		Shapes:              make([]ShapeDecl, len(c.Shapes)),
 		Consts:              make([]ConstDecl, len(c.Consts)),
 		Methods:             make([]MethodDecl, len(c.Methods)),
@@ -971,6 +1031,41 @@ func (c *Corpus) Clone() *Corpus {
 		out.AllRawKernels[i] = c.AllRawKernels[i].Clone()
 	}
 	return out
+}
+
+// TransitiveSourceSHA256 computes the deterministic SHA-256 digest over the entire transitive `.lam`/`.lay`
+// source closure of `c` (`docs/language.md` §8.1, gate G1).
+func (c *Corpus) TransitiveSourceSHA256() string {
+	if c == nil {
+		return ComputeSourceSHA256Hex("")
+	}
+	norm := NormalizeSourceFiles(c.SourceFiles)
+	if len(norm) > 0 {
+		h := sha256.New()
+		for _, e := range norm {
+			h.Write([]byte(e.Key))
+			h.Write([]byte{0})
+			h.Write([]byte(e.SHA256))
+			h.Write([]byte{'\n'})
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	// Fallback for synthetic AST-constructed unit-test corpora without raw source text:
+	var sb strings.Builder
+	sb.WriteString("pkg:" + c.Package + "\n")
+	for _, s := range c.Shapes {
+		sb.WriteString(FormatShapeDecl(s) + "\n")
+	}
+	for _, cd := range c.Consts {
+		sb.WriteString(FormatConstDecl(cd) + "\n")
+	}
+	for _, m := range c.Methods {
+		sb.WriteString(FormatMethodDecl(m) + "\n")
+	}
+	for _, k := range c.Kernels {
+		sb.WriteString(FormatKernelDecl(k) + "\n")
+	}
+	return ComputeSourceSHA256Hex(sb.String())
 }
 
 func (c *Corpus) ShapeMap() map[string]ShapeDecl {

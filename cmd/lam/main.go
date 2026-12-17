@@ -51,13 +51,52 @@ Commands:
   primitives   List the 34 .lam value primitives + .lay stage primitives and their reverse-mode AD status
   check        Verify acyclic DAG, shape/kernel types, fault parity (G6), and optional -grad central FD (G4) (-backend vm|c|c-emu|metal|both|all)
   stats        Report static ledger (L_compute + L_plumbing), .lay stage dispatches/DRAM/peak RAM, and dynamic op cost (W_dyn)
-  compile      Compile a typed .lay (runtime-[N]) or .lam (-dims N=1024) kernel entrypoint to standalone C99 (-O3) and Apple Metal
+  compile      Compile a typed .lay package to Swift 6 bindings (-target swift) or standalone C99 (-O3) and Apple Metal
   grad         Print paste-safe @synthesized reverse-mode AD inspection dumps (Tape, Grad, .fwd, .bwd, .vjp) for @grad functions`)
 }
 
 func loadCorpus(path string) (*ast.Corpus, error) {
 	lam.InitLamPrimitives()
 	return ast.LoadCorpusFile(path)
+}
+
+// reorderFlagsBeforePositional allows CLI flags (like -out dir) to appear either
+// before or after positional arguments (e.g., `lam compile -target swift foo.lay -out dir`).
+func reorderFlagsBeforePositional(fs *flag.FlagSet, args []string) []string {
+	type boolFlagger interface {
+		IsBoolFlag() bool
+	}
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+			if strings.Contains(name, "=") {
+				flags = append(flags, a)
+				continue
+			}
+			f := fs.Lookup(name)
+			if f != nil {
+				if bf, ok := f.Value.(boolFlagger); ok && bf.IsBoolFlag() {
+					flags = append(flags, a)
+					continue
+				}
+				if i+1 < len(args) {
+					flags = append(flags, a, args[i+1])
+					i++
+					continue
+				}
+			}
+			flags = append(flags, a)
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func countImportedMethods(c *ast.Corpus) int {
@@ -323,27 +362,67 @@ func cmdStats(args []string) error {
 
 func cmdCompile(args []string) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay corpus")
-	entry := fs.String("entry", "", "kernel name (e.g. \"rotatePoints\" or \"rotatePoints.vjp\")")
+	corpusPath := fs.String("corpus", "", "path to .lay corpus (may also be passed as positional argument)")
+	targetFlag := fs.String("target", "", "compilation target: \"\" / \"bench\" (C99 + Metal benchmark binaries) or \"swift\" (typed Swift 6 Metal bindings, C8/G1/G7)")
+	swiftType := fs.String("swift-type", "", "optional Swift module runner struct name for -target swift (defaults to <PascalPkg>Kernels)")
+	entry := fs.String("entry", "", "kernel name (required for C99/Metal benchmark mode; optional filter for -target swift)")
 	dimsSpec := fs.String("dims", "", "optional symbolic dimension hint for synthetic benchmark input.bin, e.g. \"N=1024\" or \"1024\"")
-	outDir := fs.String("out", "/tmp/lam_build", "output directory for kernel.h, kernel.c, kernel.metal, bench_c, bench_metal")
-	if err := fs.Parse(args); err != nil {
+	outDir := fs.String("out", "/tmp/lam_build", "output directory for generated sources / binaries")
+	if err := fs.Parse(reorderFlagsBeforePositional(fs, args)); err != nil {
 		return err
 	}
-	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected positional argument(s) %v (flags must precede values)", fs.Args())
+	cPath := strings.TrimSpace(*corpusPath)
+	if cPath != "" && fs.NArg() > 0 {
+		return fmt.Errorf("unexpected extra argument(s) %v alongside -corpus %q", fs.Args(), cPath)
+	}
+	if cPath == "" {
+		if fs.NArg() > 1 {
+			return fmt.Errorf("unexpected extra positional argument(s) %v", fs.Args()[1:])
+		}
+		if fs.NArg() == 1 {
+			cPath = fs.Arg(0)
+		}
+	}
+	if cPath == "" {
+		cPath = "corpus.lay"
+	}
+
+	targetMode := strings.ToLower(strings.TrimSpace(*targetFlag))
+	if targetMode == "swift" {
+		c, err := loadCorpus(cPath)
+		if err != nil {
+			return err
+		}
+		mod, err := lam.WriteSwiftModule(c, lam.CompileSwiftOptions{
+			ModuleStructName: strings.TrimSpace(*swiftType),
+			EntryFilter:      strings.TrimSpace(*entry),
+		}, *outDir)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Compiled Swift 6 Metal bindings for package %s (%s) into %s:\n",
+			mod.Provenance.Package, mod.ModuleStructName, *outDir)
+		fmt.Printf("  Provenance:   lam %s | Source-SHA256: %s\n", mod.Provenance.CompilerVersion, mod.Provenance.SourceSHA256)
+		fmt.Printf("  Kernels:      [%s] (%d Metal stage shaders)\n", strings.Join(mod.KernelNames, ", "), len(mod.StageNames))
+		fmt.Printf("  Runtime:      %s/%s (%d lines)\n", *outDir, mod.RuntimeFileName, strings.Count(mod.RuntimeSource, "\n"))
+		fmt.Printf("  Swift source: %s/%s (%d lines)\n", *outDir, mod.SwiftFileName, strings.Count(mod.SwiftSource, "\n"))
+		fmt.Printf("  Metal source: %s/%s (%d lines)\n", *outDir, mod.MetalFileName, strings.Count(mod.MetalSource, "\n"))
+		return nil
+	}
+	if targetMode != "" && targetMode != "bench" {
+		return fmt.Errorf("unsupported -target %q (expected \"swift\" or \"bench\")", *targetFlag)
 	}
 	if *entry == "" {
 		return fmt.Errorf("-entry <kernel_selector> is required")
 	}
-	c, err := loadCorpus(*corpusPath)
+	c, err := loadCorpus(cPath)
 	if err != nil {
 		return err
 	}
 	sel := strings.TrimPrefix(*entry, "kernel.")
 	kd, ok := c.KernelMap()[sel]
 	if !ok {
-		return fmt.Errorf("kernel %q not found in %s", sel, *corpusPath)
+		return fmt.Errorf("kernel %q not found in %s", sel, cPath)
 	}
 
 	ck, mk, err := lam.BuildLayBenchmarkBinaries(c, kd, *dimsSpec, *outDir)
@@ -365,27 +444,6 @@ func cmdCompile(args []string) error {
 	return nil
 }
 
-func reorderGradFlags(args []string) []string {
-	var flags, pos []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			pos = append(pos, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(a, "-") {
-			flags = append(flags, a)
-			if !strings.Contains(a, "=") && (a == "-corpus" || a == "--corpus" || a == "-out" || a == "--out" || a == "-word" || a == "--word") && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-			continue
-		}
-		pos = append(pos, a)
-	}
-	return append(flags, pos...)
-}
-
 func cmdGrad(args []string) error {
 	fs := flag.NewFlagSet("grad", flag.ContinueOnError)
 	corpusPath := fs.String("corpus", "", "path to .lay corpus (may also be passed as positional argument)")
@@ -396,7 +454,7 @@ func cmdGrad(args []string) error {
 		fmt.Fprintf(fs.Output(), "Usage of grad:\n  lam grad [-word <fn>] [-out dump.lay] path/to/foo.lay\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(reorderGradFlags(args)); err != nil {
+	if err := fs.Parse(reorderFlagsBeforePositional(fs, args)); err != nil {
 		return err
 	}
 	if *writeInPlace {
