@@ -56,6 +56,43 @@ func LoadCorpusFile(path string) (*Corpus, error) {
 	return LoadCorpusFileWithRoots(path)
 }
 
+// IsScalaPackageSource reports whether `src` begins (after leading whitespace and `//` or `/* */` comments)
+// with a Scala `.lam`/`.lay` `package <ident>` declaration (`docs/language.md` §2.2).
+func IsScalaPackageSource(src string) bool {
+	i, n := 0, len(src)
+	for i < n {
+		c := src[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			}
+			continue
+		}
+		break
+	}
+	const kw = "package"
+	if i+len(kw) < n && src[i:i+len(kw)] == kw {
+		next := src[i+len(kw)]
+		return next == ' ' || next == '\t' || next == '\r' || next == '\n'
+	}
+	return false
+}
+
 // LoadCorpusFileWithRoots behaves like LoadCorpusFile while retaining any imported definitions
 // referenced by `extraRoots` (such as a `lam grad -word` target) during dead-definition tree-shaking.
 func LoadCorpusFileWithRoots(path string, extraRoots ...string) (*Corpus, error) {
@@ -67,7 +104,18 @@ func LoadCorpusFileWithRoots(path string, extraRoots ...string) (*Corpus, error)
 	if err != nil {
 		return nil, err
 	}
-	return loadCorpusWithDir(string(data), filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots, "", "")
+	src := string(data)
+	if IsScalaPackageSource(src) {
+		var opts []ScalaLoadOption
+		if len(extraRoots) > 0 {
+			opts = append(opts, WithScalaExtraRoots(extraRoots...))
+		}
+		if strings.HasSuffix(canon, ".lay") {
+			return LoadScalaLayFile(canon, opts...)
+		}
+		return LoadScalaLamFile(canon, opts...)
+	}
+	return loadCorpusWithDir(src, filepath.Dir(canon), canon, strings.HasSuffix(canon, ".lay"), extraRoots, "", "")
 }
 
 // LoadCorpusFileForGrad loads `path` for `lam grad -word <targetSpec> [-name <customName>]`, stripping any
@@ -83,6 +131,13 @@ func LoadCorpusFileForGrad(path, targetSpec, customName string) (*Corpus, error)
 		return nil, err
 	}
 	src := string(data)
+	if IsScalaPackageSource(src) {
+		var roots []string
+		if strings.TrimSpace(targetSpec) != "" {
+			roots = []string{targetSpec}
+		}
+		return LoadCorpusFileWithRoots(canon, roots...)
+	}
 	isLay := strings.HasSuffix(canon, ".lay")
 	dir := filepath.Dir(canon)
 	c, err := loadCorpusWithDirVerify(src, dir, canon, isLay, []string{targetSpec}, targetSpec, customName, nil, false)
@@ -3234,6 +3289,13 @@ func collectGradLinkedShapes(c *Corpus) map[string]bool {
 // IsGeneratedADKernel reports whether `kd` is a `lam grad`-generated VJP, Fwd, or Bwd kernel
 // (distinguished from hand-written kernels by both an AD selector and a reference to a reserved `Grad`/`Tape` shape).
 func IsGeneratedADKernel(c *Corpus, kd KernelDecl) bool {
+	if kd.IsSynthesized {
+		return true
+	}
+	if c != nil && c.Dialect == DialectScala &&
+		(strings.HasSuffix(kd.Selector, ".fwd") || strings.HasSuffix(kd.Selector, ".bwd") || strings.HasSuffix(kd.Selector, ".vjp")) {
+		return true
+	}
 	if c == nil || !isADGeneratedSelector(kd.Selector) {
 		return false
 	}

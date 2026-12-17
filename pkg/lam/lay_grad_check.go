@@ -167,6 +167,7 @@ func verifyLayProblemGrad(
 	p LamProblem,
 	tol float64,
 	runVM bool,
+	runC bool,
 	runCEmu bool,
 	runMetal bool,
 	res *LamGradResult,
@@ -212,6 +213,39 @@ func verifyLayProblemGrad(
 		return nil
 	}
 
+	var fwdPlan, bwdPlan *LayKernelPlan
+	if cWork.Dialect == ast.DialectScala {
+		km := cWork.KernelMap()
+		fwdKD, hasFwd := km[kd.Selector+".fwd"]
+		bwdKD, hasBwd := km[kd.Selector+".bwd"]
+		if hasFwd && hasBwd {
+			fwdPlan, err = LowerLayKernel(cWork, fwdKD)
+			if err != nil {
+				res.Error = fmt.Sprintf("lower Fwd .lay kernel %s: %v", fwdKD.Selector, err)
+				return nil
+			}
+			bwdPlan, err = LowerLayKernel(cWork, bwdKD)
+			if err != nil {
+				res.Error = fmt.Sprintf("lower Bwd .lay kernel %s: %v", bwdKD.Selector, err)
+				return nil
+			}
+			for _, pl := range []*LayKernelPlan{fwdPlan, bwdPlan} {
+				if _, cErr := CompileLayPlan(pl, TargetC, "lam_c_split"); cErr != nil {
+					res.Error = fmt.Sprintf("C99 compiler rejected %s: %v", pl.Kernel.Selector, cErr)
+					return nil
+				}
+				if _, ceErr := CompileLayPlan(pl, TargetCEmu, "lam_ce_split"); ceErr != nil {
+					res.Error = fmt.Sprintf("c-emu compiler rejected %s: %v", pl.Kernel.Selector, ceErr)
+					return nil
+				}
+				if _, mErr := CompileLayPlan(pl, TargetMetal, "lam_mtl_split"); mErr != nil {
+					res.Error = fmt.Sprintf("Metal compiler rejected %s: %v", pl.Kernel.Selector, mErr)
+					return nil
+				}
+			}
+		}
+	}
+
 	// Build reusable multi-translation-unit C99 central-FD binary ONCE for all test fixtures of `kd`:
 	tmpDir, err := os.MkdirTemp("", "lam_lay_fd_*")
 	if err != nil {
@@ -252,9 +286,12 @@ func verifyLayProblemGrad(
 	}
 
 	type gradCaseRecord struct {
-		testIdx   int
-		vjpInVals []Value
-		cGradVal  Value
+		testIdx    int
+		inVals     []Value
+		pDimMap    map[string]int
+		vjpDOutVal Value
+		vjpInVals  []Value
+		cGradVal   Value
 	}
 	var validCases []gradCaseRecord
 
@@ -272,32 +309,58 @@ func verifyLayProblemGrad(
 			return nil
 		}
 
-		// Build deterministic cotangent seed `dOutVal` matching `outShape`:
-		dOutVal, _, numOutFloats := buildDeterministicCotangentSeed(outShape)
-		var vjpInVals []Value
-		if len(kd.Keywords) == 0 {
-			vjpInVals = []Value{dOutVal}
-		} else {
-			vjpInVals = append(append([]Value(nil), inVals...), dOutVal)
-		}
-
-		_, vjpOutShape, err := resolveConcreteVJPShapes(cWork, vjpKD, vjpInVals)
-		if err != nil {
-			res.Error = fmt.Sprintf("test #%d: resolve VJP shapes: %v", tIdx+1, err)
-			return nil
-		}
-		if vjpOutShape.Kind != KindShape || len(vjpOutShape.SlotShapes) != len(inShapes) {
-			res.Error = fmt.Sprintf("test #%d: VJP %s return type %s must be a %d-slot cotangent shape matching primal parameters",
-				tIdx+1, vjpKD.Selector, vjpOutShape.String(), len(inShapes))
-			return nil
-		}
-
-		// Bind & marshal primal and VJP inputs on `TargetC`:
+		// Bind primal runtime dims & leaves first so `Cot(Out)` (e.g. `FacePair.Cot`) can resolve symbolic dims:
 		pDimMap, pDimVec, pHostEnv, pBufEnv, _, err := BindLayRuntimeDimsAndLeaves(primalPlan, inVals)
 		if err != nil {
 			res.Error = fmt.Sprintf("test #%d (bind primal): %v", tIdx+1, err)
 			return nil
 		}
+
+		// Build deterministic cotangent seed `dOutVal` matching `outShape` (and `vjpDOutVal` matching `Cot(Out)`):
+		dOutVal, _, numOutFloats := buildDeterministicCotangentSeed(outShape)
+		vjpDOutVal := dOutVal
+		if cWork.Dialect == ast.DialectScala && len(vjpKD.Params) > 0 {
+			anonDOut := 0
+			dOutCotTy := vjpKD.Params[len(vjpKD.Params)-1].Type
+			if dOutCotSh, dErr := ResolveTypeExpr(cWork, dOutCotTy, pDimMap, &anonDOut, false); dErr == nil && !dOutCotSh.Equal(outShape) {
+				vjpDOutVal, _, _ = buildDeterministicCotangentSeed(dOutCotSh)
+			}
+		}
+		var vjpInVals []Value
+		if len(kd.Params) == 0 {
+			vjpInVals = []Value{vjpDOutVal}
+		} else {
+			vjpInVals = append(append([]Value(nil), inVals...), vjpDOutVal)
+		}
+
+		_, vjpOutShape, err := resolveConcreteVJPShapesWithDims(cWork, vjpKD, vjpInVals, pDimMap)
+		if err != nil {
+			res.Error = fmt.Sprintf("test #%d: resolve VJP shapes: %v", tIdx+1, err)
+			return nil
+		}
+		if cWork.Dialect == ast.DialectScala {
+			activeParamCount := 0
+			for pi := range inShapes {
+				isAct := (len(p.GradActive) == 0 || p.GradActive[pi]) && countTotalFloatLeaves(inShapes[pi]) > 0
+				if isAct {
+					activeParamCount++
+				}
+			}
+			validSlots := vjpOutShape.Kind == KindShape &&
+				((activeParamCount > 0 && len(vjpOutShape.SlotShapes) == activeParamCount) ||
+					(activeParamCount == 0 && len(vjpOutShape.SlotShapes) == 1 && vjpOutShape.SlotShapes[0].Kind == KindZeroCot))
+			if !validSlots {
+				res.Error = fmt.Sprintf("test #%d: VJP %s return type %s does not match %d active float-bearing parameters",
+					tIdx+1, vjpKD.Selector, vjpOutShape.String(), activeParamCount)
+				return nil
+			}
+		} else if vjpOutShape.Kind != KindShape || len(vjpOutShape.SlotShapes) != len(inShapes) {
+			res.Error = fmt.Sprintf("test #%d: VJP %s return type %s must be a %d-slot cotangent shape matching primal parameters",
+				tIdx+1, vjpKD.Selector, vjpOutShape.String(), len(inShapes))
+			return nil
+		}
+
+		// Bind & marshal VJP inputs on `TargetC`:
 		vDimMap, vDimVec, vHostEnv, vBufEnv, _, err := BindLayRuntimeDimsAndLeaves(vjpPlan, vjpInVals)
 		if err != nil {
 			res.Error = fmt.Sprintf("test #%d (bind VJP): %v", tIdx+1, err)
@@ -398,7 +461,7 @@ func verifyLayProblemGrad(
 
 				isActive := len(p.GradActive) == 0 || p.GradActive[pi]
 				if !isActive {
-					if vjpOutShape.SlotShapes[pi].Kind != KindZeroCot {
+					if cWork.Dialect != ast.DialectScala && vjpOutShape.SlotShapes[pi].Kind != KindZeroCot {
 						res.Error = fmt.Sprintf("test #%d: inactive parameter %q expected ZeroCot slot, got %s",
 							tIdx+1, kd.Params[pi].Name, vjpOutShape.SlotShapes[pi].String())
 						return nil
@@ -461,6 +524,7 @@ func verifyLayProblemGrad(
 			}
 		}
 
+		vjpOracleTol := math.Min(OracleVMvsCTol, tol)
 		if runVM {
 			vm := NewVM(cWork)
 			vmGradVal, vmErr := vm.EvalKernel(vjpKD, vjpInVals)
@@ -468,7 +532,6 @@ func verifyLayProblemGrad(
 				res.Error = fmt.Sprintf("test #%d (vm VJP %s): %v", tIdx+1, vjpKD.Selector, vmErr)
 				return nil
 			}
-			vjpOracleTol := math.Min(OracleVMvsCTol, tol)
 			if !ValuesApproxEqual(vmGradVal, cGradVal, vjpOracleTol, vjpOracleTol) {
 				res.Error = fmt.Sprintf("test #%d (vm vs c 64-bit VJP mismatch > %g): vm=%s, c=%s",
 					tIdx+1, vjpOracleTol, vmGradVal.String(), cGradVal.String())
@@ -477,9 +540,9 @@ func verifyLayProblemGrad(
 		}
 		if numOutFloats > 0 {
 			const linScale = -1.75
-			scaledDOut := scaleFloatLeavesValue(dOutVal, linScale)
+			scaledDOut := scaleFloatLeavesValue(vjpDOutVal, linScale)
 			var scaledInVals []Value
-			if len(kd.Keywords) == 0 {
+			if len(kd.Params) == 0 {
 				scaledInVals = []Value{scaledDOut}
 			} else {
 				scaledInVals = append(append([]Value(nil), inVals...), scaledDOut)
@@ -498,11 +561,51 @@ func verifyLayProblemGrad(
 				return nil
 			}
 		}
+		if runVM {
+			// Verify split `fwd` + `bwd` multi-call tape reuse parity against primal & `cGradVal` (§7.1):
+			if fwdPlan != nil && bwdPlan != nil {
+				primalVM, pErr := EvalLayKernelWithDims(primalPlan, pDimMap, inVals)
+				if pErr != nil {
+					res.Error = fmt.Sprintf("test #%d (vm primal %s): %v", tIdx+1, kd.Selector, pErr)
+					return nil
+				}
+				fwdPair, fErr := EvalLayKernelWithDims(fwdPlan, pDimMap, inVals)
+				if fErr != nil {
+					res.Error = fmt.Sprintf("test #%d (vm Fwd %s): %v", tIdx+1, fwdPlan.Kernel.Selector, fErr)
+					return nil
+				}
+				if fwdPair.Kind != KindPair || fwdPair.Left == nil || fwdPair.Right == nil {
+					res.Error = fmt.Sprintf("test #%d (vm Fwd %s): expected (out, tape) pair, got %s", tIdx+1, fwdPlan.Kernel.Selector, fwdPair.String())
+					return nil
+				}
+				if !ValuesApproxEqual(*fwdPair.Left, primalVM, vjpOracleTol, vjpOracleTol) {
+					res.Error = fmt.Sprintf("test #%d (vm Fwd primal output mismatch): fwd=%s, primal=%s",
+						tIdx+1, fwdPair.Left.String(), primalVM.String())
+					return nil
+				}
+				tapeVal := *fwdPair.Right
+				for callIdx := 1; callIdx <= 2; callIdx++ {
+					bwdGrad, bErr := EvalLayKernelWithDims(bwdPlan, pDimMap, []Value{tapeVal, vjpDOutVal})
+					if bErr != nil {
+						res.Error = fmt.Sprintf("test #%d (vm Bwd call #%d %s): %v", tIdx+1, callIdx, bwdPlan.Kernel.Selector, bErr)
+						return nil
+					}
+					if !ValuesApproxEqual(bwdGrad, cGradVal, vjpOracleTol, vjpOracleTol) {
+						res.Error = fmt.Sprintf("test #%d (vm Bwd call #%d vs C99 VJP mismatch > %g): bwd=%s, c=%s",
+							tIdx+1, callIdx, vjpOracleTol, bwdGrad.String(), cGradVal.String())
+						return nil
+					}
+				}
+			}
+		}
 
 		validCases = append(validCases, gradCaseRecord{
-			testIdx:   tIdx,
-			vjpInVals: vjpInVals,
-			cGradVal:  cGradVal,
+			testIdx:    tIdx,
+			inVals:     inVals,
+			pDimMap:    pDimMap,
+			vjpDOutVal: vjpDOutVal,
+			vjpInVals:  vjpInVals,
+			cGradVal:   cGradVal,
 		})
 	}
 
@@ -511,8 +614,81 @@ func verifyLayProblemGrad(
 	}
 
 	batchVJPInputs := make([][]Value, len(validCases))
+	batchPrimalInputs := make([][]Value, len(validCases))
+	batchDims := make([]map[string]int, len(validCases))
 	for i, vc := range validCases {
 		batchVJPInputs[i] = vc.vjpInVals
+		batchPrimalInputs[i] = vc.inVals
+		batchDims[i] = vc.pDimMap
+	}
+
+	var cPrimalBatch []LayBatchResult
+	if fwdPlan != nil && bwdPlan != nil && (runC || runCEmu || runMetal) {
+		var pErr error
+		cPrimalBatch, pErr = EvalCompiledLayBatchWithDims(primalPlan, batchDims, batchPrimalInputs, TargetC)
+		if pErr != nil {
+			res.Error = fmt.Sprintf("C99 primal batch %s: %v", kd.Selector, pErr)
+			return nil
+		}
+		for i, vc := range validCases {
+			if cPrimalBatch[i].Err != nil {
+				res.Error = fmt.Sprintf("test #%d (C99 primal %s): %v", vc.testIdx+1, kd.Selector, cPrimalBatch[i].Err)
+				return nil
+			}
+		}
+	}
+
+	checkCompiledFwdBwd := func(target Target, label string, cmpTol float64) bool {
+		if fwdPlan == nil || bwdPlan == nil {
+			return true
+		}
+		fwdBatch, fErr := EvalCompiledLayBatchWithDims(fwdPlan, batchDims, batchPrimalInputs, target)
+		if fErr != nil {
+			res.Error = fmt.Sprintf("%s Fwd batch %s: %v", label, fwdPlan.Kernel.Selector, fErr)
+			return false
+		}
+		batchBwdInputs := make([][]Value, len(validCases))
+		for i, vc := range validCases {
+			if fwdBatch[i].Err != nil {
+				res.Error = fmt.Sprintf("test #%d (%s Fwd %s): %v", vc.testIdx+1, label, fwdPlan.Kernel.Selector, fwdBatch[i].Err)
+				return false
+			}
+			fwdPair := fwdBatch[i].Val
+			if fwdPair.Kind != KindPair || fwdPair.Left == nil || fwdPair.Right == nil {
+				res.Error = fmt.Sprintf("test #%d (%s Fwd %s): expected (out, tape) pair, got %s", vc.testIdx+1, label, fwdPlan.Kernel.Selector, fwdPair.String())
+				return false
+			}
+			if !ValuesApproxEqual(*fwdPair.Left, cPrimalBatch[i].Val, cmpTol, cmpTol) {
+				res.Error = fmt.Sprintf("test #%d (%s Fwd primal output mismatch > %g): fwd=%s, primal=%s",
+					vc.testIdx+1, label, cmpTol, fwdPair.Left.String(), cPrimalBatch[i].Val.String())
+				return false
+			}
+			batchBwdInputs[i] = []Value{*fwdPair.Right, vc.vjpDOutVal}
+		}
+		bwdBatch, bErr := EvalCompiledLayBatchWithDims(bwdPlan, batchDims, batchBwdInputs, target)
+		if bErr != nil {
+			res.Error = fmt.Sprintf("%s Bwd batch %s: %v", label, bwdPlan.Kernel.Selector, bErr)
+			return false
+		}
+		for i, vc := range validCases {
+			if bwdBatch[i].Err != nil {
+				res.Error = fmt.Sprintf("test #%d (%s Bwd %s): %v", vc.testIdx+1, label, bwdPlan.Kernel.Selector, bwdBatch[i].Err)
+				return false
+			}
+			if !ValuesApproxEqual(bwdBatch[i].Val, vc.cGradVal, cmpTol, cmpTol) {
+				res.Error = fmt.Sprintf("test #%d (%s Bwd vs 64-bit C VJP %s, tol=%g): c=%s, %s=%s",
+					vc.testIdx+1, label, bwdPlan.Kernel.Selector, cmpTol, vc.cGradVal.String(), label, bwdBatch[i].Val.String())
+				return false
+			}
+		}
+		return true
+	}
+
+	if runC {
+		cOracleTol := math.Min(OracleVMvsCTol, tol)
+		if !checkCompiledFwdBwd(TargetC, "c", cOracleTol) {
+			return nil
+		}
 	}
 
 	if runCEmu {
@@ -532,6 +708,9 @@ func verifyLayProblemGrad(
 				return nil
 			}
 		}
+		if !checkCompiledFwdBwd(TargetCEmu, "c-emu", tol) {
+			return nil
+		}
 	}
 
 	if runMetal {
@@ -550,6 +729,9 @@ func verifyLayProblemGrad(
 					vc.testIdx+1, vjpKD.Selector, tol, vc.cGradVal.String(), mtlBatch[i].Val.String())
 				return nil
 			}
+		}
+		if !checkCompiledFwdBwd(TargetMetal, "metal", tol) {
+			return nil
 		}
 	}
 

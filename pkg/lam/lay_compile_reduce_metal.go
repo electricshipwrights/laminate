@@ -2952,7 +2952,7 @@ func decodeLayOutputsToValue(
 	switch res.Kind {
 	case LayValHost:
 		if sz, _ := LayElemLayout(res.HostShape, target); sz == 0 {
-			return ZeroCotVal(), nil
+			return makeTypedZeroValue(res.HostShape), nil
 		}
 		idx := *outIdx
 		*outIdx++

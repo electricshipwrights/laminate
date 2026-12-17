@@ -24,9 +24,10 @@ const (
 	LayView      // `View[Elem, Dim]` (`0` DRAM, `0` dispatches)
 	LayBuf       // `Buf[Elem, Dim]`
 	LayBuf2D     // `Buf2D[Elem, Rows, Cols]`
-	LayStruct    // value `case class` (auto-lifted `.lam` `Name[T]` or typed `.lay` value struct)
-	LayContainer // buffer-bundle container `case class Name[C, F](...)`
-	LayHalo      // `Halo.Periodic` | `Halo.Zero`
+	LayStruct     // value `case class` (auto-lifted `.lam` `Name[T]` or typed `.lay` value struct)
+	LayContainer  // buffer-bundle container `case class Name[C, F](...)`
+	LayHalo       // `Halo.Periodic` | `Halo.Zero`
+	LayOpaqueTape // `f.Tape[Params...]` Pass-0 opaque `@grad` forward-pass tape
 )
 
 // LayDimArg represents a static `.lay` buffer/view dimension (`N` symbolic runtime param or `K >= 1` integer literal).
@@ -92,22 +93,25 @@ type LayStructField struct {
 }
 
 type LayType struct {
-	Kind       LayTypeKind
-	Meta       *layFloatMeta       // `LayFloatLit`
-	VarName    string              // `LayTypeVar`
-	VarBound   ScalaTypeParamBound // `LayTypeVar` (`ScalaBoundFloat` or `ScalaBoundVal`)
-	Elems      []LayType           // `LayTuple`
-	Elem       *LayType            // `LayArr`, `LayView`, `LayBuf`, `LayBuf2D`
-	ArrLen     int                 // `LayArr` (`>= 1`)
-	Dim        LayDimArg           // `LayView`, `LayBuf`
-	Rows       LayDimArg           // `LayBuf2D`
-	Cols       LayDimArg           // `LayBuf2D`
-	StructName string              // `LayStruct`, `LayContainer`
-	StructPkg  string              // owning package name
-	IsAutoLam  bool                // true when `LayStruct` is an unrefined 1-param auto-lifted `.lam` `Name[T]`
-	TypeArgs   []LayType           // value type args on `LayStruct`
-	DimArgs    []LayDimArg         // symbolic dim args on `LayContainer` (or dim-parameterized struct)
-	Fields     []LayStructField    // resolved fields of `LayStruct` / `LayContainer`
+	Kind        LayTypeKind
+	Meta        *layFloatMeta       // `LayFloatLit`
+	VarName     string              // `LayTypeVar`
+	VarBound    ScalaTypeParamBound // `LayTypeVar` (`ScalaBoundFloat` or `ScalaBoundVal`)
+	Elems       []LayType           // `LayTuple`
+	Elem        *LayType            // `LayArr`, `LayView`, `LayBuf`, `LayBuf2D`
+	ArrLen      int                 // `LayArr` (`>= 1`)
+	Dim         LayDimArg           // `LayView`, `LayBuf`
+	Rows        LayDimArg           // `LayBuf2D`
+	Cols        LayDimArg           // `LayBuf2D`
+	StructName  string              // `LayStruct`, `LayContainer`
+	DisplayName string              // user-facing qualified name (`FacePair.Cot`, `quad1Img.Grad`, `quad1Img.Tape`)
+	StructPkg   string              // owning package name
+	IsAutoLam   bool                // true when `LayStruct` is an unrefined 1-param auto-lifted `.lam` `Name[T]`
+	TapeTarget  *scalaLayDefSig     // `LayOpaqueTape` owning `@grad` target
+	TapeIsStage bool                // `LayOpaqueTape` holds runtime buffers (`!IsValueType()`)
+	TypeArgs    []LayType           // value type args on `LayStruct` / `LayContainer` / `LayOpaqueTape`
+	DimArgs     []LayDimArg         // symbolic dim args on `LayContainer` / `LayStruct` / `LayOpaqueTape`
+	Fields      []LayStructField    // resolved fields of `LayStruct` / `LayContainer`
 }
 
 func (t LayType) Deref() LayType {
@@ -137,7 +141,7 @@ func (t LayType) Deref() LayType {
 			out.Elem = &el
 			return out
 		}
-	case LayStruct:
+	case LayStruct, LayContainer:
 		targs := make([]LayType, len(t.TypeArgs))
 		for i := range t.TypeArgs {
 			targs[i] = t.TypeArgs[i].Deref()
@@ -150,16 +154,43 @@ func (t LayType) Deref() LayType {
 		out.TypeArgs = targs
 		out.Fields = flds
 		return out
-	case LayContainer:
-		flds := make([]LayStructField, len(t.Fields))
-		for i := range t.Fields {
-			flds[i] = LayStructField{Name: t.Fields[i].Name, Type: t.Fields[i].Type.Deref()}
+	case LayOpaqueTape:
+		targs := make([]LayType, len(t.TypeArgs))
+		for i := range t.TypeArgs {
+			targs[i] = t.TypeArgs[i].Deref()
 		}
 		out := t
-		out.Fields = flds
+		out.TypeArgs = targs
 		return out
 	}
 	return t
+}
+
+func formatLayTypeHeadAndArgs(head string, tps []ScalaTypeParam, dargs []LayDimArg, vargs []LayType) string {
+	if len(dargs) == 0 && len(vargs) == 0 {
+		return head
+	}
+	var parts []string
+	if len(tps) == len(dargs)+len(vargs) {
+		di, vi := 0, 0
+		for _, tp := range tps {
+			if tp.Bound == ScalaBoundDim {
+				parts = append(parts, dargs[di].String())
+				di++
+			} else {
+				parts = append(parts, vargs[vi].String())
+				vi++
+			}
+		}
+	} else {
+		for _, d := range dargs {
+			parts = append(parts, d.String())
+		}
+		for _, v := range vargs {
+			parts = append(parts, v.String())
+		}
+	}
+	return head + "[" + strings.Join(parts, ", ") + "]"
 }
 
 func (t LayType) String() string {
@@ -193,24 +224,19 @@ func (t LayType) String() string {
 		return fmt.Sprintf("Buf[%s, %s]", t.Elem.String(), t.Dim.String())
 	case LayBuf2D:
 		return fmt.Sprintf("Buf2D[%s, %s, %s]", t.Elem.String(), t.Rows.String(), t.Cols.String())
-	case LayStruct:
-		if len(t.TypeArgs) == 0 {
-			return t.StructName
+	case LayStruct, LayContainer:
+		head := formatScalaDisplayStructName(t.StructName, t.DisplayName)
+		return formatLayTypeHeadAndArgs(head, nil, t.DimArgs, t.TypeArgs)
+	case LayOpaqueTape:
+		head := t.DisplayName
+		if head == "" && t.TapeTarget != nil {
+			head = t.TapeTarget.decl.Name + ".Tape"
 		}
-		parts := make([]string, len(t.TypeArgs))
-		for i, a := range t.TypeArgs {
-			parts[i] = a.String()
+		var tps []ScalaTypeParam
+		if t.TapeTarget != nil {
+			tps = t.TapeTarget.typeParams
 		}
-		return t.StructName + "[" + strings.Join(parts, ", ") + "]"
-	case LayContainer:
-		if len(t.DimArgs) == 0 {
-			return t.StructName
-		}
-		parts := make([]string, len(t.DimArgs))
-		for i, d := range t.DimArgs {
-			parts[i] = d.String()
-		}
-		return t.StructName + "[" + strings.Join(parts, ", ") + "]"
+		return formatLayTypeHeadAndArgs(head, tps, t.DimArgs, t.TypeArgs)
 	}
 	return "?"
 }
@@ -237,6 +263,8 @@ func (t LayType) IsValueType() bool {
 		return t.Elem != nil && t.Elem.IsValueType()
 	case LayStruct:
 		return true
+	case LayOpaqueTape:
+		return !t.TapeIsStage
 	}
 	return false
 }
@@ -267,6 +295,8 @@ func (t LayType) HasRuntimeBuffer() bool {
 	switch t.Kind {
 	case LayBuf, LayBuf2D, LayContainer:
 		return true
+	case LayOpaqueTape:
+		return t.TapeIsStage
 	case LayTuple:
 		for _, el := range t.Elems {
 			if el.HasRuntimeBuffer() {
@@ -460,8 +490,14 @@ func unifyLayTypes(a, b LayType) (LayType, error) {
 		}
 		return LayType{Kind: LayBuf2D, Elem: &el, Rows: a.Rows, Cols: a.Cols}, nil
 	case LayStruct:
-		if a.StructName != b.StructName || len(a.Fields) != len(b.Fields) || len(a.TypeArgs) != len(b.TypeArgs) {
+		if a.StructName != b.StructName || len(a.Fields) != len(b.Fields) || len(a.TypeArgs) != len(b.TypeArgs) || len(a.DimArgs) != len(b.DimArgs) {
 			return LayType{}, fmt.Errorf("case class mismatch: %s vs %s", a.String(), b.String())
+		}
+		for i := range a.DimArgs {
+			if !a.DimArgs[i].Equal(b.DimArgs[i]) {
+				return LayType{}, fmt.Errorf("case class %s dimension #%d mismatch: %s vs %s",
+					a.String(), i+1, a.DimArgs[i].String(), b.DimArgs[i].String())
+			}
 		}
 		targs := make([]LayType, len(a.TypeArgs))
 		for i := range a.TypeArgs {
@@ -475,7 +511,7 @@ func unifyLayTypes(a, b LayType) (LayType, error) {
 		for i := range a.Fields {
 			u, err := unifyLayTypes(a.Fields[i].Type, b.Fields[i].Type)
 			if err != nil {
-				return LayType{}, fmt.Errorf("in %s.%s: %w", a.StructName, a.Fields[i].Name, err)
+				return LayType{}, fmt.Errorf("in %s.%s: %w", a.String(), a.Fields[i].Name, err)
 			}
 			flds[i] = LayStructField{Name: a.Fields[i].Name, Type: u}
 		}
@@ -484,14 +520,22 @@ func unifyLayTypes(a, b LayType) (LayType, error) {
 		out.Fields = flds
 		return out, nil
 	case LayContainer:
-		if a.StructName != b.StructName || len(a.DimArgs) != len(b.DimArgs) {
+		if a.StructName != b.StructName || len(a.DimArgs) != len(b.DimArgs) || len(a.TypeArgs) != len(b.TypeArgs) {
 			return LayType{}, fmt.Errorf("container mismatch: %s vs %s", a.String(), b.String())
 		}
 		for i := range a.DimArgs {
 			if !a.DimArgs[i].Equal(b.DimArgs[i]) {
 				return LayType{}, fmt.Errorf("container %s dimension #%d mismatch: %s vs %s",
-					a.StructName, i+1, a.DimArgs[i].String(), b.DimArgs[i].String())
+					a.String(), i+1, a.DimArgs[i].String(), b.DimArgs[i].String())
 			}
+		}
+		targs := make([]LayType, len(a.TypeArgs))
+		for i := range a.TypeArgs {
+			u, err := unifyLayTypes(a.TypeArgs[i], b.TypeArgs[i])
+			if err != nil {
+				return LayType{}, err
+			}
+			targs[i] = u
 		}
 		flds := make([]LayStructField, len(a.Fields))
 		for i := range a.Fields {
@@ -502,7 +546,29 @@ func unifyLayTypes(a, b LayType) (LayType, error) {
 			flds[i] = LayStructField{Name: a.Fields[i].Name, Type: u}
 		}
 		out := a
+		out.TypeArgs = targs
 		out.Fields = flds
+		return out, nil
+	case LayOpaqueTape:
+		if a.TapeTarget != b.TapeTarget || len(a.DimArgs) != len(b.DimArgs) || len(a.TypeArgs) != len(b.TypeArgs) {
+			return LayType{}, fmt.Errorf("opaque Tape mismatch: %s vs %s", a.String(), b.String())
+		}
+		for i := range a.DimArgs {
+			if !a.DimArgs[i].Equal(b.DimArgs[i]) {
+				return LayType{}, fmt.Errorf("Tape %s dimension #%d mismatch: %s vs %s",
+					a.String(), i+1, a.DimArgs[i].String(), b.DimArgs[i].String())
+			}
+		}
+		targs := make([]LayType, len(a.TypeArgs))
+		for i := range a.TypeArgs {
+			u, err := unifyLayTypes(a.TypeArgs[i], b.TypeArgs[i])
+			if err != nil {
+				return LayType{}, err
+			}
+			targs[i] = u
+		}
+		out := a
+		out.TypeArgs = targs
 		return out, nil
 	}
 	return LayType{}, fmt.Errorf("incompatible types %s and %s", a.String(), b.String())
@@ -546,7 +612,11 @@ func substituteLayType(t LayType, typeSubst map[string]LayType, dimSubst map[str
 			Rows: substituteLayDim(t.Rows, dimSubst),
 			Cols: substituteLayDim(t.Cols, dimSubst),
 		}
-	case LayStruct:
+	case LayStruct, LayContainer:
+		dargs := make([]LayDimArg, len(t.DimArgs))
+		for i, da := range t.DimArgs {
+			dargs[i] = substituteLayDim(da, dimSubst)
+		}
 		targs := make([]LayType, len(t.TypeArgs))
 		for i, ta := range t.TypeArgs {
 			targs[i] = substituteLayType(ta, typeSubst, dimSubst)
@@ -556,21 +626,22 @@ func substituteLayType(t LayType, typeSubst map[string]LayType, dimSubst map[str
 			flds[i] = LayStructField{Name: f.Name, Type: substituteLayType(f.Type, typeSubst, dimSubst)}
 		}
 		out := t
+		out.DimArgs = dargs
 		out.TypeArgs = targs
 		out.Fields = flds
 		return out
-	case LayContainer:
+	case LayOpaqueTape:
 		dargs := make([]LayDimArg, len(t.DimArgs))
 		for i, da := range t.DimArgs {
 			dargs[i] = substituteLayDim(da, dimSubst)
 		}
-		flds := make([]LayStructField, len(t.Fields))
-		for i, f := range t.Fields {
-			flds[i] = LayStructField{Name: f.Name, Type: substituteLayType(f.Type, typeSubst, dimSubst)}
+		targs := make([]LayType, len(t.TypeArgs))
+		for i, ta := range t.TypeArgs {
+			targs[i] = substituteLayType(ta, typeSubst, dimSubst)
 		}
 		out := t
 		out.DimArgs = dargs
-		out.Fields = flds
+		out.TypeArgs = targs
 		return out
 	}
 	return t
@@ -581,28 +652,40 @@ func substituteLayType(t LayType, typeSubst map[string]LayType, dimSubst map[str
 // =============================================================================
 
 type scalaLayClassInfo struct {
-	pkg         *scalaLayPkg
-	name        string
-	isAutoLam   bool // unrefined `.lam` `case class Name(f1, ..., fk)` -> 1-param `Name[T: Val]`
-	refinesLam  bool // `.lay` companion refinement of `.lam` `case class`
-	isContainer bool // holds `Buf` / `Buf2D` / container fields
-	lamDecl     ShapeDecl
-	layDecl     *scalaLayClassDecl
-	typeParams  []ScalaTypeParam
-	fields      []LayStructField // resolved under `typeParams`
+	pkg           *scalaLayPkg
+	name          string
+	displayName   string
+	isAutoLam     bool // unrefined `.lam` `case class Name(f1, ..., fk)` -> 1-param `Name[T: Val]`
+	refinesLam    bool // `.lay` companion refinement of `.lam` `case class`
+	isContainer   bool // holds `Buf` / `Buf2D` / container fields
+	isSynthesized bool // true for `Struct.Cot` and `f.Grad` (`0` `L_static`)
+	parentClass   *scalaLayClassInfo
+	gradOwner     *scalaLayDefSig
+	cotMode       scalaCotMode
+	cotClass      *scalaLayClassInfo
+	lamDecl       ShapeDecl
+	layDecl       *scalaLayClassDecl
+	typeParams    []ScalaTypeParam
+	fields        []LayStructField // resolved under `typeParams`
 }
 
 type scalaLayDefSig struct {
-	pkg        *scalaLayPkg
-	decl       *scalaLayDefDecl
-	isInstance bool
-	recvType   LayType // valid when `isInstance`
-	recvHead   string  // nominal receiver head
-	typeParams []ScalaTypeParam
-	params     []LayStructField
-	clauses    [][]string
-	retType    LayType
-	rawBody    Body
+	pkg           *scalaLayPkg
+	decl          *scalaLayDefDecl
+	isInstance    bool
+	isSynthesized bool
+	isGradMember  bool            // true for `f.fwd`, `f.bwd`, `f.vjp`
+	gradTarget    *scalaLayDefSig // owning `@grad` target when `isGradMember`
+	gradRole      string          // `"fwd"`, `"bwd"`, or `"vjp"`
+	sigResolved   bool
+	recvType      LayType // valid when `isInstance`
+	recvHead      string  // nominal receiver head
+	typeParams    []ScalaTypeParam
+	params        []LayStructField
+	clauses       [][]string
+	retType       LayType
+	rawBody       Body
+	gradInfo      *scalaLayGradInfo
 }
 
 type scalaLayConstInfo struct {
@@ -622,25 +705,28 @@ const (
 	laySymConst
 	laySymLamDef
 	laySymLayDef
+	laySymResolvedType // pre-resolved `LayType` (e.g. transparent `Tape` inside custom `grad f { ... }`)
 )
 
 type scalaLaySym struct {
-	kind   scalaLaySymKind
-	pkg    *scalaLayPkg
-	alias  scalaLayTypeAlias
-	cls    *scalaLayClassInfo
-	cnst   *scalaLayConstInfo
-	lamDef MethodDecl
-	layDef *scalaLayDefSig
+	kind            scalaLaySymKind
+	pkg             *scalaLayPkg
+	alias           scalaLayTypeAlias
+	cls             *scalaLayClassInfo
+	cnst            *scalaLayConstInfo
+	lamDef          MethodDecl
+	layDef          *scalaLayDefSig
+	preResolvedType LayType
 }
 
 type scalaLayFileScope struct {
-	file        string
-	ownPkg      *scalaLayPkg
-	pkgAliases  map[string]*scalaLayPkg
-	explicitSym map[string]scalaLaySym
-	wildcardSym map[string]scalaLaySym
-	ambigWild   map[string][]string
+	file                  string
+	ownPkg                *scalaLayPkg
+	transparentTapeTarget *scalaLayDefSig // non-nil only inside custom `grad fn { ... }` block
+	pkgAliases            map[string]*scalaLayPkg
+	explicitSym           map[string]scalaLaySym
+	wildcardSym           map[string]scalaLaySym
+	ambigWild             map[string][]string
 }
 
 func (sc *scalaLayFileScope) lookup(name string) (scalaLaySym, error) {
@@ -675,13 +761,14 @@ type scalaLayChecker struct {
 	layInstMethods map[string]*scalaLayDefSig  // `RecvHead>>Sel` -> `.lay` method sig
 	instArityBySel map[string]int              // `Selector` -> clause count when >1
 
-	// Alias & struct cycle guards during Pass 0:
-	aliasVisiting map[string]bool
-	classVisiting map[string]bool
+	// Alias, struct & `@grad` header cycle guards during Pass 0:
+	aliasVisiting  map[string]bool
+	classVisiting  map[string]bool
+	defSigVisiting map[*scalaLayDefSig]bool
 
-	// Monomorphization state:
+	// Monomorphization & `@grad` state:
 	nextMetaID        int
-	monoLayStructs    map[string]ShapeDecl // key -> concrete `ShapeDecl` for parameterized `.lay`-only value structs
+	monoLayStructs    map[string]ShapeDecl // key -> concrete `ShapeDecl` for parameterized `.lay`-only value structs & `@grad` shapes
 	monoLayMethods    map[string]MethodDecl
 	monoCalleeKeys    map[string][]string
 	extraLamConsts    map[string]ConstDecl
@@ -690,6 +777,8 @@ type scalaLayChecker struct {
 	f64LamMethodCache map[string]string
 	monoVisiting      map[string]bool
 	monoQueue         []func() error
+	recordedGradSpecs map[string]bool
+	gradSpecs         []ScalaGradSpec
 }
 
 func checkAndMonomorphizeScalaLay(
@@ -712,6 +801,7 @@ func checkAndMonomorphizeScalaLay(
 		instArityBySel:    map[string]int{},
 		aliasVisiting:     map[string]bool{},
 		classVisiting:     map[string]bool{},
+		defSigVisiting:    map[*scalaLayDefSig]bool{},
 		monoLayStructs:    map[string]ShapeDecl{},
 		monoLayMethods:    map[string]MethodDecl{},
 		monoCalleeKeys:    map[string][]string{},
@@ -720,6 +810,7 @@ func checkAndMonomorphizeScalaLay(
 		f64LamConstCache:  map[string]string{},
 		f64LamMethodCache: map[string]string{},
 		monoVisiting:      map[string]bool{},
+		recordedGradSpecs: map[string]bool{},
 	}
 
 	if err := chk.runPass0(); err != nil {
@@ -937,14 +1028,8 @@ func (c *scalaLayChecker) runPass0() error {
 			// 5c. Top-level `.lay` `def` and `kernel def` signatures:
 			for i := range yf.Defs {
 				dd := &yf.Defs[i]
-				sig, err := c.resolveDefSignature(lp, sc, dd, false, LayType{}, "", dd.TypeParams)
-				if err != nil {
+				if err := c.ensureTopLevelDefResolved(lp, dd.Name); err != nil {
 					return err
-				}
-				if existing, ok := c.pkgLayDefs[lp][dd.Name]; ok {
-					*existing = *sig
-				} else {
-					c.pkgLayDefs[lp][dd.Name] = sig
 				}
 			}
 
@@ -975,7 +1060,10 @@ func (c *scalaLayChecker) runPass0() error {
 			}
 		}
 	}
-	return nil
+
+	// 6. Register Pass-0 `Struct.Cot`, `@grad` (`f.Tape`, `f.Grad`, `f.fwd`, `f.bwd`, `f.vjp`, `Grad.+/∗/dot`),
+	// and validate all same-file custom `grad f { ... }` override headers:
+	return c.buildPass0GradInfos()
 }
 
 func lamCoherenceHeadsForLayHead(layHead string) []string {
@@ -1342,7 +1430,8 @@ func (c *scalaLayChecker) resolveTypeAst(sc *scalaLayFileScope, astTy ScalaTypeA
 		return c.instantiateTypeSymbol(sc, sym, astTy.Args, env, astTy.Format())
 	}
 
-	// Qualified type `alias.TypeName[...]` (and Step 3c `Struct.Cot`, `fn.Tape`, `fn.Grad`):
+	// Qualified types: `alias.TypeName[...]`, `Struct.Cot[...]`, `fn.Tape[...]`, `fn.Grad[...]`,
+	// `alias.Struct.Cot[...]`, `alias.fn.Tape[...]`, `alias.fn.Grad[...]`:
 	if len(astTy.QualPath) == 2 {
 		q0, q1 := astTy.QualPath[0], astTy.QualPath[1]
 		if dep, isAlias := sc.pkgAliases[q0]; isAlias {
@@ -1353,6 +1442,26 @@ func (c *scalaLayChecker) resolveTypeAst(sc *scalaLayFileScope, astTy ScalaTypeA
 				return c.instantiateTypeSymbol(sc, scalaLaySym{kind: laySymClass, pkg: dep, cls: ci}, astTy.Args, env, astTy.Format())
 			}
 			return LayType{}, fmt.Errorf("package %q (alias %q) has no type %q", dep.pkgName, q0, q1)
+		}
+		if sym, err := sc.lookup(q0); err == nil {
+			return c.resolveMemberTypeOnSymbol(sc, sym, q0, q1, astTy.Args, env, astTy.Format())
+		} else if strings.Contains(err.Error(), "ambiguous") {
+			return LayType{}, err
+		}
+	}
+	if len(astTy.QualPath) == 3 {
+		q0, q1, q2 := astTy.QualPath[0], astTy.QualPath[1], astTy.QualPath[2]
+		if dep, isAlias := sc.pkgAliases[q0]; isAlias {
+			if ci, ok := c.pkgClasses[dep][q1]; ok {
+				return c.resolveMemberTypeOnSymbol(sc, scalaLaySym{kind: laySymClass, pkg: dep, cls: ci}, q0+"."+q1, q2, astTy.Args, env, astTy.Format())
+			}
+			if sig, ok := c.pkgLayDefs[dep][q1]; ok {
+				return c.resolveMemberTypeOnSymbol(sc, scalaLaySym{kind: laySymLayDef, pkg: dep, layDef: sig}, q0+"."+q1, q2, astTy.Args, env, astTy.Format())
+			}
+			if md, ok := dep.lamDefs[q1]; ok {
+				return c.resolveMemberTypeOnSymbol(sc, scalaLaySym{kind: laySymLamDef, pkg: dep, lamDef: md}, q0+"."+q1, q2, astTy.Args, env, astTy.Format())
+			}
+			return LayType{}, fmt.Errorf("package %q (alias %q) has no member %q", dep.pkgName, q0, q1)
 		}
 	}
 	return LayType{}, fmt.Errorf("unknown qualified type %q", astTy.Format())
@@ -1366,6 +1475,24 @@ func (c *scalaLayChecker) instantiateTypeSymbol(
 	ctx string,
 ) (LayType, error) {
 	switch sym.kind {
+	case laySymResolvedType:
+		if len(args) > 0 {
+			return LayType{}, fmt.Errorf("'%s' does not take type arguments", ctx)
+		}
+		res := sym.preResolvedType
+		if callerScope != nil && len(callerScope.explicitSym) > 0 {
+			ts := map[string]LayType{}
+			for k, es := range callerScope.explicitSym {
+				if es.kind == laySymResolvedType && k != ctx {
+					ts[k] = es.preResolvedType
+				}
+			}
+			if len(ts) > 0 {
+				res = substituteLayType(res, ts, nil)
+			}
+		}
+		return res, nil
+
 	case laySymTypeAlias:
 		ta := sym.alias
 		aliasKey := sym.pkg.pkgName + "." + ta.Name
@@ -1420,6 +1547,11 @@ func (c *scalaLayChecker) instantiateTypeSymbol(
 			}, nil
 		}
 
+		if len(args) == 0 && len(ci.typeParams) > 0 && callerScope != nil &&
+			callerScope.transparentTapeTarget != nil && callerScope.transparentTapeTarget.gradInfo != nil &&
+			ci == callerScope.transparentTapeTarget.gradInfo.gradClass {
+			args = makeIdentityCallTypeArgs(ci.typeParams)
+		}
 		if len(args) != len(ci.typeParams) {
 			if ci.refinesLam && len(ci.typeParams) == 0 {
 				return LayType{}, fmt.Errorf("case class %s has a concrete companion layout refinement in .lay and takes 0 type arguments, got %d in '%s'",
@@ -1439,29 +1571,27 @@ func (c *scalaLayChecker) instantiateTypeSymbol(
 				Type: substituteLayType(f.Type, typeSubst, dimSubst),
 			}
 		}
-		if ci.isContainer {
-			dargs := make([]LayDimArg, len(ci.typeParams))
-			for i, tp := range ci.typeParams {
-				dargs[i] = dimSubst[tp.Name]
-			}
-			return LayType{
-				Kind:       LayContainer,
-				StructName: ci.name,
-				StructPkg:  ci.pkg.pkgName,
-				DimArgs:    dargs,
-				Fields:     flds,
-			}, nil
-		}
+		var dargs []LayDimArg
 		var vargs []LayType
 		for _, tp := range ci.typeParams {
-			vargs = append(vargs, typeSubst[tp.Name])
+			if tp.Bound == ScalaBoundDim {
+				dargs = append(dargs, dimSubst[tp.Name])
+			} else {
+				vargs = append(vargs, typeSubst[tp.Name])
+			}
+		}
+		kind := LayStruct
+		if ci.isContainer {
+			kind = LayContainer
 		}
 		return LayType{
-			Kind:       LayStruct,
-			StructName: ci.name,
-			StructPkg:  ci.pkg.pkgName,
-			TypeArgs:   vargs,
-			Fields:     flds,
+			Kind:        kind,
+			StructName:  ci.name,
+			DisplayName: ci.displayName,
+			StructPkg:   ci.pkg.pkgName,
+			TypeArgs:    vargs,
+			DimArgs:     dargs,
+			Fields:      flds,
 		}, nil
 
 	default:
@@ -1509,7 +1639,7 @@ func (c *scalaLayChecker) bindTypeParamArgs(
 }
 
 func (c *scalaLayChecker) ensureClassResolved(ci *scalaLayClassInfo) error {
-	if ci.isAutoLam || len(ci.fields) > 0 || (ci.layDecl != nil && len(ci.layDecl.Fields) == 0) {
+	if ci.isSynthesized || ci.isAutoLam || len(ci.fields) > 0 || (ci.layDecl != nil && len(ci.layDecl.Fields) == 0) {
 		return nil
 	}
 	if c.classVisiting[ci.name] {
@@ -1616,29 +1746,27 @@ func (t ScalaTypeAst) FileOr(fallback string) string {
 }
 
 func (c *scalaLayChecker) makeIdentityClassType(ci *scalaLayClassInfo) LayType {
-	if ci.isContainer {
-		dargs := make([]LayDimArg, len(ci.typeParams))
-		for i, tp := range ci.typeParams {
-			dargs[i] = LayDimArg{Sym: tp.Name}
-		}
-		return LayType{
-			Kind:       LayContainer,
-			StructName: ci.name,
-			StructPkg:  ci.pkg.pkgName,
-			DimArgs:    dargs,
-			Fields:     append([]LayStructField(nil), ci.fields...),
+	var dargs []LayDimArg
+	var vargs []LayType
+	for _, tp := range ci.typeParams {
+		if tp.Bound == ScalaBoundDim {
+			dargs = append(dargs, LayDimArg{Sym: tp.Name})
+		} else {
+			vargs = append(vargs, LayType{Kind: LayTypeVar, VarName: tp.Name, VarBound: tp.Bound})
 		}
 	}
-	vargs := make([]LayType, len(ci.typeParams))
-	for i, tp := range ci.typeParams {
-		vargs[i] = LayType{Kind: LayTypeVar, VarName: tp.Name, VarBound: tp.Bound}
+	kind := LayStruct
+	if ci.isContainer {
+		kind = LayContainer
 	}
 	return LayType{
-		Kind:       LayStruct,
-		StructName: ci.name,
-		StructPkg:  ci.pkg.pkgName,
-		TypeArgs:   vargs,
-		Fields:     append([]LayStructField(nil), ci.fields...),
+		Kind:        kind,
+		StructName:  ci.name,
+		DisplayName: ci.displayName,
+		StructPkg:   ci.pkg.pkgName,
+		DimArgs:     dargs,
+		TypeArgs:    vargs,
+		Fields:      append([]LayStructField(nil), ci.fields...),
 	}
 }
 
@@ -1740,15 +1868,16 @@ func (c *scalaLayChecker) resolveDefSignature(
 	}
 
 	return &scalaLayDefSig{
-		pkg:        lp,
-		decl:       dd,
-		isInstance: isInstance,
-		recvType:   recvTy,
-		recvHead:   recvHead,
-		typeParams: allTypeParams,
-		params:     params,
-		clauses:    dd.ParamClauseNames(),
-		retType:    retTy,
-		rawBody:    dd.Body.Clone(),
+		pkg:         lp,
+		decl:        dd,
+		isInstance:  isInstance,
+		sigResolved: true,
+		recvType:    recvTy,
+		recvHead:    recvHead,
+		typeParams:  allTypeParams,
+		params:      params,
+		clauses:     dd.ParamClauseNames(),
+		retType:     retTy,
+		rawBody:     dd.Body.Clone(),
 	}, nil
 }

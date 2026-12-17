@@ -402,30 +402,74 @@ func cmdCompile(args []string) error {
 
 func cmdGrad(args []string) error {
 	fs := flag.NewFlagSet("grad", flag.ContinueOnError)
-	corpusPath := fs.String("corpus", "corpus.lam", "path to .lam corpus")
-	target := fs.String("word", "", "shell-safe target: kernel.<sel> (or <sel>), <Module>.<sel>, or <Receiver>.<sel> (use mul:, add:, etc. for binary ops)")
-	inSpec := fs.String("in", "", "semicolon-separated input types for helper plies, e.g. \"Complex[4]; f32\" (not needed for kernel targets)")
-	activeSpec := fs.String("active", "", "optional comma-separated 1/0 activity mask")
-	outName := fs.String("name", "", "optional custom VJP selector, e.g. \"areaVjp:\" or \"rot:by:vjp:\": same keyword count as the default VJP and ending in vjp:/Vjp:; the Grad/Tape shapes and Fwd/Bwd names are derived from it")
-	split := fs.Bool("split", false, "also emit nominal Tape shape, Fwd method/kernel, and Bwd method/kernel")
-	keepPrimal := fs.Bool("keep-primal", false, "return { primalOut. gradShape } from combined VJP")
-	writeInPlace := fs.Bool("write", false, "idempotently write or replace generated declarations in place")
+	corpusPath := fs.String("corpus", "", "path to .lay or .lam corpus (may also be passed as positional argument: lam grad path/to/foo.lay)")
+	outPath := fs.String("out", "", "optional output file path for @synthesized Scala .lay inspection dump")
+	target := fs.String("word", "", "optional target function/kernel filter (required for legacy Smalltalk .lam/.lay)")
+	inSpec := fs.String("in", "", "semicolon-separated input types for legacy Smalltalk helper plies")
+	activeSpec := fs.String("active", "", "optional comma-separated 1/0 activity mask (legacy Smalltalk)")
+	outName := fs.String("name", "", "optional custom VJP selector (legacy Smalltalk)")
+	split := fs.Bool("split", false, "also emit nominal Tape shape, Fwd method/kernel, and Bwd method/kernel (legacy Smalltalk)")
+	keepPrimal := fs.Bool("keep-primal", false, "return { primalOut. gradShape } from combined VJP (legacy Smalltalk)")
+	writeInPlace := fs.Bool("write", false, "idempotently write or replace generated declarations in place (legacy Smalltalk only)")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage of grad:\n")
+		fmt.Fprintf(fs.Output(), "Usage of grad:\n  lam grad path/to/foo.lay [-out dump.lay] [-word <fn>]\n\nFlags:\n")
 		fs.PrintDefaults()
-		fmt.Fprintf(fs.Output(), "\n%s\n", lam.GradSupportSummary)
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *target == "" {
-		return fmt.Errorf("usage: lam grad -corpus <file.lam> -word <kernel.sel | Module.sel | Receiver.sel> [-in \"Type1; Type2\"]")
+	cPath := strings.TrimSpace(*corpusPath)
+	if cPath == "" && fs.NArg() > 0 {
+		cPath = fs.Arg(0)
+	}
+	if cPath == "" {
+		cPath = "corpus.lam"
 	}
 
 	lam.InitLamPrimitives()
-	c, err := ast.LoadCorpusFileForGrad(*corpusPath, *target, *outName)
+
+	// Peek dialect via `LoadCorpusFile` first when `-word` is omitted or file is Scala `.lay`/`.lam`:
+	if cProbe, probeErr := ast.LoadCorpusFile(cPath); probeErr == nil && cProbe.Dialect == ast.DialectScala {
+		if *writeInPlace {
+			return fmt.Errorf("-write is retired for Scala .lay packages: @grad synthesizes adjoints in memory with zero sidecar files (use -out <path> to save an @synthesized inspection dump)")
+		}
+		dump, err := lam.FormatScalaSynthesizedGrad(cProbe, *target)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(*outPath) != "" {
+			if err := os.WriteFile(*outPath, []byte(dump), 0644); err != nil {
+				return err
+			}
+			return nil
+		}
+		fmt.Print(dump)
+		return nil
+	} else if probeErr != nil && *target == "" {
+		return probeErr
+	}
+
+	if *target == "" {
+		return fmt.Errorf("usage: lam grad path/to/foo.lay [-out dump.lay] (or legacy Smalltalk: lam grad -corpus <file.lam> -word <target>)")
+	}
+
+	c, err := ast.LoadCorpusFileForGrad(cPath, *target, *outName)
 	if err != nil {
 		return err
+	}
+	if c.Dialect == ast.DialectScala {
+		if *writeInPlace {
+			return fmt.Errorf("-write is retired for Scala .lay packages: @grad synthesizes adjoints in memory with zero sidecar files (use -out <path> to save an @synthesized inspection dump)")
+		}
+		dump, err := lam.FormatScalaSynthesizedGrad(c, *target)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(*outPath) != "" {
+			return os.WriteFile(*outPath, []byte(dump), 0644)
+		}
+		fmt.Print(dump)
+		return nil
 	}
 
 	var inShapes []lam.Shape
@@ -462,7 +506,7 @@ func cmdGrad(args []string) error {
 	}
 
 	if *writeInPlace {
-		canonCorpus, err := filepath.Abs(*corpusPath)
+		canonCorpus, err := filepath.Abs(cPath)
 		if err != nil {
 			return err
 		}
@@ -474,7 +518,11 @@ func cmdGrad(args []string) error {
 		return nil
 	}
 
-	fmt.Print(res.FormatDecls(*split))
+	outStr := res.FormatDecls(*split)
+	if strings.TrimSpace(*outPath) != "" {
+		return os.WriteFile(*outPath, []byte(outStr), 0644)
+	}
+	fmt.Print(outStr)
 	return nil
 }
 

@@ -757,6 +757,9 @@ func collectNamedShapesInTypeExpr(t ast.TypeExpr, out map[string]bool) {
 	switch t.Kind {
 	case ast.TypeNamed:
 		out[t.Name] = true
+		for _, va := range t.ValTypeArgs {
+			collectNamedShapesInTypeExpr(va, out)
+		}
 	case ast.TypeTuple:
 		for _, el := range t.Tuple {
 			collectNamedShapesInTypeExpr(el, out)
@@ -882,17 +885,18 @@ type layCompiledAD struct {
 }
 
 type layADScope struct {
-	c         *ast.Corpus
-	shapeMap  map[string]ast.ShapeDecl
-	plan      *LayKernelPlan
-	actHost   map[string]bool
-	actBuf    map[string]bool
-	fwdHost   map[string]ast.Expr
-	fwdBuf    map[string]ast.Expr
-	dimWit    map[string]ast.Expr // symbolic atom `N` (or `N*M`) -> `.lay` buffer or `i32` length expression
-	dimLenExp map[string]ast.Expr // symbolic atom `N` -> `i32` length expression (`buf length`)
-	cotHost   map[string][]ast.Expr
-	cotBuf    map[string][]layBufCotContrib
+	c              *ast.Corpus
+	shapeMap       map[string]ast.ShapeDecl
+	plan           *LayKernelPlan
+	actHost        map[string]bool
+	actBuf         map[string]bool
+	fwdHost        map[string]ast.Expr
+	fwdBuf         map[string]ast.Expr
+	dimWit         map[string]ast.Expr // symbolic atom `N` (or `N*M`) -> `.lay` buffer or `i32` length expression
+	dimLenExp      map[string]ast.Expr // symbolic atom `N` -> `i32` length expression (`buf length`)
+	cotHost        map[string][]ast.Expr
+	cotBuf         map[string][]layBufCotContrib
+	hostStmtGuards map[string]*fwdGuard
 }
 
 func compileLayPlanAD(
@@ -923,7 +927,7 @@ func compileLayPlanAD(
 			}
 		}
 		if ty.Kind == ast.TypeNamed {
-			if sd, ok := fullShapeMap[ty.Name]; ok && len(sd.DimParams) > 0 {
+			if sd, ok := fullShapeMap[ty.Name]; ok && shapeDeclIsLayContainer(sd) {
 				childSubst := make(map[string]LayDim, len(sd.DimParams))
 				for i, dp := range sd.DimParams {
 					d, err := makeLayDimFromSpec(ty.TypeArgs[i], subst, &anonSeed)
@@ -1214,7 +1218,7 @@ func compileLayPlanAD(
 			if meta.Dim.HostVar != "" {
 				return
 			}
-			elTy := ShapeToTypeExpr(DefaultConcreteShape(meta.ElemShape))
+			elTy := ShapeToTypeExprWithShapes(fullShapeMap, DefaultConcreteShape(meta.ElemShape))
 			dimSpec := parseDimStringToSpec(meta.Dim.Display())
 			seenTapeSSA[sv] = true
 			tapeItems = append(tapeItems, tapeItem{
@@ -1233,7 +1237,7 @@ func compileLayPlanAD(
 				ssaVar:   sv,
 				origID:   origID,
 				isBuf:    false,
-				typeExpr: ShapeToTypeExpr(DefaultConcreteShape(sh)),
+				typeExpr: ShapeToTypeExprWithShapes(fullShapeMap, DefaultConcreteShape(sh)),
 			})
 		}
 	}
@@ -1470,7 +1474,7 @@ func emitLayPrimalIntoGen(
 			}
 		}
 		if ty.Kind == ast.TypeNamed {
-			if sd, ok := shapeMap[ty.Name]; ok && len(sd.DimParams) > 0 {
+			if sd, ok := shapeMap[ty.Name]; ok && shapeDeclIsLayContainer(sd) {
 				childSubst := make(map[string]LayDim, len(sd.DimParams))
 				for i, dp := range sd.DimParams {
 					d, err := makeLayDimFromSpec(ty.TypeArgs[i], subst, &anonIn)
@@ -1500,17 +1504,9 @@ func emitLayPrimalIntoGen(
 		}
 		switch ty.Kind {
 		case ast.TypeTuple:
-			cur := g.bind("pt", expr)
+			parts := g.unpackTuple(g.bind("pt", expr), len(ty.Tuple))
 			for i := 0; i < len(ty.Tuple); i++ {
-				var part ast.Expr
-				if i < len(ty.Tuple)-1 {
-					l, r := g.unpackPair(cur)
-					part = l
-					cur = r
-				} else {
-					part = cur
-				}
-				if err := unpackParam(ty.Tuple[i], part, fmt.Sprintf("%s_%d", cPrefix, i), subst); err != nil {
+				if err := unpackParam(ty.Tuple[i], parts[i], fmt.Sprintf("%s_%d", cPrefix, i), subst); err != nil {
 					return err
 				}
 			}
@@ -1662,7 +1658,7 @@ func layBufViewToExpr(dialect ast.SyntaxDialect, vw *LayBufView, ssaName func(st
 			haloSym,
 		)
 	case LayViewZip:
-		if vw.ElemShape.TupleArity >= 3 {
+		if dialect != ast.DialectScala && vw.ElemShape.TupleArity >= 3 {
 			elems := make([]ast.Expr, 0, vw.ElemShape.TupleArity)
 			cur := vw
 			for i := 0; i < vw.ElemShape.TupleArity-1 && cur != nil && cur.Kind == LayViewZip; i++ {
@@ -1672,9 +1668,57 @@ func layBufViewToExpr(dialect ast.SyntaxDialect, vw *LayBufView, ssaName func(st
 			elems = append(elems, layBufViewToExpr(dialect, cur, ssaName))
 			return astMakeTuple(elems)
 		}
-		return astTuple2(layBufViewToExpr(dialect, vw.Left, ssaName), layBufViewToExpr(dialect, vw.Right, ssaName))
+		return packViewsZip2(dialect, layBufViewToExpr(dialect, vw.Left, ssaName), layBufViewToExpr(dialect, vw.Right, ssaName))
+	case LayViewMap:
+		base := layBufViewToExpr(dialect, vw.Base, ssaName)
+		if dialect == ast.DialectScala {
+			base = astPrimD(dialect, ast.OpView, base)
+		}
+		subst := buildPlyCaptureSubst(vw.MapHostCaps, vw.MapBufCaps, ssaName)
+		body := substIdentsInBody(vw.MapBody, subst, []string{vw.MapPar})
+		return astPrimD(dialect, ast.OpMap, base, astBlock([]string{vw.MapPar}, body))
 	}
 	return astZeroCot()
+}
+
+func packViewsZip2(dialect ast.SyntaxDialect, a, b ast.Expr) ast.Expr {
+	if dialect == ast.DialectScala {
+		return astPrimD(dialect, ast.OpZip, a, b)
+	}
+	return astTuple2(a, b)
+}
+
+func packViewsZipRight(dialect ast.SyntaxDialect, views []ast.Expr) ast.Expr {
+	if len(views) == 0 {
+		return astZeroCot()
+	}
+	if len(views) == 1 {
+		return views[0]
+	}
+	if dialect == ast.DialectScala {
+		cur := views[len(views)-1]
+		for i := len(views) - 2; i >= 0; i-- {
+			cur = astPrimD(dialect, ast.OpZip, views[i], cur)
+		}
+		return cur
+	}
+	return packExprTupleRight(views)
+}
+
+func (g *astGen) matMap(recv ast.Expr, block ast.Expr) ast.Expr {
+	if g.dialect == ast.DialectScala {
+		vw := g.prim(ast.OpView, recv)
+		mp := g.prim(ast.OpMap, vw, block)
+		return g.prim(ast.OpToBuf, mp)
+	}
+	return g.prim(ast.OpMap, recv, block)
+}
+
+func (g *astGen) layFold(recv, init, block ast.Expr) ast.Expr {
+	if g.dialect == ast.DialectScala {
+		return g.prim(ast.OpFold, recv, init, block)
+	}
+	return g.prim(ast.OpFoldLeft, recv, init, block)
 }
 
 func reconstructLayValExpr(dialect ast.SyntaxDialect, v LayVal, ssaName func(string) string) ast.Expr {
@@ -1880,7 +1924,7 @@ func (s *layADScope) propagateViewCot(
 			if projFn != nil {
 				bodyRes = projFn(sg, bodyRes)
 			}
-			nextBase = g.bind("shmat", g.prim(ast.OpMap, shiftedOuter,
+			nextBase = g.bind("shmat", g.matMap(shiftedOuter,
 				astBlock([]string{px}, sg.finish(bodyRes)),
 			))
 			nextProj = nil
@@ -1968,7 +2012,7 @@ func (s *layADScope) materializeBufCot(g *astGen, bufID string) (ast.Expr, bool,
 			return ast.Expr{}, false, err
 		}
 		px := g.freshParam("zb")
-		zeroBuf := g.bind("zbuf", g.prim(ast.OpMap, witView,
+		zeroBuf := g.bind("zbuf", g.matMap(witView,
 			astBlock([]string{px}, sg.finish(zEl)),
 		))
 		return zeroBuf, false, nil
@@ -1998,7 +2042,7 @@ func (s *layADScope) materializeBufCot(g *astGen, bufID string) (ast.Expr, bool,
 			}
 			viewExprs[i] = ve
 		}
-		zipped := packExprTupleRight(viewExprs)
+		zipped := packViewsZipRight(g.dialect, viewExprs)
 		pz := g.freshParam("cz")
 		sg := g.subGen()
 		parts := unpackExprTupleRight(sg, astIdent(pz), len(batch))
@@ -2014,7 +2058,7 @@ func (s *layADScope) materializeBufCot(g *astGen, bufID string) (ast.Expr, bool,
 				sumExpr = sg.bind("csum", buildAddCotExpr(sg, cotElem, sumExpr, term))
 			}
 		}
-		return g.bind("dbuf", g.prim(ast.OpMap, zipped,
+		return g.bind("dbuf", g.matMap(zipped,
 			astBlock([]string{pz}, sg.finish(sumExpr)),
 		))
 	}
@@ -2045,7 +2089,7 @@ func (s *layADScope) packParamCotangent(
 		}
 	}
 	if primalTy.Kind == ast.TypeNamed {
-		if sd, ok := s.shapeMap[primalTy.Name]; ok && len(sd.DimParams) > 0 {
+		if sd, ok := s.shapeMap[primalTy.Name]; ok && shapeDeclIsLayContainer(sd) {
 			childSubst := make(map[string]LayDim, len(sd.DimParams))
 			for i, dp := range sd.DimParams {
 				d, err := makeLayDimFromSpec(primalTy.TypeArgs[i], subst, anonCounter)
@@ -2054,8 +2098,8 @@ func (s *layADScope) packParamCotangent(
 				}
 				childSubst[dp] = d
 			}
+			zTy := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}
 			if isZeroCot {
-				zTy := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}
 				for _, sl := range sd.Slots {
 					if _, err := s.packParamCotangent(g, sl.Type, zTy, cPrefix+"_"+sl.Name, childSubst, anonCounter, leafIdx); err != nil {
 						return ast.Expr{}, err
@@ -2067,13 +2111,33 @@ func (s *layADScope) packParamCotangent(
 			if !okCot {
 				return ast.Expr{}, fmt.Errorf("internal error: missing cotangent container shape %q", cotTy.Name)
 			}
-			args := make([]ast.Expr, len(sd.Slots))
-			for i, sl := range sd.Slots {
-				fa, err := s.packParamCotangent(g, sl.Type, cotSD.Slots[i].Type, cPrefix+"_"+sl.Name, childSubst, anonCounter, leafIdx)
+			// Notice: in Scala `.lay`, `Struct.Cot` strips zero-float fields instead of inserting `ZeroCot` slots!
+			// Walk `sd.Slots` in primal declaration order so `*leafIdx` advances in exact sync with `plan.AllInputLeafIDs`.
+			cotSlotByName := make(map[string]ast.TypeExpr, len(cotSD.Slots))
+			for _, csl := range cotSD.Slots {
+				cotSlotByName[csl.Name] = csl.Type
+			}
+			packedByName := make(map[string]ast.Expr, len(cotSD.Slots))
+			for _, psl := range sd.Slots {
+				cSlTy, hasCotSlot := cotSlotByName[psl.Name]
+				if !hasCotSlot {
+					cSlTy = zTy
+				}
+				fa, err := s.packParamCotangent(g, psl.Type, cSlTy, cPrefix+"_"+psl.Name, childSubst, anonCounter, leafIdx)
 				if err != nil {
 					return ast.Expr{}, err
 				}
-				args[i] = fa
+				if hasCotSlot {
+					packedByName[psl.Name] = fa
+				}
+			}
+			args := make([]ast.Expr, len(cotSD.Slots))
+			for i, csl := range cotSD.Slots {
+				if fa, ok := packedByName[csl.Name]; ok {
+					args[i] = fa
+				} else {
+					args[i] = astZeroCot()
+				}
 			}
 			return astLayShapeCtor(cotSD, args), nil
 		}
@@ -2113,7 +2177,7 @@ func (s *layADScope) packParamCotangent(
 		if isZeroCot {
 			return astZeroCot(), nil
 		}
-		return packExprTupleRight(parts), nil
+		return astMakeTuple(parts), nil
 
 	case ast.TypeArray:
 		_, _ = makeLayDimFromSpec(primalTy.Dim, subst, anonCounter)
@@ -2176,9 +2240,21 @@ type hostExtractedBufAt struct {
 }
 
 func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
+	var stmtFG *fwdGuard
+	if s.hostStmtGuards != nil {
+		stmtFG = s.hostStmtGuards[st.OutHostVar]
+		if stmtFG != nil && stmtFG.kind == fgFalse {
+			return nil
+		}
+	}
 	dOut, hasCot, err := s.materializeHostCot(g, st.OutHostVar)
 	if err != nil || !hasCot {
 		return err
+	}
+	var stmtGuardExpr *ast.Expr
+	if stmtFG != nil && stmtFG.kind != fgTrue {
+		ge := emitFwdGuardExpr(g, s.fwdHost, stmtFG, nil)
+		stmtGuardExpr = &ge
 	}
 
 	// Pre-partially-evaluate `st.HostExpr` so bounded compile-time `Arr` / `iota` folds and maps
@@ -2204,6 +2280,7 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		ReturnShape:              &retSh,
 		ForbidRuntimeBufferLoops: true,
 		UnrollDynamicFixedArrays: true,
+		OpaqueMethods:            buildADOpaqueMethods(s.c),
 	})
 	if err != nil {
 		return err
@@ -2262,7 +2339,7 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 				}
 				return e
 			case ast.ExprSend:
-				if e.SendKind == ast.SendValue && e.EffectiveOp() == ast.OpIf && len(e.Args) == 2 && e.Receiver != nil {
+				if e.SendKind == ast.SendValue && (e.EffectiveOp() == ast.OpIf || e.EffectiveOp() == ast.OpSelect) && len(e.Args) == 2 && e.Receiver != nil {
 					cond := rewrite(*e.Receiver, guards, localSubst)
 					guardCond := substIdentsInExpr(cond, localSubst)
 					e.Receiver = &cond
@@ -2312,7 +2389,11 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 			}
 			return e
 		}
-		hostBody = rewriteBody(hostBody, nil, nil)
+		var initGuards []ast.Expr
+		if stmtGuardExpr != nil {
+			initGuards = []ast.Expr{*stmtGuardExpr}
+		}
+		hostBody = rewriteBody(hostBody, initGuards, nil)
 	}
 
 	var pNames []string
@@ -2350,7 +2431,7 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		if len(ex.guardExprs) > 0 {
 			gExpr := substIdentsInExpr(ex.guardExprs[0], inSubst)
 			for _, ge := range ex.guardExprs[1:] {
-				gExpr = g.prim(ast.OpAnd, gExpr, substIdentsInExpr(ge, inSubst))
+				gExpr = g.prim(ast.OpSelect, gExpr, substIdentsInExpr(ge, inSubst), astBool(false))
 			}
 			gb := g.bind("hgrd", gExpr)
 			guardBound = &gb
@@ -2395,14 +2476,23 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 	if err != nil {
 		return err
 	}
-	grads, err := ad.emitBwd(g, tapes, dOut, nil)
+	grads, err := ad.emitBwd(g, tapes, dOut, s.dimWit)
 	if err != nil {
 		return err
 	}
 
 	for i, hv := range st.HostInVars {
 		if pAct[i] {
-			s.addHostCot(hv, grads[i])
+			contrib := grads[i]
+			if stmtGuardExpr != nil && contrib.Kind != ast.ExprZeroCot {
+				cotSh := CotShape(pShapes[i])
+				zCot, zErr := buildZeroExpr(g, cotSh, s.dimWit)
+				if zErr != nil {
+					return zErr
+				}
+				contrib = g.bind("hcg", emitGatedSelectOrIfExpr(g, cotSh, *stmtGuardExpr, contrib, zCot))
+			}
+			s.addHostCot(hv, contrib)
 		}
 	}
 	baseEx := len(st.HostInVars) + len(st.HostBufCaps)
@@ -2432,7 +2522,11 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		}
 		dAtBounds := make([]ast.Expr, len(idxs))
 		for k, i := range idxs {
-			dAtBounds[k] = g.bind("hd", grads[baseEx+i])
+			da := g.bind("hd", grads[baseEx+i])
+			if stmtGuardExpr != nil {
+				da = g.bind("hag", emitGatedSelectOrIfExpr(g, cotElem, *stmtGuardExpr, da, zBound))
+			}
+			dAtBounds[k] = da
 		}
 		iotaExpr := g.prim(ast.OpIota, g.prim(ast.OpSize, s.fwdBuf[bid]))
 		if shapeHasArray(cotElem) {
@@ -2446,7 +2540,7 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 					astBlock(nil, ast.Body{Result: dAtBounds[k]}),
 					astBlock(nil, ast.Body{Result: zBound}),
 				)
-				oneHot := g.bind("dhat", g.prim(ast.OpMap, iotaExpr,
+				oneHot := g.bind("dhat", g.matMap(iotaExpr,
 					astBlock([]string{pi}, ast.Body{Result: selResult}),
 				))
 				s.cotBuf[bid] = append(s.cotBuf[bid], layBufCotContrib{srcBufExpr: oneHot})
@@ -2468,7 +2562,7 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 				cur = cg.bind("hacc", buildAddCotExpr(cg, cotElem, cur, term))
 			}
 		}
-		oneHot := g.bind("dhat", g.prim(ast.OpMap, iotaExpr,
+		oneHot := g.bind("dhat", g.matMap(iotaExpr,
 			astBlock([]string{pi}, cg.finish(cur)),
 		))
 		s.cotBuf[bid] = append(s.cotBuf[bid], layBufCotContrib{srcBufExpr: oneHot})
@@ -2623,7 +2717,7 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 		}
 	}
 	inViewExprs = append(inViewExprs, dOutBuf)
-	zippedIn := packExprTupleRight(inViewExprs)
+	zippedIn := packViewsZipRight(g.dialect, inViewExprs)
 
 	buildElemBwdExprs := func(eg *astGen, zExpr ast.Expr) ([]ast.Expr, []ast.Expr, error) {
 		parts := unpackExprTupleRight(eg, zExpr, len(inViewExprs))
@@ -2679,7 +2773,7 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 			return err
 		}
 		stepSum := buildAddCotExpr(sg, capsTupleSh, astIdent(pAcc), packExprTupleRight(capCots))
-		reduced := g.bind("dcaps", g.prim(ast.OpFoldLeft, zippedIn,
+		reduced := g.bind("dcaps", g.layFold(zippedIn,
 			zInit,
 			astBlock([]string{pAcc, pZ}, sg.finish(stepSum)),
 		))
@@ -2702,7 +2796,7 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 	allSlotExprs = append(allSlotExprs, capCots...)
 	totalSlots := len(allSlotExprs)
 
-	bwdBuf := g.bind("dcol", g.prim(ast.OpMap, zippedIn,
+	bwdBuf := g.bind("dcol", g.matMap(zippedIn,
 		astBlock([]string{pZ}, sg.finish(packExprTupleRight(allSlotExprs))),
 	))
 
@@ -2732,7 +2826,7 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 			capPartExprs[k] = unpackExprTupleSlotRight(rg, astIdent(pEl), totalSlots, slotIdx)
 		}
 		stepSum := buildAddCotExpr(rg, capsTupleSh, astIdent(pAcc), packExprTupleRight(capPartExprs))
-		reduced := g.bind("dcaps", g.prim(ast.OpFoldLeft, bwdBuf,
+		reduced := g.bind("dcaps", g.layFold(bwdBuf,
 			zInit,
 			astBlock([]string{pAcc, pEl}, rg.finish(stepSum)),
 		))
@@ -2856,7 +2950,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 				return err
 			}
 			stepSum := buildAddCotExpr(sg, capsTupleSh, astIdent(pAcc), packExprTupleRight(capCots))
-			reduced := g.bind("dcaps", g.prim(ast.OpFoldLeft, mapSrcExpr,
+			reduced := g.bind("dcaps", g.layFold(mapSrcExpr,
 				zInit,
 				astBlock([]string{pAcc, pEl}, sg.finish(stepSum)),
 			))
@@ -2877,7 +2971,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 		allSlots = append(allSlots, vCot)
 		allSlots = append(allSlots, capCots...)
 		totalSlots := len(allSlots)
-		bwdBuf := g.bind("dinj", g.prim(ast.OpMap, mapSrcExpr,
+		bwdBuf := g.bind("dinj", g.matMap(mapSrcExpr,
 			astBlock([]string{pEl}, sg.finish(packExprTupleRight(allSlots))),
 		))
 		var vProj func(eg *astGen, el ast.Expr) ast.Expr
@@ -2901,7 +2995,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 				capParts[k] = unpackExprTupleSlotRight(rg, astIdent(pQ), totalSlots, 1+k)
 			}
 			stepSum := buildAddCotExpr(rg, capsTupleSh, astIdent(pAcc), packExprTupleRight(capParts))
-			reduced := g.bind("dcaps", g.prim(ast.OpFoldLeft, bwdBuf,
+			reduced := g.bind("dcaps", g.layFold(bwdBuf,
 				zInit,
 				astBlock([]string{pAcc, pQ}, rg.finish(stepSum)),
 			))
@@ -2919,7 +3013,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 	initLeaves := flattenExprToScalarLeaves(g, s.fwdHost[st.InitHostVar], accConcrete)
 	viewExpr := layBufViewToExpr(g.dialect, view, func(id string) string { return s.fwdIdent(id) })
 	iotaExpr := g.prim(ast.OpIota, g.prim(ast.OpSize, viewExpr))
-	zipViewIdx := astTuple2(viewExpr, iotaExpr)
+	zipViewIdx := packViewsZip2(g.dialect, viewExpr, iotaExpr)
 	capSubst := buildPlyCaptureSubst(st.HostCaps, st.BufCaps, func(id string) string { return s.fwdIdent(id) })
 
 	// For each distinct controlling `KeyLeaf`, run a verified-associative `{ bestKey. winIdx }` fold
@@ -2967,7 +3061,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 				astBlock(nil, ast.Body{Result: astTuple2(bestK, bestI)}),
 			)
 		}
-		winPair := g.bind("winp", g.prim(ast.OpFoldLeft, zipViewIdx,
+		winPair := g.bind("winp", g.layFold(zipViewIdx,
 			astTuple2(initKey, astInt(-1)),
 			astBlock([]string{pAcc, pPair}, sg.finish(selStep)),
 		))
@@ -3127,13 +3221,13 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 		for k, ci := range activeCapIdx {
 			capCots[k] = grads[capGradOffset+ci]
 		}
-		bwdCapsBuf := g.bind("dscap", g.prim(ast.OpMap, zipViewIdx,
+		bwdCapsBuf := g.bind("dscap", g.matMap(zipViewIdx,
 			astBlock([]string{pPair}, sg.finish(packExprTupleRight(capCots))),
 		))
 		pA := g.freshParam("ca")
 		pE := g.freshParam("ce")
 		rg := g.subGen()
-		reduced := g.bind("dcaps", g.prim(ast.OpFoldLeft, bwdCapsBuf,
+		reduced := g.bind("dcaps", g.layFold(bwdCapsBuf,
 			zInit,
 			astBlock([]string{pA, pE}, rg.finish(buildAddCotExpr(rg, capsTupleSh, astIdent(pA), astIdent(pE)))),
 		))
@@ -3150,7 +3244,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 		allSlots = append(allSlots, grads[capGradOffset+ci])
 	}
 	totalSlots := len(allSlots)
-	bwdBuf := g.bind("dsel", g.prim(ast.OpMap, zipViewIdx,
+	bwdBuf := g.bind("dsel", g.matMap(zipViewIdx,
 		astBlock([]string{pPair}, sg.finish(packExprTupleRight(allSlots))),
 	))
 	var vProj func(eg *astGen, el ast.Expr) ast.Expr
@@ -3173,7 +3267,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 		for k := range activeCapIdx {
 			capParts[k] = unpackExprTupleSlotRight(rg, astIdent(pQ), totalSlots, 1+k)
 		}
-		reduced := g.bind("dcaps", g.prim(ast.OpFoldLeft, bwdBuf,
+		reduced := g.bind("dcaps", g.layFold(bwdBuf,
 			zInit,
 			astBlock([]string{pA, pQ}, rg.finish(buildAddCotExpr(rg, capsTupleSh, astIdent(pA), packExprTupleRight(capParts)))),
 		))
@@ -3203,7 +3297,7 @@ func (s *layADScope) emitBwdReduce2D(g *astGen, st LayStmt) error {
 		pA := g.freshParam("ra")
 		pY := g.freshParam("ry")
 		rg := g.subGen()
-		dInit := g.bind("drinit", g.prim(ast.OpFoldLeft, dOutBuf,
+		dInit := g.bind("drinit", g.layFold(dOutBuf,
 			zAcc,
 			astBlock([]string{pA, pY}, rg.finish(buildAddCotExpr(rg, accSh, astIdent(pA), astIdent(pY)))),
 		))
@@ -3232,7 +3326,7 @@ func (s *layADScope) emitBwdReduce2D(g *astGen, st LayStmt) error {
 
 	outerViewExpr := layBufViewToExpr(g.dialect, st.OuterView, func(id string) string { return s.fwdIdent(id) })
 	innerViewExpr := layBufViewToExpr(g.dialect, st.InnerView, func(id string) string { return s.fwdIdent(id) })
-	outerAndDOut := astTuple2(outerViewExpr, dOutBuf)
+	outerAndDOut := packViewsZip2(g.dialect, outerViewExpr, dOutBuf)
 
 	// 2. `dOuter` (`M` rows) & `dCaps` via 2D reduction:
 	if outerAct || len(activeCapIdx) > 0 {
@@ -3289,7 +3383,7 @@ func (s *layADScope) emitBwdReduce2D(g *astGen, st LayStmt) error {
 			px := g.freshParam("uf")
 			ug := g.subGen()
 			unpackedCot := unpackFloatLeavesToCotShapeExpr(ug, fullRowCotSh, astIdent(px))
-			rowBuf = g.bind("droutc", g.prim(ast.OpMap, rowBuf,
+			rowBuf = g.bind("droutc", g.matMap(rowBuf,
 				astBlock([]string{px}, ug.finish(unpackedCot)),
 			))
 		}
@@ -3321,7 +3415,7 @@ func (s *layADScope) emitBwdReduce2D(g *astGen, st LayStmt) error {
 			for k := range activeCapIdx {
 				capParts[k] = unpackExprTupleSlotRight(rg, astIdent(pR), totalSlots, startSlot+k)
 			}
-			reduced := g.bind("drcaps", g.prim(ast.OpFoldLeft, rowBuf,
+			reduced := g.bind("drcaps", g.layFold(rowBuf,
 				zCaps,
 				astBlock([]string{pA, pR}, rg.finish(buildAddCotExpr(rg, capsTupleSh, astIdent(pA), packExprTupleRight(capParts)))),
 			))
@@ -3374,7 +3468,7 @@ func (s *layADScope) emitBwdReduce2D(g *astGen, st LayStmt) error {
 			px := g.freshParam("uf")
 			ug := g.subGen()
 			unpackedCot := unpackFloatLeavesToCotShapeExpr(ug, innerCotSh, astIdent(px))
-			dInnerBuf = g.bind("drinc", g.prim(ast.OpMap, dInnerBuf,
+			dInnerBuf = g.bind("drinc", g.matMap(dInnerBuf,
 				astBlock([]string{px}, ug.finish(unpackedCot)),
 			))
 		}
@@ -3599,6 +3693,12 @@ func (s *layADScope) emitBwdIf(g *astGen, st LayStmt) error {
 }
 
 func (s *layADScope) fwdIdent(id string) string {
+	if e, ok := s.fwdHost[id]; ok && e.Kind == ast.ExprIdent {
+		return e.Sym
+	}
+	if e, ok := s.fwdBuf[id]; ok && e.Kind == ast.ExprIdent {
+		return e.Sym
+	}
 	return "ssa_" + id
 }
 
@@ -3613,23 +3713,59 @@ func TupleShapeOrSingle(shapes []Shape) Shape {
 	if len(shapes) == 1 {
 		return shapes[0]
 	}
-	return TupleShape(shapes)
+	cur := shapes[len(shapes)-1]
+	for i := len(shapes) - 2; i >= 0; i-- {
+		cur = PairShape(shapes[i], cur)
+		cur.TupleArity = 2
+	}
+	return cur
 }
 
 func packExprTupleRight(exprs []ast.Expr) ast.Expr {
-	return astMakeTuple(exprs)
+	if len(exprs) == 0 {
+		return astZeroCot()
+	}
+	if len(exprs) == 1 {
+		return exprs[0]
+	}
+	cur := exprs[len(exprs)-1]
+	for i := len(exprs) - 2; i >= 0; i-- {
+		cur = astTuple2(exprs[i], cur)
+	}
+	return cur
 }
 
 func unpackExprTupleRight(g *astGen, expr ast.Expr, count int) []ast.Expr {
-	return g.unpackTuple(g.bind("ut", expr), count)
+	if count <= 0 {
+		return nil
+	}
+	if count == 1 {
+		return []ast.Expr{expr}
+	}
+	out := make([]ast.Expr, count)
+	cur := g.bind("ut", expr)
+	for i := 0; i < count-1; i++ {
+		l, r := g.unpackPair(cur)
+		out[i] = l
+		cur = r
+	}
+	out[count-1] = cur
+	return out
 }
 
 func unpackExprTupleSlotRight(g *astGen, expr ast.Expr, total int, idx int) ast.Expr {
 	if total <= 1 {
 		return expr
 	}
-	parts := g.unpackTuple(g.bind("us", expr), total)
-	return parts[idx]
+	cur := g.bind("us", expr)
+	for i := 0; i < total-1; i++ {
+		l, r := g.unpackPair(cur)
+		if i == idx {
+			return l
+		}
+		cur = r
+	}
+	return cur
 }
 
 func flattenExprToScalarLeaves(g *astGen, expr ast.Expr, sh Shape) []ast.Expr {

@@ -603,7 +603,7 @@ func BindLayRuntimeDimsAndLeavesWithDims(plan *LayKernelPlan, explicitDims map[s
 			}
 		}
 		if ty.Kind == ast.TypeNamed {
-			if sd, ok := shapeMap[ty.Name]; ok && len(sd.DimParams) > 0 {
+			if sd, ok := shapeMap[ty.Name]; ok && shapeDeclIsLayContainer(sd) {
 				if v.Kind != KindShape || len(v.Fields) != len(sd.Slots) {
 					return fmt.Errorf("expected container shape %s, got %s", sd.Name, v.Shape.String())
 				}
@@ -961,6 +961,9 @@ func EvalLayKernelWithStatsAndDims(plan *LayKernelPlan, explicitDims map[string]
 				return Value{}, FaultNone, err
 			}
 			pv, err := PairVal(lv, rv)
+			if err == nil {
+				pv.Shape.TupleArity = v.ElemShape.TupleArity
+			}
 			return pv, lf | rf, err
 
 		case LayViewShift3D:

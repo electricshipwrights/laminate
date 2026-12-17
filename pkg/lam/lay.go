@@ -327,6 +327,7 @@ const (
 	LayStmtInject                      // 2-pass associative `inject:into:` / `fold` / `sum` GPU tree reduction -> host value
 	LayStmtReduce2D                    // 2-pass tiled 2D `reduce2dWith:init:into:` / `reduce2d` GPU reduction -> `Acc[M]` buffer
 	LayStmtIf                          // host-dispatched `ifTrue:ifFalse:` / `if (...) ... else ...` conditional
+	LayStmtCustomGrad                  // AD-only call to a stage `@grad def` backed by a hand-written `grad f { ... }` block
 )
 
 // LayBranchSlot binds one leaf output (either a host variable or a physical buffer) across `LayStmtIf` arms.
@@ -384,6 +385,13 @@ type LayStmt struct {
 	ThenStmts   []LayStmt
 	ElseStmts   []LayStmt
 	BranchSlots []LayBranchSlot
+
+	// LayStmtCustomGrad (populated only during `LowerLayKernelForAD`):
+	CustomGradSpec *ast.ScalaGradSpec
+	CustomDimArgs  []LayDim
+	CustomArgVals  []LayVal
+	CustomOutVal   LayVal
+	CustomTapeID   string
 }
 
 // LayLeafABI describes one flattened runtime ABI argument or return slot of a `.lay` `kernel`.
@@ -401,6 +409,9 @@ type LayBufMeta struct {
 	BufID     string
 	ElemShape Shape
 	Dim       LayDim
+	Is2D      bool
+	RowsDim   LayDim
+	ColsDim   LayDim
 	IsInput   bool
 	IsOutput  bool
 }
@@ -426,27 +437,38 @@ type layLowerer struct {
 	shapeMap        map[string]ast.ShapeDecl
 	constMap        map[string]ast.ConstDecl
 	modMethods      map[string]ast.MethodDecl
+	customGradSpecs map[string]ast.ScalaGradSpec
+	forAD           bool
 	usedABINames    map[string]bool
 	dimHostVars     map[string]string
 	allInputLeafIDs []string
 	nextHostID      int
-	nextBufID    int
-	bufs         map[string]LayBufMeta
-	bufOrder     []string
-	hostShapes   map[string]Shape
-	stmts        []LayStmt
+	nextBufID       int
+	bufs            map[string]LayBufMeta
+	bufOrder        []string
+	hostShapes      map[string]Shape
+	stmts           []LayStmt
 }
 
 func newLayLowerer(c *ast.Corpus) *layLowerer {
+	cg := map[string]ast.ScalaGradSpec{}
+	if c != nil {
+		for _, sp := range c.ScalaGradSpecs {
+			if sp.IsCustom && !sp.IsKernel {
+				cg[sp.Module+"."+sp.MonoPrimalSel] = sp
+			}
+		}
+	}
 	return &layLowerer{
-		corpus:       c,
-		shapeMap:     c.ShapeMap(),
-		constMap:     c.ConstMap(),
-		modMethods:   c.ModuleMethodMap(),
-		usedABINames: map[string]bool{},
-		dimHostVars:  map[string]string{},
-		bufs:         map[string]LayBufMeta{},
-		hostShapes:   map[string]Shape{},
+		corpus:          c,
+		shapeMap:        c.ShapeMap(),
+		constMap:        c.ConstMap(),
+		modMethods:      c.ModuleMethodMap(),
+		customGradSpecs: cg,
+		usedABINames:    map[string]bool{},
+		dimHostVars:     map[string]string{},
+		bufs:            map[string]LayBufMeta{},
+		hostShapes:      map[string]Shape{},
 	}
 }
 
@@ -739,10 +761,45 @@ func LowerLayKernel(c *ast.Corpus, kd ast.KernelDecl) (*LayKernelPlan, error) {
 	}, nil
 }
 
+func shapeDeclHasLayBufSlot(sd ast.ShapeDecl) bool {
+	var checkTy func(t ast.TypeExpr) bool
+	checkTy = func(t ast.TypeExpr) bool {
+		switch t.Kind {
+		case ast.TypeArray:
+			if t.IsLayBuf || t.Dim.IsEmpty {
+				return true
+			}
+			for _, a := range t.Dim.Atoms {
+				if _, err := strconv.Atoi(a); err != nil && a != "" {
+					return true
+				}
+			}
+			return false
+		case ast.TypeTuple:
+			for _, el := range t.Tuple {
+				if checkTy(el) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, sl := range sd.Slots {
+		if checkTy(sl.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+func shapeDeclIsLayContainer(sd ast.ShapeDecl) bool {
+	return len(sd.DimParams) > 0 || (sd.IsLay && shapeDeclHasLayBufSlot(sd))
+}
+
 func (l *layLowerer) isContainerTypeExpr(t ast.TypeExpr) (bool, ast.ShapeDecl) {
 	switch t.Kind {
 	case ast.TypeNamed:
-		if sd, ok := l.shapeMap[t.Name]; ok && len(sd.DimParams) > 0 {
+		if sd, ok := l.shapeMap[t.Name]; ok && shapeDeclIsLayContainer(sd) {
 			return true, sd
 		}
 	case ast.TypeArray:
@@ -975,6 +1032,11 @@ func (l *layLowerer) bindParamType(
 			vw.Is2D = true
 			vw.RowsDim = rDim
 			vw.ColsDim = cDim
+			m := l.bufs[bufID]
+			m.Is2D = true
+			m.RowsDim = rDim
+			m.ColsDim = cDim
+			l.bufs[bufID] = m
 		}
 		return LayVal{
 			Kind: LayValBuf,
@@ -1335,6 +1397,13 @@ func (l *layLowerer) evalBody(b ast.Body, env *layEnv) (LayVal, error) {
 	return l.evalExpr(b.Result, scope)
 }
 
+func (l *layLowerer) peOpaqueMethods() map[string]PEOpaqueMethodSig {
+	if !l.forAD {
+		return nil
+	}
+	return buildADOpaqueMethods(l.corpus)
+}
+
 func (l *layLowerer) evalHostLamSend(expr ast.Expr, inVars []string, inShapes []Shape, bufCaps []LayCapturedBuf) (LayVal, error) {
 	peVars := append([]string(nil), inVars...)
 	peShapes := append([]Shape(nil), inShapes...)
@@ -1349,6 +1418,7 @@ func (l *layLowerer) evalHostLamSend(expr ast.Expr, inVars []string, inShapes []
 	peRes, err := PartialEvalBody(l.corpus, ast.Body{Result: expr}, false, Shape{}, peVars, peShapes, PEOptions{
 		HoistInlineConstArrays:   false,
 		ForbidRuntimeBufferLoops: true,
+		OpaqueMethods:            l.peOpaqueMethods(),
 	})
 	if err != nil {
 		return LayVal{}, err
@@ -1447,7 +1517,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 			}
 			args[i] = av
 		}
-		if len(sd.DimParams) > 0 {
+		if shapeDeclIsLayContainer(sd) {
 			return l.constructContainerShape(sd, args)
 		}
 		// `.lam` value shape constructor: all slot arguments must be host `.lam` values!
@@ -1494,6 +1564,26 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 			args[i] = av
 			if hasAnyBufferOrContainer(av) {
 				allHost = false
+			}
+		}
+		// When lowering for AD (`l.forAD`), preserve calls to custom `grad` functions rather than inlining their primal body (§7.2):
+		if l.forAD {
+			if ovSpec, hasCustom := l.customGradSpecs[mk]; hasCustom {
+				if !ovSpec.IsStage {
+					allHost = true
+					for _, av := range args {
+						if hasAnyBufferOrContainer(av) {
+							allHost = false
+						}
+					}
+					if allHost {
+						if okHost, hv, err := l.tryCallPureLamMethod(md, false, LayVal{}, args); okHost || err != nil {
+							return hv, err
+						}
+					}
+				} else {
+					return l.emitCustomGradStageCall(ovSpec, args)
+				}
 			}
 		}
 		// Pure host-scalar `.lam` ply send -> evaluate in 0 GPU dispatches!
@@ -2420,6 +2510,11 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 			res.View.Is2D = true
 			res.View.RowsDim = view.Dim
 			res.View.ColsDim = colsView.Dim
+			m := l.bufs[res.View.BufID]
+			m.Is2D = true
+			m.RowsDim = view.Dim
+			m.ColsDim = colsView.Dim
+			l.bufs[res.View.BufID] = m
 			return res, nil
 		}
 		return LayVal{}, fmt.Errorf("%s.lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
@@ -2799,6 +2894,7 @@ func (l *layLowerer) lowerLayViewMap(view *LayBufView, q LayVal) (LayVal, error)
 	peRes, err := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames, peShapes, PEOptions{
 		HoistInlineConstArrays:   false,
 		ForbidRuntimeBufferLoops: true,
+		OpaqueMethods:            l.peOpaqueMethods(),
 	})
 	if err != nil {
 		return LayVal{}, err
@@ -2899,6 +2995,7 @@ func (l *layLowerer) lowerLayCollect(views []*LayBufView, q LayVal) (LayVal, err
 	peRes, err := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames, peShapes, PEOptions{
 		HoistInlineConstArrays:   false,
 		ForbidRuntimeBufferLoops: true,
+		OpaqueMethods:            l.peOpaqueMethods(),
 	})
 	if err != nil {
 		return LayVal{}, err
@@ -2948,10 +3045,10 @@ func (l *layLowerer) lowerLayInject(view *LayBufView, initVal LayVal, q LayVal) 
 	accTry := DefaultConcreteShape(initHost.HostShape)
 	if shapeHasPolyLit(initHost.HostShape) {
 		peNames, peShapes := buildPlyParamList(q.BlockPars, []Shape{accTry, elemConcrete}, hostCaps, hostCapShapes, bufCaps)
-		if _, err32 := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames, peShapes, PEOptions{ReturnShape: &accTry, ForbidRuntimeBufferLoops: true}); err32 != nil {
+		if _, err32 := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames, peShapes, PEOptions{ReturnShape: &accTry, ForbidRuntimeBufferLoops: true, OpaqueMethods: l.peOpaqueMethods()}); err32 != nil {
 			if acc64, errCast := CastShapeFloatPrecDialect(l.dialect(), l.shapeMap, initHost.HostShape, true, true); errCast == nil {
 				peNames64, peShapes64 := buildPlyParamList(q.BlockPars, []Shape{acc64, elemConcrete}, hostCaps, hostCapShapes, bufCaps)
-				if _, err64 := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames64, peShapes64, PEOptions{ReturnShape: &acc64, ForbidRuntimeBufferLoops: true}); err64 == nil {
+				if _, err64 := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames64, peShapes64, PEOptions{ReturnShape: &acc64, ForbidRuntimeBufferLoops: true, OpaqueMethods: l.peOpaqueMethods()}); err64 == nil {
 					accTry = acc64
 				}
 			}
@@ -3048,6 +3145,7 @@ func (l *layLowerer) lowerLayReduce2D(outerView, innerView *LayBufView, initVal 
 	peRes, err := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames, peShapes, PEOptions{
 		HoistInlineConstArrays:   false,
 		ForbidRuntimeBufferLoops: true,
+		OpaqueMethods:            l.peOpaqueMethods(),
 	})
 	if err != nil {
 		return LayVal{}, fmt.Errorf("in %s block: %w", redOpName, err)

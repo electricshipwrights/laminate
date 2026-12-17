@@ -731,6 +731,7 @@ const (
 	opReduce
 	opScan
 	opSolves
+	opCustomGrad
 )
 
 type anfParam struct {
@@ -739,21 +740,29 @@ type anfParam struct {
 	Active bool
 }
 
+type scalaCustomGradCall struct {
+	spec           ast.ScalaGradSpec
+	tapeShape      Shape
+	outScalaCot    Shape
+	paramScalaCots []Shape
+}
+
 type anfStmt struct {
-	Dst      string
-	DstShape Shape
-	Op       anfOp
-	IntVal   int64
-	FloatVal float64
-	BoolVal  bool
-	Prim     ast.PrimOp
-	SlotIdx  int
-	Start    int
-	DropLast int
-	Args     []string
-	Captures []string
-	SubFn1   *anfFunc
-	SubFn2   *anfFunc
+	Dst        string
+	DstShape   Shape
+	Op         anfOp
+	IntVal     int64
+	FloatVal   float64
+	BoolVal    bool
+	Prim       ast.PrimOp
+	SlotIdx    int
+	Start      int
+	DropLast   int
+	Args       []string
+	Captures   []string
+	SubFn1     *anfFunc
+	SubFn2     *anfFunc
+	CustomGrad *scalaCustomGradCall
 }
 
 type anfFunc struct {
@@ -779,23 +788,31 @@ type anfEnvVal struct {
 }
 
 type anfLowerer struct {
-	corpus     *ast.Corpus
-	shapes     map[string]ast.ShapeDecl
-	consts     map[string]ast.ConstDecl
-	modMethods map[string]ast.MethodDecl
-	nextVar    int
-	depth      int
+	corpus          *ast.Corpus
+	shapes          map[string]ast.ShapeDecl
+	consts          map[string]ast.ConstDecl
+	modMethods      map[string]ast.MethodDecl
+	customGradSpecs map[string]ast.ScalaGradSpec
+	nextVar         int
+	depth           int
 }
 
 func newANFLowerer(c *ast.Corpus) *anfLowerer {
 	if c == nil {
 		c = &ast.Corpus{Module: "Main"}
 	}
+	cg := map[string]ast.ScalaGradSpec{}
+	for _, sp := range c.ScalaGradSpecs {
+		if sp.IsCustom && !sp.IsStage && !sp.IsKernel {
+			cg[sp.Module+"."+sp.MonoPrimalSel] = sp
+		}
+	}
 	return &anfLowerer{
-		corpus:     c,
-		shapes:     c.ShapeMap(),
-		consts:     c.ConstMap(),
-		modMethods: c.ModuleMethodMap(),
+		corpus:          c,
+		shapes:          c.ShapeMap(),
+		consts:          c.ConstMap(),
+		modMethods:      c.ModuleMethodMap(),
+		customGradSpecs: cg,
 	}
 }
 
@@ -955,6 +972,48 @@ func coerceSymbolicShapeFloatLits(actual, symExpected Shape) Shape {
 	return DefaultConcreteShape(actual)
 }
 
+func buildADOpaqueMethods(c *ast.Corpus) map[string]PEOpaqueMethodSig {
+	if c == nil || len(c.ScalaGradSpecs) == 0 {
+		return nil
+	}
+	shapes := c.ShapeMap()
+	var out map[string]PEOpaqueMethodSig
+	for _, sp := range c.ScalaGradSpecs {
+		if !sp.IsCustom || sp.IsStage || sp.IsKernel {
+			continue
+		}
+		anon := 0
+		retSh, err := resolveTypeExprRec(shapes, sp.ReturnType, nil, nil, KindFloat, &anon, true)
+		if err != nil {
+			continue
+		}
+		pShapes := make([]Shape, 0, len(sp.DimParams)+len(sp.Params))
+		for range sp.DimParams {
+			pShapes = append(pShapes, ScalarShape(KindInt))
+		}
+		okParams := true
+		for _, p := range sp.Params {
+			pSh, pErr := resolveTypeExprRec(shapes, p.Type, nil, nil, KindFloat, &anon, true)
+			if pErr != nil {
+				okParams = false
+				break
+			}
+			pShapes = append(pShapes, DefaultConcreteShape(pSh))
+		}
+		if !okParams {
+			continue
+		}
+		if out == nil {
+			out = map[string]PEOpaqueMethodSig{}
+		}
+		out[sp.Module+"."+sp.MonoPrimalSel] = PEOpaqueMethodSig{
+			ParamShapes: pShapes,
+			OutShape:    DefaultConcreteShape(retSh),
+		}
+	}
+	return out
+}
+
 func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, selfActive bool, paramNames []string, paramShapes []Shape, paramActive []bool, expectedOut *Shape) (*anfFunc, error) {
 	peSelf := selfShape
 	if hasSelf {
@@ -964,7 +1023,10 @@ func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, se
 	for i := range paramShapes {
 		peParams[i] = DefaultConcreteShape(paramShapes[i])
 	}
-	peRes, err := PartialEvalBody(l.corpus, body, hasSelf, peSelf, paramNames, peParams, PEOptions{HoistInlineConstArrays: false})
+	peRes, err := PartialEvalBody(l.corpus, body, hasSelf, peSelf, paramNames, peParams, PEOptions{
+		HoistInlineConstArrays: false,
+		OpaqueMethods:          buildADOpaqueMethods(l.corpus),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1420,6 +1482,9 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 
 	case ast.SendModuleMethod:
 		mk := e.TargetModule + "." + e.Selector
+		if ovSpec, hasCustom := l.customGradSpecs[mk]; hasCustom {
+			return l.lowerScalaCustomGradCall(fn, ovSpec, args)
+		}
 		md, ok := l.modMethods[mk]
 		if !ok {
 			return anfEnvVal{}, fmt.Errorf("grad: unknown module method %q", mk)
@@ -1972,7 +2037,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, op ast.PrimO
 					opName, recv.shape.String(), other.shape.String())
 			}
 			elA, elB := *recv.shape.Elem, *other.shape.Elem
-			pSh := PairShape(elA, elB)
+			pSh := TupleShape([]Shape{elA, elB})
 			pairFn := &anfFunc{
 				VarShapes: map[string]Shape{},
 				ConstInts: map[string]int{},
@@ -2398,15 +2463,44 @@ func packTapeTupleShape(shapes []Shape) Shape {
 	if len(shapes) == 1 {
 		return shapes[0]
 	}
-	return TupleShape(shapes)
+	cur := shapes[len(shapes)-1]
+	for i := len(shapes) - 2; i >= 0; i-- {
+		cur = PairShape(shapes[i], cur)
+		cur.TupleArity = 2
+	}
+	return cur
 }
 
 func packTapeTupleExpr(exprs []ast.Expr) ast.Expr {
-	return astMakeTuple(exprs)
+	if len(exprs) == 0 {
+		return astZeroCot()
+	}
+	if len(exprs) == 1 {
+		return exprs[0]
+	}
+	cur := exprs[len(exprs)-1]
+	for i := len(exprs) - 2; i >= 0; i-- {
+		cur = astTuple2(exprs[i], cur)
+	}
+	return cur
 }
 
 func unpackTapeTupleExpr(g *astGen, packed ast.Expr, shapes []Shape) []ast.Expr {
-	return g.unpackTuple(packed, len(shapes))
+	if len(shapes) == 0 {
+		return nil
+	}
+	if len(shapes) == 1 {
+		return []ast.Expr{packed}
+	}
+	out := make([]ast.Expr, len(shapes))
+	cur := packed
+	for i := 0; i < len(shapes)-1; i++ {
+		l, r := g.unpackPair(cur)
+		out[i] = l
+		cur = r
+	}
+	out[len(shapes)-1] = cur
+	return out
 }
 
 func formatADFloatLitExpr(fk Kind, val float64) ast.Expr {
@@ -2520,6 +2614,20 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			sg := g.subGen()
 			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
 			expr = g.prim(ast.OpSolves, env[st.Args[0]], env[st.Args[1]], astBlock([]string{ps}, sg.finish(subOut)))
+		case opCustomGrad:
+			callArgs := make([]ast.Expr, len(st.Args))
+			for j, a := range st.Args {
+				callArgs[j] = env[a]
+			}
+			r := astIdent(st.CustomGrad.spec.Module)
+			expr = ast.Expr{
+				Kind:         ast.ExprSend,
+				Receiver:     &r,
+				Selector:     st.CustomGrad.spec.MonoPrimalSel,
+				Args:         callArgs,
+				SendKind:     ast.SendModuleMethod,
+				TargetModule: st.CustomGrad.spec.Module,
+			}
 		}
 		env[st.Dst] = g.bind("v", expr)
 	}
@@ -2529,6 +2637,367 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 func (st anfStmt) DstShapeSlotName(fn *anfFunc, s anfStmt) string {
 	srcSh := fn.VarShapes[s.Args[0]]
 	return srcSh.SlotNames[s.SlotIdx]
+}
+
+type fwdGuardKind int
+
+const (
+	fgFalse fwdGuardKind = iota
+	fgTrue
+	fgAtom
+	fgAnd
+	fgOr
+)
+
+type fwdGuard struct {
+	kind    fwdGuardKind
+	varName string
+	neg     bool
+	left    *fwdGuard
+	right   *fwdGuard
+}
+
+var (
+	fwdGuardFalse = &fwdGuard{kind: fgFalse}
+	fwdGuardTrue  = &fwdGuard{kind: fgTrue}
+)
+
+func fgEqual(a, b *fwdGuard) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case fgFalse, fgTrue:
+		return true
+	case fgAtom:
+		return a.varName == b.varName && a.neg == b.neg
+	case fgAnd, fgOr:
+		return fgEqual(a.left, b.left) && fgEqual(a.right, b.right)
+	}
+	return false
+}
+
+func fgIsComplementaryAtom(a, b *fwdGuard) bool {
+	return a != nil && b != nil && a.kind == fgAtom && b.kind == fgAtom && a.varName == b.varName && a.neg != b.neg
+}
+
+func fgMakeAtom(varName string, neg bool) *fwdGuard {
+	return &fwdGuard{kind: fgAtom, varName: varName, neg: neg}
+}
+
+func fgMakeAnd(a, b *fwdGuard) *fwdGuard {
+	if a == nil || a.kind == fgFalse || b == nil || b.kind == fgFalse {
+		return fwdGuardFalse
+	}
+	if a.kind == fgTrue {
+		return b
+	}
+	if b.kind == fgTrue {
+		return a
+	}
+	if fgEqual(a, b) {
+		return a
+	}
+	if fgIsComplementaryAtom(a, b) {
+		return fwdGuardFalse
+	}
+	return &fwdGuard{kind: fgAnd, left: a, right: b}
+}
+
+func fgMakeOr(a, b *fwdGuard) *fwdGuard {
+	if a == nil || a.kind == fgFalse {
+		if b == nil {
+			return fwdGuardFalse
+		}
+		return b
+	}
+	if b == nil || b.kind == fgFalse {
+		return a
+	}
+	if a.kind == fgTrue || b.kind == fgTrue {
+		return fwdGuardTrue
+	}
+	if fgEqual(a, b) {
+		return a
+	}
+	if fgIsComplementaryAtom(a, b) {
+		return fwdGuardTrue
+	}
+	if a.kind == fgAnd && b.kind == fgAnd {
+		if fgEqual(a.left, b.left) && fgIsComplementaryAtom(a.right, b.right) {
+			return a.left
+		}
+		if fgEqual(a.right, b.right) && fgIsComplementaryAtom(a.left, b.left) {
+			return a.right
+		}
+	}
+	return &fwdGuard{kind: fgOr, left: a, right: b}
+}
+
+func emitFwdGuardExpr(g *astGen, env map[string]ast.Expr, fg *fwdGuard, cache map[*fwdGuard]ast.Expr) ast.Expr {
+	if fg == nil || fg.kind == fgFalse {
+		return astBool(false)
+	}
+	if fg.kind == fgTrue {
+		return astBool(true)
+	}
+	if cache != nil {
+		if e, ok := cache[fg]; ok {
+			return e
+		}
+	}
+	var res ast.Expr
+	switch fg.kind {
+	case fgAtom:
+		v := env[fg.varName]
+		if fg.neg {
+			res = g.bind("gn", g.prim(ast.OpNot, v))
+		} else {
+			res = v
+		}
+	case fgAnd:
+		le := emitFwdGuardExpr(g, env, fg.left, cache)
+		re := emitFwdGuardExpr(g, env, fg.right, cache)
+		// Lower conjunction via `select(le, re, false)` so an outer false guard masks inner fault taint (§6.2).
+		res = g.bind("ga", g.prim(ast.OpSelect, le, re, astBool(false)))
+	case fgOr:
+		le := emitFwdGuardExpr(g, env, fg.left, cache)
+		re := emitFwdGuardExpr(g, env, fg.right, cache)
+		res = g.bind("go", g.prim(ast.OpSelect, le, astBool(true), re))
+	default:
+		res = astBool(true)
+	}
+	if cache != nil {
+		cache[fg] = res
+	}
+	return res
+}
+
+func emitGatedSelectOrIfExpr(g *astGen, sh Shape, condExpr, tExpr, zExpr ast.Expr) ast.Expr {
+	if shapeHasArray(sh) {
+		return g.prim(ast.OpIf, condExpr,
+			astBlock(nil, ast.Body{Result: tExpr}),
+			astBlock(nil, ast.Body{Result: zExpr}),
+		)
+	}
+	return g.prim(ast.OpSelect, condExpr, tExpr, zExpr)
+}
+
+type fwdGuardTree struct {
+	guard  *fwdGuard
+	left   *fwdGuardTree
+	right  *fwdGuardTree
+	fields []*fwdGuardTree
+}
+
+func makeConstFwdGuardTree(sh Shape, fg *fwdGuard) *fwdGuardTree {
+	switch sh.Kind {
+	case KindPair:
+		return &fwdGuardTree{
+			left:  makeConstFwdGuardTree(*sh.Left, fg),
+			right: makeConstFwdGuardTree(*sh.Right, fg),
+		}
+	case KindShape:
+		fields := make([]*fwdGuardTree, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			fields[i] = makeConstFwdGuardTree(sl, fg)
+		}
+		return &fwdGuardTree{fields: fields}
+	default:
+		return &fwdGuardTree{guard: fg}
+	}
+}
+
+func mergeOrFwdGuardTree(a, b *fwdGuardTree) *fwdGuardTree {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	if a.left != nil || b.left != nil {
+		return &fwdGuardTree{
+			left:  mergeOrFwdGuardTree(a.left, b.left),
+			right: mergeOrFwdGuardTree(a.right, b.right),
+		}
+	}
+	if len(a.fields) > 0 || len(b.fields) > 0 {
+		n := len(a.fields)
+		if len(b.fields) > n {
+			n = len(b.fields)
+		}
+		fields := make([]*fwdGuardTree, n)
+		for i := 0; i < n; i++ {
+			var af, bf *fwdGuardTree
+			if i < len(a.fields) {
+				af = a.fields[i]
+			}
+			if i < len(b.fields) {
+				bf = b.fields[i]
+			}
+			fields[i] = mergeOrFwdGuardTree(af, bf)
+		}
+		return &fwdGuardTree{fields: fields}
+	}
+	return &fwdGuardTree{guard: fgMakeOr(a.guard, b.guard)}
+}
+
+func andFwdGuardTree(t *fwdGuardTree, c *fwdGuard) *fwdGuardTree {
+	if t == nil {
+		return nil
+	}
+	if t.left != nil {
+		return &fwdGuardTree{
+			left:  andFwdGuardTree(t.left, c),
+			right: andFwdGuardTree(t.right, c),
+		}
+	}
+	if len(t.fields) > 0 {
+		fields := make([]*fwdGuardTree, len(t.fields))
+		for i, f := range t.fields {
+			fields[i] = andFwdGuardTree(f, c)
+		}
+		return &fwdGuardTree{fields: fields}
+	}
+	return &fwdGuardTree{guard: fgMakeAnd(t.guard, c)}
+}
+
+func collapseFwdGuardTreeOr(t *fwdGuardTree) *fwdGuard {
+	if t == nil {
+		return fwdGuardFalse
+	}
+	if t.left != nil {
+		return fgMakeOr(collapseFwdGuardTreeOr(t.left), collapseFwdGuardTreeOr(t.right))
+	}
+	if len(t.fields) > 0 {
+		acc := fwdGuardFalse
+		for _, f := range t.fields {
+			acc = fgMakeOr(acc, collapseFwdGuardTreeOr(f))
+		}
+		return acc
+	}
+	if t.guard == nil {
+		return fwdGuardFalse
+	}
+	return t.guard
+}
+
+func computeANFFwdStmtGuards(fn *anfFunc) map[string]*fwdGuard {
+	hasSelect := false
+	for _, st := range fn.Stmts {
+		if st.Op == opSelect {
+			hasSelect = true
+			break
+		}
+	}
+	if !hasSelect {
+		return nil
+	}
+	trees := map[string]*fwdGuardTree{}
+	addTree := func(v string, gt *fwdGuardTree) {
+		if gt == nil {
+			return
+		}
+		trees[v] = mergeOrFwdGuardTree(trees[v], gt)
+	}
+	addFlat := func(v string, fg *fwdGuard) {
+		if fg == nil || fg.kind == fgFalse {
+			return
+		}
+		sh, ok := fn.VarShapes[v]
+		if !ok {
+			trees[v] = mergeOrFwdGuardTree(trees[v], &fwdGuardTree{guard: fg})
+			return
+		}
+		addTree(v, makeConstFwdGuardTree(sh, fg))
+	}
+
+	addTree(fn.Result, makeConstFwdGuardTree(fn.OutShape, fwdGuardTrue))
+
+	for i := len(fn.Stmts) - 1; i >= 0; i-- {
+		st := fn.Stmts[i]
+		gt := trees[st.Dst]
+		gFlat := collapseFwdGuardTreeOr(gt)
+		if gFlat.kind == fgFalse {
+			continue
+		}
+		switch st.Op {
+		case opSelect:
+			condVar, tVar, fVar := st.Args[0], st.Args[1], st.Args[2]
+			addFlat(condVar, gFlat)
+			addTree(tVar, andFwdGuardTree(gt, fgMakeAtom(condVar, false)))
+			addTree(fVar, andFwdGuardTree(gt, fgMakeAtom(condVar, true)))
+		case opPairMake:
+			if gt != nil && gt.left != nil && gt.right != nil {
+				addTree(st.Args[0], gt.left)
+				addTree(st.Args[1], gt.right)
+			} else {
+				addFlat(st.Args[0], gFlat)
+				addFlat(st.Args[1], gFlat)
+			}
+		case opPairLeft:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindPair && gt != nil {
+				addTree(st.Args[0], &fwdGuardTree{
+					left:  gt,
+					right: makeConstFwdGuardTree(*srcSh.Right, fwdGuardFalse),
+				})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		case opPairRight:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindPair && gt != nil {
+				addTree(st.Args[0], &fwdGuardTree{
+					left:  makeConstFwdGuardTree(*srcSh.Left, fwdGuardFalse),
+					right: gt,
+				})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		case opShapeMake:
+			if gt != nil && len(gt.fields) == len(st.Args) {
+				for j, a := range st.Args {
+					addTree(a, gt.fields[j])
+				}
+			} else {
+				for _, a := range st.Args {
+					addFlat(a, gFlat)
+				}
+			}
+		case opShapeGet:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindShape && gt != nil && st.SlotIdx >= 0 && st.SlotIdx < len(srcSh.SlotShapes) {
+				flds := make([]*fwdGuardTree, len(srcSh.SlotShapes))
+				for j, sl := range srcSh.SlotShapes {
+					if j == st.SlotIdx {
+						flds[j] = gt
+					} else {
+						flds[j] = makeConstFwdGuardTree(sl, fwdGuardFalse)
+					}
+				}
+				addTree(st.Args[0], &fwdGuardTree{fields: flds})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		default:
+			for _, a := range st.Args {
+				addFlat(a, gFlat)
+			}
+			for _, c := range st.Captures {
+				addFlat(c, gFlat)
+			}
+		}
+	}
+
+	out := make(map[string]*fwdGuard, len(fn.Stmts))
+	for _, st := range fn.Stmts {
+		out[st.Dst] = collapseFwdGuardTreeOr(trees[st.Dst])
+	}
+	return out
 }
 
 // computeActivity determines forward differentiability (`active[v]`) for every variable in `fn`.
@@ -2595,6 +3064,13 @@ func computeActivity(fn *anfFunc) map[string]bool {
 			// `x*` defined by `r(x*, captures) = 0` depends differentiably only on `captures` (`xRaw` and `resTol` have 0 adjoint, §5.1).
 			for _, c := range st.Captures {
 				if act[c] {
+					act[st.Dst] = true
+				}
+			}
+		case opCustomGrad:
+			dimPrefix := len(st.CustomGrad.spec.DimParams)
+			for j := range st.CustomGrad.spec.Params {
+				if st.CustomGrad.spec.ParamActive[j] && dimPrefix+j < len(st.Args) && act[st.Args[dimPrefix+j]] {
 					act[st.Dst] = true
 				}
 			}
@@ -2758,6 +3234,13 @@ func computeEffectiveActivity(fn *anfFunc) map[string]bool {
 			// saves 0 tape slots and emits 0 backward instructions (§5.1).
 			for _, c := range st.Captures {
 				markFull(c)
+			}
+		case opCustomGrad:
+			dimPrefix := len(st.CustomGrad.spec.DimParams)
+			for j := range st.CustomGrad.spec.Params {
+				if st.CustomGrad.spec.ParamActive[j] && dimPrefix+j < len(st.Args) {
+					markFull(st.Args[dimPrefix+j])
+				}
 			}
 		default:
 			for _, a := range st.Args {
@@ -3076,6 +3559,14 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			ts := []Shape{st.DstShape}
 			for _, c := range st.Captures {
 				ts = append(ts, fn.VarShapes[c])
+			}
+			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+
+		case opCustomGrad:
+			var ts []Shape
+			ts = append(ts, st.CustomGrad.tapeShape)
+			for d := 0; d < len(st.CustomGrad.spec.DimParams); d++ {
+				ts = append(ts, ScalarShape(KindInt))
 			}
 			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
 		}
@@ -3571,9 +4062,72 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						tapeOut[pl.tapeStart+1+j] = env[c]
 					}
 				}
+
+			case opCustomGrad:
+				callArgs := make([]ast.Expr, len(st.Args))
+				for j, a := range st.Args {
+					callArgs[j] = env[a]
+				}
+				r := astIdent(st.CustomGrad.spec.Module)
+				if act[st.Dst] {
+					fwCall := g.bind("cfw", ast.Expr{
+						Kind:         ast.ExprSend,
+						Receiver:     &r,
+						Selector:     st.CustomGrad.spec.FwdMethodSel,
+						Args:         callArgs,
+						SendKind:     ast.SendModuleMethod,
+						TargetModule: st.CustomGrad.spec.Module,
+					})
+					yVal, tVal := g.unpackPair(fwCall)
+					dstExpr = yVal
+					tapeOut[pl.tapeStart] = tVal
+					for d := 0; d < len(st.CustomGrad.spec.DimParams); d++ {
+						tapeOut[pl.tapeStart+1+d] = callArgs[d]
+					}
+				} else {
+					dstExpr = ast.Expr{
+						Kind:         ast.ExprSend,
+						Receiver:     &r,
+						Selector:     st.CustomGrad.spec.MonoPrimalSel,
+						Args:         callArgs,
+						SendKind:     ast.SendModuleMethod,
+						TargetModule: st.CustomGrad.spec.Module,
+					}
+				}
 			}
 
 			env[st.Dst] = g.bind("v", dstExpr)
+		}
+
+		stmtFwdGuards := computeANFFwdStmtGuards(fn)
+		if len(stmtFwdGuards) > 0 {
+			wMap := collectExprDimWitnesses(g.dialect, fn.VarShapes, env)
+			guardCache := map[*fwdGuard]ast.Expr{}
+			for i, st := range fn.Stmts {
+				pl := plans[i]
+				if pl.tapeCount == 0 {
+					continue
+				}
+				fg := stmtFwdGuards[st.Dst]
+				if fg == nil || fg.kind == fgTrue {
+					continue
+				}
+				var condExpr ast.Expr
+				if fg.kind != fgFalse {
+					condExpr = emitFwdGuardExpr(g, env, fg, guardCache)
+				}
+				for k := pl.tapeStart; k < pl.tapeStart+pl.tapeCount; k++ {
+					zExpr, zErr := buildZeroExpr(g, tapeShapes[k], wMap)
+					if zErr != nil {
+						return ast.Expr{}, nil, zErr
+					}
+					if fg.kind == fgFalse {
+						tapeOut[k] = zExpr
+					} else {
+						tapeOut[k] = g.bind("tg", emitGatedSelectOrIfExpr(g, tapeShapes[k], condExpr, tapeOut[k], zExpr))
+					}
+				}
+			}
 		}
 
 		return env[fn.Result], tapeOut, nil
@@ -4065,6 +4619,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 					case opSolves:
 						return emitSolvesIFTBwd(eg, fn, st, pl.subAD1, pl.subAD2, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd)
+
+					case opCustomGrad:
+						return emitScalaCustomGradBwd(eg, fn, st, tapeExprs, pl.tapeStart, dv, dstCotSh, act, emitAdd)
 					}
 					return nil
 				})

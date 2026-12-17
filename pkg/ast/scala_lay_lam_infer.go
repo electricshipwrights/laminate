@@ -178,6 +178,11 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 		if err := bc.verifyFloatMetasResolvedAndInRange(nil); err != nil {
 			return err
 		}
+		if sig.gradInfo != nil && bodyUsesLayStageOps(sig.decl.Body) {
+			sig.gradInfo.bodyHasStage = true
+			sig.gradInfo.tapeIsStage = true
+			sig.gradInfo.tapeType.TapeIsStage = true
+		}
 		checkedDefs[sig] = bc
 		return nil
 	}
@@ -213,6 +218,11 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 		return err
 	}
 
+	// 2b. Typecheck all hand-written same-file custom `grad f { ... }` blocks and their `Tape` wrappers:
+	if err := c.checkCustomGradBlocksPass1(checkedDefs); err != nil {
+		return err
+	}
+
 	// 3. Monomorphize concrete `.lay` `val` constants, non-generic `.lay` `def`s / `extension`s, and `kernel def`s
 	// (plus all transitively referenced generic `[T: Float]` / `[T: Val]` `.lay` functions, extensions, and structs!).
 	for ci, bc := range checkedConst {
@@ -245,9 +255,34 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 					for _, p := range sig.params {
 						c.registerConcreteStructsInType(p.Type)
 					}
+					if sig.decl.HasGrad {
+						if err := c.recordGradInstantiation(sig, nil, checkedDefs); err != nil {
+							return err
+						}
+					}
 				} else if !hasValueTypeParams(sig.typeParams) {
 					if _, err := c.monomorphizeLayDef(sig, nil, checkedDefs); err != nil {
 						return err
+					}
+					if sig.decl.HasGrad {
+						if err := c.recordGradInstantiation(sig, nil, checkedDefs); err != nil {
+							return err
+						}
+					}
+				} else if sig.decl.HasGrad && sig.gradInfo != nil && sig.gradInfo.customBlock != nil {
+					// §7.2 line 382: custom `grad f[T: Float]` overrides are checked at BOTH `F32` and `F64`!
+					var floatTP string
+					for _, tp := range sig.typeParams {
+						if tp.Bound == ScalaBoundFloat {
+							floatTP = tp.Name
+						}
+					}
+					if floatTP != "" {
+						for _, concTy := range []LayType{{Kind: LayF32}, {Kind: LayF64}} {
+							if err := c.recordGradInstantiation(sig, map[string]LayType{floatTP: concTy}, checkedDefs); err != nil {
+								return err
+							}
+						}
 					}
 				}
 			}
@@ -268,15 +303,63 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 	}
 
 	monoJobsRun := 0
-	for len(c.monoQueue) > 0 {
-		monoJobsRun++
-		if monoJobsRun > 4096 {
-			return fmt.Errorf("monomorphization instantiation limit (4096) exceeded")
+	drainMonoQueue := func() error {
+		for len(c.monoQueue) > 0 {
+			monoJobsRun++
+			if monoJobsRun > 4096 {
+				return fmt.Errorf("monomorphization instantiation limit (4096) exceeded")
+			}
+			job := c.monoQueue[0]
+			c.monoQueue = c.monoQueue[1:]
+			if err := job(); err != nil {
+				return err
+			}
 		}
-		job := c.monoQueue[0]
-		c.monoQueue = c.monoQueue[1:]
-		if err := job(); err != nil {
-			return err
+		return nil
+	}
+	if err := drainMonoQueue(); err != nil {
+		return err
+	}
+
+	// Ensure any uncalled root-package `@grad def f[T: Float]` has at least one concrete instantiation
+	// (defaulting to `F64`, falling back to `F32` if `F64` literal range prevents `F64`) so `lam grad foo.lay`
+	// can always inspect standalone generic `@grad` functions!
+	for _, yf := range c.rootPkg.layFiles {
+		for i := range yf.Defs {
+			sig := c.pkgLayDefs[c.rootPkg][yf.Defs[i].Name]
+			if !sig.decl.HasGrad || !hasValueTypeParams(sig.typeParams) {
+				continue
+			}
+			var floatTP string
+			for _, tp := range sig.typeParams {
+				if tp.Bound == ScalaBoundFloat {
+					floatTP = tp.Name
+				}
+			}
+			if floatTP == "" {
+				continue
+			}
+			prefix := sig.pkg.modName + "." + sig.decl.Name + "#"
+			if c.recordedGradSpecs[prefix+"F32"] || c.recordedGradSpecs[prefix+"F64"] {
+				continue
+			}
+			if err := c.recordGradInstantiation(sig, map[string]LayType{floatTP: {Kind: LayF64}}, checkedDefs); err != nil {
+				return err
+			}
+			if err := drainMonoQueue(); err != nil {
+				// Retry at `F32` if `f[T: Float]` contained an `F32`-only sub-`1e-28` float literal:
+				delete(c.recordedGradSpecs, prefix+"F64")
+				if len(c.gradSpecs) > 0 && c.gradSpecs[len(c.gradSpecs)-1].OrigName == sig.decl.Name {
+					c.gradSpecs = c.gradSpecs[:len(c.gradSpecs)-1]
+				}
+				c.monoQueue = nil
+				if err2 := c.recordGradInstantiation(sig, map[string]LayType{floatTP: {Kind: LayF32}}, checkedDefs); err2 != nil {
+					return err
+				}
+				if err2 := drainMonoQueue(); err2 != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -835,6 +918,14 @@ func (bc *layBodyChecker) checkSendExpr(e *Expr, env *layVarEnv, expected *LayTy
 			}
 		}
 
+		// Case B2: `@grad` companion member (`fn.fwd`, `fn.bwd`, `fn.vjp`, `fn.Grad(...)`) or `Struct.Cot(...)`
+		// (both unqualified and `pkgAlias.`-qualified, plus `fn[T].fwd(...)`!):
+		if base.SendKind == SendValue && base.Op == OpNone && base.Selector != "" && base.Receiver != nil {
+			if handled, val, err := bc.tryCheckQualifiedGradOrCotCall(e, base, extra, env, expected, inClosure); handled {
+				return val, err
+			}
+		}
+
 		// Case C: User instance/extension method or field read `recv.member(...)` (possibly curried + trailing indexing!)
 		if base.SendKind == SendValue && base.Op == OpNone && base.Selector != "" && base.Receiver != nil {
 			return bc.checkMemberMethodOrField(e, base, extra, env, expected, inClosure)
@@ -1282,16 +1373,22 @@ func (bc *layBodyChecker) checkClassCtorCall(
 	}
 
 	var ctorSel strings.Builder
-	for _, fn := range fieldNames {
-		ctorSel.WriteString(fn)
-		ctorSel.WriteByte(':')
+	ctorArgs := reordered
+	if ci.isSynthesized && len(fieldNames) == 0 {
+		ctorSel.WriteString("empty:")
+		ctorArgs = []Expr{{Kind: ExprZeroCot}}
+	} else {
+		for _, fn := range fieldNames {
+			ctorSel.WriteString(fn)
+			ctorSel.WriteByte(':')
+		}
 	}
 	r := Expr{Kind: ExprIdent, Sym: ci.name}
 	ctorNode := Expr{
 		Kind:          ExprSend,
 		Receiver:      &r,
 		Selector:      ctorSel.String(),
-		Args:          reordered,
+		Args:          ctorArgs,
 		NamedArgCount: cl0.namedCount,
 		SendKind:      SendShapeCtor,
 		TargetShape:   ci.name,
@@ -1300,7 +1397,7 @@ func (bc *layBodyChecker) checkClassCtorCall(
 		Col:           base.Col,
 	}
 
-	needMonoStruct := !ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0
+	needMonoStruct := (!ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0) || ci.isSynthesized || (ci.isContainer && hasAnyValueTypeParam(ci.typeParams))
 	if len(clauses) == 1 {
 		*fullExpr = ctorNode
 		if needMonoStruct {
@@ -1537,19 +1634,17 @@ func patternFullyBound(pat LayType, typeSubst map[string]LayType, dimSubst map[s
 			}
 		}
 		return patternFullyBound(*pat.Elem, typeSubst, dimSubst)
-	case LayStruct:
-		for _, ta := range pat.TypeArgs {
-			if !patternFullyBound(ta, typeSubst, dimSubst) {
-				return false
-			}
-		}
-		return true
-	case LayContainer:
+	case LayStruct, LayContainer, LayOpaqueTape:
 		for _, da := range pat.DimArgs {
 			if da.Sym != "" {
 				if _, ok := dimSubst[da.Sym]; !ok {
 					return false
 				}
+			}
+		}
+		for _, ta := range pat.TypeArgs {
+			if !patternFullyBound(ta, typeSubst, dimSubst) {
+				return false
 			}
 		}
 		return true
@@ -1667,9 +1762,14 @@ func matchPatternAgainstActual(
 			return err
 		}
 		return matchPatternAgainstActual(*pat.Elem, *actual.Elem, formals, typeSubst, dimSubst)
-	case LayStruct:
-		if pat.StructName != actual.StructName || len(pat.TypeArgs) != len(actual.TypeArgs) {
+	case LayStruct, LayContainer:
+		if pat.StructName != actual.StructName || len(pat.TypeArgs) != len(actual.TypeArgs) || len(pat.DimArgs) != len(actual.DimArgs) {
 			return fmt.Errorf("expected '%s', got '%s'", pat.String(), actual.String())
+		}
+		for i := range pat.DimArgs {
+			if err := bindDim(pat.DimArgs[i], actual.DimArgs[i]); err != nil {
+				return err
+			}
 		}
 		for i := range pat.TypeArgs {
 			if err := matchPatternAgainstActual(pat.TypeArgs[i], actual.TypeArgs[i], formals, typeSubst, dimSubst); err != nil {
@@ -1682,12 +1782,17 @@ func matchPatternAgainstActual(
 			}
 		}
 		return nil
-	case LayContainer:
-		if pat.StructName != actual.StructName || len(pat.DimArgs) != len(actual.DimArgs) {
+	case LayOpaqueTape:
+		if pat.TapeTarget != actual.TapeTarget || len(pat.TypeArgs) != len(actual.TypeArgs) || len(pat.DimArgs) != len(actual.DimArgs) {
 			return fmt.Errorf("expected '%s', got '%s'", pat.String(), actual.String())
 		}
 		for i := range pat.DimArgs {
 			if err := bindDim(pat.DimArgs[i], actual.DimArgs[i]); err != nil {
+				return err
+			}
+		}
+		for i := range pat.TypeArgs {
+			if err := matchPatternAgainstActual(pat.TypeArgs[i], actual.TypeArgs[i], formals, typeSubst, dimSubst); err != nil {
 				return err
 			}
 		}
@@ -1704,31 +1809,27 @@ func (bc *layBodyChecker) checkMemberMethodOrField(
 	expected *LayType,
 	inClosure bool,
 ) (layTypedVal, error) {
-	return bc.checkMemberMethodOrFieldWithRecv(fullExpr, base, extra, nil, env, expected, inClosure)
+	recvVal, err := bc.checkExpr(base.Receiver, env, nil, inClosure)
+	if err != nil {
+		return layTypedVal{}, err
+	}
+	return bc.checkMemberMethodOrFieldWithRecv(fullExpr, base, recvVal, extra, env, expected, inClosure)
 }
 
 func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 	fullExpr *Expr,
 	base Expr,
+	recvVal layTypedVal,
 	extra []pendingClause,
-	precheckedRecv *layTypedVal,
 	env *layVarEnv,
 	expected *LayType,
 	inClosure bool,
 ) (layTypedVal, error) {
-	isZeroProp := len(base.Keywords) == 0 && len(base.Args) == 0 && len(base.CallTypeArgs) == 0 && len(extra) == 0
-	var recvVal layTypedVal
-	if precheckedRecv != nil {
-		recvVal = *precheckedRecv
-	} else {
-		var err error
-		recvVal, err = bc.checkExpr(base.Receiver, env, nil, inClosure)
-		if err != nil {
-			return layTypedVal{}, err
-		}
-	}
 	rt := recvVal.ty.Deref()
 	mName := base.Selector
+	if rt.Kind == LayOpaqueTape {
+		return layTypedVal{}, bc.errAtExpr(base, "cannot access member %q on opaque type '%s'", mName, rt.String())
+	}
 
 	// 1. `case class` field access (`z.re`, `mesh.cells`, `arrHolder.arr(i)`):
 	if (rt.Kind == LayStruct || rt.Kind == LayContainer) && len(base.CallTypeArgs) == 0 {
@@ -1764,7 +1865,6 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 			}
 		}
 	}
-	_ = isZeroProp
 
 	// 2. Lookup `.lay` method/extension on `rt.ReceiverHead()` first:
 	rHead := rt.ReceiverHead()
@@ -2801,7 +2901,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		mName := strings.TrimPrefix(op.Format(DialectScala), ".")
 		if rt.Kind == LayStruct || rt.Kind == LayContainer {
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: mName, File: e.File, Line: e.Line, Col: e.Col}
-			return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &rv, env, expected, inClosure)
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, rv, nil, env, expected, inClosure)
 		}
 		if !rt.IsFloatScalar() {
 			return layTypedVal{}, bc.errAtExpr(*e, "'%s' expects a float scalar (F32, F64, or T: Float), got '%s'", op.Format(DialectScala), rt.String())
@@ -2816,7 +2916,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		rt := rv.ty.Deref()
 		if rt.Kind == LayStruct || rt.Kind == LayContainer {
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: "unary_-", File: e.File, Line: e.Line, Col: e.Col}
-			return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &rv, env, expected, inClosure)
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, rv, nil, env, expected, inClosure)
 		}
 		if rt.Kind == LayI32 || rt.IsFloatScalar() {
 			return layTypedVal{ty: rt}, nil
@@ -2862,7 +2962,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		if lt.Kind == LayStruct || lt.Kind == LayContainer {
 			opSym := op.Format(DialectScala)
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: opSym, IsBinary: true, Args: e.Args, File: e.File, Line: e.Line, Col: e.Col}
-			return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &lv, env, expected, inClosure)
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, lv, nil, env, expected, inClosure)
 		}
 		var rhsExp *LayType
 		if lt.IsFloatScalar() {
@@ -2900,7 +3000,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		if lt.Kind == LayStruct || lt.Kind == LayContainer {
 			opSym := op.Format(DialectScala)
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: opSym, IsBinary: true, Args: e.Args, File: e.File, Line: e.Line, Col: e.Col}
-			return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &lv, env, expected, inClosure)
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, lv, nil, env, expected, inClosure)
 		}
 		var rhsExp *LayType
 		if lt.IsFloatScalar() {
@@ -2927,11 +3027,11 @@ func (bc *layBodyChecker) checkPrimSend(
 			// Check custom `def ==` / `def !=` first; otherwise structural leafwise equality (§3.3 line 182)!
 			if _, hasLay := bc.chk.layInstMethods[lt.StructName+">>"+opSym]; hasLay {
 				base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: opSym, IsBinary: true, Args: e.Args, File: e.File, Line: e.Line, Col: e.Col}
-				return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &lv, env, expected, inClosure)
+				return bc.checkMemberMethodOrFieldWithRecv(e, base, lv, nil, env, expected, inClosure)
 			}
 			if _, hasLam := bc.chk.lamInstMethods[lt.StructName+">>"+opSym]; hasLam {
 				base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: opSym, IsBinary: true, Args: e.Args, File: e.File, Line: e.Line, Col: e.Col}
-				return bc.checkMemberMethodOrFieldWithRecv(e, base, nil, &lv, env, expected, inClosure)
+				return bc.checkMemberMethodOrFieldWithRecv(e, base, lv, nil, env, expected, inClosure)
 			}
 		}
 		rv, err := bc.checkExpr(&e.Args[0], env, &lt, inClosure)
