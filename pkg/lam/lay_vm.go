@@ -356,6 +356,9 @@ func UnmarshalLayValueBytes(buf []byte, base int, s Shape, target Target) (Value
 // UnmarshalLayBufferBytes decodes an `n`-element `KindArray` Value from contiguous native element structs.
 func UnmarshalLayBufferBytes(buf []byte, n int, elemShape Shape, target Target) (Value, error) {
 	elemShape = DefaultConcreteShape(elemShape)
+	if n == 0 {
+		return TypedArrayVal(nil, elemShape)
+	}
 	eSz, _ := LayElemLayout(elemShape, target)
 	elems := make([]Value, n)
 	for i := 0; i < n; i++ {
@@ -384,7 +387,7 @@ func ComputeLayStaticKernelStats(plan *LayKernelPlan) LayStaticKernelStats {
 		for _, st := range stmts {
 			switch st.Kind {
 			case LayStmtHost:
-			case LayStmtMatView, LayStmtCollect:
+			case LayStmtMatView, LayStmtCollect, LayStmtUnzip:
 				d += 1
 			case LayStmtInject, LayStmtReduce2D:
 				d += 2
@@ -436,9 +439,98 @@ type layRuntimeBuf struct {
 	fault     FaultMask
 }
 
+func makeLayRuntimeArrayVal(rb *layRuntimeBuf) (Value, error) {
+	if len(rb.elems) == 0 {
+		return TypedArrayVal(nil, rb.elemShape)
+	}
+	return ArrayVal(rb.elems)
+}
+
+func makeLayRuntimeArrayShape(rb *layRuntimeBuf) Shape {
+	if len(rb.elems) == 0 {
+		return SymbolicArrayShape("_rt0", rb.elemShape)
+	}
+	return ArrayShape(len(rb.elems), rb.elemShape)
+}
+
+func checkViewsZeroLenFault(views []*LayBufView, hostEnv map[string]Value) FaultMask {
+	var fm FaultMask
+	var walk func(v *LayBufView)
+	walk = func(v *LayBufView) {
+		if v == nil {
+			return
+		}
+		switch v.Kind {
+		case LayViewShift3D:
+			dimsV := hostEnv[v.DimsHostVar]
+			deltaV := hostEnv[v.DeltaHostVar]
+			nx, ny, nz, fDims := unpackI3Value(dimsV)
+			_, _, _, fDelta := unpackI3Value(deltaV)
+			fm |= fDims | fDelta
+			if nx < 0 || ny < 0 || nz < 0 || (nx != 0 && ny != 0 && nz != 0) {
+				fm |= FaultOOB
+			}
+			walk(v.Base)
+		case LayViewZip:
+			walk(v.Left)
+			walk(v.Right)
+		case LayViewMap, LayViewGrid2DRow, LayViewGrid2DCol:
+			walk(v.Base)
+		}
+	}
+	for _, vw := range views {
+		walk(vw)
+	}
+	return fm
+}
+
+func checkViewsActiveLenFault(views []*LayBufView, n int, hostEnv map[string]Value) FaultMask {
+	var fm FaultMask
+	var walk func(v *LayBufView)
+	walk = func(v *LayBufView) {
+		if v == nil {
+			return
+		}
+		switch v.Kind {
+		case LayViewShift3D:
+			dimsV := hostEnv[v.DimsHostVar]
+			deltaV := hostEnv[v.DeltaHostVar]
+			nx, ny, nz, fDims := unpackI3Value(dimsV)
+			_, _, _, fDelta := unpackI3Value(deltaV)
+			fm |= fDims | fDelta
+			if nx <= 0 || ny <= 0 || nz <= 0 || nx > n || ny > n/nx || nx*ny*nz != n {
+				fm |= FaultOOB
+			}
+			walk(v.Base)
+		case LayViewZip:
+			walk(v.Left)
+			walk(v.Right)
+		case LayViewMap, LayViewGrid2DRow, LayViewGrid2DCol:
+			walk(v.Base)
+		}
+	}
+	for _, vw := range views {
+		walk(vw)
+	}
+	return fm
+}
+
 // BindLayRuntimeDimsAndLeaves unpacks a concrete `[]Value` input tuple matching `plan.Kernel.Params`
 // into runtime `int32` dimension arguments (`dimMap` aligned with `plan.DimParams`), initial host values, and initial buffers.
 func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
+	dimMap map[string]int,
+	dimVec []int32,
+	hostEnv map[string]Value,
+	bufEnv map[string]*layRuntimeBuf,
+	primaryN int,
+	err error,
+) {
+	return BindLayRuntimeDimsAndLeavesWithDims(plan, nil, inVals)
+}
+
+// BindLayRuntimeDimsAndLeavesWithDims unpacks `inVals` with optional explicit runtime dimension overrides
+// (required for output-only symbolic dimensions `[N]` or negative-dimension ABI fault testing).
+func BindLayRuntimeDimsAndLeavesWithDims(plan *LayKernelPlan, explicitDims map[string]int, inVals []Value) (
 	dimMap map[string]int,
 	dimVec []int32,
 	hostEnv map[string]Value,
@@ -450,7 +542,23 @@ func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
 		return nil, nil, nil, nil, 0, fmt.Errorf("kernel %s expects %d inputs, got %d",
 			plan.Kernel.Selector, len(plan.Kernel.Params), len(inVals))
 	}
+	allowZero := plan.Corpus != nil && plan.Corpus.Dialect == ast.DialectScala
 	dimMap = map[string]int{}
+	for k, v := range explicitDims {
+		if v < 0 {
+			if allowZero {
+				return nil, nil, nil, nil, 0, &RuntimeFaultError{Fault: FaultOOB, Backend: "vm"}
+			}
+			return nil, nil, nil, nil, 0, fmt.Errorf("empty arrays are disallowed in Laminate")
+		}
+		if v == 0 && !allowZero {
+			return nil, nil, nil, nil, 0, fmt.Errorf("empty arrays are disallowed in Laminate")
+		}
+		dimMap[k] = v
+		if primaryN == 0 && v > 0 {
+			primaryN = v
+		}
+	}
 	hostEnv = map[string]Value{}
 	bufEnv = map[string]*layRuntimeBuf{}
 	usedABINames := map[string]bool{}
@@ -458,7 +566,7 @@ func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
 	anonIn := 0
 
 	bindDimValue := func(d LayDim, n int) error {
-		if n <= 0 {
+		if n < 0 || (n == 0 && !allowZero) {
 			return fmt.Errorf("empty arrays are disallowed in Laminate")
 		}
 		if d.Concrete > 0 {
@@ -561,9 +669,12 @@ func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
 				return bindDimValue(d, len(v.Elems))
 			}
 			// Pass 1: verify product dimensions (`N*N`, `M*N`, `2*N`) now that all linear input dimensions are bound!
-			wantLen, evalErr := evalLayDimConcrete(d, dimMap, nil)
+			wantLen, evalErr := evalLayDimConcreteMode(d, dimMap, nil, allowZero)
 			if evalErr != nil {
 				return evalErr
+			}
+			if wantLen < 0 {
+				return &RuntimeFaultError{Fault: FaultOOB, Backend: "vm"}
 			}
 			if len(v.Elems) != wantLen {
 				return fmt.Errorf("buffer %s length mismatch: expected %s = %d, got %d",
@@ -598,10 +709,22 @@ func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
 	dimVec = make([]int32, len(plan.DimParams))
 	for i, dp := range plan.DimParams {
 		v, ok := dimMap[dp]
-		if !ok || v <= 0 {
+		if !ok {
+			return nil, nil, nil, nil, 0, fmt.Errorf("unbound symbolic dimension %q in kernel %s", dp, plan.Kernel.Selector)
+		}
+		if v < 0 {
+			if allowZero {
+				return nil, nil, nil, nil, 0, &RuntimeFaultError{Fault: FaultOOB, Backend: "vm"}
+			}
+			return nil, nil, nil, nil, 0, fmt.Errorf("unbound symbolic dimension %q in kernel %s", dp, plan.Kernel.Selector)
+		}
+		if v == 0 && !allowZero {
 			return nil, nil, nil, nil, 0, fmt.Errorf("unbound symbolic dimension %q in kernel %s", dp, plan.Kernel.Selector)
 		}
 		dimVec[i] = int32(v)
+		if hv, hasHV := plan.DimHostVars[dp]; hasHV {
+			hostEnv[hv] = IntVal(int32(v))
+		}
 	}
 	if primaryN <= 0 {
 		primaryN = 1
@@ -610,6 +733,10 @@ func BindLayRuntimeDimsAndLeaves(plan *LayKernelPlan, inVals []Value) (
 }
 
 func evalLayDimConcrete(d LayDim, dimMap map[string]int, hostEnv map[string]Value) (int, error) {
+	return evalLayDimConcreteMode(d, dimMap, hostEnv, false)
+}
+
+func evalLayDimConcreteMode(d LayDim, dimMap map[string]int, hostEnv map[string]Value, allowZero bool) (int, error) {
 	if d.HostVar != "" {
 		hv, ok := hostEnv[d.HostVar]
 		if !ok || hv.Kind != KindInt {
@@ -621,6 +748,7 @@ func evalLayDimConcrete(d LayDim, dimMap map[string]int, hostEnv map[string]Valu
 		return d.Concrete, nil
 	}
 	prod := 1
+	sawNeg := false
 	for _, a := range d.Atoms {
 		var factor int
 		if n, err := strconv.Atoi(a); err == nil {
@@ -630,10 +758,27 @@ func evalLayDimConcrete(d LayDim, dimMap map[string]int, hostEnv map[string]Valu
 		} else {
 			return 0, fmt.Errorf("unbound symbolic dimension %q", a)
 		}
-		if factor <= 0 || prod > MaxArrayLen/factor {
+		if factor < 0 {
+			if !allowZero {
+				return 0, fmt.Errorf("dimension %s overflows or is non-positive (%d)", d.Display(), factor)
+			}
+			sawNeg = true
+			continue
+		}
+		if factor == 0 {
+			if !allowZero {
+				return 0, fmt.Errorf("dimension %s overflows or is non-positive (0)", d.Display())
+			}
+			prod = 0
+			continue
+		}
+		if prod > 0 && prod > MaxArrayLen/factor {
 			return 0, fmt.Errorf("dimension %s overflows or is non-positive (%d)", d.Display(), factor)
 		}
 		prod *= factor
+	}
+	if sawNeg {
+		return -1, nil
 	}
 	return prod, nil
 }
@@ -644,9 +789,21 @@ func EvalLayKernel(plan *LayKernelPlan, inVals []Value) (Value, error) {
 	return v, err
 }
 
+// EvalLayKernelWithDims evaluates `plan` on the 64-bit VM with explicit runtime dimension overrides.
+func EvalLayKernelWithDims(plan *LayKernelPlan, explicitDims map[string]int, inVals []Value) (Value, error) {
+	v, _, err := EvalLayKernelWithStatsAndDims(plan, explicitDims, inVals)
+	return v, err
+}
+
 // EvalLayKernelWithStats evaluates `plan` on the 64-bit VM while recording exact dispatch, DRAM, peak RAM, and `W_dyn` stats.
 func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDynamicExecStats, error) {
-	dimMap, _, hostEnv, bufEnv, primaryN, err := BindLayRuntimeDimsAndLeaves(plan, inVals)
+	return EvalLayKernelWithStatsAndDims(plan, nil, inVals)
+}
+
+// EvalLayKernelWithStatsAndDims evaluates `plan` on the 64-bit VM with explicit runtime dimension overrides.
+func EvalLayKernelWithStatsAndDims(plan *LayKernelPlan, explicitDims map[string]int, inVals []Value) (Value, LayDynamicExecStats, error) {
+	allowZero := plan.Corpus != nil && plan.Corpus.Dialect == ast.DialectScala
+	dimMap, _, hostEnv, bufEnv, primaryN, err := BindLayRuntimeDimsAndLeavesWithDims(plan, explicitDims, inVals)
 	if err != nil {
 		return Value{}, LayDynamicExecStats{}, err
 	}
@@ -703,8 +860,33 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 						}
 					}
 				}
-			case LayViewShift3D:
+			case LayViewShift3D, LayViewGrid2DRow, LayViewGrid2DCol:
 				walk(v.Base)
+			case LayViewMap:
+				walk(v.Base)
+				for _, bc := range v.MapBufCaps {
+					if !seenPhys[bc.BufID] {
+						seenPhys[bc.BufID] = true
+						if rb, ok := bufEnv[bc.BufID]; ok {
+							eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
+							stats.DRAMBytesRead += int64(len(rb.elems)) * int64(eSz)
+						}
+					}
+					if rem, ok := bufRemainingUses[bc.BufID]; ok {
+						rem--
+						bufRemainingUses[bc.BufID] = rem
+						meta := plan.Bufs[bc.BufID]
+						if rem == 0 && !meta.IsInput && !meta.IsOutput {
+							if rb, okB := bufEnv[bc.BufID]; okB {
+								eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
+								liveIntermediateBytes -= int64(len(rb.elems)) * int64(eSz)
+								if liveIntermediateBytes < 0 {
+									liveIntermediateBytes = 0
+								}
+							}
+						}
+					}
+				}
 			case LayViewZip:
 				walk(v.Left)
 				walk(v.Right)
@@ -784,6 +966,52 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 			srcIdx := (sx*ny+sy)*nz + sz
 			bv, bf, err := evalViewAt(v.Base, srcIdx, n)
 			return bv, bf | fDims | fDelta, err
+
+		case LayViewMap:
+			bv, bf, err := evalViewAt(v.Base, idx, n)
+			if err != nil {
+				return Value{}, FaultNone, err
+			}
+			mapVM := NewVM(plan.Corpus)
+			env := &vmEnv{vars: make(map[string]Value, 1+len(v.MapHostCaps)+len(v.MapBufCaps))}
+			env.vars[v.MapPar] = attachFaultToValue(bv, bf)
+			for _, hc := range v.MapHostCaps {
+				env.vars[layHostCapParam(hc)] = hostEnv[hc]
+			}
+			for _, bc := range v.MapBufCaps {
+				rb := bufEnv[bc.BufID]
+				av, aErr := makeLayRuntimeArrayVal(rb)
+				if aErr != nil {
+					return Value{}, FaultNone, aErr
+				}
+				env.vars[bc.VarName] = attachFaultToValue(av, rb.fault)
+			}
+			mv, err := mapVM.EvalBody(v.MapBody, env)
+			if err != nil {
+				return Value{}, FaultNone, err
+			}
+			stats.RawOps += mapVM.DynamicOpCost()
+			mv = coerceRuntimeValueToShape(mv, v.ElemShape)
+			fm := bf | collectValueFaultBits(mv) | checkValueNonFiniteFault(mv)
+			return attachFaultToValue(mv, fm), fm, nil
+
+		case LayViewGrid2DRow:
+			colsN, err := evalLayDimConcreteMode(v.ColsDim, dimMap, hostEnv, allowZero)
+			if err != nil {
+				return Value{}, FaultNone, err
+			}
+			baseN, err := evalLayDimConcreteMode(v.Base.Dim, dimMap, hostEnv, allowZero)
+			if err != nil {
+				return Value{}, FaultNone, err
+			}
+			return evalViewAt(v.Base, idx/colsN, baseN)
+
+		case LayViewGrid2DCol:
+			colsN, err := evalLayDimConcreteMode(v.ColsDim, dimMap, hostEnv, allowZero)
+			if err != nil {
+				return Value{}, FaultNone, err
+			}
+			return evalViewAt(v.Base, idx%colsN, colsN)
 		}
 		return Value{}, FaultNone, fmt.Errorf("unknown view kind %v", v.Kind)
 	}
@@ -798,7 +1026,7 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 		}
 		for _, bc := range bufCaps {
 			rb := bufEnv[bc.BufID]
-			av, err := ArrayVal(rb.elems)
+			av, err := makeLayRuntimeArrayVal(rb)
 			if err != nil {
 				return Value{}, err
 			}
@@ -817,7 +1045,7 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 				for _, bc := range st.HostBufCaps {
 					peNames = append(peNames, bc.VarName)
 					rb := bufEnv[bc.BufID]
-					peShapes = append(peShapes, ArrayShape(len(rb.elems), rb.elemShape))
+					peShapes = append(peShapes, makeLayRuntimeArrayShape(rb))
 				}
 				peRes, err := PartialEvalBody(plan.Corpus, ast.Body{Result: st.HostExpr}, false, Shape{}, peNames, peShapes, PEOptions{
 					HoistInlineConstArrays:   true,
@@ -837,7 +1065,7 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 				}
 				for _, bc := range st.HostBufCaps {
 					rb := bufEnv[bc.BufID]
-					av, aErr := ArrayVal(rb.elems)
+					av, aErr := makeLayRuntimeArrayVal(rb)
 					if aErr != nil {
 						return aErr
 					}
@@ -853,16 +1081,27 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 				hostEnv[st.OutHostVar] = hv
 
 			case LayStmtMatView:
-				n, err := evalLayDimConcrete(st.OutDim, dimMap, hostEnv)
+				n, err := evalLayDimConcreteMode(st.OutDim, dimMap, hostEnv, allowZero)
 				if err != nil {
 					return err
 				}
-				if n <= 0 {
+				if n < 0 || (n == 0 && !allowZero) {
 					committedStageFault |= FaultOOB
 					allocRuntimeBuf(st.OutBufID, &layRuntimeBuf{
 						elems:     []Value{makeTypedZeroValue(st.OutElemShape)},
 						elemShape: st.OutElemShape,
 						fault:     FaultOOB,
+					})
+					continue
+				}
+				if n == 0 {
+					fm := checkViewsZeroLenFault([]*LayBufView{st.SrcView}, hostEnv)
+					committedStageFault |= fm
+					consumeViewDRAMAndUses([]*LayBufView{st.SrcView}, nil)
+					allocRuntimeBuf(st.OutBufID, &layRuntimeBuf{
+						elems:     nil,
+						elemShape: st.OutElemShape,
+						fault:     fm,
 					})
 					continue
 				}
@@ -887,17 +1126,89 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 					fault:     bufFault,
 				})
 
-			case LayStmtCollect:
-				n, err := evalLayDimConcrete(st.OutDim, dimMap, hostEnv)
+			case LayStmtUnzip:
+				n, err := evalLayDimConcreteMode(st.OutDim, dimMap, hostEnv, allowZero)
 				if err != nil {
 					return err
 				}
-				if n <= 0 {
+				k := len(st.UnzipBufIDs)
+				if n < 0 || (n == 0 && !allowZero) {
+					committedStageFault |= FaultOOB
+					for j := 0; j < k; j++ {
+						allocRuntimeBuf(st.UnzipBufIDs[j], &layRuntimeBuf{
+							elems:     []Value{makeTypedZeroValue(st.UnzipElemShapes[j])},
+							elemShape: st.UnzipElemShapes[j],
+							fault:     FaultOOB,
+						})
+					}
+					continue
+				}
+				if n == 0 {
+					fm := checkViewsZeroLenFault([]*LayBufView{st.SrcView}, hostEnv)
+					committedStageFault |= fm
+					consumeViewDRAMAndUses([]*LayBufView{st.SrcView}, nil)
+					for j := 0; j < k; j++ {
+						allocRuntimeBuf(st.UnzipBufIDs[j], &layRuntimeBuf{
+							elems:     nil,
+							elemShape: st.UnzipElemShapes[j],
+							fault:     fm,
+						})
+					}
+					continue
+				}
+				stats.Dispatches++
+				outSlices := make([][]Value, k)
+				for j := 0; j < k; j++ {
+					outSlices[j] = make([]Value, n)
+				}
+				var bufFault FaultMask
+				for i := 0; i < n; i++ {
+					ev, fm, err := evalViewAt(st.SrcView, i, n)
+					if err != nil {
+						return err
+					}
+					parts := unpackTupleSlotsVM(ev, k)
+					for j := 0; j < k; j++ {
+						pv := coerceRuntimeValueToShape(parts[j], st.UnzipElemShapes[j])
+						elFault := fm | collectValueFaultBits(pv) | checkValueNonFiniteFault(pv)
+						outSlices[j][i] = attachFaultToValue(pv, elFault)
+						bufFault |= elFault
+					}
+				}
+				committedStageFault |= bufFault
+				consumeViewDRAMAndUses([]*LayBufView{st.SrcView}, nil)
+				for j := 0; j < k; j++ {
+					eSz, _ := LayElemLayout(st.UnzipElemShapes[j], TargetMetal)
+					stats.DRAMBytesWritten += int64(n) * int64(eSz)
+					allocRuntimeBuf(st.UnzipBufIDs[j], &layRuntimeBuf{
+						elems:     outSlices[j],
+						elemShape: st.UnzipElemShapes[j],
+						fault:     bufFault,
+					})
+				}
+
+			case LayStmtCollect:
+				n, err := evalLayDimConcreteMode(st.OutDim, dimMap, hostEnv, allowZero)
+				if err != nil {
+					return err
+				}
+				if n < 0 || (n == 0 && !allowZero) {
 					committedStageFault |= FaultOOB
 					allocRuntimeBuf(st.OutBufID, &layRuntimeBuf{
 						elems:     []Value{makeTypedZeroValue(st.OutElemShape)},
 						elemShape: st.OutElemShape,
 						fault:     FaultOOB,
+					})
+					continue
+				}
+				if n == 0 {
+					fm := checkViewsZeroLenFault(st.Views, hostEnv)
+					committedStageFault |= fm
+					consumeViewDRAMAndUses(st.Views, st.BufCaps)
+					allocRuntimeBuf(st.OutBufID, &layRuntimeBuf{
+						elems:     nil,
+						elemShape: st.OutElemShape,
+						fault:     fm,
 					})
 					continue
 				}
@@ -944,7 +1255,7 @@ func EvalLayKernelWithStats(plan *LayKernelPlan, inVals []Value) (Value, LayDyna
 					}
 					for _, bc := range st.BufCaps {
 						rb := bufEnv[bc.BufID]
-						av, aErr := ArrayVal(rb.elems)
+						av, aErr := makeLayRuntimeArrayVal(rb)
 						if aErr != nil {
 							return aErr
 						}
@@ -1064,7 +1375,7 @@ func buildConcreteVMPEParams(
 	for _, bc := range bufCaps {
 		names = append(names, bc.VarName)
 		rb := bufEnv[bc.BufID]
-		shapes = append(shapes, ArrayShape(len(rb.elems), rb.elemShape))
+		shapes = append(shapes, makeLayRuntimeArrayShape(rb))
 	}
 	return names, shapes
 }
@@ -1168,14 +1479,20 @@ func execLayVMInject(
 	updatePeak func(int64),
 	consumeDRAM func([]*LayBufView, []LayCapturedBuf),
 ) (Value, error) {
+	allowZero := corpus != nil && corpus.Dialect == ast.DialectScala
 	view := st.Views[0]
-	n, err := evalLayDimConcrete(view.Dim, dimMap, hostEnv)
+	n, err := evalLayDimConcreteMode(view.Dim, dimMap, hostEnv, allowZero)
 	if err != nil {
 		return Value{}, err
 	}
 	initVal := hostEnv[st.InitHostVar]
-	if n <= 0 {
+	if n < 0 || (n == 0 && !allowZero) {
 		return attachFaultToValue(initVal, FaultOOB), nil
+	}
+	if n == 0 {
+		fm := checkViewsZeroLenFault([]*LayBufView{view}, hostEnv) | collectValueFaultBits(initVal) | checkValueNonFiniteFault(initVal)
+		consumeDRAM([]*LayBufView{view}, st.BufCaps)
+		return attachFaultToValue(initVal, fm), nil
 	}
 	fp := st.FoldPlan
 	peNames, peShapes := buildConcreteVMPEParams([]string{fp.ElemParam}, []Shape{fp.ElemShape}, st.HostCaps, st.HostCapShapes, st.BufCaps, bufEnv)
@@ -1210,7 +1527,7 @@ func execLayVMInject(
 		}
 		for _, bc := range st.BufCaps {
 			rb := bufEnv[bc.BufID]
-			av, aErr := ArrayVal(rb.elems)
+			av, aErr := makeLayRuntimeArrayVal(rb)
 			if aErr != nil {
 				return Value{}, aErr
 			}
@@ -1411,19 +1728,51 @@ func execLayVMReduce2D(
 	updatePeak func(int64),
 	consumeDRAM func([]*LayBufView, []LayCapturedBuf),
 ) (*layRuntimeBuf, error) {
-	mLen, err := evalLayDimConcrete(st.OuterView.Dim, dimMap, hostEnv)
+	allowZero := corpus != nil && corpus.Dialect == ast.DialectScala
+	mLen, err := evalLayDimConcreteMode(st.OuterView.Dim, dimMap, hostEnv, allowZero)
 	if err != nil {
 		return nil, err
 	}
-	pLen, err := evalLayDimConcrete(st.InnerView.Dim, dimMap, hostEnv)
+	pLen, err := evalLayDimConcreteMode(st.InnerView.Dim, dimMap, hostEnv, allowZero)
 	if err != nil {
 		return nil, err
 	}
-	if mLen <= 0 || pLen <= 0 {
+	if mLen < 0 || pLen < 0 || (!allowZero && (mLen == 0 || pLen == 0)) {
 		return &layRuntimeBuf{
 			elems:     []Value{makeTypedZeroValue(st.AccShape)},
 			elemShape: st.AccShape,
 			fault:     FaultOOB,
+		}, nil
+	}
+	if mLen == 0 {
+		fm := checkViewsZeroLenFault([]*LayBufView{st.OuterView}, hostEnv)
+		if pLen == 0 {
+			fm |= checkViewsZeroLenFault([]*LayBufView{st.InnerView}, hostEnv)
+		}
+		consumeDRAM([]*LayBufView{st.OuterView, st.InnerView}, st.BufCaps)
+		return &layRuntimeBuf{
+			elems:     nil,
+			elemShape: st.AccShape,
+			fault:     fm,
+		}, nil
+	}
+	if pLen == 0 {
+		initVal := hostEnv[st.InitHostVar]
+		fm := checkViewsActiveLenFault([]*LayBufView{st.OuterView}, mLen, hostEnv) |
+			checkViewsZeroLenFault([]*LayBufView{st.InnerView}, hostEnv) |
+			collectValueFaultBits(initVal) | checkValueNonFiniteFault(initVal)
+		outElems := make([]Value, mLen)
+		initCoerced := attachFaultToValue(coerceRuntimeValueToShape(initVal, st.AccShape), fm)
+		for m := 0; m < mLen; m++ {
+			outElems[m] = initCoerced
+		}
+		consumeDRAM([]*LayBufView{st.OuterView, st.InnerView}, st.BufCaps)
+		eSz, _ := LayElemLayout(st.AccShape, TargetMetal)
+		stats.DRAMBytesWritten += int64(mLen) * int64(eSz)
+		return &layRuntimeBuf{
+			elems:     outElems,
+			elemShape: st.AccShape,
+			fault:     fm,
 		}, nil
 	}
 
@@ -1525,7 +1874,7 @@ func execLayVMReduce2D(
 					}
 					for _, bc := range st.BufCaps {
 						rb := bufEnv[bc.BufID]
-						av, aErr := ArrayVal(rb.elems)
+						av, aErr := makeLayRuntimeArrayVal(rb)
 						if aErr != nil {
 							return nil, aErr
 						}
@@ -1892,7 +2241,7 @@ func reconstructLayResultValue(res LayVal, hostEnv map[string]Value, bufEnv map[
 		return hv, collectValueFaultBits(hv), nil
 	case LayValBuf:
 		rb := bufEnv[res.View.BufID]
-		av, err := ArrayVal(rb.elems)
+		av, err := makeLayRuntimeArrayVal(rb)
 		if err != nil {
 			return Value{}, FaultNone, err
 		}
@@ -1943,8 +2292,13 @@ func countLayBufferReads(stmts []LayStmt) map[string]int {
 		switch v.Kind {
 		case LayViewPhysical:
 			uses[v.BufID]++
-		case LayViewShift3D:
+		case LayViewShift3D, LayViewGrid2DRow, LayViewGrid2DCol:
 			walkView(v.Base)
+		case LayViewMap:
+			walkView(v.Base)
+			for _, bc := range v.MapBufCaps {
+				uses[bc.BufID]++
+			}
 		case LayViewZip:
 			walkView(v.Left)
 			walkView(v.Right)

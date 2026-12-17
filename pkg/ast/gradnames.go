@@ -162,7 +162,15 @@ func GradNamesForMethod(md MethodDecl, custom string) (GradNames, error) {
 func typeReferencesShapes(t TypeExpr, names map[string]bool) bool {
 	switch t.Kind {
 	case TypeNamed:
-		return names[t.Name]
+		if names[t.Name] {
+			return true
+		}
+		for _, va := range t.ValTypeArgs {
+			if typeReferencesShapes(va, names) {
+				return true
+			}
+		}
+		return false
 	case TypeTuple:
 		for _, el := range t.Tuple {
 			if typeReferencesShapes(el, names) {

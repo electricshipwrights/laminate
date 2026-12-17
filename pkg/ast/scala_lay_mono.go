@@ -1,0 +1,1853 @@
+package ast
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// =============================================================================
+// Numeric Unification, `.lam` Call-Site Abstract Inference, & Monomorphization
+// =============================================================================
+
+func unifyBinaryNumericOp(op PrimOp, lt, rt LayType) (LayType, error) {
+	lt = lt.Deref()
+	rt = rt.Deref()
+
+	if lt.Kind == LayI32 && rt.Kind == LayI32 {
+		return LayType{Kind: LayI32}, nil
+	}
+	if op == OpMod {
+		if lt.IsFloatScalar() && rt.IsFloatScalar() {
+			return unifyLayTypes(lt, rt)
+		}
+		if (lt.Kind == LayI32 && rt.IsFloatScalar()) || (lt.IsFloatScalar() && rt.Kind == LayI32) {
+			if lt.IsFloatScalar() {
+				return lt, nil
+			}
+			return rt, nil
+		}
+		return LayType{}, fmt.Errorf("'%%' requires numeric scalar operands, got '%s' and '%s'", lt.String(), rt.String())
+	}
+	if lt.IsFloatScalar() && rt.IsFloatScalar() {
+		return unifyLayTypes(lt, rt)
+	}
+	// §5.1: mixed `I32` / `Float` promotes `I32` to the float's precision!
+	if lt.Kind == LayI32 && rt.IsFloatScalar() {
+		return rt, nil
+	}
+	if lt.IsFloatScalar() && rt.Kind == LayI32 {
+		return lt, nil
+	}
+	return LayType{}, fmt.Errorf("operator '%s' requires matching numeric operands, got '%s' and '%s'",
+		op.Format(DialectScala), lt.String(), rt.String())
+}
+
+func verifyStructuralEqualityTypes(lt, rt LayType) error {
+	lt = lt.Deref()
+	rt = rt.Deref()
+	if !lt.IsValueType() || !rt.IsValueType() {
+		return fmt.Errorf("structural equality ('=='/'!=') is only defined on per-thread value types, got '%s' and '%s'", lt.String(), rt.String())
+	}
+	if (lt.Kind == LayI32 && rt.IsFloatScalar()) || (lt.IsFloatScalar() && rt.Kind == LayI32) {
+		return nil
+	}
+	switch lt.Kind {
+	case LayTuple:
+		if rt.Kind != LayTuple || len(lt.Elems) != len(rt.Elems) {
+			return fmt.Errorf("cannot compare '%s' and '%s'", lt.String(), rt.String())
+		}
+		for i := range lt.Elems {
+			if err := verifyStructuralEqualityTypes(lt.Elems[i], rt.Elems[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	case LayStruct:
+		if rt.Kind != LayStruct || lt.StructName != rt.StructName || len(lt.Fields) != len(rt.Fields) {
+			return fmt.Errorf("cannot compare '%s' and '%s'", lt.String(), rt.String())
+		}
+		for i := range lt.Fields {
+			if err := verifyStructuralEqualityTypes(lt.Fields[i].Type, rt.Fields[i].Type); err != nil {
+				return err
+			}
+		}
+		return nil
+	case LayArr:
+		return fmt.Errorf("structural equality ('=='/'!=') is defined on scalars, tuples, and value case classes, not '%s'", lt.String())
+	}
+	_, err := unifyLayTypes(lt, rt)
+	return err
+}
+
+func castLayTypePrecision(t LayType, target LayType) (LayType, error) {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32, LayF64, LayFloatLit:
+		return target, nil
+	case LayTypeVar:
+		if t.VarBound == ScalaBoundFloat {
+			return target, nil
+		}
+		return LayType{}, fmt.Errorf("cannot apply precision conversion to abstract '[%s: Val]'", t.VarName)
+	case LayI32:
+		return target, nil
+	case LayBool:
+		return LayType{}, fmt.Errorf("cannot convert Bool to %s", target.String())
+	case LayTuple:
+		els := make([]LayType, len(t.Elems))
+		for i, el := range t.Elems {
+			ce, err := castLayTypePrecisionElem(el, target)
+			if err != nil {
+				return LayType{}, err
+			}
+			els[i] = ce
+		}
+		return LayType{Kind: LayTuple, Elems: els}, nil
+	case LayArr:
+		ce, err := castLayTypePrecisionElem(*t.Elem, target)
+		if err != nil {
+			return LayType{}, err
+		}
+		return LayType{Kind: LayArr, Elem: &ce, ArrLen: t.ArrLen}, nil
+	case LayStruct:
+		// If `t` is a fixed-layout companion-refined `.lay` struct (like `PanelGeom`), float fields cannot change precision
+		// unless already matching `target`!
+		ci := (*scalaLayClassInfo)(nil)
+		flds := make([]LayStructField, len(t.Fields))
+		for i, f := range t.Fields {
+			cf, err := castLayTypePrecisionElem(f.Type, target)
+			if err != nil {
+				return LayType{}, err
+			}
+			flds[i] = LayStructField{Name: f.Name, Type: cf}
+		}
+		_ = ci
+		var targs []LayType
+		for _, ta := range t.TypeArgs {
+			cta, err := castLayTypePrecisionElem(ta, target)
+			if err != nil {
+				return LayType{}, err
+			}
+			targs = append(targs, cta)
+		}
+		out := t
+		out.TypeArgs = targs
+		out.Fields = flds
+		return out, nil
+	}
+	return LayType{}, fmt.Errorf("'.to%s' is only defined on scalars, tuples, Arrs, and value case classes, got '%s'", target.String(), t.String())
+}
+
+// castLayTypePrecisionElem converts float leaves recursively while leaving `I32` and `Bool` fields unchanged (§5.1 line 278).
+func castLayTypePrecisionElem(t LayType, target LayType) (LayType, error) {
+	t = t.Deref()
+	switch t.Kind {
+	case LayI32, LayBool:
+		return t, nil
+	default:
+		return castLayTypePrecision(t, target)
+	}
+}
+
+func countPureFloatLeaves(t LayType) (count int, prec LayType, ok bool) {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32, LayF64, LayFloatLit:
+		return 1, t, true
+	case LayTypeVar:
+		if t.VarBound == ScalaBoundFloat {
+			return 1, t, true
+		}
+		return 0, LayType{}, false
+	case LayTuple:
+		tot := 0
+		var curPrec LayType
+		hasPrec := false
+		for _, el := range t.Elems {
+			c, p, subOK := countPureFloatLeaves(el)
+			if !subOK {
+				return 0, LayType{}, false
+			}
+			tot += c
+			if !hasPrec {
+				curPrec = p
+				hasPrec = true
+			} else {
+				u, err := unifyLayTypes(curPrec, p)
+				if err != nil {
+					return 0, LayType{}, false
+				}
+				curPrec = u
+			}
+		}
+		return tot, curPrec, hasPrec
+	case LayArr:
+		c, p, subOK := countPureFloatLeaves(*t.Elem)
+		if !subOK {
+			return 0, LayType{}, false
+		}
+		return c * t.ArrLen, p, true
+	case LayStruct:
+		tot := 0
+		var curPrec LayType
+		hasPrec := false
+		for _, f := range t.Fields {
+			c, p, subOK := countPureFloatLeaves(f.Type)
+			if !subOK {
+				return 0, LayType{}, false
+			}
+			tot += c
+			if !hasPrec {
+				curPrec = p
+				hasPrec = true
+			} else {
+				u, err := unifyLayTypes(curPrec, p)
+				if err != nil {
+					return 0, LayType{}, false
+				}
+				curPrec = u
+			}
+		}
+		return tot, curPrec, hasPrec
+	}
+	return 0, LayType{}, false
+}
+
+func (bc *layBodyChecker) verifyAdditiveSumType(t LayType, site Expr) error {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32, LayF64, LayFloatLit, LayI32:
+		return nil
+	case LayTypeVar:
+		if t.VarBound == ScalaBoundFloat {
+			return nil
+		}
+		return bc.errAtExpr(site, "'.sum' requires numeric scalar, tuple, or additive case class elements, got abstract '[%s: Val]'", t.VarName)
+	case LayTuple:
+		for _, el := range t.Elems {
+			if err := bc.verifyAdditiveSumType(el, site); err != nil {
+				return err
+			}
+		}
+		return nil
+	case LayStruct:
+		// Must define `+` (either in `.lam` or `.lay`) AND all leaves must be numeric (`F32`, `F64`, `I32`, `T: Float`)!
+		_, hasLayAdd := bc.chk.layInstMethods[t.StructName+">>+"]
+		_, hasLamAdd := bc.chk.lamInstMethods[t.StructName+">>+"]
+		if !hasLayAdd && !hasLamAdd {
+			return bc.errAtExpr(site, "'.sum' on case class '%s' requires '%s' to define 'def +(o)'", t.String(), t.StructName)
+		}
+		for _, f := range t.Fields {
+			if err := bc.verifyAdditiveSumType(f.Type, site); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return bc.errAtExpr(site, "'.sum' is not supported on element type '%s'", t.String())
+}
+
+// =============================================================================
+// `.lam` Abstract Type Specializer & Dual-Span Float Literal Range Guard
+// =============================================================================
+
+type lamInferVal struct {
+	ty       LayType
+	constInt *int
+	isQuot   bool
+	quotPars []string
+	quotBody Body
+	quotEnv  *lamInferEnv
+}
+
+type lamInferEnv struct {
+	vars    map[string]lamInferVal
+	hasSelf bool
+	self    lamInferVal
+}
+
+func (e *lamInferEnv) clone() *lamInferEnv {
+	out := &lamInferEnv{
+		vars:    make(map[string]lamInferVal, len(e.vars)),
+		hasSelf: e.hasSelf,
+		self:    e.self,
+	}
+	for k, v := range e.vars {
+		out.vars[k] = v
+	}
+	return out
+}
+
+func collectAmbientFloatPrec(types ...LayType) (LayType, bool) {
+	var found LayType
+	has := false
+	conflict := false
+	var scan func(t LayType)
+	scan = func(t LayType) {
+		if conflict {
+			return
+		}
+		t = t.Deref()
+		switch t.Kind {
+		case LayF32, LayF64:
+			if !has {
+				found = t
+				has = true
+			} else if found.Kind != t.Kind {
+				conflict = true
+			}
+		case LayTypeVar:
+			if t.VarBound == ScalaBoundFloat {
+				if !has {
+					found = t
+					has = true
+				} else if found.Kind != LayTypeVar || found.VarName != t.VarName {
+					conflict = true
+				}
+			}
+		case LayTuple:
+			for _, el := range t.Elems {
+				scan(el)
+			}
+		case LayArr:
+			if t.Elem != nil {
+				scan(*t.Elem)
+			}
+		case LayStruct:
+			for _, f := range t.Fields {
+				scan(f.Type)
+			}
+		}
+	}
+	for _, ty := range types {
+		scan(ty)
+	}
+	if conflict || !has {
+		return LayType{}, false
+	}
+	return found, true
+}
+
+func specializeUnconstrainedLamFloatLits(t LayType, ambient LayType) LayType {
+	t = t.Deref()
+	switch t.Kind {
+	case LayFloatLit:
+		u, err := unifyLayTypes(t, ambient)
+		if err == nil {
+			return u
+		}
+		return t
+	case LayTuple:
+		els := make([]LayType, len(t.Elems))
+		for i, el := range t.Elems {
+			els[i] = specializeUnconstrainedLamFloatLits(el, ambient)
+		}
+		return LayType{Kind: LayTuple, Elems: els}
+	case LayArr:
+		el := specializeUnconstrainedLamFloatLits(*t.Elem, ambient)
+		return LayType{Kind: LayArr, Elem: &el, ArrLen: t.ArrLen}
+	case LayStruct:
+		targs := make([]LayType, len(t.TypeArgs))
+		for i, ta := range t.TypeArgs {
+			targs[i] = specializeUnconstrainedLamFloatLits(ta, ambient)
+		}
+		flds := make([]LayStructField, len(t.Fields))
+		for i, f := range t.Fields {
+			flds[i] = LayStructField{Name: f.Name, Type: specializeUnconstrainedLamFloatLits(f.Type, ambient)}
+		}
+		out := t
+		out.TypeArgs = targs
+		out.Fields = flds
+		return out
+	}
+	return t
+}
+
+func (bc *layBodyChecker) inferLamConstAtSite(pkg *scalaLayPkg, cd ConstDecl, expected *LayType, site Expr) (LayType, error) {
+	v, err := bc.evalLamExprAbstract(cd.Value, &lamInferEnv{vars: map[string]lamInferVal{}}, site)
+	if err != nil {
+		return LayType{}, bc.errAtExpr(site, "in .lam constant %s: %w", cd.Name, err)
+	}
+	outTy := v.ty.Deref()
+	if expected != nil {
+		if u, uErr := unifyLayTypes(outTy, *expected); uErr == nil {
+			outTy = u
+		}
+	}
+	return outTy, nil
+}
+
+func (bc *layBodyChecker) inferLamMethodAtSite(
+	pkg *scalaLayPkg,
+	md MethodDecl,
+	hasSelf bool,
+	selfTy LayType,
+	argTypes []LayType,
+	expected *LayType,
+	site Expr,
+) (LayType, error) {
+	key := md.Key()
+	if bc.lamCallStack[key] {
+		return LayType{}, bc.errAtExpr(site, "recursive .lam call cycle involving %q", key)
+	}
+	if len(argTypes) != len(md.Params) {
+		return LayType{}, bc.errAtExpr(site, ".lam function %q expects %d arguments, got %d", md.Selector, len(md.Params), len(argTypes))
+	}
+	bc.lamCallStack[key] = true
+	defer func() { bc.lamCallStack[key] = false }()
+
+	env := &lamInferEnv{vars: make(map[string]lamInferVal, len(md.Params))}
+	if hasSelf {
+		env.hasSelf = true
+		env.self = lamInferVal{ty: selfTy}
+	}
+	for i, pn := range md.Params {
+		env.vars[pn] = lamInferVal{ty: argTypes[i]}
+	}
+	res, err := bc.evalLamBodyAbstract(md.Body, env, site)
+	if err != nil {
+		return LayType{}, bc.errAtExpr(site, "specializing .lam '%s': %w", md.Selector, err)
+	}
+	outTy := res.ty.Deref()
+	if expected != nil {
+		if u, uErr := unifyLayTypes(outTy, *expected); uErr == nil {
+			outTy = u
+		}
+	}
+	// §2.2 line 53: if any `FloatLit` leaves remain unconstrained on the return value, fall back to the call's ambient float precision if all float inputs agree!
+	var ambientInputs []LayType
+	if hasSelf {
+		ambientInputs = append(ambientInputs, selfTy)
+	}
+	ambientInputs = append(ambientInputs, argTypes...)
+	if expected != nil {
+		ambientInputs = append(ambientInputs, *expected)
+	}
+	if amb, ok := collectAmbientFloatPrec(ambientInputs...); ok {
+		outTy = specializeUnconstrainedLamFloatLits(outTy, amb)
+	}
+	return outTy.Deref(), nil
+}
+
+func (bc *layBodyChecker) evalLamBodyAbstract(b Body, env *lamInferEnv, site Expr) (lamInferVal, error) {
+	scope := env.clone()
+	for _, a := range b.Assigns {
+		val, err := bc.evalLamExprAbstract(a.Value, scope, site)
+		if err != nil {
+			return lamInferVal{}, err
+		}
+		if a.Var != "" {
+			scope.vars[a.Var] = val
+		} else {
+			ut := val.ty.Deref()
+			if ut.Kind == LayStruct {
+				return lamInferVal{}, fmt.Errorf("cannot destructure nominal case class %s with 'val (...) ='", ut.StructName)
+			}
+			if ut.Kind != LayTuple || len(ut.Elems) != len(a.TuplePat) {
+				return lamInferVal{}, fmt.Errorf("tuple pattern of %d elements cannot destructure '%s'", len(a.TuplePat), ut.String())
+			}
+			for i, vn := range a.TuplePat {
+				scope.vars[vn] = lamInferVal{ty: ut.Elems[i]}
+			}
+		}
+	}
+	return bc.evalLamExprAbstract(b.Result, scope, site)
+}
+
+func (bc *layBodyChecker) lookupGlobalLamConst(sym string) (ConstDecl, bool) {
+	for _, lp := range bc.chk.allPkgs {
+		for _, cd := range lp.lamConsts {
+			if cd.Name == sym {
+				return *cd, true
+			}
+		}
+	}
+	return ConstDecl{}, false
+}
+
+func (bc *layBodyChecker) lookupGlobalLamModuleMethod(modName, sel string) (*scalaLayPkg, MethodDecl, bool) {
+	for _, lp := range bc.chk.allPkgs {
+		if lp.modName == modName {
+			if md, ok := lp.lamDefs[sel]; ok {
+				return lp, md, true
+			}
+		}
+	}
+	return nil, MethodDecl{}, false
+}
+
+func (bc *layBodyChecker) lookupGlobalLamShape(name string) (*scalaLayClassInfo, ShapeDecl, bool) {
+	if ci, ok := bc.chk.classesByName[name]; ok && (ci.isAutoLam || ci.refinesLam) {
+		return ci, ci.lamDecl, true
+	}
+	for _, lp := range bc.chk.allPkgs {
+		if sh, ok := lp.lamShapes[name]; ok {
+			return nil, sh, true
+		}
+	}
+	return nil, ShapeDecl{}, false
+}
+
+func (bc *layBodyChecker) constructLamShapeAbstract(name string, args []lamInferVal) (LayType, error) {
+	ci, lamSh, ok := bc.lookupGlobalLamShape(name)
+	if !ok {
+		return LayType{}, fmt.Errorf("unknown .lam case class %q", name)
+	}
+	if len(args) != len(lamSh.Slots) {
+		return LayType{}, fmt.Errorf("case class %s expects %d arguments, got %d", name, len(lamSh.Slots), len(args))
+	}
+	argTypes := make([]LayType, len(args))
+	for i := range args {
+		if args[i].isQuot {
+			return LayType{}, fmt.Errorf("case class %s cannot hold a closure/lambda", name)
+		}
+		argTypes[i] = args[i].ty.Deref()
+	}
+
+	// If `ci != nil && ci.refinesLam`, unify against the companion `.lay` heterogeneous layout when compatible,
+	// while still allowing uniform/other `.lam`-internal instantiations (e.g. `Dual2[F32]` vs `PanelGeom`)!
+	if ci != nil && ci.refinesLam && len(ci.fields) == len(argTypes) {
+		allMatch := true
+		flds := make([]LayStructField, len(ci.fields))
+		for i, f := range ci.fields {
+			u, err := unifyLayTypes(argTypes[i], f.Type)
+			if err != nil {
+				allMatch = false
+				break
+			}
+			flds[i] = LayStructField{Name: f.Name, Type: u}
+		}
+		if allMatch {
+			return LayType{
+				Kind:       LayStruct,
+				StructName: name,
+				StructPkg:  ci.pkg.pkgName,
+				Fields:     flds,
+			}, nil
+		}
+	}
+
+	// Unify any `LayFloatLit` leaves across slots when all concrete float arguments agree on precision (`F32` or `F64`):
+	if amb, okAmb := collectAmbientFloatPrec(argTypes...); okAmb {
+		for i := range argTypes {
+			argTypes[i] = specializeUnconstrainedLamFloatLits(argTypes[i], amb)
+		}
+	}
+
+	flds := make([]LayStructField, len(lamSh.Slots))
+	allEqual := len(argTypes) > 0
+	for i, sl := range lamSh.Slots {
+		flds[i] = LayStructField{Name: sl.Name, Type: argTypes[i]}
+		if i > 0 {
+			if u, err := unifyLayTypes(argTypes[0], argTypes[i]); err == nil {
+				argTypes[0] = u
+				flds[0].Type = u
+				flds[i].Type = u
+			} else {
+				allEqual = false
+			}
+		}
+	}
+	var targs []LayType
+	isAuto := ci != nil && ci.isAutoLam && allEqual
+	if isAuto {
+		targs = []LayType{argTypes[0].Deref()}
+	}
+	return LayType{
+		Kind:       LayStruct,
+		StructName: name,
+		IsAutoLam:  isAuto,
+		TypeArgs:   targs,
+		Fields:     flds,
+	}, nil
+}
+
+func (bc *layBodyChecker) evalLamExprAbstract(e Expr, env *lamInferEnv, site Expr) (lamInferVal, error) {
+	switch e.Kind {
+	case ExprInt:
+		iv := int(e.IntVal)
+		return lamInferVal{ty: LayType{Kind: LayI32}, constInt: &iv}, nil
+
+	case ExprFloat:
+		callF := site.File
+		if callF == "" {
+			callF = bc.defaultFile
+		}
+		m := bc.freshFloatMeta(callF, site.Line, site.Col)
+		m.callFile = callF
+		m.callLine = site.Line
+		m.callCol = site.Col
+		m.lamSpans = []layLamLitSpan{{
+			Val:  e.FloatVal,
+			File: e.File,
+			Line: e.Line,
+			Col:  e.Col,
+		}}
+		return lamInferVal{ty: LayType{Kind: LayFloatLit, Meta: m}}, nil
+
+	case ExprBool:
+		return lamInferVal{ty: LayType{Kind: LayBool}}, nil
+
+	case ExprSelf:
+		if !env.hasSelf {
+			return lamInferVal{}, fmt.Errorf("'this' used outside instance method")
+		}
+		return env.self, nil
+
+	case ExprIdent:
+		if e.IsConst {
+			cd, ok := bc.lookupGlobalLamConst(e.Sym)
+			if !ok {
+				return lamInferVal{}, fmt.Errorf("unknown .lam constant %q", e.Sym)
+			}
+			return bc.evalLamExprAbstract(cd.Value, &lamInferEnv{vars: map[string]lamInferVal{}}, site)
+		}
+		v, ok := env.vars[e.Sym]
+		if !ok {
+			return lamInferVal{}, fmt.Errorf("unbound .lam variable %q", e.Sym)
+		}
+		return v, nil
+
+	case ExprTuple:
+		els := make([]LayType, len(e.Tuple))
+		for i, el := range e.Tuple {
+			v, err := bc.evalLamExprAbstract(el, env, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			els[i] = v.ty
+		}
+		return lamInferVal{ty: LayType{Kind: LayTuple, Elems: els}}, nil
+
+	case ExprBlock:
+		var b Body
+		if e.BlockBody != nil {
+			b = *e.BlockBody
+		}
+		return lamInferVal{
+			isQuot:   true,
+			quotPars: e.BlockPars,
+			quotBody: b,
+			quotEnv:  env.clone(),
+		}, nil
+
+	case ExprSend:
+		switch e.SendKind {
+		case SendShapeCtor:
+			args := make([]lamInferVal, len(e.Args))
+			for i, a := range e.Args {
+				av, err := bc.evalLamExprAbstract(a, env, site)
+				if err != nil {
+					return lamInferVal{}, err
+				}
+				args[i] = av
+			}
+			shTy, err := bc.constructLamShapeAbstract(e.TargetShape, args)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: shTy}, nil
+
+		case SendModuleMethod:
+			pkg, md, ok := bc.lookupGlobalLamModuleMethod(e.TargetModule, e.Selector)
+			if !ok {
+				return lamInferVal{}, fmt.Errorf("unknown .lam function '%s.%s'", e.TargetModule, e.Selector)
+			}
+			argTypes := make([]LayType, len(e.Args))
+			for i, a := range e.Args {
+				av, err := bc.evalLamExprAbstract(a, env, site)
+				if err != nil {
+					return lamInferVal{}, err
+				}
+				argTypes[i] = av.ty
+			}
+			retTy, err := bc.inferLamMethodAtSite(pkg, md, false, LayType{}, argTypes, nil, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: retTy}, nil
+		}
+
+		op := e.EffectiveOp()
+		if op == OpArrLit {
+			var common LayType
+			for i, a := range e.Args {
+				av, err := bc.evalLamExprAbstract(a, env, site)
+				if err != nil {
+					return lamInferVal{}, err
+				}
+				if i == 0 {
+					common = av.ty
+				} else {
+					u, err := unifyLayTypes(common, av.ty)
+					if err != nil {
+						return lamInferVal{}, err
+					}
+					common = u
+				}
+			}
+			return lamInferVal{ty: LayType{Kind: LayArr, Elem: &common, ArrLen: len(e.Args)}}, nil
+		}
+
+		recv, err := bc.evalLamExprAbstract(*e.Receiver, env, site)
+		if err != nil {
+			return lamInferVal{}, err
+		}
+		rt := recv.ty.Deref()
+
+		if op == OpTupleProj {
+			if rt.Kind != LayTuple || e.TupleIdx < 1 || e.TupleIdx > len(rt.Elems) {
+				return lamInferVal{}, fmt.Errorf("invalid tuple projection ._%d on '%s'", e.TupleIdx, rt.String())
+			}
+			return lamInferVal{ty: rt.Elems[e.TupleIdx-1]}, nil
+		}
+
+		if op == OpIf && len(e.Args) == 2 {
+			if _, err := unifyLayTypes(rt, LayType{Kind: LayBool}); err != nil {
+				return lamInferVal{}, fmt.Errorf("'if' condition must be Bool, got '%s'", rt.String())
+			}
+			tb, err := bc.evalLamExprAbstract(e.Args[0], env, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			fb, err := bc.evalLamExprAbstract(e.Args[1], env, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			tv, err := bc.evalLamBodyAbstract(tb.quotBody, tb.quotEnv, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			fv, err := bc.evalLamBodyAbstract(fb.quotBody, fb.quotEnv, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			u, err := unifyLayTypes(tv.ty, fv.ty)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: u}, nil
+		}
+
+		args := make([]lamInferVal, len(e.Args))
+		for i, a := range e.Args {
+			av, err := bc.evalLamExprAbstract(a, env, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			args[i] = av
+		}
+
+		if recv.isQuot && (op == OpApplyQuot || op == OpAt) {
+			if len(recv.quotPars) != len(args) {
+				return lamInferVal{}, fmt.Errorf("lambda expects %d arguments, got %d", len(recv.quotPars), len(args))
+			}
+			qe := recv.quotEnv.clone()
+			for i, p := range recv.quotPars {
+				qe.vars[p] = args[i]
+			}
+			return bc.evalLamBodyAbstract(recv.quotBody, qe, site)
+		}
+
+		if op == OpCopy {
+			if rt.Kind != LayStruct {
+				return lamInferVal{}, fmt.Errorf("'.copy' requires a case class receiver, got '%s'", rt.String())
+			}
+			next := make([]lamInferVal, len(rt.Fields))
+			for i, f := range rt.Fields {
+				next[i] = lamInferVal{ty: f.Type}
+			}
+			for k, kw := range e.Keywords {
+				matched := false
+				for i, f := range rt.Fields {
+					if f.Name == kw {
+						next[i] = args[k]
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return lamInferVal{}, fmt.Errorf("case class %s has no field %q in '.copy'", rt.StructName, kw)
+				}
+			}
+			shTy, err := bc.constructLamShapeAbstract(rt.StructName, next)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: shTy}, nil
+		}
+
+		effSel := e.EffectiveSelector(DialectScala)
+		// Field access on `LayStruct`:
+		if rt.Kind == LayStruct && len(args) == 0 && op == OpNone {
+			for _, f := range rt.Fields {
+				if f.Name == effSel {
+					return lamInferVal{ty: f.Type}, nil
+				}
+			}
+		}
+
+		// User `.lam` method / operator overload on `rt`:
+		if effSel != "" && (op == OpNone || rt.Kind == LayStruct) {
+			lookupSel := effSel
+			if op == OpNeg {
+				lookupSel = "unary_-"
+			}
+			if md, ok := bc.chk.lookupLamInstanceMethod(rt, lookupSel); ok {
+				argTypes := make([]LayType, len(args))
+				for i, av := range args {
+					argTypes[i] = av.ty
+				}
+				callArgs, err := ReorderNamedArgs(md.Params, argTypes, e.ArgNames, md.Key())
+				if err != nil {
+					return lamInferVal{}, err
+				}
+				ownerPkg := bc.chk.findPkgByModName(md.Module)
+				retTy, err := bc.inferLamMethodAtSite(ownerPkg, md, true, rt, callArgs, nil, site)
+				if err != nil {
+					return lamInferVal{}, err
+				}
+				return lamInferVal{ty: retTy}, nil
+			}
+		}
+
+		switch op {
+		case OpToF32, OpToF64:
+			target := LayType{Kind: LayF32}
+			if op == OpToF64 {
+				target = LayType{Kind: LayF64}
+			}
+			ct, err := castLayTypePrecision(rt, target)
+			return lamInferVal{ty: ct}, err
+
+		case OpSin, OpCos, OpExp, OpSqrt:
+			if rt.Kind == LayI32 {
+				m := bc.freshFloatMeta(site.File, site.Line, site.Col)
+				return lamInferVal{ty: LayType{Kind: LayFloatLit, Meta: m}}, nil
+			}
+			if !rt.IsFloatScalar() {
+				return lamInferVal{}, fmt.Errorf("'%s' expects float scalar, got '%s'", op.Format(DialectScala), rt.String())
+			}
+			return lamInferVal{ty: rt}, nil
+
+		case OpNeg:
+			if rt.Kind == LayI32 || rt.IsFloatScalar() {
+				var ci *int
+				if recv.constInt != nil {
+					neg := -(*recv.constInt)
+					ci = &neg
+				}
+				return lamInferVal{ty: rt, constInt: ci}, nil
+			}
+			return lamInferVal{}, fmt.Errorf("unary '-' expects numeric scalar, got '%s'", rt.String())
+
+		case OpNot:
+			_, err := unifyLayTypes(rt, LayType{Kind: LayBool})
+			return lamInferVal{ty: LayType{Kind: LayBool}}, err
+
+		case OpAnd, OpOr:
+			if _, err := unifyLayTypes(rt, LayType{Kind: LayBool}); err != nil {
+				return lamInferVal{}, err
+			}
+			if _, err := unifyLayTypes(args[0].ty, LayType{Kind: LayBool}); err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: LayType{Kind: LayBool}}, nil
+
+		case OpSelect:
+			if _, err := unifyLayTypes(rt, LayType{Kind: LayBool}); err != nil {
+				return lamInferVal{}, err
+			}
+			u, err := unifyLayTypes(args[0].ty, args[1].ty)
+			return lamInferVal{ty: u}, err
+
+		case OpAdd, OpSub, OpMul, OpDiv, OpMod:
+			if (rt.Kind == LayI32 || rt.IsFloatScalar()) && args[0].ty.Deref().Kind == LayStruct {
+				opSym := op.Format(DialectScala)
+				return lamInferVal{}, fmt.Errorf("scalar '%s.%s' expects a scalar operand, got '%s'; write scalar scaling with the case class on the left (e.g. 'v %s s')",
+					rt.String(), opSym, args[0].ty.String(), opSym)
+			}
+			u, err := unifyBinaryNumericOp(op, rt, args[0].ty)
+			return lamInferVal{ty: u}, err
+
+		case OpLt, OpLe, OpGt, OpGe:
+			if _, err := unifyBinaryNumericOp(OpAdd, rt, args[0].ty); err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: LayType{Kind: LayBool}}, nil
+
+		case OpEq, OpNe:
+			if err := verifyStructuralEqualityTypes(rt, args[0].ty); err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: LayType{Kind: LayBool}}, nil
+
+		case OpIota:
+			if recv.constInt == nil || *recv.constInt < 1 {
+				return lamInferVal{}, fmt.Errorf("'0 until K' in .lam requires a positive compile-time integer K >= 1")
+			}
+			el := LayType{Kind: LayI32}
+			return lamInferVal{ty: LayType{Kind: LayArr, Elem: &el, ArrLen: *recv.constInt}}, nil
+
+		case OpSize:
+			if rt.Kind != LayArr {
+				return lamInferVal{}, fmt.Errorf("'.size' expects Arr, got '%s'", rt.String())
+			}
+			k := rt.ArrLen
+			return lamInferVal{ty: LayType{Kind: LayI32}, constInt: &k}, nil
+
+		case OpAt:
+			if rt.Kind != LayArr || len(args) != 1 {
+				return lamInferVal{}, fmt.Errorf("array indexing expects Arr(i), got '%s'", rt.String())
+			}
+			if _, err := unifyLayTypes(args[0].ty, LayType{Kind: LayI32}); err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: rt.Elem.Deref()}, nil
+
+		case OpRotate:
+			if rt.Kind != LayArr {
+				return lamInferVal{}, fmt.Errorf("'.rotate' expects Arr, got '%s'", rt.String())
+			}
+			return lamInferVal{ty: rt}, nil
+
+		case OpSlice:
+			if rt.Kind != LayArr || args[0].constInt == nil || args[1].constInt == nil {
+				return lamInferVal{}, fmt.Errorf("'.slice(from, dropLast)' requires Arr and compile-time integer bounds")
+			}
+			nl := rt.ArrLen - *args[0].constInt - *args[1].constInt
+			if nl < 1 {
+				return lamInferVal{}, fmt.Errorf("'.slice' produced non-positive length %d", nl)
+			}
+			el := rt.Elem.Deref()
+			return lamInferVal{ty: LayType{Kind: LayArr, Elem: &el, ArrLen: nl}}, nil
+
+		case OpZip:
+			at := args[0].ty.Deref()
+			if rt.Kind != LayArr || at.Kind != LayArr || rt.ArrLen != at.ArrLen {
+				return lamInferVal{}, fmt.Errorf("'.zip' requires two Arrs of equal length, got '%s' and '%s'", rt.String(), at.String())
+			}
+			tup := LayType{Kind: LayTuple, Elems: []LayType{rt.Elem.Deref(), at.Elem.Deref()}}
+			return lamInferVal{ty: LayType{Kind: LayArr, Elem: &tup, ArrLen: rt.ArrLen}}, nil
+
+		case OpMap:
+			if rt.Kind != LayArr || !args[0].isQuot || len(args[0].quotPars) != 1 {
+				return lamInferVal{}, fmt.Errorf("'.map' requires Arr and 1-parameter lambda")
+			}
+			qe := args[0].quotEnv.clone()
+			qe.vars[args[0].quotPars[0]] = lamInferVal{ty: rt.Elem.Deref()}
+			ov, err := bc.evalLamBodyAbstract(args[0].quotBody, qe, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: LayType{Kind: LayArr, Elem: &ov.ty, ArrLen: rt.ArrLen}}, nil
+
+		case OpFoldLeft, OpScan:
+			if rt.Kind != LayArr || !args[1].isQuot || len(args[1].quotPars) != 2 {
+				return lamInferVal{}, fmt.Errorf("'.foldLeft'/'.scan' requires Arr, init, and 2-parameter lambda")
+			}
+			accTy := args[0].ty.Deref()
+			// Iterate twice if needed so `init = 0.0` (`FloatLit`) specializes to the step body's concrete `F32`/`F64`!
+			for pass := 0; pass < 2; pass++ {
+				qe := args[1].quotEnv.clone()
+				qe.vars[args[1].quotPars[0]] = lamInferVal{ty: accTy}
+				qe.vars[args[1].quotPars[1]] = lamInferVal{ty: rt.Elem.Deref()}
+				ov, err := bc.evalLamBodyAbstract(args[1].quotBody, qe, site)
+				if err != nil {
+					return lamInferVal{}, err
+				}
+				u, err := unifyLayTypes(accTy, ov.ty)
+				if err != nil {
+					return lamInferVal{}, err
+				}
+				accTy = u
+			}
+			if op == OpScan {
+				return lamInferVal{ty: LayType{Kind: LayArr, Elem: &accTy, ArrLen: rt.ArrLen}}, nil
+			}
+			return lamInferVal{ty: accTy}, nil
+
+		case OpSolves:
+			cnt, prec, ok := countPureFloatLeaves(rt)
+			if !ok || cnt < 1 || cnt > 4 {
+				return lamInferVal{}, fmt.Errorf("'.solves' requires 1..4 pure-float leaves, got '%s'", rt.String())
+			}
+			uPrec, err := unifyLayTypes(prec, args[0].ty)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			rt = specializeUnconstrainedLamFloatLits(rt, uPrec)
+			qe := args[1].quotEnv.clone()
+			qe.vars[args[1].quotPars[0]] = lamInferVal{ty: rt}
+			ov, err := bc.evalLamBodyAbstract(args[1].quotBody, qe, site)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			u, err := unifyLayTypes(rt, ov.ty)
+			return lamInferVal{ty: u}, err
+		}
+
+		return lamInferVal{}, fmt.Errorf("type '%s' has no .lam method or primitive %q", rt.String(), effSel)
+	}
+	return lamInferVal{}, fmt.Errorf("unsupported .lam expression")
+}
+
+// =============================================================================
+// Concrete AST Rewriting, Monomorphization, & `*Corpus` Assembly
+// =============================================================================
+
+func layTypeMangleToken(t LayType) string {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32:
+		return "F32"
+	case LayF64:
+		return "F64"
+	case LayI32:
+		return "I32"
+	case LayBool:
+		return "Bool"
+	case LayTuple:
+		parts := make([]string, len(t.Elems))
+		for i, el := range t.Elems {
+			parts[i] = layTypeMangleToken(el)
+		}
+		return "Tup" + fmt.Sprintf("%d", len(t.Elems)) + "_" + strings.Join(parts, "_")
+	case LayArr:
+		return fmt.Sprintf("Arr%d_%s", t.ArrLen, layTypeMangleToken(*t.Elem))
+	case LayView:
+		return "View_" + layTypeMangleToken(*t.Elem)
+	case LayBuf:
+		return "Buf_" + layTypeMangleToken(*t.Elem)
+	case LayBuf2D:
+		return "Buf2D_" + layTypeMangleToken(*t.Elem)
+	case LayStruct:
+		if len(t.TypeArgs) == 0 {
+			return t.StructName
+		}
+		parts := make([]string, len(t.TypeArgs))
+		for i, ta := range t.TypeArgs {
+			parts[i] = layTypeMangleToken(ta)
+		}
+		return t.StructName + "_" + strings.Join(parts, "_")
+	case LayContainer:
+		return t.StructName
+	}
+	return "Val"
+}
+
+func (c *scalaLayChecker) ensureMonoLayStruct(ci *scalaLayClassInfo, typeSubst map[string]LayType) string {
+	if ci.isAutoLam || ci.refinesLam || ci.isContainer || len(ci.typeParams) == 0 {
+		return ci.name
+	}
+	parts := make([]string, len(ci.typeParams))
+	for i, tp := range ci.typeParams {
+		parts[i] = layTypeMangleToken(typeSubst[tp.Name])
+	}
+	monoName := ci.name + "_lay_" + strings.Join(parts, "_")
+	if _, exists := c.monoLayStructs[monoName]; exists {
+		return monoName
+	}
+	slots := make([]SlotDecl, len(ci.fields))
+	for i, f := range ci.fields {
+		ft := substituteLayType(f.Type, typeSubst, nil)
+		c.registerConcreteStructsInType(ft)
+		slots[i] = SlotDecl{
+			Name: f.Name,
+			Type: c.layTypeToASTTypeExpr(ft),
+		}
+	}
+	impFrom := ci.pkg.pkgName
+	if ci.pkg.isRoot {
+		impFrom = ""
+	}
+	c.monoLayStructs[monoName] = ShapeDecl{
+		Name:         monoName,
+		Module:       ci.pkg.modName,
+		IsLay:        true,
+		Untyped:      false,
+		Slots:        slots,
+		ImportedFrom: impFrom,
+	}
+	return monoName
+}
+
+func (c *scalaLayChecker) registerConcreteStructsInType(t LayType) {
+	t = t.Deref()
+	switch t.Kind {
+	case LayTuple:
+		for _, el := range t.Elems {
+			c.registerConcreteStructsInType(el)
+		}
+	case LayArr, LayView, LayBuf, LayBuf2D:
+		if t.Elem != nil {
+			c.registerConcreteStructsInType(*t.Elem)
+		}
+	case LayStruct:
+		for _, ta := range t.TypeArgs {
+			c.registerConcreteStructsInType(ta)
+		}
+		for _, f := range t.Fields {
+			c.registerConcreteStructsInType(f.Type)
+		}
+		if ci, ok := c.classesByName[t.StructName]; ok && !ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0 {
+			ts := map[string]LayType{}
+			for i, tp := range ci.typeParams {
+				ts[tp.Name] = t.TypeArgs[i]
+			}
+			c.ensureMonoLayStruct(ci, ts)
+		}
+	case LayContainer:
+		for _, f := range t.Fields {
+			c.registerConcreteStructsInType(f.Type)
+		}
+	}
+}
+
+func (c *scalaLayChecker) layTypeToASTTypeExpr(t LayType) TypeExpr {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32:
+		return TypeExpr{Kind: TypeBuiltin, Name: "f32"}
+	case LayF64:
+		return TypeExpr{Kind: TypeBuiltin, Name: "f64"}
+	case LayI32:
+		return TypeExpr{Kind: TypeBuiltin, Name: "i32"}
+	case LayBool:
+		return TypeExpr{Kind: TypeBuiltin, Name: "bool"}
+	case LayTuple:
+		els := make([]TypeExpr, len(t.Elems))
+		for i, el := range t.Elems {
+			els[i] = c.layTypeToASTTypeExpr(el)
+		}
+		return TypeExpr{Kind: TypeTuple, Tuple: els}
+	case LayArr:
+		el := c.layTypeToASTTypeExpr(*t.Elem)
+		return TypeExpr{
+			Kind:     TypeArray,
+			Elem:     &el,
+			Dim:      DimSpec{Atoms: []string{fmt.Sprintf("%d", t.ArrLen)}},
+			IsLayBuf: false,
+		}
+	case LayBuf:
+		el := c.layTypeToASTTypeExpr(*t.Elem)
+		return TypeExpr{
+			Kind:     TypeArray,
+			Elem:     &el,
+			Dim:      t.Dim.ToDimSpec(),
+			IsLayBuf: true,
+		}
+	case LayBuf2D:
+		el := c.layTypeToASTTypeExpr(*t.Elem)
+		rSpec := t.Rows.ToDimSpec()
+		cSpec := t.Cols.ToDimSpec()
+		prodAtoms := append(append([]string(nil), rSpec.Atoms...), cSpec.Atoms...)
+		return TypeExpr{
+			Kind:     TypeArray,
+			Elem:     &el,
+			Dim:      DimSpec{Atoms: prodAtoms},
+			IsLayBuf: true,
+			IsBuf2D:  true,
+			RowsDim:  rSpec,
+			ColsDim:  cSpec,
+		}
+	case LayStruct:
+		if t.IsAutoLam && len(t.TypeArgs) == 1 {
+			return TypeExpr{
+				Kind:        TypeNamed,
+				Name:        t.StructName,
+				ValTypeArgs: []TypeExpr{c.layTypeToASTTypeExpr(t.TypeArgs[0])},
+			}
+		}
+		if ci, ok := c.classesByName[t.StructName]; ok && !ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0 {
+			ts := map[string]LayType{}
+			for i, tp := range ci.typeParams {
+				ts[tp.Name] = t.TypeArgs[i]
+			}
+			monoName := c.ensureMonoLayStruct(ci, ts)
+			return TypeExpr{Kind: TypeNamed, Name: monoName}
+		}
+		return TypeExpr{Kind: TypeNamed, Name: t.StructName}
+	case LayContainer:
+		dargs := make([]DimSpec, len(t.DimArgs))
+		for i, d := range t.DimArgs {
+			dargs[i] = d.ToDimSpec()
+		}
+		return TypeExpr{
+			Kind:     TypeNamed,
+			Name:     t.StructName,
+			TypeArgs: dargs,
+		}
+	}
+	return TypeExpr{Kind: TypeBuiltin, Name: "f32"}
+}
+
+func (c *scalaLayChecker) mapLayReceiverToCorpusReceiver(recvTy LayType) string {
+	recvTy = recvTy.Deref()
+	switch recvTy.Kind {
+	case LayF32, LayF64, LayFloatLit:
+		return "Float"
+	case LayI32:
+		return "Int"
+	case LayBool:
+		return "Bool"
+	case LayArr:
+		return "Array"
+	case LayView, LayBuf, LayBuf2D:
+		return "Buffer"
+	case LayStruct:
+		if ci, ok := c.classesByName[recvTy.StructName]; ok && !ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0 {
+			ts := map[string]LayType{}
+			for i, tp := range ci.typeParams {
+				ts[tp.Name] = recvTy.TypeArgs[i]
+			}
+			return c.ensureMonoLayStruct(ci, ts)
+		}
+		return recvTy.StructName
+	case LayContainer:
+		return recvTy.StructName
+	}
+	return "Value"
+}
+
+func (c *scalaLayChecker) monomorphizeLayDef(
+	sig *scalaLayDefSig,
+	typeSubst map[string]LayType,
+	checkedDefs map[*scalaLayDefSig]*layBodyChecker,
+) (MethodDecl, error) {
+	return c.monomorphizeLayDefBody(sig, &sig.decl.Body, typeSubst, checkedDefs[sig], checkedDefs)
+}
+
+func (c *scalaLayChecker) monomorphizeLayDefBody(
+	sig *scalaLayDefSig,
+	checkedBody *Body,
+	typeSubst map[string]LayType,
+	origBC *layBodyChecker,
+	checkedDefs map[*scalaLayDefSig]*layBodyChecker,
+) (MethodDecl, error) {
+	var mangleParts []string
+	if sig.isInstance {
+		subRecv := substituteLayType(sig.recvType, typeSubst, nil)
+		// Disambiguate `.lay` extensions on `View` vs `Buf` vs `Buf2D` vs `F32` vs `F64` that map to shared corpus receivers (`Buffer`, `Float`)!
+		switch subRecv.Deref().Kind {
+		case LayF32, LayF64, LayView, LayBuf, LayBuf2D:
+			mangleParts = append(mangleParts, layTypeMangleToken(subRecv))
+		}
+	}
+	for _, tp := range sig.typeParams {
+		if tp.Bound != ScalaBoundDim {
+			mangleParts = append(mangleParts, layTypeMangleToken(typeSubst[tp.Name]))
+		}
+	}
+
+	selName := sig.decl.Name
+	isBin := IsScalaOverloadableOperator(selName) && selName != "unary_-"
+	if len(mangleParts) > 0 && !isBin {
+		baseSel := selName
+		if baseSel == "unary_-" {
+			baseSel = "unaryNeg"
+		}
+		selName = baseSel + "_lay_" + strings.Join(mangleParts, "_")
+	}
+
+	corpusRecv := ""
+	if sig.isInstance {
+		corpusRecv = c.mapLayReceiverToCorpusReceiver(substituteLayType(sig.recvType, typeSubst, nil))
+	}
+
+	monoKey := sig.pkg.modName + "." + selName
+	if sig.isInstance {
+		monoKey = corpusRecv + ">>" + selName
+	}
+	if existing, ok := c.monoLayMethods[monoKey]; ok {
+		return existing, nil
+	}
+	if c.monoVisiting[monoKey] {
+		return MethodDecl{}, fmt.Errorf("%s:%d:%d: recursive .lay call cycle involving %q",
+			sig.decl.File, sig.decl.Line, sig.decl.Col, sig.decl.Name)
+	}
+	c.monoVisiting[monoKey] = true
+
+	if err := origBC.verifyFloatMetasResolvedAndInRange(typeSubst); err != nil {
+		c.monoVisiting[monoKey] = false
+		return MethodDecl{}, err
+	}
+
+	// Build concrete `MethodDecl`, prepending `_dim_<dp>` parameters for any `ScalaBoundDim` parameters!
+	var allParams []string
+	for _, tp := range sig.typeParams {
+		if tp.Bound == ScalaBoundDim {
+			allParams = append(allParams, "_dim_"+tp.Name)
+		}
+	}
+	for _, par := range sig.params {
+		allParams = append(allParams, par.Name)
+		c.registerConcreteStructsInType(substituteLayType(par.Type, typeSubst, nil))
+	}
+	c.registerConcreteStructsInType(substituteLayType(sig.retType, typeSubst, nil))
+
+	// Clone `checkedBody` while remapping pointer-keyed maps (`litMetaByExpr`, `genericCalls`, `sumElemTypes`)!
+	clonedBody, clonedBC := origBC.cloneBodyAndRecords(checkedBody, checkedDefs)
+	if err := clonedBC.rewriteConcreteBody(clonedBody, typeSubst); err != nil {
+		c.monoVisiting[monoKey] = false
+		return MethodDecl{}, err
+	}
+
+	c.monoVisiting[monoKey] = false
+	impFrom := sig.pkg.pkgName
+	if sig.pkg.isRoot {
+		impFrom = ""
+	}
+	md := MethodDecl{
+		IsInstance:   sig.isInstance,
+		IsLay:        true,
+		Module:       sig.pkg.modName,
+		Receiver:     corpusRecv,
+		Selector:     selName,
+		IsBinary:     isBin,
+		Params:       allParams,
+		Body:         *clonedBody,
+		ImportedFrom: impFrom,
+		StartByte:    sig.decl.StartByte,
+		EndByte:      sig.decl.EndByte,
+	}
+	c.monoLayMethods[monoKey] = md
+	return md, nil
+}
+
+func (bc *layBodyChecker) cloneBodyAndRecords(orig *Body, checkedDefs map[*scalaLayDefSig]*layBodyChecker) (*Body, *layBodyChecker) {
+	nextBC := &layBodyChecker{
+		chk:           bc.chk,
+		pkg:           bc.pkg,
+		scope:         bc.scope,
+		tEnv:          bc.tEnv,
+		defaultFile:   bc.defaultFile,
+		metas:         bc.metas,
+		litMetaByExpr: map[*Expr]*layFloatMeta{},
+		genericCalls:  map[*Expr]*layGenericCallRecord{},
+		sumElemTypes:  map[*Expr]LayType{},
+		lamCallStack:  map[string]bool{},
+	}
+	_ = checkedDefs
+
+	var cloneE func(src *Expr, dst *Expr)
+	var cloneB func(src *Body, dst *Body)
+	cloneB = func(src *Body, dst *Body) {
+		dst.Temps = append([]string(nil), src.Temps...)
+		dst.Assigns = make([]AssignStmt, len(src.Assigns))
+		for i := range src.Assigns {
+			dst.Assigns[i].Var = src.Assigns[i].Var
+			dst.Assigns[i].TuplePat = append([]string(nil), src.Assigns[i].TuplePat...)
+			cloneE(&src.Assigns[i].Value, &dst.Assigns[i].Value)
+		}
+		cloneE(&src.Result, &dst.Result)
+	}
+	cloneE = func(src *Expr, dst *Expr) {
+		*dst = *src
+		if m, ok := bc.litMetaByExpr[src]; ok {
+			nextBC.litMetaByExpr[dst] = m
+		}
+		if rec, ok := bc.genericCalls[src]; ok {
+			nextBC.genericCalls[dst] = rec
+		}
+		if st, ok := bc.sumElemTypes[src]; ok {
+			nextBC.sumElemTypes[dst] = st
+		}
+		if len(src.Tuple) > 0 {
+			dst.Tuple = make([]Expr, len(src.Tuple))
+			for i := range src.Tuple {
+				cloneE(&src.Tuple[i], &dst.Tuple[i])
+			}
+		}
+		if len(src.BlockPars) > 0 {
+			dst.BlockPars = append([]string(nil), src.BlockPars...)
+		}
+		if src.BlockBody != nil {
+			nb := &Body{}
+			cloneB(src.BlockBody, nb)
+			dst.BlockBody = nb
+		}
+		if src.Receiver != nil {
+			nr := &Expr{}
+			cloneE(src.Receiver, nr)
+			dst.Receiver = nr
+		}
+		if len(src.Keywords) > 0 {
+			dst.Keywords = append([]string(nil), src.Keywords...)
+		}
+		if len(src.ArgNames) > 0 {
+			dst.ArgNames = append([]string(nil), src.ArgNames...)
+		}
+		if len(src.Args) > 0 {
+			dst.Args = make([]Expr, len(src.Args))
+			for i := range src.Args {
+				cloneE(&src.Args[i], &dst.Args[i])
+			}
+		}
+	}
+
+	out := &Body{}
+	cloneB(orig, out)
+	return out, nextBC
+}
+
+func makeConcreteZeroExpr(chk *scalaLayChecker, t LayType) Expr {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32:
+		z := Expr{Kind: ExprFloat, FloatVal: 0.0}
+		return MakePrimSend(DialectScala, OpToF32, &z)
+	case LayF64:
+		z := Expr{Kind: ExprFloat, FloatVal: 0.0}
+		return MakePrimSend(DialectScala, OpToF64, &z)
+	case LayI32:
+		return Expr{Kind: ExprInt, IntVal: 0}
+	case LayTuple:
+		els := make([]Expr, len(t.Elems))
+		for i, el := range t.Elems {
+			els[i] = makeConcreteZeroExpr(chk, el)
+		}
+		return Expr{Kind: ExprTuple, Tuple: els}
+	case LayStruct:
+		targetName := t.StructName
+		if ci, ok := chk.classesByName[t.StructName]; ok && !ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0 {
+			ts := map[string]LayType{}
+			for i, tp := range ci.typeParams {
+				ts[tp.Name] = t.TypeArgs[i]
+			}
+			targetName = chk.ensureMonoLayStruct(ci, ts)
+		}
+		args := make([]Expr, len(t.Fields))
+		var sel strings.Builder
+		for i, f := range t.Fields {
+			args[i] = makeConcreteZeroExpr(chk, f.Type)
+			sel.WriteString(f.Name)
+			sel.WriteByte(':')
+		}
+		r := Expr{Kind: ExprIdent, Sym: targetName}
+		return Expr{
+			Kind:        ExprSend,
+			Receiver:    &r,
+			Selector:    sel.String(),
+			Args:        args,
+			SendKind:    SendShapeCtor,
+			TargetShape: targetName,
+		}
+	}
+	z := Expr{Kind: ExprFloat, FloatVal: 0.0}
+	return MakePrimSend(DialectScala, OpToF32, &z)
+}
+
+func makeDimWitnessArgExpr(d LayDimArg) Expr {
+	if d.IntVal > 0 {
+		return Expr{Kind: ExprInt, IntVal: int64(d.IntVal)}
+	}
+	return Expr{Kind: ExprIdent, Sym: "_dim_" + d.Sym}
+}
+
+func (bc *layBodyChecker) rewriteConcreteBody(b *Body, outerTypeSubst map[string]LayType) error {
+	for i := range b.Assigns {
+		b.Assigns[i].LayTypeAnn = nil
+		if err := bc.rewriteConcreteExpr(&b.Assigns[i].Value, outerTypeSubst); err != nil {
+			return err
+		}
+	}
+	return bc.rewriteConcreteExpr(&b.Result, outerTypeSubst)
+}
+
+func (bc *layBodyChecker) rewriteConcreteExpr(e *Expr, outerTypeSubst map[string]LayType) error {
+	switch e.Kind {
+	case ExprIdent:
+		if !e.IsConst && bc.tEnv.dims[e.Sym] {
+			e.Sym = "_dim_" + e.Sym
+		}
+		return nil
+
+	case ExprFloat:
+		isF64 := false
+		switch e.FloatSuffix {
+		case 'f':
+			isF64 = false
+		case 'd':
+			isF64 = true
+		default:
+			if m, ok := bc.litMetaByExpr[e]; ok {
+				root := m.find()
+				if root.resolved != nil {
+					rt := substituteLayType(*root.resolved, outerTypeSubst, nil).Deref()
+					isF64 = rt.Kind == LayF64
+				}
+			}
+		}
+		rawLit := Expr{Kind: ExprFloat, FloatVal: e.FloatVal, File: e.File, Line: e.Line, Col: e.Col}
+		if isF64 {
+			*e = MakePrimSend(DialectScala, OpToF64, &rawLit)
+		} else {
+			*e = MakePrimSend(DialectScala, OpToF32, &rawLit)
+		}
+		return nil
+
+	case ExprTuple:
+		for i := range e.Tuple {
+			if err := bc.rewriteConcreteExpr(&e.Tuple[i], outerTypeSubst); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case ExprBlock:
+		e.BlockParamAnns = nil
+		if e.BlockBody != nil {
+			return bc.rewriteConcreteBody(e.BlockBody, outerTypeSubst)
+		}
+		return nil
+
+	case ExprSend:
+		e.CallTypeArgs = nil
+		// Desugar `.sum` (`OpSum`) -> `.fold(zero) { (_a, _b) => _a + _b }`!
+		if st, isSum := bc.sumElemTypes[e]; isSum {
+			if err := bc.rewriteConcreteExpr(e.Receiver, outerTypeSubst); err != nil {
+				return err
+			}
+			concElem := substituteLayType(st, outerTypeSubst, nil).Deref()
+			bc.chk.registerConcreteStructsInType(concElem)
+			zeroExpr := makeConcreteZeroExpr(bc.chk, concElem)
+			aIdent := Expr{Kind: ExprIdent, Sym: "_sum_a"}
+			bIdent := Expr{Kind: ExprIdent, Sym: "_sum_b"}
+			var addExpr Expr
+			if concElem.Kind == LayStruct {
+				if sig, hasLay := bc.chk.layInstMethods[concElem.StructName+">>]"]; hasLay {
+					_ = sig
+				}
+				if sig, hasLay := bc.chk.layInstMethods[concElem.StructName+">>+"]; hasLay {
+					ts := map[string]LayType{}
+					for i, tp := range sig.typeParams {
+						if i < len(concElem.TypeArgs) {
+							ts[tp.Name] = concElem.TypeArgs[i]
+						}
+					}
+					bc.enqueueMonoJob(sig, ts)
+				}
+				addExpr = Expr{
+					Kind:     ExprSend,
+					Receiver: &aIdent,
+					Selector: "+",
+					IsBinary: true,
+					Args:     []Expr{bIdent},
+				}
+			} else {
+				addExpr = MakePrimSend(DialectScala, OpAdd, &aIdent, bIdent)
+			}
+			combBody := Body{Result: addExpr}
+			combLam := Expr{
+				Kind:      ExprBlock,
+				BlockPars: []string{"_sum_a", "_sum_b"},
+				BlockBody: &combBody,
+			}
+			recv := e.Receiver.Clone()
+			*e = MakePrimSend(DialectScala, OpFold, &recv, zeroExpr, combLam)
+			return nil
+		}
+
+		// Rewrite generic `.lay` function/method/struct-ctor call if recorded on `e`!
+		if rec, hasRec := bc.genericCalls[e]; hasRec {
+			if e.Receiver != nil && (rec.isInst || rec.ctorClass == nil && e.SendKind == SendValue) {
+				if err := bc.rewriteConcreteExpr(e.Receiver, outerTypeSubst); err != nil {
+					return err
+				}
+			}
+			for i := range e.Args {
+				if err := bc.rewriteConcreteExpr(&e.Args[i], outerTypeSubst); err != nil {
+					return err
+				}
+			}
+			concTypeSubst := make(map[string]LayType, len(rec.typeSubst))
+			for k, v := range rec.typeSubst {
+				concTypeSubst[k] = substituteLayType(v, outerTypeSubst, nil).Deref()
+			}
+
+			if rec.ctorClass != nil {
+				monoStruct := bc.chk.ensureMonoLayStruct(rec.ctorClass, concTypeSubst)
+				r := Expr{Kind: ExprIdent, Sym: monoStruct}
+				e.Receiver = &r
+				e.TargetShape = monoStruct
+				return nil
+			}
+
+			sig := rec.sig
+			// Prepend concrete `_dim_<dp>` witness arguments for any `ScalaBoundDim` parameters on `sig`!
+			var dimPrefix []Expr
+			for _, tp := range sig.typeParams {
+				if tp.Bound == ScalaBoundDim {
+					d := rec.dimSubst[tp.Name]
+					dimPrefix = append(dimPrefix, makeDimWitnessArgExpr(d))
+				}
+			}
+			if len(dimPrefix) > 0 {
+				e.Args = append(dimPrefix, e.Args...)
+			}
+
+			monoSel := bc.computeMonoSelector(sig, concTypeSubst)
+			e.Selector = monoSel
+			bc.enqueueMonoJob(sig, concTypeSubst)
+			return nil
+		}
+
+		if e.Receiver != nil && e.SendKind == SendValue {
+			if err := bc.rewriteConcreteExpr(e.Receiver, outerTypeSubst); err != nil {
+				return err
+			}
+		}
+		for i := range e.Args {
+			if err := bc.rewriteConcreteExpr(&e.Args[i], outerTypeSubst); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (bc *layBodyChecker) computeMonoSelector(sig *scalaLayDefSig, concTypeSubst map[string]LayType) string {
+	var mangleParts []string
+	if sig.isInstance {
+		subRecv := substituteLayType(sig.recvType, concTypeSubst, nil)
+		switch subRecv.Deref().Kind {
+		case LayF32, LayF64, LayView, LayBuf, LayBuf2D:
+			mangleParts = append(mangleParts, layTypeMangleToken(subRecv))
+		}
+	}
+	for _, tp := range sig.typeParams {
+		if tp.Bound != ScalaBoundDim {
+			mangleParts = append(mangleParts, layTypeMangleToken(concTypeSubst[tp.Name]))
+		}
+	}
+	selName := sig.decl.Name
+	isBin := IsScalaOverloadableOperator(selName) && selName != "unary_-"
+	if len(mangleParts) > 0 && !isBin {
+		baseSel := selName
+		if baseSel == "unary_-" {
+			baseSel = "unaryNeg"
+		}
+		selName = baseSel + "_lay_" + strings.Join(mangleParts, "_")
+	}
+	return selName
+}
+
+func (bc *layBodyChecker) enqueueMonoJob(sig *scalaLayDefSig, concTypeSubst map[string]LayType) {
+	// Capture `bc` / `sig` / `concTypeSubst` for deferred monomorphization if not yet emitted:
+	subCopy := make(map[string]LayType, len(concTypeSubst))
+	for k, v := range concTypeSubst {
+		subCopy[k] = v
+	}
+	bc.chk.monoQueue = append(bc.chk.monoQueue, func() error {
+		sc := bc.chk.fileScopes[sig.decl.File]
+		var dimOnlyTP []ScalaTypeParam
+		for _, tp := range sig.typeParams {
+			if tp.Bound == ScalaBoundDim {
+				dimOnlyTP = append(dimOnlyTP, tp)
+			} else if _, bound := subCopy[tp.Name]; !bound {
+				dimOnlyTP = append(dimOnlyTP, tp)
+			}
+		}
+		freshBC := bc.chk.newBodyChecker(sig.pkg, sc, dimOnlyTP, sig.decl.File)
+		env := &layVarEnv{vars: map[string]layTypedVal{}}
+		for _, tp := range sig.typeParams {
+			if tp.Bound == ScalaBoundDim {
+				d := LayDimArg{Sym: tp.Name}
+				env.vars[tp.Name] = layTypedVal{ty: LayType{Kind: LayI32}, dimWitness: &d}
+			}
+		}
+		if sig.isInstance {
+			env.hasSelf = true
+			env.self = layTypedVal{ty: substituteLayType(sig.recvType, subCopy, nil)}
+		}
+		for _, par := range sig.params {
+			env.vars[par.Name] = layTypedVal{ty: substituteLayType(par.Type, subCopy, nil)}
+		}
+		subRet := substituteLayType(sig.retType, subCopy, nil)
+		bodyCopy := sig.rawBody.Clone()
+		got, err := freshBC.checkBody(&bodyCopy, env, &subRet, false)
+		if err != nil {
+			return err
+		}
+		if _, err := unifyLayTypes(got.ty, subRet); err != nil {
+			return err
+		}
+		if err := freshBC.verifyFloatMetasResolvedAndInRange(subCopy); err != nil {
+			return err
+		}
+		_, err = bc.chk.monomorphizeLayDefBody(sig, &bodyCopy, subCopy, freshBC, nil)
+		return err
+	})
+}
+
+func (c *scalaLayChecker) assembleCorpus() (*Corpus, error) {
+	var allShapes []ShapeDecl
+	var allConsts []ConstDecl
+	var allMethods []MethodDecl
+	var allKernels []KernelDecl
+
+	for _, lp := range c.allPkgs {
+		impFrom := lp.pkgName
+		if lp.isRoot {
+			impFrom = ""
+		}
+
+		// 1. `.lam` shapes (skipping companion-refined shapes, which emit their concrete `.lay` `ShapeDecl` below!):
+		for _, lf := range lp.lamFiles {
+			for _, s := range lf.Shapes {
+				if lp.refinedLam[s.Name] {
+					continue
+				}
+				sc := s.Clone()
+				sc.ImportedFrom = impFrom
+				allShapes = append(allShapes, sc)
+			}
+			for _, cd := range lf.Consts {
+				cc := cd.Clone()
+				cc.ImportedFrom = impFrom
+				allConsts = append(allConsts, cc)
+			}
+			for _, md := range lf.Methods {
+				mc := md.Clone()
+				mc.ImportedFrom = impFrom
+				allMethods = append(allMethods, mc)
+			}
+		}
+
+		// 2. Concrete (non-type-parameterized) `.lay` value structs, companion refinements, & buffer containers:
+		for _, yf := range lp.layFiles {
+			for _, cls := range yf.Classes {
+				ci := c.pkgClasses[lp][cls.Name]
+				hasValTP := false
+				var dimParams []string
+				for _, tp := range ci.typeParams {
+					if tp.Bound == ScalaBoundDim {
+						dimParams = append(dimParams, tp.Name)
+					} else {
+						hasValTP = true
+					}
+				}
+				if hasValTP {
+					continue // emitted per concrete instantiation from `c.monoLayStructs`!
+				}
+				slots := make([]SlotDecl, len(ci.fields))
+				for i, f := range ci.fields {
+					slots[i] = SlotDecl{
+						Name: f.Name,
+						Type: c.layTypeToASTTypeExpr(f.Type),
+					}
+				}
+				allShapes = append(allShapes, ShapeDecl{
+					Name:         ci.name,
+					Module:       lp.modName,
+					IsLay:        ci.isContainer,
+					Untyped:      false,
+					DimParams:    dimParams,
+					Slots:        slots,
+					ImportedFrom: impFrom,
+					StartByte:    cls.StartByte,
+					EndByte:      cls.EndByte,
+				})
+			}
+
+			// 3. `.lay` top-level `val` constants:
+			for _, cd := range yf.Consts {
+				ci := c.pkgConsts[lp][cd.Name]
+				symName := cd.Name
+				if !lp.isRoot {
+					symName = lp.modName + "_" + cd.Name
+				}
+				allConsts = append(allConsts, ConstDecl{
+					Name:         symName,
+					Module:       lp.modName,
+					IsLay:        true,
+					Value:        ci.layDecl.Value.Clone(),
+					ImportedFrom: impFrom,
+					StartByte:    cd.StartByte,
+					EndByte:      cd.EndByte,
+				})
+			}
+
+			// 4. Root `kernel def` entrypoints:
+			if lp.isRoot {
+				for _, dd := range yf.Defs {
+					if !dd.IsKernel {
+						continue
+					}
+					sig := c.pkgLayDefs[lp][dd.Name]
+					var dimParams []string
+					for _, tp := range sig.typeParams {
+						dimParams = append(dimParams, tp.Name)
+					}
+					kParams := make([]KernelParam, len(sig.params))
+					for i, p := range sig.params {
+						kParams[i] = KernelParam{
+							Name: p.Name,
+							Type: c.layTypeToASTTypeExpr(p.Type),
+						}
+					}
+					allKernels = append(allKernels, KernelDecl{
+						Module:     lp.modName,
+						IsLay:      true,
+						Selector:   dd.Name,
+						DimParams:  dimParams,
+						Params:     kParams,
+						ReturnType: c.layTypeToASTTypeExpr(sig.retType),
+						Body:       sig.decl.Body.Clone(),
+						StartByte:  dd.StartByte,
+						EndByte:    dd.EndByte,
+					})
+				}
+			}
+		}
+	}
+
+	// 5. Monomorphized parameterized `.lay` value structs & `.lay` methods in deterministic sorted order:
+	var monoStructKeys []string
+	for k := range c.monoLayStructs {
+		monoStructKeys = append(monoStructKeys, k)
+	}
+	sort.Strings(monoStructKeys)
+	for _, k := range monoStructKeys {
+		allShapes = append(allShapes, c.monoLayStructs[k])
+	}
+
+	var monoMethodKeys []string
+	for k := range c.monoLayMethods {
+		monoMethodKeys = append(monoMethodKeys, k)
+	}
+	sort.Strings(monoMethodKeys)
+	for _, k := range monoMethodKeys {
+		allMethods = append(allMethods, c.monoLayMethods[k])
+	}
+
+	aliasMap := map[string]string{c.rootPkg.modName: c.rootPkg.modName}
+	for _, lp := range c.allPkgs {
+		aliasMap[lp.modName] = lp.modName
+	}
+	var corpusImports []ImportDecl
+	for _, yf := range c.rootPkg.layFiles {
+		for _, imp := range yf.Imports {
+			dep := c.resolvedImpTarget[yf.Label+"\x00"+imp.PackagePath]
+			corpusImports = append(corpusImports, ImportDecl{Path: imp.PackagePath, Alias: imp.Alias})
+			if imp.Kind == scalaImportAlias && imp.Alias != "" && dep != nil {
+				aliasMap[imp.Alias] = dep.modName
+			}
+		}
+	}
+
+	return &Corpus{
+		Dialect:  DialectScala,
+		Package:  c.rootPkg.pkgName,
+		Module:   c.rootPkg.modName,
+		IsLay:    true,
+		Imports:  corpusImports,
+		Shapes:   allShapes,
+		Consts:   allConsts,
+		Methods:  allMethods,
+		Kernels:  allKernels,
+		AliasMap: aliasMap,
+	}, nil
+}

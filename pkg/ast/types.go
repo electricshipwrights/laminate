@@ -286,6 +286,15 @@ func KernelSymbolName(selector string) string {
 	return fmt.Sprintf("lam_%s_%d", strings.Join(mangled, "_"), arity)
 }
 
+// ScalaKernelSymbolName computes the injective v2 C99 & Metal function symbol `lam_<mangled_pkg>__<fn>` (§8.1).
+func ScalaKernelSymbolName(pkgName, fnName string) string {
+	mPkg := ManglePackageName(pkgName)
+	if mPkg == "" {
+		mPkg = "main"
+	}
+	return fmt.Sprintf("lam_%s__%s", mPkg, fnName)
+}
+
 // DimSpec represents an array dimension specification (`/* empty */` for `T[]`, or `DimAtom ('*' DimAtom)*`).
 type DimSpec struct {
 	IsEmpty bool     // true for unindexed `T[]`
@@ -318,26 +327,41 @@ const (
 
 // TypeExpr represents a Value Smalltalk type annotation (§1.3).
 type TypeExpr struct {
-	Kind     TypeKind
-	Name     string     // TypeBuiltin or TypeNamed
-	TypeArgs []DimSpec  // TypeNamed optional dimension arguments `[C, F]`
-	Prec     string     // TypeNamed optional precision override ("", "f32", "f64")
-	Tuple    []TypeExpr // TypeTuple (>= 2 elements)
-	Elem     *TypeExpr  // TypeArray element type
-	Dim      DimSpec    // TypeArray dimension
+	Kind        TypeKind
+	Name        string     // TypeBuiltin or TypeNamed
+	TypeArgs    []DimSpec  // TypeNamed optional dimension arguments `[C, F]`
+	ValTypeArgs []TypeExpr // TypeNamed optional value type arguments (e.g. `Panel[Vec3[F64]]` in Scala `.lay`)
+	Prec        string     // TypeNamed optional precision override ("", "f32", "f64")
+	Tuple       []TypeExpr // TypeTuple (>= 2 elements)
+	Elem        *TypeExpr  // TypeArray element type
+	Dim         DimSpec    // TypeArray dimension (for Buf2D, product `M*N`)
+	IsLayBuf    bool       // true when TypeArray represents a runtime `.lay` `Buf` / `Buf2D` rather than register `Arr`
+	IsBuf2D     bool       // true when TypeArray represents `Buf2D[Elem, RowsDim, ColsDim]`
+	RowsDim     DimSpec    // `Buf2D` row dimension `M`
+	ColsDim     DimSpec    // `Buf2D` column dimension `N`
 }
 
 func (t TypeExpr) Clone() TypeExpr {
 	out := TypeExpr{
-		Kind: t.Kind,
-		Name: t.Name,
-		Prec: t.Prec,
-		Dim:  t.Dim.Clone(),
+		Kind:     t.Kind,
+		Name:     t.Name,
+		Prec:     t.Prec,
+		Dim:      t.Dim.Clone(),
+		IsLayBuf: t.IsLayBuf,
+		IsBuf2D:  t.IsBuf2D,
+		RowsDim:  t.RowsDim.Clone(),
+		ColsDim:  t.ColsDim.Clone(),
 	}
 	if len(t.TypeArgs) > 0 {
 		out.TypeArgs = make([]DimSpec, len(t.TypeArgs))
 		for i := range t.TypeArgs {
 			out.TypeArgs[i] = t.TypeArgs[i].Clone()
+		}
+	}
+	if len(t.ValTypeArgs) > 0 {
+		out.ValTypeArgs = make([]TypeExpr, len(t.ValTypeArgs))
+		for i := range t.ValTypeArgs {
+			out.ValTypeArgs[i] = t.ValTypeArgs[i].Clone()
 		}
 	}
 	if len(t.Tuple) > 0 {
@@ -360,7 +384,13 @@ func FormatTypeExpr(t TypeExpr) string {
 		return t.Name
 	case TypeNamed:
 		s := t.Name
-		if len(t.TypeArgs) > 0 {
+		if len(t.ValTypeArgs) > 0 {
+			parts := make([]string, len(t.ValTypeArgs))
+			for i, a := range t.ValTypeArgs {
+				parts[i] = FormatTypeExpr(a)
+			}
+			s += "[" + strings.Join(parts, ", ") + "]"
+		} else if len(t.TypeArgs) > 0 {
 			parts := make([]string, len(t.TypeArgs))
 			for i, a := range t.TypeArgs {
 				parts[i] = FormatDimSpec(a)
@@ -548,6 +578,7 @@ type KernelDecl struct {
 	Module     string
 	IsLay      bool
 	Selector   string
+	DimParams  []string
 	Keywords   []string
 	Params     []KernelParam
 	ReturnType TypeExpr
@@ -565,6 +596,7 @@ func (k KernelDecl) Clone() KernelDecl {
 		Module:     k.Module,
 		IsLay:      k.IsLay,
 		Selector:   k.Selector,
+		DimParams:  append([]string(nil), k.DimParams...),
 		Keywords:   append([]string(nil), k.Keywords...),
 		Params:     params,
 		ReturnType: k.ReturnType.Clone(),
@@ -576,18 +608,25 @@ func (k KernelDecl) Clone() KernelDecl {
 
 // AssignStmt represents `(LowerIdent | TuplePat) := Expr`.
 type AssignStmt struct {
-	Var              string   // single variable binding
-	TuplePat         []string // tuple destructuring `{ a. b. ... } :=` or `val (a, b, ...) =` (len >= 2)
-	StrictTupleArity bool     // true for user-written Scala tuple patterns requiring exact TupleArity match
+	Var              string        // single variable binding
+	TuplePat         []string      // tuple destructuring `{ a. b. ... } :=` or `val (a, b, ...) =` (len >= 2)
+	StrictTupleArity bool          // true for user-written Scala tuple patterns requiring exact TupleArity match
 	Value            Expr
+	LayTypeAnn       *ScalaTypeAst // optional `: TypeExpr` annotation on Scala `.lay` local `val` binding
 }
 
 func (a AssignStmt) Clone() AssignStmt {
+	var ann *ScalaTypeAst
+	if a.LayTypeAnn != nil {
+		cp := a.LayTypeAnn.Clone()
+		ann = &cp
+	}
 	return AssignStmt{
 		Var:              a.Var,
 		TuplePat:         append([]string(nil), a.TuplePat...),
 		StrictTupleArity: a.StrictTupleArity,
 		Value:            a.Value.Clone(),
+		LayTypeAnn:       ann,
 	}
 }
 
@@ -638,15 +677,22 @@ const (
 
 // Expr represents an expression in Value Smalltalk.
 type Expr struct {
-	Kind      ExprKind
-	IntVal    int64
-	FloatVal  float64
-	BoolVal   bool
-	Sym       string // ExprSymbol or ExprIdent name
-	IsConst   bool   // true when ExprIdent resolves to a top-level ConstDecl
-	Tuple     []Expr // ExprTuple (len >= 2)
-	BlockPars []string
-	BlockBody *Body
+	Kind        ExprKind
+	IntVal      int64
+	FloatVal    float64
+	FloatSuffix byte // 0, 'f' (F32), or 'd' (F64) on Scala `.lay` float literals
+	BoolVal     bool
+	Sym         string // ExprSymbol or ExprIdent name
+	IsConst     bool   // true when ExprIdent resolves to a top-level ConstDecl
+	Tuple       []Expr // ExprTuple (len >= 2)
+	BlockPars      []string
+	BlockParamAnns []*ScalaTypeAst // optional `: TypeExpr` annotations on Scala `.lay` lambda parameters
+	BlockBody      *Body
+
+	// Optional source span for typechecker & dual-span `.lam`+`.lay` diagnostics:
+	File string
+	Line int
+	Col  int
 
 	// ExprSend fields:
 	Op            PrimOp // typed built-in primitive opcode (OpNone for user sends / slot reads / constructors)
@@ -656,8 +702,9 @@ type Expr struct {
 	IsBinary      bool
 	Keywords      []string
 	Args          []Expr
-	ArgNames      []string // optional per-arg `paramName` (`""` for positional) when named args await method dispatch
-	NamedArgCount int      // count of `name = expr` slots at this call site for `L_static` (§8.2)
+	ArgNames      []string       // optional per-arg `paramName` (`""` for positional) when named args await method dispatch
+	NamedArgCount int            // count of `name = expr` slots at this call site for `L_static` (§8.2)
+	CallTypeArgs  []ScalaTypeArg // optional explicit `[TypeArg, ...]` at Scala `.lay` call site
 	SendKind      StaticSendKind
 	TargetShape   string // non-empty for SendShapeCtor / SendShapeFromTuple
 	TargetModule  string // canonical `<ModuleName>` for SendModuleMethod
@@ -674,6 +721,15 @@ func (e Expr) Clone() Expr {
 	if len(e.BlockPars) > 0 {
 		out.BlockPars = append([]string(nil), e.BlockPars...)
 	}
+	if len(e.BlockParamAnns) > 0 {
+		out.BlockParamAnns = make([]*ScalaTypeAst, len(e.BlockParamAnns))
+		for i, a := range e.BlockParamAnns {
+			if a != nil {
+				cp := a.Clone()
+				out.BlockParamAnns[i] = &cp
+			}
+		}
+	}
 	if e.BlockBody != nil {
 		b := e.BlockBody.Clone()
 		out.BlockBody = &b
@@ -687,6 +743,12 @@ func (e Expr) Clone() Expr {
 	}
 	if len(e.ArgNames) > 0 {
 		out.ArgNames = append([]string(nil), e.ArgNames...)
+	}
+	if len(e.CallTypeArgs) > 0 {
+		out.CallTypeArgs = make([]ScalaTypeArg, len(e.CallTypeArgs))
+		for i := range e.CallTypeArgs {
+			out.CallTypeArgs[i] = e.CallTypeArgs[i].Clone()
+		}
 	}
 	if len(e.Args) > 0 {
 		out.Args = make([]Expr, len(e.Args))

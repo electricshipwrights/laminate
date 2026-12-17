@@ -1241,6 +1241,9 @@ func treeShakeImported(c *Corpus, extraRoots []string, keepAllShapes bool) {
 		switch t.Kind {
 		case TypeNamed:
 			enqShape(t.Name)
+			for _, va := range t.ValTypeArgs {
+				collectTypeShapes(va)
+			}
 		case TypeTuple:
 			for _, el := range t.Tuple {
 				collectTypeShapes(el)
@@ -1501,6 +1504,19 @@ func normalizeTypeExprWithShapes(t TypeExpr, shapeMap map[string]ShapeDecl, inAr
 		if len(sh.DimParams) > 0 && inArrayElem {
 			return TypeExpr{}, fmt.Errorf("parameterized container shape %s cannot be nested as an array element", sh.Name)
 		}
+		if len(t.ValTypeArgs) > 0 {
+			vargs := make([]TypeExpr, len(t.ValTypeArgs))
+			for i := range t.ValTypeArgs {
+				nv, err := normalizeTypeExprWithShapes(t.ValTypeArgs[i], shapeMap, true)
+				if err != nil {
+					return TypeExpr{}, err
+				}
+				vargs[i] = nv
+			}
+			out := t.Clone()
+			out.ValTypeArgs = vargs
+			return out, nil
+		}
 		return t, nil
 	case TypeTuple:
 		elems := make([]TypeExpr, len(t.Tuple))
@@ -1534,13 +1550,18 @@ func normalizeTypeExprWithShapes(t TypeExpr, shapeMap map[string]ShapeDecl, inAr
 		if err != nil {
 			return TypeExpr{}, err
 		}
-		return TypeExpr{Kind: TypeArray, Elem: &el, Dim: t.Dim}, nil
+		out := t.Clone()
+		out.Elem = &el
+		return out, nil
 	}
 	return t, nil
 }
 
 func validateKernelDecl(kd *KernelDecl, shapeMap map[string]ShapeDecl) error {
 	linearBound := map[string]bool{}
+	for _, dp := range kd.DimParams {
+		linearBound[dp] = true
+	}
 	var collectLinear func(t TypeExpr)
 	collectLinear = func(t TypeExpr) {
 		switch t.Kind {
@@ -1815,6 +1836,11 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					seenDep[t.Name] = true
 					deps = append(deps, t.Name)
 				}
+				for _, va := range t.ValTypeArgs {
+					if err := checkSlotType(va); err != nil {
+						return err
+					}
+				}
 			case TypeArray:
 				if t.Dim.IsEmpty {
 					return fmt.Errorf("shape %s cannot declare unindexed '[]' slot (use literal length or shape dimension parameter)", s.Name)
@@ -1999,9 +2025,12 @@ func (c *Corpus) ValidateAndSortDAG() error {
 		if err := resolveBodyQualifiers(&kd.Body, c.AliasMap, shapeMap, constMap, modMethods, kernelSet); err != nil {
 			return fmt.Errorf("in kernel %s: %w", kd.Selector, err)
 		}
-		pNames := make([]string, len(kd.Params))
-		for j, p := range kd.Params {
-			pNames[j] = p.Name
+		pNames := make([]string, 0, len(kd.Params)+len(kd.DimParams))
+		for _, p := range kd.Params {
+			pNames = append(pNames, p.Name)
+		}
+		for _, dp := range kd.DimParams {
+			pNames = append(pNames, "_dim_"+dp)
 		}
 		if err := validateBodyScope(kd.Body, false, pNames, nil); err != nil {
 			return fmt.Errorf("in kernel %s: %w", kd.Selector, err)
@@ -2642,11 +2671,28 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						}
 						return "", nil
 					}
-					if e.Op == OpSolves {
+					switch e.Op {
+					case OpSolves, OpConverge, OpEvolve:
 						return rt, nil
-					}
-					if e.Op == OpZip {
+					case OpZip:
 						return "Array:Tuple", nil
+					case OpView, OpToBuf:
+						return rt, nil
+					case OpUnzipToBuf:
+						return "Tuple", nil
+					case OpRows, OpCols:
+						return "Int", nil
+					case OpAt:
+						if baseRT == "Array" || baseRT == "Buffer" {
+							return arrayElemTag(rt), nil
+						}
+					case OpFold:
+						if len(argTags) == 2 && argTags[0] != "" {
+							return argTags[0], nil
+						}
+						return "", nil
+					case OpLuSolve, OpPcg, OpBicgstab:
+						return "Array:Float", nil
 					}
 					effSel := e.EffectiveSelector(c.Dialect)
 					if effSel == "" && e.Op != OpNone && c.Dialect == DialectSmalltalk {
@@ -3117,6 +3163,9 @@ func collectGradLinkedShapes(c *Corpus) map[string]bool {
 		switch t.Kind {
 		case TypeNamed:
 			linked[t.Name] = true
+			for _, va := range t.ValTypeArgs {
+				markType(va)
+			}
 		case TypeTuple:
 			for _, el := range t.Tuple {
 				markType(el)

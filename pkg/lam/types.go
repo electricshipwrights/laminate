@@ -1381,6 +1381,17 @@ func resolveTypeExprRec(shapeMap map[string]ast.ShapeDecl, ty ast.TypeExpr, dims
 		if !ok {
 			return Shape{}, fmt.Errorf("unknown shape %q", ty.Name)
 		}
+		if sd.Untyped && len(ty.ValTypeArgs) == 1 {
+			elemSh, err := resolveTypeExprRec(shapeMap, ty.ValTypeArgs[0], dims, symSubst, polyFloatKind, anonCounter, allowSymbolic)
+			if err != nil {
+				return Shape{}, err
+			}
+			argShapes := make([]Shape, len(sd.Slots))
+			for i := range argShapes {
+				argShapes[i] = elemSh
+			}
+			return ConstructNominalShape(shapeMap, sd, argShapes)
+		}
 		if len(sd.DimParams) != len(ty.TypeArgs) {
 			return Shape{}, fmt.Errorf("shape %s expects %d dimension arguments, got %d",
 				sd.Name, len(sd.DimParams), len(ty.TypeArgs))
