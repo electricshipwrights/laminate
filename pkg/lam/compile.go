@@ -5757,10 +5757,14 @@ inline int euclid_mod_safe(int a, int b) {
     if (r < 0) { if (b > 0) r += b; else r -= b; }
     return r;
 }
+// 32-bit only: Apple GPUs emulate 64-bit division, and periodic stencils wrap three times per neighbour load.
 inline int euclid_mod_add(int a, int b, int m) {
     if (m <= 0) return 0;
-    long r = ((long)a + (long)b) % (long)m;
-    return (int)(r < 0 ? r + (long)m : r);
+    int x = a % m;
+    int y = b % m;
+    if (x < 0) x += m;
+    if (y < 0) y += m;
+    return x >= m - y ? x - (m - y) : x + y;
 }
 inline int lam_clamp_at(int idx, int len) {
     return len <= 0 ? 0 : (idx < 0 ? 0 : (idx >= len ? len - 1 : idx));
