@@ -413,6 +413,13 @@ func (g *astGen) floatLit(fk Kind, val float64) ast.Expr {
 // (using `OpIota` when `arrShape.ArrayLen > 0`, or `OpScan` on `witness` when symbolic!).
 func buildIndicesExpr(g *astGen, arrShape Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
 	if arrShape.ArrayLen > 0 {
+		if g.dialect == ast.DialectScala {
+			elems := make([]ast.Expr, arrShape.ArrayLen)
+			for i := 0; i < arrShape.ArrayLen; i++ {
+				elems[i] = astInt(i)
+			}
+			return ast.MakeArrLit(elems...), nil
+		}
 		return g.prim(ast.OpIota, astInt(arrShape.ArrayLen)), nil
 	}
 	w, ok := dimWitness[arrShape.DimSym]
@@ -462,6 +469,20 @@ func buildZeroExpr(g *astGen, s Shape, dimWitness map[string]ast.Expr) (ast.Expr
 		}
 		return astShapeCtor(s, fields), nil
 	case KindArray:
+		if g.dialect == ast.DialectScala && s.ArrayLen > 0 {
+			elZero, err := buildZeroExpr(g, *s.Elem, dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			if s.ArrayLen > 1 {
+				elZero = g.bind("zel", elZero)
+			}
+			elems := make([]ast.Expr, s.ArrayLen)
+			for i := 0; i < s.ArrayLen; i++ {
+				elems[i] = elZero
+			}
+			return ast.MakeArrLit(elems...), nil
+		}
 		subG := g.subGen()
 		elZero, err := buildZeroExpr(subG, *s.Elem, dimWitness)
 		if err != nil {
@@ -731,6 +752,7 @@ const (
 	opReduce
 	opScan
 	opSolves
+	opCustomGrad
 )
 
 type anfParam struct {
@@ -739,21 +761,29 @@ type anfParam struct {
 	Active bool
 }
 
+type scalaCustomGradCall struct {
+	spec           ast.ScalaGradSpec
+	tapeShape      Shape
+	outScalaCot    Shape
+	paramScalaCots []Shape
+}
+
 type anfStmt struct {
-	Dst      string
-	DstShape Shape
-	Op       anfOp
-	IntVal   int64
-	FloatVal float64
-	BoolVal  bool
-	Prim     ast.PrimOp
-	SlotIdx  int
-	Start    int
-	DropLast int
-	Args     []string
-	Captures []string
-	SubFn1   *anfFunc
-	SubFn2   *anfFunc
+	Dst        string
+	DstShape   Shape
+	Op         anfOp
+	IntVal     int64
+	FloatVal   float64
+	BoolVal    bool
+	Prim       ast.PrimOp
+	SlotIdx    int
+	Start      int
+	DropLast   int
+	Args       []string
+	Captures   []string
+	SubFn1     *anfFunc
+	SubFn2     *anfFunc
+	CustomGrad *scalaCustomGradCall
 }
 
 type anfFunc struct {
@@ -779,23 +809,31 @@ type anfEnvVal struct {
 }
 
 type anfLowerer struct {
-	corpus     *ast.Corpus
-	shapes     map[string]ast.ShapeDecl
-	consts     map[string]ast.ConstDecl
-	modMethods map[string]ast.MethodDecl
-	nextVar    int
-	depth      int
+	corpus          *ast.Corpus
+	shapes          map[string]ast.ShapeDecl
+	consts          map[string]ast.ConstDecl
+	modMethods      map[string]ast.MethodDecl
+	customGradSpecs map[string]ast.ScalaGradSpec
+	nextVar         int
+	depth           int
 }
 
 func newANFLowerer(c *ast.Corpus) *anfLowerer {
 	if c == nil {
 		c = &ast.Corpus{Module: "Main"}
 	}
+	cg := map[string]ast.ScalaGradSpec{}
+	for _, sp := range c.ScalaGradSpecs {
+		if sp.IsCustom && !sp.IsStage && !sp.IsKernel {
+			cg[sp.Module+"."+sp.MonoPrimalSel] = sp
+		}
+	}
 	return &anfLowerer{
-		corpus:     c,
-		shapes:     c.ShapeMap(),
-		consts:     c.ConstMap(),
-		modMethods: c.ModuleMethodMap(),
+		corpus:          c,
+		shapes:          c.ShapeMap(),
+		consts:          c.ConstMap(),
+		modMethods:      c.ModuleMethodMap(),
+		customGradSpecs: cg,
 	}
 }
 
@@ -955,6 +993,48 @@ func coerceSymbolicShapeFloatLits(actual, symExpected Shape) Shape {
 	return DefaultConcreteShape(actual)
 }
 
+func buildADOpaqueMethods(c *ast.Corpus) map[string]PEOpaqueMethodSig {
+	if c == nil || len(c.ScalaGradSpecs) == 0 {
+		return nil
+	}
+	shapes := c.ShapeMap()
+	var out map[string]PEOpaqueMethodSig
+	for _, sp := range c.ScalaGradSpecs {
+		if !sp.IsCustom || sp.IsStage || sp.IsKernel {
+			continue
+		}
+		anon := 0
+		retSh, err := resolveTypeExprRec(shapes, sp.ReturnType, nil, nil, KindFloat, &anon, true)
+		if err != nil {
+			continue
+		}
+		pShapes := make([]Shape, 0, len(sp.DimParams)+len(sp.Params))
+		for range sp.DimParams {
+			pShapes = append(pShapes, ScalarShape(KindInt))
+		}
+		okParams := true
+		for _, p := range sp.Params {
+			pSh, pErr := resolveTypeExprRec(shapes, p.Type, nil, nil, KindFloat, &anon, true)
+			if pErr != nil {
+				okParams = false
+				break
+			}
+			pShapes = append(pShapes, DefaultConcreteShape(pSh))
+		}
+		if !okParams {
+			continue
+		}
+		if out == nil {
+			out = map[string]PEOpaqueMethodSig{}
+		}
+		out[sp.Module+"."+sp.MonoPrimalSel] = PEOpaqueMethodSig{
+			ParamShapes: pShapes,
+			OutShape:    DefaultConcreteShape(retSh),
+		}
+	}
+	return out
+}
+
 func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, selfActive bool, paramNames []string, paramShapes []Shape, paramActive []bool, expectedOut *Shape) (*anfFunc, error) {
 	peSelf := selfShape
 	if hasSelf {
@@ -964,7 +1044,10 @@ func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, se
 	for i := range paramShapes {
 		peParams[i] = DefaultConcreteShape(paramShapes[i])
 	}
-	peRes, err := PartialEvalBody(l.corpus, body, hasSelf, peSelf, paramNames, peParams, PEOptions{HoistInlineConstArrays: false})
+	peRes, err := PartialEvalBody(l.corpus, body, hasSelf, peSelf, paramNames, peParams, PEOptions{
+		HoistInlineConstArrays: false,
+		OpaqueMethods:          buildADOpaqueMethods(l.corpus),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1420,6 +1503,9 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 
 	case ast.SendModuleMethod:
 		mk := e.TargetModule + "." + e.Selector
+		if ovSpec, hasCustom := l.customGradSpecs[mk]; hasCustom {
+			return l.lowerScalaCustomGradCall(fn, ovSpec, args)
+		}
 		md, ok := l.modMethods[mk]
 		if !ok {
 			return anfEnvVal{}, fmt.Errorf("grad: unknown module method %q", mk)
@@ -1972,7 +2058,7 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, op ast.PrimO
 					opName, recv.shape.String(), other.shape.String())
 			}
 			elA, elB := *recv.shape.Elem, *other.shape.Elem
-			pSh := PairShape(elA, elB)
+			pSh := TupleShape([]Shape{elA, elB})
 			pairFn := &anfFunc{
 				VarShapes: map[string]Shape{},
 				ConstInts: map[string]int{},
@@ -2398,15 +2484,44 @@ func packTapeTupleShape(shapes []Shape) Shape {
 	if len(shapes) == 1 {
 		return shapes[0]
 	}
-	return TupleShape(shapes)
+	cur := shapes[len(shapes)-1]
+	for i := len(shapes) - 2; i >= 0; i-- {
+		cur = PairShape(shapes[i], cur)
+		cur.TupleArity = 2
+	}
+	return cur
 }
 
 func packTapeTupleExpr(exprs []ast.Expr) ast.Expr {
-	return astMakeTuple(exprs)
+	if len(exprs) == 0 {
+		return astZeroCot()
+	}
+	if len(exprs) == 1 {
+		return exprs[0]
+	}
+	cur := exprs[len(exprs)-1]
+	for i := len(exprs) - 2; i >= 0; i-- {
+		cur = astTuple2(exprs[i], cur)
+	}
+	return cur
 }
 
 func unpackTapeTupleExpr(g *astGen, packed ast.Expr, shapes []Shape) []ast.Expr {
-	return g.unpackTuple(packed, len(shapes))
+	if len(shapes) == 0 {
+		return nil
+	}
+	if len(shapes) == 1 {
+		return []ast.Expr{packed}
+	}
+	out := make([]ast.Expr, len(shapes))
+	cur := packed
+	for i := 0; i < len(shapes)-1; i++ {
+		l, r := g.unpackPair(cur)
+		out[i] = l
+		cur = r
+	}
+	out[len(shapes)-1] = cur
+	return out
 }
 
 func formatADFloatLitExpr(fk Kind, val float64) ast.Expr {
@@ -2520,6 +2635,20 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			sg := g.subGen()
 			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
 			expr = g.prim(ast.OpSolves, env[st.Args[0]], env[st.Args[1]], astBlock([]string{ps}, sg.finish(subOut)))
+		case opCustomGrad:
+			callArgs := make([]ast.Expr, len(st.Args))
+			for j, a := range st.Args {
+				callArgs[j] = env[a]
+			}
+			r := astIdent(st.CustomGrad.spec.Module)
+			expr = ast.Expr{
+				Kind:         ast.ExprSend,
+				Receiver:     &r,
+				Selector:     st.CustomGrad.spec.MonoPrimalSel,
+				Args:         callArgs,
+				SendKind:     ast.SendModuleMethod,
+				TargetModule: st.CustomGrad.spec.Module,
+			}
 		}
 		env[st.Dst] = g.bind("v", expr)
 	}
@@ -2529,6 +2658,563 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 func (st anfStmt) DstShapeSlotName(fn *anfFunc, s anfStmt) string {
 	srcSh := fn.VarShapes[s.Args[0]]
 	return srcSh.SlotNames[s.SlotIdx]
+}
+
+type fwdGuardKind int
+
+const (
+	fgFalse fwdGuardKind = iota
+	fgTrue
+	fgAtom
+	fgAnd
+	fgOr
+)
+
+type fwdGuard struct {
+	kind    fwdGuardKind
+	varName string
+	neg     bool
+	left    *fwdGuard
+	right   *fwdGuard
+	hash    uint64
+}
+
+var (
+	fwdGuardFalse = &fwdGuard{kind: fgFalse, hash: 1}
+	fwdGuardTrue  = &fwdGuard{kind: fgTrue, hash: 2}
+)
+
+func hashStringFNV(s string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func fgEqual(a, b *fwdGuard) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.kind != b.kind || a.hash != b.hash {
+		return false
+	}
+	type fgPair struct{ x, y *fwdGuard }
+	seen := map[fgPair]bool{}
+	var rec func(x, y *fwdGuard) bool
+	rec = func(x, y *fwdGuard) bool {
+		if x == y {
+			return true
+		}
+		if x == nil || y == nil || x.kind != y.kind || x.hash != y.hash {
+			return false
+		}
+		switch x.kind {
+		case fgFalse, fgTrue:
+			return true
+		case fgAtom:
+			return x.varName == y.varName && x.neg == y.neg
+		case fgAnd, fgOr:
+			p := fgPair{x, y}
+			if seen[p] {
+				return true
+			}
+			seen[p] = true
+			return rec(x.left, y.left) && rec(x.right, y.right)
+		}
+		return false
+	}
+	return rec(a, b)
+}
+
+func fgIsComplementaryAtom(a, b *fwdGuard) bool {
+	return a != nil && b != nil && a.kind == fgAtom && b.kind == fgAtom && a.varName == b.varName && a.neg != b.neg
+}
+
+func fgMakeAtom(varName string, neg bool) *fwdGuard {
+	h := hashStringFNV(varName)*1099511628211 ^ 0x9e3779b97f4a7c15
+	if neg {
+		h ^= 0x517cc1b727220a95
+	}
+	return &fwdGuard{kind: fgAtom, varName: varName, neg: neg, hash: h}
+}
+
+func fgMakeAnd(a, b *fwdGuard) *fwdGuard {
+	if a == nil || a.kind == fgFalse || b == nil || b.kind == fgFalse {
+		return fwdGuardFalse
+	}
+	if a.kind == fgTrue {
+		return b
+	}
+	if b.kind == fgTrue {
+		return a
+	}
+	if fgEqual(a, b) {
+		return a
+	}
+	if fgIsComplementaryAtom(a, b) {
+		return fwdGuardFalse
+	}
+	h := (a.hash*1099511628211 ^ b.hash) + 0x27d4eb2f165667c5
+	return &fwdGuard{kind: fgAnd, left: a, right: b, hash: h}
+}
+
+func fgMakeOr(a, b *fwdGuard) *fwdGuard {
+	if a == nil || a.kind == fgFalse {
+		if b == nil {
+			return fwdGuardFalse
+		}
+		return b
+	}
+	if b == nil || b.kind == fgFalse {
+		return a
+	}
+	if a.kind == fgTrue || b.kind == fgTrue {
+		return fwdGuardTrue
+	}
+	if fgEqual(a, b) {
+		return a
+	}
+	if fgIsComplementaryAtom(a, b) {
+		return fwdGuardTrue
+	}
+	if a.kind == fgAnd && b.kind == fgAnd {
+		if fgEqual(a.left, b.left) && fgIsComplementaryAtom(a.right, b.right) {
+			return a.left
+		}
+		if fgEqual(a.right, b.right) && fgIsComplementaryAtom(a.left, b.left) {
+			return a.right
+		}
+	}
+	h := (a.hash*1099511628211 ^ b.hash) + 0x94d049bb133111eb
+	return &fwdGuard{kind: fgOr, left: a, right: b, hash: h}
+}
+
+func emitFwdGuardExpr(g *astGen, env map[string]ast.Expr, fg *fwdGuard, cache map[*fwdGuard]ast.Expr) ast.Expr {
+	if fg == nil || fg.kind == fgFalse {
+		return astBool(false)
+	}
+	if fg.kind == fgTrue {
+		return astBool(true)
+	}
+	if cache != nil {
+		if e, ok := cache[fg]; ok {
+			return e
+		}
+	}
+	var res ast.Expr
+	switch fg.kind {
+	case fgAtom:
+		v := env[fg.varName]
+		if fg.neg {
+			res = g.bind("gn", g.prim(ast.OpNot, v))
+		} else {
+			res = v
+		}
+	case fgAnd:
+		le := emitFwdGuardExpr(g, env, fg.left, cache)
+		re := emitFwdGuardExpr(g, env, fg.right, cache)
+		// Lower conjunction via `select(le, re, false)` so an outer false guard masks inner fault taint (§6.2).
+		res = g.bind("ga", g.prim(ast.OpSelect, le, re, astBool(false)))
+	case fgOr:
+		le := emitFwdGuardExpr(g, env, fg.left, cache)
+		re := emitFwdGuardExpr(g, env, fg.right, cache)
+		res = g.bind("go", g.prim(ast.OpSelect, le, astBool(true), re))
+	default:
+		res = astBool(true)
+	}
+	if cache != nil {
+		cache[fg] = res
+	}
+	return res
+}
+
+func emitGatedSelectOrIfExpr(g *astGen, sh Shape, condExpr, tExpr, zExpr ast.Expr) ast.Expr {
+	if shapeHasArray(sh) {
+		return g.prim(ast.OpIf, condExpr,
+			astBlock(nil, ast.Body{Result: tExpr}),
+			astBlock(nil, ast.Body{Result: zExpr}),
+		)
+	}
+	return g.prim(ast.OpSelect, condExpr, tExpr, zExpr)
+}
+
+type fwdGuardTree struct {
+	guard  *fwdGuard
+	left   *fwdGuardTree
+	right  *fwdGuardTree
+	fields []*fwdGuardTree
+}
+
+func makeConstFwdGuardTree(sh Shape, fg *fwdGuard) *fwdGuardTree {
+	switch sh.Kind {
+	case KindPair:
+		return &fwdGuardTree{
+			left:  makeConstFwdGuardTree(*sh.Left, fg),
+			right: makeConstFwdGuardTree(*sh.Right, fg),
+		}
+	case KindShape:
+		fields := make([]*fwdGuardTree, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			fields[i] = makeConstFwdGuardTree(sl, fg)
+		}
+		return &fwdGuardTree{fields: fields}
+	default:
+		return &fwdGuardTree{guard: fg}
+	}
+}
+
+func mergeOrFwdGuardTree(a, b *fwdGuardTree) *fwdGuardTree {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	if a.left != nil || b.left != nil {
+		return &fwdGuardTree{
+			left:  mergeOrFwdGuardTree(a.left, b.left),
+			right: mergeOrFwdGuardTree(a.right, b.right),
+		}
+	}
+	if len(a.fields) > 0 || len(b.fields) > 0 {
+		n := len(a.fields)
+		if len(b.fields) > n {
+			n = len(b.fields)
+		}
+		fields := make([]*fwdGuardTree, n)
+		for i := 0; i < n; i++ {
+			var af, bf *fwdGuardTree
+			if i < len(a.fields) {
+				af = a.fields[i]
+			}
+			if i < len(b.fields) {
+				bf = b.fields[i]
+			}
+			fields[i] = mergeOrFwdGuardTree(af, bf)
+		}
+		return &fwdGuardTree{fields: fields}
+	}
+	return &fwdGuardTree{guard: fgMakeOr(a.guard, b.guard)}
+}
+
+func andFwdGuardTree(t *fwdGuardTree, c *fwdGuard) *fwdGuardTree {
+	if t == nil {
+		return nil
+	}
+	if t.left != nil {
+		return &fwdGuardTree{
+			left:  andFwdGuardTree(t.left, c),
+			right: andFwdGuardTree(t.right, c),
+		}
+	}
+	if len(t.fields) > 0 {
+		fields := make([]*fwdGuardTree, len(t.fields))
+		for i, f := range t.fields {
+			fields[i] = andFwdGuardTree(f, c)
+		}
+		return &fwdGuardTree{fields: fields}
+	}
+	return &fwdGuardTree{guard: fgMakeAnd(t.guard, c)}
+}
+
+func collapseFwdGuardTreeOr(t *fwdGuardTree) *fwdGuard {
+	if t == nil {
+		return fwdGuardFalse
+	}
+	if t.left != nil {
+		return fgMakeOr(collapseFwdGuardTreeOr(t.left), collapseFwdGuardTreeOr(t.right))
+	}
+	if len(t.fields) > 0 {
+		acc := fwdGuardFalse
+		for _, f := range t.fields {
+			acc = fgMakeOr(acc, collapseFwdGuardTreeOr(f))
+		}
+		return acc
+	}
+	if t.guard == nil {
+		return fwdGuardFalse
+	}
+	return t.guard
+}
+
+func anfFuncHasGuardOps(fn *anfFunc, dialect ast.SyntaxDialect) bool {
+	if fn == nil {
+		return false
+	}
+	for _, st := range fn.Stmts {
+		switch st.Op {
+		case opSelect, opBranch:
+			return true
+		case opBinary:
+			if dialect == ast.DialectScala && (st.Prim == ast.OpAnd || st.Prim == ast.OpOr) {
+				return true
+			}
+		}
+		if anfFuncHasGuardOps(st.SubFn1, dialect) || anfFuncHasGuardOps(st.SubFn2, dialect) {
+			return true
+		}
+	}
+	return false
+}
+
+func liftSubFwdGuardToOuter(
+	subFG *fwdGuard,
+	subFn *anfFunc,
+	subStmtByDst map[string]anfStmt,
+	paramToOuter map[string]string,
+	dialect ast.SyntaxDialect,
+) (*fwdGuard, bool) {
+	if subFG == nil || subFG.kind == fgFalse {
+		return fwdGuardFalse, true
+	}
+	if subFG.kind == fgTrue {
+		return fwdGuardTrue, true
+	}
+	switch subFG.kind {
+	case fgAtom:
+		if outerVar, ok := paramToOuter[subFG.varName]; ok {
+			return fgMakeAtom(outerVar, subFG.neg), true
+		}
+		if st, ok := subStmtByDst[subFG.varName]; ok {
+			if st.Op == opUnary && st.Prim == ast.OpNot {
+				return liftSubFwdGuardToOuter(fgMakeAtom(st.Args[0], !subFG.neg), subFn, subStmtByDst, paramToOuter, dialect)
+			}
+			if dialect == ast.DialectScala && st.Op == opBinary {
+				switch st.Prim {
+				case ast.OpAnd:
+					if !subFG.neg {
+						return liftSubFwdGuardToOuter(
+							fgMakeAnd(fgMakeAtom(st.Args[0], false), fgMakeAtom(st.Args[1], false)),
+							subFn, subStmtByDst, paramToOuter, dialect,
+						)
+					}
+					return liftSubFwdGuardToOuter(
+						fgMakeOr(fgMakeAtom(st.Args[0], true), fgMakeAtom(st.Args[1], true)),
+						subFn, subStmtByDst, paramToOuter, dialect,
+					)
+				case ast.OpOr:
+					if !subFG.neg {
+						return liftSubFwdGuardToOuter(
+							fgMakeOr(fgMakeAtom(st.Args[0], false), fgMakeAtom(st.Args[1], false)),
+							subFn, subStmtByDst, paramToOuter, dialect,
+						)
+					}
+					return liftSubFwdGuardToOuter(
+						fgMakeAnd(fgMakeAtom(st.Args[0], true), fgMakeAtom(st.Args[1], true)),
+						subFn, subStmtByDst, paramToOuter, dialect,
+					)
+				}
+			}
+		}
+		return fwdGuardTrue, false
+
+	case fgAnd:
+		l, lExact := liftSubFwdGuardToOuter(subFG.left, subFn, subStmtByDst, paramToOuter, dialect)
+		if !lExact {
+			return l, false
+		}
+		r, rExact := liftSubFwdGuardToOuter(subFG.right, subFn, subStmtByDst, paramToOuter, dialect)
+		return fgMakeAnd(l, r), lExact && rExact
+
+	case fgOr:
+		l, lExact := liftSubFwdGuardToOuter(subFG.left, subFn, subStmtByDst, paramToOuter, dialect)
+		if !lExact {
+			return fwdGuardTrue, false
+		}
+		r, rExact := liftSubFwdGuardToOuter(subFG.right, subFn, subStmtByDst, paramToOuter, dialect)
+		return fgMakeOr(l, r), lExact && rExact
+	}
+	return fwdGuardTrue, false
+}
+
+func computeANFFwdAllGuards(fn *anfFunc, dialect ast.SyntaxDialect) (map[string]*fwdGuard, map[string]*fwdGuard) {
+	if fn == nil || !anfFuncHasGuardOps(fn, dialect) {
+		return nil, nil
+	}
+	trees := map[string]*fwdGuardTree{}
+	addTree := func(v string, gt *fwdGuardTree) {
+		if gt == nil {
+			return
+		}
+		trees[v] = mergeOrFwdGuardTree(trees[v], gt)
+	}
+	addFlat := func(v string, fg *fwdGuard) {
+		if fg == nil || fg.kind == fgFalse {
+			return
+		}
+		sh, ok := fn.VarShapes[v]
+		if !ok {
+			trees[v] = mergeOrFwdGuardTree(trees[v], &fwdGuardTree{guard: fg})
+			return
+		}
+		addTree(v, makeConstFwdGuardTree(sh, fg))
+	}
+
+	addTree(fn.Result, makeConstFwdGuardTree(fn.OutShape, fwdGuardTrue))
+
+	propagateSubCaptures := func(subFn *anfFunc, captures []string, outerGuard *fwdGuard) {
+		if subFn == nil || len(captures) == 0 {
+			return
+		}
+		firstCap := len(subFn.Params) - len(captures)
+		if firstCap < 0 {
+			for _, c := range captures {
+				addFlat(c, outerGuard)
+			}
+			return
+		}
+		_, subParamGuards := computeANFFwdAllGuards(subFn, dialect)
+		if subParamGuards == nil {
+			used := map[string]bool{subFn.Result: true}
+			for _, sst := range subFn.Stmts {
+				for _, a := range sst.Args {
+					used[a] = true
+				}
+				for _, capV := range sst.Captures {
+					used[capV] = true
+				}
+			}
+			for ci, cVar := range captures {
+				if used[subFn.Params[firstCap+ci].Name] {
+					addFlat(cVar, outerGuard)
+				}
+			}
+			return
+		}
+		paramToOuter := make(map[string]string, len(captures))
+		for ci, cVar := range captures {
+			paramToOuter[subFn.Params[firstCap+ci].Name] = cVar
+		}
+		subStmtByDst := make(map[string]anfStmt, len(subFn.Stmts))
+		for _, sst := range subFn.Stmts {
+			subStmtByDst[sst.Dst] = sst
+		}
+		for ci, cVar := range captures {
+			pFG := subParamGuards[subFn.Params[firstCap+ci].Name]
+			if pFG == nil || pFG.kind == fgFalse {
+				continue
+			}
+			lifted, _ := liftSubFwdGuardToOuter(pFG, subFn, subStmtByDst, paramToOuter, dialect)
+			addFlat(cVar, fgMakeAnd(outerGuard, lifted))
+		}
+	}
+
+	for i := len(fn.Stmts) - 1; i >= 0; i-- {
+		st := fn.Stmts[i]
+		gt := trees[st.Dst]
+		gFlat := collapseFwdGuardTreeOr(gt)
+		if gFlat.kind == fgFalse {
+			continue
+		}
+		switch st.Op {
+		case opSelect:
+			condVar, tVar, fVar := st.Args[0], st.Args[1], st.Args[2]
+			addFlat(condVar, gFlat)
+			addTree(tVar, andFwdGuardTree(gt, fgMakeAtom(condVar, false)))
+			addTree(fVar, andFwdGuardTree(gt, fgMakeAtom(condVar, true)))
+		case opBranch:
+			condVar := st.Args[0]
+			addFlat(condVar, gFlat)
+			propagateSubCaptures(st.SubFn1, st.Captures, fgMakeAnd(gFlat, fgMakeAtom(condVar, false)))
+			propagateSubCaptures(st.SubFn2, st.Captures, fgMakeAnd(gFlat, fgMakeAtom(condVar, true)))
+		case opBinary:
+			if dialect == ast.DialectScala && st.Prim == ast.OpAnd && len(st.Args) == 2 {
+				addFlat(st.Args[0], gFlat)
+				addFlat(st.Args[1], fgMakeAnd(gFlat, fgMakeAtom(st.Args[0], false)))
+				continue
+			}
+			if dialect == ast.DialectScala && st.Prim == ast.OpOr && len(st.Args) == 2 {
+				addFlat(st.Args[0], gFlat)
+				addFlat(st.Args[1], fgMakeAnd(gFlat, fgMakeAtom(st.Args[0], true)))
+				continue
+			}
+			for _, a := range st.Args {
+				addFlat(a, gFlat)
+			}
+		case opMap, opZip, opReduce, opScan:
+			for _, a := range st.Args {
+				addFlat(a, gFlat)
+			}
+			propagateSubCaptures(st.SubFn1, st.Captures, gFlat)
+		case opPairMake:
+			if gt != nil && gt.left != nil && gt.right != nil {
+				addTree(st.Args[0], gt.left)
+				addTree(st.Args[1], gt.right)
+			} else {
+				addFlat(st.Args[0], gFlat)
+				addFlat(st.Args[1], gFlat)
+			}
+		case opPairLeft:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindPair && gt != nil {
+				addTree(st.Args[0], &fwdGuardTree{
+					left:  gt,
+					right: makeConstFwdGuardTree(*srcSh.Right, fwdGuardFalse),
+				})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		case opPairRight:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindPair && gt != nil {
+				addTree(st.Args[0], &fwdGuardTree{
+					left:  makeConstFwdGuardTree(*srcSh.Left, fwdGuardFalse),
+					right: gt,
+				})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		case opShapeMake:
+			if gt != nil && len(gt.fields) == len(st.Args) {
+				for j, a := range st.Args {
+					addTree(a, gt.fields[j])
+				}
+			} else {
+				for _, a := range st.Args {
+					addFlat(a, gFlat)
+				}
+			}
+		case opShapeGet:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindShape && gt != nil && st.SlotIdx >= 0 && st.SlotIdx < len(srcSh.SlotShapes) {
+				flds := make([]*fwdGuardTree, len(srcSh.SlotShapes))
+				for j, sl := range srcSh.SlotShapes {
+					if j == st.SlotIdx {
+						flds[j] = gt
+					} else {
+						flds[j] = makeConstFwdGuardTree(sl, fwdGuardFalse)
+					}
+				}
+				addTree(st.Args[0], &fwdGuardTree{fields: flds})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		default:
+			for _, a := range st.Args {
+				addFlat(a, gFlat)
+			}
+			for _, c := range st.Captures {
+				addFlat(c, gFlat)
+			}
+		}
+	}
+
+	stmtOut := make(map[string]*fwdGuard, len(fn.Stmts))
+	for _, st := range fn.Stmts {
+		stmtOut[st.Dst] = collapseFwdGuardTreeOr(trees[st.Dst])
+	}
+	paramOut := make(map[string]*fwdGuard, len(fn.Params))
+	for _, p := range fn.Params {
+		paramOut[p.Name] = collapseFwdGuardTreeOr(trees[p.Name])
+	}
+	return stmtOut, paramOut
+}
+
+func computeANFFwdStmtGuards(fn *anfFunc, dialect ast.SyntaxDialect) map[string]*fwdGuard {
+	stmtOut, _ := computeANFFwdAllGuards(fn, dialect)
+	return stmtOut
 }
 
 // computeActivity determines forward differentiability (`active[v]`) for every variable in `fn`.
@@ -2595,6 +3281,13 @@ func computeActivity(fn *anfFunc) map[string]bool {
 			// `x*` defined by `r(x*, captures) = 0` depends differentiably only on `captures` (`xRaw` and `resTol` have 0 adjoint, §5.1).
 			for _, c := range st.Captures {
 				if act[c] {
+					act[st.Dst] = true
+				}
+			}
+		case opCustomGrad:
+			dimPrefix := len(st.CustomGrad.spec.DimParams)
+			for j := range st.CustomGrad.spec.Params {
+				if st.CustomGrad.spec.ParamActive[j] && dimPrefix+j < len(st.Args) && act[st.Args[dimPrefix+j]] {
 					act[st.Dst] = true
 				}
 			}
@@ -2758,6 +3451,13 @@ func computeEffectiveActivity(fn *anfFunc) map[string]bool {
 			// saves 0 tape slots and emits 0 backward instructions (§5.1).
 			for _, c := range st.Captures {
 				markFull(c)
+			}
+		case opCustomGrad:
+			dimPrefix := len(st.CustomGrad.spec.DimParams)
+			for j := range st.CustomGrad.spec.Params {
+				if st.CustomGrad.spec.ParamActive[j] && dimPrefix+j < len(st.Args) {
+					markFull(st.Args[dimPrefix+j])
+				}
 			}
 		default:
 			for _, a := range st.Args {
@@ -3078,6 +3778,14 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				ts = append(ts, fn.VarShapes[c])
 			}
 			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+
+		case opCustomGrad:
+			var ts []Shape
+			ts = append(ts, st.CustomGrad.tapeShape)
+			for d := 0; d < len(st.CustomGrad.spec.DimParams); d++ {
+				ts = append(ts, ScalarShape(KindInt))
+			}
+			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
 		}
 	}
 
@@ -3086,6 +3794,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 	type witnessStep struct {
 		kind int // 0=slot, 1=pairLeft, 2=pairRight, 3=atZero
 		slot string
+		sh   Shape
 	}
 	type extraDimWitness struct {
 		paramIdx int
@@ -3110,8 +3819,8 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			}
 			walkParamWitness(pi, *s.Elem, append(steps, witnessStep{kind: 3}))
 		case KindPair:
-			walkParamWitness(pi, *s.Left, append(steps, witnessStep{kind: 1}))
-			walkParamWitness(pi, *s.Right, append(steps, witnessStep{kind: 2}))
+			walkParamWitness(pi, *s.Left, append(steps, witnessStep{kind: 1, sh: s}))
+			walkParamWitness(pi, *s.Right, append(steps, witnessStep{kind: 2, sh: s}))
 		case KindShape:
 			for si, sl := range s.SlotShapes {
 				walkParamWitness(pi, sl, append(steps, witnessStep{kind: 0, slot: s.SlotNames[si]}))
@@ -3145,11 +3854,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				case 0:
 					cur = g.bind("ws", astSlotRead(cur, stp.slot))
 				case 1:
-					l, _ := g.unpackPair(g.bind("wp", cur))
-					cur = l
+					cur = astPairLeftForShape(g, g.bind("wp", cur), stp.sh)
 				case 2:
-					_, r := g.unpackPair(g.bind("wp", cur))
-					cur = r
+					cur = astPairRightForShape(g, g.bind("wp", cur), stp.sh)
 				case 3:
 					cur = g.bind("wa", g.prim(ast.OpAt, cur, astInt(0)))
 				}
@@ -3571,9 +4278,72 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						tapeOut[pl.tapeStart+1+j] = env[c]
 					}
 				}
+
+			case opCustomGrad:
+				callArgs := make([]ast.Expr, len(st.Args))
+				for j, a := range st.Args {
+					callArgs[j] = env[a]
+				}
+				r := astIdent(st.CustomGrad.spec.Module)
+				if act[st.Dst] {
+					fwCall := g.bind("cfw", ast.Expr{
+						Kind:         ast.ExprSend,
+						Receiver:     &r,
+						Selector:     st.CustomGrad.spec.FwdMethodSel,
+						Args:         callArgs,
+						SendKind:     ast.SendModuleMethod,
+						TargetModule: st.CustomGrad.spec.Module,
+					})
+					yVal, tVal := g.unpackPair(fwCall)
+					dstExpr = yVal
+					tapeOut[pl.tapeStart] = tVal
+					for d := 0; d < len(st.CustomGrad.spec.DimParams); d++ {
+						tapeOut[pl.tapeStart+1+d] = callArgs[d]
+					}
+				} else {
+					dstExpr = ast.Expr{
+						Kind:         ast.ExprSend,
+						Receiver:     &r,
+						Selector:     st.CustomGrad.spec.MonoPrimalSel,
+						Args:         callArgs,
+						SendKind:     ast.SendModuleMethod,
+						TargetModule: st.CustomGrad.spec.Module,
+					}
+				}
 			}
 
 			env[st.Dst] = g.bind("v", dstExpr)
+		}
+
+		stmtFwdGuards := computeANFFwdStmtGuards(fn, g.dialect)
+		if len(stmtFwdGuards) > 0 {
+			wMap := collectExprDimWitnesses(g.dialect, fn.VarShapes, env)
+			guardCache := map[*fwdGuard]ast.Expr{}
+			for i, st := range fn.Stmts {
+				pl := plans[i]
+				if pl.tapeCount == 0 {
+					continue
+				}
+				fg := stmtFwdGuards[st.Dst]
+				if fg == nil || fg.kind == fgTrue {
+					continue
+				}
+				var condExpr ast.Expr
+				if fg.kind != fgFalse {
+					condExpr = emitFwdGuardExpr(g, env, fg, guardCache)
+				}
+				for k := pl.tapeStart; k < pl.tapeStart+pl.tapeCount; k++ {
+					zExpr, zErr := buildZeroExpr(g, tapeShapes[k], wMap)
+					if zErr != nil {
+						return ast.Expr{}, nil, zErr
+					}
+					if fg.kind == fgFalse {
+						tapeOut[k] = zExpr
+					} else {
+						tapeOut[k] = g.bind("tg", emitGatedSelectOrIfExpr(g, tapeShapes[k], condExpr, tapeOut[k], zExpr))
+					}
+				}
+			}
 		}
 
 		return env[fn.Result], tapeOut, nil
@@ -3859,6 +4629,108 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					}
 				}
 
+			case opBranch:
+				if len(st.Captures) == 0 {
+					continue
+				}
+				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
+				subAct1 := computeEffectiveActivity(st.SubFn1)
+				subAct2 := computeEffectiveActivity(st.SubFn2)
+				condBound := g.bind("bcond", tapeExprs[pl.tapeStart])
+				tGuard := &cotGuard{expr: condBound, base: condBound.Sym, neg: false}
+				var fGuard *cotGuard
+
+				var activeCapIdx []int
+				var activeCapCotShapes []Shape
+				for ci, cVar := range st.Captures {
+					if act[cVar] && CotShape(fn.VarShapes[cVar]).Kind != KindZeroCot {
+						activeCapIdx = append(activeCapIdx, ci)
+						activeCapCotShapes = append(activeCapCotShapes, CotShape(fn.VarShapes[cVar]))
+					}
+				}
+				if len(activeCapIdx) == 0 {
+					continue
+				}
+
+				capDeltas := make([]ast.Expr, len(activeCapIdx))
+				err = runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, func(vn string, d ast.Expr, cg *cotGuard) error {
+					for k, ci := range activeCapIdx {
+						if st.Captures[ci] == vn {
+							capDeltas[k] = d
+							return nil
+						}
+					}
+					return addCotGuarded(vn, d, cg)
+				}, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+					tTapePacked, fTapePacked := eg.unpackPair(tapeExprs[pl.tapeStart+1])
+
+					tg := eg.subGen()
+					tTapes := unpackTapeTupleExpr(tg, tTapePacked, pl.subAD1.TapeShapes)
+					tGrads, err := pl.subAD1.emitBwd(tg, tTapes, dv, dimWitness)
+					if err != nil {
+						return err
+					}
+					tActive := make([]ast.Expr, len(activeCapIdx))
+					for k, ci := range activeCapIdx {
+						tActive[k] = tGrads[ci]
+					}
+
+					fg := eg.subGen()
+					fTapes := unpackTapeTupleExpr(fg, fTapePacked, pl.subAD2.TapeShapes)
+					fGrads, err := pl.subAD2.emitBwd(fg, fTapes, dv, dimWitness)
+					if err != nil {
+						return err
+					}
+					fActive := make([]ast.Expr, len(activeCapIdx))
+					for k, ci := range activeCapIdx {
+						fActive[k] = fGrads[ci]
+					}
+
+					brCot := eg.bind("brc", eg.prim(ast.OpIf, condBound,
+						astBlock(nil, tg.finish(packTapeTupleExpr(tActive))),
+						astBlock(nil, fg.finish(packTapeTupleExpr(fActive))),
+					))
+					unpacked := unpackTapeTupleExpr(eg, brCot, activeCapCotShapes)
+					for k, ci := range activeCapIdx {
+						emitAdd(st.Captures[ci], unpacked[k])
+					}
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+				for k, ci := range activeCapIdx {
+					if capDeltas[k].Kind == ast.ExprZeroCot || (capDeltas[k].Kind == 0 && capDeltas[k].Sym == "") {
+						continue
+					}
+					tLive := ci < len(st.SubFn1.Params) && subAct1[st.SubFn1.Params[ci].Name]
+					fLive := ci < len(st.SubFn2.Params) && subAct2[st.SubFn2.Params[ci].Name]
+					if !tLive && !fLive {
+						continue
+					}
+					effG := stmtGuard
+					ok := true
+					if tLive && !fLive {
+						effG, ok = andCotGuards(g, stmtGuard, tGuard)
+					} else if !tLive && fLive {
+						if fGuard == nil {
+							nc := g.bind("nbcond", g.prim(ast.OpNot, condBound))
+							fGuard = &cotGuard{expr: nc, base: condBound.Sym, neg: true}
+						}
+						effG, ok = andCotGuards(g, stmtGuard, fGuard)
+					}
+					if !ok {
+						continue
+					}
+					if err := addCotGuarded(st.Captures[ci], capDeltas[k], effG); err != nil {
+						return nil, err
+					}
+				}
+
 			default:
 				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
 				if err != nil {
@@ -3962,56 +4834,6 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						})
 						emitAdd(arrVar, eg.prim(ast.OpShift3D, dv, dimsExpr, negDelta))
 
-					case opBranch:
-						if len(st.Captures) == 0 {
-							return nil
-						}
-						condExpr := tapeExprs[pl.tapeStart]
-						tTapePacked, fTapePacked := eg.unpackPair(tapeExprs[pl.tapeStart+1])
-
-						var activeCapIdx []int
-						var activeCapCotShapes []Shape
-						for ci, cVar := range st.Captures {
-							if act[cVar] && CotShape(fn.VarShapes[cVar]).Kind != KindZeroCot {
-								activeCapIdx = append(activeCapIdx, ci)
-								activeCapCotShapes = append(activeCapCotShapes, CotShape(fn.VarShapes[cVar]))
-							}
-						}
-						if len(activeCapIdx) == 0 {
-							return nil
-						}
-
-						tg := eg.subGen()
-						tTapes := unpackTapeTupleExpr(tg, tTapePacked, pl.subAD1.TapeShapes)
-						tGrads, err := pl.subAD1.emitBwd(tg, tTapes, dv, dimWitness)
-						if err != nil {
-							return err
-						}
-						tActive := make([]ast.Expr, len(activeCapIdx))
-						for k, ci := range activeCapIdx {
-							tActive[k] = tGrads[ci]
-						}
-
-						fg := eg.subGen()
-						fTapes := unpackTapeTupleExpr(fg, fTapePacked, pl.subAD2.TapeShapes)
-						fGrads, err := pl.subAD2.emitBwd(fg, fTapes, dv, dimWitness)
-						if err != nil {
-							return err
-						}
-						fActive := make([]ast.Expr, len(activeCapIdx))
-						for k, ci := range activeCapIdx {
-							fActive[k] = fGrads[ci]
-						}
-
-						brCot := eg.bind("brc", eg.prim(ast.OpIf, condExpr,
-							astBlock(nil, tg.finish(packTapeTupleExpr(tActive))),
-							astBlock(nil, fg.finish(packTapeTupleExpr(fActive))),
-						))
-						unpacked := unpackTapeTupleExpr(eg, brCot, activeCapCotShapes)
-						for k, ci := range activeCapIdx {
-							emitAdd(st.Captures[ci], unpacked[k])
-						}
-
 					case opMap:
 						return emitMapOrZipBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, false)
 
@@ -4065,6 +4887,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 					case opSolves:
 						return emitSolvesIFTBwd(eg, fn, st, pl.subAD1, pl.subAD2, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd)
+
+					case opCustomGrad:
+						return emitScalaCustomGradBwd(eg, fn, st, tapeExprs, pl.tapeStart, dv, dstCotSh, act, emitAdd)
 					}
 					return nil
 				})
@@ -4218,8 +5043,9 @@ func splitCotPair(g *astGen, n *cotNode, sh Shape) (*cotNode, *cotNode) {
 	if n.left != nil && n.right != nil {
 		return n.left, n.right
 	}
-	dl, dr := g.unpackPair(n.expr)
-	_ = sh
+	b := g.bind("sp", n.expr)
+	dl := astPairLeftForShape(g, b, sh)
+	dr := astPairRightForShape(g, b, sh)
 	return &cotNode{hasExpr: true, expr: dl, guard: n.guard}, &cotNode{hasExpr: true, expr: dr, guard: n.guard}
 }
 
@@ -4258,7 +5084,7 @@ func materializeCotNode(g *astGen, n *cotNode, sh Shape, dimWitness map[string]a
 		if err != nil {
 			return ast.Expr{}, err
 		}
-		return g.bind("pc", astTuple2(le, re)), nil
+		return g.bind("pc", astPrependTupleElem(g, le, re, sh.TupleArity)), nil
 	case KindShape:
 		fields := make([]ast.Expr, len(sh.SlotShapes))
 		for i, sl := range sh.SlotShapes {
@@ -4953,9 +5779,13 @@ func registerShapeWitness(g *astGen, s Shape, expr ast.Expr, out map[string]ast.
 		}
 	case KindPair:
 		if hasUnwitnessedSymDim(*s.Left, out) || hasUnwitnessedSymDim(*s.Right, out) {
-			l, r := g.unpackPair(g.bind("wp", expr))
-			registerShapeWitness(g, *s.Left, l, out)
-			registerShapeWitness(g, *s.Right, r, out)
+			children := TupleChildShapes(s)
+			parts := g.unpackTuple(g.bind("wp", expr), len(children))
+			for i, ch := range children {
+				if hasUnwitnessedSymDim(ch, out) {
+					registerShapeWitness(g, ch, parts[i], out)
+				}
+			}
 		}
 	case KindShape:
 		for i, sl := range s.SlotShapes {
@@ -5734,16 +6564,17 @@ func padTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims ma
 		}
 		return cur, nil
 	case KindPair:
-		l, r := g.unpackPair(g.bind("tpp", expr))
-		pl, err := padTapeExprForSplit(g, l, *origShape.Left, inputDims, witness)
-		if err != nil {
-			return ast.Expr{}, err
+		children := TupleChildShapes(origShape)
+		parts := g.unpackTuple(g.bind("tpp", expr), len(children))
+		padded := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			pe, err := padTapeExprForSplit(g, parts[i], ch, inputDims, witness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			padded[i] = pe
 		}
-		pr, err := padTapeExprForSplit(g, r, *origShape.Right, inputDims, witness)
-		if err != nil {
-			return ast.Expr{}, err
-		}
-		return astTuple2(pl, pr), nil
+		return astMakeTuple(padded), nil
 	case KindShape:
 		sv := g.bind("tps", expr)
 		fields := make([]ast.Expr, len(origShape.SlotShapes))
@@ -5780,11 +6611,13 @@ func unpadTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims 
 		}
 		return cur
 	case KindPair:
-		l, r := g.unpackPair(g.bind("tup", expr))
-		return astTuple2(
-			unpadTapeExprForSplit(g, l, *origShape.Left, inputDims),
-			unpadTapeExprForSplit(g, r, *origShape.Right, inputDims),
-		)
+		children := TupleChildShapes(origShape)
+		parts := g.unpackTuple(g.bind("tup", expr), len(children))
+		unpadded := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			unpadded[i] = unpadTapeExprForSplit(g, parts[i], ch, inputDims)
+		}
+		return astMakeTuple(unpadded)
 	case KindShape:
 		sv := g.bind("tus", expr)
 		fields := make([]ast.Expr, len(origShape.SlotShapes))

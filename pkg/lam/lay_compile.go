@@ -568,11 +568,11 @@ func readLayViewElemSym(
 		if err != nil {
 			return SymVal{}, err
 		}
-		sh := PairShape(lv.Shape, rv.Shape)
-		sh.TupleArity = v.ElemShape.TupleArity
+		zSh := PairShape(lv.Shape, rv.Shape)
+		zSh.TupleArity = v.ElemShape.TupleArity
 		return SymVal{
 			Kind:  KindPair,
-			Shape: sh,
+			Shape: zSh,
 			Left:  &lv,
 			Right: &rv,
 		}, nil

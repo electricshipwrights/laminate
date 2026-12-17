@@ -37,6 +37,9 @@ func unifyBinaryNumericOp(op PrimOp, lt, rt LayType) (LayType, error) {
 func verifyStructuralEqualityTypes(lt, rt LayType) error {
 	lt = lt.Deref()
 	rt = rt.Deref()
+	if lt.Kind == LayOpaqueTape || rt.Kind == LayOpaqueTape {
+		return fmt.Errorf("structural equality ('=='/'!=') is not defined on opaque type '%s'", lt.String())
+	}
 	if !lt.IsValueType() || !rt.IsValueType() {
 		return fmt.Errorf("structural equality ('=='/'!=') is only defined on per-thread value types, got '%s' and '%s'", lt.String(), rt.String())
 	}
@@ -1082,12 +1085,44 @@ func layTypeMangleToken(t LayType) string {
 		}
 		return t.StructName + "_" + strings.Join(parts, "_")
 	case LayContainer:
-		return t.StructName
+		if len(t.TypeArgs) == 0 {
+			return t.StructName
+		}
+		parts := make([]string, len(t.TypeArgs))
+		for i, ta := range t.TypeArgs {
+			parts[i] = layTypeMangleToken(ta)
+		}
+		return t.StructName + "_" + strings.Join(parts, "_")
+	case LayOpaqueTape:
+		stem := "Tape"
+		if t.TapeTarget != nil && t.TapeTarget.gradInfo != nil {
+			stem = t.TapeTarget.gradInfo.baseShapeStem + "__Tape"
+		}
+		if len(t.TypeArgs) == 0 {
+			return stem
+		}
+		parts := make([]string, len(t.TypeArgs))
+		for i, ta := range t.TypeArgs {
+			parts[i] = layTypeMangleToken(ta)
+		}
+		return stem + "_" + strings.Join(parts, "_")
 	}
 	return "Val"
 }
 
+func hasAnyValueTypeParam(tps []ScalaTypeParam) bool {
+	for _, tp := range tps {
+		if tp.Bound != ScalaBoundDim {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *scalaLayChecker) ensureMonoLayStruct(ci *scalaLayClassInfo, typeSubst map[string]LayType) string {
+	if ci.isSynthesized || (ci.isContainer && hasAnyValueTypeParam(ci.typeParams)) || (ci.gradOwner != nil) || (ci.parentClass != nil) {
+		return c.ensureMonoLayStructOrContainer(ci, typeSubst)
+	}
 	if ci.isAutoLam || ci.refinesLam || ci.isContainer || len(ci.typeParams) == 0 {
 		return ci.name
 	}
@@ -1135,25 +1170,61 @@ func (c *scalaLayChecker) registerConcreteStructsInType(t LayType) {
 		if t.Elem != nil {
 			c.registerConcreteStructsInType(*t.Elem)
 		}
-	case LayStruct:
+	case LayStruct, LayContainer:
 		for _, ta := range t.TypeArgs {
 			c.registerConcreteStructsInType(ta)
 		}
 		for _, f := range t.Fields {
 			c.registerConcreteStructsInType(f.Type)
 		}
-		if ci, ok := c.classesByName[t.StructName]; ok && !ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0 {
-			ts := map[string]LayType{}
-			for i, tp := range ci.typeParams {
-				ts[tp.Name] = t.TypeArgs[i]
+		if ci, ok := c.classesByName[t.StructName]; ok && !ci.isAutoLam && !ci.refinesLam {
+			if ci.isSynthesized || len(ci.typeParams) > 0 {
+				ts := bindValueTypeSubstFromArgs(ci.typeParams, t.TypeArgs)
+				c.ensureMonoLayStruct(ci, ts)
 			}
-			c.ensureMonoLayStruct(ci, ts)
 		}
-	case LayContainer:
-		for _, f := range t.Fields {
-			c.registerConcreteStructsInType(f.Type)
+	case LayOpaqueTape:
+		for _, ta := range t.TypeArgs {
+			c.registerConcreteStructsInType(ta)
+		}
+		if t.TapeTarget != nil {
+			ts := bindValueTypeSubstFromArgs(t.TapeTarget.typeParams, t.TypeArgs)
+			_ = c.recordGradInstantiation(t.TapeTarget, ts, nil)
 		}
 	}
+}
+
+func bindValueTypeSubstFromArgs(tps []ScalaTypeParam, vargs []LayType) map[string]LayType {
+	ts := map[string]LayType{}
+	vi := 0
+	for _, tp := range tps {
+		if tp.Bound != ScalaBoundDim && vi < len(vargs) {
+			ts[tp.Name] = vargs[vi]
+			vi++
+		}
+	}
+	return ts
+}
+
+func projectKeptDimSpecs(tps []ScalaTypeParam, dargs []LayDimArg, fields []LayStructField) []DimSpec {
+	if len(dargs) == 0 {
+		return nil
+	}
+	usedDims := map[string]bool{}
+	for _, f := range fields {
+		collectReferencedParamsInLayType(f.Type, map[string]bool{}, usedDims)
+	}
+	var out []DimSpec
+	di := 0
+	for _, tp := range tps {
+		if tp.Bound == ScalaBoundDim {
+			if di < len(dargs) && usedDims[tp.Name] {
+				out = append(out, dargs[di].ToDimSpec())
+			}
+			di++
+		}
+	}
+	return out
 }
 
 func (c *scalaLayChecker) layTypeToASTTypeExpr(t LayType) TypeExpr {
@@ -1211,16 +1282,25 @@ func (c *scalaLayChecker) layTypeToASTTypeExpr(t LayType) TypeExpr {
 				ValTypeArgs: []TypeExpr{c.layTypeToASTTypeExpr(t.TypeArgs[0])},
 			}
 		}
-		if ci, ok := c.classesByName[t.StructName]; ok && !ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0 {
-			ts := map[string]LayType{}
-			for i, tp := range ci.typeParams {
-				ts[tp.Name] = t.TypeArgs[i]
+		if ci, ok := c.classesByName[t.StructName]; ok && !ci.isAutoLam && !ci.refinesLam {
+			if ci.isSynthesized || len(ci.typeParams) > 0 {
+				ts := bindValueTypeSubstFromArgs(ci.typeParams, t.TypeArgs)
+				monoName := c.ensureMonoLayStruct(ci, ts)
+				return TypeExpr{Kind: TypeNamed, Name: monoName}
 			}
-			monoName := c.ensureMonoLayStruct(ci, ts)
-			return TypeExpr{Kind: TypeNamed, Name: monoName}
 		}
 		return TypeExpr{Kind: TypeNamed, Name: t.StructName}
 	case LayContainer:
+		if ci, ok := c.classesByName[t.StructName]; ok && (ci.isSynthesized || hasAnyValueTypeParam(ci.typeParams)) {
+			ts := bindValueTypeSubstFromArgs(ci.typeParams, t.TypeArgs)
+			monoName := c.ensureMonoLayStruct(ci, ts)
+			keptArgs := projectKeptDimSpecs(ci.typeParams, t.DimArgs, t.Fields)
+			return TypeExpr{
+				Kind:     TypeNamed,
+				Name:     monoName,
+				TypeArgs: keptArgs,
+			}
+		}
 		dargs := make([]DimSpec, len(t.DimArgs))
 		for i, d := range t.DimArgs {
 			dargs[i] = d.ToDimSpec()
@@ -1229,6 +1309,26 @@ func (c *scalaLayChecker) layTypeToASTTypeExpr(t LayType) TypeExpr {
 			Kind:     TypeNamed,
 			Name:     t.StructName,
 			TypeArgs: dargs,
+		}
+	case LayOpaqueTape:
+		if t.TapeTarget != nil && t.TapeTarget.gradInfo != nil {
+			gi := t.TapeTarget.gradInfo
+			ts := bindValueTypeSubstFromArgs(t.TapeTarget.typeParams, t.TypeArgs)
+			tapeName := c.concreteTapeShapeName(gi, ts)
+			_ = c.recordGradInstantiation(t.TapeTarget, ts, nil)
+			var dargs []DimSpec
+			if gi.customBlock != nil && gi.tapeWrapClass != nil {
+				dargs = projectKeptDimSpecs(t.TapeTarget.typeParams, t.DimArgs, []LayStructField{{Name: "v", Type: substituteLayType(gi.customTapeUnderlying, ts, nil)}})
+			} else {
+				for _, d := range t.DimArgs {
+					dargs = append(dargs, d.ToDimSpec())
+				}
+			}
+			return TypeExpr{
+				Kind:     TypeNamed,
+				Name:     tapeName,
+				TypeArgs: dargs,
+			}
 		}
 	}
 	return TypeExpr{Kind: TypeBuiltin, Name: "f32"}
@@ -1247,16 +1347,13 @@ func (c *scalaLayChecker) mapLayReceiverToCorpusReceiver(recvTy LayType) string 
 		return "Array"
 	case LayView, LayBuf, LayBuf2D:
 		return "Buffer"
-	case LayStruct:
-		if ci, ok := c.classesByName[recvTy.StructName]; ok && !ci.isAutoLam && !ci.refinesLam && !ci.isContainer && len(ci.typeParams) > 0 {
-			ts := map[string]LayType{}
-			for i, tp := range ci.typeParams {
-				ts[tp.Name] = recvTy.TypeArgs[i]
+	case LayStruct, LayContainer:
+		if ci, ok := c.classesByName[recvTy.StructName]; ok && !ci.isAutoLam && !ci.refinesLam {
+			if ci.isSynthesized || len(ci.typeParams) > 0 {
+				ts := bindValueTypeSubstFromArgs(ci.typeParams, recvTy.TypeArgs)
+				return c.ensureMonoLayStruct(ci, ts)
 			}
-			return c.ensureMonoLayStruct(ci, ts)
 		}
-		return recvTy.StructName
-	case LayContainer:
 		return recvTy.StructName
 	}
 	return "Value"
@@ -1327,30 +1424,44 @@ func (c *scalaLayChecker) monomorphizeLayDefBody(
 	if sig.pkg.isRoot {
 		impFrom = ""
 	}
-	isStageMethod := !substituteLayType(sig.retType, typeSubst, nil).IsValueType() || monoBodyUsesLayStageOps(*clonedBody)
+	isStageMD := bodyUsesLayStageOps(*clonedBody)
+	for _, tp := range sig.typeParams {
+		if tp.Bound == ScalaBoundDim {
+			isStageMD = true
+		}
+	}
 	if sig.isInstance && !substituteLayType(sig.recvType, typeSubst, nil).IsValueType() {
-		isStageMethod = true
+		isStageMD = true
 	}
 	for _, par := range sig.params {
 		if !substituteLayType(par.Type, typeSubst, nil).IsValueType() {
-			isStageMethod = true
+			isStageMD = true
 		}
 	}
+	if !substituteLayType(sig.retType, typeSubst, nil).IsValueType() {
+		isStageMD = true
+	}
 	md := MethodDecl{
-		IsInstance:   sig.isInstance,
-		IsLay:        isStageMethod,
-		Module:       sig.pkg.modName,
-		Receiver:     corpusRecv,
-		Selector:     selName,
-		IsBinary:     isBin,
-		Params:       allParams,
-		Body:         *clonedBody,
-		ImportedFrom: impFrom,
-		StartByte:    sig.decl.StartByte,
-		EndByte:      sig.decl.EndByte,
+		IsInstance:    sig.isInstance,
+		IsLay:         isStageMD,
+		IsSynthesized: sig.isSynthesized,
+		Module:        sig.pkg.modName,
+		Receiver:      corpusRecv,
+		Selector:      selName,
+		IsBinary:      isBin,
+		Params:        allParams,
+		Body:          *clonedBody,
+		ImportedFrom:  impFrom,
+		StartByte:     sig.decl.StartByte,
+		EndByte:       sig.decl.EndByte,
 	}
 	c.monoLayMethods[monoKey] = md
 	c.monoCalleeKeys[monoKey] = clonedBC.calledMonoKeys
+	if sig.decl.HasGrad && !sig.decl.IsKernel {
+		if err := c.recordGradInstantiation(sig, typeSubst, checkedDefs); err != nil {
+			return MethodDecl{}, err
+		}
+	}
 	return md, nil
 }
 
@@ -1634,8 +1745,19 @@ func (bc *layBodyChecker) rewriteConcreteExpr(e *Expr, outerTypeSubst map[string
 				e.IsBinary = false
 				e.Op = OpNone
 			}
-			bc.calledMonoKeys = append(bc.calledMonoKeys, bc.chk.computeMonoKeyForSig(sig, concTypeSubst))
-			bc.enqueueMonoJob(sig, concTypeSubst)
+			if sig.isGradMember && sig.gradTarget != nil {
+				if err := bc.chk.recordGradInstantiation(sig.gradTarget, concTypeSubst, nil); err != nil {
+					return err
+				}
+			} else {
+				bc.calledMonoKeys = append(bc.calledMonoKeys, bc.chk.computeMonoKeyForSig(sig, concTypeSubst))
+				bc.enqueueMonoJob(sig, concTypeSubst)
+				if sig.decl.HasGrad {
+					if err := bc.chk.recordGradInstantiation(sig, concTypeSubst, nil); err != nil {
+						return err
+					}
+				}
+			}
 			return nil
 		}
 
@@ -2201,6 +2323,20 @@ func (bc *layBodyChecker) enqueueMonoJob(sig *scalaLayDefSig, concTypeSubst map[
 	}
 	bc.chk.monoQueue = append(bc.chk.monoQueue, func() error {
 		sc := bc.chk.fileScopes[sig.decl.File]
+		if sc == nil {
+			sc = bc.chk.pkgDefScopes[sig.pkg]
+		}
+		if len(subCopy) > 0 && sc != nil {
+			monoScope := bc.chk.cloneFileScope(sc)
+			for tpName, concTy := range subCopy {
+				monoScope.explicitSym[tpName] = scalaLaySym{
+					kind:            laySymResolvedType,
+					pkg:             sig.pkg,
+					preResolvedType: concTy,
+				}
+			}
+			sc = monoScope
+		}
 		var dimOnlyTP []ScalaTypeParam
 		for _, tp := range sig.typeParams {
 			if tp.Bound == ScalaBoundDim {
@@ -2401,6 +2537,12 @@ func (c *scalaLayChecker) assembleCorpus() (*Corpus, error) {
 	for _, k := range monoMethodKeys {
 		allMethods = append(allMethods, c.monoLayMethods[k])
 	}
+	// Emit `k.fwd`, `k.bwd`, `k.vjp` `KernelDecl`s for any custom `grad k` blocks on root `@grad kernel def`s:
+	for _, sp := range c.gradSpecs {
+		if sp.IsCustom && sp.IsKernel && sp.IsRootPkg {
+			allKernels = append(allKernels, c.buildCustomKernelGradDecls(sp)...)
+		}
+	}
 
 	aliasMap := map[string]string{c.rootPkg.modName: c.rootPkg.modName}
 	for _, lp := range c.allPkgs {
@@ -2417,7 +2559,7 @@ func (c *scalaLayChecker) assembleCorpus() (*Corpus, error) {
 		}
 	}
 
-	return &Corpus{
+	corpus := &Corpus{
 		Dialect:  DialectScala,
 		Package:  c.rootPkg.pkgName,
 		Module:   c.rootPkg.modName,
@@ -2428,10 +2570,168 @@ func (c *scalaLayChecker) assembleCorpus() (*Corpus, error) {
 		Methods:  allMethods,
 		Kernels:  allKernels,
 		AliasMap: aliasMap,
-	}, nil
+	}
+	corpus.ScalaGradSpecs = sortScalaGradSpecsBottomUp(corpus, c.gradSpecs)
+	if len(corpus.ScalaGradSpecs) > 0 {
+		if scalaGradSynthHook != nil {
+			if err := scalaGradSynthHook(corpus); err != nil {
+				return nil, err
+			}
+		} else {
+			c.emitAstOnlyGradStubs(corpus)
+		}
+	}
+	return corpus, nil
 }
 
-func monoBodyUsesLayStageOps(b Body) bool {
+// emitAstOnlyGradStubs populates `IsSynthesized` type-consistent placeholder `Tape` and `fwd`/`bwd`/`vjp`
+// declarations when `pkg/ast` runs standalone (without `pkg/lam` registered) so `ValidateAndSortDAG` succeeds.
+func (c *scalaLayChecker) emitAstOnlyGradStubs(corpus *Corpus) {
+	shapeMap := corpus.ShapeMap()
+	for _, sp := range corpus.ScalaGradSpecs {
+		if sp.IsCustom || sp.Synthesized {
+			continue
+		}
+		impFrom := ""
+		if !sp.IsRootPkg {
+			impFrom = sp.Package
+		}
+		tapeSD := ShapeDecl{
+			Name:          sp.TapeShapeName,
+			Module:        sp.Module,
+			IsLay:         sp.IsStage,
+			IsSynthesized: true,
+			DimParams:     append([]string(nil), sp.DimParams...),
+			Slots:         []SlotDecl{{Name: "empty", Type: TypeExpr{Kind: TypeBuiltin, Name: "ZeroCot"}}},
+			ImportedFrom:  impFrom,
+		}
+		corpus.Shapes = append(corpus.Shapes, tapeSD)
+		shapeMap[tapeSD.Name] = tapeSD
+
+		var dimNames, pNames []string
+		for _, dp := range sp.DimParams {
+			dimNames = append(dimNames, "_dim_"+dp)
+		}
+		for _, p := range sp.Params {
+			pNames = append(pNames, p.Name)
+		}
+		zc := Expr{Kind: ExprZeroCot}
+		tapeCtor := Expr{
+			Kind:        ExprSend,
+			Receiver:    &Expr{Kind: ExprIdent, Sym: sp.TapeShapeName},
+			Selector:    "empty:",
+			Keywords:    []string{"empty:"},
+			Args:        []Expr{zc},
+			SendKind:    SendShapeCtor,
+			TargetShape: sp.TapeShapeName,
+		}
+		gradSD := shapeMap[sp.GradShapeName]
+		gradArgs := make([]Expr, len(gradSD.Slots))
+		var gKws []string
+		var gSel strings.Builder
+		for i, sl := range gradSD.Slots {
+			gKws = append(gKws, sl.Name+":")
+			gSel.WriteString(sl.Name + ":")
+			gradArgs[i] = makeAstStubExprForTypeExpr(shapeMap, sl.Type)
+		}
+		gradCtor := Expr{
+			Kind:        ExprSend,
+			Receiver:    &Expr{Kind: ExprIdent, Sym: sp.GradShapeName},
+			Selector:    gSel.String(),
+			Keywords:    gKws,
+			Args:        gradArgs,
+			SendKind:    SendShapeCtor,
+			TargetShape: sp.GradShapeName,
+		}
+		retStub := makeAstStubExprForTypeExpr(shapeMap, sp.ReturnType)
+		corpus.Methods = append(corpus.Methods,
+			MethodDecl{
+				Module:        sp.Module,
+				Selector:      sp.FwdMethodSel,
+				Params:        append(append([]string(nil), dimNames...), pNames...),
+				Body:          Body{Result: Expr{Kind: ExprTuple, Tuple: []Expr{retStub, tapeCtor}}},
+				IsLay:         sp.IsStage,
+				IsSynthesized: true,
+				ImportedFrom:  impFrom,
+			},
+			MethodDecl{
+				Module:        sp.Module,
+				Selector:      sp.BwdMethodSel,
+				Params:        append(append([]string(nil), dimNames...), "tape", "dOut"),
+				Body:          Body{Result: gradCtor},
+				IsLay:         sp.IsStage,
+				IsSynthesized: true,
+				ImportedFrom:  impFrom,
+			},
+			MethodDecl{
+				Module:        sp.Module,
+				Selector:      sp.VJPMethodSel,
+				Params:        append(append(append([]string(nil), dimNames...), pNames...), "dOut"),
+				Body:          Body{Result: gradCtor.Clone()},
+				IsLay:         sp.IsStage,
+				IsSynthesized: true,
+				ImportedFrom:  impFrom,
+			},
+		)
+	}
+}
+
+func makeAstStubExprForTypeExpr(shapeMap map[string]ShapeDecl, t TypeExpr) Expr {
+	switch t.Kind {
+	case TypeBuiltin:
+		switch t.Name {
+		case "f64":
+			z := Expr{Kind: ExprFloat, FloatVal: 0.0}
+			return MakePrimSend(DialectScala, OpToF64, &z)
+		case "f32", "Float":
+			z := Expr{Kind: ExprFloat, FloatVal: 0.0}
+			return MakePrimSend(DialectScala, OpToF32, &z)
+		case "i32":
+			return Expr{Kind: ExprInt, IntVal: 0}
+		case "bool":
+			return Expr{Kind: ExprBool, BoolVal: false}
+		default:
+			return Expr{Kind: ExprZeroCot}
+		}
+	case TypeTuple:
+		els := make([]Expr, len(t.Tuple))
+		for i, el := range t.Tuple {
+			els[i] = makeAstStubExprForTypeExpr(shapeMap, el)
+		}
+		return Expr{Kind: ExprTuple, Tuple: els}
+	case TypeArray:
+		el := makeAstStubExprForTypeExpr(shapeMap, *t.Elem)
+		n := Expr{Kind: ExprInt, IntVal: 1}
+		rng := MakePrimSend(DialectScala, OpIota, &n)
+		b := Body{Result: el}
+		lam := Expr{Kind: ExprBlock, BlockPars: []string{"_s"}, BlockBody: &b}
+		return MakePrimSend(DialectScala, OpMap, &rng, lam)
+	case TypeNamed:
+		if sd, ok := shapeMap[t.Name]; ok {
+			args := make([]Expr, len(sd.Slots))
+			var kws []string
+			var sel strings.Builder
+			for i, sl := range sd.Slots {
+				kws = append(kws, sl.Name+":")
+				sel.WriteString(sl.Name + ":")
+				args[i] = makeAstStubExprForTypeExpr(shapeMap, sl.Type)
+			}
+			r := Expr{Kind: ExprIdent, Sym: sd.Name}
+			return Expr{
+				Kind:        ExprSend,
+				Receiver:    &r,
+				Selector:    sel.String(),
+				Keywords:    kws,
+				Args:        args,
+				SendKind:    SendShapeCtor,
+				TargetShape: sd.Name,
+			}
+		}
+	}
+	return Expr{Kind: ExprZeroCot}
+}
+
+func bodyUsesLayStageOps(b Body) bool {
 	var walkExpr func(e Expr) bool
 	var walkBody func(body Body) bool
 	walkBody = func(body Body) bool {

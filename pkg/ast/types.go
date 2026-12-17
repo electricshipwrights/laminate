@@ -286,13 +286,14 @@ func KernelSymbolName(selector string) string {
 	return fmt.Sprintf("lam_%s_%d", strings.Join(mangled, "_"), arity)
 }
 
-// ScalaKernelSymbolName computes the injective v2 C99 & Metal function symbol `lam_<mangled_pkg>__<fn>` (§8.1).
+// ScalaKernelSymbolName computes the injective v2 C99 & Metal function symbol `lam_<mangled_pkg>__<fn>` (§8.1),
+// mapping `@grad` kernel projections `<fn>.fwd` / `<fn>.bwd` / `<fn>.vjp` to `lam_<mangled_pkg>__<fn>__fwd` etc.
 func ScalaKernelSymbolName(pkgName, fnName string) string {
 	mPkg := ManglePackageName(pkgName)
 	if mPkg == "" {
 		mPkg = "main"
 	}
-	return fmt.Sprintf("lam_%s__%s", mPkg, fnName)
+	return fmt.Sprintf("lam_%s__%s", mPkg, strings.ReplaceAll(fnName, ".", "__"))
 }
 
 // DimSpec represents an array dimension specification (`/* empty */` for `T[]`, or `DimAtom ('*' DimAtom)*`).
@@ -449,16 +450,17 @@ func (s SlotDecl) Clone() SlotDecl {
 
 // ShapeDecl represents `shape Name[Dims?] { Type slot. ... }` or Scala `case class Name(f1, ...)`.
 type ShapeDecl struct {
-	Name         string
-	Module       string
-	IsLay        bool
+	Name             string
+	Module           string
+	IsLay            bool
 	Untyped          bool // true for Scala `.lam` `case class`es without a companion `.lay` layout refinement
 	ScalaValueStruct bool // true for Scala `.lay` concrete-layout value `case class`es (supporting recursive `.toF64`/`.toF32` in registers per §5.1)
+	IsSynthesized    bool // true for compiler-synthesized in-memory `@grad` (`Grad`, `Tape`, `Struct.Cot`) shapes (`0` `L_static`)
 	DimParams        []string
-	Slots        []SlotDecl
-	ImportedFrom string
-	StartByte    int
-	EndByte      int
+	Slots            []SlotDecl
+	ImportedFrom     string
+	StartByte        int
+	EndByte          int
 }
 
 func (s ShapeDecl) Clone() ShapeDecl {
@@ -467,16 +469,17 @@ func (s ShapeDecl) Clone() ShapeDecl {
 		slots[i] = s.Slots[i].Clone()
 	}
 	return ShapeDecl{
-		Name:         s.Name,
-		Module:       s.Module,
+		Name:             s.Name,
+		Module:           s.Module,
 		IsLay:            s.IsLay,
 		Untyped:          s.Untyped,
 		ScalaValueStruct: s.ScalaValueStruct,
+		IsSynthesized:    s.IsSynthesized,
 		DimParams:        append([]string(nil), s.DimParams...),
-		Slots:        slots,
-		ImportedFrom: s.ImportedFrom,
-		StartByte:    s.StartByte,
-		EndByte:      s.EndByte,
+		Slots:            slots,
+		ImportedFrom:     s.ImportedFrom,
+		StartByte:        s.StartByte,
+		EndByte:          s.EndByte,
 	}
 }
 
@@ -516,19 +519,20 @@ func (c ConstDecl) Clone() ConstDecl {
 // MethodDecl represents either a `Receiver >> selector [ body ]` instance ply (`IsInstance == true`)
 // or a receiverless module-level helper ply `selector [ body ]` (`IsInstance == false`).
 type MethodDecl struct {
-	IsInstance   bool
-	IsLay        bool
-	Module       string
-	Receiver     string // non-empty iff IsInstance
-	Selector     string // e.g. "cis", "*", "fromPolarR:theta:"
-	IsBinary     bool
-	Keywords     []string
-	Params       []string
-	ParamClauses [][]string // Scala parameter clauses (e.g. `def f(a, b)(c)` -> `[["a","b"], ["c"]]`)
-	Body         Body
-	ImportedFrom string
-	StartByte    int
-	EndByte      int
+	IsInstance    bool
+	IsLay         bool
+	IsSynthesized bool // true for compiler-synthesized in-memory `@grad` methods (`0` `L_static`)
+	Module        string
+	Receiver      string // non-empty iff IsInstance
+	Selector      string // e.g. "cis", "*", "fromPolarR:theta:"
+	IsBinary      bool
+	Keywords      []string
+	Params        []string
+	ParamClauses  [][]string // Scala parameter clauses (e.g. `def f(a, b)(c)` -> `[["a","b"], ["c"]]`)
+	Body          Body
+	ImportedFrom  string
+	StartByte     int
+	EndByte       int
 }
 
 // Key returns a unique canonical dictionary key for this method across the import closure:
@@ -549,19 +553,20 @@ func (m MethodDecl) Clone() MethodDecl {
 		}
 	}
 	return MethodDecl{
-		IsInstance:   m.IsInstance,
-		IsLay:        m.IsLay,
-		Module:       m.Module,
-		Receiver:     m.Receiver,
-		Selector:     m.Selector,
-		IsBinary:     m.IsBinary,
-		Keywords:     append([]string(nil), m.Keywords...),
-		Params:       append([]string(nil), m.Params...),
-		ParamClauses: clauses,
-		Body:         m.Body.Clone(),
-		ImportedFrom: m.ImportedFrom,
-		StartByte:    m.StartByte,
-		EndByte:      m.EndByte,
+		IsInstance:    m.IsInstance,
+		IsLay:         m.IsLay,
+		IsSynthesized: m.IsSynthesized,
+		Module:        m.Module,
+		Receiver:      m.Receiver,
+		Selector:      m.Selector,
+		IsBinary:      m.IsBinary,
+		Keywords:      append([]string(nil), m.Keywords...),
+		Params:        append([]string(nil), m.Params...),
+		ParamClauses:  clauses,
+		Body:          m.Body.Clone(),
+		ImportedFrom:  m.ImportedFrom,
+		StartByte:     m.StartByte,
+		EndByte:       m.EndByte,
 	}
 }
 
@@ -577,16 +582,17 @@ func (p KernelParam) Clone() KernelParam {
 
 // KernelDecl represents `kernel selector -> ReturnType [ body ]`.
 type KernelDecl struct {
-	Module     string
-	IsLay      bool
-	Selector   string
-	DimParams  []string
-	Keywords   []string
-	Params     []KernelParam
-	ReturnType TypeExpr
-	Body       Body
-	StartByte  int
-	EndByte    int
+	Module        string
+	IsLay         bool
+	IsSynthesized bool // true for compiler-synthesized `@grad kernel def` `.fwd`/`.bwd`/`.vjp` projections (`0` `L_static`)
+	Selector      string
+	DimParams     []string
+	Keywords      []string
+	Params        []KernelParam
+	ReturnType    TypeExpr
+	Body          Body
+	StartByte     int
+	EndByte       int
 }
 
 func (k KernelDecl) Clone() KernelDecl {
@@ -595,16 +601,17 @@ func (k KernelDecl) Clone() KernelDecl {
 		params[i] = k.Params[i].Clone()
 	}
 	return KernelDecl{
-		Module:     k.Module,
-		IsLay:      k.IsLay,
-		Selector:   k.Selector,
-		DimParams:  append([]string(nil), k.DimParams...),
-		Keywords:   append([]string(nil), k.Keywords...),
-		Params:     params,
-		ReturnType: k.ReturnType.Clone(),
-		Body:       k.Body.Clone(),
-		StartByte:  k.StartByte,
-		EndByte:    k.EndByte,
+		Module:        k.Module,
+		IsLay:         k.IsLay,
+		IsSynthesized: k.IsSynthesized,
+		Selector:      k.Selector,
+		DimParams:     append([]string(nil), k.DimParams...),
+		Keywords:      append([]string(nil), k.Keywords...),
+		Params:        params,
+		ReturnType:    k.ReturnType.Clone(),
+		Body:          k.Body.Clone(),
+		StartByte:     k.StartByte,
+		EndByte:       k.EndByte,
 	}
 }
 
@@ -822,7 +829,72 @@ func ManglePackageName(pkg string) string {
 	return strings.ReplaceAll(pkg, ".", "__")
 }
 
-// Corpus holds a parsed, import-resolved, and DAG-sorted Value Smalltalk program.
+// ScalaGradSpec describes one concrete monomorphized `@grad` `.lay` `def` or `kernel def`
+// (either compiler-synthesized in memory or backed by a same-file custom `grad f { ... }` block).
+type ScalaGradSpec struct {
+	Package        string        // dotted Scala package name (e.g. "hydro.froude")
+	Module         string        // `Corpus` module name (e.g. "HydroFroude")
+	File           string        // defining `.lay` file label
+	IsRootPkg      bool          // true when declared in the root package
+	OrigName       string        // source `.lay` function name (e.g. "quad1Img", "sinc", "kochinRw")
+	MonoPrimalSel  string        // concrete monomorphized primal selector (`"quad1Img"`, `"sinc_lay_F64"`)
+	FloatParamName string        // optional `[T: Float]` formal name ("" when concrete)
+	FloatArgName   string        // concrete `"F32"` or `"F64"` bound to `FloatParamName`
+	DimParams      []string      // symbolic runtime dimensions `[M, N]` in declaration order
+	IsKernel       bool          // `@grad kernel def` vs `@grad def`
+	IsStage        bool          // true when parameters/return/body use runtime `Buf`/`Buf2D`/containers
+	IsCustom       bool          // true when overridden by a hand-written same-file `grad f { ... }` block
+	Params         []KernelParam // concrete primal parameters `(p1: T1, ..., pk: Tk)`
+	ParamClauses   [][]string    // source parameter clauses
+	ParamActive    []bool        // `true` iff parameter `i` has >= 1 float leaf (and appears in `Grad`)
+	ParamCotTypes  []TypeExpr    // concrete `Cot(Ti)` (`ZeroCot` when `!ParamActive[i]`)
+	ReturnType     TypeExpr      // concrete primal return type `Out`
+	OutCotType     TypeExpr      // concrete `Cot(Out)`
+	GradShapeName  string        // concrete `ShapeDecl.Name` for `f.Grad[...]` in `Corpus.Shapes`
+	TapeShapeName  string        // concrete `ShapeDecl.Name` for `f.Tape[...]` in `Corpus.Shapes`
+	CustomTapeType *TypeExpr     // underlying `TypeExpr` when `IsCustom == true`
+	ScalarFloat    string        // `""` on stage `Grad`, `"f32"` / `"f64"` when `+`/`*`/`dot` synthesized, `"+"` if `+` only
+	FwdMethodSel   string        // `MethodDecl.Selector` in `Module` (`""` if kernel-only without method)
+	BwdMethodSel   string        // `MethodDecl.Selector` in `Module`
+	VJPMethodSel   string        // `MethodDecl.Selector` in `Module`
+	FwdKernelSel   string        // `KernelDecl.Selector` (`"<fn>.fwd"` when `IsKernel && IsRootPkg`)
+	BwdKernelSel   string        // `KernelDecl.Selector` (`"<fn>.bwd"` when `IsKernel && IsRootPkg`)
+	VJPKernelSel   string        // `KernelDecl.Selector` (`"<fn>.vjp"` when `IsKernel && IsRootPkg`)
+	Synthesized    bool          // set to `true` after `pkg/lam` in-memory synthesis completes
+}
+
+func (s ScalaGradSpec) Clone() ScalaGradSpec {
+	out := s
+	out.DimParams = append([]string(nil), s.DimParams...)
+	if len(s.Params) > 0 {
+		out.Params = make([]KernelParam, len(s.Params))
+		for i := range s.Params {
+			out.Params[i] = s.Params[i].Clone()
+		}
+	}
+	if len(s.ParamClauses) > 0 {
+		out.ParamClauses = make([][]string, len(s.ParamClauses))
+		for i := range s.ParamClauses {
+			out.ParamClauses[i] = append([]string(nil), s.ParamClauses[i]...)
+		}
+	}
+	out.ParamActive = append([]bool(nil), s.ParamActive...)
+	if len(s.ParamCotTypes) > 0 {
+		out.ParamCotTypes = make([]TypeExpr, len(s.ParamCotTypes))
+		for i := range s.ParamCotTypes {
+			out.ParamCotTypes[i] = s.ParamCotTypes[i].Clone()
+		}
+	}
+	out.ReturnType = s.ReturnType.Clone()
+	out.OutCotType = s.OutCotType.Clone()
+	if s.CustomTapeType != nil {
+		ct := s.CustomTapeType.Clone()
+		out.CustomTapeType = &ct
+	}
+	return out
+}
+
+// Corpus holds a parsed, import-resolved, and DAG-sorted Value Smalltalk or Scala `.lam`/`.lay` program.
 type Corpus struct {
 	Dialect   SyntaxDialect
 	Package   string // dotted Scala package name (e.g. "stdlib.complex", "hydro.kochin")
@@ -835,6 +907,10 @@ type Corpus struct {
 	Kernels   []KernelDecl
 	AliasMap  map[string]string // root file's qualifier -> canonical `<ModuleName>`
 
+	// Concrete Scala `@grad` specifications (ordered bottom-up along the call DAG).
+	ScalaGradSpecs      []ScalaGradSpec
+	ScalaSynthesizedAux []MethodDecl // internal `__`-prefixed helper adjoints recorded for `@synthesized` dumps
+
 	// Full unpruned declaration snapshots populated by LoadCorpusFileForGrad so collision checks see all sibling declarations.
 	AllRawShapes  []ShapeDecl
 	AllRawMethods []MethodDecl
@@ -843,22 +919,30 @@ type Corpus struct {
 
 func (c *Corpus) Clone() *Corpus {
 	out := &Corpus{
-		Dialect:       c.Dialect,
-		Package:       c.Package,
-		Module:        c.Module,
-		IsLay:         c.IsLay,
-		Imports:       append([]ImportDecl(nil), c.Imports...),
-		Shapes:        make([]ShapeDecl, len(c.Shapes)),
-		Consts:        make([]ConstDecl, len(c.Consts)),
-		Methods:       make([]MethodDecl, len(c.Methods)),
-		Kernels:       make([]KernelDecl, len(c.Kernels)),
-		AliasMap:      make(map[string]string, len(c.AliasMap)),
-		AllRawShapes:  make([]ShapeDecl, len(c.AllRawShapes)),
-		AllRawMethods: make([]MethodDecl, len(c.AllRawMethods)),
-		AllRawKernels: make([]KernelDecl, len(c.AllRawKernels)),
+		Dialect:             c.Dialect,
+		Package:             c.Package,
+		Module:              c.Module,
+		IsLay:               c.IsLay,
+		Imports:             append([]ImportDecl(nil), c.Imports...),
+		Shapes:              make([]ShapeDecl, len(c.Shapes)),
+		Consts:              make([]ConstDecl, len(c.Consts)),
+		Methods:             make([]MethodDecl, len(c.Methods)),
+		Kernels:             make([]KernelDecl, len(c.Kernels)),
+		AliasMap:            make(map[string]string, len(c.AliasMap)),
+		ScalaGradSpecs:      make([]ScalaGradSpec, len(c.ScalaGradSpecs)),
+		ScalaSynthesizedAux: make([]MethodDecl, len(c.ScalaSynthesizedAux)),
+		AllRawShapes:        make([]ShapeDecl, len(c.AllRawShapes)),
+		AllRawMethods:       make([]MethodDecl, len(c.AllRawMethods)),
+		AllRawKernels:       make([]KernelDecl, len(c.AllRawKernels)),
 	}
 	for k, v := range c.AliasMap {
 		out.AliasMap[k] = v
+	}
+	for i := range c.ScalaGradSpecs {
+		out.ScalaGradSpecs[i] = c.ScalaGradSpecs[i].Clone()
+	}
+	for i := range c.ScalaSynthesizedAux {
+		out.ScalaSynthesizedAux[i] = c.ScalaSynthesizedAux[i].Clone()
 	}
 	for i := range c.Shapes {
 		out.Shapes[i] = c.Shapes[i].Clone()

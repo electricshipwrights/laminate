@@ -1218,6 +1218,12 @@ func (s Shape) SlotIndex(name string) int {
 
 // ShapeToTypeExpr converts a concrete or symbolic Shape back into an AST TypeExpr.
 func ShapeToTypeExpr(s Shape) ast.TypeExpr {
+	return ShapeToTypeExprWithShapes(nil, s)
+}
+
+// ShapeToTypeExprWithShapes converts a Shape back into an AST TypeExpr, reconstructing
+// `ValTypeArgs` on auto-lifted untyped `.lam` `ShapeDecl`s (such as `Dual2[P2]`).
+func ShapeToTypeExprWithShapes(shapeMap map[string]ast.ShapeDecl, s Shape) ast.TypeExpr {
 	switch s.Kind {
 	case KindFloat, KindFloatLit:
 		return ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "f32"}
@@ -1234,27 +1240,46 @@ func ShapeToTypeExpr(s Shape) ast.TypeExpr {
 			elems := make([]ast.TypeExpr, s.TupleArity)
 			cur := &s
 			for i := 0; i < s.TupleArity-1; i++ {
-				elems[i] = ShapeToTypeExpr(*cur.Left)
+				elems[i] = ShapeToTypeExprWithShapes(shapeMap, *cur.Left)
 				cur = cur.Right
 			}
-			elems[s.TupleArity-1] = ShapeToTypeExpr(*cur)
+			elems[s.TupleArity-1] = ShapeToTypeExprWithShapes(shapeMap, *cur)
 			return ast.TypeExpr{Kind: ast.TypeTuple, Tuple: elems}
 		}
 		// Flatten right-nested raw PairShape spine `{ a. { b. c } }` -> `{ a. b. c }` for clean formatting.
 		var elems []ast.TypeExpr
 		cur := &s
 		for cur.Kind == KindPair && cur.TupleArity == 0 {
-			elems = append(elems, ShapeToTypeExpr(*cur.Left))
+			elems = append(elems, ShapeToTypeExprWithShapes(shapeMap, *cur.Left))
 			cur = cur.Right
 		}
 		if cur.Kind == KindPair && cur.TupleArity >= 2 {
-			sub := ShapeToTypeExpr(*cur)
+			sub := ShapeToTypeExprWithShapes(shapeMap, *cur)
 			elems = append(elems, sub.Tuple...)
 		} else {
-			elems = append(elems, ShapeToTypeExpr(*cur))
+			elems = append(elems, ShapeToTypeExprWithShapes(shapeMap, *cur))
 		}
 		return ast.TypeExpr{Kind: ast.TypeTuple, Tuple: elems}
 	case KindShape:
+		if shapeMap != nil && len(s.SlotShapes) > 0 {
+			if sd, ok := shapeMap[s.ShapeName]; ok && sd.Untyped {
+				uniform := true
+				for i := 1; i < len(s.SlotShapes); i++ {
+					if !s.SlotShapes[i].Equal(s.SlotShapes[0]) {
+						uniform = false
+						break
+					}
+				}
+				if uniform {
+					valArg := ShapeToTypeExprWithShapes(shapeMap, s.SlotShapes[0])
+					return ast.TypeExpr{
+						Kind:        ast.TypeNamed,
+						Name:        s.ShapeName,
+						ValTypeArgs: []ast.TypeExpr{valArg},
+					}
+				}
+			}
+		}
 		var targs []ast.DimSpec
 		for _, a := range s.TypeArgs {
 			targs = append(targs, parseDimStringToSpec(a))
@@ -1265,7 +1290,7 @@ func ShapeToTypeExpr(s Shape) ast.TypeExpr {
 		}
 		return ast.TypeExpr{Kind: ast.TypeNamed, Name: s.ShapeName, TypeArgs: targs, Prec: prec}
 	case KindArray:
-		el := ShapeToTypeExpr(*s.Elem)
+		el := ShapeToTypeExprWithShapes(shapeMap, *s.Elem)
 		var dim ast.DimSpec
 		if s.ArrayLen > 0 {
 			dim = ast.DimSpec{Atoms: []string{strconv.Itoa(s.ArrayLen)}}

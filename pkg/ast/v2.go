@@ -197,15 +197,21 @@ func (c *Corpus) BodyCostUnits(b Body, selfType string) (int, int) {
 	return bodyCost(b)
 }
 
-// ComputeLedger computes the exact §6 static cost ledger of `c`.
+// ComputeLedger computes the exact §6 / §8.2 static cost ledger of `c` (excluding compiler-synthesized in-memory `@grad` declarations).
 func (c *Corpus) ComputeLedger() CorpusLedger {
+	userShapeCount := 0
+	for _, s := range c.Shapes {
+		if !s.IsSynthesized {
+			userShapeCount++
+		}
+	}
 	led := CorpusLedger{
-		ShapeCount:     len(c.Shapes),
+		ShapeCount:     userShapeCount,
 		ConstCount:     len(c.Consts),
 		EntryUnitsByID: make(map[string]int, len(c.Kernels)),
 	}
-	// Each `shape` declaration pays +0.15 (3 plumbing units) framing; slot type annotations pay 0.00.
-	led.ShapePlumbUnits = 3 * len(c.Shapes)
+	// Each `shape` / `case class` declaration pays +0.15 (3 plumbing units) framing; slot type annotations pay 0.00.
+	led.ShapePlumbUnits = 3 * userShapeCount
 
 	// Each top-level `Const := expr.` pays +0.15 (3 plumbing units) framing + expr AST cost.
 	for _, cd := range c.Consts {
@@ -216,6 +222,9 @@ func (c *Corpus) ComputeLedger() CorpusLedger {
 
 	// Helper plies pay +2.00 (40 compute units) framing + body AST cost.
 	for _, md := range c.Methods {
+		if md.IsSynthesized {
+			continue
+		}
 		selfT := ""
 		if md.IsInstance {
 			led.InstanceMethods++
@@ -231,6 +240,9 @@ func (c *Corpus) ComputeLedger() CorpusLedger {
 
 	// `kernel` entrypoints pay +1.00 (20 compute units) framing + body AST cost; parameter/return TypeExprs pay 0.00.
 	for _, kd := range c.Kernels {
+		if kd.IsSynthesized {
+			continue
+		}
 		cU, pU := c.BodyCostUnits(kd.Body, "")
 		cU += 20 // +1.00 kernel framing
 		led.EntryCompUnits += cU

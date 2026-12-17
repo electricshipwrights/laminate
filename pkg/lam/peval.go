@@ -94,6 +94,16 @@ type PEOptions struct {
 	// UnrollDynamicFixedArrays populates element handles `p at: 0 .. n-1` on fixed-length (`<= MaxUnrollTripProduct`)
 	// input array parameters so host-side `Arr` folds/maps reading active `.lay` buffers unroll before AD gather extraction.
 	UnrollDynamicFixedArrays bool
+	// OpaqueMethods keeps calls to the listed module methods (`Module.Selector`) as opaque residual
+	// `SendModuleMethod` calls instead of inlining their primal bodies (used during AD lowering so custom
+	// `grad` overrides fire at every transitive call site per §7.2).
+	OpaqueMethods map[string]PEOpaqueMethodSig
+}
+
+// PEOpaqueMethodSig describes the concrete parameter and return shapes of an opaque module method in `PEOptions`.
+type PEOpaqueMethodSig struct {
+	ParamShapes []Shape
+	OutShape    Shape
 }
 
 // PEResult holds the partially evaluated `ast.Body`, augmented `*ast.Corpus`, and pre-evaluated `Known` constant values.
@@ -2692,6 +2702,56 @@ func (pe *partialEvaluator) evalSend(b *peBuilder, e ast.Expr, env *peEnv) (peVa
 
 	case ast.SendModuleMethod:
 		mk := e.TargetModule + "." + e.Selector
+		if sig, isOpaque := pe.opts.OpaqueMethods[mk]; isOpaque {
+			if len(args) != len(sig.ParamShapes) {
+				return peVal{}, fmt.Errorf("opaque method %s expects %d args, got %d", mk, len(sig.ParamShapes), len(args))
+			}
+			var combinedFault FaultMask
+			var faultMsg string
+			for _, av := range args {
+				if fm, fmsg := firstFaultInVal(av); fm != FaultNone {
+					combinedFault |= fm
+					if faultMsg == "" {
+						faultMsg = fmsg
+					}
+				}
+			}
+			buildCall := func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
+				argExprs := make([]ast.Expr, len(args))
+				for i, av := range args {
+					cv, err := pe.coerceValToShape(tb, av, sig.ParamShapes[i])
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					ae, err := pe.valToExpr(tb, cv, allowLazyFault)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					argExprs[i] = ae
+				}
+				r := ast.Expr{Kind: ast.ExprIdent, Sym: e.TargetModule}
+				return ast.Expr{
+					Kind:         ast.ExprSend,
+					Receiver:     &r,
+					Selector:     e.Selector,
+					Keywords:     e.Keywords,
+					Args:         argExprs,
+					SendKind:     ast.SendModuleMethod,
+					TargetModule: e.TargetModule,
+				}, nil
+			}
+			if combinedFault != FaultNone {
+				return peAttachLazyExprToFaultVal(peFaultWithShape(sig.OutShape, combinedFault, faultMsg), func(fb *peBuilder) (ast.Expr, error) {
+					return buildCall(fb, true)
+				}), nil
+			}
+			callExpr, err := buildCall(b, false)
+			if err != nil {
+				return peVal{}, err
+			}
+			bound := b.bind("om", callExpr)
+			return peMakeDynamicParam(bound, sig.OutShape), nil
+		}
 		md, ok := pe.modMethods[mk]
 		if !ok {
 			return peVal{}, fmt.Errorf("unknown module method %q", mk)

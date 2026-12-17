@@ -86,7 +86,7 @@ func IsLayValueShape(shapeMap map[string]ast.ShapeDecl, s Shape) bool {
 		if len(s.TypeArgs) > 0 {
 			return false
 		}
-		if sd, ok := shapeMap[s.ShapeName]; ok && len(sd.DimParams) > 0 {
+		if sd, ok := shapeMap[s.ShapeName]; ok && shapeDeclIsLayContainer(sd) {
 			return false
 		}
 		for _, sl := range s.SlotShapes {
@@ -731,16 +731,30 @@ func AnalyzeLayAssociativeFold(
 
 	constCache := map[string]layAssocVal{}
 	modMethods := c.ModuleMethodMap()
+	bodyDepth := 0
 
 	var evalBody func(b ast.Body, e *layAssocEnv) (layAssocVal, error)
 	var evalExpr func(ex ast.Expr, e *layAssocEnv) (layAssocVal, error)
 
 	evalBody = func(b ast.Body, e *layAssocEnv) (layAssocVal, error) {
+		curDepth := bodyDepth
+		bodyDepth++
+		defer func() { bodyDepth = curDepth }()
+		localSeq := 0
 		scope := e.clone()
+		var localTemps []string
+		var localAssigns []ast.AssignStmt
 		for _, a := range b.Assigns {
 			v, err := evalExpr(a.Value, scope)
 			if err != nil {
 				return layAssocVal{}, err
+			}
+			if a.Value.Kind != ast.ExprIdent && isPureAssocElemOnly(v) && !isRuntimeBufAssocVal(v) && !isTrivialAssocElemAtom(v) {
+				localSeq++
+				tmp := fmt.Sprintf("_ae_%d_%d", curDepth, localSeq)
+				localTemps = append(localTemps, tmp)
+				localAssigns = append(localAssigns, ast.AssignStmt{Var: tmp, Value: assocElemValToExpr(dialect, v)})
+				v = makeAssocElemVal(dialect, DefaultConcreteShape(v.shape), astIdent(tmp))
 			}
 			if a.Var != "" {
 				scope.vars[a.Var] = v
@@ -764,7 +778,14 @@ func AnalyzeLayAssociativeFold(
 				}
 			}
 		}
-		return evalExpr(b.Result, scope)
+		res, err := evalExpr(b.Result, scope)
+		if err != nil {
+			return layAssocVal{}, err
+		}
+		if len(localAssigns) > 0 {
+			res = wrapAssocValWithLocalAssigns(dialect, res, localTemps, localAssigns)
+		}
+		return res, nil
 	}
 
 	evalExpr = func(ex ast.Expr, e *layAssocEnv) (layAssocVal, error) {
@@ -898,13 +919,46 @@ func AnalyzeLayAssociativeFold(
 				if md.IsLay {
 					return layAssocVal{}, fmt.Errorf("per-thread .lay %s block cannot invoke .lay stage method %q", foldName, mk)
 				}
-				callee := &layAssocEnv{vars: make(map[string]layAssocVal, len(md.Params))}
-				for i, p := range md.Params {
+				evaledArgs := make([]layAssocVal, len(md.Params))
+				allPureElem := true
+				for i := range md.Params {
 					av, err := evalExpr(ex.Args[i], e)
 					if err != nil {
 						return layAssocVal{}, err
 					}
-					callee.vars[p] = av
+					evaledArgs[i] = av
+					if !isPureAssocElemOnly(av) || isRuntimeBufAssocVal(av) {
+						allPureElem = false
+					}
+				}
+				if allPureElem {
+					argShapes := make([]Shape, len(evaledArgs))
+					argExprs := make([]ast.Expr, len(evaledArgs))
+					for i, av := range evaledArgs {
+						argShapes[i] = DefaultConcreteShape(av.shape)
+						argExprs[i] = assocElemValToExpr(dialect, av)
+					}
+					peRes, peErr := PartialEvalBody(c, md.Body, false, Shape{}, md.Params, argShapes, PEOptions{
+						HoistInlineConstArrays:   false,
+						ForbidRuntimeBufferLoops: true,
+					})
+					if peErr == nil && IsLayValueShape(shapeMap, DefaultConcreteShape(peRes.OutShape)) {
+						r := astIdent(ex.TargetModule)
+						callExpr := ast.Expr{
+							Kind:         ast.ExprSend,
+							Receiver:     &r,
+							Selector:     ex.Selector,
+							Keywords:     ex.Keywords,
+							Args:         argExprs,
+							SendKind:     ast.SendModuleMethod,
+							TargetModule: ex.TargetModule,
+						}
+						return makeAssocElemVal(dialect, DefaultConcreteShape(peRes.OutShape), callExpr), nil
+					}
+				}
+				callee := &layAssocEnv{vars: make(map[string]layAssocVal, len(md.Params))}
+				for i, p := range md.Params {
+					callee.vars[p] = evaledArgs[i]
 				}
 				return evalBody(md.Body, callee)
 			}
@@ -1097,6 +1151,26 @@ func AnalyzeLayAssociativeFold(
 					els[i] = layAssocVal{shape: ScalarShape(KindInt), tag: assocElemOnly, expr: astInt(i)}
 				}
 				return layAssocVal{shape: ArrayShape(n, ScalarShape(KindInt)), elems: els}, nil
+			}
+
+			// Implicit algebraic root claim `x.solves(resTol) { s => residual }`:
+			if op == ast.OpSolves && len(args) == 2 && args[1].shape.Kind == KindQuot && len(args[1].quotPars) == 1 {
+				qe := args[1].quotEnv.clone()
+				sPar := args[1].quotPars[0]
+				qe.vars[sPar] = makeAssocElemVal(dialect, DefaultConcreteShape(recv.shape), astIdent(sPar))
+				resVal, rErr := evalBody(*args[1].quotBody, qe)
+				if rErr != nil {
+					return layAssocVal{}, rErr
+				}
+				if !isPureAssocElemOnly(recv) || !isPureAssocElemOnly(args[0]) || !isPureAssocElemOnly(resVal) {
+					return makeAssocTaintedVal(recv.shape, "solves depends on accumulator"), nil
+				}
+				solvesExpr := astPrimD(dialect, ast.OpSolves,
+					assocElemValToExpr(dialect, recv),
+					assocElemValToExpr(dialect, args[0]),
+					astBlock([]string{sPar}, ast.Body{Result: assocElemValToExpr(dialect, resVal)}),
+				)
+				return makeAssocElemVal(dialect, DefaultConcreteShape(recv.shape), solvesExpr), nil
 			}
 
 			// Scalar primitives:
@@ -1396,7 +1470,7 @@ func evalAssocArrayPrim(
 		if other.shape.Kind != KindArray || len(other.elems) != n {
 			return layAssocVal{}, fmt.Errorf("%s: length mismatch", op.Format(dialect))
 		}
-		pSh := PairShape(*recv.shape.Elem, *other.shape.Elem)
+		pSh := TupleShape([]Shape{*recv.shape.Elem, *other.shape.Elem})
 		els := make([]layAssocVal, n)
 		for i := 0; i < n; i++ {
 			l, r := recv.elems[i], other.elems[i]
@@ -1735,4 +1809,172 @@ func coerceCandKeyExpr(dialect ast.SyntaxDialect, e ast.Expr, haveKind, wantKind
 
 func init() {
 	_ = strings.Join
+}
+
+func isPureAssocElemOnly(v layAssocVal) bool {
+	switch v.shape.Kind {
+	case KindQuot:
+		return false
+	case KindPair:
+		return v.left != nil && v.right != nil && isPureAssocElemOnly(*v.left) && isPureAssocElemOnly(*v.right)
+	case KindShape:
+		for _, f := range v.fields {
+			if !isPureAssocElemOnly(f) {
+				return false
+			}
+		}
+		return true
+	case KindArray:
+		if v.shape.ArrayLen == 0 {
+			return v.tag == assocElemOnly && !v.lazyGuard
+		}
+		for _, el := range v.elems {
+			if !isPureAssocElemOnly(el) {
+				return false
+			}
+		}
+		return true
+	default:
+		return v.tag == assocElemOnly && !v.lazyGuard
+	}
+}
+
+func isRuntimeBufAssocVal(v layAssocVal) bool {
+	switch v.shape.Kind {
+	case KindArray:
+		return v.shape.ArrayLen == 0 || (len(v.elems) > 0 && isRuntimeBufAssocVal(v.elems[0]))
+	case KindPair:
+		return (v.left != nil && isRuntimeBufAssocVal(*v.left)) || (v.right != nil && isRuntimeBufAssocVal(*v.right))
+	case KindShape:
+		for _, f := range v.fields {
+			if isRuntimeBufAssocVal(f) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTrivialAssocElemAtom(v layAssocVal) bool {
+	switch v.shape.Kind {
+	case KindPair, KindShape, KindArray, KindQuot:
+		return false
+	default:
+		k := v.expr.Kind
+		return k == ast.ExprIdent || k == ast.ExprInt || k == ast.ExprFloat || k == ast.ExprBool || k == ast.ExprZeroCot
+	}
+}
+
+func assocElemValToExpr(dialect ast.SyntaxDialect, v layAssocVal) ast.Expr {
+	switch v.shape.Kind {
+	case KindPair:
+		return astTuple2(assocElemValToExpr(dialect, *v.left), assocElemValToExpr(dialect, *v.right))
+	case KindShape:
+		sh := DefaultConcreteShape(v.shape)
+		fields := make([]ast.Expr, len(v.fields))
+		for i, f := range v.fields {
+			fields[i] = assocElemValToExpr(dialect, f)
+		}
+		return astShapeCtor(sh, fields)
+	case KindArray:
+		if v.shape.ArrayLen == 0 {
+			return v.expr
+		}
+		var leaves []ast.Expr
+		for _, el := range v.elems {
+			leaves = append(leaves, assocElemValToExpr(dialect, el))
+		}
+		if len(leaves) == 0 {
+			return astZeroCot()
+		}
+		if dialect == ast.DialectScala {
+			return ast.MakeArrLit(leaves...)
+		}
+		idxName := "__arr_i"
+		sel := leaves[len(leaves)-1]
+		for i := len(leaves) - 2; i >= 0; i-- {
+			sel = astPrimD(dialect, ast.OpSelect, astPrimD(dialect, ast.OpEq, astIdent(idxName), astInt(i)), leaves[i], sel)
+		}
+		return astPrimD(dialect, ast.OpMap, astPrimD(dialect, ast.OpIota, astInt(len(leaves))),
+			astBlock([]string{idxName}, ast.Body{Result: sel}),
+		)
+	default:
+		if v.shape.Kind == KindFloat64 && v.expr.Kind == ast.ExprFloat {
+			return astPrimD(dialect, ast.OpToF64, v.expr)
+		}
+		return v.expr
+	}
+}
+
+func wrapExprWithPrunedLocalAssigns(dialect ast.SyntaxDialect, localSet map[string]bool, localTemps []string, localAssigns []ast.AssignStmt, expr ast.Expr) ast.Expr {
+	free := map[string]bool{}
+	collectAllLowerIdentsInExpr(expr, free)
+	usesAny := false
+	for id := range free {
+		if localSet[id] {
+			usesAny = true
+			break
+		}
+	}
+	if !usesAny {
+		return expr
+	}
+	keptTemps, keptStmts := pruneDeadPrimalStmts(localTemps, localAssigns, free)
+	if len(keptStmts) == 0 {
+		return expr
+	}
+	return astPrimD(dialect, ast.OpApplyQuot, astBlock(nil, ast.Body{
+		Temps:   keptTemps,
+		Assigns: keptStmts,
+		Result:  expr,
+	}))
+}
+
+func wrapAssocValWithLocalAssigns(dialect ast.SyntaxDialect, v layAssocVal, localTemps []string, localAssigns []ast.AssignStmt) layAssocVal {
+	localSet := make(map[string]bool, len(localTemps))
+	for _, t := range localTemps {
+		localSet[t] = true
+	}
+	var walk func(cur layAssocVal) layAssocVal
+	walk = func(cur layAssocVal) layAssocVal {
+		switch cur.shape.Kind {
+		case KindQuot:
+			return cur
+		case KindPair:
+			if cur.left != nil && cur.right != nil {
+				l := walk(*cur.left)
+				r := walk(*cur.right)
+				cur.left = &l
+				cur.right = &r
+			}
+			return cur
+		case KindShape:
+			if len(cur.fields) > 0 {
+				flds := make([]layAssocVal, len(cur.fields))
+				for i, f := range cur.fields {
+					flds[i] = walk(f)
+				}
+				cur.fields = flds
+			}
+			return cur
+		case KindArray:
+			if cur.shape.ArrayLen == 0 {
+				return cur
+			}
+			els := make([]layAssocVal, len(cur.elems))
+			for i, el := range cur.elems {
+				els[i] = walk(el)
+			}
+			cur.elems = els
+			return cur
+		default:
+			cur.expr = wrapExprWithPrunedLocalAssigns(dialect, localSet, localTemps, localAssigns, cur.expr)
+			cur.candKeyExpr = wrapExprWithPrunedLocalAssigns(dialect, localSet, localTemps, localAssigns, cur.candKeyExpr)
+			if cur.hasFilter {
+				cur.filterExpr = wrapExprWithPrunedLocalAssigns(dialect, localSet, localTemps, localAssigns, cur.filterExpr)
+			}
+			return cur
+		}
+	}
+	return walk(v)
 }

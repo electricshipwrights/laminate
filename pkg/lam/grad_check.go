@@ -52,6 +52,14 @@ type LamGradResult struct {
 }
 
 func isSynthesizedVJPKernel(kernMap map[string]ast.KernelDecl, sel string) bool {
+	for _, suf := range []string{".fwd", ".bwd", ".vjp"} {
+		if strings.HasSuffix(sel, suf) && len(sel) > len(suf) {
+			base := strings.TrimSuffix(sel, suf)
+			if _, ok := kernMap[base]; ok {
+				return true
+			}
+		}
+	}
 	if strings.HasSuffix(sel, "vjp:") && len(sel) > len("vjp:") {
 		base := strings.TrimSuffix(sel, "vjp:")
 		if _, ok := kernMap[base]; ok {
@@ -289,10 +297,17 @@ func countTotalFloatLeaves(s Shape) int {
 }
 
 func resolveConcreteVJPShapes(c *ast.Corpus, vjpKD ast.KernelDecl, vjpInVals []Value) ([]Shape, Shape, error) {
+	return resolveConcreteVJPShapesWithDims(c, vjpKD, vjpInVals, nil)
+}
+
+func resolveConcreteVJPShapesWithDims(c *ast.Corpus, vjpKD ast.KernelDecl, vjpInVals []Value, extraDims map[string]int) ([]Shape, Shape, error) {
 	if len(vjpInVals) != len(vjpKD.Params) {
 		return nil, Shape{}, fmt.Errorf("VJP kernel %s expects %d inputs, got %d", vjpKD.Selector, len(vjpKD.Params), len(vjpInVals))
 	}
 	dims := map[string]int{}
+	for k, v := range extraDims {
+		dims[k] = v
+	}
 	anonBind := 0
 	var bind func(t ast.TypeExpr, v Value) error
 	bind = func(t ast.TypeExpr, v Value) error {
@@ -690,12 +705,18 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 		return nil, fmt.Errorf("invalid backend %q (expected \"vm\", \"c\", \"c-emu\", \"metal\", \"both\", or \"all\")", backend)
 	}
 	InitLamPrimitives()
+	if c != nil && c.Dialect == ast.DialectScala {
+		if err := SynthesizeScalaCorpusGrads(c); err != nil {
+			return nil, err
+		}
+	}
 	if err := c.ValidateAndSortDAG(); err != nil {
 		return nil, err
 	}
 	kernMap := c.KernelMap()
 
 	runVM := backend == "vm" || backend == "both" || backend == "all"
+	runC := backend == "c" || backend == "both" || backend == "all"
 	runCEmu := backend == "c-emu" || backend == "all"
 	runMetal := backend == "metal" || backend == "all"
 
@@ -764,7 +785,23 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 		cWork := c
 		var vjpKD ast.KernelDecl
 		synthesized := false
-		if existingVJP, ok := kernMap[vjpSel]; ok && len(p.GradActive) == 0 {
+		if c.Dialect == ast.DialectScala {
+			vjpSel = kd.Selector + ".vjp"
+			existingVJP, ok := kernMap[vjpSel]
+			if !ok {
+				results = append(results, LamGradResult{
+					ProblemID:  p.ID,
+					Skipped:    true,
+					SkipReason: "kernel not annotated @grad",
+					Tol:        tol,
+					IsG3:       isG3,
+					G3Budget:   budget,
+				})
+				continue
+			}
+			vjpKD = existingVJP
+			synthesized = existingVJP.IsSynthesized
+		} else if existingVJP, ok := kernMap[vjpSel]; ok && len(p.GradActive) == 0 {
 			vjpKD = existingVJP
 		} else {
 			gr, err := DifferentiateTarget(c, "kernel."+kd.Selector, GradOptions{
@@ -891,7 +928,7 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 		}
 
 		if cWork.IsLay {
-			if fatalErr := verifyLayProblemGrad(cWork, kd, vjpKD, p, tol, runVM, runCEmu, runMetal, &res); fatalErr != nil {
+			if fatalErr := verifyLayProblemGrad(cWork, kd, vjpKD, p, tol, runVM, runC, runCEmu, runMetal, &res); fatalErr != nil {
 				return nil, fatalErr
 			}
 			if res.Error != "" && firstErr == nil {
@@ -1123,5 +1160,328 @@ func VerifyLamCorpusGrad(c *ast.Corpus, probs []LamProblem, requireAll bool, bac
 		}
 		results = append(results, res)
 	}
+
+	if c != nil && c.Dialect == ast.DialectScala {
+		if err := verifyScalaCustomGradBlocks(c, probs, runVM, runC, runCEmu, runMetal, &results, &firstErr); err != nil {
+			return nil, err
+		}
+	}
 	return results, firstErr
+}
+
+// verifyScalaCustomGradBlocks directly FD-checks same-file custom `grad f` override blocks (including both
+// `F32` and `F64` instantiations when `f` declares `[T: Float]`, `docs/language.md` §7.2 line 382).
+func verifyScalaCustomGradBlocks(
+	c *ast.Corpus,
+	probs []LamProblem,
+	runVM, runC, runCEmu, runMetal bool,
+	results *[]LamGradResult,
+	firstErr *error,
+) error {
+	probByID := map[string]LamProblem{}
+	for _, p := range probs {
+		probByID[p.ID] = p
+	}
+	for _, sp := range c.ScalaGradSpecs {
+		if !sp.IsCustom || sp.IsKernel || !sp.IsRootPkg {
+			continue
+		}
+		probLabel := sp.OrigName
+		if sp.FloatParamName != "" && sp.FloatArgName != "" {
+			probLabel = fmt.Sprintf("%s[%s]", sp.OrigName, sp.FloatArgName)
+		}
+
+		// Build synthetic root kernels delegating to `MonoPrimalSel`, `FwdMethodSel`, `BwdMethodSel`, and `VJPMethodSel`:
+		cCustom := c.Clone()
+		pNames := make([]string, len(sp.Params))
+		for i, p := range sp.Params {
+			pNames[i] = p.Name
+		}
+		dOutName := uniqueParamName("dOut", pNames)
+		primalSel := "__custom_check__" + sp.MonoPrimalSel
+		tapeSD := cCustom.ShapeMap()[sp.TapeShapeName]
+		gradSD := cCustom.ShapeMap()[sp.GradShapeName]
+		tapeTy := ShapeToTypeExprForLay(tapeSD)
+		gradTy := ShapeToTypeExprForLay(gradSD)
+
+		primalKD := ast.KernelDecl{
+			Module:     sp.Module,
+			IsLay:      true,
+			Selector:   primalSel,
+			DimParams:  append([]string(nil), sp.DimParams...),
+			Params:     append([]ast.KernelParam(nil), sp.Params...),
+			ReturnType: sp.ReturnType.Clone(),
+			Body:       makeScalaModuleDelegateBody(sp.Module, sp.MonoPrimalSel, sp.DimParams, pNames),
+		}
+		fwdKD := ast.KernelDecl{
+			Module:        sp.Module,
+			IsLay:         true,
+			IsSynthesized: true,
+			Selector:      primalSel + ".fwd",
+			DimParams:     append([]string(nil), sp.DimParams...),
+			Params:        append([]ast.KernelParam(nil), sp.Params...),
+			ReturnType:    ast.TypeExpr{Kind: ast.TypeTuple, Tuple: []ast.TypeExpr{sp.ReturnType.Clone(), tapeTy}},
+			Body:          makeScalaModuleDelegateBody(sp.Module, sp.FwdMethodSel, sp.DimParams, pNames),
+		}
+		bwdKD := ast.KernelDecl{
+			Module:        sp.Module,
+			IsLay:         true,
+			IsSynthesized: true,
+			Selector:      primalSel + ".bwd",
+			DimParams:     append([]string(nil), sp.DimParams...),
+			Params: []ast.KernelParam{
+				{Name: "tape", Type: tapeTy},
+				{Name: "dOut", Type: sp.OutCotType.Clone()},
+			},
+			ReturnType: gradTy,
+			Body:       makeScalaModuleDelegateBody(sp.Module, sp.BwdMethodSel, sp.DimParams, []string{"tape", "dOut"}),
+		}
+		vjpKD := ast.KernelDecl{
+			Module:        sp.Module,
+			IsLay:         true,
+			IsSynthesized: true,
+			Selector:      primalSel + ".vjp",
+			DimParams:     append([]string(nil), sp.DimParams...),
+			Params:        append(append([]ast.KernelParam(nil), sp.Params...), ast.KernelParam{Name: dOutName, Type: sp.OutCotType.Clone()}),
+			ReturnType:    gradTy,
+			Body:          makeScalaModuleDelegateBody(sp.Module, sp.VJPMethodSel, sp.DimParams, append(append([]string(nil), pNames...), dOutName)),
+		}
+		cCustom.Kernels = append(cCustom.Kernels, primalKD, fwdKD, bwdKD, vjpKD)
+		if err := cCustom.ValidateAndSortDAG(); err != nil {
+			return err
+		}
+
+		// Use named `problems.json` fixture if provided, otherwise synthesize 3 deterministic seeded test cases:
+		var synthProb LamProblem
+		if pMatch, ok := probByID[probLabel]; ok {
+			synthProb = pMatch
+		} else if pMatch, ok := probByID[sp.MonoPrimalSel]; ok {
+			synthProb = pMatch
+		} else if pMatch, ok := probByID[sp.OrigName]; ok && sp.FloatParamName == "" {
+			synthProb = pMatch
+		} else {
+			tcList, err := buildDeterministicCustomGradTests(cCustom, sp, 3)
+			if err != nil {
+				return err
+			}
+			synthProb = LamProblem{
+				ID:    probLabel,
+				Tol:   DefaultG2Tol,
+				Tests: tcList,
+			}
+		}
+		tol := synthProb.Tol
+		if tol == 0 {
+			tol = DefaultG2Tol
+		}
+
+		if synthProb.GradSkip {
+			reason := strings.TrimSpace(synthProb.GradSkipReason)
+			if reason == "" {
+				msg := "grad_skip=true requires a non-empty \"grad_skip_reason\" justification"
+				*results = append(*results, LamGradResult{
+					ProblemID:   probLabel,
+					VJPSelector: probLabel + ".vjp",
+					Total:       len(synthProb.Tests),
+					Tol:         tol,
+					Error:       msg,
+				})
+				if *firstErr == nil {
+					*firstErr = fmt.Errorf("custom grad %s: %s", probLabel, msg)
+				}
+				continue
+			}
+			*results = append(*results, LamGradResult{
+				ProblemID:   probLabel,
+				VJPSelector: probLabel + ".vjp",
+				Skipped:     true,
+				SkipReason:  reason,
+				Tol:         tol,
+			})
+			continue
+		}
+
+		validTotal := 0
+		var missingTestSkipErr string
+		var testSkipReasons []string
+		for tIdx, tc := range synthProb.Tests {
+			if tc.GradSkip {
+				r := strings.TrimSpace(tc.GradSkipReason)
+				if r == "" {
+					r = strings.TrimSpace(synthProb.GradSkipReason)
+				}
+				if r == "" {
+					missingTestSkipErr = fmt.Sprintf("test #%d: grad_skip=true requires a non-empty \"grad_skip_reason\" justification", tIdx+1)
+					break
+				}
+				testSkipReasons = append(testSkipReasons, r)
+				continue
+			}
+			if strings.TrimSpace(tc.Fault) == "" {
+				validTotal++
+			}
+		}
+		if missingTestSkipErr != "" {
+			*results = append(*results, LamGradResult{
+				ProblemID:   probLabel,
+				VJPSelector: probLabel + ".vjp",
+				Total:       len(synthProb.Tests),
+				Tol:         tol,
+				Error:       missingTestSkipErr,
+			})
+			if *firstErr == nil {
+				*firstErr = fmt.Errorf("custom grad %s: %s", probLabel, missingTestSkipErr)
+			}
+			continue
+		}
+		if validTotal == 0 {
+			skipReason := "no non-fault primal tests to differentiate"
+			if len(testSkipReasons) > 0 {
+				skipReason = testSkipReasons[0]
+			}
+			*results = append(*results, LamGradResult{
+				ProblemID:   probLabel,
+				VJPSelector: probLabel + ".vjp",
+				Skipped:     true,
+				SkipReason:  skipReason,
+				Tol:         tol,
+			})
+			continue
+		}
+
+		res := LamGradResult{
+			ProblemID:   probLabel,
+			VJPSelector: probLabel + ".vjp",
+			Synthesized: false,
+			Total:       validTotal,
+			Tol:         tol,
+		}
+		if fatalErr := verifyLayProblemGrad(cCustom, primalKD, vjpKD, synthProb, tol, runVM, runC, runCEmu, runMetal, &res); fatalErr != nil {
+			return fatalErr
+		}
+		res.VJPSelector = probLabel + ".vjp"
+		if res.Error != "" && *firstErr == nil {
+			*firstErr = fmt.Errorf("custom grad %s %s", probLabel, res.Error)
+		}
+		*results = append(*results, res)
+	}
+	return nil
+}
+
+func buildDeterministicCustomGradTests(c *ast.Corpus, sp ast.ScalaGradSpec, numCases int) ([]LamTestCase, error) {
+	shapeMap := c.ShapeMap()
+	cases := make([]LamTestCase, numCases)
+	for ci := 0; ci < numCases; ci++ {
+		dimMap := map[string]int{}
+		for di, dp := range sp.DimParams {
+			dimMap[dp] = 3 + ci + di
+		}
+		seedIdx := ci*37 + 1
+		var buildJSON func(ty ast.TypeExpr) (any, error)
+		buildJSON = func(ty ast.TypeExpr) (any, error) {
+			switch ty.Kind {
+			case ast.TypeBuiltin:
+				switch ty.Name {
+				case "f32", "Float", "f64":
+					// Smooth non-zero seeded values in `[0.25, 1.35]` avoiding `0` singularities:
+					v := 0.35 + 0.21*float64(seedIdx%5) + 0.07*math.Sin(1.3*float64(seedIdx))
+					if seedIdx%2 == 1 {
+						v = -v
+					}
+					seedIdx++
+					if ty.Name != "f64" {
+						v = float64(float32(v))
+					}
+					return v, nil
+				case "i32":
+					v := 1 + (seedIdx % 3)
+					seedIdx++
+					return float64(v), nil
+				case "bool":
+					b := (seedIdx % 2) == 1
+					seedIdx++
+					return b, nil
+				default:
+					return 0.0, nil
+				}
+			case ast.TypeTuple:
+				els := make([]any, len(ty.Tuple))
+				for i, el := range ty.Tuple {
+					ev, err := buildJSON(el)
+					if err != nil {
+						return nil, err
+					}
+					els[i] = ev
+				}
+				return els, nil
+			case ast.TypeArray:
+				n := 1
+				for _, a := range ty.Dim.Atoms {
+					if lit, err := strconv.Atoi(a); err == nil {
+						n *= lit
+					} else if d, ok := dimMap[a]; ok {
+						n *= d
+					} else {
+						n *= 4
+					}
+				}
+				arr := make([]any, n)
+				for i := 0; i < n; i++ {
+					ev, err := buildJSON(*ty.Elem)
+					if err != nil {
+						return nil, err
+					}
+					arr[i] = ev
+				}
+				return arr, nil
+			case ast.TypeNamed:
+				sd, ok := shapeMap[ty.Name]
+				if !ok {
+					return nil, fmt.Errorf("unknown shape %q", ty.Name)
+				}
+				childMap := map[string]int{}
+				for k, v := range dimMap {
+					childMap[k] = v
+				}
+				for i, dp := range sd.DimParams {
+					if i < len(ty.TypeArgs) && len(ty.TypeArgs[i].Atoms) == 1 {
+						a := ty.TypeArgs[i].Atoms[0]
+						if lit, err := strconv.Atoi(a); err == nil {
+							childMap[dp] = lit
+						} else if d, ok := dimMap[a]; ok {
+							childMap[dp] = d
+						}
+					}
+				}
+				saved := dimMap
+				dimMap = childMap
+				obj := make(map[string]any, len(sd.Slots))
+				for _, sl := range sd.Slots {
+					sv, err := buildJSON(sl.Type)
+					if err != nil {
+						dimMap = saved
+						return nil, err
+					}
+					obj[sl.Name] = sv
+				}
+				dimMap = saved
+				return obj, nil
+			}
+			return 0.0, nil
+		}
+
+		rawIn := make([]any, len(sp.Params))
+		for pi, p := range sp.Params {
+			jv, err := buildJSON(p.Type)
+			if err != nil {
+				return nil, err
+			}
+			rawIn[pi] = jv
+		}
+		cases[ci] = LamTestCase{
+			In:  rawIn,
+			Out: []any{},
+		}
+	}
+	return cases, nil
 }

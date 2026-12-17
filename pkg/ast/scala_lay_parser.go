@@ -1070,6 +1070,14 @@ func (p *scalaLayParser) parseDefName() (string, scalaToken, error) {
 }
 
 func (p *scalaLayParser) parseDefDecl(hasGrad, isKernel, isInstance bool, receiver string, startByte int) (scalaLayDefDecl, error) {
+	return p.parseDefDeclFull(hasGrad, isKernel, isInstance, false, receiver, startByte)
+}
+
+func (p *scalaLayParser) parseDefDeclInGradBlock(isKernel bool, startByte int) (scalaLayDefDecl, error) {
+	return p.parseDefDeclFull(false, isKernel, false, true, "", startByte)
+}
+
+func (p *scalaLayParser) parseDefDeclFull(hasGrad, isKernel, isInstance, inGradBlock bool, receiver string, startByte int) (scalaLayDefDecl, error) {
 	defTok, err := p.expect(sTokDef, "'def'")
 	if err != nil {
 		return scalaLayDefDecl{}, err
@@ -1116,7 +1124,7 @@ func (p *scalaLayParser) parseDefDecl(hasGrad, isKernel, isInstance bool, receiv
 	if isKernel && len(clauses) == 0 {
 		return scalaLayDefDecl{}, p.errAt(nameTok, "'kernel def %s' requires a parameter list '(...)'", name)
 	}
-	if isKernel && len(clauses) > 1 {
+	if isKernel && len(clauses) > 1 && !(inGradBlock && name == "vjp") {
 		return scalaLayDefDecl{}, p.errAt(nameTok, "'kernel def %s' must declare a single parameter list '(...)', got %d clauses", name, len(clauses))
 	}
 	totalParams := 0
@@ -1258,14 +1266,14 @@ func (p *scalaLayParser) parseGradBlock() (scalaLayGradBlock, error) {
 			if p.cur().Kind != sTokDef {
 				return scalaLayGradBlock{}, p.errAt(p.cur(), "expected 'def' after 'kernel' inside 'grad %s'", gb.TargetName)
 			}
-			dd, err := p.parseDefDecl(false, true, false, "", kTok.StartByte)
+			dd, err := p.parseDefDeclInGradBlock(true, kTok.StartByte)
 			if err != nil {
 				return scalaLayGradBlock{}, err
 			}
 			gb.Methods = append(gb.Methods, dd)
 
 		case sTokDef:
-			dd, err := p.parseDefDecl(false, false, false, "", tok.StartByte)
+			dd, err := p.parseDefDeclInGradBlock(false, tok.StartByte)
 			if err != nil {
 				return scalaLayGradBlock{}, err
 			}

@@ -26,7 +26,7 @@ grad stepEnergy[T: Float, N] {
     (u.view.map { x => x * x * scale }.sum, u)
   def bwd(tape: stepEnergy.Tape[T, N], dOut: T): stepEnergy.Grad[T, N] =
     stepEnergy.Grad(tape, dOut)
-  def vjp(u: Buf[T, N], scale: T, dOut: T): stepEnergy.Grad[T, N] =
+  def vjp(u: Buf[T, N], scale: T)(dOut: T): stepEnergy.Grad[T, N] =
     stepEnergy.Grad(u, dOut)
 }
 
@@ -492,6 +492,174 @@ kernel def f(x: F32): F32 = x`,
 			_, err := ParseScalaLay(tc.src)
 			if err == nil {
 				t.Fatalf("expected error containing %q, but typechecking succeeded", tc.want)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
+				t.Fatalf("expected error containing %q, got: %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestScalaLayGradPass0AndPass1Diagnostics(t *testing.T) {
+	// 1. Valid Pass-0/Pass-1 typechecking of `FacePair.Cot`, `f.Tape` opacity, `f.Grad.{+, *, dot}` (`F64`-widening `dot`):
+	validSrc := `package hydro.gradcheck
+
+case class Vec3[T: Float](x: T, y: T, z: T)
+case class CellBox(i: I32, j: I32)
+case class FacePair(left: I32, right: I32, area: F32, normal: Vec3[F32])
+case class MixedPrec(fast: F32, exact: F64)
+
+@grad
+def flux(fp: FacePair, box: CellBox, mp: MixedPrec, active: Bool): F64 = {
+  val base = (fp.area * fp.normal.x).toF64 + mp.exact + mp.fast.toF64
+  select(active, base, 0.0d)
+}
+
+def holdTape(fp: FacePair, box: CellBox, mp: MixedPrec): flux.Tape = {
+  val (_, t) = flux.fwd(fp, box, mp, active = true)
+  t
+}
+
+kernel def probeDot(fp: FacePair, dFp: FacePair, box: CellBox, mp: MixedPrec, dMp: MixedPrec): F64 = {
+  val t = holdTape(fp, box, mp)
+  val g1: flux.Grad = flux.bwd(t, 1.0d)
+  val g2: flux.Grad = flux.vjp(fp, box, mp, true)(0.5d)
+  val gManual = flux.Grad(fp = FacePair.Cot(area = 0.0f, normal = Vec3(0.0f, 0.0f, 0.0f)), mp = MixedPrec(0.0f, 0.0d))
+  val gSum = (g1 + g2) * 2.0d + gManual
+  gSum.dot(dFp, dMp)
+}
+`
+	c, err := ParseScalaLay(validSrc)
+	if err != nil {
+		t.Fatalf("unexpected error on valid Pass-0/Pass-1 @grad program: %v", err)
+	}
+	if len(c.ScalaGradSpecs) != 1 {
+		t.Fatalf("expected 1 ScalaGradSpec, got %d", len(c.ScalaGradSpecs))
+	}
+	sp := c.ScalaGradSpecs[0]
+	if sp.ScalarFloat != "f64" {
+		t.Fatalf("expected F64-widening ScalarFloat='f64', got %q", sp.ScalarFloat)
+	}
+	// Verify zero-float parameters (`box: CellBox` and `active: Bool`) were omitted from `flux.Grad`:
+	gradSD, ok := c.ShapeMap()[sp.GradShapeName]
+	if !ok {
+		t.Fatalf("missing Grad shape %q", sp.GradShapeName)
+	}
+	if len(gradSD.Slots) != 2 || gradSD.Slots[0].Name != "fp" || gradSD.Slots[1].Name != "mp" {
+		t.Fatalf("expected flux.Grad fields (fp, mp), got %+v", gradSD.Slots)
+	}
+
+	// 2. Targeted Pass-0/Pass-1 `@grad` rejection diagnostics:
+	errCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "Calling .fwd on unannotated def",
+			src: `package p
+def plain(x: F32): F32 = x * 2.0f
+kernel def k(x: F32): F32 = plain.fwd(x)._1`,
+			want: "requires '@grad'",
+		},
+		{
+			name: "Calling .vjp on exported kernel def from .lay",
+			src: `package p
+@grad
+kernel def entry(x: F32): F32 = x * x
+kernel def caller(x: F32): F32 = entry.vjp(x)(1.0f).x`,
+			want: "exported host entrypoint",
+		},
+		{
+			name: "Constructing opaque f.Tape directly outside grad block",
+			src: `package p
+@grad
+def f(x: F32): F32 = x * x
+kernel def k(x: F32): F32 = {
+  val t = f.Tape(x)
+  x
+}`,
+			want: "opaque",
+		},
+		{
+			name: "Inspecting opaque f.Tape field outside grad block",
+			src: `package p
+@grad
+def f(x: F32): F32 = x * x
+grad f {
+  opaque type Tape = F32
+  case class Grad(x: F32)
+  def fwd(x: F32): (F32, Tape) = (x * x, 2.0f * x)
+  def bwd(tape: Tape, dOut: F32): Grad = Grad(tape * dOut)
+}
+kernel def leak(x: F32): F32 = {
+  val (_, t) = f.fwd(x)
+  t + 1.0f
+}`,
+			want: "f.Tape",
+		},
+		{
+			name: "Boundary tuple mixing I32 and F32 on @grad parameter",
+			src: `package p
+@grad
+def f(pair: (I32, F32)): F32 = pair._2
+kernel def k(x: F32): F32 = x`,
+			want: "boundary tuple",
+		},
+		{
+			name: "Zero-float @grad return type rejected",
+			src: `package p
+@grad
+def f(x: F32): I32 = 1
+kernel def k(x: F32): F32 = x`,
+			want: "zero float leaves",
+		},
+		{
+			name: "Generic [T: Float] mixing concrete F32 omits Grad.dot",
+			src: `package p
+@grad
+def mixed[T: Float](x: T, w: F32): T = x
+kernel def k(x: F64, w: F32): F64 = {
+  val g = mixed.vjp(x, w)(1.0d)
+  g.dot(1.0d, 1.0f)
+}`,
+			want: "dot",
+		},
+		{
+			name: "Custom grad Grad field mismatch",
+			src: `package p
+@grad
+def f(x: F32, flag: Bool): F32 = select(flag, x, 0.0f)
+grad f {
+  opaque type Tape = Bool
+  case class Grad(x: F32, flag: Bool)
+  def fwd(x: F32, flag: Bool): (F32, Tape) = (select(flag, x, 0.0f), flag)
+  def bwd(tape: Tape, dOut: F32): Grad = Grad(select(tape, dOut, 0.0f), false)
+}
+kernel def k(x: F32): F32 = f(x, true)`,
+			want: "Grad",
+		},
+		{
+			name: "Custom grad bwd signature mismatch",
+			src: `package p
+@grad
+def f(x: F32): F32 = x * x
+grad f {
+  opaque type Tape = F32
+  case class Grad(x: F32)
+  def fwd(x: F32): (F32, Tape) = (x * x, 2.0f * x)
+  def bwd(tape: Tape, dOut: F64): Grad = Grad(tape)
+}
+kernel def k(x: F32): F32 = f(x)`,
+			want: "bwd",
+		},
+	}
+
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseScalaLay(tc.src)
+			if err == nil {
+				t.Fatalf("expected error containing %q, but succeeded", tc.want)
 			}
 			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
 				t.Fatalf("expected error containing %q, got: %v", tc.want, err)
