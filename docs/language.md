@@ -183,6 +183,7 @@ From tightest to loosest:
 
 - **`select(cond, onTrue, onFalse)` vs. `if (cond) onTrue else onFalse`:**
   - `select(cond, t, f)` (valid on register value types) evaluates `t` and `f` eagerly into a branchless hardware MUX while discarding fault taints (`FAULT_DIV_ZERO`, `FAULT_DOMAIN`, `FAULT_OOB`) from the unselected arm (§6.2).
+    - In `.lay` host code, if either arm launches a stage (such as `.sum` or a call to a `def` that does), `select` is evaluated like `if`: only the chosen arm runs, so the other arm's stage neither costs a dispatch nor reports faults.
   - `if (cond) t else f` evaluates only the taken branch:
     - On per-thread value expressions (inside `.lam` or `.lay` closures), it lowers to a structured per-thread `branch` (`lam stats` charges `max(W_dyn(t), W_dyn(f))`).
     - On `.lay` buffer stages (returning `Buf` / `Buf2D` / containers or launching stage reductions), it lowers to a host-dispatched conditional over scalar `cond: Bool`, reported explicitly in the `lam stats` Stage Ledger (`host branches`, `min..max` dispatches, and `max` peak DRAM across arms).
