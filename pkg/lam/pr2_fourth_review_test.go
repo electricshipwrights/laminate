@@ -1143,7 +1143,7 @@ grad s {
 
 	// 8. Synthetic benchmark input with `N=4096` and `(I32, I32, I32)` dims factors `4096` into `(16, 16, 16)`
 	//    so `bench_c` and `bench_metal` execute without faulting, AND `.lay` 3D `shift3d` stencil builds & runs cleanly at `N=4096`!
-	if HasCCompiler() {
+	if HasMetalToolchain() { // builds C and Metal benchmark runners
 		cLatticeRaw, err := ast.ParseScalaLay(`
 package heatbench
 
@@ -1378,7 +1378,7 @@ kernel def threeScans(xs: Arr[F32, 8]): Arr[F32, 8] = {
 	if _, err := CompileKernel(cChainScan, cChainScan.KernelMap()["twoScans"], []Shape{sh7000}, sh7000, TargetMetal); err != nil {
 		t.Fatalf("Inline #2: expected two 7000-word scans to compile on Metal, got %v", err)
 	}
-	if HasCCompiler() {
+	if HasMetalToolchain() { // builds C and Metal benchmark runners
 		tmpDir := t.TempDir()
 		chainDir := filepath.Join(tmpDir, "chain_scan_bench")
 		if _, _, err := BuildBenchmarkBinariesFromShapes(cChainScan, cChainScan.KernelMap()["chainScan"], []Shape{sh2048}, sh2048, chainDir); err != nil {

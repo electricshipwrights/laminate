@@ -1,0 +1,50 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: go test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS runs the C, Swift and Metal paths; Linux checks the
+        # compiler and VM still work without Apple tooling.
+        os: [macos-15, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Toolchain
+        run: |
+          go version
+          clang --version | head -1 || true
+          swiftc --version 2>&1 | head -1 || true
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: |
+          status=0
+          go test -count=1 -timeout 50m -v ./... > test.log 2>&1 || status=$?
+          grep -E '^(ok|FAIL|panic)|--- FAIL' test.log || true
+          exit $status
+      - name: Skipped tests
+        if: always()
+        run: |
+          grep -E -- '--- SKIP' -A1 test.log || echo "none skipped"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-log-${{ matrix.os }}
+          path: test.log
