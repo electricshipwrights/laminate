@@ -2,3014 +2,6933 @@ package lam
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
 
+// GradOptions configures `lam grad` reverse-mode automatic differentiation.
+type GradOptions struct {
+	InShapes   []Shape // optional for `kernel` targets; required for polymorphic helper plies
+	ActiveMask []bool  // optional 1/0 activity mask matching inputs (nil => all float-bearing inputs active)
+	CustomName string  // optional `-name` override
+	Split      bool    // `-split`: also synthesize Tape shape + Fwd + Bwd methods/kernels
+	KeepPrimal bool    // `-keep-primal`: combined VJP returns `{ primalOut. gradShape }`
+}
+
+// GradDeclResult holds the Value Smalltalk declarations synthesized by `DifferentiateTarget`.
+type GradDeclResult struct {
+	TargetFile    string          // canonical path of the file owning the differentiated target ("" if root)
+	AuxShapeDecls []ast.ShapeDecl // synthesized `<ContainerShape>Cot[...]` shapes for mixed float+int `.lay` containers
+	Stem          string          // `<Tag>_<selectorWords>_<k>` (or custom `-name` stem)
+	OutShape      Shape
+	GradShape     Shape
+	TapeShape     Shape
+	HasTape       bool
+	GradShapeDecl ast.ShapeDecl
+	TapeShapeDecl *ast.ShapeDecl
+	VJPMethod     *ast.MethodDecl
+	VJPKernel     *ast.KernelDecl
+	FwdMethod     *ast.MethodDecl
+	FwdKernel     *ast.KernelDecl
+	BwdMethod     *ast.MethodDecl
+	BwdKernel     *ast.KernelDecl
+}
+
+// FormatDecls formats the synthesized `shape` and VJP (plus Fwd/Bwd when `split` is true) declarations.
+func (r *GradDeclResult) FormatDecls(split bool) string {
+	var blocks []string
+	for _, aux := range r.AuxShapeDecls {
+		blocks = append(blocks, ast.FormatShapeDecl(aux))
+	}
+	if split && r.TapeShapeDecl != nil {
+		blocks = append(blocks, ast.FormatShapeDecl(*r.TapeShapeDecl))
+	}
+	blocks = append(blocks, ast.FormatShapeDecl(r.GradShapeDecl))
+	if split {
+		if r.FwdMethod != nil {
+			blocks = append(blocks, ast.FormatMethodDecl(*r.FwdMethod))
+		}
+		if r.FwdKernel != nil {
+			blocks = append(blocks, ast.FormatKernelDecl(*r.FwdKernel))
+		}
+		if r.BwdMethod != nil {
+			blocks = append(blocks, ast.FormatMethodDecl(*r.BwdMethod))
+		}
+		if r.BwdKernel != nil {
+			blocks = append(blocks, ast.FormatKernelDecl(*r.BwdKernel))
+		}
+	}
+	if r.VJPMethod != nil {
+		blocks = append(blocks, ast.FormatMethodDecl(*r.VJPMethod))
+	}
+	if r.VJPKernel != nil {
+		blocks = append(blocks, ast.FormatKernelDecl(*r.VJPKernel))
+	}
+	return strings.Join(blocks, "\n\n") + "\n"
+}
+
+// GradBodyResult holds a differentiated standalone `ast.Body` for unit-test expression probes.
+type GradBodyResult struct {
+	ParamNames []string // input param names + "dOut"
+	OutShape   Shape
+	GradShapes []Shape // CotShape for each active input
+	VJPBody    ast.Body
+}
+
 // =============================================================================
-// 1. Higher-Order Quotation Defunctionalizer (`.lam` -> First-Order `.lam`)
+// Cotangent Type `Cot(T)` (§5) & Zero / Addition AST Builders
 // =============================================================================
-//
-// DefunctionalizeSeq eliminates stack-resident quotations (`curry`, `i`, `dip`,
-// dictionary macro calls, and combinators like `pair_map`, `pair_with`, `pair_zip`,
-// `sum_cp`) into a flat first-order `.lam` AST where quotations appear ONLY as the
-// static block arguments to `map`, `zip`, `reduce`, and `dip` (`\`).
-//
-// Representation invariant:
-//   - Every data item occupies 1 runtime stack slot.
-//   - An uncurried quotation (`CurryDepth == 0`) occupies 0 runtime stack slots.
-//   - A curried quotation (`CurryDepth >= 1`) stores its bound values packed as a
-//     single right-nested tuple in 1 runtime stack slot at the quotation's stack position.
 
-type dfItem struct {
-	IsQuot     bool
-	Shape      Shape // data shape (or packed payload shape when IsQuot && CurryDepth > 0)
-	CurryDepth int   // number of curried data values packed in runtime slot
-	QuotBody   []ast.Node
-	Const      *int64 // value of an integer literal, carried through routing
-}
-
-func (it dfItem) hasSlot() bool {
-	return !it.IsQuot || it.CurryDepth > 0
-}
-
-type dfState struct {
-	dict  map[string][]ast.Node
-	stack []dfItem
-	out   []ast.Node
-	depth int
-}
-
-func (s *dfState) push(it dfItem) { s.stack = append(s.stack, it) }
-func (s *dfState) pop(op string) (dfItem, error) {
-	if len(s.stack) == 0 {
-		return dfItem{}, fmt.Errorf("defunc %s: stack underflow", op)
+// CotShape computes `Cot(T)` per §5:
+//   - types with no float leaves (`i32`, `bool`, `ZeroCot`, `i32[N]`, `{ i32. bool }`) -> `ZeroCot`
+//   - `f32` -> `f32`, `f64` -> `f64`
+//   - `.lam` value `shape S` with >= 1 float leaf (including `Complex f64` and mixed `PegasusBracket`) -> `S` itself
+//   - `Tuple { T1. T2 }` with >= 1 float leaf -> `{ Cot(T1). Cot(T2) }`
+//   - `T[Dim]` with `Cot(T) != ZeroCot` -> `Cot(T)[Dim]`
+func CotShape(s Shape) Shape {
+	if !shapeHasFloat(s) {
+		return ScalarShape(KindZeroCot)
 	}
-	it := s.stack[len(s.stack)-1]
-	s.stack = s.stack[:len(s.stack)-1]
-	return it, nil
+	switch s.Kind {
+	case KindFloat, KindFloat64:
+		return s
+	case KindFloatLit:
+		return ScalarShape(KindFloat)
+	case KindPair:
+		children := TupleChildShapes(s)
+		cots := make([]Shape, len(children))
+		for i, ch := range children {
+			cots[i] = CotShape(ch)
+		}
+		return TupleShape(cots)
+	case KindShape:
+		// Every `.lam` shape (both value shapes and parameterized container shapes like `Mesh[C]`)
+		// with >= 1 float leaf uses `S` itself as `Cot(S)`, zeroing non-float slots via typed zero values.
+		return DefaultConcreteShape(s)
+	case KindArray:
+		elCot := CotShape(*s.Elem)
+		if elCot.Kind == KindZeroCot {
+			return ScalarShape(KindZeroCot)
+		}
+		if s.ArrayLen > 0 {
+			return ArrayShape(s.ArrayLen, elCot)
+		}
+		return SymbolicArrayShape(s.DimSym, elCot)
+	}
+	return ScalarShape(KindZeroCot)
 }
 
-func (s *dfState) emit(ns ...ast.Node) {
-	s.out = append(s.out, ns...)
+type astGen struct {
+	dialect  ast.SyntaxDialect
+	nextID   *int
+	reserved map[string]bool
+	temps    []string
+	stmts    []ast.AssignStmt
 }
 
-func unpackCurryShapes(packed Shape, depth int) []Shape {
-	if depth <= 0 {
-		return nil
+func newASTGen(reserved map[string]bool) *astGen {
+	id := 0
+	return &astGen{
+		dialect:  ast.DialectSmalltalk,
+		nextID:   &id,
+		reserved: reserved,
 	}
-	res := make([]Shape, 0, depth)
-	cur := packed
-	for i := 0; i < depth-1; i++ {
-		res = append(res, *cur.Left)
-		cur = *cur.Right
+}
+
+func newASTGenForCorpus(c *ast.Corpus, reserved map[string]bool) *astGen {
+	id := 0
+	return &astGen{
+		dialect:  corpusDialect(c),
+		nextID:   &id,
+		reserved: reserved,
 	}
-	res = append(res, cur)
+}
+
+func (g *astGen) subGen() *astGen {
+	if g.nextID == nil {
+		id := 0
+		g.nextID = &id
+	}
+	return &astGen{
+		dialect:  g.dialect,
+		nextID:   g.nextID,
+		reserved: g.reserved,
+	}
+}
+
+func collectGradReservedIdents(c *ast.Corpus, extra ...string) map[string]bool {
+	res := map[string]bool{"self": true}
+	for _, s := range extra {
+		if s != "" {
+			res[s] = true
+		}
+	}
+	if c != nil {
+		for _, sd := range c.Shapes {
+			res[sd.Name] = true
+		}
+		for _, cd := range c.Consts {
+			res[cd.Name] = true
+		}
+	}
 	return res
 }
 
-func unpackCurryNodes(depth int) []ast.Node {
-	if depth <= 1 {
+func (g *astGen) fresh(prefix string) string {
+	if g.nextID == nil {
+		id := 0
+		g.nextID = &id
+	}
+	for {
+		*g.nextID++
+		name := fmt.Sprintf("%s_%d", prefix, *g.nextID)
+		if !g.reserved[name] {
+			g.temps = append(g.temps, name)
+			return name
+		}
+	}
+}
+
+func (g *astGen) freshParam(prefix string) string {
+	if g.nextID == nil {
+		id := 0
+		g.nextID = &id
+	}
+	for {
+		*g.nextID++
+		name := fmt.Sprintf("%s_%d", prefix, *g.nextID)
+		if !g.reserved[name] {
+			return name
+		}
+	}
+}
+
+func (g *astGen) bind(prefix string, val ast.Expr) ast.Expr {
+	if val.Kind == ast.ExprIdent || val.Kind == ast.ExprInt || val.Kind == ast.ExprFloat ||
+		val.Kind == ast.ExprBool || val.Kind == ast.ExprZeroCot || val.Kind == ast.ExprSelf {
+		return val
+	}
+	v := g.fresh(prefix)
+	g.stmts = append(g.stmts, ast.AssignStmt{Var: v, Value: val})
+	return astIdent(v)
+}
+
+func (g *astGen) bindAlways(prefix string, val ast.Expr) string {
+	v := g.fresh(prefix)
+	g.stmts = append(g.stmts, ast.AssignStmt{Var: v, Value: val})
+	return v
+}
+
+func (g *astGen) unpackPair(pairExpr ast.Expr) (ast.Expr, ast.Expr) {
+	l := g.fresh("pl")
+	r := g.fresh("pr")
+	g.stmts = append(g.stmts, ast.AssignStmt{TuplePat: []string{l, r}, Value: pairExpr})
+	return astIdent(l), astIdent(r)
+}
+
+func (g *astGen) unpackTuple(tupleExpr ast.Expr, count int) []ast.Expr {
+	if count <= 0 {
 		return nil
 	}
-	ns := make([]ast.Node, depth-1)
-	for i := range ns {
-		ns[i] = ast.SymNode(".")
+	if count == 1 {
+		return []ast.Expr{tupleExpr}
 	}
-	return ns
+	if tupleExpr.Kind == ast.ExprTuple && len(tupleExpr.Tuple) == count {
+		out := make([]ast.Expr, count)
+		for i, el := range tupleExpr.Tuple {
+			out[i] = g.bind("te", el)
+		}
+		return out
+	}
+	names := make([]string, count)
+	out := make([]ast.Expr, count)
+	for i := 0; i < count; i++ {
+		n := g.fresh("tp")
+		names[i] = n
+		out[i] = astIdent(n)
+	}
+	g.stmts = append(g.stmts, ast.AssignStmt{TuplePat: names, Value: tupleExpr})
+	return out
 }
 
-// DefunctionalizeSeq lowers any Laminate AST sequence (given input `inShapes`) into a first-order Laminate AST.
-func DefunctionalizeSeq(dict map[string][]ast.Node, seq []ast.Node, inShapes []Shape) ([]ast.Node, []Shape, error) {
-	st := &dfState{dict: dict}
-	for _, sh := range inShapes {
-		st.push(dfItem{Shape: sh})
-	}
-	if err := st.evalSeq(seq); err != nil {
-		return nil, nil, err
-	}
-	outShapes := make([]Shape, 0, len(st.stack))
-	for _, it := range st.stack {
-		if it.IsQuot {
-			return nil, nil, fmt.Errorf("defunc: sequence cannot leave unapplied quotation on final stack")
-		}
-		outShapes = append(outShapes, it.Shape)
-	}
-	return st.out, outShapes, nil
+func (g *astGen) unpackTupleForShape(tupleExpr ast.Expr, s Shape) []ast.Expr {
+	return g.unpackTuple(tupleExpr, len(TupleChildShapes(s)))
 }
 
-func (s *dfState) evalSubIsolated(initShapes []Shape, q dfItem) ([]ast.Node, []Shape, error) {
-	sub := &dfState{dict: s.dict, depth: s.depth + 1}
-	for _, sh := range initShapes {
-		sub.push(dfItem{Shape: sh})
+func (g *astGen) finish(res ast.Expr) ast.Body {
+	return ast.Body{
+		Temps:   g.temps,
+		Assigns: g.stmts,
+		Result:  res,
 	}
-	var prefix []ast.Node
-	if q.CurryDepth > 0 {
-		// Runtime isolated sub-stack receives packed payload on top; unpack it into individual bound values.
-		prefix = unpackCurryNodes(q.CurryDepth)
-		for _, bsh := range unpackCurryShapes(q.Shape, q.CurryDepth) {
-			sub.push(dfItem{Shape: bsh})
-		}
-	}
-	if err := sub.evalSeq(q.QuotBody); err != nil {
-		return nil, nil, err
-	}
-	outShapes := make([]Shape, 0, len(sub.stack))
-	for _, it := range sub.stack {
-		if it.IsQuot {
-			return nil, nil, fmt.Errorf("defunc: isolated block left quotation on stack")
-		}
-		outShapes = append(outShapes, it.Shape)
-	}
-	return append(prefix, sub.out...), outShapes, nil
 }
 
-func (s *dfState) evalSeq(nodes []ast.Node) error {
-	if s.depth > 256 {
-		return fmt.Errorf("defunc depth exceeded")
-	}
-	s.depth++
-	defer func() { s.depth-- }()
+func astIdent(name string) ast.Expr { return ast.Expr{Kind: ast.ExprIdent, Sym: name} }
+func astInt(v int) ast.Expr         { return ast.Expr{Kind: ast.ExprInt, IntVal: int64(v)} }
+func astFloat(v float64) ast.Expr   { return ast.Expr{Kind: ast.ExprFloat, FloatVal: v} }
+func astBool(v bool) ast.Expr       { return ast.Expr{Kind: ast.ExprBool, BoolVal: v} }
+func astZeroCot() ast.Expr          { return ast.Expr{Kind: ast.ExprZeroCot} }
 
-	for _, n := range nodes {
-		if n.IsQuot {
-			s.push(dfItem{IsQuot: true, QuotBody: ast.CloneNodes(n.Items)})
-			continue
+func astPrimD(dialect ast.SyntaxDialect, op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
+	return ast.MakePrimSend(dialect, op, &recv, args...)
+}
+
+func astPrim(op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
+	return ast.MakePrimSend(ast.DialectSmalltalk, op, &recv, args...)
+}
+
+func astSlotRead(recv ast.Expr, slot string) ast.Expr {
+	r := recv
+	return ast.Expr{Kind: ast.ExprSend, Receiver: &r, Selector: slot}
+}
+
+func astUserUnary(recv ast.Expr, sel string) ast.Expr {
+	r := recv
+	return ast.Expr{Kind: ast.ExprSend, Receiver: &r, Selector: sel}
+}
+
+func astUserKw(recv ast.Expr, kws []string, args []ast.Expr) ast.Expr {
+	r := recv
+	return ast.Expr{
+		Kind:     ast.ExprSend,
+		Receiver: &r,
+		Selector: strings.Join(kws, ""),
+		Keywords: kws,
+		Args:     args,
+	}
+}
+
+func astShapeCtor(sh Shape, args []ast.Expr) ast.Expr {
+	kws := make([]string, len(sh.SlotNames))
+	var sb strings.Builder
+	for i, sn := range sh.SlotNames {
+		kws[i] = sn + ":"
+		sb.WriteString(kws[i])
+	}
+	r := astIdent(sh.ShapeName)
+	return ast.Expr{
+		Kind:        ast.ExprSend,
+		Receiver:    &r,
+		Selector:    sb.String(),
+		Keywords:    kws,
+		Args:        args,
+		SendKind:    ast.SendShapeCtor,
+		TargetShape: sh.ShapeName,
+	}
+}
+
+func astTuple2(a, b ast.Expr) ast.Expr {
+	return ast.Expr{Kind: ast.ExprTuple, Tuple: []ast.Expr{a, b}}
+}
+
+func astMakeTuple(elems []ast.Expr) ast.Expr {
+	if len(elems) == 0 {
+		return astZeroCot()
+	}
+	if len(elems) == 1 {
+		return elems[0]
+	}
+	cp := make([]ast.Expr, len(elems))
+	copy(cp, elems)
+	return ast.Expr{Kind: ast.ExprTuple, Tuple: cp}
+}
+
+func astPrependTupleElem(g *astGen, head, tail ast.Expr, arity int) ast.Expr {
+	if arity >= 3 {
+		if tail.Kind == ast.ExprTuple && len(tail.Tuple) == arity-1 {
+			elems := make([]ast.Expr, 0, arity)
+			elems = append(elems, head)
+			elems = append(elems, tail.Tuple...)
+			return ast.Expr{Kind: ast.ExprTuple, Tuple: elems}
 		}
-		switch n.Atom {
-		case ast.AtomInt:
-			s.emit(n)
-			lit := n.Int
-			s.push(dfItem{Shape: ScalarShape(KindInt), Const: &lit})
-		case ast.AtomFloat:
-			s.emit(n)
-			s.push(dfItem{Shape: ScalarShape(KindFloat)})
-		case ast.AtomBool:
-			s.emit(n)
-			s.push(dfItem{Shape: ScalarShape(KindBool)})
-		case ast.AtomSym:
-			if err := s.evalWord(n.Sym); err != nil {
-				return err
+		tailParts := g.unpackTuple(tail, arity-1)
+		elems := make([]ast.Expr, 0, arity)
+		elems = append(elems, head)
+		elems = append(elems, tailParts...)
+		return ast.Expr{Kind: ast.ExprTuple, Tuple: elems}
+	}
+	return astTuple2(head, tail)
+}
+
+func astPairLeftForShape(g *astGen, expr ast.Expr, srcShape Shape) ast.Expr {
+	if srcShape.TupleArity >= 3 {
+		parts := g.unpackTuple(expr, srcShape.TupleArity)
+		return parts[0]
+	}
+	l, _ := g.unpackPair(expr)
+	return l
+}
+
+func astPairRightForShape(g *astGen, expr ast.Expr, srcShape Shape) ast.Expr {
+	if srcShape.TupleArity >= 3 {
+		parts := g.unpackTuple(expr, srcShape.TupleArity)
+		return astMakeTuple(parts[1:])
+	}
+	_, r := g.unpackPair(expr)
+	return r
+}
+
+func astBlock(params []string, body ast.Body) ast.Expr {
+	b := body
+	return ast.Expr{Kind: ast.ExprBlock, BlockPars: params, BlockBody: &b}
+}
+
+func (g *astGen) prim(op ast.PrimOp, recv ast.Expr, args ...ast.Expr) ast.Expr {
+	return astPrimD(g.dialect, op, recv, args...)
+}
+
+func (g *astGen) condMux(cond, tExpr, fExpr ast.Expr, sh Shape) ast.Expr {
+	if shapeHasArray(sh) {
+		return g.prim(ast.OpIf, cond,
+			astBlock(nil, ast.Body{Result: tExpr}),
+			astBlock(nil, ast.Body{Result: fExpr}),
+		)
+	}
+	return g.prim(ast.OpSelect, cond, tExpr, fExpr)
+}
+
+func (g *astGen) zipMap(a, b ast.Expr, pa, pb string, body ast.Body) ast.Expr {
+	if g.dialect == ast.DialectScala {
+		pt := g.freshParam("zp")
+		assigns := make([]ast.AssignStmt, 0, 1+len(body.Assigns))
+		assigns = append(assigns, ast.AssignStmt{TuplePat: []string{pa, pb}, Value: astIdent(pt)})
+		assigns = append(assigns, body.Assigns...)
+		temps := make([]string, 0, 2+len(body.Temps))
+		temps = append(temps, pa, pb)
+		temps = append(temps, body.Temps...)
+		wrapped := ast.Body{Temps: temps, Assigns: assigns, Result: body.Result}
+		return g.prim(ast.OpMap, g.prim(ast.OpZip, a, b), astBlock([]string{pt}, wrapped))
+	}
+	return g.prim(ast.OpWithMap, a, b, astBlock([]string{pa, pb}, body))
+}
+
+func (g *astGen) floatLit(fk Kind, val float64) ast.Expr {
+	return buildInRangeFloatExpr(g.dialect, fk, val, false)
+}
+
+// buildIndicesExpr returns an `i32[N]` `[0 .. N-1]` array expression matching `arrShape`
+// (using `OpIota` when `arrShape.ArrayLen > 0`, or `OpScan` on `witness` when symbolic!).
+func buildIndicesExpr(g *astGen, arrShape Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
+	if arrShape.ArrayLen > 0 {
+		if g.dialect == ast.DialectScala {
+			elems := make([]ast.Expr, arrShape.ArrayLen)
+			for i := 0; i < arrShape.ArrayLen; i++ {
+				elems[i] = astInt(i)
 			}
-		default:
-			return fmt.Errorf("defunc: unsupported literal")
+			return ast.MakeArrLit(elems...), nil
 		}
+		return g.prim(ast.OpIota, astInt(arrShape.ArrayLen)), nil
 	}
-	return nil
+	w, ok := dimWitness[arrShape.DimSym]
+	if !ok {
+		return ast.Expr{}, fmt.Errorf("missing runtime dimension witness for symbolic array %s", arrShape.String())
+	}
+	ki := g.freshParam("ki")
+	ke := g.freshParam("ke")
+	return g.prim(ast.OpScan, w,
+		astInt(-1),
+		astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+	), nil
 }
 
-func (s *dfState) evalWord(name string) error {
-	if body, ok := s.dict[name]; ok {
-		return s.evalSeq(body)
-	}
-	switch name {
-	case "^":
-		v, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		if v.hasSlot() {
-			s.emit(ast.SymNode("^"))
-		}
-		s.push(v)
-		s.push(v)
-		return nil
-
-	case "_":
-		v, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		if v.hasSlot() {
-			s.emit(ast.SymNode("_"))
-		}
-		return nil
-
-	case "~":
-		b, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		a, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		if a.hasSlot() && b.hasSlot() {
-			s.emit(ast.SymNode("~"))
-		}
-		s.push(b)
-		s.push(a)
-		return nil
-
-	case `\`:
-		q, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		if !q.IsQuot {
-			return fmt.Errorf("defunc %s: expected quotation", name)
-		}
-		x, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		// If q has a runtime curried payload AND x has a runtime slot, runtime stack is [..., x, q_payload].
-		// Swap them so q_payload sits below x before dipping!
-		if q.hasSlot() && x.hasSlot() {
-			s.emit(ast.SymNode("~"))
-		}
-		savedOut := s.out
-		s.out = nil
-		if err := s.execQuotInline(q); err != nil {
-			return err
-		}
-		innerNodes := s.out
-		s.out = savedOut
-		if x.hasSlot() {
-			if len(innerNodes) > 0 {
-				s.emit(ast.QuotNode(innerNodes), ast.SymNode(`\`))
+// buildZeroExpr synthesizes a zero value expression for any primal or cotangent `Shape`.
+func buildZeroExpr(g *astGen, s Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
+	switch s.Kind {
+	case KindZeroCot:
+		return astZeroCot(), nil
+	case KindFloat, KindFloatLit:
+		return astFloat(0.0), nil
+	case KindFloat64:
+		return g.prim(ast.OpToF64, astFloat(0.0)), nil
+	case KindInt:
+		return astInt(0), nil
+	case KindBool:
+		return astBool(false), nil
+	case KindPair:
+		children := TupleChildShapes(s)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			ez, err := buildZeroExpr(g, ch, dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
 			}
+			elems[i] = ez
+		}
+		return astMakeTuple(elems), nil
+	case KindShape:
+		fields := make([]ast.Expr, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fz, err := buildZeroExpr(g, sl, dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			fields[i] = fz
+		}
+		return astShapeCtor(s, fields), nil
+	case KindArray:
+		if g.dialect == ast.DialectScala && s.ArrayLen > 0 {
+			elZero, err := buildZeroExpr(g, *s.Elem, dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			if s.ArrayLen > 1 {
+				elZero = g.bind("zel", elZero)
+			}
+			elems := make([]ast.Expr, s.ArrayLen)
+			for i := 0; i < s.ArrayLen; i++ {
+				elems[i] = elZero
+			}
+			return ast.MakeArrLit(elems...), nil
+		}
+		subG := g.subGen()
+		elZero, err := buildZeroExpr(subG, *s.Elem, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		pName := g.freshParam("zi")
+		var srcArr ast.Expr
+		if s.ArrayLen > 0 {
+			srcArr = g.prim(ast.OpIota, astInt(s.ArrayLen))
+		} else if w, ok := dimWitness[s.DimSym]; ok {
+			srcArr = w
 		} else {
-			s.emit(innerNodes...)
+			return ast.Expr{}, fmt.Errorf("cannot synthesize zero array for unbound symbolic dimension %s", s.String())
 		}
-		s.push(x)
-		return nil
+		return g.prim(ast.OpMap, srcArr, astBlock([]string{pName}, subG.finish(elZero))), nil
+	}
+	return astZeroCot(), nil
+}
 
-	case "i":
-		q, err := s.pop("i")
-		if err != nil {
-			return err
+func buildNonFloatCotZeroExpr(g *astGen, s Shape, witness ast.Expr) ast.Expr {
+	switch s.Kind {
+	case KindInt:
+		return astInt(0)
+	case KindBool:
+		return astBool(false)
+	case KindZeroCot:
+		return astZeroCot()
+	case KindPair:
+		children := TupleChildShapes(s)
+		parts := g.unpackTupleForShape(g.bind("zpa", witness), s)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			elems[i] = buildNonFloatCotZeroExpr(g, ch, parts[i])
 		}
-		if !q.IsQuot {
-			return fmt.Errorf("defunc i: expected quotation")
+		return astMakeTuple(elems)
+	case KindShape:
+		va := g.bind("zsa", witness)
+		fields := make([]ast.Expr, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fields[i] = buildNonFloatCotZeroExpr(g, sl, astSlotRead(va, s.SlotNames[i]))
 		}
-		return s.execQuotInline(q)
+		return astShapeCtor(s, fields)
+	case KindArray:
+		px := g.freshParam("zx")
+		subG := g.subGen()
+		elZero := buildNonFloatCotZeroExpr(subG, *s.Elem, astIdent(px))
+		return g.prim(ast.OpMap, witness, astBlock([]string{px}, subG.finish(elZero)))
+	}
+	return astZeroCot()
+}
 
-	case "'":
-		q, err := s.pop(name)
+// coerceCotToSlotShape converts an expression of `CotShape(slotSh)` into an expression matching a nominal shape's
+// declared `slotSh` (replacing `ZeroCot` leaves inside mixed tuples/arrays with typed zeros like `0` or `false`,
+// since `.lam` shapes use `Cot(S) == S`).
+func coerceCotToSlotShape(g *astGen, expr ast.Expr, cotSh, slotSh Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
+	if cotSh.Equal(slotSh) {
+		return expr, nil
+	}
+	if !shapeHasFloat(slotSh) || cotSh.Kind == KindZeroCot {
+		return buildZeroExpr(g, slotSh, dimWitness)
+	}
+	switch slotSh.Kind {
+	case KindPair:
+		slotChildren := TupleChildShapes(slotSh)
+		cotChildren := TupleChildShapes(cotSh)
+		parts := g.unpackTuple(g.bind("csl", expr), len(slotChildren))
+		elems := make([]ast.Expr, len(slotChildren))
+		for i := range slotChildren {
+			var chCot Shape
+			if i < len(cotChildren) {
+				chCot = cotChildren[i]
+			} else {
+				chCot = ScalarShape(KindZeroCot)
+			}
+			ce, err := coerceCotToSlotShape(g, parts[i], chCot, slotChildren[i], dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			elems[i] = ce
+		}
+		return astMakeTuple(elems), nil
+	case KindArray:
+		pe := g.freshParam("cse")
+		sg := g.subGen()
+		ce, err := coerceCotToSlotShape(sg, astIdent(pe), *cotSh.Elem, *slotSh.Elem, dimWitness)
 		if err != nil {
-			return err
+			return ast.Expr{}, err
 		}
-		if !q.IsQuot {
-			return fmt.Errorf("defunc %s: expected quotation", name)
-		}
-		x, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		if x.IsQuot {
-			return fmt.Errorf("defunc %s: cannot capture quotation", name)
-		}
-		if q.CurryDepth == 0 {
-			// x is already sitting in 1 runtime slot at this stack position!
-			s.push(dfItem{
-				IsQuot:     true,
-				Shape:      x.Shape,
-				CurryDepth: 1,
-				QuotBody:   q.QuotBody,
-			})
-			return nil
-		}
-		// Runtime stack has [..., x, q_payload]; pack into single runtime pair slot (x, q_payload).
-		s.emit(ast.SymNode(","))
-		s.push(dfItem{
-			IsQuot:     true,
-			Shape:      PairShape(x.Shape, q.Shape),
-			CurryDepth: q.CurryDepth + 1,
-			QuotBody:   q.QuotBody,
-		})
-		return nil
+		return g.prim(ast.OpMap, expr, astBlock([]string{pe}, sg.finish(ce))), nil
+	}
+	return expr, nil
+}
 
-	case ",":
-		b, err := s.pop(name)
-		if err != nil {
-			return err
+// coerceSlotToCotShape converts an expression extracted from a nominal shape's declared `slotSh` into `CotShape(slotSh)`
+// (replacing non-float leaves inside mixed tuples/arrays with `ZeroCot`).
+func coerceSlotToCotShape(g *astGen, expr ast.Expr, slotSh, cotSh Shape) ast.Expr {
+	if slotSh.Equal(cotSh) {
+		return expr
+	}
+	if cotSh.Kind == KindZeroCot || !shapeHasFloat(slotSh) {
+		return astZeroCot()
+	}
+	switch slotSh.Kind {
+	case KindPair:
+		slotChildren := TupleChildShapes(slotSh)
+		cotChildren := TupleChildShapes(cotSh)
+		parts := g.unpackTuple(g.bind("scl", expr), len(slotChildren))
+		elems := make([]ast.Expr, len(slotChildren))
+		for i := range slotChildren {
+			var chCot Shape
+			if i < len(cotChildren) {
+				chCot = cotChildren[i]
+			} else {
+				chCot = ScalarShape(KindZeroCot)
+			}
+			elems[i] = coerceSlotToCotShape(g, parts[i], slotChildren[i], chCot)
 		}
-		a, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		if a.IsQuot || b.IsQuot {
-			return fmt.Errorf("defunc %s: cannot pair quotation", name)
-		}
-		s.emit(ast.SymNode(","))
-		s.push(dfItem{Shape: PairShape(a.Shape, b.Shape)})
-		return nil
+		return astMakeTuple(elems)
+	case KindArray:
+		pe := g.freshParam("sce")
+		sg := g.subGen()
+		ce := coerceSlotToCotShape(sg, astIdent(pe), *slotSh.Elem, *cotSh.Elem)
+		return g.prim(ast.OpMap, expr, astBlock([]string{pe}, sg.finish(ce)))
+	}
+	return expr
+}
 
-	case ".":
-		p, err := s.pop(name)
-		if err != nil {
-			return err
+func buildNonFloatCotAddExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
+	switch s.Kind {
+	case KindInt:
+		return g.prim(ast.OpAdd, a, b)
+	case KindBool:
+		return g.prim(ast.OpOr, a, b)
+	case KindZeroCot:
+		return astZeroCot()
+	case KindPair:
+		children := TupleChildShapes(s)
+		aParts := g.unpackTupleForShape(g.bind("zpa", a), s)
+		bParts := g.unpackTupleForShape(g.bind("zpb", b), s)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			elems[i] = buildNonFloatCotAddExpr(g, ch, aParts[i], bParts[i])
 		}
-		if p.IsQuot || p.Shape.Kind != KindPair {
-			return fmt.Errorf("defunc %s: expected pair, got %s", name, p.Shape.String())
+		return astMakeTuple(elems)
+	case KindShape:
+		va := g.bind("zsa", a)
+		vb := g.bind("zsb", b)
+		fields := make([]ast.Expr, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			sn := s.SlotNames[i]
+			fields[i] = buildNonFloatCotAddExpr(g, sl, astSlotRead(va, sn), astSlotRead(vb, sn))
 		}
-		s.emit(ast.SymNode("."))
-		s.push(dfItem{Shape: *p.Shape.Left})
-		s.push(dfItem{Shape: *p.Shape.Right})
-		return nil
+		return astShapeCtor(s, fields)
+	case KindArray:
+		px := g.freshParam("zax")
+		py := g.freshParam("zay")
+		subG := g.subGen()
+		elAdd := buildNonFloatCotAddExpr(subG, *s.Elem, astIdent(px), astIdent(py))
+		return g.zipMap(a, b, px, py, subG.finish(elAdd))
+	}
+	return astZeroCot()
+}
 
-	case "+", "-", "*":
-		b, err := s.pop(name)
-		if err != nil {
-			return err
+// buildAddCotExpr synthesizes associative leafwise cotangent addition `a + b` for cotangent shape `s`
+// (`+` on float/int leaves, `||` on bool leaves so `.lay` tree reductions recognize every leaf as associative with zero identity).
+func buildAddCotExpr(g *astGen, s Shape, a, b ast.Expr) ast.Expr {
+	if s.Kind == KindZeroCot {
+		return astZeroCot()
+	}
+	if !shapeHasFloat(s) {
+		return buildNonFloatCotAddExpr(g, s, a, b)
+	}
+	switch s.Kind {
+	case KindFloat, KindFloat64, KindFloatLit:
+		return g.prim(ast.OpAdd, a, b)
+	case KindPair:
+		children := TupleChildShapes(s)
+		aParts := g.unpackTupleForShape(g.bind("pa", a), s)
+		bParts := g.unpackTupleForShape(g.bind("pb", b), s)
+		elems := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			elems[i] = buildAddCotExpr(g, ch, aParts[i], bParts[i])
 		}
-		a, err := s.pop(name)
-		if err != nil {
-			return err
+		return astMakeTuple(elems)
+	case KindShape:
+		va := g.bind("sa", a)
+		vb := g.bind("sb", b)
+		fields := make([]ast.Expr, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			sn := s.SlotNames[i]
+			fields[i] = buildAddCotExpr(g, sl, astSlotRead(va, sn), astSlotRead(vb, sn))
 		}
-		s.emit(ast.SymNode(name))
-		outK := KindFloat
-		if a.Shape.Kind == KindInt && b.Shape.Kind == KindInt {
-			outK = KindInt
-		}
-		s.push(dfItem{Shape: ScalarShape(outK)})
-		return nil
+		return astShapeCtor(s, fields)
+	case KindArray:
+		px := g.freshParam("ax")
+		py := g.freshParam("ay")
+		subG := g.subGen()
+		elSum := buildAddCotExpr(subG, *s.Elem, astIdent(px), astIdent(py))
+		return g.zipMap(a, b, px, py, subG.finish(elSum))
+	}
+	return astZeroCot()
+}
 
-	case "/":
-		b, err := s.pop("/")
-		if err != nil {
-			return err
-		}
-		a, err := s.pop("/")
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode("/"))
-		outK := KindFloat
-		if a.Shape.Kind == KindInt && b.Shape.Kind == KindInt {
-			outK = KindInt
-		}
-		s.push(dfItem{Shape: ScalarShape(outK)})
-		return nil
-
-	case "%":
-		_, err := s.pop("%")
-		if err != nil {
-			return err
-		}
-		_, err = s.pop("%")
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode("%"))
-		s.push(dfItem{Shape: ScalarShape(KindInt)})
-		return nil
-
-	case "sin", "cos", "exp", "sqrt":
-		_, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode(name))
-		s.push(dfItem{Shape: ScalarShape(KindFloat)})
-		return nil
-
-	case "=", "<", ">", "and", "or":
-		_, err := s.pop(name)
-		if err != nil {
-			return err
-		}
-		_, err = s.pop(name)
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode(name))
-		s.push(dfItem{Shape: ScalarShape(KindBool)})
-		return nil
-
-	case "not":
-		_, err := s.pop("not")
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode("not"))
-		s.push(dfItem{Shape: ScalarShape(KindBool)})
-		return nil
-
-	case "select":
-		fV, err := s.pop("select")
-		if err != nil {
-			return err
-		}
-		tV, err := s.pop("select")
-		if err != nil {
-			return err
-		}
-		_, err = s.pop("select")
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode("select"))
-		outSh := tV.Shape
-		if (tV.Shape.Kind == KindFloat || tV.Shape.Kind == KindInt) &&
-			(fV.Shape.Kind == KindFloat || fV.Shape.Kind == KindInt) &&
-			tV.Shape.Kind != fV.Shape.Kind {
-			outSh = ScalarShape(KindFloat)
-		}
-		s.push(dfItem{Shape: outSh})
-		return nil
-
-	case "map":
-		q, err := s.pop("map")
-		if err != nil {
-			return err
-		}
-		arr, err := s.pop("map")
-		if err != nil {
-			return err
-		}
-		if !q.IsQuot || arr.Shape.Kind != KindArray {
-			return fmt.Errorf("defunc map: invalid arguments")
-		}
-		bodyNodes, outSh, err := s.evalSubIsolated([]Shape{*arr.Shape.Elem}, q)
-		if err != nil {
-			return err
-		}
-		if len(outSh) != 1 {
-			return fmt.Errorf("defunc map: block must produce 1 item, got %d", len(outSh))
-		}
-		if q.hasSlot() {
-			s.emit(ast.QuotNode(bodyNodes), ast.SymNode("'"), ast.SymNode("map"))
-		} else {
-			s.emit(ast.QuotNode(bodyNodes), ast.SymNode("map"))
-		}
-		s.push(dfItem{Shape: ArrayShape(arr.Shape.ArrayLen, outSh[0])})
-		return nil
-
-	case "zip":
-		q, err := s.pop("zip")
-		if err != nil {
-			return err
-		}
-		arrB, err := s.pop("zip")
-		if err != nil {
-			return err
-		}
-		arrA, err := s.pop("zip")
-		if err != nil {
-			return err
-		}
-		if !q.IsQuot || arrA.Shape.Kind != KindArray || arrB.Shape.Kind != KindArray {
-			return fmt.Errorf("defunc zip: invalid arguments")
-		}
-		// Normalize curried or uncurried zip into `[ pair ] zip` followed by `map` so AD has a single canonical map!
-		bodyNodes, outSh, err := s.evalSubIsolated([]Shape{*arrA.Shape.Elem, *arrB.Shape.Elem}, q)
-		if err != nil {
-			return err
-		}
-		if len(outSh) != 1 {
-			return fmt.Errorf("defunc zip: block must produce 1 item")
-		}
-		pairZip := []ast.Node{ast.QuotNode([]ast.Node{ast.SymNode(",")}), ast.SymNode("zip")}
-		if q.hasSlot() {
-			// Runtime stack is [..., arrA, arrB, q_payload]; dip `[ pair ] zip` underneath q_payload, then `[ [unpair] dip body ] curry map`!
-			s.emit(ast.QuotNode(pairZip), ast.SymNode(`\`))
-			unpPrefix := []ast.Node{ast.QuotNode([]ast.Node{ast.SymNode(".")}), ast.SymNode(`\`)}
-			s.emit(ast.QuotNode(append(unpPrefix, bodyNodes...)), ast.SymNode("'"), ast.SymNode("map"))
-		} else {
-			s.emit(ast.QuotNode(bodyNodes), ast.SymNode("zip"))
-		}
-		s.push(dfItem{Shape: ArrayShape(arrA.Shape.ArrayLen, outSh[0])})
-		return nil
-
-	case "reduce":
-		q, err := s.pop("reduce")
-		if err != nil {
-			return err
-		}
-		initV, err := s.pop("reduce")
-		if err != nil {
-			return err
-		}
-		arr, err := s.pop("reduce")
-		if err != nil {
-			return err
-		}
-		if !q.IsQuot || arr.Shape.Kind != KindArray {
-			return fmt.Errorf("defunc reduce: invalid arguments")
-		}
-		bodyNodes, outSh, err := s.evalSubIsolated([]Shape{initV.Shape, *arr.Shape.Elem}, q)
-		if err != nil {
-			return err
-		}
-		if len(outSh) != 1 || !outSh[0].Equal(initV.Shape) {
-			return fmt.Errorf("defunc reduce: step must preserve acc shape %s", initV.Shape.String())
-		}
-		if q.hasSlot() {
-			s.emit(ast.QuotNode(bodyNodes), ast.SymNode("'"), ast.SymNode("reduce"))
-		} else {
-			s.emit(ast.QuotNode(bodyNodes), ast.SymNode("reduce"))
-		}
-		s.push(dfItem{Shape: initV.Shape})
-		return nil
-
-	case "scan":
-		q, err := s.pop("scan")
-		if err != nil {
-			return err
-		}
-		initV, err := s.pop("scan")
-		if err != nil {
-			return err
-		}
-		arr, err := s.pop("scan")
-		if err != nil {
-			return err
-		}
-		if !q.IsQuot || arr.Shape.Kind != KindArray {
-			return fmt.Errorf("defunc scan: invalid arguments")
-		}
-		bodyNodes, outSh, err := s.evalSubIsolated([]Shape{initV.Shape, *arr.Shape.Elem}, q)
-		if err != nil {
-			return err
-		}
-		if len(outSh) != 1 || !outSh[0].Equal(initV.Shape) {
-			return fmt.Errorf("defunc scan: step must preserve acc shape %s", initV.Shape.String())
-		}
-		if q.hasSlot() {
-			s.emit(ast.QuotNode(bodyNodes), ast.SymNode("'"), ast.SymNode("scan"))
-		} else {
-			s.emit(ast.QuotNode(bodyNodes), ast.SymNode("scan"))
-		}
-		s.push(dfItem{Shape: ArrayShape(arr.Shape.ArrayLen, initV.Shape)})
-		return nil
-
-	case "at":
-		_, err := s.pop("at")
-		if err != nil {
-			return err
-		}
-		arr, err := s.pop("at")
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode("at"))
-		s.push(dfItem{Shape: *arr.Shape.Elem})
-		return nil
-
-	case "length":
-		_, err := s.pop("length")
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode("length"))
-		s.push(dfItem{Shape: ScalarShape(KindInt)})
-		return nil
-
-	case "rotate":
-		_, err := s.pop("rotate")
-		if err != nil {
-			return err
-		}
-		arr, err := s.pop("rotate")
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode("rotate"))
-		s.push(arr)
-		return nil
-
-	case "shift3d":
-		_, err := s.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		_, err = s.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		arr, err := s.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		s.emit(ast.SymNode("shift3d"))
-		s.push(arr)
-		return nil
-
-	case "slice":
-		dropEnd, err := s.pop("slice")
-		if err != nil {
-			return err
-		}
-		startV, err := s.pop("slice")
-		if err != nil {
-			return err
-		}
-		arr, err := s.pop("slice")
-		if err != nil {
-			return err
-		}
-		if startV.Const == nil || dropEnd.Const == nil {
-			return fmt.Errorf("defunc slice: bounds must be integer literals")
-		}
-		stIdx := int(*startV.Const)
-		deIdx := int(*dropEnd.Const)
-		s.emit(ast.SymNode("slice"))
-		s.push(dfItem{Shape: ArrayShape(arr.Shape.ArrayLen-stIdx-deIdx, *arr.Shape.Elem)})
-		return nil
-
-	case "iota":
-		nV, err := s.pop("iota")
-		if err != nil {
-			return err
-		}
-		if nV.Const == nil || *nV.Const < 1 {
-			return fmt.Errorf("defunc iota: length must be a positive integer literal")
-		}
-		n := int(*nV.Const)
-		s.emit(ast.SymNode("iota"))
-		s.push(dfItem{Shape: ArrayShape(n, ScalarShape(KindInt))})
-		return nil
-
-	case "branch":
-		fQ, err := s.pop("branch")
-		if err != nil {
-			return err
-		}
-		tQ, err := s.pop("branch")
-		if err != nil {
-			return err
-		}
-		cond, err := s.pop("branch")
-		if err != nil {
-			return err
-		}
-		if !tQ.IsQuot || !fQ.IsQuot || cond.IsQuot || cond.Shape.Kind != KindBool {
-			return fmt.Errorf("defunc branch: expected (bool [T] [F])")
-		}
-		// An arm that captured values with ' holds them in a runtime slot above `cond`. Move `cond` to the
-		// top so both arms see `[... slotT slotF]`; each arm drops the other's slot and unpacks its own.
-		tSlot, fSlot := tQ.CurryDepth > 0, fQ.CurryDepth > 0
-		nSlots := 0
-		if tSlot {
-			nSlots++
-		}
-		if fSlot {
-			nSlots++
-		}
-		s.emit(bubbleUp(nSlots)...)
-		runArm := func(q dfItem, prelude []ast.Node) ([]ast.Node, []dfItem, error) {
-			sub := &dfState{dict: s.dict, depth: s.depth, stack: append([]dfItem(nil), s.stack...), out: prelude}
-			if q.CurryDepth > 0 {
-				sub.emit(unpackCurryNodes(q.CurryDepth)...)
-				for _, bsh := range unpackCurryShapes(q.Shape, q.CurryDepth) {
-					sub.push(dfItem{Shape: bsh})
+func shapeAllFloatLeavesHaveKind(s Shape, want Kind) bool {
+	found := false
+	var check func(cur Shape) bool
+	check = func(cur Shape) bool {
+		switch cur.Kind {
+		case KindFloat, KindFloat64, KindFloatLit:
+			found = true
+			return cur.Kind == want
+		case KindPair:
+			return check(*cur.Left) && check(*cur.Right)
+		case KindShape:
+			for _, sl := range cur.SlotShapes {
+				if !check(sl) {
+					return false
 				}
 			}
-			if err := sub.evalSeq(q.QuotBody); err != nil {
-				return nil, nil, err
-			}
-			return sub.out, sub.stack, nil
+			return true
+		case KindArray:
+			return cur.Elem == nil || check(*cur.Elem)
 		}
-		var tPre, fPre []ast.Node
-		if fSlot {
-			tPre = sym("_")
-		}
-		if tSlot && fSlot {
-			fPre = sym("~", "_")
-		} else if tSlot {
-			fPre = sym("_")
-		}
-		tOut, tStack, err := runArm(tQ, tPre)
-		if err != nil {
-			return err
-		}
-		fOut, fStack, err := runArm(fQ, fPre)
-		if err != nil {
-			return err
-		}
-		if len(tStack) != len(fStack) {
-			return fmt.Errorf("defunc branch: arms leave different stack heights (%d vs %d)", len(tStack), len(fStack))
-		}
-		for i := range tStack {
-			a, b := tStack[i], fStack[i]
-			if a.IsQuot != b.IsQuot || a.CurryDepth != b.CurryDepth ||
-				(a.IsQuot && ast.FormatSeq(a.QuotBody) != ast.FormatSeq(b.QuotBody)) ||
-				(a.hasSlot() && !a.Shape.Equal(b.Shape)) {
-				return fmt.Errorf("grad: branch arms must leave identical stack shapes for reverse-mode AD (item %d differs)", i)
-			}
-		}
-		s.emit(ast.QuotNode(tOut), ast.QuotNode(fOut), ast.SymNode("branch"))
-		s.stack = tStack
-		return nil
-
-	default:
-		return fmt.Errorf("defunc: unsupported word %q", name)
-	}
-}
-
-func (s *dfState) execQuotInline(q dfItem) error {
-	if q.CurryDepth > 0 {
-		// Top of runtime stack holds q's packed payload; unpack it onto s.stack!
-		s.emit(unpackCurryNodes(q.CurryDepth)...)
-		for _, bsh := range unpackCurryShapes(q.Shape, q.CurryDepth) {
-			s.push(dfItem{Shape: bsh})
-		}
-	}
-	return s.evalSeq(q.QuotBody)
-}
-
-// =============================================================================
-// 2. Concatenative Source-to-Source Reverse-Mode Automatic Differentiation
-// =============================================================================
-//
-// Exploits concatenative categorical duality:
-//   (f g)† = g† f†
-//   dup†   = +       |  +†      = dup
-//   drop†  = zero    |  lit†    = drop
-//   swap†  = swap    |  pair†   = unpair   |  unpair† = pair
-//   ([Q] dip)† = [Q†] dip
-//
-// Only nonlinear operations with active differentiable operands (`*`, `/`, `sin`,
-// `cos`, `exp`, `sqrt`, `select`, `map`, `zip`, `reduce`) record minimal primal
-// values onto an unboxed nested-`pair` functional tape at the bottom of each scope.
-
-type adVal struct {
-	Shape    Shape
-	Active   bool
-	Left     *adVal
-	Right    *adVal
-	Elem     *adVal
-	ConstLit *ast.Node // set if compile-time scalar literal
-	AccTag   int       // used solely by checkIdentityAcc (1 = exact unit acc, -1 = invalid use)
-}
-
-func makeADVal(s Shape, active bool) adVal {
-	switch s.Kind {
-	case KindFloat:
-		return adVal{Shape: s, Active: active}
-	case KindInt, KindBool:
-		return adVal{Shape: s, Active: false}
-	case KindPair:
-		l := makeADVal(*s.Left, active)
-		r := makeADVal(*s.Right, active)
-		return adVal{Shape: s, Active: l.AnyActive() || r.AnyActive(), Left: &l, Right: &r}
-	case KindArray:
-		el := makeADVal(*s.Elem, active)
-		return adVal{Shape: s, Active: el.AnyActive(), Elem: &el}
-	}
-	return adVal{Shape: s}
-}
-
-func (v adVal) AnyActive() bool {
-	switch v.Shape.Kind {
-	case KindFloat:
-		return v.Active
-	case KindPair:
-		return v.Left.AnyActive() || v.Right.AnyActive()
-	case KindArray:
-		return v.Elem.AnyActive()
-	}
-	return false
-}
-
-func pairADVal(a, b adVal) adVal {
-	la, rb := a, b
-	return adVal{
-		Shape:  PairShape(a.Shape, b.Shape),
-		Active: a.AnyActive() || b.AnyActive(),
-		Left:   &la,
-		Right:  &rb,
-	}
-}
-
-func shapeHasArray(s Shape) bool {
-	if s.Kind == KindArray {
 		return true
 	}
-	if s.Kind == KindPair {
-		return shapeHasArray(*s.Left) || shapeHasArray(*s.Right)
-	}
-	return false
+	return check(s) && found
 }
 
-// zeroFromTemplateNodes transforms an existing runtime value `[tmpl : s] -> [zero : s]` for arbitrary shapes (including nested arrays).
-func zeroFromTemplateNodes(s Shape) []ast.Node {
-	switch s.Kind {
-	case KindFloat:
-		return []ast.Node{ast.SymNode("_"), ast.FloatNode(0.0)}
-	case KindInt:
-		return []ast.Node{ast.SymNode("_"), ast.IntNode(0)}
-	case KindBool:
-		return []ast.Node{ast.SymNode("_"), ast.BoolNode(false)}
+// buildCastCotExpr synthesizes `(f64)† = f32` or `(f32)† = f64` mapping cotangent `dv` (`fromCotSh`) back to `toCotSh`.
+func buildCastCotExpr(g *astGen, dv ast.Expr, fromCotSh, toCotSh Shape) ast.Expr {
+	if fromCotSh.Equal(toCotSh) || toCotSh.Kind == KindZeroCot {
+		return dv
+	}
+	if shapeAllFloatLeavesHaveKind(toCotSh, KindFloat) {
+		return g.prim(ast.OpToF32, dv)
+	}
+	if shapeAllFloatLeavesHaveKind(toCotSh, KindFloat64) {
+		return g.prim(ast.OpToF64, dv)
+	}
+	if fromCotSh.Kind == KindPair && toCotSh.Kind == KindPair {
+		fromChildren := TupleChildShapes(fromCotSh)
+		toChildren := TupleChildShapes(toCotSh)
+		parts := g.unpackTuple(g.bind("cp", dv), len(fromChildren))
+		elems := make([]ast.Expr, len(toChildren))
+		for i := range toChildren {
+			elems[i] = buildCastCotExpr(g, parts[i], fromChildren[i], toChildren[i])
+		}
+		return astMakeTuple(elems)
+	}
+	if fromCotSh.Kind == KindShape && toCotSh.Kind == KindShape && len(fromCotSh.SlotShapes) == len(toCotSh.SlotShapes) {
+		v := g.bind("cs", dv)
+		flds := make([]ast.Expr, len(toCotSh.SlotShapes))
+		for i, sl := range toCotSh.SlotShapes {
+			sn := toCotSh.SlotNames[i]
+			if !shapeHasFloat(sl) {
+				flds[i] = astSlotRead(v, sn)
+			} else {
+				flds[i] = buildCastCotExpr(g, astSlotRead(v, sn), fromCotSh.SlotShapes[i], sl)
+			}
+		}
+		return astShapeCtor(toCotSh, flds)
+	}
+	if fromCotSh.Kind == KindArray && toCotSh.Kind == KindArray {
+		pe := g.freshParam("ce")
+		sg := g.subGen()
+		elExpr := buildCastCotExpr(sg, astIdent(pe), *fromCotSh.Elem, *toCotSh.Elem)
+		return g.prim(ast.OpMap, dv, astBlock([]string{pe}, sg.finish(elExpr)))
+	}
+	return dv
+}
+
+// =============================================================================
+// First-Order ANF Intermediate Representation & Monomorphizing Lowerer
+// =============================================================================
+
+type anfOp int
+
+const (
+	opLitInt anfOp = iota
+	opLitFloat
+	opLitBool
+	opLitZeroCot
+	opPairMake
+	opPairLeft
+	opPairRight
+	opShapeMake
+	opShapeGet
+	opUnary
+	opBinary
+	opSelect
+	opViewAt
+	opViewRotate
+	opViewSlice
+	opViewShift3D
+	opBranch
+	opMap
+	opZip
+	opReduce
+	opScan
+	opSolves
+	opCustomGrad
+)
+
+type anfParam struct {
+	Name   string
+	Shape  Shape
+	Active bool
+}
+
+type scalaCustomGradCall struct {
+	spec           ast.ScalaGradSpec
+	tapeShape      Shape
+	outScalaCot    Shape
+	paramScalaCots []Shape
+}
+
+type anfStmt struct {
+	Dst        string
+	DstShape   Shape
+	Op         anfOp
+	IntVal     int64
+	FloatVal   float64
+	BoolVal    bool
+	Prim       ast.PrimOp
+	SlotIdx    int
+	Start      int
+	DropLast   int
+	Args       []string
+	Captures   []string
+	SubFn1     *anfFunc
+	SubFn2     *anfFunc
+	CustomGrad *scalaCustomGradCall
+}
+
+type anfFunc struct {
+	Params    []anfParam
+	VarShapes map[string]Shape
+	ConstInts map[string]int
+	Stmts     []anfStmt
+	Result    string
+	OutShape  Shape
+}
+
+type anfEnvVal struct {
+	isQuot      bool
+	varName     string
+	shape       Shape
+	constInt    *int
+	constFloat  *float64
+	quotParams  []string
+	quotBody    ast.Body
+	quotCapt    map[string]anfEnvVal
+	quotHasSelf bool
+	quotSelf    *anfEnvVal
+}
+
+type anfLowerer struct {
+	corpus          *ast.Corpus
+	shapes          map[string]ast.ShapeDecl
+	consts          map[string]ast.ConstDecl
+	modMethods      map[string]ast.MethodDecl
+	customGradSpecs map[string]ast.ScalaGradSpec
+	nextVar         int
+	depth           int
+}
+
+func newANFLowerer(c *ast.Corpus) *anfLowerer {
+	if c == nil {
+		c = &ast.Corpus{Module: "Main"}
+	}
+	cg := map[string]ast.ScalaGradSpec{}
+	for _, sp := range c.ScalaGradSpecs {
+		if sp.IsCustom && !sp.IsStage && !sp.IsKernel {
+			cg[sp.Module+"."+sp.MonoPrimalSel] = sp
+		}
+	}
+	return &anfLowerer{
+		corpus:          c,
+		shapes:          c.ShapeMap(),
+		consts:          c.ConstMap(),
+		modMethods:      c.ModuleMethodMap(),
+		customGradSpecs: cg,
+	}
+}
+
+func (l *anfLowerer) freshVar(fn *anfFunc, prefix string, sh Shape, cInt *int) anfEnvVal {
+	l.nextVar++
+	name := fmt.Sprintf("%s_%d", prefix, l.nextVar)
+	fn.VarShapes[name] = sh
+	if cInt != nil {
+		fn.ConstInts[name] = *cInt
+	}
+	return anfEnvVal{varName: name, shape: sh, constInt: cInt}
+}
+
+func (l *anfLowerer) emitStmt(fn *anfFunc, prefix string, sh Shape, cInt *int, st anfStmt) anfEnvVal {
+	ev := l.freshVar(fn, prefix, sh, cInt)
+	st.Dst = ev.varName
+	st.DstShape = sh
+	fn.Stmts = append(fn.Stmts, st)
+	return ev
+}
+
+func (l *anfLowerer) coerceANFVal(fn *anfFunc, ev anfEnvVal, target Shape) (anfEnvVal, error) {
+	if ev.shape.Equal(target) {
+		return ev, nil
+	}
+	if ev.shape.Kind == KindFloatLit && IsFloatKind(target.Kind) {
+		if target.Kind == KindFloatLit {
+			return ev, nil
+		}
+		if ev.constFloat != nil {
+			return l.emitStmt(fn, "kf", target, nil, anfStmt{Op: opLitFloat, FloatVal: *ev.constFloat}), nil
+		}
+		castOp := ast.OpToF32
+		if target.Kind == KindFloat64 {
+			castOp = ast.OpToF64
+		}
+		return l.emitStmt(fn, "pc", target, nil, anfStmt{Op: opUnary, Prim: castOp, Args: []string{ev.varName}}), nil
+	}
+	if ev.shape.Kind != target.Kind {
+		return anfEnvVal{}, fmt.Errorf("grad: cannot coerce %s to %s", ev.shape.String(), target.String())
+	}
+	switch ev.shape.Kind {
 	case KindPair:
-		zL := zeroFromTemplateNodes(*s.Left)
-		zR := zeroFromTemplateNodes(*s.Right)
-		out := []ast.Node{ast.SymNode("."), ast.QuotNode(zL), ast.SymNode(`\`)}
-		out = append(out, zR...)
-		out = append(out, ast.SymNode(","))
-		return out
+		le := l.emitStmt(fn, "cl", *ev.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{ev.varName}})
+		re := l.emitStmt(fn, "cr", *ev.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{ev.varName}})
+		lc, err := l.coerceANFVal(fn, le, *target.Left)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		rc, err := l.coerceANFVal(fn, re, *target.Right)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		pSh := PairShape(lc.shape, rc.shape)
+		pSh.TupleArity = ev.shape.TupleArity
+		return l.emitStmt(fn, "cp", pSh, nil, anfStmt{Op: opPairMake, Args: []string{lc.varName, rc.varName}}), nil
+	case KindShape:
+		if ev.shape.ShapeName != target.ShapeName || len(ev.shape.SlotShapes) != len(target.SlotShapes) {
+			return anfEnvVal{}, fmt.Errorf("grad: cannot coerce shape %s to %s", ev.shape.String(), target.String())
+		}
+		fVars := make([]string, len(target.SlotShapes))
+		for i, sl := range target.SlotShapes {
+			fe := l.emitStmt(fn, "cg", ev.shape.SlotShapes[i], nil, anfStmt{Op: opShapeGet, SlotIdx: i, Args: []string{ev.varName}})
+			fc, err := l.coerceANFVal(fn, fe, sl)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			fVars[i] = fc.varName
+		}
+		return l.emitStmt(fn, "cs", target, nil, anfStmt{Op: opShapeMake, Args: fVars}), nil
 	case KindArray:
-		return []ast.Node{ast.QuotNode(zeroFromTemplateNodes(*s.Elem)), ast.SymNode("map")}
+		subFn := &anfFunc{
+			VarShapes: map[string]Shape{},
+			ConstInts: map[string]int{},
+		}
+		l.nextVar++
+		pName := fmt.Sprintf("ce_%d", l.nextVar)
+		elIn := *ev.shape.Elem
+		subFn.Params = append(subFn.Params, anfParam{Name: pName, Shape: elIn, Active: shapeHasFloat(elIn)})
+		subFn.VarShapes[pName] = elIn
+		coercedEl, err := l.coerceANFVal(subFn, anfEnvVal{varName: pName, shape: elIn}, *target.Elem)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		subFn.Result = coercedEl.varName
+		subFn.OutShape = coercedEl.shape
+		sanitizeANFShapes(subFn)
+		return l.emitStmt(fn, "ca", target, nil, anfStmt{
+			Op:     opMap,
+			Args:   []string{ev.varName},
+			SubFn1: subFn,
+		}), nil
 	}
-	return nil
+	return ev, nil
 }
 
-// ZeroShapeNodes emits `.lam` nodes constructing a zero cotangent of scalar/pair shape `s`.
-func ZeroShapeNodes(s Shape) ([]ast.Node, error) {
-	switch s.Kind {
-	case KindFloat:
-		return []ast.Node{ast.FloatNode(0.0)}, nil
-	case KindInt:
-		return []ast.Node{ast.IntNode(0)}, nil
-	case KindBool:
-		return []ast.Node{ast.BoolNode(false)}, nil
+func sanitizeANFShapes(fn *anfFunc) {
+	if fn == nil {
+		return
+	}
+	for i := range fn.Params {
+		fn.Params[i].Shape = DefaultConcreteShape(fn.Params[i].Shape)
+	}
+	for k, sh := range fn.VarShapes {
+		fn.VarShapes[k] = DefaultConcreteShape(sh)
+	}
+	for i := range fn.Stmts {
+		fn.Stmts[i].DstShape = DefaultConcreteShape(fn.Stmts[i].DstShape)
+		if fn.Stmts[i].SubFn1 != nil {
+			sanitizeANFShapes(fn.Stmts[i].SubFn1)
+		}
+		if fn.Stmts[i].SubFn2 != nil {
+			sanitizeANFShapes(fn.Stmts[i].SubFn2)
+		}
+	}
+	fn.OutShape = DefaultConcreteShape(fn.OutShape)
+}
+
+func coerceSymbolicShapeFloatLits(actual, symExpected Shape) Shape {
+	if actual.Kind == KindFloatLit && IsFloatKind(symExpected.Kind) {
+		return DefaultConcreteShape(symExpected)
+	}
+	switch actual.Kind {
 	case KindPair:
-		ln, err := ZeroShapeNodes(*s.Left)
-		if err != nil {
-			return nil, err
+		if symExpected.Kind == KindPair {
+			pSh := PairShape(
+				coerceSymbolicShapeFloatLits(*actual.Left, *symExpected.Left),
+				coerceSymbolicShapeFloatLits(*actual.Right, *symExpected.Right),
+			)
+			pSh.TupleArity = actual.TupleArity
+			if pSh.TupleArity == 0 {
+				pSh.TupleArity = symExpected.TupleArity
+			}
+			return pSh
 		}
-		rn, err := ZeroShapeNodes(*s.Right)
-		if err != nil {
-			return nil, err
+	case KindShape:
+		if symExpected.Kind == KindShape && actual.ShapeName == symExpected.ShapeName && len(actual.SlotShapes) == len(symExpected.SlotShapes) {
+			slots := make([]Shape, len(actual.SlotShapes))
+			for i := range actual.SlotShapes {
+				slots[i] = coerceSymbolicShapeFloatLits(actual.SlotShapes[i], symExpected.SlotShapes[i])
+			}
+			prec := symExpected.ShapePrec
+			if prec == "poly" {
+				prec = ""
+			}
+			return NominalShapeWithPrec(actual.ShapeName, prec, actual.TypeArgs, actual.SlotNames, slots)
 		}
-		out := append([]ast.Node{}, ln...)
-		out = append(out, rn...)
-		out = append(out, ast.SymNode(","))
-		return out, nil
 	case KindArray:
-		// A constant array needs no template: map a literal-length index array to the element zero.
-		ze, err := ZeroShapeNodes(*s.Elem)
-		if err != nil {
-			return nil, err
+		if symExpected.Kind == KindArray && symExpected.Elem != nil {
+			el := coerceSymbolicShapeFloatLits(*actual.Elem, *symExpected.Elem)
+			if actual.ArrayLen > 0 {
+				return ArrayShape(actual.ArrayLen, el)
+			}
+			return SymbolicArrayShape(actual.DimSym, el)
 		}
-		return cat([]ast.Node{ast.IntNode(int64(s.ArrayLen))}, sym("iota"), quot(sym("_"), ze), sym("map")), nil
 	}
-	return nil, fmt.Errorf("ZeroShapeNodes: unsupported shape %s", s.String())
+	return DefaultConcreteShape(actual)
 }
 
-// iotaNodes pushes the index array `[0 1 .. n-1]`.
-func iotaNodes(n int) []ast.Node {
-	return []ast.Node{ast.IntNode(int64(n)), ast.SymNode("iota")}
-}
-
-// SelectShapeNodes emits `cond t f -- val` for any shape. The `select` primitive covers scalars and
-// tuples of scalars; arrays are selected element by element.
-func SelectShapeNodes(s Shape) []ast.Node {
-	if !shapeHasArray(s) {
-		return sym("select")
-	}
-	if s.Kind == KindArray {
-		body := cat(dip(sym(".")), bubbleDown(2), SelectShapeNodes(*s.Elem))
-		return cat(quot(sym(",")), sym("zip", "~"), quot(body), sym("'", "map"))
-	}
-	// Pair: `[c, (tl,tr), (fl,fr)] -> [c, tl, fl, c, tr, fr]`
-	return cat(dip(sym(".")), sym("."), dip(sym("~")),
-		dipN(4, sym("^")), dipN(2, bubbleUp(3)),
-		dipN(3, SelectShapeNodes(*s.Left)), SelectShapeNodes(*s.Right), sym(","))
-}
-
-// AddShapeNodes emits `.lam` nodes summing two cotangents `[da, db] -> [da + db]` of shape `s`.
-func AddShapeNodes(s Shape) []ast.Node {
-	switch s.Kind {
-	case KindFloat:
-		return []ast.Node{ast.SymNode("+")}
-	case KindInt, KindBool:
-		return []ast.Node{ast.SymNode("_")}
-	case KindPair:
-		addL := AddShapeNodes(*s.Left)
-		addR := AddShapeNodes(*s.Right)
-		out := []ast.Node{
-			ast.QuotNode([]ast.Node{ast.SymNode(".")}), ast.SymNode(`\`),
-			ast.SymNode("."),
-			ast.QuotNode([]ast.Node{ast.SymNode("~")}), ast.SymNode(`\`),
-		}
-		out = append(out, addR...)
-		out = append(out, ast.QuotNode(addL), ast.SymNode(`\`), ast.SymNode(","))
-		return out
-	case KindArray:
-		return []ast.Node{ast.QuotNode(AddShapeNodes(*s.Elem)), ast.SymNode("zip")}
-	}
-	return nil
-}
-
-func dipN(depth int, inner []ast.Node) []ast.Node {
-	if len(inner) == 0 {
+func buildADOpaqueMethods(c *ast.Corpus) map[string]PEOpaqueMethodSig {
+	if c == nil || len(c.ScalaGradSpecs) == 0 {
 		return nil
 	}
-	cur := inner
-	for i := 0; i < depth; i++ {
-		cur = []ast.Node{ast.QuotNode(cur), ast.SymNode(`\`)}
+	shapes := c.ShapeMap()
+	var out map[string]PEOpaqueMethodSig
+	for _, sp := range c.ScalaGradSpecs {
+		if !sp.IsCustom || sp.IsStage || sp.IsKernel {
+			continue
+		}
+		anon := 0
+		retSh, err := resolveTypeExprRec(shapes, sp.ReturnType, nil, nil, KindFloat, &anon, true)
+		if err != nil {
+			continue
+		}
+		pShapes := make([]Shape, 0, len(sp.DimParams)+len(sp.Params))
+		for range sp.DimParams {
+			pShapes = append(pShapes, ScalarShape(KindInt))
+		}
+		okParams := true
+		for _, p := range sp.Params {
+			pSh, pErr := resolveTypeExprRec(shapes, p.Type, nil, nil, KindFloat, &anon, true)
+			if pErr != nil {
+				okParams = false
+				break
+			}
+			pShapes = append(pShapes, DefaultConcreteShape(pSh))
+		}
+		if !okParams {
+			continue
+		}
+		if out == nil {
+			out = map[string]PEOpaqueMethodSig{}
+		}
+		out[sp.Module+"."+sp.MonoPrimalSel] = PEOpaqueMethodSig{
+			ParamShapes: pShapes,
+			OutShape:    DefaultConcreteShape(retSh),
+		}
+	}
+	return out
+}
+
+func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, selfActive bool, paramNames []string, paramShapes []Shape, paramActive []bool, expectedOut *Shape) (*anfFunc, error) {
+	peSelf := selfShape
+	if hasSelf {
+		peSelf = DefaultConcreteShape(selfShape)
+	}
+	peParams := make([]Shape, len(paramShapes))
+	for i := range paramShapes {
+		peParams[i] = DefaultConcreteShape(paramShapes[i])
+	}
+	peRes, err := PartialEvalBody(l.corpus, body, hasSelf, peSelf, paramNames, peParams, PEOptions{
+		HoistInlineConstArrays: false,
+		OpaqueMethods:          buildADOpaqueMethods(l.corpus),
+	})
+	if err != nil {
+		return nil, err
+	}
+	body = peRes.Body
+
+	fn := &anfFunc{
+		VarShapes: map[string]Shape{},
+		ConstInts: map[string]int{},
+	}
+	vars := map[string]anfEnvVal{}
+	var selfEv anfEnvVal
+	if hasSelf {
+		selfShape = DefaultConcreteShape(selfShape)
+		l.nextVar++
+		sn := fmt.Sprintf("in_self_%d", l.nextVar)
+		fn.Params = append(fn.Params, anfParam{Name: sn, Shape: selfShape, Active: selfActive && shapeHasFloat(selfShape)})
+		fn.VarShapes[sn] = selfShape
+		selfEv = anfEnvVal{varName: sn, shape: selfShape}
+	}
+	for i, p := range paramNames {
+		psh := DefaultConcreteShape(paramShapes[i])
+		l.nextVar++
+		vn := fmt.Sprintf("in_%s_%d", p, l.nextVar)
+		act := true
+		if i < len(paramActive) {
+			act = paramActive[i]
+		}
+		fn.Params = append(fn.Params, anfParam{Name: vn, Shape: psh, Active: act && shapeHasFloat(psh)})
+		fn.VarShapes[vn] = psh
+		vars[p] = anfEnvVal{varName: vn, shape: psh}
+	}
+	res, err := l.lowerBody(fn, body, vars, hasSelf, selfEv)
+	if err != nil {
+		return nil, err
+	}
+	if res.isQuot {
+		return nil, fmt.Errorf("grad: differentiated method cannot return a block closure")
+	}
+	targetOut := DefaultConcreteShape(res.shape)
+	if expectedOut != nil {
+		targetOut = coerceSymbolicShapeFloatLits(res.shape, *expectedOut)
+	}
+	res, err = l.coerceANFVal(fn, res, targetOut)
+	if err != nil {
+		return nil, err
+	}
+	fn.Result = res.varName
+	fn.OutShape = res.shape
+	sanitizeANFShapes(fn)
+	return fn, nil
+}
+
+func (l *anfLowerer) lowerBody(fn *anfFunc, body ast.Body, env map[string]anfEnvVal, hasSelf bool, selfEv anfEnvVal) (anfEnvVal, error) {
+	if l.depth > 256 {
+		return anfEnvVal{}, fmt.Errorf("grad: call depth exceeded")
+	}
+	l.depth++
+	defer func() { l.depth-- }()
+
+	local := make(map[string]anfEnvVal, len(env)+len(body.Temps))
+	for k, v := range env {
+		local[k] = v
+	}
+	for _, asgn := range body.Assigns {
+		val, err := l.lowerExpr(fn, asgn.Value, local, hasSelf, selfEv)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		if len(asgn.TuplePat) > 0 {
+			if val.isQuot {
+				return anfEnvVal{}, fmt.Errorf("cannot destructure %s", val.shape.String())
+			}
+			if val.shape.Kind == KindShape {
+				return anfEnvVal{}, fmt.Errorf("%s", formatNominalDestructureDiag(corpusDialect(l.corpus), val.shape.String()))
+			}
+			if asgn.StrictTupleArity {
+				if err := checkStrictTuplePatArity(asgn.TuplePat, val.shape); err != nil {
+					return anfEnvVal{}, err
+				}
+			}
+			cur := val
+			for i := 0; i < len(asgn.TuplePat)-1; i++ {
+				if cur.shape.Kind != KindPair {
+					return anfEnvVal{}, fmt.Errorf("tuple destructuring expected Tuple, got %s", cur.shape.String())
+				}
+				left := l.emitStmt(fn, "tl", *cur.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{cur.varName}})
+				right := l.emitStmt(fn, "tr", *cur.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{cur.varName}})
+				// Propagate compile-time int constants through PairMake -> PairLeft/PairRight!
+				left.constInt = l.lookupPairConstInt(fn, cur.varName, true)
+				if left.constInt != nil {
+					fn.ConstInts[left.varName] = *left.constInt
+				}
+				right.constInt = l.lookupPairConstInt(fn, cur.varName, false)
+				if right.constInt != nil {
+					fn.ConstInts[right.varName] = *right.constInt
+				}
+				local[asgn.TuplePat[i]] = left
+				cur = right
+			}
+			local[asgn.TuplePat[len(asgn.TuplePat)-1]] = cur
+		} else {
+			local[asgn.Var] = val
+		}
+	}
+	return l.lowerExpr(fn, body.Result, local, hasSelf, selfEv)
+}
+
+func (l *anfLowerer) lookupPairConstInt(fn *anfFunc, pairVar string, wantLeft bool) *int {
+	for i := len(fn.Stmts) - 1; i >= 0; i-- {
+		st := fn.Stmts[i]
+		if st.Dst == pairVar && st.Op == opPairMake {
+			child := st.Args[1]
+			if wantLeft {
+				child = st.Args[0]
+			}
+			if v, ok := fn.ConstInts[child]; ok {
+				cv := v
+				return &cv
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func (l *anfLowerer) resolvePairChild(fn *anfFunc, pairVar string, wantLeft bool) string {
+	for i := len(fn.Stmts) - 1; i >= 0; i-- {
+		st := fn.Stmts[i]
+		if st.Dst == pairVar && st.Op == opPairMake {
+			if wantLeft {
+				return st.Args[0]
+			}
+			return st.Args[1]
+		}
+	}
+	return ""
+}
+
+func (l *anfLowerer) lowerExpr(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal, hasSelf bool, selfEv anfEnvVal) (anfEnvVal, error) {
+	switch e.Kind {
+	case ast.ExprInt:
+		iv := int(e.IntVal)
+		return l.emitStmt(fn, "k", ScalarShape(KindInt), &iv, anfStmt{Op: opLitInt, IntVal: e.IntVal}), nil
+	case ast.ExprFloat:
+		fv := e.FloatVal
+		ev := l.emitStmt(fn, "k", ScalarShape(KindFloatLit), nil, anfStmt{Op: opLitFloat, FloatVal: e.FloatVal})
+		ev.constFloat = &fv
+		return ev, nil
+	case ast.ExprBool:
+		return l.emitStmt(fn, "k", ScalarShape(KindBool), nil, anfStmt{Op: opLitBool, BoolVal: e.BoolVal}), nil
+	case ast.ExprZeroCot:
+		return l.emitStmt(fn, "z", ScalarShape(KindZeroCot), nil, anfStmt{Op: opLitZeroCot}), nil
+	case ast.ExprSelf:
+		if !hasSelf {
+			return anfEnvVal{}, fmt.Errorf("grad: 'self' outside instance method")
+		}
+		return selfEv, nil
+	case ast.ExprIdent:
+		if e.IsConst {
+			cd, ok := l.consts[e.Sym]
+			if !ok {
+				return anfEnvVal{}, fmt.Errorf("grad: unknown constant %q", e.Sym)
+			}
+			return l.lowerExpr(fn, cd.Value, map[string]anfEnvVal{}, false, anfEnvVal{})
+		}
+		ev, ok := env[e.Sym]
+		if !ok {
+			return anfEnvVal{}, fmt.Errorf("grad: unbound variable %q", e.Sym)
+		}
+		return ev, nil
+	case ast.ExprTuple:
+		elems := make([]anfEnvVal, len(e.Tuple))
+		for i, el := range e.Tuple {
+			ev, err := l.lowerExpr(fn, el, env, hasSelf, selfEv)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			if ev.isQuot {
+				return anfEnvVal{}, fmt.Errorf("grad: cannot pack block into tuple")
+			}
+			elems[i] = ev
+		}
+		cur := elems[len(elems)-1]
+		for i := len(elems) - 2; i >= 0; i-- {
+			pSh := PairShape(elems[i].shape, cur.shape)
+			pSh.TupleArity = len(elems) - i
+			cur = l.emitStmt(fn, "pr", pSh, nil, anfStmt{
+				Op:   opPairMake,
+				Args: []string{elems[i].varName, cur.varName},
+			})
+		}
+		return cur, nil
+	case ast.ExprBlock:
+		free := map[string]bool{}
+		collectFreeVarsInBody(*e.BlockBody, e.BlockPars, free)
+		capt := make(map[string]anfEnvVal, len(free))
+		for k := range free {
+			if v, ok := env[k]; ok {
+				capt[k] = v
+			}
+		}
+		ev := anfEnvVal{
+			isQuot:      true,
+			shape:       Shape{Kind: KindQuot},
+			quotParams:  append([]string(nil), e.BlockPars...),
+			quotBody:    *e.BlockBody,
+			quotCapt:    capt,
+			quotHasSelf: hasSelf,
+		}
+		if hasSelf {
+			sv := selfEv
+			ev.quotSelf = &sv
+		}
+		return ev, nil
+	case ast.ExprSend:
+		return l.lowerSend(fn, e, env, hasSelf, selfEv)
+	}
+	return anfEnvVal{}, fmt.Errorf("grad: unsupported expression")
+}
+
+// lowerClosureToSubFunc lowers a block closure `(extraParams..., dataCaptures...) -> out` into a self-contained `*anfFunc`.
+// Any captured compile-time inner block closures (`isQuot == true`) are passed directly in the lexical environment!
+func (l *anfLowerer) lowerClosureToSubFunc(parentFn *anfFunc, q anfEnvVal, extraShapes []Shape, extraActive []bool, caller string) (*anfFunc, []string, error) {
+	if !q.isQuot {
+		return nil, nil, fmt.Errorf("grad %s: expected block `[ ... ]`", caller)
+	}
+	if len(q.quotParams) != len(extraShapes) {
+		return nil, nil, fmt.Errorf("grad %s: block expects %d parameters, got %d", caller, len(q.quotParams), len(extraShapes))
+	}
+
+	subFn := &anfFunc{
+		VarShapes: map[string]Shape{},
+		ConstInts: map[string]int{},
+	}
+	subEnv := map[string]anfEnvVal{}
+	for i, pName := range q.quotParams {
+		l.nextVar++
+		vn := fmt.Sprintf("bp_%s_%d", pName, l.nextVar)
+		sh := extraShapes[i]
+		subFn.Params = append(subFn.Params, anfParam{Name: vn, Shape: sh, Active: extraActive[i] && shapeHasFloat(sh)})
+		subFn.VarShapes[vn] = sh
+		subEnv[pName] = anfEnvVal{varName: vn, shape: sh}
+	}
+
+	// Recursively collect all non-closure parent ANF variables referenced directly or via nested captured blocks:
+	parentVarShapes := map[string]Shape{}
+	var capParentVars []string
+	addParentVar := func(vn string, sh Shape) {
+		if vn == "" {
+			return
+		}
+		if _, exists := parentVarShapes[vn]; !exists {
+			parentVarShapes[vn] = sh
+			capParentVars = append(capParentVars, vn)
+		}
+	}
+	collectQuotParentDataVars(q, addParentVar)
+
+	pVarToSub := map[string]anfEnvVal{}
+	for idx, pvn := range capParentVars {
+		l.nextVar++
+		vn := fmt.Sprintf("cap_%d_%d", idx, l.nextVar)
+		sh := parentVarShapes[pvn]
+		subFn.Params = append(subFn.Params, anfParam{Name: vn, Shape: sh, Active: shapeHasFloat(sh)})
+		subFn.VarShapes[vn] = sh
+		var cInt *int
+		if ci, ok := parentFn.ConstInts[pvn]; ok {
+			v := ci
+			cInt = &v
+			subFn.ConstInts[vn] = v
+		}
+		pVarToSub[pvn] = anfEnvVal{varName: vn, shape: sh, constInt: cInt}
+	}
+
+	remappedQ := remapQuotDataVars(q, pVarToSub)
+	for k, cv := range remappedQ.quotCapt {
+		subEnv[k] = cv
+	}
+	var subSelf anfEnvVal
+	subHasSelf := false
+	if remappedQ.quotHasSelf && remappedQ.quotSelf != nil {
+		if remappedQ.quotSelf.isQuot || bodyUsesSelf(remappedQ.quotBody) {
+			subHasSelf = true
+			subSelf = *remappedQ.quotSelf
+		}
+	}
+
+	res, err := l.lowerBody(subFn, remappedQ.quotBody, subEnv, subHasSelf, subSelf)
+	if err != nil {
+		return nil, nil, err
+	}
+	if res.isQuot {
+		return nil, nil, fmt.Errorf("grad %s: block cannot return a block closure", caller)
+	}
+	subFn.Result = res.varName
+	subFn.OutShape = res.shape
+	return subFn, capParentVars, nil
+}
+
+func collectQuotParentDataVars(q anfEnvVal, addFn func(vn string, sh Shape)) {
+	if q.quotHasSelf && q.quotSelf != nil {
+		if q.quotSelf.isQuot {
+			collectQuotParentDataVars(*q.quotSelf, addFn)
+		} else if bodyUsesSelf(q.quotBody) {
+			addFn(q.quotSelf.varName, q.quotSelf.shape)
+		}
+	}
+	var keys []string
+	for k := range q.quotCapt {
+		keys = append(keys, k)
+	}
+	for i := 0; i < len(keys); i++ {
+		for j := i + 1; j < len(keys); j++ {
+			if keys[j] < keys[i] {
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+	}
+	for _, k := range keys {
+		cv := q.quotCapt[k]
+		if cv.isQuot {
+			collectQuotParentDataVars(cv, addFn)
+		} else {
+			addFn(cv.varName, cv.shape)
+		}
+	}
+}
+
+func remapQuotDataVars(q anfEnvVal, pVarToSub map[string]anfEnvVal) anfEnvVal {
+	if !q.isQuot {
+		if ev, ok := pVarToSub[q.varName]; ok {
+			return ev
+		}
+		return q
+	}
+	out := q
+	if q.quotHasSelf && q.quotSelf != nil {
+		if q.quotSelf.isQuot {
+			rs := remapQuotDataVars(*q.quotSelf, pVarToSub)
+			out.quotSelf = &rs
+		} else if ev, ok := pVarToSub[q.quotSelf.varName]; ok {
+			evCopy := ev
+			out.quotSelf = &evCopy
+		}
+	}
+	if len(q.quotCapt) > 0 {
+		nc := make(map[string]anfEnvVal, len(q.quotCapt))
+		for k, cv := range q.quotCapt {
+			nc[k] = remapQuotDataVars(cv, pVarToSub)
+		}
+		out.quotCapt = nc
+	}
+	return out
+}
+
+func bodyUsesSelf(b ast.Body) bool {
+	var check func(e ast.Expr) bool
+	check = func(e ast.Expr) bool {
+		switch e.Kind {
+		case ast.ExprSelf:
+			return true
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				if check(el) {
+					return true
+				}
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil && bodyUsesSelf(*e.BlockBody) {
+				return true
+			}
+		case ast.ExprSend:
+			if e.Receiver != nil && check(*e.Receiver) {
+				return true
+			}
+			for _, a := range e.Args {
+				if check(a) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, a := range b.Assigns {
+		if check(a.Value) {
+			return true
+		}
+	}
+	return check(b.Result)
+}
+
+func (l *anfLowerer) lowerShapeMake(fn *anfFunc, shapeName string, args []anfEnvVal) (anfEnvVal, error) {
+	sd, ok := l.shapes[shapeName]
+	if !ok {
+		return anfEnvVal{}, fmt.Errorf("grad: unknown shape %q", shapeName)
+	}
+	if len(args) != len(sd.Slots) {
+		return anfEnvVal{}, fmt.Errorf("grad: shape %s expects %d slots, got %d", shapeName, len(sd.Slots), len(args))
+	}
+	argShapes := make([]Shape, len(sd.Slots))
+	for i := range sd.Slots {
+		if args[i].isQuot {
+			return anfEnvVal{}, fmt.Errorf("grad: shape %s cannot hold a block closure", shapeName)
+		}
+		argShapes[i] = args[i].shape
+	}
+	sh, err := ConstructNominalShape(l.shapes, sd, argShapes)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	fieldVars := make([]string, len(sd.Slots))
+	for i := range sd.Slots {
+		cv, err := l.coerceANFVal(fn, args[i], sh.SlotShapes[i])
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		fieldVars[i] = cv.varName
+	}
+	return l.emitStmt(fn, "sh", sh, nil, anfStmt{Op: opShapeMake, Args: fieldVars}), nil
+}
+
+func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal, hasSelf bool, selfEv anfEnvVal) (anfEnvVal, error) {
+	args := make([]anfEnvVal, len(e.Args))
+	for i, ae := range e.Args {
+		av, err := l.lowerExpr(fn, ae, env, hasSelf, selfEv)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		args[i] = av
+	}
+
+	switch e.SendKind {
+	case ast.SendShapeCtor:
+		return l.lowerShapeMake(fn, e.TargetShape, args)
+
+	case ast.SendShapeFromTuple:
+		sd, ok := l.shapes[e.TargetShape]
+		if !ok {
+			return anfEnvVal{}, fmt.Errorf("grad: unknown shape %q", e.TargetShape)
+		}
+		k := len(sd.Slots)
+		fields := make([]anfEnvVal, k)
+		cur := args[0]
+		for i := 0; i < k-1; i++ {
+			if cur.shape.Kind != KindPair {
+				return anfEnvVal{}, fmt.Errorf("grad: %s fromTuple: expected Tuple, got %s", sd.Name, cur.shape.String())
+			}
+			fields[i] = l.emitStmt(fn, "ft", *cur.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{cur.varName}})
+			cur = l.emitStmt(fn, "fr", *cur.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{cur.varName}})
+		}
+		fields[k-1] = cur
+		return l.lowerShapeMake(fn, e.TargetShape, fields)
+
+	case ast.SendModuleMethod:
+		mk := e.TargetModule + "." + e.Selector
+		if ovSpec, hasCustom := l.customGradSpecs[mk]; hasCustom {
+			return l.lowerScalaCustomGradCall(fn, ovSpec, args)
+		}
+		md, ok := l.modMethods[mk]
+		if !ok {
+			return anfEnvVal{}, fmt.Errorf("grad: unknown module method %q", mk)
+		}
+		mEnv := make(map[string]anfEnvVal, len(md.Params))
+		for i, p := range md.Params {
+			mEnv[p] = args[i]
+		}
+		return l.lowerBody(fn, md.Body, mEnv, false, anfEnvVal{})
+	}
+
+	dialect := corpusDialect(l.corpus)
+	op := e.EffectiveOp()
+	if op == ast.OpArrLit {
+		return l.lowerArrLit(fn, args)
+	}
+
+	recv, err := l.lowerExpr(fn, *e.Receiver, env, hasSelf, selfEv)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+
+	if op == ast.OpTupleProj {
+		return l.lowerTupleProj(fn, recv, e.TupleIdx)
+	}
+
+	effSel := e.EffectiveSelector(dialect)
+
+	// 1. Block unquoting — inlined directly at compile time!
+	if recv.isQuot {
+		if op == ast.OpApplyQuot || op == ast.OpAt {
+			if len(args) != len(recv.quotParams) {
+				return anfEnvVal{}, fmt.Errorf("grad %s: block expects %d args, got %d",
+					ast.FormatSendLabel(dialect, e), len(recv.quotParams), len(args))
+			}
+			bEnv := make(map[string]anfEnvVal, len(recv.quotCapt)+len(args))
+			for k, v := range recv.quotCapt {
+				bEnv[k] = v
+			}
+			for i, p := range recv.quotParams {
+				bEnv[p] = args[i]
+			}
+			var bSelf anfEnvVal
+			if recv.quotHasSelf && recv.quotSelf != nil {
+				bSelf = *recv.quotSelf
+			}
+			return l.lowerBody(fn, recv.quotBody, bEnv, recv.quotHasSelf, bSelf)
+		}
+		return anfEnvVal{}, fmt.Errorf("grad: block does not understand %q", ast.FormatSendLabel(dialect, e))
+	}
+
+	// 2. Shape slot readers, `.copy(...)`, & tuple conversion
+	if recv.shape.Kind == KindShape {
+		if op == ast.OpCopy {
+			return l.lowerShapeCopy(fn, recv, e.Keywords, args)
+		}
+		if effSel != "" && op != ast.OpToF32 && op != ast.OpToF64 && op != ast.OpSolves {
+			if idx := recv.shape.SlotIndex(effSel); idx >= 0 && len(args) == 0 {
+				outSh := recv.shape.SlotShapes[idx]
+				var cInt *int
+				// Propagate ConstInt through ShapeMake -> ShapeGet if available:
+				for i := len(fn.Stmts) - 1; i >= 0; i-- {
+					st := fn.Stmts[i]
+					if st.Dst == recv.varName && st.Op == opShapeMake {
+						if v, ok := fn.ConstInts[st.Args[idx]]; ok {
+							cv := v
+							cInt = &cv
+						}
+						break
+					}
+				}
+				return l.emitStmt(fn, "sg", outSh, cInt, anfStmt{Op: opShapeGet, SlotIdx: idx, Args: []string{recv.varName}}), nil
+			}
+		}
+		if op == ast.OpAsTuple && len(args) == 0 && len(recv.shape.SlotShapes) >= 2 {
+			k := len(recv.shape.SlotShapes)
+			fields := make([]anfEnvVal, k)
+			for i := 0; i < k; i++ {
+				fields[i] = l.emitStmt(fn, "sg", recv.shape.SlotShapes[i], nil, anfStmt{Op: opShapeGet, SlotIdx: i, Args: []string{recv.varName}})
+			}
+			cur := fields[k-1]
+			for i := k - 2; i >= 0; i-- {
+				pSh := PairShape(fields[i].shape, cur.shape)
+				pSh.TupleArity = k - i
+				cur = l.emitStmt(fn, "pr", pSh, nil, anfStmt{
+					Op:   opPairMake,
+					Args: []string{fields[i].varName, cur.varName},
+				})
+			}
+			return cur, nil
+		}
+		if (op == ast.OpEq || op == ast.OpNe) && effSel != "" {
+			recvType := recv.shape.ReceiverTypeName()
+			if md, ok := l.corpus.LookupInstanceMethod(recvType, effSel); ok {
+				callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+				if rErr != nil {
+					return anfEnvVal{}, rErr
+				}
+				mEnv := make(map[string]anfEnvVal, len(md.Params))
+				for i, p := range md.Params {
+					mEnv[p] = callArgs[i]
+				}
+				return l.lowerBody(fn, md.Body, mEnv, true, recv)
+			}
+		}
+	}
+
+	// 3. Built-in `.lam` primitives
+	if op != ast.OpNone {
+		if handled, res, primErr := l.tryLowerPrimitive(fn, recv, op, args); handled {
+			return res, primErr
+		}
+	}
+
+	// 4. User instance methods — inlined directly!
+	recvType := recv.shape.ReceiverTypeName()
+	if effSel != "" {
+		if md, ok := l.corpus.LookupInstanceMethod(recvType, effSel); ok {
+			callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+			if rErr != nil {
+				return anfEnvVal{}, rErr
+			}
+			mEnv := make(map[string]anfEnvVal, len(md.Params))
+			for i, p := range md.Params {
+				mEnv[p] = callArgs[i]
+			}
+			return l.lowerBody(fn, md.Body, mEnv, true, recv)
+		}
+	}
+
+	return anfEnvVal{}, formatUnknownMemberDiag("grad", dialect, l.corpus != nil && l.corpus.IsLay, recvType, recv.shape.String(), e)
+}
+
+func (l *anfLowerer) lowerTupleProj(fn *anfFunc, recv anfEnvVal, idx int) (anfEnvVal, error) {
+	if _, err := ProjectTupleShape(recv.shape, idx); err != nil {
+		return anfEnvVal{}, err
+	}
+	arity := EffectiveTupleArity(recv.shape)
+	cur := recv
+	for step := 1; step < idx; step++ {
+		r := l.emitStmt(fn, "tr", *cur.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{cur.varName}})
+		r.constInt = l.lookupPairConstInt(fn, cur.varName, false)
+		if r.constInt != nil {
+			fn.ConstInts[r.varName] = *r.constInt
+		}
+		cur = r
+	}
+	if idx < arity {
+		le := l.emitStmt(fn, "tl", *cur.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{cur.varName}})
+		le.constInt = l.lookupPairConstInt(fn, cur.varName, true)
+		if le.constInt != nil {
+			fn.ConstInts[le.varName] = *le.constInt
+		}
+		return le, nil
+	}
+	return cur, nil
+}
+
+func (l *anfLowerer) lowerArrLit(fn *anfFunc, args []anfEnvVal) (anfEnvVal, error) {
+	dialect := corpusDialect(l.corpus)
+	opName := ast.OpArrLit.Format(dialect)
+	if len(args) == 0 {
+		return anfEnvVal{}, fmt.Errorf("%s: array literal requires at least 1 element", opName)
+	}
+	if args[0].isQuot {
+		return anfEnvVal{}, fmt.Errorf("%s: array literal cannot contain block closures", opName)
+	}
+	elemShape := args[0].shape
+	for i := 1; i < len(args); i++ {
+		if args[i].isQuot {
+			return anfEnvVal{}, fmt.Errorf("%s: array literal cannot contain block closures", opName)
+		}
+		u, ok := UnifyShapes(elemShape, args[i].shape)
+		if !ok {
+			return anfEnvVal{}, fmt.Errorf("%s: heterogeneous element at %d: expected %s, got %s",
+				opName, i, elemShape.String(), args[i].shape.String())
+		}
+		elemShape = u
+	}
+	elemShape = DefaultConcreteShape(elemShape)
+	n := len(args)
+	capVars := make([]string, n)
+	for i, a := range args {
+		ca, err := l.coerceANFVal(fn, a, elemShape)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		capVars[i] = ca.varName
+	}
+	kn := l.emitStmt(fn, "k", ScalarShape(KindInt), &n, anfStmt{Op: opLitInt, IntVal: int64(n)})
+	io := l.emitStmt(fn, "io", ArrayShape(n, ScalarShape(KindInt)), nil, anfStmt{
+		Op:    opUnary,
+		Prim:  ast.OpIota,
+		Start: n,
+		Args:  []string{kn.varName},
+	})
+
+	subFn := &anfFunc{
+		VarShapes: map[string]Shape{},
+		ConstInts: map[string]int{},
+	}
+	l.nextVar++
+	idxName := fmt.Sprintf("ali_%d", l.nextVar)
+	subFn.Params = append(subFn.Params, anfParam{Name: idxName, Shape: ScalarShape(KindInt), Active: false})
+	subFn.VarShapes[idxName] = ScalarShape(KindInt)
+
+	subCaps := make([]string, n)
+	elHasFloat := shapeHasFloat(elemShape)
+	for i := 0; i < n; i++ {
+		l.nextVar++
+		cn := fmt.Sprintf("alc_%d_%d", i, l.nextVar)
+		subFn.Params = append(subFn.Params, anfParam{Name: cn, Shape: elemShape, Active: elHasFloat})
+		subFn.VarShapes[cn] = elemShape
+		subCaps[i] = cn
+	}
+
+	cur := subCaps[n-1]
+	elHasArr := shapeHasArray(elemShape)
+	for i := n - 2; i >= 0; i-- {
+		iv := i
+		ki := l.emitStmt(subFn, "k", ScalarShape(KindInt), &iv, anfStmt{Op: opLitInt, IntVal: int64(i)})
+		cmp := l.emitStmt(subFn, "b", ScalarShape(KindBool), nil, anfStmt{
+			Op:   opBinary,
+			Prim: ast.OpEq,
+			Args: []string{idxName, ki.varName},
+		})
+		if !elHasArr {
+			sel := l.emitStmt(subFn, "als", elemShape, nil, anfStmt{
+				Op:   opSelect,
+				Args: []string{cmp.varName, subCaps[i], cur},
+			})
+			cur = sel.varName
+		} else {
+			mkArm := func(pickFirst bool) *anfFunc {
+				arm := &anfFunc{VarShapes: map[string]Shape{}, ConstInts: map[string]int{}, OutShape: elemShape}
+				l.nextVar++
+				p0 := fmt.Sprintf("brc_0_%d", l.nextVar)
+				l.nextVar++
+				p1 := fmt.Sprintf("brc_1_%d", l.nextVar)
+				arm.Params = []anfParam{
+					{Name: p0, Shape: elemShape, Active: elHasFloat},
+					{Name: p1, Shape: elemShape, Active: elHasFloat},
+				}
+				arm.VarShapes[p0] = elemShape
+				arm.VarShapes[p1] = elemShape
+				if pickFirst {
+					arm.Result = p0
+				} else {
+					arm.Result = p1
+				}
+				return arm
+			}
+			br := l.emitStmt(subFn, "alb", elemShape, nil, anfStmt{
+				Op:       opBranch,
+				Args:     []string{cmp.varName},
+				Captures: []string{subCaps[i], cur},
+				SubFn1:   mkArm(true),
+				SubFn2:   mkArm(false),
+			})
+			cur = br.varName
+		}
+	}
+	subFn.Result = cur
+	subFn.OutShape = elemShape
+	sanitizeANFShapes(subFn)
+	return l.emitStmt(fn, "arr", ArrayShape(n, elemShape), nil, anfStmt{
+		Op:       opMap,
+		Args:     []string{io.varName},
+		Captures: capVars,
+		SubFn1:   subFn,
+	}), nil
+}
+
+func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, op ast.PrimOp, args []anfEnvVal) (bool, anfEnvVal, error) {
+	dialect := corpusDialect(l.corpus)
+	opName := op.FormatWithArity(dialect, len(args))
+	if (op == ast.OpToF32 || op == ast.OpToF64) && len(args) == 0 {
+		outSh, err := CastShapeFloatPrecDialect(dialect, l.shapes, recv.shape, op == ast.OpToF64, true)
+		if err != nil {
+			return true, anfEnvVal{}, err
+		}
+		return true, l.emitStmt(fn, "pc", outSh, nil, anfStmt{Op: opUnary, Prim: op, Args: []string{recv.varName}}), nil
+	}
+
+	if IsFloatKind(recv.shape.Kind) || recv.shape.Kind == KindInt {
+		switch op {
+		case ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv:
+			b := args[0]
+			if b.isQuot || (!IsFloatKind(b.shape.Kind) && b.shape.Kind != KindInt) {
+				return true, anfEnvVal{}, fmt.Errorf("%s",
+					ast.FormatScalarShapeArithDiag(dialect, recv.shape.ReceiverTypeName(), op, b.shape.String()))
+			}
+			isInt, fk, _, _, err := resolveBinaryNumericKind(dialect, recv.shape.Kind, b.shape.Kind, op)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			if isInt {
+				var cInt *int
+				if recv.constInt != nil && b.constInt != nil && op != ast.OpDiv {
+					var rv int
+					switch op {
+					case ast.OpAdd:
+						rv = *recv.constInt + *b.constInt
+					case ast.OpSub:
+						rv = *recv.constInt - *b.constInt
+					case ast.OpMul:
+						rv = *recv.constInt * *b.constInt
+					}
+					cInt = &rv
+				}
+				return true, l.emitStmt(fn, "v", ScalarShape(KindInt), cInt, anfStmt{Op: opBinary, Prim: op, Args: []string{recv.varName, b.varName}}), nil
+			}
+			aEv, bEv := recv, b
+			if fk != KindFloatLit {
+				if aEv.shape.Kind == KindFloatLit {
+					aEv, err = l.coerceANFVal(fn, aEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+				if bEv.shape.Kind == KindFloatLit {
+					bEv, err = l.coerceANFVal(fn, bEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+			}
+			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opBinary, Prim: op, Args: []string{aEv.varName, bEv.varName}}), nil
+
+		case ast.OpMod:
+			b := args[0]
+			if recv.shape.Kind != KindInt || b.shape.Kind != KindInt {
+				return true, anfEnvVal{}, fmt.Errorf("%% expects i32 operands")
+			}
+			return true, l.emitStmt(fn, "v", ScalarShape(KindInt), nil, anfStmt{Op: opBinary, Prim: ast.OpMod, Args: []string{recv.varName, b.varName}}), nil
+
+		case ast.OpNeg:
+			var cInt *int
+			var cFlt *float64
+			if recv.shape.Kind == KindInt && recv.constInt != nil {
+				rv := -(*recv.constInt)
+				cInt = &rv
+			} else if recv.shape.Kind == KindFloatLit && recv.constFloat != nil {
+				fv := -(*recv.constFloat)
+				cFlt = &fv
+			}
+			ev := l.emitStmt(fn, "v", recv.shape, cInt, anfStmt{Op: opUnary, Prim: ast.OpNeg, Args: []string{recv.varName}})
+			ev.constFloat = cFlt
+			return true, ev, nil
+
+		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt:
+			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
+			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opUnary, Prim: op, Args: []string{recv.varName}}), nil
+
+		case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
+			b := args[0]
+			if b.isQuot || (!IsFloatKind(b.shape.Kind) && b.shape.Kind != KindInt) {
+				return true, anfEnvVal{}, fmt.Errorf("%s expects numeric right-hand operand", opName)
+			}
+			isInt, fk, _, _, err := resolveBinaryNumericKind(dialect, recv.shape.Kind, b.shape.Kind, op)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			aEv, bEv := recv, b
+			if !isInt && fk != KindFloatLit {
+				if aEv.shape.Kind == KindFloatLit {
+					aEv, err = l.coerceANFVal(fn, aEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+				if bEv.shape.Kind == KindFloatLit {
+					bEv, err = l.coerceANFVal(fn, bEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+			}
+			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opBinary, Prim: op, Args: []string{aEv.varName, bEv.varName}}), nil
+
+		case ast.OpIota:
+			if recv.shape.Kind != KindInt || recv.constInt == nil || *recv.constInt < 1 {
+				return true, anfEnvVal{}, fmt.Errorf("%s: length must be a positive compile-time integer constant", opName)
+			}
+			n := *recv.constInt
+			return true, l.emitStmt(fn, "io", ArrayShape(n, ScalarShape(KindInt)), nil, anfStmt{
+				Op:    opUnary,
+				Prim:  ast.OpIota,
+				Start: n,
+				Args:  []string{recv.varName},
+			}), nil
+		}
+	}
+
+	if recv.shape.Kind == KindBool {
+		switch op {
+		case ast.OpEq, ast.OpNe, ast.OpAnd, ast.OpOr:
+			b := args[0]
+			if b.shape.Kind != KindBool {
+				return true, anfEnvVal{}, fmt.Errorf("%s on Bool expects Bool", opName)
+			}
+			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opBinary, Prim: op, Args: []string{recv.varName, b.varName}}), nil
+		case ast.OpNot:
+			return true, l.emitStmt(fn, "b", ScalarShape(KindBool), nil, anfStmt{Op: opUnary, Prim: ast.OpNot, Args: []string{recv.varName}}), nil
+		case ast.OpSelect:
+			tV, fV := args[0], args[1]
+			if tV.isQuot || fV.isQuot {
+				return true, anfEnvVal{}, fmt.Errorf("%s cannot select over blocks", opName)
+			}
+			if shapeHasArray(tV.shape) || shapeHasArray(fV.shape) {
+				return true, anfEnvVal{}, fmt.Errorf("%s: non-register types %s vs %s", opName, tV.shape.String(), fV.shape.String())
+			}
+			outSh, ok := unifySelectShapes(tV.shape, fV.shape)
+			if !ok {
+				return true, anfEnvVal{}, fmt.Errorf("%s: mismatched types %s vs %s", opName, tV.shape.String(), fV.shape.String())
+			}
+			var err error
+			if tV.shape.Kind != KindInt {
+				tV, err = l.coerceANFVal(fn, tV, outSh)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+			}
+			if fV.shape.Kind != KindInt {
+				fV, err = l.coerceANFVal(fn, fV, outSh)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+			}
+			return true, l.emitStmt(fn, "sel", outSh, nil, anfStmt{Op: opSelect, Args: []string{recv.varName, tV.varName, fV.varName}}), nil
+
+		case ast.OpIf:
+			tQ, fQ := args[0], args[1]
+			if !tQ.isQuot || !fQ.isQuot || len(tQ.quotParams) != 0 || len(fQ.quotParams) != 0 {
+				return true, anfEnvVal{}, fmt.Errorf("%s expects two 0-parameter blocks", opName)
+			}
+			// Merge union of captured variables across both arms so TrueFn and FalseFn share the exact same parameter list!
+			mergedQ1, mergedQ2, capVars, err := l.lowerBranchArms(fn, tQ, fQ)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			var outSh Shape
+			if (IsFloatKind(mergedQ1.OutShape.Kind) || mergedQ1.OutShape.Kind == KindInt) &&
+				(IsFloatKind(mergedQ2.OutShape.Kind) || mergedQ2.OutShape.Kind == KindInt) &&
+				(mergedQ1.OutShape.Kind == KindInt || mergedQ2.OutShape.Kind == KindInt) &&
+				mergedQ1.OutShape.Kind != mergedQ2.OutShape.Kind {
+				_, fk, _, _, err := resolveBinaryNumericKind(dialect, mergedQ1.OutShape.Kind, mergedQ2.OutShape.Kind, ast.OpIf)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				outSh = ScalarShape(fk)
+			} else {
+				u, ok := UnifyShapes(mergedQ1.OutShape, mergedQ2.OutShape)
+				if !ok {
+					return true, anfEnvVal{}, fmt.Errorf("%s: arm type mismatch %s vs %s", opName, mergedQ1.OutShape.String(), mergedQ2.OutShape.String())
+				}
+				outSh = u
+			}
+			if !mergedQ1.OutShape.Equal(outSh) && mergedQ1.OutShape.Kind != KindInt {
+				rc1, err := l.coerceANFVal(mergedQ1, anfEnvVal{varName: mergedQ1.Result, shape: mergedQ1.OutShape}, outSh)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				mergedQ1.Result = rc1.varName
+				mergedQ1.OutShape = outSh
+			}
+			if !mergedQ2.OutShape.Equal(outSh) && mergedQ2.OutShape.Kind != KindInt {
+				rc2, err := l.coerceANFVal(mergedQ2, anfEnvVal{varName: mergedQ2.Result, shape: mergedQ2.OutShape}, outSh)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				mergedQ2.Result = rc2.varName
+				mergedQ2.OutShape = outSh
+			}
+			return true, l.emitStmt(fn, "br", outSh, nil, anfStmt{
+				Op:       opBranch,
+				Args:     []string{recv.varName},
+				Captures: capVars,
+				SubFn1:   mergedQ1,
+				SubFn2:   mergedQ2,
+			}), nil
+		}
+	}
+
+	if recv.shape.Kind == KindArray {
+		switch op {
+		case ast.OpSize:
+			var cInt *int
+			if recv.shape.ArrayLen > 0 {
+				n := recv.shape.ArrayLen
+				cInt = &n
+			}
+			return true, l.emitStmt(fn, "len", ScalarShape(KindInt), cInt, anfStmt{Op: opUnary, Prim: ast.OpSize, Args: []string{recv.varName}}), nil
+
+		case ast.OpAt:
+			idx := args[0]
+			if idx.shape.Kind != KindInt {
+				return true, anfEnvVal{}, fmt.Errorf("%s expected i32 index", opName)
+			}
+			return true, l.emitStmt(fn, "at", *recv.shape.Elem, nil, anfStmt{Op: opViewAt, Args: []string{recv.varName, idx.varName}}), nil
+
+		case ast.OpRotate:
+			k := args[0]
+			if k.shape.Kind != KindInt {
+				return true, anfEnvVal{}, fmt.Errorf("%s expected i32 offset", opName)
+			}
+			return true, l.emitStmt(fn, "rot", recv.shape, nil, anfStmt{Op: opViewRotate, Args: []string{recv.varName, k.varName}}), nil
+
+		case ast.OpSlice:
+			s, d := args[0], args[1]
+			if s.shape.Kind != KindInt || d.shape.Kind != KindInt || s.constInt == nil || d.constInt == nil {
+				return true, anfEnvVal{}, fmt.Errorf("%s: bounds must be compile-time integer constants", opName)
+			}
+			sv, dv := *s.constInt, *d.constInt
+			if sv < 0 || dv < 0 {
+				return true, anfEnvVal{}, fmt.Errorf("%s: negative bounds", opName)
+			}
+			var outSh Shape
+			if recv.shape.ArrayLen > 0 {
+				newLen := recv.shape.ArrayLen - sv - dv
+				if newLen <= 0 {
+					return true, anfEnvVal{}, fmt.Errorf("%s: invalid bounds %d, %d for length %d", opName, sv, dv, recv.shape.ArrayLen)
+				}
+				outSh = ArrayShape(newLen, *recv.shape.Elem)
+			} else {
+				outSh = SymbolicArrayShape(canonicalSlicedDimSym(recv.shape.DimSym, sv+dv), *recv.shape.Elem)
+			}
+			return true, l.emitStmt(fn, "sl", outSh, nil, anfStmt{
+				Op:       opViewSlice,
+				Start:    sv,
+				DropLast: dv,
+				Args:     []string{recv.varName},
+			}), nil
+
+		case ast.OpShift3D:
+			dims, delta := args[0], args[1]
+			i3Sh := TupleShape([]Shape{ScalarShape(KindInt), ScalarShape(KindInt), ScalarShape(KindInt)})
+			if !dims.shape.Equal(i3Sh) || !delta.shape.Equal(i3Sh) {
+				return true, anfEnvVal{}, fmt.Errorf("%s: dims and delta must be { i32. i32. i32 }", opName)
+			}
+			return true, l.emitStmt(fn, "sh3", recv.shape, nil, anfStmt{
+				Op:   opViewShift3D,
+				Args: []string{recv.varName, dims.varName, delta.varName},
+			}), nil
+
+		case ast.OpZip:
+			other := args[0]
+			if other.shape.Kind != KindArray || recv.shape.ArrayLen != other.shape.ArrayLen || recv.shape.DimSym != other.shape.DimSym {
+				return true, anfEnvVal{}, fmt.Errorf("%s: expected two equal-length arrays, got %s and %s",
+					opName, recv.shape.String(), other.shape.String())
+			}
+			elA, elB := *recv.shape.Elem, *other.shape.Elem
+			pSh := TupleShape([]Shape{elA, elB})
+			pairFn := &anfFunc{
+				VarShapes: map[string]Shape{},
+				ConstInts: map[string]int{},
+			}
+			l.nextVar++
+			pa := fmt.Sprintf("zpa_%d", l.nextVar)
+			l.nextVar++
+			pb := fmt.Sprintf("zpb_%d", l.nextVar)
+			pairFn.Params = []anfParam{
+				{Name: pa, Shape: elA, Active: shapeHasFloat(elA)},
+				{Name: pb, Shape: elB, Active: shapeHasFloat(elB)},
+			}
+			pairFn.VarShapes[pa] = elA
+			pairFn.VarShapes[pb] = elB
+			pr := l.emitStmt(pairFn, "pr", pSh, nil, anfStmt{Op: opPairMake, Args: []string{pa, pb}})
+			pairFn.Result = pr.varName
+			pairFn.OutShape = pSh
+			sanitizeANFShapes(pairFn)
+			var outSh Shape
+			if recv.shape.ArrayLen > 0 {
+				outSh = ArrayShape(recv.shape.ArrayLen, pSh)
+			} else {
+				outSh = SymbolicArrayShape(recv.shape.DimSym, pSh)
+			}
+			return true, l.emitStmt(fn, "zp", outSh, nil, anfStmt{
+				Op:     opZip,
+				Args:   []string{recv.varName, other.varName},
+				SubFn1: pairFn,
+			}), nil
+
+		case ast.OpMap:
+			elemFn, capVars, err := l.lowerClosureToSubFunc(fn, args[0], []Shape{*recv.shape.Elem}, []bool{true}, opName)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			var outSh Shape
+			if recv.shape.ArrayLen > 0 {
+				outSh = ArrayShape(recv.shape.ArrayLen, elemFn.OutShape)
+			} else {
+				outSh = SymbolicArrayShape(recv.shape.DimSym, elemFn.OutShape)
+			}
+			return true, l.emitStmt(fn, "mp", outSh, nil, anfStmt{
+				Op:       opMap,
+				Args:     []string{recv.varName},
+				Captures: capVars,
+				SubFn1:   elemFn,
+			}), nil
+
+		case ast.OpWithMap:
+			other := args[0]
+			if other.shape.Kind != KindArray || recv.shape.ArrayLen != other.shape.ArrayLen || recv.shape.DimSym != other.shape.DimSym {
+				return true, anfEnvVal{}, fmt.Errorf("%s: expected two equal-length arrays, got %s and %s",
+					opName, recv.shape.String(), other.shape.String())
+			}
+			pairFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{*recv.shape.Elem, *other.shape.Elem}, []bool{true, true}, opName)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			var outSh Shape
+			if recv.shape.ArrayLen > 0 {
+				outSh = ArrayShape(recv.shape.ArrayLen, pairFn.OutShape)
+			} else {
+				outSh = SymbolicArrayShape(recv.shape.DimSym, pairFn.OutShape)
+			}
+			return true, l.emitStmt(fn, "zp", outSh, nil, anfStmt{
+				Op:       opZip,
+				Args:     []string{recv.varName, other.varName},
+				Captures: capVars,
+				SubFn1:   pairFn,
+			}), nil
+
+		case ast.OpFoldLeft:
+			initV := args[0]
+			if initV.isQuot {
+				return true, anfEnvVal{}, fmt.Errorf("%s: accumulator cannot be a block", opName)
+			}
+			elSh := *recv.shape.Elem
+			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, opName)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			uAcc, ok := UnifyShapes(initV.shape, stepFn.OutShape)
+			if !ok {
+				return true, anfEnvVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+					opName, initV.shape.String(), stepFn.OutShape.String())
+			}
+			accShape := DefaultConcreteShape(uAcc)
+			initV, err = l.coerceANFVal(fn, initV, accShape)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			if !stepFn.Params[0].Shape.Equal(accShape) {
+				stepFn, capVars, err = l.lowerClosureToSubFunc(fn, args[1], []Shape{accShape, elSh}, []bool{true, true}, opName)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+			}
+			if !stepFn.OutShape.Equal(accShape) {
+				u2, ok2 := UnifyShapes(accShape, stepFn.OutShape)
+				if !ok2 || !u2.Equal(accShape) {
+					return true, anfEnvVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+						opName, accShape.String(), stepFn.OutShape.String())
+				}
+				rc, err := l.coerceANFVal(stepFn, anfEnvVal{varName: stepFn.Result, shape: stepFn.OutShape}, accShape)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				stepFn.Result = rc.varName
+				stepFn.OutShape = accShape
+			}
+			sanitizeANFShapes(stepFn)
+			return true, l.emitStmt(fn, "red", accShape, nil, anfStmt{
+				Op:       opReduce,
+				Args:     []string{recv.varName, initV.varName},
+				Captures: capVars,
+				SubFn1:   stepFn,
+			}), nil
+
+		case ast.OpScan:
+			initV := args[0]
+			if initV.isQuot {
+				return true, anfEnvVal{}, fmt.Errorf("%s: accumulator cannot be a block", opName)
+			}
+			elSh := *recv.shape.Elem
+			stepFn, capVars, err := l.lowerClosureToSubFunc(fn, args[1], []Shape{initV.shape, elSh}, []bool{true, true}, opName)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			uAcc, ok := UnifyShapes(initV.shape, stepFn.OutShape)
+			if !ok {
+				return true, anfEnvVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+					opName, initV.shape.String(), stepFn.OutShape.String())
+			}
+			accShape := DefaultConcreteShape(uAcc)
+			initV, err = l.coerceANFVal(fn, initV, accShape)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			if !stepFn.Params[0].Shape.Equal(accShape) {
+				stepFn, capVars, err = l.lowerClosureToSubFunc(fn, args[1], []Shape{accShape, elSh}, []bool{true, true}, opName)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+			}
+			if !stepFn.OutShape.Equal(accShape) {
+				u2, ok2 := UnifyShapes(accShape, stepFn.OutShape)
+				if !ok2 || !u2.Equal(accShape) {
+					return true, anfEnvVal{}, fmt.Errorf("%s: step must preserve accumulator type %s, got %s",
+						opName, accShape.String(), stepFn.OutShape.String())
+				}
+				rc, err := l.coerceANFVal(stepFn, anfEnvVal{varName: stepFn.Result, shape: stepFn.OutShape}, accShape)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+				stepFn.Result = rc.varName
+				stepFn.OutShape = accShape
+			}
+			sanitizeANFShapes(stepFn)
+			var outSh Shape
+			if recv.shape.ArrayLen > 0 {
+				outSh = ArrayShape(recv.shape.ArrayLen, accShape)
+			} else {
+				outSh = SymbolicArrayShape(recv.shape.DimSym, accShape)
+			}
+			return true, l.emitStmt(fn, "sc", outSh, nil, anfStmt{
+				Op:       opScan,
+				Args:     []string{recv.varName, initV.varName},
+				Captures: capVars,
+				SubFn1:   stepFn,
+			}), nil
+		}
+	}
+
+	if op == ast.OpSolves && len(args) == 2 {
+		res, err := l.lowerSolves(fn, recv, args[0], args[1])
+		return true, res, err
+	}
+
+	if (op == ast.OpEq || op == ast.OpNe) && len(args) == 1 && (recv.shape.Kind == KindPair || recv.shape.Kind == KindShape) {
+		res, err := l.lowerStructuralEq(fn, recv, args[0], op == ast.OpNe)
+		return true, res, err
+	}
+
+	return false, anfEnvVal{}, nil
+}
+
+func (l *anfLowerer) lowerShapeCopy(fn *anfFunc, recv anfEnvVal, fields []string, vals []anfEnvVal) (anfEnvVal, error) {
+	sd, ok := l.shapes[recv.shape.ShapeName]
+	if !ok {
+		return anfEnvVal{}, fmt.Errorf("grad: unknown shape %q", recv.shape.ShapeName)
+	}
+	nextFields := make([]anfEnvVal, len(sd.Slots))
+	for i := range sd.Slots {
+		nextFields[i] = l.emitStmt(fn, "sg", recv.shape.SlotShapes[i], nil, anfStmt{
+			Op:      opShapeGet,
+			SlotIdx: i,
+			Args:    []string{recv.varName},
+		})
+	}
+	for i, kw := range fields {
+		idx := recv.shape.SlotIndex(kw)
+		if idx < 0 {
+			return anfEnvVal{}, fmt.Errorf("case class %s has no field %q in .copy(...)", sd.Name, kw)
+		}
+		nextFields[idx] = vals[i]
+	}
+	return l.lowerShapeMake(fn, sd.Name, nextFields)
+}
+
+func (l *anfLowerer) lowerSolves(fn *anfFunc, xVal, tolVal, qVal anfEnvVal) (anfEnvVal, error) {
+	dialect := corpusDialect(l.corpus)
+	opName := ast.OpSolves.Format(dialect)
+	var capShapes []Shape
+	for _, cv := range qVal.quotCapt {
+		capShapes = append(capShapes, cv.shape)
+	}
+	if qVal.quotHasSelf && qVal.quotSelf != nil {
+		capShapes = append(capShapes, qVal.quotSelf.shape)
+	}
+	fk, _, unifiedX, err := ValidateSolvesShape(dialect, xVal.shape, tolVal.shape, true, capShapes...)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	xCoerced, err := l.coerceANFVal(fn, xVal, unifiedX)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	tolCoerced, err := l.coerceANFVal(fn, tolVal, ScalarShape(fk))
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	resFn, capVars, err := l.lowerClosureToSubFunc(fn, qVal, []Shape{unifiedX}, []bool{true}, opName)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	if err := CheckSolvesResidualShape(dialect, unifiedX, resFn.OutShape); err != nil {
+		return anfEnvVal{}, err
+	}
+	if !resFn.OutShape.Equal(unifiedX) {
+		rc, err := l.coerceANFVal(resFn, anfEnvVal{varName: resFn.Result, shape: resFn.OutShape}, unifiedX)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		resFn.Result = rc.varName
+		resFn.OutShape = unifiedX
+	}
+	sanitizeANFShapes(resFn)
+	return l.emitStmt(fn, "slv", unifiedX, nil, anfStmt{
+		Op:       opSolves,
+		Args:     []string{xCoerced.varName, tolCoerced.varName},
+		Captures: capVars,
+		SubFn1:   resFn,
+	}), nil
+}
+
+func (l *anfLowerer) lowerStructuralEq(fn *anfFunc, lhs, rhs anfEnvVal, isNe bool) (anfEnvVal, error) {
+	dialect := corpusDialect(l.corpus)
+	op := ast.OpEq
+	if isNe {
+		op = ast.OpNe
+	}
+	opName := op.Format(dialect)
+	u, ok := UnifyShapes(lhs.shape, rhs.shape)
+	if !ok {
+		return anfEnvVal{}, fmt.Errorf("%s: incompatible types %s and %s", opName, lhs.shape.String(), rhs.shape.String())
+	}
+	u = DefaultConcreteShape(u)
+	lc, err := l.coerceANFVal(fn, lhs, u)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	rc, err := l.coerceANFVal(fn, rhs, u)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	var eqRec func(x, y anfEnvVal) (anfEnvVal, error)
+	eqRec = func(x, y anfEnvVal) (anfEnvVal, error) {
+		switch x.shape.Kind {
+		case KindInt, KindBool, KindFloat, KindFloat64:
+			_, res, err := l.tryLowerPrimitive(fn, x, ast.OpEq, []anfEnvVal{y})
+			return res, err
+		case KindPair:
+			xl := l.emitStmt(fn, "pl", *x.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{x.varName}})
+			xr := l.emitStmt(fn, "pr", *x.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{x.varName}})
+			yl := l.emitStmt(fn, "pl", *y.shape.Left, nil, anfStmt{Op: opPairLeft, Args: []string{y.varName}})
+			yr := l.emitStmt(fn, "pr", *y.shape.Right, nil, anfStmt{Op: opPairRight, Args: []string{y.varName}})
+			lEq, err := eqRec(xl, yl)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			rEq, err := eqRec(xr, yr)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			_, both, err := l.tryLowerPrimitive(fn, lEq, ast.OpAnd, []anfEnvVal{rEq})
+			return both, err
+		case KindShape:
+			var cur anfEnvVal
+			for i, slSh := range x.shape.SlotShapes {
+				xf := l.emitStmt(fn, "sg", slSh, nil, anfStmt{Op: opShapeGet, SlotIdx: i, Args: []string{x.varName}})
+				yf := l.emitStmt(fn, "sg", slSh, nil, anfStmt{Op: opShapeGet, SlotIdx: i, Args: []string{y.varName}})
+				fEq, err := eqRec(xf, yf)
+				if err != nil {
+					return anfEnvVal{}, err
+				}
+				if i == 0 {
+					cur = fEq
+				} else {
+					_, cur, err = l.tryLowerPrimitive(fn, cur, ast.OpAnd, []anfEnvVal{fEq})
+					if err != nil {
+						return anfEnvVal{}, err
+					}
+				}
+			}
+			return cur, nil
+		default:
+			return anfEnvVal{}, fmt.Errorf("%s is not supported on %s", opName, x.shape.String())
+		}
+	}
+	eqEv, err := eqRec(lc, rc)
+	if err != nil {
+		return anfEnvVal{}, err
+	}
+	if isNe {
+		_, neEv, err := l.tryLowerPrimitive(fn, eqEv, ast.OpNot, nil)
+		return neEv, err
+	}
+	return eqEv, nil
+}
+
+func (l *anfLowerer) lowerBranchArms(parentFn *anfFunc, tQ, fQ anfEnvVal) (*anfFunc, *anfFunc, []string, error) {
+	// Union all data captures (by parent variable name) across tQ and fQ so both arms share identical Params!
+	parentVarSet := map[string]Shape{}
+	var orderedParentVars []string
+	addParent := func(vn string, sh Shape) {
+		if vn == "" {
+			return
+		}
+		if _, ok := parentVarSet[vn]; !ok {
+			parentVarSet[vn] = sh
+			orderedParentVars = append(orderedParentVars, vn)
+		}
+	}
+	collectQuotParentDataVars(tQ, addParent)
+	collectQuotParentDataVars(fQ, addParent)
+
+	buildArm := func(q anfEnvVal) (*anfFunc, error) {
+		subFn := &anfFunc{
+			VarShapes: map[string]Shape{},
+			ConstInts: map[string]int{},
+		}
+		pVarToSub := map[string]anfEnvVal{}
+		for i, pvn := range orderedParentVars {
+			l.nextVar++
+			svn := fmt.Sprintf("brc_%d_%d", i, l.nextVar)
+			sh := parentVarSet[pvn]
+			subFn.Params = append(subFn.Params, anfParam{Name: svn, Shape: sh, Active: shapeHasFloat(sh)})
+			subFn.VarShapes[svn] = sh
+			var cInt *int
+			if ci, ok := parentFn.ConstInts[pvn]; ok {
+				v := ci
+				cInt = &v
+				subFn.ConstInts[svn] = v
+			}
+			pVarToSub[pvn] = anfEnvVal{varName: svn, shape: sh, constInt: cInt}
+		}
+		remappedQ := remapQuotDataVars(q, pVarToSub)
+		subEnv := map[string]anfEnvVal{}
+		for k, cv := range remappedQ.quotCapt {
+			subEnv[k] = cv
+		}
+		var subSelf anfEnvVal
+		subHasSelf := false
+		if remappedQ.quotHasSelf && remappedQ.quotSelf != nil {
+			if remappedQ.quotSelf.isQuot || bodyUsesSelf(remappedQ.quotBody) {
+				subHasSelf = true
+				subSelf = *remappedQ.quotSelf
+			}
+		}
+		res, err := l.lowerBody(subFn, remappedQ.quotBody, subEnv, subHasSelf, subSelf)
+		if err != nil {
+			return nil, err
+		}
+		if res.isQuot {
+			return nil, fmt.Errorf("%s arm cannot return a block", ast.OpIf.Format(corpusDialect(l.corpus)))
+		}
+		subFn.Result = res.varName
+		subFn.OutShape = res.shape
+		return subFn, nil
+	}
+
+	tFn, err := buildArm(tQ)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	fFn, err := buildArm(fQ)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return tFn, fFn, orderedParentVars, nil
+}
+
+// =============================================================================
+// ANF Forward + Backward Reverse-Mode AD Compiler
+// =============================================================================
+
+// compiledAD holds the synthesized forward and backward AST builders for an `*anfFunc`.
+type compiledAD struct {
+	OutShape   Shape
+	TapeShapes []Shape
+	// emitFwd emits primal + tape expressions into `g`, binding `paramExprs` to `fn.Params`.
+	// Returns `(primalOutExpr, tapeSlotExprs)`.
+	emitFwd func(g *astGen, paramExprs []ast.Expr) (ast.Expr, []ast.Expr, error)
+	// emitBwd emits reverse cotangent accumulation into `g`, reading `tapeSlotExprs` and `dOutExpr`.
+	// Returns `dParamExprs` (one per `fn.Params[i]`, with `CotShape(fn.Params[i].Shape)` when active else `ZeroCot`).
+	emitBwd func(g *astGen, tapeSlotExprs []ast.Expr, dOutExpr ast.Expr, outerWitness map[string]ast.Expr) ([]ast.Expr, error)
+}
+
+func packTapeTupleShape(shapes []Shape) Shape {
+	if len(shapes) == 0 {
+		return ScalarShape(KindZeroCot)
+	}
+	if len(shapes) == 1 {
+		return shapes[0]
+	}
+	cur := shapes[len(shapes)-1]
+	for i := len(shapes) - 2; i >= 0; i-- {
+		cur = PairShape(shapes[i], cur)
+		cur.TupleArity = 2
 	}
 	return cur
 }
 
-// bubbleDown moves top-of-stack item underneath `k` items: `[x_1 .. x_k top] -> [top x_1 .. x_k]`.
-func bubbleDown(k int) []ast.Node {
-	if k <= 0 {
+func packTapeTupleExpr(exprs []ast.Expr) ast.Expr {
+	if len(exprs) == 0 {
+		return astZeroCot()
+	}
+	if len(exprs) == 1 {
+		return exprs[0]
+	}
+	cur := exprs[len(exprs)-1]
+	for i := len(exprs) - 2; i >= 0; i-- {
+		cur = astTuple2(exprs[i], cur)
+	}
+	return cur
+}
+
+func unpackTapeTupleExpr(g *astGen, packed ast.Expr, shapes []Shape) []ast.Expr {
+	if len(shapes) == 0 {
 		return nil
 	}
-	if k == 1 {
-		return []ast.Node{ast.SymNode("~")}
+	if len(shapes) == 1 {
+		return []ast.Expr{packed}
 	}
-	out := []ast.Node{ast.SymNode("~")}
-	out = append(out, ast.QuotNode(bubbleDown(k-1)), ast.SymNode(`\`))
+	out := make([]ast.Expr, len(shapes))
+	cur := packed
+	for i := 0; i < len(shapes)-1; i++ {
+		l, r := g.unpackPair(cur)
+		out[i] = l
+		cur = r
+	}
+	out[len(shapes)-1] = cur
 	return out
 }
 
-// bubbleUp moves bottom item above `k` items: `[bot x_1 .. x_k] -> [x_1 .. x_k bot]`.
-func bubbleUp(k int) []ast.Node {
-	if k <= 0 {
-		return nil
-	}
-	if k == 1 {
-		return []ast.Node{ast.SymNode("~")}
-	}
-	out := []ast.Node{ast.QuotNode(bubbleUp(k - 1)), ast.SymNode(`\`), ast.SymNode("~")}
-	return out
+func formatADFloatLitExpr(fk Kind, val float64) ast.Expr {
+	return buildInRangeFloatExpr(ast.DialectSmalltalk, fk, val, false)
 }
 
-type adTracer struct {
-	stack      []adVal
-	fwd        []ast.Node
-	bwdSteps   [][]ast.Node // reversed at end
-	tapeShapes []Shape
-	baseLen    int // initial stack height (set only by traceBranch probes)
-	reach      int // deepest number of initial stack items popped so far (valid when baseLen is set)
-}
-
-func (t *adTracer) push(v adVal) { t.stack = append(t.stack, v) }
-func (t *adTracer) pop(op string) (adVal, error) {
-	if len(t.stack) == 0 {
-		return adVal{}, fmt.Errorf("grad %s: stack underflow", op)
+// emitPrimalOnly emits straight-line AST for an `*anfFunc` without taping.
+func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
+	env := make(map[string]ast.Expr, len(fn.Params)+len(fn.Stmts))
+	for i, p := range fn.Params {
+		env[p.Name] = g.bind("p", paramExprs[i])
 	}
-	v := t.stack[len(t.stack)-1]
-	t.stack = t.stack[:len(t.stack)-1]
-	if d := t.baseLen - len(t.stack); d > t.reach {
-		t.reach = d
-	}
-	return v, nil
-}
-
-func (t *adTracer) emitFwd(ns ...ast.Node) {
-	t.fwd = append(t.fwd, ns...)
-}
-
-func (t *adTracer) addBwd(ns ...ast.Node) {
-	if len(ns) > 0 {
-		t.bwdSteps = append(t.bwdSteps, ns)
-	}
-}
-
-// pushTapeFwd moves the top runtime item `saved` (of `savedShape`) into the scope's bottom tape slot.
-// `dataDepth` is the number of primal data items currently on the stack BELOW `saved`.
-func (t *adTracer) pushTapeFwd(dataDepth int, savedShape Shape) {
-	t.emitFwd(bubbleDown(dataDepth)...)
-	if len(t.tapeShapes) > 0 {
-		t.emitFwd(dipN(dataDepth, []ast.Node{ast.SymNode(",")})...)
-	}
-	t.tapeShapes = append(t.tapeShapes, savedShape)
-}
-
-// popTapeBwd returns backward nodes that pop the current op's saved item onto TOP of a `cotDepth`-item cotangent stack,
-// given `tapeCountAfterPush` (`len(t.tapeShapes)` right after the corresponding `pushTapeFwd`).
-func popTapeBwd(cotDepth int, tapeCountAfterPush int) []ast.Node {
-	var out []ast.Node
-	if tapeCountAfterPush > 1 {
-		out = append(out, dipN(cotDepth, []ast.Node{ast.SymNode(".")})...)
-	}
-	out = append(out, bubbleUp(cotDepth)...)
-	return out
-}
-
-func (t *adTracer) currentTapeShape() (Shape, bool) {
-	if len(t.tapeShapes) == 0 {
-		return Shape{}, false
-	}
-	cur := t.tapeShapes[0]
-	for i := 1; i < len(t.tapeShapes); i++ {
-		cur = PairShape(cur, t.tapeShapes[i])
-	}
-	return cur, true
-}
-
-func (t *adTracer) buildBwdSeq() []ast.Node {
-	var out []ast.Node
-	for i := len(t.bwdSteps) - 1; i >= 0; i-- {
-		out = append(out, t.bwdSteps[i]...)
-	}
-	return out
-}
-
-// checkIdentityAdditiveReduce checks if a defunctionalized `reduce` step body `[acc, elem(, ctx)] -> [acc']`
-// is strictly identity-additive in `acc` (`acc' = acc + delta(elem, ctx)` or `cond(elem, ctx) ? acc + delta : acc`).
-func checkIdentityAdditiveReduce(accShape, elemShape Shape, ctxShape *Shape, body []ast.Node) bool {
-	var makeAccTag func(s Shape, tag int) adVal
-	makeAccTag = func(s Shape, tag int) adVal {
-		if s.Kind == KindPair {
-			l := makeAccTag(*s.Left, tag)
-			r := makeAccTag(*s.Right, tag)
-			return adVal{Shape: s, Left: &l, Right: &r, AccTag: tag}
+	for _, st := range fn.Stmts {
+		var expr ast.Expr
+		switch st.Op {
+		case opLitInt:
+			expr = astInt(int(st.IntVal))
+		case opLitFloat:
+			expr = g.floatLit(st.DstShape.Kind, st.FloatVal)
+		case opLitBool:
+			expr = astBool(st.BoolVal)
+		case opLitZeroCot:
+			expr = astZeroCot()
+		case opPairMake:
+			expr = astPrependTupleElem(g, env[st.Args[0]], env[st.Args[1]], st.DstShape.TupleArity)
+		case opPairLeft:
+			expr = astPairLeftForShape(g, env[st.Args[0]], fn.VarShapes[st.Args[0]])
+		case opPairRight:
+			expr = astPairRightForShape(g, env[st.Args[0]], fn.VarShapes[st.Args[0]])
+		case opShapeMake:
+			flds := make([]ast.Expr, len(st.Args))
+			for i, a := range st.Args {
+				flds[i] = env[a]
+			}
+			expr = astShapeCtor(st.DstShape, flds)
+		case opShapeGet:
+			expr = astSlotRead(env[st.Args[0]], st.DstShapeSlotName(fn, st))
+		case opUnary:
+			if st.Prim == ast.OpIota {
+				expr = g.prim(ast.OpIota, astInt(st.Start))
+			} else {
+				expr = g.prim(st.Prim, env[st.Args[0]])
+			}
+		case opBinary:
+			expr = g.prim(st.Prim, env[st.Args[0]], env[st.Args[1]])
+		case opSelect:
+			expr = g.prim(ast.OpSelect, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]])
+		case opViewAt:
+			expr = g.prim(ast.OpAt, env[st.Args[0]], env[st.Args[1]])
+		case opViewRotate:
+			expr = g.prim(ast.OpRotate, env[st.Args[0]], env[st.Args[1]])
+		case opViewSlice:
+			expr = g.prim(ast.OpSlice, env[st.Args[0]], astInt(st.Start), astInt(st.DropLast))
+		case opViewShift3D:
+			expr = g.prim(ast.OpShift3D, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]])
+		case opBranch:
+			caps := make([]ast.Expr, len(st.Captures))
+			for i, c := range st.Captures {
+				caps[i] = env[c]
+			}
+			tg := g.subGen()
+			tOut := emitPrimalOnly(tg, st.SubFn1, caps)
+			fg := g.subGen()
+			fOut := emitPrimalOnly(fg, st.SubFn2, caps)
+			expr = g.prim(ast.OpIf, env[st.Args[0]],
+				astBlock(nil, tg.finish(tOut)),
+				astBlock(nil, fg.finish(fOut)),
+			)
+		case opMap:
+			pe := g.freshParam("el")
+			inExprs := []ast.Expr{astIdent(pe)}
+			for _, c := range st.Captures {
+				inExprs = append(inExprs, env[c])
+			}
+			sg := g.subGen()
+			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+			expr = g.prim(ast.OpMap, env[st.Args[0]], astBlock([]string{pe}, sg.finish(subOut)))
+		case opZip:
+			pa, pb := g.freshParam("ea"), g.freshParam("eb")
+			inExprs := []ast.Expr{astIdent(pa), astIdent(pb)}
+			for _, c := range st.Captures {
+				inExprs = append(inExprs, env[c])
+			}
+			sg := g.subGen()
+			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+			expr = g.zipMap(env[st.Args[0]], env[st.Args[1]], pa, pb, sg.finish(subOut))
+		case opReduce:
+			pacc, pel := g.freshParam("acc"), g.freshParam("el")
+			inExprs := []ast.Expr{astIdent(pacc), astIdent(pel)}
+			for _, c := range st.Captures {
+				inExprs = append(inExprs, env[c])
+			}
+			sg := g.subGen()
+			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+			expr = g.prim(ast.OpFoldLeft, env[st.Args[0]], env[st.Args[1]], astBlock([]string{pacc, pel}, sg.finish(subOut)))
+		case opScan:
+			pacc, pel := g.freshParam("acc"), g.freshParam("el")
+			inExprs := []ast.Expr{astIdent(pacc), astIdent(pel)}
+			for _, c := range st.Captures {
+				inExprs = append(inExprs, env[c])
+			}
+			sg := g.subGen()
+			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+			expr = g.prim(ast.OpScan, env[st.Args[0]], env[st.Args[1]], astBlock([]string{pacc, pel}, sg.finish(subOut)))
+		case opSolves:
+			ps := g.freshParam("s")
+			inExprs := []ast.Expr{astIdent(ps)}
+			for _, c := range st.Captures {
+				inExprs = append(inExprs, env[c])
+			}
+			sg := g.subGen()
+			subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+			expr = g.prim(ast.OpSolves, env[st.Args[0]], env[st.Args[1]], astBlock([]string{ps}, sg.finish(subOut)))
+		case opCustomGrad:
+			callArgs := make([]ast.Expr, len(st.Args))
+			for j, a := range st.Args {
+				callArgs[j] = env[a]
+			}
+			r := astIdent(st.CustomGrad.spec.Module)
+			expr = ast.Expr{
+				Kind:         ast.ExprSend,
+				Receiver:     &r,
+				Selector:     st.CustomGrad.spec.MonoPrimalSel,
+				Args:         callArgs,
+				SendKind:     ast.SendModuleMethod,
+				TargetModule: st.CustomGrad.spec.Module,
+			}
 		}
-		return adVal{Shape: s, AccTag: tag}
+		env[st.Dst] = g.bind("v", expr)
 	}
-	var hasAnyAcc func(v adVal) bool
-	hasAnyAcc = func(v adVal) bool {
-		if v.AccTag != 0 {
+	return env[fn.Result]
+}
+
+func (st anfStmt) DstShapeSlotName(fn *anfFunc, s anfStmt) string {
+	srcSh := fn.VarShapes[s.Args[0]]
+	return srcSh.SlotNames[s.SlotIdx]
+}
+
+type fwdGuardKind int
+
+const (
+	fgFalse fwdGuardKind = iota
+	fgTrue
+	fgAtom
+	fgAnd
+	fgOr
+)
+
+type fwdGuard struct {
+	kind    fwdGuardKind
+	varName string
+	neg     bool
+	left    *fwdGuard
+	right   *fwdGuard
+	hash    uint64
+}
+
+var (
+	fwdGuardFalse = &fwdGuard{kind: fgFalse, hash: 1}
+	fwdGuardTrue  = &fwdGuard{kind: fgTrue, hash: 2}
+)
+
+func hashStringFNV(s string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func fgEqual(a, b *fwdGuard) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.kind != b.kind || a.hash != b.hash {
+		return false
+	}
+	type fgPair struct{ x, y *fwdGuard }
+	seen := map[fgPair]bool{}
+	var rec func(x, y *fwdGuard) bool
+	rec = func(x, y *fwdGuard) bool {
+		if x == y {
 			return true
 		}
-		if v.Shape.Kind == KindPair {
-			return hasAnyAcc(*v.Left) || hasAnyAcc(*v.Right)
+		if x == nil || y == nil || x.kind != y.kind || x.hash != y.hash {
+			return false
+		}
+		switch x.kind {
+		case fgFalse, fgTrue:
+			return true
+		case fgAtom:
+			return x.varName == y.varName && x.neg == y.neg
+		case fgAnd, fgOr:
+			p := fgPair{x, y}
+			if seen[p] {
+				return true
+			}
+			seen[p] = true
+			return rec(x.left, y.left) && rec(x.right, y.right)
 		}
 		return false
 	}
-	var allUnitAcc func(v adVal) bool
-	allUnitAcc = func(v adVal) bool {
-		if v.Shape.Kind == KindPair {
-			return allUnitAcc(*v.Left) && allUnitAcc(*v.Right)
-		}
-		if v.Shape.Kind == KindFloat {
-			return v.AccTag == 1
-		}
-		return v.AccTag == 0 || v.AccTag == 1
-	}
+	return rec(a, b)
+}
 
-	stack := []adVal{makeAccTag(accShape, 1), makeADVal(elemShape, false)}
-	if ctxShape != nil {
-		stack = append(stack, makeADVal(*ctxShape, false))
-	}
+func fgIsComplementaryAtom(a, b *fwdGuard) bool {
+	return a != nil && b != nil && a.kind == fgAtom && b.kind == fgAtom && a.varName == b.varName && a.neg != b.neg
+}
 
-	var evalChk func(st *[]adVal, ns []ast.Node) bool
-	pop := func(st *[]adVal) (adVal, bool) {
-		if len(*st) == 0 {
-			return adVal{}, false
+func fgMakeAtom(varName string, neg bool) *fwdGuard {
+	h := hashStringFNV(varName)*1099511628211 ^ 0x9e3779b97f4a7c15
+	if neg {
+		h ^= 0x517cc1b727220a95
+	}
+	return &fwdGuard{kind: fgAtom, varName: varName, neg: neg, hash: h}
+}
+
+func fgMakeAnd(a, b *fwdGuard) *fwdGuard {
+	if a == nil || a.kind == fgFalse || b == nil || b.kind == fgFalse {
+		return fwdGuardFalse
+	}
+	if a.kind == fgTrue {
+		return b
+	}
+	if b.kind == fgTrue {
+		return a
+	}
+	if fgEqual(a, b) {
+		return a
+	}
+	if fgIsComplementaryAtom(a, b) {
+		return fwdGuardFalse
+	}
+	h := (a.hash*1099511628211 ^ b.hash) + 0x27d4eb2f165667c5
+	return &fwdGuard{kind: fgAnd, left: a, right: b, hash: h}
+}
+
+func fgMakeOr(a, b *fwdGuard) *fwdGuard {
+	if a == nil || a.kind == fgFalse {
+		if b == nil {
+			return fwdGuardFalse
 		}
-		v := (*st)[len(*st)-1]
-		*st = (*st)[:len(*st)-1]
-		return v, true
+		return b
 	}
-	push := func(st *[]adVal, v adVal) { *st = append(*st, v) }
+	if b == nil || b.kind == fgFalse {
+		return a
+	}
+	if a.kind == fgTrue || b.kind == fgTrue {
+		return fwdGuardTrue
+	}
+	if fgEqual(a, b) {
+		return a
+	}
+	if fgIsComplementaryAtom(a, b) {
+		return fwdGuardTrue
+	}
+	if a.kind == fgAnd && b.kind == fgAnd {
+		if fgEqual(a.left, b.left) && fgIsComplementaryAtom(a.right, b.right) {
+			return a.left
+		}
+		if fgEqual(a.right, b.right) && fgIsComplementaryAtom(a.left, b.left) {
+			return a.right
+		}
+	}
+	h := (a.hash*1099511628211 ^ b.hash) + 0x94d049bb133111eb
+	return &fwdGuard{kind: fgOr, left: a, right: b, hash: h}
+}
 
-	evalChk = func(st *[]adVal, ns []ast.Node) bool {
-		for i := 0; i < len(ns); i++ {
-			n := ns[i]
-			if n.IsQuot {
-				// Look ahead for `dip`, `map`, `zip`, `reduce`, `curry`
-				if i+1 >= len(ns) || ns[i+1].IsQuot || ns[i+1].Atom != ast.AtomSym {
-					return false
+func emitFwdGuardExpr(g *astGen, env map[string]ast.Expr, fg *fwdGuard, cache map[*fwdGuard]ast.Expr) ast.Expr {
+	if fg == nil || fg.kind == fgFalse {
+		return astBool(false)
+	}
+	if fg.kind == fgTrue {
+		return astBool(true)
+	}
+	if cache != nil {
+		if e, ok := cache[fg]; ok {
+			return e
+		}
+	}
+	var res ast.Expr
+	switch fg.kind {
+	case fgAtom:
+		v := env[fg.varName]
+		if fg.neg {
+			res = g.bind("gn", g.prim(ast.OpNot, v))
+		} else {
+			res = v
+		}
+	case fgAnd:
+		le := emitFwdGuardExpr(g, env, fg.left, cache)
+		re := emitFwdGuardExpr(g, env, fg.right, cache)
+		// Lower conjunction via `select(le, re, false)` so an outer false guard masks inner fault taint (§6.2).
+		res = g.bind("ga", g.prim(ast.OpSelect, le, re, astBool(false)))
+	case fgOr:
+		le := emitFwdGuardExpr(g, env, fg.left, cache)
+		re := emitFwdGuardExpr(g, env, fg.right, cache)
+		res = g.bind("go", g.prim(ast.OpSelect, le, astBool(true), re))
+	default:
+		res = astBool(true)
+	}
+	if cache != nil {
+		cache[fg] = res
+	}
+	return res
+}
+
+func emitGatedSelectOrIfExpr(g *astGen, sh Shape, condExpr, tExpr, zExpr ast.Expr) ast.Expr {
+	if shapeHasArray(sh) {
+		return g.prim(ast.OpIf, condExpr,
+			astBlock(nil, ast.Body{Result: tExpr}),
+			astBlock(nil, ast.Body{Result: zExpr}),
+		)
+	}
+	return g.prim(ast.OpSelect, condExpr, tExpr, zExpr)
+}
+
+type fwdGuardTree struct {
+	guard  *fwdGuard
+	left   *fwdGuardTree
+	right  *fwdGuardTree
+	fields []*fwdGuardTree
+}
+
+func makeConstFwdGuardTree(sh Shape, fg *fwdGuard) *fwdGuardTree {
+	switch sh.Kind {
+	case KindPair:
+		return &fwdGuardTree{
+			left:  makeConstFwdGuardTree(*sh.Left, fg),
+			right: makeConstFwdGuardTree(*sh.Right, fg),
+		}
+	case KindShape:
+		fields := make([]*fwdGuardTree, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			fields[i] = makeConstFwdGuardTree(sl, fg)
+		}
+		return &fwdGuardTree{fields: fields}
+	default:
+		return &fwdGuardTree{guard: fg}
+	}
+}
+
+func mergeOrFwdGuardTree(a, b *fwdGuardTree) *fwdGuardTree {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	if a.left != nil || b.left != nil {
+		return &fwdGuardTree{
+			left:  mergeOrFwdGuardTree(a.left, b.left),
+			right: mergeOrFwdGuardTree(a.right, b.right),
+		}
+	}
+	if len(a.fields) > 0 || len(b.fields) > 0 {
+		n := len(a.fields)
+		if len(b.fields) > n {
+			n = len(b.fields)
+		}
+		fields := make([]*fwdGuardTree, n)
+		for i := 0; i < n; i++ {
+			var af, bf *fwdGuardTree
+			if i < len(a.fields) {
+				af = a.fields[i]
+			}
+			if i < len(b.fields) {
+				bf = b.fields[i]
+			}
+			fields[i] = mergeOrFwdGuardTree(af, bf)
+		}
+		return &fwdGuardTree{fields: fields}
+	}
+	return &fwdGuardTree{guard: fgMakeOr(a.guard, b.guard)}
+}
+
+func andFwdGuardTree(t *fwdGuardTree, c *fwdGuard) *fwdGuardTree {
+	if t == nil {
+		return nil
+	}
+	if t.left != nil {
+		return &fwdGuardTree{
+			left:  andFwdGuardTree(t.left, c),
+			right: andFwdGuardTree(t.right, c),
+		}
+	}
+	if len(t.fields) > 0 {
+		fields := make([]*fwdGuardTree, len(t.fields))
+		for i, f := range t.fields {
+			fields[i] = andFwdGuardTree(f, c)
+		}
+		return &fwdGuardTree{fields: fields}
+	}
+	return &fwdGuardTree{guard: fgMakeAnd(t.guard, c)}
+}
+
+func collapseFwdGuardTreeOr(t *fwdGuardTree) *fwdGuard {
+	if t == nil {
+		return fwdGuardFalse
+	}
+	if t.left != nil {
+		return fgMakeOr(collapseFwdGuardTreeOr(t.left), collapseFwdGuardTreeOr(t.right))
+	}
+	if len(t.fields) > 0 {
+		acc := fwdGuardFalse
+		for _, f := range t.fields {
+			acc = fgMakeOr(acc, collapseFwdGuardTreeOr(f))
+		}
+		return acc
+	}
+	if t.guard == nil {
+		return fwdGuardFalse
+	}
+	return t.guard
+}
+
+func anfFuncHasGuardOps(fn *anfFunc, dialect ast.SyntaxDialect) bool {
+	if fn == nil {
+		return false
+	}
+	for _, st := range fn.Stmts {
+		switch st.Op {
+		case opSelect, opBranch:
+			return true
+		case opBinary:
+			if dialect == ast.DialectScala && (st.Prim == ast.OpAnd || st.Prim == ast.OpOr) {
+				return true
+			}
+		}
+		if anfFuncHasGuardOps(st.SubFn1, dialect) || anfFuncHasGuardOps(st.SubFn2, dialect) {
+			return true
+		}
+	}
+	return false
+}
+
+func liftSubFwdGuardToOuter(
+	subFG *fwdGuard,
+	subFn *anfFunc,
+	subStmtByDst map[string]anfStmt,
+	paramToOuter map[string]string,
+	dialect ast.SyntaxDialect,
+) (*fwdGuard, bool) {
+	if subFG == nil || subFG.kind == fgFalse {
+		return fwdGuardFalse, true
+	}
+	if subFG.kind == fgTrue {
+		return fwdGuardTrue, true
+	}
+	switch subFG.kind {
+	case fgAtom:
+		if outerVar, ok := paramToOuter[subFG.varName]; ok {
+			return fgMakeAtom(outerVar, subFG.neg), true
+		}
+		if st, ok := subStmtByDst[subFG.varName]; ok {
+			if st.Op == opUnary && st.Prim == ast.OpNot {
+				return liftSubFwdGuardToOuter(fgMakeAtom(st.Args[0], !subFG.neg), subFn, subStmtByDst, paramToOuter, dialect)
+			}
+			if dialect == ast.DialectScala && st.Op == opBinary {
+				switch st.Prim {
+				case ast.OpAnd:
+					if !subFG.neg {
+						return liftSubFwdGuardToOuter(
+							fgMakeAnd(fgMakeAtom(st.Args[0], false), fgMakeAtom(st.Args[1], false)),
+							subFn, subStmtByDst, paramToOuter, dialect,
+						)
+					}
+					return liftSubFwdGuardToOuter(
+						fgMakeOr(fgMakeAtom(st.Args[0], true), fgMakeAtom(st.Args[1], true)),
+						subFn, subStmtByDst, paramToOuter, dialect,
+					)
+				case ast.OpOr:
+					if !subFG.neg {
+						return liftSubFwdGuardToOuter(
+							fgMakeOr(fgMakeAtom(st.Args[0], false), fgMakeAtom(st.Args[1], false)),
+							subFn, subStmtByDst, paramToOuter, dialect,
+						)
+					}
+					return liftSubFwdGuardToOuter(
+						fgMakeAnd(fgMakeAtom(st.Args[0], true), fgMakeAtom(st.Args[1], true)),
+						subFn, subStmtByDst, paramToOuter, dialect,
+					)
 				}
-				op := ns[i+1].Sym
-				if op == `\` {
-					x, ok := pop(st)
-					if !ok {
-						return false
+			}
+		}
+		return fwdGuardTrue, false
+
+	case fgAnd:
+		l, lExact := liftSubFwdGuardToOuter(subFG.left, subFn, subStmtByDst, paramToOuter, dialect)
+		if !lExact {
+			return l, false
+		}
+		r, rExact := liftSubFwdGuardToOuter(subFG.right, subFn, subStmtByDst, paramToOuter, dialect)
+		return fgMakeAnd(l, r), lExact && rExact
+
+	case fgOr:
+		l, lExact := liftSubFwdGuardToOuter(subFG.left, subFn, subStmtByDst, paramToOuter, dialect)
+		if !lExact {
+			return fwdGuardTrue, false
+		}
+		r, rExact := liftSubFwdGuardToOuter(subFG.right, subFn, subStmtByDst, paramToOuter, dialect)
+		return fgMakeOr(l, r), lExact && rExact
+	}
+	return fwdGuardTrue, false
+}
+
+func computeANFFwdAllGuards(fn *anfFunc, dialect ast.SyntaxDialect) (map[string]*fwdGuard, map[string]*fwdGuard) {
+	if fn == nil || !anfFuncHasGuardOps(fn, dialect) {
+		return nil, nil
+	}
+	trees := map[string]*fwdGuardTree{}
+	addTree := func(v string, gt *fwdGuardTree) {
+		if gt == nil {
+			return
+		}
+		trees[v] = mergeOrFwdGuardTree(trees[v], gt)
+	}
+	addFlat := func(v string, fg *fwdGuard) {
+		if fg == nil || fg.kind == fgFalse {
+			return
+		}
+		sh, ok := fn.VarShapes[v]
+		if !ok {
+			trees[v] = mergeOrFwdGuardTree(trees[v], &fwdGuardTree{guard: fg})
+			return
+		}
+		addTree(v, makeConstFwdGuardTree(sh, fg))
+	}
+
+	addTree(fn.Result, makeConstFwdGuardTree(fn.OutShape, fwdGuardTrue))
+
+	propagateSubCaptures := func(subFn *anfFunc, captures []string, outerGuard *fwdGuard) {
+		if subFn == nil || len(captures) == 0 {
+			return
+		}
+		firstCap := len(subFn.Params) - len(captures)
+		if firstCap < 0 {
+			for _, c := range captures {
+				addFlat(c, outerGuard)
+			}
+			return
+		}
+		_, subParamGuards := computeANFFwdAllGuards(subFn, dialect)
+		if subParamGuards == nil {
+			used := map[string]bool{subFn.Result: true}
+			for _, sst := range subFn.Stmts {
+				for _, a := range sst.Args {
+					used[a] = true
+				}
+				for _, capV := range sst.Captures {
+					used[capV] = true
+				}
+			}
+			for ci, cVar := range captures {
+				if used[subFn.Params[firstCap+ci].Name] {
+					addFlat(cVar, outerGuard)
+				}
+			}
+			return
+		}
+		paramToOuter := make(map[string]string, len(captures))
+		for ci, cVar := range captures {
+			paramToOuter[subFn.Params[firstCap+ci].Name] = cVar
+		}
+		subStmtByDst := make(map[string]anfStmt, len(subFn.Stmts))
+		for _, sst := range subFn.Stmts {
+			subStmtByDst[sst.Dst] = sst
+		}
+		for ci, cVar := range captures {
+			pFG := subParamGuards[subFn.Params[firstCap+ci].Name]
+			if pFG == nil || pFG.kind == fgFalse {
+				continue
+			}
+			lifted, _ := liftSubFwdGuardToOuter(pFG, subFn, subStmtByDst, paramToOuter, dialect)
+			addFlat(cVar, fgMakeAnd(outerGuard, lifted))
+		}
+	}
+
+	for i := len(fn.Stmts) - 1; i >= 0; i-- {
+		st := fn.Stmts[i]
+		gt := trees[st.Dst]
+		gFlat := collapseFwdGuardTreeOr(gt)
+		if gFlat.kind == fgFalse {
+			continue
+		}
+		switch st.Op {
+		case opSelect:
+			condVar, tVar, fVar := st.Args[0], st.Args[1], st.Args[2]
+			addFlat(condVar, gFlat)
+			addTree(tVar, andFwdGuardTree(gt, fgMakeAtom(condVar, false)))
+			addTree(fVar, andFwdGuardTree(gt, fgMakeAtom(condVar, true)))
+		case opBranch:
+			condVar := st.Args[0]
+			addFlat(condVar, gFlat)
+			propagateSubCaptures(st.SubFn1, st.Captures, fgMakeAnd(gFlat, fgMakeAtom(condVar, false)))
+			propagateSubCaptures(st.SubFn2, st.Captures, fgMakeAnd(gFlat, fgMakeAtom(condVar, true)))
+		case opBinary:
+			if dialect == ast.DialectScala && st.Prim == ast.OpAnd && len(st.Args) == 2 {
+				addFlat(st.Args[0], gFlat)
+				addFlat(st.Args[1], fgMakeAnd(gFlat, fgMakeAtom(st.Args[0], false)))
+				continue
+			}
+			if dialect == ast.DialectScala && st.Prim == ast.OpOr && len(st.Args) == 2 {
+				addFlat(st.Args[0], gFlat)
+				addFlat(st.Args[1], fgMakeAnd(gFlat, fgMakeAtom(st.Args[0], true)))
+				continue
+			}
+			for _, a := range st.Args {
+				addFlat(a, gFlat)
+			}
+		case opMap, opZip, opReduce, opScan:
+			for _, a := range st.Args {
+				addFlat(a, gFlat)
+			}
+			propagateSubCaptures(st.SubFn1, st.Captures, gFlat)
+		case opPairMake:
+			if gt != nil && gt.left != nil && gt.right != nil {
+				addTree(st.Args[0], gt.left)
+				addTree(st.Args[1], gt.right)
+			} else {
+				addFlat(st.Args[0], gFlat)
+				addFlat(st.Args[1], gFlat)
+			}
+		case opPairLeft:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindPair && gt != nil {
+				addTree(st.Args[0], &fwdGuardTree{
+					left:  gt,
+					right: makeConstFwdGuardTree(*srcSh.Right, fwdGuardFalse),
+				})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		case opPairRight:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindPair && gt != nil {
+				addTree(st.Args[0], &fwdGuardTree{
+					left:  makeConstFwdGuardTree(*srcSh.Left, fwdGuardFalse),
+					right: gt,
+				})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		case opShapeMake:
+			if gt != nil && len(gt.fields) == len(st.Args) {
+				for j, a := range st.Args {
+					addTree(a, gt.fields[j])
+				}
+			} else {
+				for _, a := range st.Args {
+					addFlat(a, gFlat)
+				}
+			}
+		case opShapeGet:
+			srcSh := fn.VarShapes[st.Args[0]]
+			if srcSh.Kind == KindShape && gt != nil && st.SlotIdx >= 0 && st.SlotIdx < len(srcSh.SlotShapes) {
+				flds := make([]*fwdGuardTree, len(srcSh.SlotShapes))
+				for j, sl := range srcSh.SlotShapes {
+					if j == st.SlotIdx {
+						flds[j] = gt
+					} else {
+						flds[j] = makeConstFwdGuardTree(sl, fwdGuardFalse)
 					}
-					if !evalChk(st, n.Items) {
-						return false
+				}
+				addTree(st.Args[0], &fwdGuardTree{fields: flds})
+			} else {
+				addFlat(st.Args[0], gFlat)
+			}
+		default:
+			for _, a := range st.Args {
+				addFlat(a, gFlat)
+			}
+			for _, c := range st.Captures {
+				addFlat(c, gFlat)
+			}
+		}
+	}
+
+	stmtOut := make(map[string]*fwdGuard, len(fn.Stmts))
+	for _, st := range fn.Stmts {
+		stmtOut[st.Dst] = collapseFwdGuardTreeOr(trees[st.Dst])
+	}
+	paramOut := make(map[string]*fwdGuard, len(fn.Params))
+	for _, p := range fn.Params {
+		paramOut[p.Name] = collapseFwdGuardTreeOr(trees[p.Name])
+	}
+	return stmtOut, paramOut
+}
+
+func computeANFFwdStmtGuards(fn *anfFunc, dialect ast.SyntaxDialect) map[string]*fwdGuard {
+	stmtOut, _ := computeANFFwdAllGuards(fn, dialect)
+	return stmtOut
+}
+
+// computeActivity determines forward differentiability (`active[v]`) for every variable in `fn`.
+func computeActivity(fn *anfFunc) map[string]bool {
+	act := map[string]bool{}
+	for _, p := range fn.Params {
+		if p.Active && shapeHasFloat(p.Shape) {
+			act[p.Name] = true
+		}
+	}
+	for _, st := range fn.Stmts {
+		if !shapeHasFloat(st.DstShape) {
+			continue
+		}
+		switch st.Op {
+		case opPairMake, opShapeMake:
+			for _, a := range st.Args {
+				if act[a] {
+					act[st.Dst] = true
+				}
+			}
+		case opPairLeft, opPairRight, opShapeGet, opViewAt, opViewRotate, opViewSlice, opViewShift3D:
+			if act[st.Args[0]] {
+				act[st.Dst] = true
+			}
+		case opUnary:
+			if (st.Prim == ast.OpNeg || st.Prim == ast.OpSin || st.Prim == ast.OpCos || st.Prim == ast.OpExp || st.Prim == ast.OpSqrt || st.Prim == ast.OpToF32 || st.Prim == ast.OpToF64) && act[st.Args[0]] {
+				act[st.Dst] = true
+			}
+		case opBinary:
+			if (st.Prim == ast.OpAdd || st.Prim == ast.OpSub || st.Prim == ast.OpMul || st.Prim == ast.OpDiv) && (act[st.Args[0]] || act[st.Args[1]]) {
+				act[st.Dst] = true
+			}
+		case opSelect:
+			if act[st.Args[1]] || act[st.Args[2]] {
+				act[st.Dst] = true
+			}
+		case opBranch:
+			for _, c := range st.Captures {
+				if act[c] {
+					act[st.Dst] = true
+				}
+			}
+			// Even if no capture is active, an arm could contain only constants (inactive).
+		case opMap:
+			if act[st.Args[0]] {
+				act[st.Dst] = true
+			}
+			for _, c := range st.Captures {
+				if act[c] {
+					act[st.Dst] = true
+				}
+			}
+		case opZip, opReduce, opScan:
+			if act[st.Args[0]] || act[st.Args[1]] {
+				act[st.Dst] = true
+			}
+			for _, c := range st.Captures {
+				if act[c] {
+					act[st.Dst] = true
+				}
+			}
+		case opSolves:
+			// `x*` defined by `r(x*, captures) = 0` depends differentiably only on `captures` (`xRaw` and `resTol` have 0 adjoint, §5.1).
+			for _, c := range st.Captures {
+				if act[c] {
+					act[st.Dst] = true
+				}
+			}
+		case opCustomGrad:
+			dimPrefix := len(st.CustomGrad.spec.DimParams)
+			for j := range st.CustomGrad.spec.Params {
+				if st.CustomGrad.spec.ParamActive[j] && dimPrefix+j < len(st.Args) && act[st.Args[dimPrefix+j]] {
+					act[st.Dst] = true
+				}
+			}
+		}
+	}
+	return act
+}
+
+type revLiveTree struct {
+	live   bool
+	left   *revLiveTree
+	right  *revLiveTree
+	fields []*revLiveTree
+}
+
+func makeFullRevLiveTree(sh Shape) *revLiveTree {
+	if !shapeHasFloat(sh) || sh.Kind == KindZeroCot {
+		return nil
+	}
+	switch sh.Kind {
+	case KindPair:
+		return &revLiveTree{
+			left:  makeFullRevLiveTree(*sh.Left),
+			right: makeFullRevLiveTree(*sh.Right),
+		}
+	case KindShape:
+		fields := make([]*revLiveTree, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			fields[i] = makeFullRevLiveTree(sl)
+		}
+		return &revLiveTree{fields: fields}
+	default:
+		return &revLiveTree{live: true}
+	}
+}
+
+func revTreeHasLive(t *revLiveTree) bool {
+	if t == nil {
+		return false
+	}
+	if t.live {
+		return true
+	}
+	if revTreeHasLive(t.left) || revTreeHasLive(t.right) {
+		return true
+	}
+	for _, f := range t.fields {
+		if revTreeHasLive(f) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeRevLiveTrees(a, b *revLiveTree) *revLiveTree {
+	if !revTreeHasLive(b) {
+		return a
+	}
+	if !revTreeHasLive(a) {
+		return b
+	}
+	if a.live || b.live {
+		return &revLiveTree{live: true}
+	}
+	if a.left != nil || a.right != nil || b.left != nil || b.right != nil {
+		return &revLiveTree{
+			left:  mergeRevLiveTrees(a.left, b.left),
+			right: mergeRevLiveTrees(a.right, b.right),
+		}
+	}
+	if len(a.fields) > 0 || len(b.fields) > 0 {
+		n := len(a.fields)
+		if len(b.fields) > n {
+			n = len(b.fields)
+		}
+		out := make([]*revLiveTree, n)
+		for i := 0; i < n; i++ {
+			var af, bf *revLiveTree
+			if i < len(a.fields) {
+				af = a.fields[i]
+			}
+			if i < len(b.fields) {
+				bf = b.fields[i]
+			}
+			out[i] = mergeRevLiveTrees(af, bf)
+		}
+		return &revLiveTree{fields: out}
+	}
+	return &revLiveTree{live: true}
+}
+
+// computeEffectiveActivity intersects forward differentiability with backward `0_adj` cotangent reachability
+// so dead tuple/shape fields (`{ a. b }` -> `PairLeft`) and unused active subexpressions save 0 tape slots and emit 0 backward ops.
+func computeEffectiveActivity(fn *anfFunc) map[string]bool {
+	fwd := computeActivity(fn)
+	rev := map[string]*revLiveTree{}
+	if fwd[fn.Result] {
+		rev[fn.Result] = makeFullRevLiveTree(CotShape(fn.OutShape))
+	}
+	markFull := func(v string) {
+		if fwd[v] {
+			rev[v] = mergeRevLiveTrees(rev[v], makeFullRevLiveTree(CotShape(fn.VarShapes[v])))
+		}
+	}
+	for i := len(fn.Stmts) - 1; i >= 0; i-- {
+		st := fn.Stmts[i]
+		dt := rev[st.Dst]
+		if !revTreeHasLive(dt) {
+			continue
+		}
+		switch st.Op {
+		case opPairMake:
+			a, b := st.Args[0], st.Args[1]
+			if dt.live {
+				markFull(a)
+				markFull(b)
+			} else {
+				if fwd[a] {
+					rev[a] = mergeRevLiveTrees(rev[a], dt.left)
+				}
+				if fwd[b] {
+					rev[b] = mergeRevLiveTrees(rev[b], dt.right)
+				}
+			}
+		case opPairLeft:
+			p := st.Args[0]
+			if fwd[p] {
+				rev[p] = mergeRevLiveTrees(rev[p], &revLiveTree{left: dt})
+			}
+		case opPairRight:
+			p := st.Args[0]
+			if fwd[p] {
+				rev[p] = mergeRevLiveTrees(rev[p], &revLiveTree{right: dt})
+			}
+		case opShapeMake:
+			if dt.live {
+				for _, fVar := range st.Args {
+					markFull(fVar)
+				}
+			} else {
+				for idx, fVar := range st.Args {
+					if fwd[fVar] && idx < len(dt.fields) {
+						rev[fVar] = mergeRevLiveTrees(rev[fVar], dt.fields[idx])
 					}
-					push(st, x)
-					i++
+				}
+			}
+		case opShapeGet:
+			sVar := st.Args[0]
+			if fwd[sVar] {
+				sSh := CotShape(fn.VarShapes[sVar])
+				if sSh.Kind == KindShape && st.SlotIdx < len(sSh.SlotShapes) {
+					fields := make([]*revLiveTree, len(sSh.SlotShapes))
+					fields[st.SlotIdx] = dt
+					rev[sVar] = mergeRevLiveTrees(rev[sVar], &revLiveTree{fields: fields})
+				} else {
+					markFull(sVar)
+				}
+			}
+		case opSolves:
+			// Do NOT mark `st.Args[0]` (`xRaw`) or `st.Args[1]` (`resTol`) reverse-live so the primal solver loop
+			// saves 0 tape slots and emits 0 backward instructions (§5.1).
+			for _, c := range st.Captures {
+				markFull(c)
+			}
+		case opCustomGrad:
+			dimPrefix := len(st.CustomGrad.spec.DimParams)
+			for j := range st.CustomGrad.spec.Params {
+				if st.CustomGrad.spec.ParamActive[j] && dimPrefix+j < len(st.Args) {
+					markFull(st.Args[dimPrefix+j])
+				}
+			}
+		default:
+			for _, a := range st.Args {
+				markFull(a)
+			}
+			for _, c := range st.Captures {
+				markFull(c)
+			}
+		}
+	}
+	eff := map[string]bool{}
+	for v := range fwd {
+		if revTreeHasLive(rev[v]) {
+			eff[v] = true
+		}
+	}
+	return eff
+}
+
+// diffANFFunc compiles an `*anfFunc` into its exact forward + tape and reverse cotangent AST emitters.
+func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
+	act := computeEffectiveActivity(fn)
+
+	// Pre-plan per-statement AD handlers and collect the exact tape slot shapes!
+	type stmtPlan struct {
+		tapeStart int
+		tapeCount int
+		subAD1    *compiledAD
+		subAD2    *compiledAD
+		redKind   int // 0=scan-general, 1=additive, 2=selection
+		addDelta  *anfFunc
+		addAD     *compiledAD
+		selPlan   *selReducePlan
+	}
+	plans := make([]stmtPlan, len(fn.Stmts))
+	var tapeShapes []Shape
+
+	// Track which symbolic array dimensions `N` appear on active `Params` vs already saved on `tapeShapes` or `OutShape`.
+	savedDimSyms := map[string]bool{}
+	var recordShapeDims func(s Shape)
+	recordShapeDims = func(s Shape) {
+		switch s.Kind {
+		case KindArray:
+			if s.ArrayLen == 0 && s.DimSym != "" {
+				savedDimSyms[s.DimSym] = true
+			}
+			recordShapeDims(*s.Elem)
+		case KindPair:
+			recordShapeDims(*s.Left)
+			recordShapeDims(*s.Right)
+		case KindShape:
+			for _, sl := range s.SlotShapes {
+				recordShapeDims(sl)
+			}
+		}
+	}
+	recordShapeDims(CotShape(fn.OutShape))
+
+	allocTape := func(shs ...Shape) (int, int) {
+		start := len(tapeShapes)
+		for _, s := range shs {
+			cs := DefaultConcreteShape(s)
+			tapeShapes = append(tapeShapes, cs)
+			recordShapeDims(cs)
+		}
+		return start, len(shs)
+	}
+
+	for i, st := range fn.Stmts {
+		if !act[st.Dst] {
+			continue
+		}
+		switch st.Op {
+		case opUnary:
+			if !act[st.Args[0]] {
+				continue
+			}
+			switch st.Prim {
+			case ast.OpSin, ast.OpCos:
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[st.Args[0]]) // save x
+			case ast.OpExp, ast.OpSqrt:
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(st.DstShape) // save y = exp(x) or sqrt(x)
+			}
+
+		case opBinary:
+			a, b := st.Args[0], st.Args[1]
+			aAct, bAct := act[a], act[b]
+			if (!aAct && !bAct) || !IsFloatKind(st.DstShape.Kind) {
+				continue
+			}
+			switch st.Prim {
+			case ast.OpMul:
+				if aAct && bAct {
+					if a == b {
+						plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a])
+					} else {
+						plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a], fn.VarShapes[b])
+					}
+				} else if aAct {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[b])
+				} else {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a])
+				}
+			case ast.OpDiv:
+				if bAct {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a], fn.VarShapes[b])
+				} else {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[b])
+				}
+			}
+
+		case opSelect:
+			if act[st.Args[1]] || act[st.Args[2]] {
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(ScalarShape(KindBool)) // save cond
+			}
+
+		case opViewAt:
+			arrVar, idxVar := st.Args[0], st.Args[1]
+			if !act[arrVar] {
+				continue
+			}
+			arrSh := fn.VarShapes[arrVar]
+			var ts []Shape
+			if _, isConst := fn.ConstInts[idxVar]; !isConst {
+				ts = append(ts, ScalarShape(KindInt))
+			}
+			if arrSh.ArrayLen == 0 && arrSh.DimSym != "" {
+				ts = append(ts, SymbolicArrayShape(arrSh.DimSym, ScalarShape(KindInt)))
+			}
+			if len(ts) > 0 {
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+			}
+
+		case opViewRotate:
+			arrVar, kVar := st.Args[0], st.Args[1]
+			if act[arrVar] {
+				if _, isConst := fn.ConstInts[kVar]; !isConst {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(ScalarShape(KindInt))
+				}
+			}
+
+		case opViewSlice:
+			arrVar := st.Args[0]
+			arrSh := fn.VarShapes[arrVar]
+			if act[arrVar] && arrSh.ArrayLen == 0 && arrSh.DimSym != "" {
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(SymbolicArrayShape(arrSh.DimSym, ScalarShape(KindInt)))
+			}
+
+		case opViewShift3D:
+			arrVar, dimsVar, deltaVar := st.Args[0], st.Args[1], st.Args[2]
+			if act[arrVar] {
+				i3 := fn.VarShapes[dimsVar]
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(i3, i3)
+				_ = deltaVar
+			}
+
+		case opBranch:
+			// Propagate outer capture activity into both branch sub-functions:
+			tSub := cloneANFFuncWithCapActivity(st.SubFn1, st.Captures, act)
+			fSub := cloneANFFuncWithCapActivity(st.SubFn2, st.Captures, act)
+			tAD, err := diffANFFunc(tSub)
+			if err != nil {
+				return nil, err
+			}
+			fAD, err := diffANFFunc(fSub)
+			if err != nil {
+				return nil, err
+			}
+			plans[i].subAD1 = tAD
+			plans[i].subAD2 = fAD
+			tTapeSh := packTapeTupleShape(tAD.TapeShapes)
+			fTapeSh := packTapeTupleShape(fAD.TapeShapes)
+			plans[i].tapeStart, plans[i].tapeCount = allocTape(ScalarShape(KindBool), PairShape(tTapeSh, fTapeSh))
+
+		case opMap:
+			arrVar := st.Args[0]
+			arrSh := fn.VarShapes[arrVar]
+			sub := cloneANFFuncWithActivity(st.SubFn1, append([]string{arrVar}, st.Captures...), act)
+			subAD, err := diffANFFunc(sub)
+			if err != nil {
+				return nil, err
+			}
+			plans[i].subAD1 = subAD
+			elTape := packTapeTupleShape(subAD.TapeShapes)
+			var ts []Shape
+			if elTape.Kind != KindZeroCot {
+				if arrSh.ArrayLen > 0 {
+					ts = append(ts, ArrayShape(arrSh.ArrayLen, elTape))
+				} else {
+					ts = append(ts, SymbolicArrayShape(arrSh.DimSym, elTape))
+				}
+			} else if act[arrVar] && arrSh.ArrayLen == 0 && !savedDimSyms[arrSh.DimSym] {
+				ts = append(ts, SymbolicArrayShape(arrSh.DimSym, ScalarShape(KindInt)))
+			}
+			if len(ts) > 0 {
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+			}
+
+		case opZip:
+			aVar, bVar := st.Args[0], st.Args[1]
+			arrSh := fn.VarShapes[aVar]
+			sub := cloneANFFuncWithActivity(st.SubFn1, append([]string{aVar, bVar}, st.Captures...), act)
+			subAD, err := diffANFFunc(sub)
+			if err != nil {
+				return nil, err
+			}
+			plans[i].subAD1 = subAD
+			elTape := packTapeTupleShape(subAD.TapeShapes)
+			var ts []Shape
+			if elTape.Kind != KindZeroCot {
+				if arrSh.ArrayLen > 0 {
+					ts = append(ts, ArrayShape(arrSh.ArrayLen, elTape))
+				} else {
+					ts = append(ts, SymbolicArrayShape(arrSh.DimSym, elTape))
+				}
+			} else if (act[aVar] || act[bVar]) && arrSh.ArrayLen == 0 && !savedDimSyms[arrSh.DimSym] {
+				ts = append(ts, SymbolicArrayShape(arrSh.DimSym, ScalarShape(KindInt)))
+			}
+			if len(ts) > 0 {
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+			}
+
+		case opReduce:
+			arrVar, initVar := st.Args[0], st.Args[1]
+			arrSh := fn.VarShapes[arrVar]
+			accSh := fn.VarShapes[initVar]
+
+			// 1. Try identity-additive parallel reduction (`acc + delta(elem, caps)`):
+			if deltaFn, ok := tryExtractAdditiveDelta(st.SubFn1, append([]string{arrVar}, st.Captures...), act); ok {
+				deltaAD, err := diffANFFunc(deltaFn)
+				if err != nil {
+					return nil, err
+				}
+				plans[i].redKind = 1
+				plans[i].addDelta = deltaFn
+				plans[i].addAD = deltaAD
+				elTape := packTapeTupleShape(deltaAD.TapeShapes)
+				var ts []Shape
+				if elTape.Kind != KindZeroCot {
+					if arrSh.ArrayLen > 0 {
+						ts = append(ts, ArrayShape(arrSh.ArrayLen, elTape))
+					} else {
+						ts = append(ts, SymbolicArrayShape(arrSh.DimSym, elTape))
+					}
+				} else if arrSh.ArrayLen == 0 {
+					ts = append(ts, SymbolicArrayShape(arrSh.DimSym, ScalarShape(KindInt)))
+				}
+				if len(ts) > 0 {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+				}
+				continue
+			}
+
+			// 2. Try selection (`max`/`min`/argmax) parallel reduction:
+			if selP, ok, err := tryPlanSelectionReduce(st.SubFn1, arrSh, accSh, st.Captures, act); err != nil {
+				return nil, err
+			} else if ok {
+				plans[i].redKind = 2
+				plans[i].selPlan = selP
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(selP.TapeShapes...)
+				continue
+			}
+
+			// 3. General sequential fold: save `(arr, init, caps..., states)` via `scan:into:` and replay in reverse!
+			plans[i].redKind = 0
+			stepAllAct := cloneANFFuncAllFloatActive(st.SubFn1)
+			stepAD, err := diffANFFunc(stepAllAct)
+			if err != nil {
+				return nil, err
+			}
+			plans[i].subAD1 = stepAD
+			var statesSh Shape
+			if arrSh.ArrayLen > 0 {
+				statesSh = ArrayShape(arrSh.ArrayLen, accSh)
+			} else {
+				statesSh = SymbolicArrayShape(arrSh.DimSym, accSh)
+			}
+			ts := []Shape{arrSh, accSh, statesSh}
+			for _, c := range st.Captures {
+				ts = append(ts, fn.VarShapes[c])
+			}
+			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+
+		case opScan:
+			arrVar, initVar := st.Args[0], st.Args[1]
+			arrSh := fn.VarShapes[arrVar]
+			accSh := fn.VarShapes[initVar]
+			stepAllAct := cloneANFFuncAllFloatActive(st.SubFn1)
+			stepAD, err := diffANFFunc(stepAllAct)
+			if err != nil {
+				return nil, err
+			}
+			plans[i].subAD1 = stepAD
+			ts := []Shape{arrSh, accSh, st.DstShape}
+			for _, c := range st.Captures {
+				ts = append(ts, fn.VarShapes[c])
+			}
+			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+
+		case opSolves:
+			// SubAD1 differentiates `r(s, caps...)` wrt `s` ONLY (for the K x K Jacobian J_s);
+			// SubAD2 differentiates `r(s, caps...)` wrt active `caps...` ONLY (for parameter pullback J_cap^T * lambda).
+			sOnlyFn := cloneANFFuncForSolves(st.SubFn1, st.Captures, act, true)
+			sAD, err := diffANFFunc(sOnlyFn)
+			if err != nil {
+				return nil, err
+			}
+			capOnlyFn := cloneANFFuncForSolves(st.SubFn1, st.Captures, act, false)
+			capAD, err := diffANFFunc(capOnlyFn)
+			if err != nil {
+				return nil, err
+			}
+			plans[i].subAD1 = sAD
+			plans[i].subAD2 = capAD
+			// Tape `x*` (K <= 4 floats) plus captured values needed to evaluate `r` at `x*` in `bwd` (`0` solver steps taped!).
+			ts := []Shape{st.DstShape}
+			for _, c := range st.Captures {
+				ts = append(ts, fn.VarShapes[c])
+			}
+			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+
+		case opCustomGrad:
+			var ts []Shape
+			ts = append(ts, st.CustomGrad.tapeShape)
+			for d := 0; d < len(st.CustomGrad.spec.DimParams); d++ {
+				ts = append(ts, ScalarShape(KindInt))
+			}
+			plans[i].tapeStart, plans[i].tapeCount = allocTape(ts...)
+		}
+	}
+
+	// Ensure any active parameter with an otherwise-unwitnessed symbolic array dimension `N`
+	// (either at top-level or nested inside a shape/tuple/array) saves an `i32[N]` witness on tape!
+	type witnessStep struct {
+		kind int // 0=slot, 1=pairLeft, 2=pairRight, 3=atZero
+		slot string
+		sh   Shape
+	}
+	type extraDimWitness struct {
+		paramIdx int
+		dimSym   string
+		steps    []witnessStep
+		tapeIdx  int
+	}
+	var extraWitnesses []extraDimWitness
+	var walkParamWitness func(pi int, s Shape, steps []witnessStep)
+	walkParamWitness = func(pi int, s Shape, steps []witnessStep) {
+		switch s.Kind {
+		case KindArray:
+			if s.ArrayLen == 0 && s.DimSym != "" && !savedDimSyms[s.DimSym] {
+				cpSteps := append([]witnessStep(nil), steps...)
+				tIdx, _ := allocTape(SymbolicArrayShape(s.DimSym, ScalarShape(KindInt)))
+				extraWitnesses = append(extraWitnesses, extraDimWitness{
+					paramIdx: pi,
+					dimSym:   s.DimSym,
+					steps:    cpSteps,
+					tapeIdx:  tIdx,
+				})
+			}
+			walkParamWitness(pi, *s.Elem, append(steps, witnessStep{kind: 3}))
+		case KindPair:
+			walkParamWitness(pi, *s.Left, append(steps, witnessStep{kind: 1, sh: s}))
+			walkParamWitness(pi, *s.Right, append(steps, witnessStep{kind: 2, sh: s}))
+		case KindShape:
+			for si, sl := range s.SlotShapes {
+				walkParamWitness(pi, sl, append(steps, witnessStep{kind: 0, slot: s.SlotNames[si]}))
+			}
+		}
+	}
+	for pi, p := range fn.Params {
+		if !p.Active {
+			continue
+		}
+		walkParamWitness(pi, p.Shape, nil)
+	}
+
+	// Build `emitFwd` and `emitBwd` closures!
+	ad := &compiledAD{
+		OutShape:   fn.OutShape,
+		TapeShapes: tapeShapes,
+	}
+
+	ad.emitFwd = func(g *astGen, paramExprs []ast.Expr) (ast.Expr, []ast.Expr, error) {
+		env := make(map[string]ast.Expr, len(fn.Params)+len(fn.Stmts))
+		for i, p := range fn.Params {
+			env[p.Name] = g.bind("p", paramExprs[i])
+		}
+		tapeOut := make([]ast.Expr, len(tapeShapes))
+
+		for _, ew := range extraWitnesses {
+			cur := env[fn.Params[ew.paramIdx].Name]
+			for _, stp := range ew.steps {
+				switch stp.kind {
+				case 0:
+					cur = g.bind("ws", astSlotRead(cur, stp.slot))
+				case 1:
+					cur = astPairLeftForShape(g, g.bind("wp", cur), stp.sh)
+				case 2:
+					cur = astPairRightForShape(g, g.bind("wp", cur), stp.sh)
+				case 3:
+					cur = g.bind("wa", g.prim(ast.OpAt, cur, astInt(0)))
+				}
+			}
+			ki, ke := g.freshParam("ki"), g.freshParam("ke")
+			wExpr := g.bind("dw", g.prim(ast.OpScan, cur,
+				astInt(-1),
+				astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+			))
+			tapeOut[ew.tapeIdx] = wExpr
+		}
+
+		for i, st := range fn.Stmts {
+			pl := plans[i]
+			var dstExpr ast.Expr
+
+			switch st.Op {
+			case opLitInt:
+				dstExpr = astInt(int(st.IntVal))
+			case opLitFloat:
+				dstExpr = g.floatLit(st.DstShape.Kind, st.FloatVal)
+			case opLitBool:
+				dstExpr = astBool(st.BoolVal)
+			case opLitZeroCot:
+				dstExpr = astZeroCot()
+			case opPairMake:
+				dstExpr = astPrependTupleElem(g, env[st.Args[0]], env[st.Args[1]], st.DstShape.TupleArity)
+			case opPairLeft:
+				dstExpr = astPairLeftForShape(g, env[st.Args[0]], fn.VarShapes[st.Args[0]])
+			case opPairRight:
+				dstExpr = astPairRightForShape(g, env[st.Args[0]], fn.VarShapes[st.Args[0]])
+			case opShapeMake:
+				flds := make([]ast.Expr, len(st.Args))
+				for j, a := range st.Args {
+					flds[j] = env[a]
+				}
+				dstExpr = astShapeCtor(st.DstShape, flds)
+			case opShapeGet:
+				dstExpr = astSlotRead(env[st.Args[0]], st.DstShapeSlotName(fn, st))
+
+			case opUnary:
+				if st.Prim == ast.OpIota {
+					dstExpr = g.prim(ast.OpIota, astInt(st.Start))
+				} else {
+					dstExpr = g.bind("u", g.prim(st.Prim, env[st.Args[0]]))
+				}
+				if pl.tapeCount == 1 {
+					if st.Prim == ast.OpSin || st.Prim == ast.OpCos {
+						tapeOut[pl.tapeStart] = env[st.Args[0]]
+					} else {
+						tapeOut[pl.tapeStart] = dstExpr
+					}
+				}
+
+			case opBinary:
+				a, b := st.Args[0], st.Args[1]
+				dstExpr = g.bind("v", g.prim(st.Prim, env[a], env[b]))
+				if pl.tapeCount > 0 {
+					switch st.Prim {
+					case ast.OpMul:
+						if act[a] && act[b] {
+							if a == b {
+								tapeOut[pl.tapeStart] = env[a]
+							} else {
+								tapeOut[pl.tapeStart] = env[a]
+								tapeOut[pl.tapeStart+1] = env[b]
+							}
+						} else if act[a] {
+							tapeOut[pl.tapeStart] = env[b]
+						} else {
+							tapeOut[pl.tapeStart] = env[a]
+						}
+					case ast.OpDiv:
+						if act[b] {
+							tapeOut[pl.tapeStart] = env[a]
+							tapeOut[pl.tapeStart+1] = env[b]
+						} else {
+							tapeOut[pl.tapeStart] = env[b]
+						}
+					}
+				}
+
+			case opSelect:
+				dstExpr = g.bind("s", g.prim(ast.OpSelect, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]]))
+				if pl.tapeCount == 1 {
+					tapeOut[pl.tapeStart] = env[st.Args[0]]
+				}
+
+			case opViewAt:
+				arrVar, idxVar := st.Args[0], st.Args[1]
+				dstExpr = g.bind("at", g.prim(ast.OpAt, env[arrVar], env[idxVar]))
+				if pl.tapeCount > 0 {
+					off := 0
+					if _, isConst := fn.ConstInts[idxVar]; !isConst {
+						tapeOut[pl.tapeStart] = env[idxVar]
+						off = 1
+					}
+					if off < pl.tapeCount {
+						ki, ke := g.freshParam("ki"), g.freshParam("ke")
+						tapeOut[pl.tapeStart+off] = g.bind("ix", g.prim(ast.OpScan, env[arrVar],
+							astInt(-1),
+							astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+						))
+					}
+				}
+
+			case opViewRotate:
+				dstExpr = g.bind("rt", g.prim(ast.OpRotate, env[st.Args[0]], env[st.Args[1]]))
+				if pl.tapeCount == 1 {
+					tapeOut[pl.tapeStart] = env[st.Args[1]]
+				}
+
+			case opViewSlice:
+				dstExpr = g.bind("sl", g.prim(ast.OpSlice, env[st.Args[0]], astInt(st.Start), astInt(st.DropLast)))
+				if pl.tapeCount == 1 {
+					ki, ke := g.freshParam("ki"), g.freshParam("ke")
+					tapeOut[pl.tapeStart] = g.bind("ix", g.prim(ast.OpScan, env[st.Args[0]],
+						astInt(-1),
+						astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+					))
+				}
+
+			case opViewShift3D:
+				dstExpr = g.bind("s3", g.prim(ast.OpShift3D, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]]))
+				if pl.tapeCount == 2 {
+					tapeOut[pl.tapeStart] = env[st.Args[1]]
+					tapeOut[pl.tapeStart+1] = env[st.Args[2]]
+				}
+
+			case opBranch:
+				if !act[st.Dst] {
+					caps := make([]ast.Expr, len(st.Captures))
+					for j, c := range st.Captures {
+						caps[j] = env[c]
+					}
+					tg := g.subGen()
+					tOut := emitPrimalOnly(tg, st.SubFn1, caps)
+					fg := g.subGen()
+					fOut := emitPrimalOnly(fg, st.SubFn2, caps)
+					dstExpr = g.bind("br", g.prim(ast.OpIf, env[st.Args[0]],
+						astBlock(nil, tg.finish(tOut)),
+						astBlock(nil, fg.finish(fOut)),
+					))
+					break
+				}
+				caps := make([]ast.Expr, len(st.Captures))
+				wMap := collectExprDimWitnesses(g.dialect, fn.VarShapes, env)
+				for j, c := range st.Captures {
+					caps[j] = env[c]
+				}
+				tTapeSh := packTapeTupleShape(pl.subAD1.TapeShapes)
+				fTapeSh := packTapeTupleShape(pl.subAD2.TapeShapes)
+
+				tg := g.subGen()
+				tOut, tTapes, err := pl.subAD1.emitFwd(tg, caps)
+				if err != nil {
+					return ast.Expr{}, nil, err
+				}
+				if IsFloatKind(st.DstShape.Kind) && pl.subAD1.OutShape.Kind == KindInt {
+					switch st.DstShape.Kind {
+					case KindFloat:
+						tOut = tg.bind("prom", tg.prim(ast.OpToF32, tOut))
+					case KindFloat64:
+						tOut = tg.bind("prom", tg.prim(ast.OpToF64, tOut))
+					default:
+						tOut = tg.bind("prom", tg.prim(ast.OpAdd, tOut, astFloat(0.0)))
+					}
+				}
+				zFTape, err := buildZeroExpr(tg, fTapeSh, wMap)
+				if err != nil {
+					return ast.Expr{}, nil, err
+				}
+				tPair := astTuple2(tOut, astTuple2(packTapeTupleExpr(tTapes), zFTape))
+
+				fg := g.subGen()
+				fOut, fTapes, err := pl.subAD2.emitFwd(fg, caps)
+				if err != nil {
+					return ast.Expr{}, nil, err
+				}
+				if IsFloatKind(st.DstShape.Kind) && pl.subAD2.OutShape.Kind == KindInt {
+					switch st.DstShape.Kind {
+					case KindFloat:
+						fOut = fg.bind("prom", fg.prim(ast.OpToF32, fOut))
+					case KindFloat64:
+						fOut = fg.bind("prom", fg.prim(ast.OpToF64, fOut))
+					default:
+						fOut = fg.bind("prom", fg.prim(ast.OpAdd, fOut, astFloat(0.0)))
+					}
+				}
+				zTTape, err := buildZeroExpr(fg, tTapeSh, wMap)
+				if err != nil {
+					return ast.Expr{}, nil, err
+				}
+				fPair := astTuple2(fOut, astTuple2(zTTape, packTapeTupleExpr(fTapes)))
+
+				brRes := g.bind("br", g.prim(ast.OpIf, env[st.Args[0]],
+					astBlock(nil, tg.finish(tPair)),
+					astBlock(nil, fg.finish(fPair)),
+				))
+				valOut, brTape := g.unpackPair(brRes)
+				dstExpr = valOut
+				tapeOut[pl.tapeStart] = env[st.Args[0]]
+				tapeOut[pl.tapeStart+1] = brTape
+
+			case opMap:
+				if !act[st.Dst] {
+					pe := g.freshParam("el")
+					inExprs := []ast.Expr{astIdent(pe)}
+					for _, c := range st.Captures {
+						inExprs = append(inExprs, env[c])
+					}
+					sg := g.subGen()
+					subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+					dstExpr = g.bind("mp", g.prim(ast.OpMap, env[st.Args[0]], astBlock([]string{pe}, sg.finish(subOut))))
+					break
+				}
+				arrExpr := env[st.Args[0]]
+				elTapeSh := packTapeTupleShape(pl.subAD1.TapeShapes)
+				pe := g.freshParam("el")
+				inExprs := []ast.Expr{astIdent(pe)}
+				for _, c := range st.Captures {
+					inExprs = append(inExprs, env[c])
+				}
+				sg := g.subGen()
+				subOut, subTapes, err := pl.subAD1.emitFwd(sg, inExprs)
+				if err != nil {
+					return ast.Expr{}, nil, err
+				}
+				if elTapeSh.Kind == KindZeroCot {
+					dstExpr = g.bind("mp", g.prim(ast.OpMap, arrExpr, astBlock([]string{pe}, sg.finish(subOut))))
+					if pl.tapeCount == 1 {
+						ki, ke := g.freshParam("ki"), g.freshParam("ke")
+						tapeOut[pl.tapeStart] = g.bind("ix", g.prim(ast.OpScan, arrExpr,
+							astInt(-1),
+							astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+						))
+					}
+				} else {
+					both := g.bind("mpb", g.prim(ast.OpMap, arrExpr,
+						astBlock([]string{pe}, sg.finish(astTuple2(subOut, packTapeTupleExpr(subTapes)))),
+					))
+					p1, p2 := g.freshParam("p"), g.freshParam("p")
+					g1 := g.subGen()
+					l1, _ := g1.unpackPair(astIdent(p1))
+					g2 := g.subGen()
+					_, r2 := g2.unpackPair(astIdent(p2))
+					dstExpr = g.bind("mp", g.prim(ast.OpMap, both, astBlock([]string{p1}, g1.finish(l1))))
+					tapeOut[pl.tapeStart] = g.bind("mpt", g.prim(ast.OpMap, both, astBlock([]string{p2}, g2.finish(r2))))
+				}
+
+			case opZip:
+				if !act[st.Dst] {
+					pa, pb := g.freshParam("ea"), g.freshParam("eb")
+					inExprs := []ast.Expr{astIdent(pa), astIdent(pb)}
+					for _, c := range st.Captures {
+						inExprs = append(inExprs, env[c])
+					}
+					sg := g.subGen()
+					subOut := emitPrimalOnly(sg, st.SubFn1, inExprs)
+					dstExpr = g.bind("zp", g.zipMap(env[st.Args[0]], env[st.Args[1]], pa, pb, sg.finish(subOut)))
+					break
+				}
+				aExpr, bExpr := env[st.Args[0]], env[st.Args[1]]
+				elTapeSh := packTapeTupleShape(pl.subAD1.TapeShapes)
+				pa, pb := g.freshParam("ea"), g.freshParam("eb")
+				inExprs := []ast.Expr{astIdent(pa), astIdent(pb)}
+				for _, c := range st.Captures {
+					inExprs = append(inExprs, env[c])
+				}
+				sg := g.subGen()
+				subOut, subTapes, err := pl.subAD1.emitFwd(sg, inExprs)
+				if err != nil {
+					return ast.Expr{}, nil, err
+				}
+				if elTapeSh.Kind == KindZeroCot {
+					dstExpr = g.bind("zp", g.zipMap(aExpr, bExpr, pa, pb, sg.finish(subOut)))
+					if pl.tapeCount == 1 {
+						ki, ke := g.freshParam("ki"), g.freshParam("ke")
+						tapeOut[pl.tapeStart] = g.bind("ix", g.prim(ast.OpScan, aExpr,
+							astInt(-1),
+							astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+						))
+					}
+				} else {
+					both := g.bind("zpb", g.zipMap(aExpr, bExpr, pa, pb, sg.finish(astTuple2(subOut, packTapeTupleExpr(subTapes)))))
+					p1, p2 := g.freshParam("p"), g.freshParam("p")
+					g1 := g.subGen()
+					l1, _ := g1.unpackPair(astIdent(p1))
+					g2 := g.subGen()
+					_, r2 := g2.unpackPair(astIdent(p2))
+					dstExpr = g.bind("zp", g.prim(ast.OpMap, both, astBlock([]string{p1}, g1.finish(l1))))
+					tapeOut[pl.tapeStart] = g.bind("zpt", g.prim(ast.OpMap, both, astBlock([]string{p2}, g2.finish(r2))))
+				}
+
+			case opReduce:
+				if !act[st.Dst] {
+					pacc, pel := g.freshParam("acc"), g.freshParam("el")
+					inPrimal := []ast.Expr{astIdent(pacc), astIdent(pel)}
+					for _, c := range st.Captures {
+						inPrimal = append(inPrimal, env[c])
+					}
+					pg := g.subGen()
+					stepOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
+					dstExpr = g.bind("red", g.prim(ast.OpFoldLeft, env[st.Args[0]], env[st.Args[1]],
+						astBlock([]string{pacc, pel}, pg.finish(stepOut)),
+					))
+					break
+				}
+				arrExpr, initExpr := env[st.Args[0]], env[st.Args[1]]
+				switch pl.redKind {
+				case 1: // Additive parallel reduction
+					pacc, pel := g.freshParam("acc"), g.freshParam("el")
+					inPrimal := []ast.Expr{astIdent(pacc), astIdent(pel)}
+					for _, c := range st.Captures {
+						inPrimal = append(inPrimal, env[c])
+					}
+					pg := g.subGen()
+					stepOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
+					dstExpr = g.bind("red", g.prim(ast.OpFoldLeft, arrExpr, initExpr,
+						astBlock([]string{pacc, pel}, pg.finish(stepOut)),
+					))
+					elTapeSh := packTapeTupleShape(pl.addAD.TapeShapes)
+					if elTapeSh.Kind != KindZeroCot {
+						pe := g.freshParam("el")
+						dIns := []ast.Expr{astIdent(pe)}
+						for _, c := range st.Captures {
+							dIns = append(dIns, env[c])
+						}
+						tg := g.subGen()
+						_, dTapes, err := pl.addAD.emitFwd(tg, dIns)
+						if err != nil {
+							return ast.Expr{}, nil, err
+						}
+						tapeOut[pl.tapeStart] = g.bind("adt", g.prim(ast.OpMap, arrExpr,
+							astBlock([]string{pe}, tg.finish(packTapeTupleExpr(dTapes))),
+						))
+					} else if pl.tapeCount == 1 {
+						ki, ke := g.freshParam("ki"), g.freshParam("ke")
+						tapeOut[pl.tapeStart] = g.bind("ix", g.prim(ast.OpScan, arrExpr,
+							astInt(-1),
+							astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
+						))
+					}
+
+				case 2: // Selection (`max`/`min`-like) parallel reduction
+					caps := make([]ast.Expr, len(st.Captures))
+					for j, c := range st.Captures {
+						caps[j] = env[c]
+					}
+					wMap := collectExprDimWitnesses(g.dialect, fn.VarShapes, env)
+					var selTapes []ast.Expr
+					var err error
+					dstExpr, selTapes, err = pl.selPlan.emitFwd(g, arrExpr, initExpr, caps, wMap)
+					if err != nil {
+						return ast.Expr{}, nil, err
+					}
+					for j, te := range selTapes {
+						tapeOut[pl.tapeStart+j] = te
+					}
+
+				default: // General sequential fold via `OpScan`
+					pacc, pel := g.freshParam("acc"), g.freshParam("el")
+					inPrimal := []ast.Expr{astIdent(pacc), astIdent(pel)}
+					for _, c := range st.Captures {
+						inPrimal = append(inPrimal, env[c])
+					}
+					pg := g.subGen()
+					stepOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
+					states := g.bind("sts", g.prim(ast.OpScan, arrExpr, initExpr,
+						astBlock([]string{pacc, pel}, pg.finish(stepOut)),
+					))
+					lastIdx := g.prim(ast.OpSub, g.prim(ast.OpSize, arrExpr), astInt(1))
+					dstExpr = g.bind("red", g.prim(ast.OpAt, states, lastIdx))
+					tapeOut[pl.tapeStart] = arrExpr
+					tapeOut[pl.tapeStart+1] = initExpr
+					tapeOut[pl.tapeStart+2] = states
+					for j, c := range st.Captures {
+						tapeOut[pl.tapeStart+3+j] = env[c]
+					}
+				}
+
+			case opScan:
+				arrExpr, initExpr := env[st.Args[0]], env[st.Args[1]]
+				pacc, pel := g.freshParam("acc"), g.freshParam("el")
+				inPrimal := []ast.Expr{astIdent(pacc), astIdent(pel)}
+				for _, c := range st.Captures {
+					inPrimal = append(inPrimal, env[c])
+				}
+				pg := g.subGen()
+				stepOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
+				dstExpr = g.bind("sc", g.prim(ast.OpScan, arrExpr, initExpr,
+					astBlock([]string{pacc, pel}, pg.finish(stepOut)),
+				))
+				if act[st.Dst] {
+					tapeOut[pl.tapeStart] = arrExpr
+					tapeOut[pl.tapeStart+1] = initExpr
+					tapeOut[pl.tapeStart+2] = dstExpr
+					for j, c := range st.Captures {
+						tapeOut[pl.tapeStart+3+j] = env[c]
+					}
+				}
+
+			case opSolves:
+				xRawExpr, tolExpr := env[st.Args[0]], env[st.Args[1]]
+				ps := g.freshParam("s")
+				inPrimal := []ast.Expr{astIdent(ps)}
+				for _, c := range st.Captures {
+					inPrimal = append(inPrimal, env[c])
+				}
+				pg := g.subGen()
+				resOut := emitPrimalOnly(pg, st.SubFn1, inPrimal)
+				// Retain `.solves` on `x*` in `fwd` so primal `FAULT_NOCONVERGE` checks run AND higher-order AD differentiates via IFT (§5.1)!
+				dstExpr = g.bind("xs", g.prim(ast.OpSolves, xRawExpr, tolExpr,
+					astBlock([]string{ps}, pg.finish(resOut)),
+				))
+				if act[st.Dst] {
+					tapeOut[pl.tapeStart] = dstExpr
+					for j, c := range st.Captures {
+						tapeOut[pl.tapeStart+1+j] = env[c]
+					}
+				}
+
+			case opCustomGrad:
+				callArgs := make([]ast.Expr, len(st.Args))
+				for j, a := range st.Args {
+					callArgs[j] = env[a]
+				}
+				r := astIdent(st.CustomGrad.spec.Module)
+				if act[st.Dst] {
+					fwCall := g.bind("cfw", ast.Expr{
+						Kind:         ast.ExprSend,
+						Receiver:     &r,
+						Selector:     st.CustomGrad.spec.FwdMethodSel,
+						Args:         callArgs,
+						SendKind:     ast.SendModuleMethod,
+						TargetModule: st.CustomGrad.spec.Module,
+					})
+					yVal, tVal := g.unpackPair(fwCall)
+					dstExpr = yVal
+					tapeOut[pl.tapeStart] = tVal
+					for d := 0; d < len(st.CustomGrad.spec.DimParams); d++ {
+						tapeOut[pl.tapeStart+1+d] = callArgs[d]
+					}
+				} else {
+					dstExpr = ast.Expr{
+						Kind:         ast.ExprSend,
+						Receiver:     &r,
+						Selector:     st.CustomGrad.spec.MonoPrimalSel,
+						Args:         callArgs,
+						SendKind:     ast.SendModuleMethod,
+						TargetModule: st.CustomGrad.spec.Module,
+					}
+				}
+			}
+
+			env[st.Dst] = g.bind("v", dstExpr)
+		}
+
+		stmtFwdGuards := computeANFFwdStmtGuards(fn, g.dialect)
+		if len(stmtFwdGuards) > 0 {
+			wMap := collectExprDimWitnesses(g.dialect, fn.VarShapes, env)
+			guardCache := map[*fwdGuard]ast.Expr{}
+			for i, st := range fn.Stmts {
+				pl := plans[i]
+				if pl.tapeCount == 0 {
 					continue
 				}
-				if op == "map" || op == "zip" || op == "reduce" {
-					// Inner SOACs must NOT touch `acc`!
-					if op == "map" {
-						arr, ok := pop(st)
-						if !ok || hasAnyAcc(arr) {
-							return false
-						}
-						sub := []adVal{makeADVal(*arr.Shape.Elem, false)}
-						if !evalChk(&sub, n.Items) || len(sub) != 1 {
-							return false
-						}
-						push(st, makeADVal(ArrayShape(arr.Shape.ArrayLen, sub[0].Shape), false))
-						i++
-						continue
+				fg := stmtFwdGuards[st.Dst]
+				if fg == nil || fg.kind == fgTrue {
+					continue
+				}
+				var condExpr ast.Expr
+				if fg.kind != fgFalse {
+					condExpr = emitFwdGuardExpr(g, env, fg, guardCache)
+				}
+				for k := pl.tapeStart; k < pl.tapeStart+pl.tapeCount; k++ {
+					zExpr, zErr := buildZeroExpr(g, tapeShapes[k], wMap)
+					if zErr != nil {
+						return ast.Expr{}, nil, zErr
 					}
-					if op == "zip" {
-						b, ok1 := pop(st)
-						a, ok2 := pop(st)
-						if !ok1 || !ok2 || hasAnyAcc(a) || hasAnyAcc(b) {
-							return false
-						}
-						sub := []adVal{makeADVal(*a.Shape.Elem, false), makeADVal(*b.Shape.Elem, false)}
-						if !evalChk(&sub, n.Items) || len(sub) != 1 {
-							return false
-						}
-						push(st, makeADVal(ArrayShape(a.Shape.ArrayLen, sub[0].Shape), false))
-						i++
-						continue
-					}
-					if op == "reduce" {
-						initV, ok1 := pop(st)
-						arr, ok2 := pop(st)
-						if !ok1 || !ok2 || hasAnyAcc(initV) || hasAnyAcc(arr) {
-							return false
-						}
-						push(st, makeADVal(initV.Shape, false))
-						i++
-						continue
+					if fg.kind == fgFalse {
+						tapeOut[k] = zExpr
+					} else {
+						tapeOut[k] = g.bind("tg", emitGatedSelectOrIfExpr(g, tapeShapes[k], condExpr, tapeOut[k], zExpr))
 					}
 				}
-				if op == "'" && i+2 < len(ns) && ns[i+2].Atom == ast.AtomSym {
-					soac := ns[i+2].Sym
-					ctx, ok1 := pop(st)
-					if !ok1 || hasAnyAcc(ctx) {
-						return false
-					}
-					if soac == "map" {
-						arr, ok2 := pop(st)
-						if !ok2 || hasAnyAcc(arr) {
-							return false
-						}
-						sub := []adVal{makeADVal(*arr.Shape.Elem, false), makeADVal(ctx.Shape, false)}
-						if !evalChk(&sub, n.Items) || len(sub) != 1 {
-							return false
-						}
-						push(st, makeADVal(ArrayShape(arr.Shape.ArrayLen, sub[0].Shape), false))
-						i += 2
-						continue
-					}
-					if soac == "reduce" {
-						initV, ok2 := pop(st)
-						arr, ok3 := pop(st)
-						if !ok2 || !ok3 || hasAnyAcc(initV) || hasAnyAcc(arr) {
-							return false
-						}
-						push(st, makeADVal(initV.Shape, false))
-						i += 2
-						continue
-					}
-				}
-				return false
 			}
-			switch n.Atom {
-			case ast.AtomInt:
-				push(st, adVal{Shape: ScalarShape(KindInt)})
-			case ast.AtomFloat:
-				push(st, adVal{Shape: ScalarShape(KindFloat)})
-			case ast.AtomBool:
-				push(st, adVal{Shape: ScalarShape(KindBool)})
-			case ast.AtomSym:
-				switch n.Sym {
-				case "^":
-					v, ok := pop(st)
-					if !ok {
-						return false
-					}
-					push(st, v)
-					push(st, v)
-				case "_":
-					_, ok := pop(st)
-					if !ok {
-						return false
-					}
-				case "~":
-					b, ok1 := pop(st)
-					a, ok2 := pop(st)
-					if !ok1 || !ok2 {
-						return false
-					}
-					push(st, b)
-					push(st, a)
-				case ",":
-					b, ok1 := pop(st)
-					a, ok2 := pop(st)
-					if !ok1 || !ok2 {
-						return false
-					}
-					la, rb := a, b
-					push(st, adVal{Shape: PairShape(a.Shape, b.Shape), Left: &la, Right: &rb})
-				case ".":
-					p, ok := pop(st)
-					if !ok || p.Shape.Kind != KindPair {
-						return false
-					}
-					push(st, *p.Left)
-					push(st, *p.Right)
-				case "+":
-					b, ok1 := pop(st)
-					a, ok2 := pop(st)
-					if !ok1 || !ok2 {
-						return false
-					}
-					// If one side is unit acc (1) and the other has 0 acc, result is unit acc (1)!
-					// Adding acc + acc (2) is NOT unit acc!
-					if a.AccTag == 1 && b.AccTag == 0 {
-						push(st, adVal{Shape: ScalarShape(KindFloat), AccTag: 1})
-					} else if a.AccTag == 0 && b.AccTag == 1 {
-						push(st, adVal{Shape: ScalarShape(KindFloat), AccTag: 1})
-					} else if a.AccTag == 0 && b.AccTag == 0 {
-						outK := KindFloat
-						if a.Shape.Kind == KindInt && b.Shape.Kind == KindInt {
-							outK = KindInt
-						}
-						push(st, adVal{Shape: ScalarShape(outK), AccTag: 0})
-					} else {
-						return false
-					}
-				case "-":
-					b, ok1 := pop(st)
-					a, ok2 := pop(st)
-					if !ok1 || !ok2 || hasAnyAcc(b) {
-						return false
-					}
-					if a.AccTag == 1 {
-						push(st, adVal{Shape: ScalarShape(KindFloat), AccTag: 1})
-					} else if a.AccTag == 0 {
-						outK := KindFloat
-						if a.Shape.Kind == KindInt && b.Shape.Kind == KindInt {
-							outK = KindInt
-						}
-						push(st, adVal{Shape: ScalarShape(outK)})
-					} else {
-						return false
-					}
-				case "*", "/", "%", "=", "<", ">", "and", "or":
-					b, ok1 := pop(st)
-					a, ok2 := pop(st)
-					if !ok1 || !ok2 || hasAnyAcc(a) || hasAnyAcc(b) {
-						return false
-					}
-					outK := KindFloat
-					if n.Sym == "=" || n.Sym == "<" || n.Sym == ">" || n.Sym == "and" || n.Sym == "or" {
-						outK = KindBool
-					} else if n.Sym == "%" || (a.Shape.Kind == KindInt && b.Shape.Kind == KindInt) {
-						outK = KindInt
-					}
-					push(st, adVal{Shape: ScalarShape(outK)})
-				case "sin", "cos", "exp", "sqrt", "not":
-					x, ok := pop(st)
-					if !ok || hasAnyAcc(x) {
-						return false
-					}
-					outK := KindFloat
-					if n.Sym == "not" {
-						outK = KindBool
-					}
-					push(st, adVal{Shape: ScalarShape(outK)})
-				case "select":
-					fV, ok1 := pop(st)
-					tV, ok2 := pop(st)
-					cV, ok3 := pop(st)
-					if !ok1 || !ok2 || !ok3 || hasAnyAcc(cV) {
-						return false
-					}
-					// Valid if BOTH arms have identical unit AccTag structure (e.g. `cond ? (acc + delta) : acc`),
-					// OR neither arm touches `acc`!
-					var mergeSelect func(tv, fv adVal) (adVal, bool)
-					mergeSelect = func(tv, fv adVal) (adVal, bool) {
-						if tv.Shape.Kind == KindPair && fv.Shape.Kind == KindPair {
-							l, okL := mergeSelect(*tv.Left, *fv.Left)
-							r, okR := mergeSelect(*tv.Right, *fv.Right)
-							if !okL || !okR {
-								return adVal{}, false
-							}
-							return adVal{Shape: tv.Shape, Left: &l, Right: &r}, true
-						}
-						if tv.AccTag != fv.AccTag {
-							return adVal{}, false
-						}
-						return adVal{Shape: tv.Shape, AccTag: tv.AccTag}, true
-					}
-					mv, okM := mergeSelect(tV, fV)
-					if !okM {
-						return false
-					}
-					push(st, mv)
-				default:
-					return false
+		}
+
+		return env[fn.Result], tapeOut, nil
+	}
+
+	ad.emitBwd = func(g *astGen, tapeExprs []ast.Expr, dOutExpr ast.Expr, outerWitness map[string]ast.Expr) ([]ast.Expr, error) {
+		dimWitness := map[string]ast.Expr{}
+		for k, v := range outerWitness {
+			dimWitness[k] = v
+		}
+		registerShapeWitness(g, CotShape(fn.OutShape), dOutExpr, dimWitness)
+		for idx, ts := range tapeShapes {
+			registerShapeWitness(g, ts, tapeExprs[idx], dimWitness)
+		}
+
+		cots := map[string]*cotNode{}
+		addCotNodeVar := func(vName string, delta *cotNode) error {
+			if !act[vName] || cotNodeIsZero(delta) {
+				return nil
+			}
+			sh := CotShape(fn.VarShapes[vName])
+			if sh.Kind == KindZeroCot {
+				return nil
+			}
+			merged, err := combineCotNodes(g, sh, cots[vName], delta, dimWitness)
+			if err != nil {
+				return err
+			}
+			cots[vName] = merged
+			return nil
+		}
+		addCotGuarded := func(vName string, delta ast.Expr, guard *cotGuard) error {
+			if !act[vName] || delta.Kind == ast.ExprZeroCot {
+				return nil
+			}
+			sh := CotShape(fn.VarShapes[vName])
+			if sh.Kind == KindZeroCot {
+				return nil
+			}
+			dBound := g.bind("d", delta)
+			return addCotNodeVar(vName, &cotNode{hasExpr: true, expr: dBound, guard: guard})
+		}
+
+		if act[fn.Result] && CotShape(fn.OutShape).Kind != KindZeroCot && dOutExpr.Kind != ast.ExprZeroCot {
+			if err := addCotGuarded(fn.Result, dOutExpr, nil); err != nil {
+				return nil, err
+			}
+		}
+
+		// Reverse sweep over statements with structural-zero (`0_adj`) elision & guarded `select:else:` arm skipping (§4.3 item 4, §6.1)!
+		for i := len(fn.Stmts) - 1; i >= 0; i-- {
+			st := fn.Stmts[i]
+			pl := plans[i]
+
+			dn := cots[st.Dst]
+			if cotNodeIsZero(dn) {
+				continue
+			}
+			dstCotSh := CotShape(st.DstShape)
+
+			switch st.Op {
+			case opPairMake:
+				a, b := st.Args[0], st.Args[1]
+				dl, dr := splitCotPair(g, dn, dstCotSh)
+				if err := addCotNodeVar(a, dl); err != nil {
+					return nil, err
 				}
+				if err := addCotNodeVar(b, dr); err != nil {
+					return nil, err
+				}
+
+			case opPairLeft:
+				p := st.Args[0]
+				if act[p] {
+					if err := addCotNodeVar(p, &cotNode{left: dn, right: &cotNode{isZero: true}}); err != nil {
+						return nil, err
+					}
+				}
+
+			case opPairRight:
+				p := st.Args[0]
+				if act[p] {
+					if err := addCotNodeVar(p, &cotNode{left: &cotNode{isZero: true}, right: dn}); err != nil {
+						return nil, err
+					}
+				}
+
+			case opShapeMake:
+				for idx, fVar := range st.Args {
+					fSh := fn.VarShapes[fVar]
+					if act[fVar] && shapeHasFloat(fSh) {
+						fldNode := extractCotShapeField(g, dn, dstCotSh, idx)
+						slotSh := dstCotSh.SlotShapes[idx]
+						wantCotSh := CotShape(fSh)
+						if !slotSh.Equal(wantCotSh) && !cotNodeIsZero(fldNode) {
+							fe, err := materializeCotNode(g, fldNode, slotSh, dimWitness)
+							if err != nil {
+								return nil, err
+							}
+							fldNode = &cotNode{
+								hasExpr: true,
+								expr:    coerceSlotToCotShape(g, fe, slotSh, wantCotSh),
+								guard:   fldNode.guard,
+							}
+						}
+						if err := addCotNodeVar(fVar, fldNode); err != nil {
+							return nil, err
+						}
+					}
+				}
+
+			case opShapeGet:
+				sVar := st.Args[0]
+				if act[sVar] {
+					sSh := CotShape(fn.VarShapes[sVar])
+					fields := make([]*cotNode, len(sSh.SlotShapes))
+					for idx := range sSh.SlotShapes {
+						if idx == st.SlotIdx {
+							sl := sSh.SlotShapes[idx]
+							fldNode := dn
+							if !sl.Equal(dstCotSh) && !cotNodeIsZero(dn) {
+								dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+								if err != nil {
+									return nil, err
+								}
+								coerced, err := coerceCotToSlotShape(g, dv, dstCotSh, sl, dimWitness)
+								if err != nil {
+									return nil, err
+								}
+								fldNode = &cotNode{hasExpr: true, expr: coerced, guard: dn.guard}
+							}
+							fields[idx] = fldNode
+						} else {
+							fields[idx] = &cotNode{isZero: true}
+						}
+					}
+					if err := addCotNodeVar(sVar, &cotNode{fields: fields}); err != nil {
+						return nil, err
+					}
+				}
+
+			case opSelect:
+				tVar, fVar := st.Args[1], st.Args[2]
+				condVal := g.bind("sc", tapeExprs[pl.tapeStart])
+				if act[tVar] {
+					tGuard := &cotGuard{expr: condVal, base: condVal.Sym, neg: false}
+					tm, err := maskCotNodeBySelect(g, condVal, true, dn, dstCotSh, tGuard, dimWitness)
+					if err != nil {
+						return nil, err
+					}
+					if err := addCotNodeVar(tVar, tm); err != nil {
+						return nil, err
+					}
+				}
+				if act[fVar] {
+					notCond := g.bind("nc", g.prim(ast.OpNot, condVal))
+					fGuard := &cotGuard{expr: notCond, base: condVal.Sym, neg: true}
+					fm, err := maskCotNodeBySelect(g, condVal, false, dn, dstCotSh, fGuard, dimWitness)
+					if err != nil {
+						return nil, err
+					}
+					if err := addCotNodeVar(fVar, fm); err != nil {
+						return nil, err
+					}
+				}
+
+			case opUnary:
+				x := st.Args[0]
+				if !act[x] {
+					continue
+				}
+				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
+				switch st.Prim {
+				case ast.OpToF32, ast.OpToF64:
+					if err := addCotGuarded(x, buildCastCotExpr(g, dv, dstCotSh, CotShape(fn.VarShapes[x])), stmtGuard); err != nil {
+						return nil, err
+					}
+				case ast.OpNeg:
+					if err := addCotGuarded(x, g.prim(ast.OpNeg, dv), stmtGuard); err != nil {
+						return nil, err
+					}
+				default:
+					err := runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+						switch st.Prim {
+						case ast.OpSin:
+							xVal := tapeExprs[pl.tapeStart]
+							emitAdd(x, eg.prim(ast.OpMul, dv, eg.prim(ast.OpCos, xVal)))
+						case ast.OpCos:
+							xVal := tapeExprs[pl.tapeStart]
+							emitAdd(x, eg.prim(ast.OpNeg, eg.prim(ast.OpMul, dv, eg.prim(ast.OpSin, xVal))))
+						case ast.OpExp:
+							yVal := tapeExprs[pl.tapeStart]
+							emitAdd(x, eg.prim(ast.OpMul, dv, yVal))
+						case ast.OpSqrt:
+							yVal := tapeExprs[pl.tapeStart]
+							zLit := eg.floatLit(dstCotSh.Kind, 0.0)
+							oneLit := eg.floatLit(dstCotSh.Kind, 1.0)
+							twoLit := eg.floatLit(dstCotSh.Kind, 2.0)
+							safeDen := eg.prim(ast.OpSelect, eg.prim(ast.OpGt, yVal, zLit),
+								eg.prim(ast.OpMul, twoLit, yVal),
+								oneLit,
+							)
+							emitAdd(x, eg.prim(ast.OpSelect, eg.prim(ast.OpGt, yVal, zLit),
+								eg.prim(ast.OpDiv, dv, safeDen),
+								zLit,
+							))
+						}
+						return nil
+					})
+					if err != nil {
+						return nil, err
+					}
+				}
+
+			case opBinary:
+				a, b := st.Args[0], st.Args[1]
+				if !IsFloatKind(st.DstShape.Kind) {
+					continue
+				}
+				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
+				switch st.Prim {
+				case ast.OpAdd:
+					if err := addCotGuarded(a, dv, stmtGuard); err != nil {
+						return nil, err
+					}
+					if err := addCotGuarded(b, dv, stmtGuard); err != nil {
+						return nil, err
+					}
+				case ast.OpSub:
+					if err := addCotGuarded(a, dv, stmtGuard); err != nil {
+						return nil, err
+					}
+					if err := addCotGuarded(b, g.prim(ast.OpNeg, dv), stmtGuard); err != nil {
+						return nil, err
+					}
+				default:
+					err := runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+						switch st.Prim {
+						case ast.OpMul:
+							if act[a] && act[b] {
+								if a == b {
+									aVal := tapeExprs[pl.tapeStart]
+									prod := eg.bind("sqd", eg.prim(ast.OpMul, dv, aVal))
+									emitAdd(a, eg.prim(ast.OpAdd, prod, prod))
+								} else {
+									aVal := tapeExprs[pl.tapeStart]
+									bVal := tapeExprs[pl.tapeStart+1]
+									emitAdd(a, eg.prim(ast.OpMul, dv, bVal))
+									emitAdd(b, eg.prim(ast.OpMul, dv, aVal))
+								}
+							} else if act[a] {
+								bVal := tapeExprs[pl.tapeStart]
+								emitAdd(a, eg.prim(ast.OpMul, dv, bVal))
+							} else if act[b] {
+								aVal := tapeExprs[pl.tapeStart]
+								emitAdd(b, eg.prim(ast.OpMul, dv, aVal))
+							}
+						case ast.OpDiv:
+							if act[b] {
+								aVal := tapeExprs[pl.tapeStart]
+								bVal := tapeExprs[pl.tapeStart+1]
+								if act[a] {
+									emitAdd(a, eg.prim(ast.OpDiv, dv, bVal))
+								}
+								emitAdd(b, eg.prim(ast.OpNeg, eg.prim(ast.OpDiv, eg.prim(ast.OpMul, dv, aVal), eg.prim(ast.OpMul, bVal, bVal))))
+							} else if act[a] {
+								bVal := tapeExprs[pl.tapeStart]
+								emitAdd(a, eg.prim(ast.OpDiv, dv, bVal))
+							}
+						}
+						return nil
+					})
+					if err != nil {
+						return nil, err
+					}
+				}
+
+			case opBranch:
+				if len(st.Captures) == 0 {
+					continue
+				}
+				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
+				subAct1 := computeEffectiveActivity(st.SubFn1)
+				subAct2 := computeEffectiveActivity(st.SubFn2)
+				condBound := g.bind("bcond", tapeExprs[pl.tapeStart])
+				tGuard := &cotGuard{expr: condBound, base: condBound.Sym, neg: false}
+				var fGuard *cotGuard
+
+				var activeCapIdx []int
+				var activeCapCotShapes []Shape
+				for ci, cVar := range st.Captures {
+					if act[cVar] && CotShape(fn.VarShapes[cVar]).Kind != KindZeroCot {
+						activeCapIdx = append(activeCapIdx, ci)
+						activeCapCotShapes = append(activeCapCotShapes, CotShape(fn.VarShapes[cVar]))
+					}
+				}
+				if len(activeCapIdx) == 0 {
+					continue
+				}
+
+				capDeltas := make([]ast.Expr, len(activeCapIdx))
+				err = runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, func(vn string, d ast.Expr, cg *cotGuard) error {
+					for k, ci := range activeCapIdx {
+						if st.Captures[ci] == vn {
+							capDeltas[k] = d
+							return nil
+						}
+					}
+					return addCotGuarded(vn, d, cg)
+				}, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+					tTapePacked, fTapePacked := eg.unpackPair(tapeExprs[pl.tapeStart+1])
+
+					tg := eg.subGen()
+					tTapes := unpackTapeTupleExpr(tg, tTapePacked, pl.subAD1.TapeShapes)
+					tGrads, err := pl.subAD1.emitBwd(tg, tTapes, dv, dimWitness)
+					if err != nil {
+						return err
+					}
+					tActive := make([]ast.Expr, len(activeCapIdx))
+					for k, ci := range activeCapIdx {
+						tActive[k] = tGrads[ci]
+					}
+
+					fg := eg.subGen()
+					fTapes := unpackTapeTupleExpr(fg, fTapePacked, pl.subAD2.TapeShapes)
+					fGrads, err := pl.subAD2.emitBwd(fg, fTapes, dv, dimWitness)
+					if err != nil {
+						return err
+					}
+					fActive := make([]ast.Expr, len(activeCapIdx))
+					for k, ci := range activeCapIdx {
+						fActive[k] = fGrads[ci]
+					}
+
+					brCot := eg.bind("brc", eg.prim(ast.OpIf, condBound,
+						astBlock(nil, tg.finish(packTapeTupleExpr(tActive))),
+						astBlock(nil, fg.finish(packTapeTupleExpr(fActive))),
+					))
+					unpacked := unpackTapeTupleExpr(eg, brCot, activeCapCotShapes)
+					for k, ci := range activeCapIdx {
+						emitAdd(st.Captures[ci], unpacked[k])
+					}
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+				for k, ci := range activeCapIdx {
+					if capDeltas[k].Kind == ast.ExprZeroCot || (capDeltas[k].Kind == 0 && capDeltas[k].Sym == "") {
+						continue
+					}
+					tLive := ci < len(st.SubFn1.Params) && subAct1[st.SubFn1.Params[ci].Name]
+					fLive := ci < len(st.SubFn2.Params) && subAct2[st.SubFn2.Params[ci].Name]
+					if !tLive && !fLive {
+						continue
+					}
+					effG := stmtGuard
+					ok := true
+					if tLive && !fLive {
+						effG, ok = andCotGuards(g, stmtGuard, tGuard)
+					} else if !tLive && fLive {
+						if fGuard == nil {
+							nc := g.bind("nbcond", g.prim(ast.OpNot, condBound))
+							fGuard = &cotGuard{expr: nc, base: condBound.Sym, neg: true}
+						}
+						effG, ok = andCotGuards(g, stmtGuard, fGuard)
+					}
+					if !ok {
+						continue
+					}
+					if err := addCotGuarded(st.Captures[ci], capDeltas[k], effG); err != nil {
+						return nil, err
+					}
+				}
+
+			default:
+				dv, err := materializeCotNode(g, dn, dstCotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
+				err = runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+					switch st.Op {
+					case opViewAt:
+						arrVar, idxVar := st.Args[0], st.Args[1]
+						if !act[arrVar] {
+							return nil
+						}
+						arrSh := fn.VarShapes[arrVar]
+						var idxExpr ast.Expr
+						if cIdx, isConst := fn.ConstInts[idxVar]; isConst {
+							idxExpr = astInt(cIdx)
+						} else {
+							idxExpr = tapeExprs[pl.tapeStart]
+						}
+						indices, err := buildIndicesExpr(eg, arrSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						elCotSh := CotShape(*arrSh.Elem)
+						zEl, err := buildZeroExpr(eg, elCotSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						zElBound := eg.bind("za", zEl)
+						pi := eg.freshParam("i")
+						oneHot := eg.prim(ast.OpMap, indices,
+							astBlock([]string{pi}, ast.Body{
+								Result: eg.condMux(eg.prim(ast.OpEq, astIdent(pi), idxExpr), dv, zElBound, elCotSh),
+							}),
+						)
+						emitAdd(arrVar, oneHot)
+
+					case opViewRotate:
+						arrVar, kVar := st.Args[0], st.Args[1]
+						if !act[arrVar] {
+							return nil
+						}
+						var negK ast.Expr
+						if ck, isConst := fn.ConstInts[kVar]; isConst {
+							negK = astInt(-ck)
+						} else {
+							negK = eg.prim(ast.OpNeg, tapeExprs[pl.tapeStart])
+						}
+						emitAdd(arrVar, eg.prim(ast.OpRotate, dv, negK))
+
+					case opViewSlice:
+						arrVar := st.Args[0]
+						if !act[arrVar] {
+							return nil
+						}
+						arrSh := fn.VarShapes[arrVar]
+						indices, err := buildIndicesExpr(eg, arrSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						var nExpr ast.Expr
+						if arrSh.ArrayLen > 0 {
+							nExpr = astInt(arrSh.ArrayLen)
+						} else {
+							nExpr = eg.prim(ast.OpSize, indices)
+						}
+						elCotSh := CotShape(*arrSh.Elem)
+						zEl, err := buildZeroExpr(eg, elCotSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						zElBound := eg.bind("zsl", zEl)
+						pi := eg.freshParam("i")
+						inRange := eg.prim(ast.OpAnd,
+							eg.prim(ast.OpGe, astIdent(pi), astInt(st.Start)),
+							eg.prim(ast.OpLt, astIdent(pi), eg.prim(ast.OpSub, nExpr, astInt(st.DropLast))),
+						)
+						padded := eg.prim(ast.OpMap, indices,
+							astBlock([]string{pi}, ast.Body{
+								Result: eg.prim(ast.OpIf, inRange,
+									astBlock(nil, ast.Body{Result: eg.prim(ast.OpAt, dv, eg.prim(ast.OpSub, astIdent(pi), astInt(st.Start)))}),
+									astBlock(nil, ast.Body{Result: zElBound}),
+								),
+							}),
+						)
+						emitAdd(arrVar, padded)
+
+					case opViewShift3D:
+						arrVar := st.Args[0]
+						if !act[arrVar] {
+							return nil
+						}
+						dimsExpr := tapeExprs[pl.tapeStart]
+						deltaExpr := tapeExprs[pl.tapeStart+1]
+						dParts := eg.unpackTuple(deltaExpr, 3)
+						negDelta := astMakeTuple([]ast.Expr{
+							eg.prim(ast.OpNeg, dParts[0]),
+							eg.prim(ast.OpNeg, dParts[1]),
+							eg.prim(ast.OpNeg, dParts[2]),
+						})
+						emitAdd(arrVar, eg.prim(ast.OpShift3D, dv, dimsExpr, negDelta))
+
+					case opMap:
+						return emitMapOrZipBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, false)
+
+					case opZip:
+						return emitMapOrZipBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, true)
+
+					case opReduce:
+						switch pl.redKind {
+						case 1:
+							arrVar, initVar := st.Args[0], st.Args[1]
+							emitAdd(initVar, dv)
+							fakeMapStmt := anfStmt{
+								Dst:      st.Dst,
+								DstShape: ArrayShape(fn.VarShapes[arrVar].ArrayLen, st.DstShape),
+								Op:       opMap,
+								Args:     []string{arrVar},
+								Captures: st.Captures,
+							}
+							if fn.VarShapes[arrVar].ArrayLen == 0 {
+								fakeMapStmt.DstShape = SymbolicArrayShape(fn.VarShapes[arrVar].DimSym, st.DstShape)
+							}
+							indices, err := buildIndicesExpr(eg, fn.VarShapes[arrVar], dimWitness)
+							if err != nil {
+								return err
+							}
+							pi := eg.freshParam("bi")
+							dvArr := eg.bind("dva", eg.prim(ast.OpMap, indices,
+								astBlock([]string{pi}, ast.Body{Result: dv}),
+							))
+							return emitMapOrZipBwd(eg, fn, fakeMapStmt, pl.addAD, tapeExprs, pl.tapeStart, dvArr, dimWitness, act, emitAdd, false)
+
+						case 2:
+							tSlice := tapeExprs[pl.tapeStart : pl.tapeStart+pl.tapeCount]
+							dArr, dInit, dCaps, err := pl.selPlan.emitBwd(eg, tSlice, dv, dimWitness)
+							if err != nil {
+								return err
+							}
+							emitAdd(st.Args[0], dArr)
+							emitAdd(st.Args[1], dInit)
+							for ci, cVar := range st.Captures {
+								emitAdd(cVar, dCaps[ci])
+							}
+							return nil
+
+						default:
+							return emitScanOrGeneralReduceBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, true)
+						}
+
+					case opScan:
+						return emitScanOrGeneralReduceBwd(eg, fn, st, pl.subAD1, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd, false)
+
+					case opSolves:
+						return emitSolvesIFTBwd(eg, fn, st, pl.subAD1, pl.subAD2, tapeExprs, pl.tapeStart, dv, dimWitness, act, emitAdd)
+
+					case opCustomGrad:
+						return emitScalaCustomGradBwd(eg, fn, st, tapeExprs, pl.tapeStart, dv, dstCotSh, act, emitAdd)
+					}
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		// Assemble parameter cotangents!
+		out := make([]ast.Expr, len(fn.Params))
+		for pi, p := range fn.Params {
+			cotSh := CotShape(p.Shape)
+			if !p.Active || cotSh.Kind == KindZeroCot {
+				out[pi] = astZeroCot()
+				continue
+			}
+			pn := cots[p.Name]
+			if !cotNodeIsZero(pn) {
+				pe, err := materializeCotNode(g, pn, cotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				out[pi] = pe
+			} else {
+				z, err := buildZeroExpr(g, cotSh, dimWitness)
+				if err != nil {
+					return nil, err
+				}
+				out[pi] = g.bind("zp", z)
+			}
+		}
+		return out, nil
+	}
+
+	return ad, nil
+}
+
+type cotGuard struct {
+	expr ast.Expr
+	base string
+	neg  bool
+}
+
+type cotNode struct {
+	isZero  bool
+	left    *cotNode
+	right   *cotNode
+	fields  []*cotNode
+	hasExpr bool
+	expr    ast.Expr
+	guard   *cotGuard
+}
+
+func cotNodeIsZero(n *cotNode) bool {
+	if n == nil || n.isZero {
+		return true
+	}
+	if n.left != nil || n.right != nil {
+		return cotNodeIsZero(n.left) && cotNodeIsZero(n.right)
+	}
+	if len(n.fields) > 0 {
+		for _, f := range n.fields {
+			if !cotNodeIsZero(f) {
+				return false
 			}
 		}
 		return true
 	}
-
-	if !evalChk(&stack, body) || len(stack) != 1 {
-		return false
-	}
-	return allUnitAcc(stack[0])
+	return !n.hasExpr
 }
 
-func traceFirstOrderAD(seq []ast.Node, initStack []adVal) (*adTracer, error) {
-	tr := &adTracer{
-		stack: append([]adVal(nil), initStack...),
+func orCotGuards(g *astGen, g1, g2 *cotGuard) *cotGuard {
+	if g1 == nil || g2 == nil {
+		return nil
 	}
-	if err := tr.evalSeq(seq); err != nil {
-		return nil, err
+	if g1.base != "" && g1.base == g2.base {
+		if g1.neg == g2.neg {
+			return g1
+		}
+		// Complementary guards `c | (c not)` cover all execution paths -> unconditional!
+		return nil
 	}
-	return tr, nil
+	if g1.expr.Kind == ast.ExprIdent && g2.expr.Kind == ast.ExprIdent && g1.expr.Sym == g2.expr.Sym {
+		return g1
+	}
+	orVar := g.bind("gd", g.prim(ast.OpOr, g1.expr, g2.expr))
+	return &cotGuard{expr: orVar, base: orVar.Sym}
 }
 
-func (t *adTracer) evalSeq(nodes []ast.Node) error {
-	for i := 0; i < len(nodes); i++ {
-		n := nodes[i]
-		if n.IsQuot {
-			if i+2 < len(nodes) && nodes[i+1].IsQuot && !nodes[i+2].IsQuot &&
-				nodes[i+2].Atom == ast.AtomSym && nodes[i+2].Sym == "branch" {
-				if err := t.traceBranch(n.Items, nodes[i+1].Items); err != nil {
-					return err
-				}
-				i += 2
+func andCotGuards(g *astGen, gOuter, gInner *cotGuard) (*cotGuard, bool) {
+	if gOuter == nil {
+		return gInner, true
+	}
+	if gInner == nil {
+		return gOuter, true
+	}
+	if gOuter.base != "" && gOuter.base == gInner.base {
+		if gOuter.neg == gInner.neg {
+			return gOuter, true
+		}
+		// Contradictory guards `c & (c not)` -> structurally unreachable (`0_adj`)!
+		return nil, false
+	}
+	if gOuter.expr.Kind == ast.ExprIdent && gInner.expr.Kind == ast.ExprIdent && gOuter.expr.Sym == gInner.expr.Sym {
+		return gOuter, true
+	}
+	andVar := g.bind("gd", g.prim(ast.OpAnd, gOuter.expr, gInner.expr))
+	return &cotGuard{expr: andVar, base: andVar.Sym}, true
+}
+
+func cotNodeEffectiveGuard(g *astGen, n *cotNode) (*cotGuard, bool) {
+	if cotNodeIsZero(n) {
+		return nil, true
+	}
+	if n.left != nil || n.right != nil {
+		gl, zl := cotNodeEffectiveGuard(g, n.left)
+		gr, zr := cotNodeEffectiveGuard(g, n.right)
+		if zl {
+			return gr, zr
+		}
+		if zr {
+			return gl, zl
+		}
+		return orCotGuards(g, gl, gr), false
+	}
+	if len(n.fields) > 0 {
+		var acc *cotGuard
+		hasLive := false
+		for _, f := range n.fields {
+			gf, zf := cotNodeEffectiveGuard(g, f)
+			if zf {
 				continue
 			}
-			if i+1 >= len(nodes) || nodes[i+1].IsQuot || nodes[i+1].Atom != ast.AtomSym {
-				return fmt.Errorf("grad: unexpected standalone quotation")
+			if !hasLive {
+				acc = gf
+				hasLive = true
+			} else {
+				acc = orCotGuards(g, acc, gf)
 			}
-			op := nodes[i+1].Sym
-			if op == `\` {
-				x, err := t.pop("dip")
+		}
+		return acc, !hasLive
+	}
+	return n.guard, false
+}
+
+func splitCotPair(g *astGen, n *cotNode, sh Shape) (*cotNode, *cotNode) {
+	if cotNodeIsZero(n) {
+		return &cotNode{isZero: true}, &cotNode{isZero: true}
+	}
+	if n.left != nil && n.right != nil {
+		return n.left, n.right
+	}
+	b := g.bind("sp", n.expr)
+	dl := astPairLeftForShape(g, b, sh)
+	dr := astPairRightForShape(g, b, sh)
+	return &cotNode{hasExpr: true, expr: dl, guard: n.guard}, &cotNode{hasExpr: true, expr: dr, guard: n.guard}
+}
+
+func extractCotShapeField(g *astGen, n *cotNode, sh Shape, idx int) *cotNode {
+	if cotNodeIsZero(n) || idx < 0 || idx >= len(sh.SlotShapes) || !shapeHasFloat(sh.SlotShapes[idx]) {
+		return &cotNode{isZero: true}
+	}
+	if len(n.fields) == len(sh.SlotShapes) {
+		return n.fields[idx]
+	}
+	fldExpr := g.bind("ds", astSlotRead(n.expr, sh.SlotNames[idx]))
+	return &cotNode{hasExpr: true, expr: fldExpr, guard: n.guard}
+}
+
+func materializeCotNode(g *astGen, n *cotNode, sh Shape, dimWitness map[string]ast.Expr) (ast.Expr, error) {
+	if !shapeHasFloat(sh) || sh.Kind == KindZeroCot {
+		return buildZeroExpr(g, sh, dimWitness)
+	}
+	if cotNodeIsZero(n) {
+		z, err := buildZeroExpr(g, sh, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		return g.bind("zc", z), nil
+	}
+	if n.hasExpr {
+		return n.expr, nil
+	}
+	switch sh.Kind {
+	case KindPair:
+		le, err := materializeCotNode(g, n.left, *sh.Left, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		re, err := materializeCotNode(g, n.right, *sh.Right, dimWitness)
+		if err != nil {
+			return ast.Expr{}, err
+		}
+		return g.bind("pc", astPrependTupleElem(g, le, re, sh.TupleArity)), nil
+	case KindShape:
+		fields := make([]ast.Expr, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			if !shapeHasFloat(sl) {
+				fz, err := buildZeroExpr(g, sl, dimWitness)
 				if err != nil {
-					return err
+					return ast.Expr{}, err
 				}
-				// Run inner sequence on t.stack below x, sharing the exact same bottom-of-stack tape!
-				savedFwd := t.fwd
-				savedBwd := t.bwdSteps
-				t.fwd = nil
-				t.bwdSteps = nil
-				if err := t.evalSeq(n.Items); err != nil {
-					return err
-				}
-				innerFwd := t.fwd
-				innerBwd := t.buildBwdSeq()
-				t.fwd = savedFwd
-				t.bwdSteps = savedBwd
-				t.push(x)
-				if len(innerFwd) > 0 {
-					t.emitFwd(ast.QuotNode(innerFwd), ast.SymNode(`\`))
-				}
-				if len(innerBwd) > 0 {
-					t.addBwd(ast.QuotNode(innerBwd), ast.SymNode(`\`))
-				}
-				i++
+				fields[i] = fz
 				continue
 			}
-
-			if op == "map" {
-				if err := t.traceMap(n.Items, false); err != nil {
-					return err
-				}
-				i++
-				continue
+			var fn *cotNode
+			if i < len(n.fields) {
+				fn = n.fields[i]
 			}
-			if op == "zip" {
-				// Convert uncurried `arrA arrB [Q] zip` into `arrA arrB [pair] zip [unpair Q] map`
-				if err := t.traceZip(n.Items); err != nil {
-					return err
-				}
-				i++
-				continue
+			fe, err := materializeCotNode(g, fn, sl, dimWitness)
+			if err != nil {
+				return ast.Expr{}, err
 			}
-			if op == "reduce" {
-				if err := t.traceReduce(n.Items, false); err != nil {
-					return err
-				}
-				i++
-				continue
-			}
-			if op == "scan" {
-				if err := t.traceScan(n.Items, false); err != nil {
-					return err
-				}
-				i++
-				continue
-			}
-			if op == "'" && i+2 < len(nodes) && nodes[i+2].Atom == ast.AtomSym {
-				soac := nodes[i+2].Sym
-				if soac == "map" {
-					if err := t.traceMap(n.Items, true); err != nil {
-						return err
-					}
-					i += 2
-					continue
-				}
-				if soac == "reduce" {
-					if err := t.traceReduce(n.Items, true); err != nil {
-						return err
-					}
-					i += 2
-					continue
-				}
-				if soac == "scan" {
-					if err := t.traceScan(n.Items, true); err != nil {
-						return err
-					}
-					i += 2
-					continue
-				}
-			}
-			return fmt.Errorf("grad: unsupported quotation combinator %q", op)
+			fields[i] = fe
 		}
-
-		switch n.Atom {
-		case ast.AtomInt:
-			lit := n.Clone()
-			t.emitFwd(lit)
-			t.push(adVal{Shape: ScalarShape(KindInt), ConstLit: &lit})
-			t.addBwd(ast.SymNode("_"))
-		case ast.AtomFloat:
-			lit := n.Clone()
-			t.emitFwd(lit)
-			t.push(adVal{Shape: ScalarShape(KindFloat), ConstLit: &lit})
-			t.addBwd(ast.SymNode("_"))
-		case ast.AtomBool:
-			lit := n.Clone()
-			t.emitFwd(lit)
-			t.push(adVal{Shape: ScalarShape(KindBool), ConstLit: &lit})
-			t.addBwd(ast.SymNode("_"))
-		case ast.AtomSym:
-			if err := t.tracePrim(n.Sym); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("grad: unsupported atom")
-		}
+		return g.bind("sc", astShapeCtor(sh, fields)), nil
 	}
-	return nil
+	z, err := buildZeroExpr(g, sh, dimWitness)
+	if err != nil {
+		return ast.Expr{}, err
+	}
+	return g.bind("zc", z), nil
 }
 
-func (t *adTracer) tracePrim(name string) error {
-	switch name {
-	case "^":
-		v, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		v1 := v
-		v2 := v
-		v2.ConstLit = v.ConstLit
-		t.emitFwd(ast.SymNode("^"))
-		t.push(v1)
-		t.push(v2)
-		t.addBwd(AddShapeNodes(v.Shape)...)
-		return nil
-
-	case "_":
-		v, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		if shapeHasArray(v.Shape) {
-			// Save view pointer on tape (zero-cost in compiler) so backward can synthesize `zero(v.Shape)`!
-			t.pushTapeFwd(len(t.stack), v.Shape)
-			tc := len(t.tapeShapes)
-			bwd := popTapeBwd(len(t.stack), tc)
-			bwd = append(bwd, zeroFromTemplateNodes(v.Shape)...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		t.emitFwd(ast.SymNode("_"))
-		zn, err := ZeroShapeNodes(v.Shape)
-		if err != nil {
-			return err
-		}
-		t.addBwd(zn...)
-		return nil
-
-	case "~":
-		b, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		a, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		t.emitFwd(ast.SymNode("~"))
-		t.push(b)
-		t.push(a)
-		t.addBwd(ast.SymNode("~"))
-		return nil
-
-	case ",":
-		b, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		a, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		t.emitFwd(ast.SymNode(","))
-		t.push(pairADVal(a, b))
-		t.addBwd(ast.SymNode("."))
-		return nil
-
-	case ".":
-		p, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		if p.Shape.Kind != KindPair {
-			return fmt.Errorf("grad %s: expected pair", name)
-		}
-		t.emitFwd(ast.SymNode("."))
-		t.push(*p.Left)
-		t.push(*p.Right)
-		t.addBwd(ast.SymNode(","))
-		return nil
-
-	case "+":
-		b, err := t.pop("+")
-		if err != nil {
-			return err
-		}
-		a, err := t.pop("+")
-		if err != nil {
-			return err
-		}
-		t.emitFwd(ast.SymNode("+"))
-		outK := KindFloat
-		if a.Shape.Kind == KindInt && b.Shape.Kind == KindInt {
-			outK = KindInt
-		}
-		t.push(adVal{Shape: ScalarShape(outK), Active: a.AnyActive() || b.AnyActive()})
-		// An i32 operand of a float sum gets an i32 zero cotangent, never the f32 one.
-		switch {
-		case outK == KindFloat && a.Shape.Kind == KindInt:
-			t.addBwd(ast.IntNode(0), ast.SymNode("~"))
-		case outK == KindFloat && b.Shape.Kind == KindInt:
-			t.addBwd(ast.IntNode(0))
-		default:
-			t.addBwd(ast.SymNode("^"))
-		}
-		return nil
-
-	case "-":
-		b, err := t.pop("-")
-		if err != nil {
-			return err
-		}
-		a, err := t.pop("-")
-		if err != nil {
-			return err
-		}
-		t.emitFwd(ast.SymNode("-"))
-		outK := KindFloat
-		if a.Shape.Kind == KindInt && b.Shape.Kind == KindInt {
-			outK = KindInt
-		}
-		t.push(adVal{Shape: ScalarShape(outK), Active: a.AnyActive() || b.AnyActive()})
-		switch {
-		case outK == KindInt:
-			t.addBwd(ast.SymNode("_"), ast.IntNode(0), ast.IntNode(0))
-		case a.Shape.Kind == KindInt:
-			t.addBwd(ast.FloatNode(-1.0), ast.SymNode("*"), ast.IntNode(0), ast.SymNode("~"))
-		case b.Shape.Kind == KindInt:
-			t.addBwd(ast.IntNode(0))
-		default:
-			t.addBwd(ast.SymNode("^"), ast.FloatNode(-1.0), ast.SymNode("*"))
-		}
-		return nil
-
-	case "*":
-		b, err := t.pop("*")
-		if err != nil {
-			return err
-		}
-		a, err := t.pop("*")
-		if err != nil {
-			return err
-		}
-		outK := KindFloat
-		if a.Shape.Kind == KindInt && b.Shape.Kind == KindInt {
-			outK = KindInt
-		}
-		aAct, bAct := a.AnyActive(), b.AnyActive()
-		if !aAct && !bAct {
-			t.emitFwd(ast.SymNode("*"))
-			t.push(adVal{Shape: ScalarShape(outK), Active: false})
-			zA, _ := ZeroShapeNodes(a.Shape)
-			zB, _ := ZeroShapeNodes(b.Shape)
-			bwd := append([]ast.Node{ast.SymNode("_")}, zA...)
-			bwd = append(bwd, zB...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		if aAct && !bAct && b.ConstLit != nil {
-			t.emitFwd(ast.SymNode("*"))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-			zB, _ := ZeroShapeNodes(b.Shape)
-			bwd := []ast.Node{b.ConstLit.Clone(), ast.SymNode("*")}
-			bwd = append(bwd, zB...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		if !aAct && bAct && a.ConstLit != nil {
-			t.emitFwd(ast.SymNode("*"))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-			zA, _ := ZeroShapeNodes(a.Shape)
-			bwd := append([]ast.Node{}, zA...)
-			bwd = append(bwd, ast.SymNode("~"), a.ConstLit.Clone(), ast.SymNode("*"))
-			t.addBwd(bwd...)
-			return nil
-		}
-		if aAct && !bAct {
-			// Stack has [..., a, b]: dup b, multiply a*b -> [..., a*b, b], push b to tape!
-			t.emitFwd(ast.SymNode("^"), ast.QuotNode([]ast.Node{ast.SymNode("*")}), ast.SymNode(`\`))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-			t.pushTapeFwd(len(t.stack), b.Shape)
-			tc := len(t.tapeShapes)
-			zB, _ := ZeroShapeNodes(b.Shape)
-			bwd := popTapeBwd(len(t.stack), tc)
-			bwd = append(bwd, ast.SymNode("*"))
-			bwd = append(bwd, zB...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		if !aAct && bAct {
-			// Stack has [..., a, b]: `[dup] dip * swap` -> [..., a*b, a], push a to tape!
-			t.emitFwd(
-				ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-				ast.SymNode("*"), ast.SymNode("~"),
-			)
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-			t.pushTapeFwd(len(t.stack), a.Shape)
-			tc := len(t.tapeShapes)
-			zA, _ := ZeroShapeNodes(a.Shape)
-			bwd := popTapeBwd(len(t.stack), tc)
-			bwd = append(bwd, ast.SymNode("*"))
-			bwd = append(bwd, zA...)
-			bwd = append(bwd, ast.SymNode("~"))
-			t.addBwd(bwd...)
-			return nil
-		}
-		// Both a and b active: `[a, b] -> pair dup unpair * swap -> [a*b, (a, b)]`, push (a, b) to tape!
-		t.emitFwd(
-			ast.SymNode(","), ast.SymNode("^"),
-			ast.SymNode("."), ast.SymNode("*"), ast.SymNode("~"),
-		)
-		t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-		savedSh := PairShape(a.Shape, b.Shape)
-		t.pushTapeFwd(len(t.stack), savedSh)
-		tc := len(t.tapeShapes)
-		bwd := popTapeBwd(len(t.stack), tc)
-		// Top of bwd stack is `[..., dc, (a, b)]` -> `[..., dc*b, a*dc]`
-		bwd = append(bwd,
-			ast.SymNode("."),
-			ast.QuotNode([]ast.Node{
-				ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-				ast.SymNode("~"), ast.SymNode("*"),
-			}), ast.SymNode(`\`),
-			ast.SymNode("~"),
-			ast.QuotNode([]ast.Node{ast.SymNode("*")}), ast.SymNode(`\`),
-		)
-		t.addBwd(bwd...)
-		return nil
-
-	case "/":
-		b, err := t.pop("/")
-		if err != nil {
-			return err
-		}
-		a, err := t.pop("/")
-		if err != nil {
-			return err
-		}
-		outK := KindFloat
-		if a.Shape.Kind == KindInt && b.Shape.Kind == KindInt {
-			outK = KindInt
-		}
-		aAct, bAct := a.AnyActive(), b.AnyActive()
-		if !aAct && !bAct {
-			t.emitFwd(ast.SymNode("/"))
-			t.push(adVal{Shape: ScalarShape(outK), Active: false})
-			zA, _ := ZeroShapeNodes(a.Shape)
-			zB, _ := ZeroShapeNodes(b.Shape)
-			bwd := append([]ast.Node{ast.SymNode("_")}, zA...)
-			bwd = append(bwd, zB...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		if aAct && !bAct && b.ConstLit != nil {
-			t.emitFwd(ast.SymNode("/"))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-			zB, _ := ZeroShapeNodes(b.Shape)
-			bwd := []ast.Node{b.ConstLit.Clone(), ast.SymNode("/")}
-			bwd = append(bwd, zB...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		if aAct && !bAct {
-			// `[a, b] -> dup [ / ] dip -> [a/b, b]`, push b to tape!
-			t.emitFwd(ast.SymNode("^"), ast.QuotNode([]ast.Node{ast.SymNode("/")}), ast.SymNode(`\`))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-			t.pushTapeFwd(len(t.stack), b.Shape)
-			tc := len(t.tapeShapes)
-			zB, _ := ZeroShapeNodes(b.Shape)
-			bwd := popTapeBwd(len(t.stack), tc)
-			bwd = append(bwd, ast.SymNode("/"))
-			bwd = append(bwd, zB...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		// `b` is active: `[a, b] -> dup [/] dip [dup] dip swap pair -> [c, (b, c)]`, push `(b, c)` to tape!
-		t.emitFwd(
-			ast.SymNode("^"),
-			ast.QuotNode([]ast.Node{ast.SymNode("/")}), ast.SymNode(`\`),
-			ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-			ast.SymNode("~"), ast.SymNode(","),
-		)
-		t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-		savedSh := PairShape(b.Shape, ScalarShape(KindFloat))
-		t.pushTapeFwd(len(t.stack), savedSh)
-		tc := len(t.tapeShapes)
-		bwd := popTapeBwd(len(t.stack), tc)
-		// Top of bwd stack is `[..., dc, (b, c)]` -> `[..., dc/b, -(dc/b)*c]`
-		bwd = append(bwd,
-			ast.SymNode("."),
-			ast.QuotNode([]ast.Node{ast.SymNode("/"), ast.SymNode("^")}), ast.SymNode(`\`),
-			ast.SymNode("*"), ast.FloatNode(-1.0), ast.SymNode("*"),
-		)
-		if a.Shape.Kind == KindInt {
-			// An i32 numerator gets an i32 zero cotangent.
-			bwd = append(bwd, ast.SymNode("~"), ast.SymNode("_"), ast.IntNode(0), ast.SymNode("~"))
-		}
-		t.addBwd(bwd...)
-		return nil
-
-	case "sin":
-		x, err := t.pop("sin")
-		if err != nil {
-			return err
-		}
-		if !x.AnyActive() {
-			t.emitFwd(ast.SymNode("sin"))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: false})
-			zX, _ := ZeroShapeNodes(x.Shape)
-			t.addBwd(append([]ast.Node{ast.SymNode("_")}, zX...)...)
-			return nil
-		}
-		// `[x] -> dup sin swap cos -> [sin(x), cos(x)]`, push `cos(x)` to tape!
-		t.emitFwd(ast.SymNode("^"), ast.SymNode("sin"), ast.SymNode("~"), ast.SymNode("cos"))
-		t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-		t.pushTapeFwd(len(t.stack), ScalarShape(KindFloat))
-		tc := len(t.tapeShapes)
-		bwd := popTapeBwd(len(t.stack), tc)
-		bwd = append(bwd, ast.SymNode("*"))
-		t.addBwd(bwd...)
-		return nil
-
-	case "cos":
-		x, err := t.pop("cos")
-		if err != nil {
-			return err
-		}
-		if !x.AnyActive() {
-			t.emitFwd(ast.SymNode("cos"))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: false})
-			zX, _ := ZeroShapeNodes(x.Shape)
-			t.addBwd(append([]ast.Node{ast.SymNode("_")}, zX...)...)
-			return nil
-		}
-		// `[x] -> dup cos swap sin -1.0 * -> [cos(x), -sin(x)]`, push `-sin(x)` to tape!
-		t.emitFwd(
-			ast.SymNode("^"), ast.SymNode("cos"),
-			ast.SymNode("~"), ast.SymNode("sin"), ast.FloatNode(-1.0), ast.SymNode("*"),
-		)
-		t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-		t.pushTapeFwd(len(t.stack), ScalarShape(KindFloat))
-		tc := len(t.tapeShapes)
-		bwd := popTapeBwd(len(t.stack), tc)
-		bwd = append(bwd, ast.SymNode("*"))
-		t.addBwd(bwd...)
-		return nil
-
-	case "exp":
-		x, err := t.pop("exp")
-		if err != nil {
-			return err
-		}
-		if !x.AnyActive() {
-			t.emitFwd(ast.SymNode("exp"))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: false})
-			zX, _ := ZeroShapeNodes(x.Shape)
-			t.addBwd(append([]ast.Node{ast.SymNode("_")}, zX...)...)
-			return nil
-		}
-		t.emitFwd(ast.SymNode("exp"), ast.SymNode("^"))
-		t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-		t.pushTapeFwd(len(t.stack), ScalarShape(KindFloat))
-		tc := len(t.tapeShapes)
-		bwd := popTapeBwd(len(t.stack), tc)
-		bwd = append(bwd, ast.SymNode("*"))
-		t.addBwd(bwd...)
-		return nil
-
-	case "sqrt":
-		x, err := t.pop("sqrt")
-		if err != nil {
-			return err
-		}
-		if !x.AnyActive() {
-			t.emitFwd(ast.SymNode("sqrt"))
-			t.push(adVal{Shape: ScalarShape(KindFloat), Active: false})
-			zX, _ := ZeroShapeNodes(x.Shape)
-			t.addBwd(append([]ast.Node{ast.SymNode("_")}, zX...)...)
-			return nil
-		}
-		// `[x] -> sqrt dup 2.0 * -> [y, 2*y]`, push `2*y` to tape!
-		t.emitFwd(ast.SymNode("sqrt"), ast.SymNode("^"), ast.FloatNode(2.0), ast.SymNode("*"))
-		t.push(adVal{Shape: ScalarShape(KindFloat), Active: true})
-		t.pushTapeFwd(len(t.stack), ScalarShape(KindFloat))
-		tc := len(t.tapeShapes)
-		bwd := popTapeBwd(len(t.stack), tc)
-		// `[dy, two_y] -> (two_y > 1e-18) ? (dy / two_y) : 0.0`
-		bwd = append(bwd,
-			ast.SymNode("^"), ast.FloatNode(1e-18), ast.SymNode(">"), ast.SymNode("^"),
-			ast.QuotNode([]ast.Node{ast.SymNode("~"), ast.FloatNode(1.0), ast.SymNode("select"), ast.SymNode("/")}), ast.SymNode(`\`),
-			ast.SymNode("~"), ast.FloatNode(0.0), ast.SymNode("select"),
-		)
-		t.addBwd(bwd...)
-		return nil
-
-	case "=", "<", ">", "and", "or", "%":
-		b, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		a, err := t.pop(name)
-		if err != nil {
-			return err
-		}
-		t.emitFwd(ast.SymNode(name))
-		outK := KindBool
-		if name == "%" {
-			outK = KindInt
-		}
-		t.push(adVal{Shape: ScalarShape(outK), Active: false})
-		zA, err1 := ZeroShapeNodes(a.Shape)
-		zB, err2 := ZeroShapeNodes(b.Shape)
-		if err1 != nil || err2 != nil {
-			return fmt.Errorf("grad %s: unexpected array operand", name)
-		}
-		bwd := append([]ast.Node{ast.SymNode("_")}, zA...)
-		bwd = append(bwd, zB...)
-		t.addBwd(bwd...)
-		return nil
-
-	case "not":
-		x, err := t.pop("not")
-		if err != nil {
-			return err
-		}
-		t.emitFwd(ast.SymNode("not"))
-		t.push(adVal{Shape: ScalarShape(KindBool), Active: false})
-		zX, _ := ZeroShapeNodes(x.Shape)
-		t.addBwd(append([]ast.Node{ast.SymNode("_")}, zX...)...)
-		return nil
-
-	case "select":
-		fV, err := t.pop("select")
-		if err != nil {
-			return err
-		}
-		tV, err := t.pop("select")
-		if err != nil {
-			return err
-		}
-		_, err = t.pop("select")
-		if err != nil {
-			return err
-		}
-		outSh := tV.Shape
-		if (tV.Shape.Kind == KindFloat || tV.Shape.Kind == KindInt) &&
-			(fV.Shape.Kind == KindFloat || fV.Shape.Kind == KindInt) &&
-			tV.Shape.Kind != fV.Shape.Kind {
-			outSh = ScalarShape(KindFloat)
-		}
-		if !tV.AnyActive() && !fV.AnyActive() {
-			t.emitFwd(ast.SymNode("select"))
-			t.push(makeADVal(outSh, false))
-			zT, _ := ZeroShapeNodes(tV.Shape)
-			zF, _ := ZeroShapeNodes(fV.Shape)
-			bwd := append([]ast.Node{ast.SymNode("_"), ast.BoolNode(false)}, zT...)
-			bwd = append(bwd, zF...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		// `[cond, t, f] -> [ [dup] dip ] dip select swap -> [val, cond]`, push `cond` to tape!
-		t.emitFwd(
-			ast.QuotNode([]ast.Node{ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`)}), ast.SymNode(`\`),
-			ast.SymNode("select"), ast.SymNode("~"),
-		)
-		t.push(makeADVal(outSh, true))
-		t.pushTapeFwd(len(t.stack), ScalarShape(KindBool))
-		tc := len(t.tapeShapes)
-		zOut, err := ZeroShapeNodes(outSh)
-		if err != nil {
-			return err
-		}
-		bwd := popTapeBwd(len(t.stack), tc)
-		// `[dval, cond] -> swap -> [cond, dval] -> [false, dt, df]`
-		bwd = append(bwd,
-			ast.SymNode("~"),
-			ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-			ast.SymNode("^"),
-			ast.QuotNode(append(ast.CloneNodes(zOut), ast.SymNode("select"))), ast.SymNode(`\`),
-			ast.QuotNode([]ast.Node{ast.SymNode("~")}), ast.SymNode(`\`),
-			ast.QuotNode(ast.CloneNodes(zOut)), ast.SymNode(`\`),
-			ast.SymNode("select"),
-			ast.QuotNode([]ast.Node{ast.QuotNode([]ast.Node{ast.BoolNode(false)}), ast.SymNode(`\`)}), ast.SymNode(`\`),
-		)
-		// A mixed f32/i32 select yields f32; the i32 arm still gets an i32 zero cotangent.
-		if outSh.Kind == KindFloat && tV.Shape.Kind == KindInt {
-			bwd = append(bwd, ast.QuotNode([]ast.Node{ast.SymNode("_"), ast.IntNode(0)}), ast.SymNode(`\`))
-		}
-		if outSh.Kind == KindFloat && fV.Shape.Kind == KindInt {
-			bwd = append(bwd, ast.SymNode("_"), ast.IntNode(0))
-		}
-		t.addBwd(bwd...)
-		return nil
-
-	case "rotate":
-		kV, err := t.pop("rotate")
-		if err != nil {
-			return err
-		}
-		arrV, err := t.pop("rotate")
-		if err != nil {
-			return err
-		}
-		_ = kV
-		if !arrV.AnyActive() {
-			t.emitFwd(ast.SymNode("rotate"))
-			t.push(makeADVal(arrV.Shape, false))
-			bwd := append(zeroFromTemplateNodes(arrV.Shape), ast.IntNode(0))
-			t.addBwd(bwd...)
-			return nil
-		}
-		// `[arr, k] -> dup [ rotate ] dip -> [arr', k]`, push `k` to tape; bwd runs `0 swap - rotate 0`!
-		t.emitFwd(
-			ast.SymNode("^"),
-			ast.QuotNode([]ast.Node{ast.SymNode("rotate")}), ast.SymNode(`\`),
-		)
-		t.push(arrV)
-		t.pushTapeFwd(len(t.stack), ScalarShape(KindInt))
-		tc := len(t.tapeShapes)
-		bwd := popTapeBwd(len(t.stack), tc)
-		bwd = append(bwd, ast.IntNode(0), ast.SymNode("~"), ast.SymNode("-"), ast.SymNode("rotate"), ast.IntNode(0))
-		t.addBwd(bwd...)
-		return nil
-
-	case "shift3d":
-		dV, err := t.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		dimV, err := t.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		arrV, err := t.pop("shift3d")
-		if err != nil {
-			return err
-		}
-		zI3, _ := ZeroShapeNodes(dimV.Shape)
-		if !arrV.AnyActive() {
-			t.emitFwd(ast.SymNode("shift3d"))
-			t.push(makeADVal(arrV.Shape, false))
-			bwd := append(zeroFromTemplateNodes(arrV.Shape), zI3...)
-			bwd = append(bwd, zI3...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		// `[arr, dims, delta] -> pair dup [ unpair shift3d ] dip -> [arr', (dims, delta)]`
-		// Adjoint: `(shift3d(dims, (dx,dy,dz)))† = shift3d(dims, (-dx,-dy,-dz))`!
-		tapePairSh := PairShape(dimV.Shape, dV.Shape)
-		t.emitFwd(
-			ast.SymNode(","), ast.SymNode("^"),
-			ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("shift3d")}), ast.SymNode(`\`),
-		)
-		t.push(arrV)
-		t.pushTapeFwd(len(t.stack), tapePairSh)
-		tc := len(t.tapeShapes)
-		bwd := popTapeBwd(len(t.stack), tc)
-		negI3 := []ast.Node{
-			ast.SymNode("."),
-			ast.QuotNode([]ast.Node{ast.IntNode(0), ast.SymNode("~"), ast.SymNode("-")}), ast.SymNode(`\`),
-			ast.SymNode("."),
-			ast.QuotNode([]ast.Node{ast.IntNode(0), ast.SymNode("~"), ast.SymNode("-")}), ast.SymNode(`\`),
-			ast.IntNode(0), ast.SymNode("~"), ast.SymNode("-"),
-			ast.SymNode(","), ast.SymNode(","),
-		}
-		bwd = append(bwd, ast.SymNode("."))
-		bwd = append(bwd, negI3...)
-		bwd = append(bwd, ast.SymNode("shift3d"))
-		bwd = append(bwd, zI3...)
-		bwd = append(bwd, zI3...)
-		t.addBwd(bwd...)
-		return nil
-
-	case "length":
-		arrV, err := t.pop("length")
-		if err != nil {
-			return err
-		}
-		if arrV.Shape.Kind != KindArray {
-			return fmt.Errorf("grad length: expected array, got %s", arrV.Shape.String())
-		}
-		// Save array view on tape so backward can synthesize a matching-shape zero cotangent array,
-		// then push static integer array length.
-		t.pushTapeFwd(len(t.stack), arrV.Shape)
-		tc := len(t.tapeShapes)
-		t.emitFwd(ast.IntNode(int64(arrV.Shape.ArrayLen)))
-		t.push(adVal{Shape: ScalarShape(KindInt), Active: false})
-		bwd := []ast.Node{ast.SymNode("_")}
-		bwd = append(bwd, popTapeBwd(len(t.stack)-1, tc)...)
-		bwd = append(bwd, zeroFromTemplateNodes(arrV.Shape)...)
-		t.addBwd(bwd...)
-		return nil
-
-	case "iota":
-		nV, err := t.pop("iota")
-		if err != nil {
-			return err
-		}
-		if nV.ConstLit == nil || nV.ConstLit.Atom != ast.AtomInt || nV.ConstLit.Int < 1 {
-			return fmt.Errorf("grad iota: length must be a positive integer literal")
-		}
-		t.emitFwd(ast.SymNode("iota"))
-		t.push(makeADVal(ArrayShape(int(nV.ConstLit.Int), ScalarShape(KindInt)), false))
-		// Indices carry no gradient: drop the incoming cotangent and hand the length literal a zero.
-		t.addBwd(ast.SymNode("_"), ast.IntNode(0))
-		return nil
-
-	case "at":
-		idxV, err := t.pop("at")
-		if err != nil {
-			return err
-		}
-		arrV, err := t.pop("at")
-		if err != nil {
-			return err
-		}
-		if arrV.Shape.Kind != KindArray || idxV.Shape.Kind != KindInt {
-			return fmt.Errorf("grad at: expected (array i32), got %s and %s", arrV.Shape.String(), idxV.Shape.String())
-		}
-		zElem, err := ZeroShapeNodes(*arrV.Shape.Elem)
-		if err != nil {
-			return err
-		}
-		// Only the index is needed backward: a literal index is re-emitted, a computed one goes on the tape.
-		var bwd []ast.Node
-		if idxV.ConstLit != nil {
-			t.emitFwd(ast.SymNode("at"))
-			t.push(*arrV.Elem)
-			bwd = []ast.Node{idxV.ConstLit.Clone()}
-		} else {
-			// `[arr, idx] -> ^ [ at ] \ -> [elem, idx]`, push `idx` to tape.
-			t.emitFwd(ast.SymNode("^"), ast.QuotNode([]ast.Node{ast.SymNode("at")}), ast.SymNode(`\`))
-			t.push(*arrV.Elem)
-			t.pushTapeFwd(len(t.stack), ScalarShape(KindInt))
-			bwd = popTapeBwd(len(t.stack), len(t.tapeShapes))
-		}
-		// Adjoint is a one-hot array: `[d_elem, idx] -> [d_arr, 0]` with `d_arr[i] = (i == idx) ? d_elem : 0`.
-		hot := []ast.Node{
-			ast.SymNode("."),
-			ast.QuotNode([]ast.Node{ast.SymNode("=")}), ast.SymNode(`\`),
-		}
-		hot = append(hot, zElem...)
-		hot = append(hot, SelectShapeNodes(*arrV.Shape.Elem)...)
-		bwd = append(bwd, ast.SymNode("~"), ast.SymNode(","))
-		bwd = append(bwd, iotaNodes(arrV.Shape.ArrayLen)...)
-		bwd = append(bwd,
-			ast.SymNode("~"),
-			ast.QuotNode(hot), ast.SymNode("'"), ast.SymNode("map"),
-			ast.IntNode(0),
-		)
-		t.addBwd(bwd...)
-		return nil
-
-	case "slice":
-		dropV, err := t.pop("slice")
-		if err != nil {
-			return err
-		}
-		startV, err := t.pop("slice")
-		if err != nil {
-			return err
-		}
-		arrV, err := t.pop("slice")
-		if err != nil {
-			return err
-		}
-		if arrV.Shape.Kind != KindArray {
-			return fmt.Errorf("grad slice: expected array, got %s", arrV.Shape.String())
-		}
-		if startV.ConstLit == nil || dropV.ConstLit == nil ||
-			startV.ConstLit.Atom != ast.AtomInt || dropV.ConstLit.Atom != ast.AtomInt {
-			return fmt.Errorf("grad slice: start and drop_end must be integer literals")
-		}
-		start, drop := startV.ConstLit.Int, dropV.ConstLit.Int
-		n := int64(arrV.Shape.ArrayLen)
-		newLen := n - start - drop
-		if start < 0 || drop < 0 || newLen <= 0 {
-			return fmt.Errorf("grad slice: invalid bounds start=%d drop_end=%d for length %d", start, drop, n)
-		}
-		zElem, err := ZeroShapeNodes(*arrV.Shape.Elem)
-		if err != nil {
-			return err
-		}
-		// Nothing is saved: the adjoint depends only on the static bounds.
-		t.emitFwd(ast.SymNode("slice"))
-		outV := arrV
-		outV.Shape = ArrayShape(int(newLen), *arrV.Shape.Elem)
-		t.push(outV)
-		var bwd []ast.Node
-		// Adjoint is zero-padding: `d_arr[i] = (start <= i < N - drop) ? d_arr'[i - start] : 0`.
-		// Per-index body runs on `[i, d_arr']`.
-		clampLo := []ast.Node{ast.SymNode("^"), ast.IntNode(0), ast.SymNode("<"), ast.SymNode("~"), ast.IntNode(0), ast.SymNode("~"), ast.SymNode("select")}
-		clampHi := []ast.Node{ast.SymNode("^"), ast.IntNode(newLen - 1), ast.SymNode(">"), ast.SymNode("~"), ast.IntNode(newLen - 1), ast.SymNode("~"), ast.SymNode("select")}
-		pad := []ast.Node{
-			ast.SymNode("~"), ast.SymNode("^"), ast.IntNode(start), ast.SymNode("<"), ast.SymNode("not"),
-			ast.QuotNode([]ast.Node{ast.SymNode("^"), ast.IntNode(n - drop), ast.SymNode("<")}), ast.SymNode(`\`),
-			ast.SymNode("and"), ast.SymNode("~"), ast.IntNode(start), ast.SymNode("-"),
-		}
-		pad = append(pad, clampLo...)
-		pad = append(pad, clampHi...)
-		pad = append(pad, ast.QuotNode([]ast.Node{ast.SymNode("~")}), ast.SymNode(`\`), ast.SymNode("at"))
-		pad = append(pad, zElem...)
-		pad = append(pad, SelectShapeNodes(*arrV.Shape.Elem)...)
-		bwd = append(bwd, iotaNodes(arrV.Shape.ArrayLen)...)
-		bwd = append(bwd,
-			ast.SymNode("~"),
-			ast.QuotNode(pad), ast.SymNode("'"), ast.SymNode("map"),
-			ast.IntNode(0), ast.IntNode(0),
-		)
-		t.addBwd(bwd...)
-		return nil
-
-	default:
-		return fmt.Errorf("grad: unsupported primitive %q", name)
+func combineCotNodes(g *astGen, sh Shape, prev, delta *cotNode, dimWitness map[string]ast.Expr) (*cotNode, error) {
+	if cotNodeIsZero(delta) {
+		return prev, nil
 	}
-}
-
-// traceBranch differentiates `cond [T] [F] branch`.
-//
-// Each arm is traced as its own function over the top `k` stack items it can reach (its "window"),
-// with an arm-local tape. Because the tape must have one static shape whichever arm runs, the taken
-// arm stores its tape and zero-fills the other arm's slot; the saved item is `(cond, (tapeT, tapeF))`.
-// Backward branches on the saved `cond` and runs the matching arm's adjoint.
-func (t *adTracer) traceBranch(tBody, fBody []ast.Node) error {
-	cond, err := t.pop("branch")
-	if err != nil {
-		return err
+	if cotNodeIsZero(prev) {
+		return delta, nil
 	}
-	if cond.Shape.Kind != KindBool {
-		return fmt.Errorf("grad branch: expected bool condition, got %s", cond.Shape.String())
-	}
-	base := len(t.stack)
-
-	// Pass 1: find how deep each arm reaches into the current stack, and its final height.
-	probe := func(body []ast.Node) (int, int, error) {
-		p := &adTracer{stack: append([]adVal(nil), t.stack...), baseLen: base}
-		if err := p.evalSeq(body); err != nil {
-			return 0, 0, err
-		}
-		return p.reach, len(p.stack), nil
-	}
-	rT, lT, err := probe(tBody)
-	if err != nil {
-		return err
-	}
-	rF, lF, err := probe(fBody)
-	if err != nil {
-		return err
-	}
-	if lT != lF {
-		return fmt.Errorf("grad branch: arms leave different stack heights (%d vs %d)", lT, lF)
-	}
-	k := rT
-	if rF > k {
-		k = rF
-	}
-	m := lT - (base - k)
-
-	// Pass 2: trace each arm as a function of its k-item window.
-	window := t.stack[base-k:]
-	traceArm := func(body []ast.Node) (*adTracer, error) {
-		a := &adTracer{stack: append([]adVal(nil), window...)}
-		if err := a.evalSeq(body); err != nil {
+	if sh.Kind == KindPair && (prev.left != nil || delta.left != nil) {
+		pl, pr := splitCotPair(g, prev, sh)
+		dl, dr := splitCotPair(g, delta, sh)
+		l, err := combineCotNodes(g, *sh.Left, pl, dl, dimWitness)
+		if err != nil {
 			return nil, err
 		}
-		return a, nil
+		r, err := combineCotNodes(g, *sh.Right, pr, dr, dimWitness)
+		if err != nil {
+			return nil, err
+		}
+		return &cotNode{
+			left:  l,
+			right: r,
+		}, nil
 	}
-	aT, err := traceArm(tBody)
+	if sh.Kind == KindShape && (len(prev.fields) > 0 || len(delta.fields) > 0) {
+		fields := make([]*cotNode, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			if !shapeHasFloat(sl) {
+				fields[i] = &cotNode{isZero: true}
+				continue
+			}
+			pf := extractCotShapeField(g, prev, sh, i)
+			df := extractCotShapeField(g, delta, sh, i)
+			cf, err := combineCotNodes(g, sl, pf, df, dimWitness)
+			if err != nil {
+				return nil, err
+			}
+			fields[i] = cf
+		}
+		return &cotNode{fields: fields}, nil
+	}
+	e1, err := materializeCotNode(g, prev, sh, dimWitness)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	aF, err := traceArm(fBody)
+	e2, err := materializeCotNode(g, delta, sh, dimWitness)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	outs := make([]adVal, m)
-	for i := 0; i < m; i++ {
-		if !aT.stack[i].Shape.Equal(aF.stack[i].Shape) {
-			return fmt.Errorf("grad branch: arms produce different shapes (%s vs %s)",
-				aT.stack[i].Shape.String(), aF.stack[i].Shape.String())
-		}
-		outs[i] = makeADVal(aT.stack[i].Shape, aT.stack[i].AnyActive() || aF.stack[i].AnyActive())
-	}
-
-	tapeT, hasT := aT.currentTapeShape()
-	tapeF, hasF := aF.currentTapeShape()
-	var zeroT, zeroF []ast.Node
-	if hasT {
-		if zeroT, err = ZeroShapeNodes(tapeT); err != nil {
-			return err
-		}
-	}
-	if hasF {
-		if zeroF, err = ZeroShapeNodes(tapeF); err != nil {
-			return err
-		}
-	}
-	hasTape := hasT || hasF
-	savedShape := ScalarShape(KindBool)
-	switch {
-	case hasT && hasF:
-		savedShape = PairShape(savedShape, PairShape(tapeT, tapeF))
-	case hasT:
-		savedShape = PairShape(savedShape, tapeT)
-	case hasF:
-		savedShape = PairShape(savedShape, tapeF)
-	}
-
-	// Forward arms: run on `[cond, window...]`, leave `[cond, outs..., (Tape)]`.
-	fwdT := ast.CloneNodes(aT.fwd)
-	fwdF := ast.CloneNodes(aF.fwd)
-	if hasT {
-		fwdT = append(fwdT, bubbleUp(m)...)
-		if hasF {
-			fwdT = append(fwdT, zeroF...)
-			fwdT = append(fwdT, ast.SymNode(","))
-		}
-	} else if hasF {
-		fwdT = append(fwdT, zeroF...)
-	}
-	if hasF {
-		fwdF = append(fwdF, bubbleUp(m)...)
-		if hasT {
-			fwdF = append(fwdF, zeroT...)
-			fwdF = append(fwdF, ast.SymNode("~"), ast.SymNode(","))
-		}
-	} else if hasT {
-		fwdF = append(fwdF, zeroT...)
-	}
-
-	// `[window..., cond] -> [cond, window..., cond] -> branch -> [cond, outs..., (Tape)] -> [outs..., saved]`
-	t.emitFwd(ast.SymNode("^"))
-	t.emitFwd(dipN(1, bubbleDown(k))...)
-	t.emitFwd(ast.QuotNode(fwdT), ast.QuotNode(fwdF), ast.SymNode("branch"))
-	if hasTape {
-		t.emitFwd(bubbleUp(m + 1)...)
-		t.emitFwd(ast.SymNode("~"), ast.SymNode(","))
-	} else {
-		t.emitFwd(bubbleUp(m)...)
-	}
-
-	t.stack = t.stack[:base-k]
-	// This bypasses pop, so record the reach for an enclosing branch probe.
-	if d := t.baseLen - len(t.stack); d > t.reach {
-		t.reach = d
-	}
-	for _, o := range outs {
-		t.push(o)
-	}
-	t.pushTapeFwd(len(t.stack), savedShape)
-	tc := len(t.tapeShapes)
-
-	// Backward: `[d_outs..., saved] -> [(Tape), d_outs..., cond] -> branch -> [d_window...] -> [d_window..., false]`
-	bwd := popTapeBwd(len(t.stack), tc)
-	bwdT := []ast.Node{}
-	bwdF := []ast.Node{}
-	if hasTape {
-		bwd = append(bwd, ast.SymNode("."), ast.SymNode("~"))
-		bwd = append(bwd, dipN(1, bubbleDown(m))...)
-		switch {
-		case hasT && hasF:
-			bwdT = append(bwdT, dipN(m, []ast.Node{ast.SymNode("."), ast.SymNode("_")})...)
-			bwdF = append(bwdF, dipN(m, []ast.Node{ast.SymNode("."), ast.SymNode("~"), ast.SymNode("_")})...)
-		case hasT:
-			bwdF = append(bwdF, dipN(m, []ast.Node{ast.SymNode("_")})...)
-		case hasF:
-			bwdT = append(bwdT, dipN(m, []ast.Node{ast.SymNode("_")})...)
-		}
-	}
-	bwdT = append(bwdT, aT.buildBwdSeq()...)
-	bwdF = append(bwdF, aF.buildBwdSeq()...)
-	bwd = append(bwd, ast.QuotNode(bwdT), ast.QuotNode(bwdF), ast.SymNode("branch"), ast.BoolNode(false))
-	t.addBwd(bwd...)
-	return nil
+	sumExpr := g.bind("d", buildAddCotExpr(g, sh, e1, e2))
+	g1, _ := cotNodeEffectiveGuard(g, prev)
+	g2, _ := cotNodeEffectiveGuard(g, delta)
+	return &cotNode{hasExpr: true, expr: sumExpr, guard: orCotGuards(g, g1, g2)}, nil
 }
 
-func (t *adTracer) traceZip(body []ast.Node) error {
-	arrB, err := t.pop("zip")
-	if err != nil {
-		return err
+func maskCotNodeBySelect(
+	g *astGen,
+	condExpr ast.Expr,
+	takeTrue bool,
+	n *cotNode,
+	sh Shape,
+	branchGuard *cotGuard,
+	dimWitness map[string]ast.Expr,
+) (*cotNode, error) {
+	if cotNodeIsZero(n) || !shapeHasFloat(sh) || sh.Kind == KindZeroCot {
+		return &cotNode{isZero: true}, nil
 	}
-	arrA, err := t.pop("zip")
-	if err != nil {
-		return err
+	if sh.Kind == KindPair && n.left != nil && n.right != nil {
+		lm, err := maskCotNodeBySelect(g, condExpr, takeTrue, n.left, *sh.Left, branchGuard, dimWitness)
+		if err != nil {
+			return nil, err
+		}
+		rm, err := maskCotNodeBySelect(g, condExpr, takeTrue, n.right, *sh.Right, branchGuard, dimWitness)
+		if err != nil {
+			return nil, err
+		}
+		return &cotNode{left: lm, right: rm}, nil
 	}
-	// Lower `arrA arrB [Q] zip` to `arrA arrB [pair] zip [unpair Q] map` and unpack `[d_arrA, d_arrB]`!
-	t.emitFwd(ast.QuotNode([]ast.Node{ast.SymNode(",")}), ast.SymNode("zip"))
-	pairElem := pairADVal(*arrA.Elem, *arrB.Elem)
-	t.push(adVal{
-		Shape:  ArrayShape(arrA.Shape.ArrayLen, pairElem.Shape),
-		Active: pairElem.AnyActive(),
-		Elem:   &pairElem,
+	if sh.Kind == KindShape && len(n.fields) == len(sh.SlotShapes) {
+		fields := make([]*cotNode, len(sh.SlotShapes))
+		for i, sl := range sh.SlotShapes {
+			if !shapeHasFloat(sl) || cotNodeIsZero(n.fields[i]) {
+				fields[i] = &cotNode{isZero: true}
+				continue
+			}
+			fm, err := maskCotNodeBySelect(g, condExpr, takeTrue, n.fields[i], sl, branchGuard, dimWitness)
+			if err != nil {
+				return nil, err
+			}
+			fields[i] = fm
+		}
+		return &cotNode{fields: fields}, nil
+	}
+	inGuard, _ := cotNodeEffectiveGuard(g, n)
+	mergedGuard, satisfiable := andCotGuards(g, inGuard, branchGuard)
+	if !satisfiable {
+		return &cotNode{isZero: true}, nil
+	}
+	valExpr, err := materializeCotNode(g, n, sh, dimWitness)
+	if err != nil {
+		return nil, err
+	}
+	zCot, err := buildZeroExpr(g, sh, dimWitness)
+	if err != nil {
+		return nil, err
+	}
+	zBound := g.bind("zs", zCot)
+	var mux ast.Expr
+	if takeTrue {
+		mux = g.condMux(condExpr, valExpr, zBound, sh)
+	} else {
+		mux = g.condMux(condExpr, zBound, valExpr, sh)
+	}
+	return &cotNode{hasExpr: true, expr: g.bind("ds", mux), guard: mergedGuard}, nil
+}
+
+func runGuardedStmtBwd(
+	g *astGen,
+	stmtGuard *cotGuard,
+	dimWitness map[string]ast.Expr,
+	fn *anfFunc,
+	act map[string]bool,
+	addCotGuarded func(string, ast.Expr, *cotGuard) error,
+	bodyFn func(eg *astGen, emitAdd func(string, ast.Expr)) error,
+) error {
+	if stmtGuard == nil {
+		var addErr error
+		err := bodyFn(g, func(vn string, d ast.Expr) {
+			if addErr != nil {
+				return
+			}
+			addErr = addCotGuarded(vn, d, nil)
+		})
+		if err != nil {
+			return err
+		}
+		return addErr
+	}
+	tg := g.subGen()
+	var targets []string
+	var targetShapes []Shape
+	var deltas []ast.Expr
+	anyHasArray := false
+	err := bodyFn(tg, func(vn string, d ast.Expr) {
+		if !act[vn] || d.Kind == ast.ExprZeroCot {
+			return
+		}
+		sh := CotShape(fn.VarShapes[vn])
+		if sh.Kind == KindZeroCot {
+			return
+		}
+		if shapeHasArray(sh) {
+			anyHasArray = true
+		}
+		targets = append(targets, vn)
+		targetShapes = append(targetShapes, sh)
+		deltas = append(deltas, tg.bind("gd", d))
 	})
-	t.addBwd(
-		ast.SymNode("^"),
-		ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("_")}), ast.SymNode("map"),
-		ast.SymNode("~"),
-		ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("~"), ast.SymNode("_")}), ast.SymNode("map"),
-	)
-	return t.traceMap(append([]ast.Node{ast.SymNode(".")}, body...), false)
-}
-
-func (t *adTracer) traceMap(body []ast.Node, hasCtx bool) error {
-	var ctx adVal
-	var err error
-	if hasCtx {
-		ctx, err = t.pop("curry map ctx")
-		if err != nil {
-			return err
-		}
-	}
-	arr, err := t.pop("map arr")
 	if err != nil {
 		return err
 	}
-	initSub := []adVal{*arr.Elem}
-	if hasCtx {
-		initSub = append(initSub, ctx)
-	}
-	subTr, err := traceFirstOrderAD(body, initSub)
-	if err != nil {
-		return err
-	}
-	if len(subTr.stack) != 1 {
-		return fmt.Errorf("grad map: inner block left %d items", len(subTr.stack))
-	}
-	outElem := subTr.stack[0]
-	outArrShape := ArrayShape(arr.Shape.ArrayLen, outElem.Shape)
-	subBwd := subTr.buildBwdSeq()
-	tapeQShape, hasSubTape := subTr.currentTapeShape()
-
-	arrAct := arr.AnyActive()
-	ctxAct := hasCtx && ctx.AnyActive()
-	unzipPairs := cat(sym("^"), quot(sym(".", "_")), sym("map", "~"), quot(sym(".", "~", "_")), sym("map"))
-
-	if !arrAct && !ctxAct && shapeHasArray(*arr.Shape.Elem) {
-		// The zero cotangent of an array of arrays needs `arr` itself as the template, so save it.
-		if hasCtx {
-			// `[arr, ctx] -> [(arr, ctx), (arr, ctx)] -> [out, (arr, ctx)]`
-			t.emitFwd(cat(sym(",", "^"), dip(sym("."), quot(body), sym("'", "map")))...)
-		} else {
-			t.emitFwd(cat(sym("^"), quot(body), sym("map", "~"))...)
-		}
-		t.push(makeADVal(outArrShape, false))
-		savedSh := arr.Shape
-		if hasCtx {
-			savedSh = PairShape(arr.Shape, ctx.Shape)
-		}
-		t.pushTapeFwd(len(t.stack), savedSh)
-		bwd := cat(popTapeBwd(len(t.stack), len(t.tapeShapes)), sym("~", "_"))
-		if hasCtx {
-			bwd = cat(bwd, sym("."), dip(zeroFromTemplateNodes(arr.Shape)), zeroFromTemplateNodes(ctx.Shape))
-		} else {
-			bwd = cat(bwd, zeroFromTemplateNodes(arr.Shape))
-		}
-		t.addBwd(bwd...)
+	if len(targets) == 0 {
 		return nil
 	}
-
-	if !arrAct && !ctxAct {
-		needCtxTmpl := hasCtx && shapeHasArray(ctx.Shape)
-		if hasCtx {
-			if needCtxTmpl {
-				// `[arr, ctx] -> dup [ [body] curry map ] dip -> [out, ctx]`
-				t.emitFwd(
-					ast.SymNode("^"),
-					ast.QuotNode([]ast.Node{ast.QuotNode(body), ast.SymNode("'"), ast.SymNode("map")}), ast.SymNode(`\`),
-				)
-			} else {
-				t.emitFwd(ast.QuotNode(body), ast.SymNode("'"), ast.SymNode("map"))
-			}
-		} else {
-			t.emitFwd(ast.QuotNode(body), ast.SymNode("map"))
-		}
-		t.push(makeADVal(outArrShape, false))
-		var bwd []ast.Node
-		if needCtxTmpl {
-			t.pushTapeFwd(len(t.stack), ctx.Shape)
-			tc := len(t.tapeShapes)
-			bwd = popTapeBwd(len(t.stack), tc) // `[d_out_arr, ctx]`
-		}
-		zElem, err := ZeroShapeNodes(*arr.Shape.Elem)
-		if err != nil {
-			return err
-		}
-		mapZeroArr := []ast.Node{ast.QuotNode(append([]ast.Node{ast.SymNode("_")}, zElem...)), ast.SymNode("map")}
-		if needCtxTmpl {
-			bwd = append(bwd, ast.QuotNode(mapZeroArr), ast.SymNode(`\`))
-			bwd = append(bwd, zeroFromTemplateNodes(ctx.Shape)...)
-		} else {
-			bwd = append(bwd, mapZeroArr...)
-			if hasCtx {
-				zCtx, err := ZeroShapeNodes(ctx.Shape)
-				if err != nil {
-					return err
-				}
-				bwd = append(bwd, zCtx...)
-			}
-		}
-		t.addBwd(bwd...)
-		return nil
-	}
-
-	if !hasSubTape {
-		// Pure linear inner map: 0 tape array needed!
-		needCtxTmpl := hasCtx && shapeHasArray(ctx.Shape)
-		if hasCtx {
-			if needCtxTmpl {
-				t.emitFwd(
-					ast.SymNode("^"),
-					ast.QuotNode([]ast.Node{ast.QuotNode(subTr.fwd), ast.SymNode("'"), ast.SymNode("map")}), ast.SymNode(`\`),
-				)
-			} else {
-				t.emitFwd(ast.QuotNode(subTr.fwd), ast.SymNode("'"), ast.SymNode("map"))
-			}
-		} else {
-			t.emitFwd(ast.QuotNode(subTr.fwd), ast.SymNode("map"))
-		}
-		t.push(adVal{Shape: outArrShape, Active: outElem.AnyActive(), Elem: &outElem})
-
-		if !hasCtx {
-			t.addBwd(ast.QuotNode(subBwd), ast.SymNode("map"))
-			return nil
-		}
-		if !ctxAct {
-			if needCtxTmpl {
-				t.pushTapeFwd(len(t.stack), ctx.Shape)
-				tc := len(t.tapeShapes)
-				bwd := popTapeBwd(len(t.stack), tc)
-				bwd = append(bwd,
-					ast.QuotNode([]ast.Node{ast.QuotNode(append(ast.CloneNodes(subBwd), ast.SymNode("_"))), ast.SymNode("map")}), ast.SymNode(`\`),
-				)
-				bwd = append(bwd, zeroFromTemplateNodes(ctx.Shape)...)
-				t.addBwd(bwd...)
-				return nil
-			}
-			zCtx, err := ZeroShapeNodes(ctx.Shape)
-			if err != nil {
+	// Never wrap array-valued adjoints in `stmtGuard ifTrue: [...] ifFalse: [zeros]`: on Metal, `ifTrue:ifFalse:`
+	// over arrays allocates per-thread `phiarr` stack buffers and breaks pull-array fusion, whereas `dv` is
+	// already masked to zero by `opSelect` and every reverse-mode VJP rule is strictly linear in `dv`.
+	if anyHasArray {
+		g.temps = append(g.temps, tg.temps...)
+		g.stmts = append(g.stmts, tg.stmts...)
+		for i, vn := range targets {
+			if err := addCotGuarded(vn, deltas[i], stmtGuard); err != nil {
 				return err
 			}
-			bwd := []ast.Node{
-				ast.QuotNode(append(ast.CloneNodes(subBwd), ast.SymNode("_"))), ast.SymNode("map"),
-			}
-			bwd = append(bwd, zCtx...)
-			t.addBwd(bwd...)
-			return nil
 		}
-		if needCtxTmpl {
-			// `[d_out_arr, ctx] -> [d_arr, d_ctx_arr, ctx] -> [d_arr, d_ctx]`, summing from a zero made out of `ctx`.
-			t.pushTapeFwd(len(t.stack), ctx.Shape)
-			bwd := cat(popTapeBwd(len(t.stack), len(t.tapeShapes)),
-				dip(quot(subBwd, sym(",")), sym("map"), unzipPairs),
-				zeroFromTemplateNodes(ctx.Shape),
-				quot(AddShapeNodes(ctx.Shape)), sym("reduce"))
-			t.addBwd(bwd...)
-			return nil
-		}
-		zCtx, err := ZeroShapeNodes(ctx.Shape)
+		return nil
+	}
+	fg := g.subGen()
+	zeros := make([]ast.Expr, len(targets))
+	for i, sh := range targetShapes {
+		z, err := buildZeroExpr(fg, sh, dimWitness)
 		if err != nil {
 			return err
 		}
-		bwd := []ast.Node{
-			ast.QuotNode(append(subBwd, ast.SymNode(","))), ast.SymNode("map"),
-			ast.SymNode("^"),
-			ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("_")}), ast.SymNode("map"),
-			ast.SymNode("~"),
-			ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("~"), ast.SymNode("_")}), ast.SymNode("map"),
-		}
-		bwd = append(bwd, zCtx...)
-		bwd = append(bwd, ast.QuotNode(AddShapeNodes(ctx.Shape)), ast.SymNode("reduce"))
-		t.addBwd(bwd...)
-		return nil
+		zeros[i] = fg.bind("gz", z)
 	}
-
-	// Nonlinear inner map: `subTr.fwd` produces `[tape_i, out_i]`, pack with `pair`!
-	needCtxTmpl := hasCtx && shapeHasArray(ctx.Shape)
-	packedFwd := append(ast.CloneNodes(subTr.fwd), ast.SymNode(","))
-	extractOutAndTape := []ast.Node{
-		ast.SymNode("^"),
-		ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("~"), ast.SymNode("_")}), ast.SymNode("map"),
-		ast.SymNode("~"),
-		ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("_")}), ast.SymNode("map"),
-	}
-	if hasCtx {
-		if needCtxTmpl {
-			// `[arr, ctx] -> dup [ [packedFwd] curry map extractOutAndTape ] dip -> [out_arr, tape_arr, ctx] -> pair -> [out_arr, (tape_arr, ctx)]`
-			mapAndExtract := append([]ast.Node{ast.QuotNode(packedFwd), ast.SymNode("'"), ast.SymNode("map")}, extractOutAndTape...)
-			t.emitFwd(ast.SymNode("^"), ast.QuotNode(mapAndExtract), ast.SymNode(`\`), ast.SymNode(","))
-		} else {
-			t.emitFwd(ast.QuotNode(packedFwd), ast.SymNode("'"), ast.SymNode("map"))
-			t.emitFwd(extractOutAndTape...)
-		}
-	} else {
-		t.emitFwd(ast.QuotNode(packedFwd), ast.SymNode("map"))
-		t.emitFwd(extractOutAndTape...)
-	}
-	t.push(adVal{Shape: outArrShape, Active: outElem.AnyActive(), Elem: &outElem})
-	tapeArrShape := ArrayShape(arr.Shape.ArrayLen, tapeQShape)
-	savedTapeSh := tapeArrShape
-	if needCtxTmpl {
-		savedTapeSh = PairShape(tapeArrShape, ctx.Shape)
-	}
-	t.pushTapeFwd(len(t.stack), savedTapeSh)
-	tc := len(t.tapeShapes)
-
-	bwd := popTapeBwd(len(t.stack), tc)
-	if !hasCtx {
-		bwd = append(bwd, ast.SymNode("~"), ast.QuotNode(subBwd), ast.SymNode("zip"))
-		t.addBwd(bwd...)
-		return nil
-	}
-	if !ctxAct {
-		if needCtxTmpl {
-			// `[d_out_arr, (tape_arr, ctx)] -> unpair [ swap [subBwd drop] zip ] dip zeroFromTemplate(ctx)`!
-			bwd = append(bwd,
-				ast.SymNode("."),
-				ast.QuotNode([]ast.Node{
-					ast.SymNode("~"),
-					ast.QuotNode(append(ast.CloneNodes(subBwd), ast.SymNode("_"))), ast.SymNode("zip"),
-				}), ast.SymNode(`\`),
-			)
-			bwd = append(bwd, zeroFromTemplateNodes(ctx.Shape)...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		zCtx, err := ZeroShapeNodes(ctx.Shape)
-		if err != nil {
+	gated := g.bind("gs", g.prim(ast.OpIf, stmtGuard.expr,
+		astBlock(nil, tg.finish(packTapeTupleExpr(deltas))),
+		astBlock(nil, fg.finish(packTapeTupleExpr(zeros))),
+	))
+	unpacked := unpackTapeTupleExpr(g, gated, targetShapes)
+	for i, vn := range targets {
+		if err := addCotGuarded(vn, unpacked[i], stmtGuard); err != nil {
 			return err
 		}
-		bwd = append(bwd, ast.SymNode("~"), ast.QuotNode(append(ast.CloneNodes(subBwd), ast.SymNode("_"))), ast.SymNode("zip"))
-		bwd = append(bwd, zCtx...)
-		t.addBwd(bwd...)
-		return nil
 	}
-	if needCtxTmpl {
-		// `[d_out_arr, (tape_arr, ctx)] -> [d_arr, d_ctx_arr, ctx] -> [d_arr, d_ctx]`
-		bwd = cat(bwd, sym("."),
-			dip(sym("~"), quot(subBwd, sym(",")), sym("zip"), unzipPairs),
-			zeroFromTemplateNodes(ctx.Shape),
-			quot(AddShapeNodes(ctx.Shape)), sym("reduce"))
-		t.addBwd(bwd...)
-		return nil
-	}
-	bwd = append(bwd, ast.SymNode("~"))
-	zCtx, err := ZeroShapeNodes(ctx.Shape)
-	if err != nil {
-		return err
-	}
-	bwd = append(bwd,
-		ast.QuotNode(append(subBwd, ast.SymNode(","))), ast.SymNode("zip"),
-		ast.SymNode("^"),
-		ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("_")}), ast.SymNode("map"),
-		ast.SymNode("~"),
-		ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("~"), ast.SymNode("_")}), ast.SymNode("map"),
-	)
-	bwd = append(bwd, zCtx...)
-	bwd = append(bwd, ast.QuotNode(AddShapeNodes(ctx.Shape)), ast.SymNode("reduce"))
-	t.addBwd(bwd...)
 	return nil
 }
 
-func (t *adTracer) traceReduce(body []ast.Node, hasCtx bool) error {
-	var ctx adVal
-	var err error
-	if hasCtx {
-		ctx, err = t.pop("curry reduce ctx")
+func emitMapOrZipBwd(
+	g *astGen,
+	fn *anfFunc,
+	st anfStmt,
+	subAD *compiledAD,
+	tapeExprs []ast.Expr,
+	tapeStart int,
+	dv ast.Expr,
+	dimWitness map[string]ast.Expr,
+	act map[string]bool,
+	addCot func(string, ast.Expr),
+	isZip bool,
+) error {
+	elTapeSh := packTapeTupleShape(subAD.TapeShapes)
+	nElemArgs := 1
+	if isZip {
+		nElemArgs = 2
+	}
+
+	var perElemGrads ast.Expr
+	var subResultShapes []Shape
+	for _, p := range subAD.subParamCotShapes(st, fn, act, isZip) {
+		subResultShapes = append(subResultShapes, p)
+	}
+
+	if elTapeSh.Kind == KindZeroCot {
+		pd := g.freshParam("dy")
+		sg := g.subGen()
+		dIns, err := subAD.emitBwd(sg, nil, astIdent(pd), dimWitness)
 		if err != nil {
 			return err
 		}
-	}
-	initV, err := t.pop("reduce init")
-	if err != nil {
-		return err
-	}
-	arr, err := t.pop("reduce arr")
-	if err != nil {
-		return err
-	}
-
-	var ctxShapePtr *Shape
-	if hasCtx {
-		cs := ctx.Shape
-		ctxShapePtr = &cs
-	}
-
-	if checkIdentityAdditiveReduce(initV.Shape, *arr.Shape.Elem, ctxShapePtr, body) {
-		// Identity-additive reduction (`acc' = acc + delta(elem, ctx)`):
-		// Forward runs the exact original streaming `reduce` with ZERO per-element tape allocation,
-		// saving only `(arr, ctx)` (or `arr`) so backward recomputes `delta_vjp(elem_i, ctx, d_out)` in parallel!
-		outAct := initV.AnyActive() || arr.AnyActive() || (hasCtx && ctx.AnyActive())
-		if !arr.AnyActive() && !(hasCtx && ctx.AnyActive()) {
-			needCtxTmpl := hasCtx && shapeHasArray(ctx.Shape)
-			if hasCtx {
-				if needCtxTmpl {
-					t.emitFwd(
-						ast.QuotNode([]ast.Node{ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`)}), ast.SymNode(`\`),
-						ast.SymNode("^"),
-						ast.QuotNode([]ast.Node{ast.QuotNode(body), ast.SymNode("'"), ast.SymNode("reduce")}), ast.SymNode(`\`),
-						ast.QuotNode([]ast.Node{ast.SymNode("~")}), ast.SymNode(`\`),
-						ast.SymNode(","),
-					)
-				} else {
-					t.emitFwd(
-						ast.QuotNode([]ast.Node{ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`)}), ast.SymNode(`\`),
-						ast.QuotNode(body), ast.SymNode("'"), ast.SymNode("reduce"),
-						ast.SymNode("~"),
-					)
-				}
-			} else {
-				t.emitFwd(
-					ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-					ast.QuotNode(body), ast.SymNode("reduce"),
-					ast.SymNode("~"),
-				)
-			}
-			t.push(makeADVal(initV.Shape, outAct))
-			savedSh := arr.Shape
-			if needCtxTmpl {
-				savedSh = PairShape(arr.Shape, ctx.Shape)
-			}
-			t.pushTapeFwd(len(t.stack), savedSh)
-			tc := len(t.tapeShapes)
-			bwd := popTapeBwd(len(t.stack), tc)
-			if needCtxTmpl {
-				bwd = cat(bwd, sym("."), dip(zeroFromTemplateNodes(arr.Shape), sym("~")), zeroFromTemplateNodes(ctx.Shape))
-			} else {
-				bwd = cat(bwd, zeroFromTemplateNodes(arr.Shape), sym("~"))
-				if hasCtx {
-					zCtx, err := ZeroShapeNodes(ctx.Shape)
-					if err != nil {
-						return err
-					}
-					bwd = append(bwd, zCtx...)
-				}
-			}
-			t.addBwd(bwd...)
-			return nil
-		}
-
-		// Differentiate single-element contribution `zero_acc elem (ctx) body` with respect to `(elem[, ctx])`!
-		zAccNodes, err := ZeroShapeNodes(initV.Shape)
-		if err != nil {
-			return err
-		}
-		var elemBody []ast.Node
-		var elemInit []adVal
-		if hasCtx {
-			// Inside `[ ... ] curry map` over `arr` with curried `(ctx, d_out)`:
-			// `[elem, ctx]` + `zAcc` -> `[elem, ctx, zAcc]`; move `zAcc` below `elem, ctx` via `bubbleDown(2)` -> `[zAcc, elem, ctx]`, then `body`.
-			elemBody = append(ast.CloneNodes(zAccNodes), bubbleDown(2)...)
-			elemBody = append(elemBody, body...)
-			elemInit = []adVal{*arr.Elem, ctx}
-		} else {
-			// `[elem]` + `zAcc` -> `[elem, zAcc]`; `swap` -> `[zAcc, elem]`, then `body`!
-			elemBody = append(ast.CloneNodes(zAccNodes), ast.SymNode("~"))
-			elemBody = append(elemBody, body...)
-			elemInit = []adVal{*arr.Elem}
-		}
-
-		subTr, err := traceFirstOrderAD(elemBody, elemInit)
-		if err != nil {
-			return err
-		}
-		subBwd := subTr.buildBwdSeq()
-		_, hasSubTape := subTr.currentTapeShape()
-
-		// Build single-element VJP block `elemVJP`:
-		// When mapped across `arr` with curried `d_out` (or `(ctx, d_out)`):
-		//   - Without `hasCtx`: isolated sub-stack starts as `[elem, d_out]`.
-		//     `[ subTr.fwd ] dip` -> `[ (tape_i,) delta_i, d_out ]`; `swap drop` -> `[ (tape_i,) d_out ]`; `subBwd` -> `[ d_elem ]`!
-		//   - With `hasCtx`: isolated sub-stack starts as `[elem, (ctx, d_out)]`.
-		//     `unpair [ subTr.fwd ] dip` -> `[ (tape_i,) delta_i, d_out ]`; `swap drop` -> `[ (tape_i,) d_out ]`; `subBwd` -> `[ d_elem, d_ctx ]`!
-		var elemVJP []ast.Node
-		if hasCtx {
-			elemVJP = append(elemVJP, ast.SymNode("."))
-		}
-		elemVJP = append(elemVJP, ast.QuotNode(subTr.fwd), ast.SymNode(`\`), ast.SymNode("~"), ast.SymNode("_"))
-		elemVJP = append(elemVJP, subBwd...)
-		_ = hasSubTape
-
-		if !hasCtx {
-			// Forward: `[arr, init] -> [dup] dip [body] reduce swap -> [out, arr]`, push `arr` to tape!
-			t.emitFwd(
-				ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-				ast.QuotNode(body), ast.SymNode("reduce"),
-				ast.SymNode("~"),
-			)
-			t.push(makeADVal(initV.Shape, outAct))
-			t.pushTapeFwd(len(t.stack), arr.Shape)
-			tc := len(t.tapeShapes)
-
-			// Backward: `[d_out, arr]` -> keep `d_init = d_out`, compute `d_arr = arr d_out [elemVJP] curry map` -> `[d_arr, d_init]`!
-			bwd := popTapeBwd(len(t.stack), tc)
-			bwd = append(bwd,
-				ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-				ast.SymNode("~"),
-				ast.QuotNode(elemVJP), ast.SymNode("'"), ast.SymNode("map"),
-				ast.SymNode("~"),
-			)
-			t.addBwd(bwd...)
-			return nil
-		}
-
-		// With `hasCtx`:
-		// Forward: `[arr, init, ctx]` -> save `(arr, ctx)` on tape and run `[body] curry reduce`!
-		// Trace on `[arr, init, ctx]`:
-		//   `[ [dup] dip ] dip` -> `[arr, arr, init, ctx]`
-		//   `dup [ [body] curry reduce ] dip` -> `[arr, out, ctx]`
-		//   `[ swap ] dip pair` -> `[out, (arr, ctx)]`!
-		t.emitFwd(
-			ast.QuotNode([]ast.Node{ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`)}), ast.SymNode(`\`),
-			ast.SymNode("^"),
-			ast.QuotNode([]ast.Node{ast.QuotNode(body), ast.SymNode("'"), ast.SymNode("reduce")}), ast.SymNode(`\`),
-			ast.QuotNode([]ast.Node{ast.SymNode("~")}), ast.SymNode(`\`),
-			ast.SymNode(","),
-		)
-		t.push(makeADVal(initV.Shape, outAct))
-		savedSh := PairShape(arr.Shape, ctx.Shape)
-		t.pushTapeFwd(len(t.stack), savedSh)
-		tc := len(t.tapeShapes)
-
-		bwd := popTapeBwd(len(t.stack), tc)
-		// Top of bwd stack is `[d_out, (arr, ctx)]`!
-		// Let's transform `[d_out, (arr, ctx)]`:
-		//   `[ dup ] dip` -> `[d_out, d_out, (arr, ctx)]`
-		//   `unpair` -> `[d_out, d_out, arr, ctx]`
-		//   `[ swap ] dip swap pair` -> `[d_out, arr, (ctx, d_out)]`!
-		bwd = append(bwd,
-			ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-			ast.SymNode("."),
-			ast.QuotNode([]ast.Node{ast.SymNode("~")}), ast.SymNode(`\`),
-			ast.SymNode("~"), ast.SymNode(","),
-		)
-		if !ctx.AnyActive() {
-			if shapeHasArray(ctx.Shape) {
-				// Replace previous `[dup] dip unpair [swap] dip swap pair` with keeping `ctx` as template!
-				bwd = popTapeBwd(len(t.stack), tc)
-				// `[d_out, (arr, ctx)]` -> `unpair` -> `[d_out, arr, ctx]` -> `dup` `ctx`!
-				// `[d_out, arr, ctx]` -> `[ [dup] dip swap ] dip` -> `[d_out, arr, d_out, ctx]` -> `dup` -> `[d_out, arr, d_out, ctx, ctx]`
-				// `[ swap pair [elemVJP drop] curry map swap ] dip` -> `[d_arr, d_out, ctx]` -> `zeroFromTemplate(ctx)`!
-				bwd = append(bwd,
-					ast.SymNode("."),
-					ast.QuotNode([]ast.Node{
-						ast.QuotNode([]ast.Node{ast.SymNode("^")}), ast.SymNode(`\`),
-						ast.SymNode("~"),
-					}), ast.SymNode(`\`),
-					ast.SymNode("^"),
-					ast.QuotNode([]ast.Node{
-						ast.SymNode("~"), ast.SymNode(","),
-						ast.QuotNode(append(elemVJP, ast.SymNode("_"))), ast.SymNode("'"), ast.SymNode("map"),
-						ast.SymNode("~"),
-					}), ast.SymNode(`\`),
-				)
-				bwd = append(bwd, zeroFromTemplateNodes(ctx.Shape)...)
-				t.addBwd(bwd...)
-				return nil
-			}
-			zCtx, err := ZeroShapeNodes(ctx.Shape)
-			if err != nil {
-				return err
-			}
-			// `[d_out, arr, (ctx, d_out)]` -> `[elemVJP drop] curry map swap <zCtx>` -> `[d_arr, d_init, zero_ctx]`!
-			bwd = append(bwd,
-				ast.QuotNode(append(elemVJP, ast.SymNode("_"))), ast.SymNode("'"), ast.SymNode("map"),
-				ast.SymNode("~"),
-			)
-			bwd = append(bwd, zCtx...)
-			t.addBwd(bwd...)
-			return nil
-		}
-		unzipPairs := cat(sym("^"), quot(sym(".", "_")), sym("map", "~"), quot(sym(".", "~", "_")), sym("map"))
-		if shapeHasArray(ctx.Shape) {
-			// A zero of an array shape cannot be written as a literal, so keep a spare `ctx` as the template:
-			// `[d_out, (arr, ctx)] -> [d_out, d_out, arr, ctx, ctx] -> [d_out, d_arr, d_ctx_arr, ctx] -> [d_arr, d_init, d_ctx]`.
-			bwd = cat(popTapeBwd(len(t.stack), tc),
-				dip(sym("^")), sym(".", "^"),
-				dip(dip(sym("~")), sym("~", ","), quot(elemVJP, sym(",")), sym("'", "map"), unzipPairs),
-				zeroFromTemplateNodes(ctx.Shape),
-				quot(AddShapeNodes(ctx.Shape)), sym("reduce"),
-				dip(sym("~")))
-			t.addBwd(bwd...)
-			return nil
-		}
-		zCtx, err := ZeroShapeNodes(ctx.Shape)
-		if err != nil {
-			return err
-		}
-		// `ctx` is active: `arr (ctx, d_out) [elemVJP pair] curry map` -> `[d_out, [(d_elem, d_ctx)]]`
-		bwd = append(bwd,
-			ast.QuotNode(append(elemVJP, ast.SymNode(","))), ast.SymNode("'"), ast.SymNode("map"),
-			ast.SymNode("^"),
-			ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("_")}), ast.SymNode("map"),
-			ast.SymNode("~"),
-			ast.QuotNode([]ast.Node{ast.SymNode("."), ast.SymNode("~"), ast.SymNode("_")}), ast.SymNode("map"),
-		)
-		bwd = append(bwd, zCtx...)
-		bwd = append(bwd,
-			ast.QuotNode(AddShapeNodes(ctx.Shape)), ast.SymNode("reduce"),
-			// Stack is `[d_out, d_arr, d_ctx]` -> `[swap] dip` -> `[d_arr, d_out, d_ctx]` = `[d_arr, d_init, d_ctx]`!
-			ast.QuotNode([]ast.Node{ast.SymNode("~")}), ast.SymNode(`\`),
-		)
-		t.addBwd(bwd...)
-		return nil
-	}
-
-	if handled, err := t.traceSelectionReduce(body, arr, initV, ctx, hasCtx); handled || err != nil {
-		return err
-	}
-
-	// Any other fold: its result is the last element of the corresponding scan.
-	t.push(arr)
-	t.push(initV)
-	if hasCtx {
-		t.push(ctx)
-	}
-	if err := t.traceScan(body, hasCtx); err != nil {
-		return err
-	}
-	return t.evalSeq([]ast.Node{ast.IntNode(int64(arr.Shape.ArrayLen - 1)), ast.SymNode("at")})
-}
-
-// =============================================================================
-// 3. Public API: DifferentiateWord -> Pure `.lam` VJP / Split Fwd+Bwd Words
-// =============================================================================
-
-type GradOptions struct {
-	InShapes   []Shape
-	ActiveMask []bool // nil defaults to all inputs with float leaves
-	KeepPrimal bool   // if true, VJP leaves `out` below active gradients: `in... dout -- out din_act...`
-}
-
-type GradOutput struct {
-	VJPBody   []ast.Node // `in_0 ... in_{k-1} d_out -- (out) d_in_act...`
-	FwdBody   []ast.Node // `in_0 ... in_{k-1} -- (tape) out`
-	BwdBody   []ast.Node // `(tape) d_out -- d_in_act...`
-	HasTape   bool
-	TapeShape Shape
-	OutShape  Shape
-}
-
-// DifferentiateSeq differentiates any Laminate AST sequence (using dictionary `corpus`) into pure `.lam` AST nodes.
-func DifferentiateSeq(corpus *ast.Corpus, seq []ast.Node, opts GradOptions) (*GradOutput, error) {
-	InitLamPrimitives()
-	dict := make(map[string][]ast.Node)
-	if corpus != nil {
-		for _, w := range corpus.Dict {
-			dict[w.Name] = w.Body
-		}
-	}
-	foSeq, outShapes, err := DefunctionalizeSeq(dict, seq, opts.InShapes)
-	if err != nil {
-		return nil, err
-	}
-	if len(outShapes) != 1 {
-		return nil, fmt.Errorf("grad: target sequence must produce 1 output value, produced %d", len(outShapes))
-	}
-
-	activeMask := opts.ActiveMask
-	if len(activeMask) == 0 {
-		activeMask = make([]bool, len(opts.InShapes))
-		for i, sh := range opts.InShapes {
-			activeMask[i] = makeADVal(sh, true).AnyActive()
-		}
-	}
-	if len(activeMask) != len(opts.InShapes) {
-		return nil, fmt.Errorf("grad: ActiveMask length %d != InShapes length %d", len(activeMask), len(opts.InShapes))
-	}
-
-	initStack := make([]adVal, len(opts.InShapes))
-	for i, sh := range opts.InShapes {
-		initStack[i] = makeADVal(sh, activeMask[i])
-	}
-
-	tr, err := traceFirstOrderAD(foSeq, initStack)
-	if err != nil {
-		return nil, err
-	}
-	tapeSh, hasTape := tr.currentTapeShape()
-	rawBwd := tr.buildBwdSeq()
-
-	// Filter rawBwd output `[din_0, ..., din_{k-1}]` down to only active inputs where `activeMask[i] == true`!
-	var filterDrops []ast.Node
-	activeRemaining := 0
-	for _, act := range activeMask {
-		if act {
-			activeRemaining++
-		}
-	}
-	// Walk from top (`k-1`) down to `0`, dropping inactive cotangents via `dipN`.
-	keptAbove := 0
-	for i := len(activeMask) - 1; i >= 0; i-- {
-		if activeMask[i] {
-			keptAbove++
-		} else {
-			filterDrops = append(filterDrops, dipN(keptAbove, []ast.Node{ast.SymNode("_")})...)
-		}
-	}
-	bwdFiltered := append(rawBwd, filterDrops...)
-
-	// Assemble standalone VJP: `in_0 ... in_{k-1} d_out -- (out) d_in_act...`
-	var vjp []ast.Node
-	// `[ fwd ] dip` runs `fwd` on `in_0 ... in_{k-1}` below `d_out`, leaving `[(tape,) out, d_out]`.
-	vjp = append(vjp, ast.QuotNode(ast.CloneNodes(tr.fwd)), ast.SymNode(`\`))
-	if !opts.KeepPrimal {
-		// Drop `out`: `[..., out, d_out] -> swap drop -> [..., d_out]`, then `bwdFiltered`!
-		vjp = append(vjp, ast.SymNode("~"), ast.SymNode("_"))
-		vjp = append(vjp, bwdFiltered...)
+		perElemGrads = g.bind("mg", g.prim(ast.OpMap, dv,
+			astBlock([]string{pd}, sg.finish(packTapeTupleExpr(dIns))),
+		))
 	} else {
-		// Move `out` below `(tape,) d_out` so `bwdFiltered` runs on the top `(tape,) d_out` items, leaving `[out, d_in_act...]`.
-		if hasTape {
-			// `[tape, out, d_out] -> [swap] dip -> [out, tape, d_out]`, then `bwdFiltered` consumes `(tape, d_out)` above `out`.
-			vjp = append(vjp, ast.QuotNode([]ast.Node{ast.SymNode("~")}), ast.SymNode(`\`))
-			vjp = append(vjp, bwdFiltered...)
+		tapesArr := tapeExprs[tapeStart]
+		pt, pd := g.freshParam("tp"), g.freshParam("dy")
+		sg := g.subGen()
+		unpackedTapes := unpackTapeTupleExpr(sg, astIdent(pt), subAD.TapeShapes)
+		dIns, err := subAD.emitBwd(sg, unpackedTapes, astIdent(pd), dimWitness)
+		if err != nil {
+			return err
+		}
+		perElemGrads = g.bind("mg", g.zipMap(tapesArr, dv, pt, pd, sg.finish(packTapeTupleExpr(dIns))))
+	}
+
+	extractCol := func(colIdx int) ast.Expr {
+		if len(subResultShapes) == 1 {
+			return perElemGrads
+		}
+		pr := g.freshParam("r")
+		eg := g.subGen()
+		cols := unpackTapeTupleExpr(eg, astIdent(pr), subResultShapes)
+		return g.bind("mc", g.prim(ast.OpMap, perElemGrads,
+			astBlock([]string{pr}, eg.finish(cols[colIdx])),
+		))
+	}
+
+	if act[st.Args[0]] && subResultShapes[0].Kind != KindZeroCot {
+		addCot(st.Args[0], extractCol(0))
+	}
+	if isZip && act[st.Args[1]] && subResultShapes[1].Kind != KindZeroCot {
+		addCot(st.Args[1], extractCol(1))
+	}
+	for ci, cVar := range st.Captures {
+		colIdx := nElemArgs + ci
+		cCotSh := subResultShapes[colIdx]
+		if !act[cVar] || cCotSh.Kind == KindZeroCot {
+			continue
+		}
+		colArr := extractCol(colIdx)
+		zCap, err := buildZeroExpr(g, cCotSh, dimWitness)
+		if err != nil {
+			return err
+		}
+		pa, pb := g.freshParam("sa"), g.freshParam("sb")
+		rg := g.subGen()
+		sumExpr := buildAddCotExpr(rg, cCotSh, astIdent(pa), astIdent(pb))
+		summed := g.prim(ast.OpFoldLeft, colArr,
+			zCap,
+			astBlock([]string{pa, pb}, rg.finish(sumExpr)),
+		)
+		addCot(cVar, summed)
+	}
+	return nil
+}
+
+func (ad *compiledAD) subParamCotShapes(st anfStmt, fn *anfFunc, actMap map[string]bool, isZip bool) []Shape {
+	var out []Shape
+	arr0Sh := fn.VarShapes[st.Args[0]]
+	if actMap[st.Args[0]] {
+		out = append(out, CotShape(*arr0Sh.Elem))
+	} else {
+		out = append(out, ScalarShape(KindZeroCot))
+	}
+	if isZip {
+		arr1Sh := fn.VarShapes[st.Args[1]]
+		if actMap[st.Args[1]] {
+			out = append(out, CotShape(*arr1Sh.Elem))
 		} else {
-			// `[out, d_out]` -> `out` is already below `d_out`, and `bwdFiltered` consumes only `d_out`.
-			vjp = append(vjp, bwdFiltered...)
+			out = append(out, ScalarShape(KindZeroCot))
+		}
+	}
+	for _, c := range st.Captures {
+		if actMap[c] {
+			out = append(out, CotShape(fn.VarShapes[c]))
+		} else {
+			out = append(out, ScalarShape(KindZeroCot))
+		}
+	}
+	return out
+}
+
+func emitScanOrGeneralReduceBwd(
+	g *astGen,
+	fn *anfFunc,
+	st anfStmt,
+	stepAD *compiledAD,
+	tapeExprs []ast.Expr,
+	tapeStart int,
+	dv ast.Expr,
+	dimWitness map[string]ast.Expr,
+	actMap map[string]bool,
+	addCot func(string, ast.Expr),
+	isReduce bool,
+) error {
+	arrVar, initVar := st.Args[0], st.Args[1]
+	arrSh := fn.VarShapes[arrVar]
+	accSh := fn.VarShapes[initVar]
+	elemSh := *arrSh.Elem
+
+	arrExpr := tapeExprs[tapeStart]
+	initExpr := tapeExprs[tapeStart+1]
+	statesExpr := tapeExprs[tapeStart+2]
+	capExprs := make([]ast.Expr, len(st.Captures))
+	for j := range st.Captures {
+		capExprs[j] = tapeExprs[tapeStart+3+j]
+	}
+
+	accCotSh := CotShape(accSh)
+	elemCotSh := CotShape(elemSh)
+	capCotShapes := make([]Shape, len(st.Captures))
+	for j, c := range st.Captures {
+		capCotShapes[j] = CotShape(fn.VarShapes[c])
+	}
+
+	indices, err := buildIndicesExpr(g, arrSh, dimWitness)
+	if err != nil {
+		return err
+	}
+	var nExpr ast.Expr
+	if arrSh.ArrayLen > 0 {
+		nExpr = astInt(arrSh.ArrayLen)
+	} else {
+		nExpr = g.bind("n", g.prim(ast.OpSize, arrExpr))
+	}
+
+	// Reverse-scan accumulator shape: `{ dAcc. dElem. dCaps... }`
+	revSlotShapes := append([]Shape{accCotSh, elemCotSh}, capCotShapes...)
+	initRevExprs := make([]ast.Expr, len(revSlotShapes))
+	if isReduce {
+		// Seed `dAcc` directly with `dv` at reverse step 0 (`i = N - 1`)!
+		initRevExprs[0] = dv
+	} else {
+		zAcc, err := buildZeroExpr(g, accCotSh, dimWitness)
+		if err != nil {
+			return err
+		}
+		initRevExprs[0] = zAcc
+	}
+	zElem, err := buildZeroExpr(g, elemCotSh, dimWitness)
+	if err != nil {
+		return err
+	}
+	initRevExprs[1] = zElem
+	for j, csh := range capCotShapes {
+		zc, err := buildZeroExpr(g, csh, dimWitness)
+		if err != nil {
+			return err
+		}
+		initRevExprs[2+j] = zc
+	}
+
+	pst, pj := g.freshParam("rst"), g.freshParam("rj")
+	sg := g.subGen()
+	prevSlots := unpackTapeTupleExpr(sg, astIdent(pst), revSlotShapes)
+	dAccRun := prevSlots[0]
+	origIdx := sg.bind("oi", sg.prim(ast.OpSub, sg.prim(ast.OpSub, nExpr, astInt(1)), astIdent(pj)))
+
+	var dAccTotal ast.Expr
+	if isReduce {
+		dAccTotal = dAccRun
+	} else {
+		dvAtI := sg.bind("dvi", sg.prim(ast.OpAt, dv, origIdx))
+		dAccTotal = sg.bind("dat", buildAddCotExpr(sg, accCotSh, dAccRun, dvAtI))
+	}
+
+	beforeI := sg.bind("bf", sg.prim(ast.OpIf, sg.prim(ast.OpEq, origIdx, astInt(0)),
+		astBlock(nil, ast.Body{Result: initExpr}),
+		astBlock(nil, ast.Body{Result: sg.prim(ast.OpAt, statesExpr, sg.prim(ast.OpSub, origIdx, astInt(1)))}),
+	))
+	elemI := sg.bind("eli", sg.prim(ast.OpAt, arrExpr, origIdx))
+
+	stepIns := append([]ast.Expr{beforeI, elemI}, capExprs...)
+	_, stepTapes, err := stepAD.emitFwd(sg, stepIns)
+	if err != nil {
+		return err
+	}
+	stepGrads, err := stepAD.emitBwd(sg, stepTapes, dAccTotal, dimWitness)
+	if err != nil {
+		return err
+	}
+	nextSlots := make([]ast.Expr, len(revSlotShapes))
+	nextSlots[0] = stepGrads[0] // dAccPrev
+	nextSlots[1] = stepGrads[1] // dElem_i
+	for j, csh := range capCotShapes {
+		nextSlots[2+j] = sg.bind("dc", buildAddCotExpr(sg, csh, prevSlots[2+j], stepGrads[2+j]))
+	}
+
+	revStates := g.bind("rvs", g.prim(ast.OpScan, indices,
+		packTapeTupleExpr(initRevExprs),
+		astBlock([]string{pst, pj}, sg.finish(packTapeTupleExpr(nextSlots))),
+	))
+
+	if actMap[arrVar] && elemCotSh.Kind != KindZeroCot {
+		pi := g.freshParam("i")
+		eg := g.subGen()
+		revAt := eg.prim(ast.OpAt, revStates, eg.prim(ast.OpSub, eg.prim(ast.OpSub, nExpr, astInt(1)), astIdent(pi)))
+		slots := unpackTapeTupleExpr(eg, revAt, revSlotShapes)
+		dArr := g.prim(ast.OpMap, indices,
+			astBlock([]string{pi}, eg.finish(slots[1])),
+		)
+		addCot(arrVar, dArr)
+	}
+
+	lastState := g.bind("rvl", g.prim(ast.OpAt, revStates, g.prim(ast.OpSub, nExpr, astInt(1))))
+	finalSlots := unpackTapeTupleExpr(g, lastState, revSlotShapes)
+	if actMap[initVar] && accCotSh.Kind != KindZeroCot {
+		addCot(initVar, finalSlots[0])
+	}
+	for j, cVar := range st.Captures {
+		if actMap[cVar] && capCotShapes[j].Kind != KindZeroCot {
+			addCot(cVar, finalSlots[2+j])
+		}
+	}
+	return nil
+}
+
+// tryExtractAdditiveDelta checks whether `StepFn(acc, elem, caps...) -> nextAcc` is an identity-additive fold:
+// every float leaf `k` of `Result` is `acc_k`, `acc_k + delta_k(elem, caps)`, or `cond(elem, caps) select: (acc_k + delta_k) else: acc_k`,
+// with zero dependence of `delta_k` or `cond` on `acc` (and `AccShape` has no non-float mutable state affecting float leaves).
+func tryExtractAdditiveDelta(stepFn *anfFunc, elemAndCaps []string, parentAct map[string]bool) (*anfFunc, bool) {
+	accParam := stepFn.Params[0]
+	if shapeHasArray(accParam.Shape) || !shapeHasFloat(accParam.Shape) {
+		return nil, false
+	}
+	// Reject mixed float+int accumulators (like PegasusBracket where int `steps` changes per iteration)
+	// unless all leaves are pure float:
+	if !isPureFloatTree(accParam.Shape) {
+		return nil, false
+	}
+
+	// Track which variables depend on `accParam.Name`!
+	depAcc := map[string]bool{accParam.Name: true}
+	stmtByDst := map[string]anfStmt{}
+	for _, st := range stepFn.Stmts {
+		stmtByDst[st.Dst] = st
+		for _, a := range st.Args {
+			if depAcc[a] {
+				depAcc[st.Dst] = true
+			}
+		}
+		for _, c := range st.Captures {
+			if depAcc[c] {
+				depAcc[st.Dst] = true
+			}
 		}
 	}
 
-	return &GradOutput{
-		VJPBody:   vjp,
-		FwdBody:   tr.fwd,
-		BwdBody:   bwdFiltered,
-		HasTape:   hasTape,
-		TapeShape: tapeSh,
-		OutShape:  outShapes[0],
+	// Verify that along every path from `Result` to `accParam`, `accParam` only appears linearly through `+` or `select:else:` / tuple/shape pack-unpack!
+	var checkAdditive func(v string, accExprMatch func(string) bool) bool
+	checkAdditive = func(v string, isExpectedAccLeaf func(string) bool) bool {
+		if isExpectedAccLeaf(v) {
+			return true
+		}
+		st, ok := stmtByDst[v]
+		if !ok {
+			return false
+		}
+		switch st.Op {
+		case opBinary:
+			if st.Prim == ast.OpAdd && IsFloatKind(st.DstShape.Kind) {
+				a, b := st.Args[0], st.Args[1]
+				if !depAcc[b] && checkAdditive(a, isExpectedAccLeaf) {
+					return true
+				}
+				if !depAcc[a] && checkAdditive(b, isExpectedAccLeaf) {
+					return true
+				}
+			}
+		case opSelect:
+			if !depAcc[st.Args[0]] && checkAdditive(st.Args[1], isExpectedAccLeaf) && checkAdditive(st.Args[2], isExpectedAccLeaf) {
+				return true
+			}
+		case opPairMake:
+			lMatch := func(x string) bool {
+				s, ok := stmtByDst[x]
+				return ok && s.Op == opPairLeft && isExpectedAccLeaf(s.Args[0])
+			}
+			rMatch := func(x string) bool {
+				s, ok := stmtByDst[x]
+				return ok && s.Op == opPairRight && isExpectedAccLeaf(s.Args[0])
+			}
+			return checkAdditive(st.Args[0], lMatch) && checkAdditive(st.Args[1], rMatch)
+		case opShapeMake:
+			for idx, fVar := range st.Args {
+				slotIdx := idx
+				fMatch := func(x string) bool {
+					s, ok := stmtByDst[x]
+					return ok && s.Op == opShapeGet && s.SlotIdx == slotIdx && isExpectedAccLeaf(s.Args[0])
+				}
+				if !checkAdditive(fVar, fMatch) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+
+	if !checkAdditive(stepFn.Result, func(x string) bool { return x == accParam.Name }) {
+		return nil, false
+	}
+
+	// Build `deltaFn(elem, caps...) -> deltaAcc` by substituting `accParam = zero(accShape)`!
+	deltaFn := &anfFunc{
+		VarShapes: map[string]Shape{},
+		ConstInts: map[string]int{},
+		OutShape:  stepFn.OutShape,
+		Result:    stepFn.Result,
+	}
+	for k, v := range stepFn.VarShapes {
+		deltaFn.VarShapes[k] = v
+	}
+	for k, v := range stepFn.ConstInts {
+		deltaFn.ConstInts[k] = v
+	}
+	for i := 1; i < len(stepFn.Params); i++ {
+		p := stepFn.Params[i]
+		p.Active = parentAct[elemAndCaps[i-1]] && shapeHasFloat(p.Shape)
+		deltaFn.Params = append(deltaFn.Params, p)
+	}
+	var zeroCounter int
+	var emitZeroANF func(dst string, sh Shape)
+	emitZeroANF = func(dst string, sh Shape) {
+		deltaFn.VarShapes[dst] = sh
+		switch sh.Kind {
+		case KindFloat, KindFloat64, KindFloatLit:
+			deltaFn.Stmts = append(deltaFn.Stmts, anfStmt{Dst: dst, DstShape: DefaultConcreteShape(sh), Op: opLitFloat, FloatVal: 0.0})
+		case KindPair:
+			zeroCounter++
+			lName := fmt.Sprintf("zl_%d", zeroCounter)
+			rName := fmt.Sprintf("zr_%d", zeroCounter)
+			emitZeroANF(lName, *sh.Left)
+			emitZeroANF(rName, *sh.Right)
+			deltaFn.Stmts = append(deltaFn.Stmts, anfStmt{Dst: dst, DstShape: sh, Op: opPairMake, Args: []string{lName, rName}})
+		case KindShape:
+			fNames := make([]string, len(sh.SlotShapes))
+			for i, sl := range sh.SlotShapes {
+				zeroCounter++
+				fnm := fmt.Sprintf("zs_%d", zeroCounter)
+				emitZeroANF(fnm, sl)
+				fNames[i] = fnm
+			}
+			deltaFn.Stmts = append(deltaFn.Stmts, anfStmt{Dst: dst, DstShape: sh, Op: opShapeMake, Args: fNames})
+		}
+	}
+	emitZeroANF(accParam.Name, accParam.Shape)
+	deltaFn.Stmts = append(deltaFn.Stmts, stepFn.Stmts...)
+	return deltaFn, true
+}
+
+func isPureFloatTree(s Shape) bool {
+	switch s.Kind {
+	case KindFloat, KindFloat64, KindFloatLit:
+		return true
+	case KindPair:
+		return isPureFloatTree(*s.Left) && isPureFloatTree(*s.Right)
+	case KindShape:
+		for _, sl := range s.SlotShapes {
+			if !isPureFloatTree(sl) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func cloneANFFuncWithActivity(fn *anfFunc, parentVars []string, parentAct map[string]bool) *anfFunc {
+	cp := *fn
+	cp.Params = make([]anfParam, len(fn.Params))
+	for i, p := range fn.Params {
+		p.Active = parentAct[parentVars[i]] && shapeHasFloat(p.Shape)
+		cp.Params[i] = p
+	}
+	return &cp
+}
+
+func cloneANFFuncWithCapActivity(fn *anfFunc, capVars []string, parentAct map[string]bool) *anfFunc {
+	return cloneANFFuncWithActivity(fn, capVars, parentAct)
+}
+
+func cloneANFFuncAllFloatActive(fn *anfFunc) *anfFunc {
+	cp := *fn
+	cp.Params = make([]anfParam, len(fn.Params))
+	for i, p := range fn.Params {
+		p.Active = shapeHasFloat(p.Shape)
+		cp.Params[i] = p
+	}
+	return &cp
+}
+
+func collectExprDimWitnesses(dialect ast.SyntaxDialect, varShapes map[string]Shape, env map[string]ast.Expr) map[string]ast.Expr {
+	w := map[string]ast.Expr{}
+	var walk func(sh Shape, e ast.Expr)
+	walk = func(sh Shape, e ast.Expr) {
+		switch sh.Kind {
+		case KindArray:
+			if sh.ArrayLen == 0 && sh.DimSym != "" {
+				if _, exists := w[sh.DimSym]; !exists {
+					w[sh.DimSym] = e
+				}
+			}
+			walk(*sh.Elem, astPrimD(dialect, ast.OpAt, e, astInt(0)))
+		case KindShape:
+			for i, sl := range sh.SlotShapes {
+				walk(sl, astSlotRead(e, sh.SlotNames[i]))
+			}
+		}
+	}
+	for vn, e := range env {
+		if sh, ok := varShapes[vn]; ok {
+			walk(sh, e)
+		}
+	}
+	return w
+}
+
+func registerShapeWitness(g *astGen, s Shape, expr ast.Expr, out map[string]ast.Expr) {
+	switch s.Kind {
+	case KindArray:
+		wExpr := expr
+		if s.ArrayLen == 0 && s.DimSym != "" {
+			if _, exists := out[s.DimSym]; !exists {
+				wExpr = g.bind("w", expr)
+				out[s.DimSym] = wExpr
+			}
+		}
+		if hasUnwitnessedSymDim(*s.Elem, out) {
+			wArr := g.bind("wa", wExpr)
+			registerShapeWitness(g, *s.Elem, g.prim(ast.OpAt, wArr, astInt(0)), out)
+		}
+	case KindPair:
+		if hasUnwitnessedSymDim(*s.Left, out) || hasUnwitnessedSymDim(*s.Right, out) {
+			children := TupleChildShapes(s)
+			parts := g.unpackTuple(g.bind("wp", expr), len(children))
+			for i, ch := range children {
+				if hasUnwitnessedSymDim(ch, out) {
+					registerShapeWitness(g, ch, parts[i], out)
+				}
+			}
+		}
+	case KindShape:
+		for i, sl := range s.SlotShapes {
+			if hasUnwitnessedSymDim(sl, out) {
+				registerShapeWitness(g, sl, astSlotRead(g.bind("ws", expr), s.SlotNames[i]), out)
+			}
+		}
+	}
+}
+
+func hasUnwitnessedSymDim(s Shape, out map[string]ast.Expr) bool {
+	switch s.Kind {
+	case KindArray:
+		if _, exists := out[s.DimSym]; s.ArrayLen == 0 && s.DimSym != "" && !exists {
+			return true
+		}
+		return hasUnwitnessedSymDim(*s.Elem, out)
+	case KindPair:
+		return hasUnwitnessedSymDim(*s.Left, out) || hasUnwitnessedSymDim(*s.Right, out)
+	case KindShape:
+		for _, sl := range s.SlotShapes {
+			if hasUnwitnessedSymDim(sl, out) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// Public AD Entrypoints (§5 Declaration Synthesis & Idempotent `-write`)
+// =============================================================================
+
+// DifferentiateBody differentiates a standalone `ast.Body` for unit-test expression probes.
+func DifferentiateBody(c *ast.Corpus, body ast.Body, paramNames []string, opts GradOptions) (*GradBodyResult, error) {
+	InitLamPrimitives()
+	if len(paramNames) != len(opts.InShapes) {
+		return nil, fmt.Errorf("DifferentiateBody: %d param names vs %d input shapes", len(paramNames), len(opts.InShapes))
+	}
+	actMask := make([]bool, len(opts.InShapes))
+	for i := range opts.InShapes {
+		if len(opts.ActiveMask) > 0 {
+			actMask[i] = opts.ActiveMask[i]
+		} else {
+			actMask[i] = shapeHasFloat(opts.InShapes[i])
+		}
+	}
+	lowerer := newANFLowerer(c)
+	fn, err := lowerer.lowerEntry(body, false, Shape{}, false, paramNames, opts.InShapes, actMask, nil)
+	if err != nil {
+		return nil, err
+	}
+	ad, err := diffANFFunc(fn)
+	if err != nil {
+		return nil, err
+	}
+
+	dOutName := uniqueParamName("dOut", paramNames)
+	g := newASTGenForCorpus(c, collectGradReservedIdents(c, append(append([]string(nil), paramNames...), dOutName)...))
+	inExprs := make([]ast.Expr, len(paramNames))
+	witness := map[string]ast.Expr{}
+	for i, p := range paramNames {
+		inExprs[i] = astIdent(p)
+		registerShapeWitness(g, opts.InShapes[i], astIdent(p), witness)
+	}
+	primalOut, tapes, err := ad.emitFwd(g, inExprs)
+	if err != nil {
+		return nil, err
+	}
+	grads, err := ad.emitBwd(g, tapes, astIdent(dOutName), witness)
+	if err != nil {
+		return nil, err
+	}
+
+	var activeGrads []ast.Expr
+	var activeShapes []Shape
+	for i, a := range actMask {
+		if a && CotShape(opts.InShapes[i]).Kind != KindZeroCot {
+			activeGrads = append(activeGrads, grads[i])
+			activeShapes = append(activeShapes, CotShape(opts.InShapes[i]))
+		}
+	}
+	resExpr := packTapeTupleExpr(activeGrads)
+	if opts.KeepPrimal {
+		resExpr = astTuple2(primalOut, resExpr)
+	}
+	return &GradBodyResult{
+		ParamNames: append(append([]string(nil), paramNames...), dOutName),
+		OutShape:   ad.OutShape,
+		GradShapes: activeShapes,
+		VJPBody:    g.finish(resExpr),
 	}, nil
 }
 
-// ParseShapeSpec parses compact CLI shape descriptors such as `f32`, `i32`, `bool`, `(f32,f32)`, `[9](f32,(f32,f32))`.
-func ParseShapeSpec(spec string) (Shape, error) {
-	s := strings.TrimSpace(spec)
-	switch s {
-	case "f32", "float":
-		return ScalarShape(KindFloat), nil
-	case "i32", "int":
-		return ScalarShape(KindInt), nil
-	case "bool":
-		return ScalarShape(KindBool), nil
+// DifferentiateTarget differentiates a `kernel`, `Type >>` instance ply, or module ply per `docs/value-smalltalk.md` §5.
+func DifferentiateTarget(c *ast.Corpus, target string, opts GradOptions) (*GradDeclResult, error) {
+	InitLamPrimitives()
+	if c == nil {
+		return nil, fmt.Errorf("nil corpus")
 	}
-	if strings.HasPrefix(s, "[") {
-		closeIdx := strings.IndexByte(s, ']')
-		if closeIdx <= 1 {
-			return Shape{}, fmt.Errorf("invalid array shape %q", s)
+
+	// Resolve `target` (`kernel.<sel>` / bare `<sel>` / `<Receiver>.<sel>` / `<ModuleOrAlias>.<sel>`):
+	isKernel, key := c.ResolveMethodTargetKey(target)
+	km := c.KernelMap()
+	im := c.InstanceMethodMap()
+	mm := c.ModuleMethodMap()
+
+	if isKernel {
+		if _, exists := km[key]; !exists {
+			// Check if bare selector matches a root module method when `-in` was supplied!
+			if _, isMod := mm[c.Module+"."+key]; isMod {
+				isKernel = false
+				key = c.Module + "." + key
+			} else {
+				return nil, fmt.Errorf("kernel %q not found in corpus", key)
+			}
 		}
-		var n int
-		if _, err := fmt.Sscanf(s[1:closeIdx], "%d", &n); err != nil || n <= 0 {
-			return Shape{}, fmt.Errorf("invalid array length in %q", s)
-		}
-		el, err := ParseShapeSpec(s[closeIdx+1:])
-		if err != nil {
-			return Shape{}, err
-		}
-		return ArrayShape(n, el), nil
 	}
-	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-		inner := s[1 : len(s)-1]
-		// Split on commas at depth 0; right-associate `(a, b, c)` into `(a, (b, c))`!
-		var parts []string
-		depth := 0
-		start := 0
-		for i := 0; i < len(inner); i++ {
-			switch inner[i] {
-			case '(', '[':
-				depth++
-			case ')', ']':
-				depth--
-			case ',':
-				if depth == 0 {
-					parts = append(parts, inner[start:i])
-					start = i + 1
+
+	if isKernel {
+		kd := km[key]
+		if c.IsLay || kd.IsLay {
+			return differentiateLayKernelDecl(c, kd, opts)
+		}
+		return differentiateKernelDecl(c, kd, opts)
+	}
+
+	var md ast.MethodDecl
+	var found bool
+	if strings.Contains(key, ">>") {
+		md, found = im[key]
+	} else {
+		md, found = mm[key]
+	}
+	if !found {
+		return nil, fmt.Errorf("method %q (resolved to %q) not found in corpus", target, key)
+	}
+	if methodTakesBlockParam(md) {
+		return nil, fmt.Errorf("higher-order combinator %q takes a block parameter and cannot be differentiated standalone (differentiate its first-order callers instead)", md.Key())
+	}
+	if md.IsLay {
+		return nil, fmt.Errorf(".lay function %q must use '@grad def' in Scala .lay rather than DifferentiateTarget", md.Key())
+	}
+	return differentiateMethodDecl(c, md, opts)
+}
+
+func methodTakesBlockParam(md ast.MethodDecl) bool {
+	paramSet := map[string]bool{}
+	for _, p := range md.Params {
+		paramSet[p] = true
+	}
+	if len(paramSet) == 0 {
+		return false
+	}
+	var walkExpr func(e ast.Expr) bool
+	var walkBody func(b ast.Body) bool
+	walkBody = func(b ast.Body) bool {
+		for _, a := range b.Assigns {
+			if walkExpr(a.Value) {
+				return true
+			}
+		}
+		return walkExpr(b.Result)
+	}
+	walkExpr = func(e ast.Expr) bool {
+		switch e.Kind {
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				if walkExpr(el) {
+					return true
+				}
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil && walkBody(*e.BlockBody) {
+				return true
+			}
+		case ast.ExprSend:
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				eOp := e.EffectiveOp()
+				if e.Receiver.Kind == ast.ExprIdent && paramSet[e.Receiver.Sym] {
+					if eOp == ast.OpApplyQuot {
+						return true
+					}
+				}
+				if walkExpr(*e.Receiver) {
+					return true
+				}
+				// Passing a param as block argument to a SOAC or conditional!
+				switch eOp {
+				case ast.OpMap:
+					if len(e.Args) >= 1 && e.Args[0].Kind == ast.ExprIdent && paramSet[e.Args[0].Sym] {
+						return true
+					}
+				case ast.OpWithMap, ast.OpFoldLeft, ast.OpFold, ast.OpScan:
+					if len(e.Args) >= 2 && e.Args[1].Kind == ast.ExprIdent && paramSet[e.Args[1].Sym] {
+						return true
+					}
+				case ast.OpIf:
+					if len(e.Args) >= 2 && ((e.Args[0].Kind == ast.ExprIdent && paramSet[e.Args[0].Sym]) ||
+						(e.Args[1].Kind == ast.ExprIdent && paramSet[e.Args[1].Sym])) {
+						return true
+					}
+				}
+			}
+			for _, a := range e.Args {
+				if walkExpr(a) {
+					return true
 				}
 			}
 		}
-		parts = append(parts, inner[start:])
-		if len(parts) < 2 {
-			return Shape{}, fmt.Errorf("tuple shape %q requires >= 2 fields", s)
-		}
-		cur, err := ParseShapeSpec(parts[len(parts)-1])
-		if err != nil {
-			return Shape{}, err
-		}
-		for i := len(parts) - 2; i >= 0; i-- {
-			lhs, err := ParseShapeSpec(parts[i])
-			if err != nil {
-				return Shape{}, err
+		return false
+	}
+	return walkBody(md.Body)
+}
+
+func differentiateKernelDecl(c *ast.Corpus, kd ast.KernelDecl, opts GradOptions) (*GradDeclResult, error) {
+	// Normalize unindexed `T[]` parameters to fresh symbolic dimensions `T[N_i]` per §5!
+	anonIdx := 0
+	normParams := make([]ast.KernelParam, len(kd.Params))
+	var bindAnon func(t ast.TypeExpr) ast.TypeExpr
+	bindAnon = func(t ast.TypeExpr) ast.TypeExpr {
+		switch t.Kind {
+		case ast.TypeArray:
+			dim := t.Dim.Clone()
+			if dim.IsEmpty {
+				dim = ast.DimSpec{Atoms: []string{fmt.Sprintf("N_%d", anonIdx)}}
+				anonIdx++
 			}
-			cur = PairShape(lhs, cur)
+			el := bindAnon(*t.Elem)
+			return ast.TypeExpr{Kind: ast.TypeArray, Elem: &el, Dim: dim}
+		case ast.TypeTuple:
+			elems := make([]ast.TypeExpr, len(t.Tuple))
+			for i := range t.Tuple {
+				elems[i] = bindAnon(t.Tuple[i])
+			}
+			return ast.TypeExpr{Kind: ast.TypeTuple, Tuple: elems}
+		}
+		return t.Clone()
+	}
+
+	inShapes := make([]Shape, len(kd.Params))
+	paramNames := make([]string, len(kd.Params))
+	for i, p := range kd.Params {
+		normParams[i] = ast.KernelParam{Name: p.Name, Type: bindAnon(p.Type)}
+		paramNames[i] = p.Name
+		var err error
+		if len(opts.InShapes) > 0 {
+			if len(opts.InShapes) != len(kd.Params) {
+				return nil, fmt.Errorf("kernel %s has %d parameters, -in provided %d", kd.Selector, len(kd.Params), len(opts.InShapes))
+			}
+			inShapes[i] = opts.InShapes[i]
+		} else {
+			ac := 0
+			inShapes[i], err = ResolveTypeExpr(c, normParams[i].Type, nil, &ac, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if len(opts.ActiveMask) > 0 && len(opts.ActiveMask) != len(inShapes) {
+		return nil, fmt.Errorf("-active count %d != kernel parameter count %d", len(opts.ActiveMask), len(inShapes))
+	}
+	actMask := make([]bool, len(inShapes))
+	for i := range inShapes {
+		if len(opts.ActiveMask) > 0 {
+			actMask[i] = opts.ActiveMask[i]
+		} else {
+			actMask[i] = shapeHasFloat(inShapes[i])
+		}
+	}
+
+	var expectedRetPtr *Shape
+	retAnon := 0
+	if retSym, rErr := ResolveTypeExpr(c, kd.ReturnType, nil, &retAnon, true); rErr == nil {
+		expectedRetPtr = &retSym
+	}
+
+	lowerer := newANFLowerer(c)
+	fn, err := lowerer.lowerEntry(kd.Body, false, Shape{}, false, paramNames, inShapes, actMask, expectedRetPtr)
+	if err != nil {
+		return nil, err
+	}
+	ad, err := diffANFFunc(fn)
+	if err != nil {
+		return nil, err
+	}
+
+	names, err := ast.GradNamesForKernel(kd.Module, kd.Selector, kd.Keywords, opts.CustomName)
+	if err != nil {
+		return nil, err
+	}
+	stem := names.Stem
+	if err := checkGradStemCollision(c, stem, kd.Selector, true); err != nil {
+		return nil, err
+	}
+	if err := checkGradSelectorCollision(c, kd.Module, "", names, opts.Split); err != nil {
+		return nil, err
+	}
+
+	inputDimSet := map[string]bool{}
+	for _, ds := range collectShapeSymbolicDims(inShapes) {
+		inputDimSet[ds] = true
+	}
+	normTapeShapes := make([]Shape, len(ad.TapeShapes))
+	for i, ts := range ad.TapeShapes {
+		normTapeShapes[i] = normalizeTapeSlotShape(ts, inputDimSet)
+	}
+
+	gradShapeDecl, gradShape := buildGradShapeDecl(kd.Module, stem+"Grad", false, Shape{}, false, paramNames, inShapes, actMask)
+	tapeShapeDecl, tapeShape := buildTapeShapeDecl(kd.Module, stem+"Tape", normTapeShapes)
+
+	dOutName := uniqueParamName("dOut", paramNames)
+	dOutType := ShapeToTypeExpr(ad.OutShape)
+	vjpReserved := collectGradReservedIdents(c, append(append([]string(nil), paramNames...), dOutName)...)
+
+	// 1. Combined VJP `kernel`
+	gVJP := newASTGenForCorpus(c, vjpReserved)
+	inExprs := make([]ast.Expr, len(paramNames))
+	witness := map[string]ast.Expr{}
+	for i, pn := range paramNames {
+		inExprs[i] = astIdent(pn)
+		registerShapeWitness(gVJP, inShapes[i], astIdent(pn), witness)
+	}
+	primalOut, tapes, err := ad.emitFwd(gVJP, inExprs)
+	if err != nil {
+		return nil, err
+	}
+	grads, err := ad.emitBwd(gVJP, tapes, astIdent(dOutName), witness)
+	if err != nil {
+		return nil, err
+	}
+	gradVal := constructGradShapeExpr(gradShape, grads)
+	vjpResExpr := gradVal
+	vjpRetType := ShapeToTypeExpr(gradShape)
+	if opts.KeepPrimal {
+		vjpResExpr = astTuple2(primalOut, gradVal)
+		vjpRetType = ast.TypeExpr{Kind: ast.TypeTuple, Tuple: []ast.TypeExpr{dOutType, vjpRetType}}
+	}
+
+	vjpKws := names.VJPKws
+	var vjpParams []ast.KernelParam
+	if len(normParams) == 0 {
+		vjpParams = []ast.KernelParam{{Name: dOutName, Type: dOutType}}
+	} else {
+		vjpParams = append(append([]ast.KernelParam(nil), normParams...), ast.KernelParam{Name: dOutName, Type: dOutType})
+	}
+	vjpKernel := &ast.KernelDecl{
+		Module:     kd.Module,
+		Selector:   strings.Join(vjpKws, ""),
+		Keywords:   vjpKws,
+		Params:     vjpParams,
+		ReturnType: vjpRetType,
+		Body:       gVJP.finish(vjpResExpr),
+	}
+
+	// 2. Split Forward & Backward `kernel`s
+	gFwd := newASTGenForCorpus(c, vjpReserved)
+	fwdWitness := map[string]ast.Expr{}
+	for i, pn := range paramNames {
+		registerShapeWitness(gFwd, inShapes[i], astIdent(pn), fwdWitness)
+	}
+	fwdPrimal, fwdTapes, err := ad.emitFwd(gFwd, inExprs)
+	if err != nil {
+		return nil, err
+	}
+	paddedFwdTapes := make([]ast.Expr, len(fwdTapes))
+	for i, te := range fwdTapes {
+		pt, err := padTapeExprForSplit(gFwd, te, ad.TapeShapes[i], inputDimSet, fwdWitness)
+		if err != nil {
+			return nil, err
+		}
+		paddedFwdTapes[i] = pt
+	}
+	tapeVal := constructTapeShapeExpr(tapeShape, paddedFwdTapes)
+	fwdSel, fwdKws := names.FwdSel, names.FwdKws
+	fwdKernel := &ast.KernelDecl{
+		Module:     kd.Module,
+		Selector:   fwdSel,
+		Keywords:   fwdKws,
+		Params:     normParams,
+		ReturnType: ast.TypeExpr{Kind: ast.TypeTuple, Tuple: []ast.TypeExpr{dOutType, ShapeToTypeExpr(tapeShape)}},
+		Body:       gFwd.finish(astTuple2(fwdPrimal, tapeVal)),
+	}
+
+	tapeParamName := "tape"
+	bwdDOutName := "dOut"
+	gBwd := newASTGenForCorpus(c, collectGradReservedIdents(c, tapeParamName, bwdDOutName))
+	rawBwdTapeSlots := readTapeShapeSlots(astIdent(tapeParamName), tapeShape, len(ad.TapeShapes))
+	bwdOuterWitness := map[string]ast.Expr{}
+	for i, rts := range rawBwdTapeSlots {
+		registerShapeWitness(gBwd, normTapeShapes[i], rts, bwdOuterWitness)
+	}
+	bwdTapeSlots := make([]ast.Expr, len(rawBwdTapeSlots))
+	for i, rts := range rawBwdTapeSlots {
+		bwdTapeSlots[i] = unpadTapeExprForSplit(gBwd, rts, ad.TapeShapes[i], inputDimSet)
+	}
+	bwdGrads, err := ad.emitBwd(gBwd, bwdTapeSlots, astIdent(bwdDOutName), bwdOuterWitness)
+	if err != nil {
+		return nil, err
+	}
+	bwdKws := names.BwdKws
+	bwdKernel := &ast.KernelDecl{
+		Module:   kd.Module,
+		Selector: strings.Join(bwdKws, ""),
+		Keywords: bwdKws,
+		Params: []ast.KernelParam{
+			{Name: tapeParamName, Type: ShapeToTypeExpr(tapeShape)},
+			{Name: bwdDOutName, Type: dOutType},
+		},
+		ReturnType: ShapeToTypeExpr(gradShape),
+		Body:       gBwd.finish(constructGradShapeExpr(gradShape, bwdGrads)),
+	}
+
+	return &GradDeclResult{
+		Stem:          stem,
+		OutShape:      ad.OutShape,
+		GradShape:     gradShape,
+		TapeShape:     tapeShape,
+		HasTape:       len(ad.TapeShapes) > 0,
+		GradShapeDecl: gradShapeDecl,
+		TapeShapeDecl: &tapeShapeDecl,
+		VJPKernel:     vjpKernel,
+		FwdKernel:     fwdKernel,
+		BwdKernel:     bwdKernel,
+	}, nil
+}
+
+func differentiateMethodDecl(c *ast.Corpus, md ast.MethodDecl, opts GradOptions) (*GradDeclResult, error) {
+	wantIn := len(md.Params)
+	if md.IsInstance {
+		wantIn = 1 + len(md.Params)
+	}
+	if len(opts.InShapes) != wantIn {
+		if md.IsInstance {
+			return nil, fmt.Errorf("instance method '%s >> %s' requires -in with %d type(s) (self + %d param(s)), got %d",
+				md.Receiver, md.Selector, wantIn, len(md.Params), len(opts.InShapes))
+		}
+		return nil, fmt.Errorf("module method '%s.%s' requires -in with %d type(s), got %d",
+			md.Module, md.Selector, wantIn, len(opts.InShapes))
+	}
+	if len(opts.ActiveMask) > 0 && len(opts.ActiveMask) != wantIn {
+		return nil, fmt.Errorf("-active count %d != -in count %d", len(opts.ActiveMask), wantIn)
+	}
+
+	if md.IsInstance && !receiverMatchesShape(md.Receiver, opts.InShapes[0]) {
+		return nil, fmt.Errorf("-in self type %s is incompatible with receiver %q of '%s >> %s'",
+			opts.InShapes[0].String(), md.Receiver, md.Receiver, md.Selector)
+	}
+
+	actMask := make([]bool, wantIn)
+	for i := range opts.InShapes {
+		if len(opts.ActiveMask) > 0 {
+			actMask[i] = opts.ActiveMask[i]
+		} else {
+			actMask[i] = shapeHasFloat(opts.InShapes[i])
+		}
+	}
+
+	var selfShape Shape
+	var selfActive bool
+	var paramShapes []Shape
+	var paramAct []bool
+	if md.IsInstance {
+		selfShape = opts.InShapes[0]
+		selfActive = actMask[0]
+		paramShapes = opts.InShapes[1:]
+		paramAct = actMask[1:]
+	} else {
+		paramShapes = opts.InShapes
+		paramAct = actMask
+	}
+
+	lowerer := newANFLowerer(c)
+	fn, err := lowerer.lowerEntry(md.Body, md.IsInstance, selfShape, selfActive, md.Params, paramShapes, paramAct, nil)
+	if err != nil {
+		return nil, err
+	}
+	ad, err := diffANFFunc(fn)
+	if err != nil {
+		return nil, err
+	}
+
+	names, err := ast.GradNamesForMethod(md, opts.CustomName)
+	if err != nil {
+		return nil, err
+	}
+	stem := names.Stem
+	if err := checkGradStemCollision(c, stem, md.Key(), false); err != nil {
+		return nil, err
+	}
+	methodRecv := ""
+	if md.IsInstance {
+		methodRecv = md.Receiver
+	}
+	if err := checkGradSelectorCollision(c, md.Module, methodRecv, names, opts.Split); err != nil {
+		return nil, err
+	}
+
+	inputDimSet := map[string]bool{}
+	for _, ds := range collectShapeSymbolicDims(opts.InShapes) {
+		inputDimSet[ds] = true
+	}
+	normTapeShapes := make([]Shape, len(ad.TapeShapes))
+	for i, ts := range ad.TapeShapes {
+		normTapeShapes[i] = normalizeTapeSlotShape(ts, inputDimSet)
+	}
+
+	gradShapeDecl, gradShape := buildGradShapeDecl(md.Module, stem+"Grad", md.IsInstance, selfShape, selfActive, md.Params, paramShapes, paramAct)
+	tapeShapeDecl, tapeShape := buildTapeShapeDecl(md.Module, stem+"Tape", normTapeShapes)
+
+	dOutName := uniqueParamName("dOut", md.Params)
+	methodReserved := collectGradReservedIdents(c, append(append([]string{"self"}, md.Params...), dOutName)...)
+
+	// Build input expressions (`self` if instance, followed by `md.Params`):
+	buildMethodInExprs := func(g *astGen) ([]ast.Expr, map[string]ast.Expr) {
+		var ins []ast.Expr
+		w := map[string]ast.Expr{}
+		if md.IsInstance {
+			selfExpr := ast.Expr{Kind: ast.ExprSelf}
+			ins = append(ins, selfExpr)
+			registerShapeWitness(g, selfShape, selfExpr, w)
+		}
+		for i, pn := range md.Params {
+			ins = append(ins, astIdent(pn))
+			registerShapeWitness(g, paramShapes[i], astIdent(pn), w)
+		}
+		return ins, w
+	}
+
+	// 1. Combined VJP `MethodDecl`
+	gVJP := newASTGenForCorpus(c, methodReserved)
+	vjpIns, vjpW := buildMethodInExprs(gVJP)
+	primalOut, tapes, err := ad.emitFwd(gVJP, vjpIns)
+	if err != nil {
+		return nil, err
+	}
+	grads, err := ad.emitBwd(gVJP, tapes, astIdent(dOutName), vjpW)
+	if err != nil {
+		return nil, err
+	}
+	gradVal := constructGradShapeExpr(gradShape, grads)
+	vjpRes := gradVal
+	if opts.KeepPrimal {
+		vjpRes = astTuple2(primalOut, gradVal)
+	}
+
+	vjpKws := names.VJPKws
+	var vjpParams []string
+	if md.IsBinary {
+		vjpParams = []string{md.Params[0], dOutName}
+	} else if len(md.Params) == 0 {
+		vjpParams = []string{dOutName}
+	} else {
+		vjpParams = append(append([]string(nil), md.Params...), dOutName)
+	}
+
+	vjpMethod := &ast.MethodDecl{
+		IsInstance: md.IsInstance,
+		Module:     md.Module,
+		Receiver:   md.Receiver,
+		Selector:   strings.Join(vjpKws, ""),
+		Keywords:   vjpKws,
+		Params:     vjpParams,
+		Body:       gVJP.finish(vjpRes),
+	}
+
+	// 2. Split Forward (`...Fwd...`) & Backward (`<Stem>Tape >> bwd: dOut`)
+	gFwd := newASTGenForCorpus(c, methodReserved)
+	fwdIns, fwdW := buildMethodInExprs(gFwd)
+	fwdPrimal, fwdTapes, err := ad.emitFwd(gFwd, fwdIns)
+	if err != nil {
+		return nil, err
+	}
+	paddedFwdTapes := make([]ast.Expr, len(fwdTapes))
+	for i, te := range fwdTapes {
+		pt, err := padTapeExprForSplit(gFwd, te, ad.TapeShapes[i], inputDimSet, fwdW)
+		if err != nil {
+			return nil, err
+		}
+		paddedFwdTapes[i] = pt
+	}
+	tapeVal := constructTapeShapeExpr(tapeShape, paddedFwdTapes)
+	fwdSel, fwdKws := names.FwdSel, names.FwdKws
+	fwdMethod := &ast.MethodDecl{
+		IsInstance: md.IsInstance,
+		Module:     md.Module,
+		Receiver:   md.Receiver,
+		Selector:   fwdSel,
+		Keywords:   fwdKws,
+		Params:     append([]string(nil), md.Params...),
+		Body:       gFwd.finish(astTuple2(fwdPrimal, tapeVal)),
+	}
+
+	gBwd := newASTGenForCorpus(c, collectGradReservedIdents(c, "self", "dOut"))
+	rawBwdTapeSlots := readTapeShapeSlots(ast.Expr{Kind: ast.ExprSelf}, tapeShape, len(ad.TapeShapes))
+	bwdOuterWitness := map[string]ast.Expr{}
+	for i, rts := range rawBwdTapeSlots {
+		registerShapeWitness(gBwd, normTapeShapes[i], rts, bwdOuterWitness)
+	}
+	bwdTapeSlots := make([]ast.Expr, len(rawBwdTapeSlots))
+	for i, rts := range rawBwdTapeSlots {
+		bwdTapeSlots[i] = unpadTapeExprForSplit(gBwd, rts, ad.TapeShapes[i], inputDimSet)
+	}
+	bwdGrads, err := ad.emitBwd(gBwd, bwdTapeSlots, astIdent("dOut"), bwdOuterWitness)
+	if err != nil {
+		return nil, err
+	}
+	bwdMethod := &ast.MethodDecl{
+		IsInstance: true,
+		Module:     md.Module,
+		Receiver:   tapeShape.ShapeName,
+		Selector:   "bwd:",
+		Keywords:   []string{"bwd:"},
+		Params:     []string{"dOut"},
+		Body:       gBwd.finish(constructGradShapeExpr(gradShape, bwdGrads)),
+	}
+
+	return &GradDeclResult{
+		TargetFile:    md.ImportedFrom,
+		Stem:          stem,
+		OutShape:      ad.OutShape,
+		GradShape:     gradShape,
+		TapeShape:     tapeShape,
+		HasTape:       len(ad.TapeShapes) > 0,
+		GradShapeDecl: gradShapeDecl,
+		TapeShapeDecl: &tapeShapeDecl,
+		VJPMethod:     vjpMethod,
+		FwdMethod:     fwdMethod,
+		BwdMethod:     bwdMethod,
+	}, nil
+}
+
+func receiverMatchesShape(recv string, sh Shape) bool {
+	switch recv {
+	case "Value":
+		return true
+	case "Number":
+		return IsFloatKind(sh.Kind) || sh.Kind == KindInt
+	case "Float":
+		return IsFloatKind(sh.Kind)
+	case "Int":
+		return sh.Kind == KindInt
+	case "Bool":
+		return sh.Kind == KindBool
+	case "ZeroCot":
+		return sh.Kind == KindZeroCot
+	case "Tuple":
+		return sh.Kind == KindPair
+	case "Array":
+		return sh.Kind == KindArray
+	default:
+		return sh.Kind == KindShape && sh.ShapeName == recv
+	}
+}
+
+func canonicalSlicedDimSym(dimSym string, removed int) string {
+	if removed <= 0 {
+		return dimSym
+	}
+	if idx := strings.LastIndex(dimSym, "_minus_"); idx > 0 {
+		if prev, err := strconv.Atoi(dimSym[idx+len("_minus_"):]); err == nil && prev >= 0 {
+			return fmt.Sprintf("%s_minus_%d", dimSym[:idx], prev+removed)
+		}
+	}
+	return fmt.Sprintf("%s_minus_%d", dimSym, removed)
+}
+
+func parseDerivedSliceDim(dimSym string, inputDims map[string]bool) (baseDim string, drop int, ok bool) {
+	if dimSym == "" || inputDims[dimSym] {
+		return "", 0, false
+	}
+	idx := strings.LastIndex(dimSym, "_minus_")
+	if idx <= 0 {
+		return "", 0, false
+	}
+	base := dimSym[:idx]
+	if !inputDims[base] {
+		return "", 0, false
+	}
+	k, err := strconv.Atoi(dimSym[idx+len("_minus_"):])
+	if err != nil || k <= 0 {
+		return "", 0, false
+	}
+	return base, k, true
+}
+
+func shapeHasDerivedSliceDim(s Shape, inputDims map[string]bool) bool {
+	switch s.Kind {
+	case KindArray:
+		if s.ArrayLen == 0 {
+			if _, _, ok := parseDerivedSliceDim(s.DimSym, inputDims); ok {
+				return true
+			}
+		}
+		return shapeHasDerivedSliceDim(*s.Elem, inputDims)
+	case KindPair:
+		return shapeHasDerivedSliceDim(*s.Left, inputDims) || shapeHasDerivedSliceDim(*s.Right, inputDims)
+	case KindShape:
+		for _, sl := range s.SlotShapes {
+			if shapeHasDerivedSliceDim(sl, inputDims) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeTapeSlotShape(s Shape, inputDims map[string]bool) Shape {
+	if !shapeHasDerivedSliceDim(s, inputDims) {
+		return s
+	}
+	switch s.Kind {
+	case KindArray:
+		el := normalizeTapeSlotShape(*s.Elem, inputDims)
+		if s.ArrayLen > 0 {
+			return ArrayShape(s.ArrayLen, el)
+		}
+		if base, _, ok := parseDerivedSliceDim(s.DimSym, inputDims); ok {
+			return SymbolicArrayShape(base, el)
+		}
+		return SymbolicArrayShape(s.DimSym, el)
+	case KindPair:
+		out := PairShape(normalizeTapeSlotShape(*s.Left, inputDims), normalizeTapeSlotShape(*s.Right, inputDims))
+		out.TupleArity = s.TupleArity
+		return out
+	case KindShape:
+		slots := make([]Shape, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			slots[i] = normalizeTapeSlotShape(sl, inputDims)
+		}
+		var targs []string
+		for _, ta := range s.TypeArgs {
+			if base, _, ok := parseDerivedSliceDim(ta, inputDims); ok {
+				targs = append(targs, base)
+			} else {
+				targs = append(targs, ta)
+			}
+		}
+		return NominalShapeWithPrec(s.ShapeName, s.ShapePrec, targs, s.SlotNames, slots)
+	default:
+		return s
+	}
+}
+
+func padTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims map[string]bool, witness map[string]ast.Expr) (ast.Expr, error) {
+	if !shapeHasDerivedSliceDim(origShape, inputDims) {
+		return expr, nil
+	}
+	switch origShape.Kind {
+	case KindArray:
+		cur := expr
+		if shapeHasDerivedSliceDim(*origShape.Elem, inputDims) {
+			pe := g.freshParam("pe")
+			sg := g.subGen()
+			pel, err := padTapeExprForSplit(sg, astIdent(pe), *origShape.Elem, inputDims, witness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			cur = g.bind("pme", g.prim(ast.OpMap, cur, astBlock([]string{pe}, sg.finish(pel))))
+		}
+		if origShape.ArrayLen == 0 {
+			if baseDim, _, ok := parseDerivedSliceDim(origShape.DimSym, inputDims); ok {
+				indices, err := buildIndicesExpr(g, SymbolicArrayShape(baseDim, ScalarShape(KindInt)), witness)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				src := g.bind("tsl", cur)
+				srcLen := g.bind("tsn", g.prim(ast.OpSize, src))
+				pi := g.freshParam("pi")
+				clamped := g.prim(ast.OpSelect, g.prim(ast.OpLt, astIdent(pi), srcLen), astIdent(pi), astInt(0))
+				cur = g.bind("tpad", g.prim(ast.OpMap, indices,
+					astBlock([]string{pi}, ast.Body{Result: g.prim(ast.OpAt, src, clamped)}),
+				))
+			}
 		}
 		return cur, nil
+	case KindPair:
+		children := TupleChildShapes(origShape)
+		parts := g.unpackTuple(g.bind("tpp", expr), len(children))
+		padded := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			pe, err := padTapeExprForSplit(g, parts[i], ch, inputDims, witness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			padded[i] = pe
+		}
+		return astMakeTuple(padded), nil
+	case KindShape:
+		sv := g.bind("tps", expr)
+		fields := make([]ast.Expr, len(origShape.SlotShapes))
+		for i, sl := range origShape.SlotShapes {
+			pf, err := padTapeExprForSplit(g, astSlotRead(sv, origShape.SlotNames[i]), sl, inputDims, witness)
+			if err != nil {
+				return ast.Expr{}, err
+			}
+			fields[i] = pf
+		}
+		return astShapeCtor(normalizeTapeSlotShape(origShape, inputDims), fields), nil
+	default:
+		return expr, nil
 	}
-	return Shape{}, fmt.Errorf("unrecognized shape spec %q", s)
+}
+
+func unpadTapeExprForSplit(g *astGen, expr ast.Expr, origShape Shape, inputDims map[string]bool) ast.Expr {
+	if !shapeHasDerivedSliceDim(origShape, inputDims) {
+		return expr
+	}
+	switch origShape.Kind {
+	case KindArray:
+		cur := expr
+		if origShape.ArrayLen == 0 {
+			if _, dropK, ok := parseDerivedSliceDim(origShape.DimSym, inputDims); ok {
+				cur = g.bind("tunp", g.prim(ast.OpSlice, cur, astInt(0), astInt(dropK)))
+			}
+		}
+		if shapeHasDerivedSliceDim(*origShape.Elem, inputDims) {
+			pe := g.freshParam("ue")
+			sg := g.subGen()
+			uel := unpadTapeExprForSplit(sg, astIdent(pe), *origShape.Elem, inputDims)
+			cur = g.bind("ume", g.prim(ast.OpMap, cur, astBlock([]string{pe}, sg.finish(uel))))
+		}
+		return cur
+	case KindPair:
+		children := TupleChildShapes(origShape)
+		parts := g.unpackTuple(g.bind("tup", expr), len(children))
+		unpadded := make([]ast.Expr, len(children))
+		for i, ch := range children {
+			unpadded[i] = unpadTapeExprForSplit(g, parts[i], ch, inputDims)
+		}
+		return astMakeTuple(unpadded)
+	case KindShape:
+		sv := g.bind("tus", expr)
+		fields := make([]ast.Expr, len(origShape.SlotShapes))
+		for i, sl := range origShape.SlotShapes {
+			fields[i] = unpadTapeExprForSplit(g, astSlotRead(sv, origShape.SlotNames[i]), sl, inputDims)
+		}
+		return astShapeCtor(origShape, fields)
+	default:
+		return expr
+	}
+}
+
+func collectShapeSymbolicDims(shapes []Shape) []string {
+	seen := map[string]bool{}
+	var dims []string
+	var walk func(s Shape)
+	walk = func(s Shape) {
+		switch s.Kind {
+		case KindArray:
+			if s.ArrayLen == 0 && s.DimSym != "" {
+				for _, atom := range strings.Split(s.DimSym, "*") {
+					if _, err := strconv.Atoi(atom); err != nil && !seen[atom] {
+						seen[atom] = true
+						dims = append(dims, atom)
+					}
+				}
+			}
+			walk(*s.Elem)
+		case KindPair:
+			walk(*s.Left)
+			walk(*s.Right)
+		case KindShape:
+			for _, ta := range s.TypeArgs {
+				for _, atom := range strings.Split(ta, "*") {
+					if _, err := strconv.Atoi(atom); err != nil && !seen[atom] {
+						seen[atom] = true
+						dims = append(dims, atom)
+					}
+				}
+			}
+			for _, sl := range s.SlotShapes {
+				walk(sl)
+			}
+		}
+	}
+	for _, s := range shapes {
+		walk(s)
+	}
+	return dims
+}
+
+func buildGradShapeDecl(module, name string, hasSelf bool, selfShape Shape, selfAct bool, paramNames []string, paramShapes []Shape, paramAct []bool) (ast.ShapeDecl, Shape) {
+	var slotNames []string
+	var slotShapes []Shape
+
+	if hasSelf {
+		cs := ScalarShape(KindZeroCot)
+		if selfAct {
+			cs = CotShape(selfShape)
+		}
+		slotNames = append(slotNames, "dSelf")
+		slotShapes = append(slotShapes, cs)
+	}
+	for i, pn := range paramNames {
+		cs := ScalarShape(KindZeroCot)
+		if paramAct[i] {
+			cs = CotShape(paramShapes[i])
+		}
+		dName := "d" + strings.ToUpper(pn[:1]) + pn[1:]
+		slotNames = append(slotNames, dName)
+		slotShapes = append(slotShapes, cs)
+	}
+	if len(slotNames) == 0 {
+		slotNames = []string{"empty"}
+		slotShapes = []Shape{ScalarShape(KindZeroCot)}
+	}
+
+	dimParams := collectShapeSymbolicDims(slotShapes)
+	slots := make([]ast.SlotDecl, len(slotNames))
+	for i := range slotNames {
+		slots[i] = ast.SlotDecl{
+			Name: slotNames[i],
+			Type: ShapeToTypeExpr(slotShapes[i]),
+		}
+	}
+	sd := ast.ShapeDecl{
+		Name:      name,
+		Module:    module,
+		DimParams: dimParams,
+		Slots:     slots,
+	}
+	return sd, NominalShape(name, dimParams, slotNames, slotShapes)
+}
+
+func buildTapeShapeDecl(module, name string, tapeShapes []Shape) (ast.ShapeDecl, Shape) {
+	var slotNames []string
+	var slotShapes []Shape
+	if len(tapeShapes) == 0 {
+		slotNames = []string{"empty"}
+		slotShapes = []Shape{ScalarShape(KindZeroCot)}
+	} else {
+		for i, ts := range tapeShapes {
+			slotNames = append(slotNames, fmt.Sprintf("s%d", i+1))
+			slotShapes = append(slotShapes, ts)
+		}
+	}
+	dimParams := collectShapeSymbolicDims(slotShapes)
+	slots := make([]ast.SlotDecl, len(slotNames))
+	for i := range slotNames {
+		slots[i] = ast.SlotDecl{
+			Name: slotNames[i],
+			Type: ShapeToTypeExpr(slotShapes[i]),
+		}
+	}
+	sd := ast.ShapeDecl{
+		Name:      name,
+		Module:    module,
+		DimParams: dimParams,
+		Slots:     slots,
+	}
+	return sd, NominalShape(name, dimParams, slotNames, slotShapes)
+}
+
+func constructGradShapeExpr(gradShape Shape, grads []ast.Expr) ast.Expr {
+	if len(grads) == 0 {
+		return astShapeCtor(gradShape, []ast.Expr{astZeroCot()})
+	}
+	return astShapeCtor(gradShape, grads)
+}
+
+func constructTapeShapeExpr(tapeShape Shape, tapes []ast.Expr) ast.Expr {
+	if len(tapes) == 0 {
+		return astShapeCtor(tapeShape, []ast.Expr{astZeroCot()})
+	}
+	return astShapeCtor(tapeShape, tapes)
+}
+
+func readTapeShapeSlots(tapeReceiver ast.Expr, tapeShape Shape, count int) []ast.Expr {
+	if count == 0 {
+		return nil
+	}
+	out := make([]ast.Expr, count)
+	for i := 0; i < count; i++ {
+		out[i] = astSlotRead(tapeReceiver, tapeShape.SlotNames[i])
+	}
+	return out
+}
+
+func uniqueParamName(base string, existing []string) string {
+	used := map[string]bool{}
+	for _, e := range existing {
+		used[e] = true
+	}
+	if !used[base] {
+		return base
+	}
+	for i := 0; ; i++ {
+		cand := fmt.Sprintf("%s_%d", base, i)
+		if !used[cand] {
+			return cand
+		}
+	}
+}
+
+func allCorpusShapesForCollision(c *ast.Corpus) []ast.ShapeDecl {
+	if len(c.AllRawShapes) > 0 {
+		return c.AllRawShapes
+	}
+	return c.Shapes
+}
+
+func allCorpusMethodsForCollision(c *ast.Corpus) []ast.MethodDecl {
+	if len(c.AllRawMethods) > 0 {
+		return c.AllRawMethods
+	}
+	return c.Methods
+}
+
+func allCorpusKernelsForCollision(c *ast.Corpus) []ast.KernelDecl {
+	if len(c.AllRawKernels) > 0 {
+		return c.AllRawKernels
+	}
+	return c.Kernels
+}
+
+// checkGradStemCollision rejects underscore stem collisions between two distinct methods in the same import closure
+// (e.g. `Foo_a >> b` vs `Foo >> a_b`, both producing `Foo_a_b_0Grad`), overridable via `-name`.
+func checkGradStemCollision(c *ast.Corpus, stem string, targetIdentity string, isKernel bool) error {
+	exists := false
+	for _, s := range allCorpusShapesForCollision(c) {
+		if s.Name == stem+"Grad" {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		return nil
+	}
+	methods := allCorpusMethodsForCollision(c)
+	kernels := allCorpusKernelsForCollision(c)
+	// If `<stem>Grad` already exists, verify whether it belongs to THIS target (idempotent regeneration)
+	// or to a different colliding method/kernel!
+	if isKernel {
+		for _, md := range methods {
+			if methodDefaultStem(md) == stem {
+				return fmt.Errorf("cotangent shape stem collision %q with %s (pass -name to disambiguate)", stem+"Grad", md.Key())
+			}
+		}
+		for _, kd := range kernels {
+			if kd.Selector != targetIdentity && kernelDefaultStem(kd) == stem {
+				return fmt.Errorf("cotangent shape stem collision %q with kernel %s (pass -name to disambiguate)", stem+"Grad", kd.Selector)
+			}
+		}
+		return nil
+	}
+	for _, md := range methods {
+		if md.Key() != targetIdentity && methodDefaultStem(md) == stem {
+			return fmt.Errorf("cotangent shape stem collision %q between %s and %s (pass -name to disambiguate)",
+				stem+"Grad", targetIdentity, md.Key())
+		}
+	}
+	return nil
+}
+
+func methodDefaultStem(md ast.MethodDecl) string {
+	words, arity := ast.SelectorWordsAndArity(md.Selector)
+	tag := md.Module
+	if md.IsInstance {
+		tag = md.Receiver
+	}
+	return fmt.Sprintf("%s_%s_%d", tag, strings.Join(words, "_"), arity)
+}
+
+func kernelDefaultStem(kd ast.KernelDecl) string {
+	words, arity := ast.SelectorWordsAndArity(kd.Selector)
+	return fmt.Sprintf("%s_Kernel_%s_%d", kd.Module, strings.Join(words, "_"), arity)
+}
+
+// checkGradSelectorCollision refuses to generate a declaration whose selector is already taken by a
+// declaration `lam grad` did not generate for this variant. Generated declarations always refer to the
+// variant's reserved Grad/Tape shape; anything else with the same selector is the user's (or another
+// variant's) code, and regenerating must never shadow or replace it.
+func checkGradSelectorCollision(c *ast.Corpus, module, receiver string, names ast.GradNames, split bool) error {
+	owned := names.OwnedShapes()
+	sels := map[string]string{names.VJPSel(): "VJP"}
+	if split {
+		sels[names.FwdSel] = "Fwd"
+	}
+	methods := allCorpusMethodsForCollision(c)
+	kernels := allCorpusKernelsForCollision(c)
+	hint := "pass a different -name"
+	if receiver != "" {
+		for _, md := range methods {
+			if md.IsInstance && md.Receiver == receiver {
+				if what, ok := sels[md.Selector]; ok && !ast.MethodReferencesShapes(md, owned) {
+					return fmt.Errorf("generated %s selector %q collides with existing method '%s >> %s' that 'lam grad' did not generate for this target (%s)",
+						what, md.Selector, md.Receiver, md.Selector, hint)
+				}
+			}
+		}
+		return nil
+	}
+	// Module methods and kernels of one module share a selector namespace.
+	if split && len(names.BwdKws) > 1 {
+		sels[names.BwdSel()] = "Bwd"
+	}
+	for _, md := range methods {
+		if !md.IsInstance && md.Module == module {
+			if what, ok := sels[md.Selector]; ok && !ast.MethodReferencesShapes(md, owned) {
+				return fmt.Errorf("generated %s selector %q collides with existing module method '%s.%s' that 'lam grad' did not generate for this target (%s)",
+					what, md.Selector, md.Module, md.Selector, hint)
+			}
+		}
+	}
+	for _, kd := range kernels {
+		if kd.Module == module {
+			if what, ok := sels[kd.Selector]; ok && !ast.KernelReferencesShapes(kd, owned) {
+				return fmt.Errorf("generated %s selector %q collides with existing kernel %q that 'lam grad' did not generate for this target (%s)",
+					what, kd.Selector, kd.Selector, hint)
+			}
+		}
+	}
+	return nil
 }

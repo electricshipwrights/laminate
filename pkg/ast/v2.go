@@ -1,6 +1,8 @@
 package ast
 
-// V2UnitScale is the exact integer denominator for Laminate static costs:
+import "strings"
+
+// V2UnitScale is the exact integer denominator for Laminate static costs (§6):
 // 20 units = 1.00, 1 unit = 0.05.
 const V2UnitScale = 20
 
@@ -8,180 +10,35 @@ func UnitsToScore(units int) float64 {
 	return float64(units) / float64(V2UnitScale)
 }
 
-func removedLegacyRoutingSigil(sym string) (string, bool) {
-	switch sym {
-	case "dup":
-		return "^", true
-	case "drop":
-		return "_", true
-	case "swap":
-		return "~", true
-	case "dip":
-		return `\`, true
-	case "pair":
-		return ",", true
-	case "unpair":
-		return ".", true
-	case "curry":
-		return "'", true
-	}
-	return "", false
-}
-
-// IsRoutingSigil returns true iff sym is one of the 7 compile-time SymVal routing sigils.
-func IsRoutingSigil(sym string) bool {
-	switch sym {
-	case "^", "_", "~", `\`, ",", ".", "'":
-		return true
-	}
-	return false
-}
-
-// IsSigilChar returns true iff b is in the routing sigil alphabet S = { '^', '_', '~', '\', ',', '.', '\” }.
-func IsSigilChar(b byte) bool {
-	switch b {
-	case '^', '_', '~', '\\', ',', '.', '\'':
-		return true
-	}
-	return false
-}
-
-// IsSigilAndDigitOnly returns true iff name consists solely of characters in S U D
-// with at least one character in S and 0 ASCII letters.
-func IsSigilAndDigitOnly(name string) bool {
-	if len(name) == 0 {
-		return false
-	}
-	hasSigil := false
-	for i := 0; i < len(name); i++ {
-		b := name[i]
-		if IsSigilChar(b) {
-			hasSigil = true
-		} else if b < '0' || b > '9' {
-			return false
-		}
-	}
-	return hasSigil
-}
-
-// IsValidPlumbingWordName returns true iff name is a legal user-defined pure-plumbing sigil+digit word name.
-func IsValidPlumbingWordName(name string) bool {
-	return IsSigilAndDigitOnly(name) && !IsAmbiguousLeadingDot(name) && !IsPrimitive(name)
-}
-
-// HasASCIILetter returns true iff name contains at least one ASCII letter ('a'-'z' or 'A'-'Z').
-func HasASCIILetter(name string) bool {
-	for i := 0; i < len(name); i++ {
-		b := name[i]
-		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
-			return true
-		}
-	}
-	return false
-}
-
-// ClassifyPlumbingWords inductively classifies every dictionary word in c as pure-plumbing (true)
-// or compute-bearing (false) over the dictionary DAG.
-func (c *Corpus) ClassifyPlumbingWords() map[string]bool {
-	dictMap := make(map[string]WordDef, len(c.Dict))
-	for _, w := range c.Dict {
-		dictMap[w.Name] = w
-	}
-	state := make(map[string]int, len(c.Dict)) // 0=unvisited, 1=visiting, 2=done
-	res := make(map[string]bool, len(c.Dict))
-
-	var checkWord func(name string) bool
-	var checkSeq func(ns []Node) bool
-	checkSeq = func(ns []Node) bool {
-		for _, n := range ns {
-			if n.IsQuot {
-				if !checkSeq(n.Items) {
-					return false
-				}
-				continue
-			}
-			if n.Atom != AtomSym {
-				return false
-			}
-			if _, isDef := dictMap[n.Sym]; isDef {
-				if !checkWord(n.Sym) {
-					return false
-				}
-				continue
-			}
-			if !IsRoutingSigil(n.Sym) {
-				return false
-			}
-		}
-		return true
-	}
-	checkWord = func(name string) bool {
-		if state[name] == 2 {
-			return res[name]
-		}
-		if state[name] == 1 {
-			return false
-		}
-		state[name] = 1
-		ans := checkSeq(dictMap[name].Body)
-		state[name] = 2
-		res[name] = ans
-		return ans
-	}
-
-	for _, w := range c.Dict {
-		checkWord(w.Name)
-	}
-	return res
-}
-
-// PrimCostUnits returns (computeUnits, plumbingUnits) for a base primitive token.
-func PrimCostUnits(sym string) (int, int) {
-	if IsRoutingSigil(sym) {
-		return 0, 1
-	}
-	switch sym {
+// PrimSelectorCostUnits returns `(computeUnits, plumbingUnits)` for a built-in message selector (§6).
+func PrimSelectorCostUnits(selector string) (int, int, bool) {
+	switch selector {
 	case "/", "%", "sqrt", "exp", "sin", "cos":
-		return 60, 0
-	case "map", "zip", "reduce", "scan", "branch":
-		return 30, 0
-	default:
-		// Standard compute primitives (+ - * = < > not and or select rotate shift3d slice at length iota i)
-		return 20, 0
+		return 60, 0, true // 3.00
+	case "collect:", "with:collect:", "with:collect2d:", "inject:into:", "scan:into:", "ifTrue:ifFalse:",
+		"reduce2dWith:init:into:", "scatterAddFrom:using:", "luSolve:",
+		"pcgFrom:tol:maxIters:operator:precond:",
+		"bicgstabFrom:tol:maxIters:operator:precond:",
+		"convergeTol:maxIters:step:",
+		"evolveSteps:checkpoints:step:":
+		return 30, 0, true // 1.50
+	case "+", "-", "*", "negated", "f32", "f64",
+		"=", "~=", "<", ">", "<=", ">=", "not", "&", "|",
+		"select:else:",
+		"iota", "length", "at:", "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "shift3d:by:halo:",
+		"value", "value:", "value:value:":
+		return 20, 0, true // 1.00
+	case "asTuple":
+		return 0, 1, true // 0.05 plumbing
 	}
+	return 0, 0, false
 }
 
-// NodeCostUnits returns (computeUnits, plumbingUnits) for a single AST node.
-func NodeCostUnits(n Node, plumbWords map[string]bool) (int, int) {
-	if n.IsQuot {
-		cU, pU := SeqCostUnits(n.Items, plumbWords)
-		return cU, pU + 2 // '[' and ']' each cost 1 unit (0.05)
-	}
-	if n.Atom != AtomSym {
-		return 20, 0
-	}
-	if isPlumb, isDict := plumbWords[n.Sym]; isDict {
-		if isPlumb {
-			return 0, 1
-		}
-		return 20, 0
-	}
-	return PrimCostUnits(n.Sym)
-}
-
-// SeqCostUnits returns (computeUnits, plumbingUnits) for a slice of AST nodes.
-func SeqCostUnits(ns []Node, plumbWords map[string]bool) (int, int) {
-	cSum, pSum := 0, 0
-	for _, n := range ns {
-		cU, pU := NodeCostUnits(n, plumbWords)
-		cSum += cU
-		pSum += pU
-	}
-	return cSum, pSum
-}
-
-// CorpusLedger holds the exact two-tier static cost breakdown in twentieth-units (20 units = 1.00).
+// CorpusLedger holds the exact §6 static cost breakdown in twentieth-units (20 units = 1.00).
 type CorpusLedger struct {
+	ShapePlumbUnits int
+	ConstCompUnits  int
+	ConstPlumbUnits int
 	DictCompUnits   int
 	DictPlumbUnits  int
 	EntryCompUnits  int
@@ -189,12 +46,14 @@ type CorpusLedger struct {
 	ComputeUnits    int
 	PlumbingUnits   int
 	StaticUnits     int
-	PlumbWords      int
-	CompWords       int
+	ShapeCount      int
+	ConstCount      int
+	InstanceMethods int
+	ModuleMethods   int
 	EntryUnitsByID  map[string]int
 }
 
-func (l CorpusLedger) DictUnits() int     { return l.DictCompUnits + l.DictPlumbUnits }
+func (l CorpusLedger) DictUnits() int     { return l.ShapePlumbUnits + l.ConstCompUnits + l.ConstPlumbUnits + l.DictCompUnits + l.DictPlumbUnits }
 func (l CorpusLedger) EntryUnits() int    { return l.EntryCompUnits + l.EntryPlumbUnits }
 func (l CorpusLedger) LDict() float64     { return UnitsToScore(l.DictUnits()) }
 func (l CorpusLedger) LEntry() float64    { return UnitsToScore(l.EntryUnits()) }
@@ -202,70 +61,286 @@ func (l CorpusLedger) LCompute() float64  { return UnitsToScore(l.ComputeUnits) 
 func (l CorpusLedger) LPlumbing() float64 { return UnitsToScore(l.PlumbingUnits) }
 func (l CorpusLedger) LStatic() float64   { return UnitsToScore(l.StaticUnits) }
 
-// ComputeLedger computes the exact two-tier static cost ledger of c.
-func (c *Corpus) ComputeLedger() CorpusLedger {
-	plumbMap := c.ClassifyPlumbingWords()
-	led := CorpusLedger{
-		EntryUnitsByID: make(map[string]int, len(c.Solutions)),
-	}
-	for _, w := range c.Dict {
-		cU, pU := SeqCostUnits(w.Body, plumbMap)
-		if plumbMap[w.Name] {
-			led.PlumbWords++
-			pU += 3 // +0.15 pure-plumbing word framing
-		} else {
-			led.CompWords++
-			cU += 40 // +2.00 compute word framing
+// BodyCostUnits computes `(computeUnits, plumbingUnits)` for a method, kernel, or block Body under §6.
+func (c *Corpus) BodyCostUnits(b Body, selfType string) (int, int) {
+	shapeMap := c.ShapeMap()
+	instMap := c.InstanceMethodMap()
+	slotSels := map[string]bool{}
+	for _, s := range c.Shapes {
+		for _, sl := range s.Slots {
+			slotSels[sl.Name] = true
 		}
+	}
+
+	var exprCost func(e Expr) (int, int)
+	var bodyCost func(bb Body) (int, int)
+
+	bodyCost = func(bb Body) (int, int) {
+		cSum, pSum := 0, 0
+		for _, a := range bb.Assigns {
+			ac, ap := exprCost(a.Value)
+			cSum += ac
+			pSum += ap
+			if len(a.TuplePat) > 0 {
+				// 0.05 per destructure element + 0.05 per bound `:=` identifier
+				pSum += 2 * len(a.TuplePat)
+			} else {
+				// 0.05 per bound `:=` identifier
+				pSum += 1
+			}
+		}
+		rc, rp := exprCost(bb.Result)
+		return cSum + rc, pSum + rp
+	}
+
+	isSlotRead := func(recv Expr, sel string) bool {
+		if len(sel) == 0 || strings.Contains(sel, ":") {
+			return false
+		}
+		if recv.Kind == ExprSelf && selfType != "" {
+			if sh, ok := shapeMap[selfType]; ok {
+				for _, sl := range sh.Slots {
+					if sl.Name == sel {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		if !slotSels[sel] {
+			return false
+		}
+		// Check if any user instance method also uses this unary selector
+		for k := range instMap {
+			if strings.HasSuffix(k, ">>"+sel) {
+				return false
+			}
+		}
+		return true
+	}
+
+	exprCost = func(e Expr) (int, int) {
+		switch e.Kind {
+		case ExprInt, ExprFloat, ExprBool, ExprSymbol:
+			return 20, 0 // 1.00 literal
+		case ExprZeroCot:
+			return 0, 1 // 0.05 ZeroCot literal
+		case ExprSelf:
+			return 0, 1 // 0.05 `self` read
+		case ExprIdent:
+			if e.IsConst {
+				return 20, 0 // 1.00 top-level capitalized constant read
+			}
+			return 0, 1 // 0.05 local/parameter read
+		case ExprTuple:
+			cSum, pSum := 0, len(e.Tuple) // 0.05 per tuple pack element
+			for _, el := range e.Tuple {
+				ec, ep := exprCost(el)
+				cSum += ec
+				pSum += ep
+			}
+			return cSum, pSum
+		case ExprBlock:
+			cSum, pSum := 0, len(e.BlockPars) // 0.05 per block `:param`
+			if e.BlockBody != nil {
+				bc, bp := bodyCost(*e.BlockBody)
+				cSum += bc
+				pSum += bp
+			}
+			return cSum, pSum
+		case ExprSend:
+			// Immediately-applied 0-param scoped `{ ... }` block in Scala pays only its inner body cost.
+			if c.Dialect == DialectScala && e.Op == OpApplyQuot && len(e.Args) == 0 &&
+				e.Receiver != nil && e.Receiver.Kind == ExprBlock && len(e.Receiver.BlockPars) == 0 && e.Receiver.BlockBody != nil {
+				return bodyCost(*e.Receiver.BlockBody)
+			}
+			cSum, pSum := 0, e.NamedArgCount
+			for _, arg := range e.Args {
+				ac, ap := exprCost(arg)
+				cSum += ac
+				pSum += ap
+			}
+			switch e.SendKind {
+			case SendShapeCtor, SendShapeFromTuple:
+				// Static shape qualifier pays 0.00; each constructor argument slot pays 0.05.
+				return cSum, (pSum - e.NamedArgCount) + len(e.Args)
+			case SendModuleMethod:
+				// Static module qualifier pays 0.00; the module ply send pays 1.00.
+				return cSum + 20, pSum
+			default:
+				if e.Receiver != nil {
+					rc, rp := exprCost(*e.Receiver)
+					cSum += rc
+					pSum += rp
+				}
+				if e.Op == OpCopy {
+					// `.copy(...)` pays 0.00 compute and 0.05 per updated field slot (§8.2).
+					return cSum, (pSum - e.NamedArgCount) + len(e.Args)
+				}
+				effSel := e.EffectiveSelector(c.Dialect)
+				if e.Receiver != nil && effSel != "" && len(e.Args) == 0 && isSlotRead(*e.Receiver, effSel) {
+					return cSum, pSum + 1 // 0.05 shape slot read
+				}
+				if pc, pp, isPrim := PrimOpCostUnits(e.Op); isPrim {
+					return cSum + pc, pSum + pp
+				}
+				if pc, pp, isPrim := PrimSelectorCostUnits(e.Selector); isPrim {
+					return cSum + pc, pSum + pp
+				}
+				// User instance ply send: 1.00
+				return cSum + 20, pSum
+			}
+		}
+		return 0, 0
+	}
+
+	return bodyCost(b)
+}
+
+// ComputeLedger computes the exact §6 / §8.2 static cost ledger of `c` (excluding compiler-synthesized in-memory `@grad` declarations).
+func (c *Corpus) ComputeLedger() CorpusLedger {
+	userShapeCount := 0
+	for _, s := range c.Shapes {
+		if !s.IsSynthesized {
+			userShapeCount++
+		}
+	}
+	led := CorpusLedger{
+		ShapeCount:     userShapeCount,
+		ConstCount:     len(c.Consts),
+		EntryUnitsByID: make(map[string]int, len(c.Kernels)),
+	}
+	// Each `shape` / `case class` declaration pays +0.15 (3 plumbing units) framing; slot type annotations pay 0.00.
+	led.ShapePlumbUnits = 3 * userShapeCount
+
+	// Each top-level `Const := expr.` pays +0.15 (3 plumbing units) framing + expr AST cost.
+	for _, cd := range c.Consts {
+		cU, pU := c.BodyCostUnits(Body{Result: cd.Value}, "")
+		led.ConstCompUnits += cU
+		led.ConstPlumbUnits += pU + 3
+	}
+
+	// Helper plies pay +2.00 (40 compute units) framing + body AST cost.
+	for _, md := range c.Methods {
+		if md.IsSynthesized {
+			continue
+		}
+		selfT := ""
+		if md.IsInstance {
+			led.InstanceMethods++
+			selfT = md.Receiver
+		} else {
+			led.ModuleMethods++
+		}
+		cU, pU := c.BodyCostUnits(md.Body, selfT)
+		cU += 40 // +2.00 helper ply framing
 		led.DictCompUnits += cU
 		led.DictPlumbUnits += pU
 	}
-	for _, s := range c.Solutions {
-		cU, pU := SeqCostUnits(s.Body, plumbMap)
-		cU += 20 // +1.00 entrypoint framing
+
+	// `kernel` entrypoints pay +1.00 (20 compute units) framing + body AST cost; parameter/return TypeExprs pay 0.00.
+	for _, kd := range c.Kernels {
+		if kd.IsSynthesized {
+			continue
+		}
+		cU, pU := c.BodyCostUnits(kd.Body, "")
+		cU += 20 // +1.00 kernel framing
 		led.EntryCompUnits += cU
 		led.EntryPlumbUnits += pU
-		led.EntryUnitsByID[s.ProblemID] = cU + pU
+		led.EntryUnitsByID[kd.Selector] = cU + pU
 	}
-	led.ComputeUnits = led.DictCompUnits + led.EntryCompUnits
-	led.PlumbingUnits = led.DictPlumbUnits + led.EntryPlumbUnits
+
+	led.ComputeUnits = led.ConstCompUnits + led.DictCompUnits + led.EntryCompUnits
+	led.PlumbingUnits = led.ShapePlumbUnits + led.ConstPlumbUnits + led.DictPlumbUnits + led.EntryPlumbUnits
 	led.StaticUnits = led.ComputeUnits + led.PlumbingUnits
 	return led
 }
 
-// WordStat summarizes a defined word's classification, usage, and static definition cost.
-type WordStat struct {
-	Name         string
-	IsPlumbing   bool
-	Tag          string // "[plumb]" or "[comp]"
+// MethodStat summarizes a defined helper ply's kind, usage count, and static definition cost for `lam stats`.
+type MethodStat struct {
+	Name         string // e.g. "Float >> cis" or "Complex.zero"
+	Tag          string // "[inst]" or "[mod]"
 	Body         string
 	Uses         int
 	DefCostUnits int
 }
 
-func (w WordStat) DefCost() float64 { return UnitsToScore(w.DefCostUnits) }
+func (m MethodStat) DefCost() float64 { return UnitsToScore(m.DefCostUnits) }
 
-// ComputeWordStats returns per-word classification ([plumb] vs [comp]), reference count, and definition cost.
-func ComputeWordStats(c *Corpus) []WordStat {
-	refs := CountAllSymRefs(c)
-	plumbMap := c.ClassifyPlumbingWords()
-	stats := make([]WordStat, 0, len(c.Dict))
-	for _, w := range c.Dict {
-		isPlumb := plumbMap[w.Name]
-		tag := "[comp]"
-		frameU := 40
-		if isPlumb {
-			tag = "[plumb]"
-			frameU = 3
+// ComputeMethodStats returns per-method kind (`[inst]` vs `[mod]`), static reference count, and definition cost.
+func ComputeMethodStats(c *Corpus) []MethodStat {
+	modRefs := map[string]int{}
+	instSelRefs := map[string]int{}
+
+	var countExpr func(e Expr)
+	var countBody func(b Body)
+	countBody = func(b Body) {
+		for _, a := range b.Assigns {
+			countExpr(a.Value)
 		}
-		cU, pU := SeqCostUnits(w.Body, plumbMap)
-		stats = append(stats, WordStat{
-			Name:         w.Name,
-			IsPlumbing:   isPlumb,
+		countExpr(b.Result)
+	}
+	countExpr = func(e Expr) {
+		switch e.Kind {
+		case ExprTuple:
+			for _, el := range e.Tuple {
+				countExpr(el)
+			}
+		case ExprBlock:
+			if e.BlockBody != nil {
+				countBody(*e.BlockBody)
+			}
+		case ExprSend:
+			for _, arg := range e.Args {
+				countExpr(arg)
+			}
+			if e.SendKind == SendModuleMethod {
+				modRefs[e.TargetModule+"."+e.Selector]++
+			} else if e.SendKind == SendValue {
+				if e.Receiver != nil {
+					countExpr(*e.Receiver)
+				}
+				instSelRefs[e.EffectiveSelector(c.Dialect)]++
+			}
+		}
+	}
+
+	for _, cd := range c.Consts {
+		countExpr(cd.Value)
+	}
+	for _, md := range c.Methods {
+		if !md.IsSynthesized {
+			countBody(md.Body)
+		}
+	}
+	for _, kd := range c.Kernels {
+		if !kd.IsSynthesized {
+			countBody(kd.Body)
+		}
+	}
+
+	stats := make([]MethodStat, 0, len(c.Methods))
+	for _, md := range c.Methods {
+		if md.IsSynthesized {
+			continue
+		}
+		selfT := ""
+		name := md.Module + "." + md.Selector
+		tag := "[mod]"
+		uses := modRefs[md.Key()]
+		if md.IsInstance {
+			selfT = md.Receiver
+			name = md.Receiver + " >> " + md.Selector
+			tag = "[inst]"
+			uses = instSelRefs[md.Selector]
+		}
+		cU, pU := c.BodyCostUnits(md.Body, selfT)
+		stats = append(stats, MethodStat{
+			Name:         name,
 			Tag:          tag,
-			Body:         FormatSeq(w.Body),
-			Uses:         refs[w.Name],
-			DefCostUnits: cU + pU + frameU,
+			Body:         FormatBodyInline(md.Body),
+			Uses:         uses,
+			DefCostUnits: cU + pU + 40,
 		})
 	}
 	return stats

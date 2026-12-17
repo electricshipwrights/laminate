@@ -1,27 +1,17 @@
-# 3D Periodic Heat Diffusion Layup Schedule in Laminate (.lam)
-# State per cell: (u, lap) where u is temperature and lap is the 7-point 3D discrete Laplacian.
-# Inputs: (cells: [N](f32, f32), dims: (i32, (i32, i32)), dt_alpha: f32)
+// Per-cell 3D 7-point Laplacian & explicit Euler plies in Laminate Scala-lite (.lam).
+// Companion to heat3d.lay as the two halves of package heat3d.
+package heat3d
 
-# === Zero-SSA Routing Plies ([plumb]) ===
-: ._ . _ ;
-: ,, , , ;
+case class HeatCell(u, lap) {
+  def withLapFromNeighbors(xPair, yPair, zPair) = {
+    val (px, mx) = xPair
+    val (py, my) = yPair
+    val (pz, mz) = zPair
+    val nextLap = u * -6.0 + px.u + mx.u + py.u + my.u + pz.u + mz.u
+    HeatCell(u, nextLap)
+  }
 
-# === Compute & Stencil Plies ([comp]) ===
-: add_nb [ ^ . ] \ shift3d ~ [ [ + ] zip ] \ ;
-
-# Stage 1: Compute 6-neighbor 3D discrete Laplacian via zero-copy shift3d pulls
-@s1_laplacian
-  _ [ [ ._ ] map ^ ] \ ,
-  [ [ -6.0 * ] map ] \
-  1 0 0 ,, add_nb
-  -1 0 0 ,, add_nb
-  0 1 0 ,, add_nb
-  0 -1 0 ,, add_nb
-  0 0 1 ,, add_nb
-  0 0 -1 ,, add_nb
-  ._ ~ [ , ] zip ;
-
-# Stage 2: Explicit Euler temperature update u' = u + dt_alpha * lap
-@s2_euler_step
-  [ _ ] \
-  [ [ . ^ ] \ * ~ [ + ] \ , ] ' map ;
+  def advance(dtAlpha) = {
+    HeatCell(u + dtAlpha * lap, lap)
+  }
+}

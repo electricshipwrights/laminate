@@ -1,0 +1,52 @@
+// 3D Periodic Heat Diffusion Multi-Stage Layup in Laminate (.lay).
+// Companion to heat3d.lam as the two halves of package heat3d.
+package heat3d
+
+extension [N](cells: Buf[HeatCell[F32], N]) {
+  def computeLaplacian(dims: (I32, I32, I32)): Buf[HeatCell[F32], N] = {
+    val px = cells.shift3d(dims, (1, 0, 0), Halo.Periodic)
+    val mx = cells.shift3d(dims, (-1, 0, 0), Halo.Periodic)
+    val py = cells.shift3d(dims, (0, 1, 0), Halo.Periodic)
+    val my = cells.shift3d(dims, (0, -1, 0), Halo.Periodic)
+    val pz = cells.shift3d(dims, (0, 0, 1), Halo.Periodic)
+    val mz = cells.shift3d(dims, (0, 0, -1), Halo.Periodic)
+    val xPair = px.zip(mx)
+    val yPair = py.zip(my)
+    val zPair = pz.zip(mz)
+    cells.zip(xPair).zip(yPair).zip(zPair).map { (cxy, zp) =>
+      val ((center, xp), yp) = cxy
+      center.withLapFromNeighbors(xp, yp, zp)
+    }.toBuf
+  }
+
+  def advanceEuler(dtAlpha: F32): Buf[HeatCell[F32], N] = {
+    cells.map { c => c.advance(dtAlpha) }
+  }
+}
+
+@grad
+kernel def laplacian[N](
+  cells:   Buf[HeatCell[F32], N],
+  dims:    (I32, I32, I32),
+  dtAlpha: F32,
+): Buf[HeatCell[F32], N] = {
+  cells.computeLaplacian(dims)
+}
+
+@grad
+kernel def eulerStep[N](
+  cells:   Buf[HeatCell[F32], N],
+  dims:    (I32, I32, I32),
+  dtAlpha: F32,
+): Buf[HeatCell[F32], N] = {
+  cells.advanceEuler(dtAlpha)
+}
+
+@grad
+kernel def heatStep[N](
+  cells:   Buf[HeatCell[F32], N],
+  dims:    (I32, I32, I32),
+  dtAlpha: F32,
+): Buf[HeatCell[F32], N] = {
+  cells.computeLaplacian(dims).advanceEuler(dtAlpha)
+}

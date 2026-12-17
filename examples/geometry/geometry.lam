@@ -1,80 +1,110 @@
-# Domain-agnostic 2D/3D computational geometry, special functions & Pegasus root-finding in Laminate (.lam)
+// Domain-agnostic 2D/3D computational geometry, special functions, wave-mode plies
+// & Pegasus root-finding in Laminate Scala-lite (.lam).
+// Companion to geometry.lay as the two halves of package geometry.
+package geometry
 
-# === Zero-SSA Routing Plies ([plumb]: sigils + digits only) ===
-: ~^ [ ^ ] \ ~ ;
-: \~ [ ~ ] \ ;
-: ~\~ ~ \~ ;
-: \~~ \~ ~ ;
-: ~\ \ ~ ;
-: \^ [ ^ ] \ ;
-: \^\ \^ \ ;
-: ^2 ~^ ~^ ;
-: ._ . _ ;
-: .~_ . ~ _ ;
-: ~. ~ . ;
-: ~, ~ , ;
-: \. [ . ] \ ;
-: \, [ , ] \ ;
-: .\\ [ . ] \ \ ;
-: .\~ . \~ ;
-: ,^. , ^ . ;
-: ,, , , ;
-: .. . . ;
-: ..\ [ .. ] \ ;
-: ~1 \. . \~ ;
-: ~2 \ , ;
-: ~\~\ [ ~\~ ] \ ;
+import stdlib.math.*
+import stdlib.complex.*
+import stdlib.vec3.*
+import stdlib.pegasus.*
 
-# === Compute & Combinator Plies ([comp]: >= 1 ASCII letter) ===
-: muld [ * ] \ ;
-: sq ^ * ;
-: sum_sq2 sq ~ sq + ;
-: max ^2 > ~\~ select ;
-: pos? 0.0 > ;
-: rev-sub ~ - ;
-: nonzero ^ 0.0 = 1.0 0.0 select + ;
+case class GaussPt(xi, eta, weight)
 
-: pair_map \. ^ \~ i [ i ] ~2 ;
-: pair_with ' pair_map ;
-: pair_zip [ ~1 ] \ ^ ~\~\ i [ i ] ~2 ;
-: curry_map ' map ;
+case class QuadSample(x, y, z, weight)
 
-# 2D complex phasors & SO(2) rotations
-: cis ^ cos ~ sin , ;
-: c_add [ + ] pair_zip ;
-: c_scale [ * ] pair_with ;
-: c_mul ^2 ~1 * muld - ~\~ ~1 ~\~ * muld + , ;
-: cross2 \. . ~ \~ * muld - ;
-: rot_cw ,^. ~1 * muld + [ . ~ cross2 ] ~\ , ;
+case class Panel(p0, p1, p2, p3) {
+  def gauss9At(gauss, zFree) = {
+    val s03 = p0 + p3
+    val d03 = p3 - p0
+    val s12 = p1 + p2
+    val d12 = p2 - p1
+    val c00 = (s12 + s03) * 0.25
+    val c10 = (s12 - s03) * 0.25
+    val c01 = (d12 + d03) * 0.25
+    val c11 = (d12 - d03) * 0.25
+    val rawSamples = gauss.map { gp =>
+      val tEta = c01 + c11 * gp.xi
+      val tXi = c10 + c11 * gp.eta
+      val pos = c00 + c10 * gp.xi + tEta * gp.eta
+      val jac = (tXi.cross(tEta).normSq + 1e-24).sqrt
+      val da = gp.weight * jac
+      QuadSample(pos.x, pos.y, pos.z, da)
+    }
+    val totalArea = rawSamples.foldLeft(0.0) { (sum, s) => sum + s.weight }.max(1e-20)
+    rawSamples.map { s =>
+      QuadSample(s.x, s.y, (s.z - zFree).min(0.0), s.weight / totalArea)
+    }
+  }
+}
 
-# 3D vector algebra for bilinear surface quadrature
-: v3_add ~1 c_add [ + ] ~2 ;
-: v3_scale \. ^ \~ c_scale muld , ;
-: v3_det_yz [ .~_ ] \ .~_ ~1 ~\~ * muld - ;
-: v3_cross_step ^2 v3_det_yz ~\~ [ .. \~ ~, , ] \ .. \~ ~, , ;
-: v3_fma2 [ \. v3_scale v3_add ] pair_with ;
-: v3_sum_diff . ^2 v3_add ~\~ ~ -1.0 v3_scale v3_add , ;
+// Double-precision (F64 / Metal df64) wave-mode x point-source Fourier kernel.
+case class WaveSource(x, y, z, strength)
 
-# Smooth spherical-Bessel ratio 3*j1(u)/u = 3*(sin(u) - u*cos(u))/u^3 with Maclaurin crossover at u^2 < 0.04
-: bessel_j1_ratio * 0.5 * ^ -1.0 * ~ ^ sq ^ 0.04 < ~ ^ -1.0 15120.0 / * 1.0 280.0 / + ~^ * -0.1 + * 1.0 + \~ [ ^ ^ cis . ~\~ * - 3.0 * ~ ^ sq * [ ~^ ] \ 1.0 ~ select / ] ~\ select ~, ;
+case class WaveMode(k, cosTheta, sinTheta) {
+  def pairWithSource(src) = {
+    val atten = (k * src.z).exp * src.strength
+    val phase = k * (src.x * cosTheta + src.y * sinTheta)
+    val phasor = phase.cis
+    Complex(phasor.re * atten, phasor.im * atten)
+  }
+}
 
-# Sutherland-Hodgman / Green's theorem clipped 2D polygon area below horizontal line y' <= h
-: reduce_minmax ^ 0 at [ ~1 ,^. > ~. select [ ,^. < ~. select ] \ , ] reduce ;
-: x_intercept ,^. .~_ [ .~_ ] ~\ - nonzero [ ^ . cross2 ] \ / ;
-: clamp_pt [ ^ .~_ pos? ] \ \~ ~ select ;
-: clipped_poly_area ~ cis ~, [ . [ rot_cw . ] \ - , ] ' map ^ 1 rotate [ x_intercept 0.0 , \. ^ [ clamp_pt ] ~\ [ clamp_pt ] \ cross2 ] zip 0.0 [ + ] reduce 0.5 * ^ pos? ~ 0.0 select ;
+// Smooth spherical-Bessel ratio 3*j1(u)/u = 3*(sin(u) - u*cos(u))/u^3
+// with Maclaurin crossover at u^2 < 0.04.
+def besselJ1Ratio(k, dz) = {
+  val u = k * dz * 0.5
+  val u2 = u.sq
+  val small = u2 < 0.04
+  val mac = 1.0 + u2 * (-0.1 + u2 * (1.0 / 280.0 + u2 * (-1.0 / 15120.0)))
+  val cs = u.cis
+  val num = (cs.im - u * cs.re) * 3.0
+  val u3 = u * u2
+  val exact = num / select(small, 1.0, u3)
+  val ratio = select(small, mac, exact)
+  (ratio, -u)
+}
 
-# 12-step Pegasus bracketed secant root-finder written as a fold over `12 iota`
-: pegasus_next [ . . 1 - ~ \~ \^ ~ \^ ~ ~1 [ [ ^ \~ - ] \ ] \ ,^. * pos? ~. ^ \~ rev-sub nonzero / 0.5 ~ select * + ] ~\ ;
-: pegasus_finish [ .~_ ~ ^ .~_ \~ ,^. * pos? [ ^ . + nonzero ~ .~_ ~ / ] \ [ ~ [ \. * , ] \ ] ~\ \~ select ] \^\ \~ ~ ,, ;
-: pegasus_step [ _ ] \ pegasus_next ;
-: pegasus_loop [ [ 12 ,, ] \ ] \ ' [ 12 iota ~ ] \ reduce .~_ ._ ._ ;
-: eval_area_err ^ [ ~ . [ ~ \. clipped_poly_area ] \ - ] \ ~, ;
-: eval_keep_ctx ~ \^ ~ [ eval_area_err ] \ ;
-: solve_clip_level [ , [ . cis [ rot_cw .~_ ^ , ] ' map reduce_minmax ] \^\ ] \ , \. eval_keep_ctx [ ~ ] \ eval_keep_ctx [ pegasus_step eval_area_err pegasus_finish ] pegasus_loop ;
+// Sutherland-Hodgman / Green's theorem clipped 2D polygon area below horizontal line y' <= h.
+def clippedAreaOf(rotPoly, h) = {
+  val shifted = rotPoly.map { p => Complex(p.re, p.im - h) }
+  val nextEdges = shifted.rotate(1)
+  val rawArea = shifted.zip(nextEdges).map { (a, b) =>
+    val xInt = a.cross(b) / (b.im - a.im).nonZero
+    val intercept = Complex(xInt, 0.0)
+    val aClamped = select(a.im > 0.0, intercept, a)
+    val bClamped = select(b.im > 0.0, intercept, b)
+    aClamped.cross(bClamped)
+  }.foldLeft(0.0) { (acc, term) => acc + term }
+  (rawArea * 0.5).max(0.0)
+}
 
-# === Entrypoints ===
-@g1_poly_area ^ 1 rotate [ cross2 ] zip 0.0 [ + ] reduce 0.5 * ;
-@g2_rotate_pts cis [ c_mul ] ' map ;
-@g3_quad_gauss9 , [ [ [ .. \, . ~, , [ v3_sum_diff ] pair_map . ~1 , \, , [ v3_sum_diff [ 0.25 v3_scale ] pair_map ] pair_map ] ~\ ] .\\ [ [ [ .. ~\~ ] \ ^ [ .~_ ] pair_map ~\~ ~ v3_fma2 ^ .~_ [ ~, ~ v3_fma2 ] \ \. v3_cross_step v3_cross_step v3_det_yz sum_sq2 ~ sq + 1e-30 + sqrt \~~ * , ] curry_map ] \ [ ^ 0.0 [ .~_ + ] reduce 1e-20 max ] \ ~, [ ~1 / [ ..\ - 0.0 ^2 < ~\~ select ] ~2 ,, ] curry_map ] curry_map ;
-@g4_clip_level_root solve_clip_level ;
+def clippedPolyArea(poly, angle, h) = {
+  val cs = angle.cis
+  val rotPoly = poly.map { p => p.rotateCwBy(cs) }
+  clippedAreaOf(rotPoly, h)
+}
+
+// 12-step Pegasus bracketed secant root-finder certified via `x.solves(resTol)`
+// (with `resTol` scaled to `totalArea` so F32 area rounding never false-faults on large
+// polygons and unreachable targets still fault on sub-millimeter polygons)
+// for O(1)-register Implicit-Function-Theorem reverse-mode AD (0 solver steps taped).
+def clipLevelRootOf(poly, angle, targetArea) = {
+  val cs = angle.cis
+  val rotPoly = poly.map { p => p.rotateCwBy(cs) }
+  val y0 = rotPoly(0).im
+  val (yMin, yMax) = rotPoly.foldLeft((y0, y0)) { (bounds, p) =>
+    val (lo, hi) = bounds
+    (lo.min(p.im), hi.max(p.im))
+  }
+  val totalArea = clippedAreaOf(rotPoly, yMax)
+  val fa0 = clippedAreaOf(rotPoly, yMin) - targetArea
+  val fb0 = totalArea - targetArea
+  val initBracket = PegasusBracket(yMin, fa0, yMax, fb0, 12)
+  val finalBracket = (0 until 12).foldLeft(initBracket) { (br, _) =>
+    val xNew = br.nextCandidate
+    val fNew = clippedAreaOf(rotPoly, xNew) - targetArea
+    br.updateAt(xNew, fNew)
+  }
+  val resTol = totalArea * 1e-4
+  finalBracket.b.solves(resTol) { h => clippedAreaOf(rotPoly, h) - targetArea }
+}

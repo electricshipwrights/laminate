@@ -7,293 +7,426 @@ import (
 	"testing"
 )
 
-func initTestPrimitives() {
-	SetActivePrimitives([]PrimitiveInfo{
-		{Name: "^", Category: "route", Effect: "x -- x x", Desc: "dup"},
-		{Name: "_", Category: "route", Effect: "x --", Desc: "drop"},
-		{Name: "~", Category: "route", Effect: "x y -- y x", Desc: "swap"},
-		{Name: `\`, Category: "route", Effect: "x [Q] -- ... x", Desc: "dip"},
-		{Name: ",", Category: "route", Effect: "a b -- (a, b)", Desc: "pair"},
-		{Name: ".", Category: "route", Effect: "(a, b) -- a b", Desc: "unpair"},
-		{Name: "'", Category: "route", Effect: "x [Q] -- [x Q]", Desc: "curry"},
-		{Name: "i", Category: "comb", Effect: "[Q] -- ...", Desc: "unquote"},
-		{Name: "+", Category: "arith", Effect: "a b -- c", Desc: "add"},
-		{Name: "-", Category: "arith", Effect: "a b -- c", Desc: "sub"},
-		{Name: "*", Category: "arith", Effect: "a b -- c", Desc: "mul"},
-		{Name: "/", Category: "arith", Effect: "a b -- c", Desc: "div"},
-		{Name: "sin", Category: "math", Effect: "x -- y", Desc: "sin"},
-		{Name: "map", Category: "soac", Effect: "arr [Q] -- arr'", Desc: "map"},
-		{Name: "while", Category: "ctrl", Effect: "s [C] [B] -- s'", Desc: "while"},
-	})
-}
-
-func TestTokenizeAndParseSeq(t *testing.T) {
-	initTestPrimitives()
-
-	toks, err := Tokenize(`# leading comment
-: sq ^ * ; # trailing comment
-@main 42 -3.5 1e-4 true false "hi\nthere" [ 1 + ] ;`)
+func TestScalaPrecedenceLiteralsAndBoundaryRanges(t *testing.T) {
+	// 1. Comments, scientific literals, unary/postfix precedence, and binary precedence:
+	// `a + b * c == d && e < f` -> `((a + (b * c)) == d) && (e < f)`.
+	b, err := ParseScalaBody(`a + b * c == d && e < f`, "a", "b", "c", "d", "e", "f")
 	if err != nil {
-		t.Fatalf("Tokenize failed: %v", err)
+		t.Fatalf("ParseScalaBody precedence failed: %v", err)
 	}
-	if len(toks) != 17 {
-		t.Fatalf("expected 17 tokens, got %d: %v", len(toks), toks)
-	}
-
-	if _, err := Tokenize(`"unterminated`); err == nil {
-		t.Fatalf("expected error on unterminated string literal")
-	}
-	if _, err := Tokenize(`"unterminated\`); err == nil {
-		t.Fatalf("expected error on unterminated string escape")
+	if b.Result.Op != OpAnd ||
+		b.Result.Receiver.Op != OpEq ||
+		b.Result.Receiver.Receiver.Op != OpAdd ||
+		b.Result.Receiver.Receiver.Args[0].Op != OpMul ||
+		b.Result.Args[0].Op != OpLt {
+		t.Fatalf("unexpected precedence AST: %+v", b.Result)
 	}
 
-	nodes, err := ParseSeq(`10 -2.5 true false "abc" [ ^ + ] [ ]`)
-	if err != nil {
-		t.Fatalf("ParseSeq failed: %v", err)
-	}
-	if len(nodes) != 7 {
-		t.Fatalf("expected 7 nodes, got %d", len(nodes))
-	}
-	gotFmt := FormatSeq(nodes)
-	wantFmt := `10 -2.5 true false "abc" [ ^ + ] [ ]`
-	if gotFmt != wantFmt {
-		t.Fatalf("FormatSeq mismatch:\n got: %s\nwant: %s", gotFmt, wantFmt)
-	}
+	// 2. Boundary float literals `0.0`, `-0.0`, `1e-28`, `1e35` accepted at `F64` (`Buf[Complex[F64], N]`).
+	lamSrc := `
+package geomtest
 
-	for _, bad := range []string{`[ 1 +`, `1 + ]`, `1 ; 2`, `.25`} {
-		if _, err := ParseSeq(bad); err == nil {
-			t.Fatalf("expected ParseSeq error on %q", bad)
-		}
-	}
+case class Complex(re, im) {
+  def +(other) = Complex(re + other.re, im + other.im)
 }
-
-func TestParseCorpusValidationAndDAGSort(t *testing.T) {
-	initTestPrimitives()
-
-	// Out-of-order definitions should sort topologically into [~^, sq, hypot2].
-	src := `
-: hypot2 ~^ _ sq ~ sq + ;
-: sq ^ * ;
-: ~^ [ ^ ] \ ~ ;
-@entry 3.0 4.0 hypot2 ;
 `
-	c, err := ParseCorpus(src)
-	if err != nil {
-		t.Fatalf("ParseCorpus failed: %v", err)
-	}
-	if len(c.Dict) != 3 || c.Dict[0].Name != "sq" || c.Dict[1].Name != "~^" || c.Dict[2].Name != "hypot2" {
-		t.Fatalf("unexpected topological order: %+v", c.Dict)
-	}
-	cp := c.Clone()
-	cp.Dict[0].Name = "mutated"
-	if c.Dict[0].Name != "sq" {
-		t.Fatalf("Clone did not deep-copy Dict slice")
+	laySrc := `
+package geomtest
+
+/* Multi-line block
+   comment */
+kernel def widen[N](pts: Buf[Complex[F64], N]): Complex[F64] = {
+  val z = pts(0) + Complex(0.0 + -0.0 + 1e-28, 1e35)
+  z
+}
+`
+	if _, err := ParseScalaLayWithCompanion(lamSrc, laySrc); err != nil {
+		t.Fatalf("boundary float literals and Buf[Complex[F64], N] should typecheck: %v", err)
 	}
 
-	// FormatCorpus round-trip
-	formatted := FormatCorpus(c)
-	c2, err := ParseCorpus(formatted)
-	if err != nil {
-		t.Fatalf("ParseCorpus(FormatCorpus) failed: %v\n%s", err, formatted)
+	// 3. ManglePackageName injective `__` mangling (§8.1).
+	if got := ManglePackageName("hydro.kochin"); got != "hydro__kochin" {
+		t.Fatalf("ManglePackageName(hydro.kochin) = %q, want hydro__kochin", got)
 	}
-	if len(c2.Dict) != len(c.Dict) || len(c2.Solutions) != len(c.Solutions) {
-		t.Fatalf("round-trip count mismatch")
-	}
-
-	// ExpandAllToPrimitives
-	exp, err := ExpandAllToPrimitives(c)
-	if err != nil {
-		t.Fatalf("ExpandAllToPrimitives failed: %v", err)
-	}
-	if len(exp.Dict) != 0 || len(exp.Solutions) != 1 {
-		t.Fatalf("expected 0 dict words and 1 solution after expansion, got %d and %d", len(exp.Dict), len(exp.Solutions))
-	}
-	syms := map[string]bool{}
-	CollectSyms(exp.Solutions[0].Body, syms)
-	for sym := range syms {
-		if !IsPrimitive(sym) {
-			t.Fatalf("non-primitive symbol %q remained after ExpandAllToPrimitives", sym)
-		}
+	if ManglePackageName("a.b") == ManglePackageName("a_b") {
+		t.Fatalf("ManglePackageName(a.b) collided with ManglePackageName(a_b)")
 	}
 }
 
-func TestParseCorpusRejections(t *testing.T) {
-	initTestPrimitives()
-
-	cases := []struct {
+func TestScalaGrammarAndTypeRejections(t *testing.T) {
+	layCases := []struct {
 		name    string
 		src     string
 		wantSub string
 	}{
-		{"missing_name", `:`, "expected word name"},
-		{"invalid_name_at", `: @bad 1 + ;`, "invalid word name"},
-		{"literal_name_int", `: 123 1 + ;`, "cannot be a literal"},
-		{"literal_name_float", `: 1.5 1 + ;`, "cannot be a literal"},
-		{"literal_name_bool", `: true 1 + ;`, "cannot be a literal"},
-		{"leading_dot_name", `: .5 . . ;`, "ambiguous leading-dot"},
-		{"legacy_sigil_name", `: dup ^ ;`, "legacy routing word"},
-		{"redefine_prim", `: + - ;`, "cannot redefine base primitive"},
-		{"dup_word", `: a 1 + ; : a 2 + ;`, "duplicate word definition"},
-		{"dup_solution", `@p 1 ; @p 2 ;`, "duplicate solution"},
-		{"unknown_word_in_dict", `: a nope ;`, "unknown word"},
-		{"unknown_word_in_sol", `@p nope ;`, "unknown word"},
-		{"direct_cycle", `: a a ;`, "cyclic word definition"},
-		{"mutual_cycle", `: a b ; : b a ;`, "cyclic word definition"},
-		{"plumb_with_letter", `: over [ ^ ] \ ~ ;`, "pure-plumbing word"},
-		{"comp_without_letter", `: ^2 ^ * ;`, "compute word"},
-		{"unexpected_top", `123`, "unexpected top-level token"},
-		{"reserved_import_name", `: import 1 + ;`, "reserved keyword"},
-		{"import_without_dir", `import "lib.lam" ; @p 1 ;`, "without a base directory"},
-		{"import_missing_quote", `import lib.lam ;`, "expected quoted string path"},
-		{"import_empty_path", `import "" ;`, "cannot be empty"},
-		{"import_missing_semi", `import "lib.lam" @p 1 ;`, "expected ';'"},
+		{"var_rejected", `package p; kernel def f(x: F32): F32 = { var y = x; y }`, "'var'"},
+		{"while_rejected", `package p; kernel def f(x: F32): F32 = { while (x > 0.0) x }`, "'while'"},
+		{"return_rejected", `package p; kernel def f(x: F32): F32 = { return x }`, "'return'"},
+		{"match_rejected", `package p; kernel def f(x: F32): F32 = { x match { } }`, "'match'"},
+		{"double_underscore", `package p; kernel def f__bad(x: F32): F32 = x`, "'__'"},
+		{"lit_underflow_df64", `package p; kernel def f(): F64 = 1e-30`, "1e-28"},
+		{"lit_neg_underflow_df64", `package p; kernel def f(): F64 = -1e-29`, "1e-28"},
+		{"lit_overflow_df64", `package p; kernel def f(): F64 = 1e36`, "1e35"},
+		{"lit_neg_overflow_df64", `package p; kernel def f(): F64 = -3.4e38`, "1e35"},
+		{"non_assoc_cmp", `package p; kernel def f(x: F32): Bool = 0.0 < x < 1.0`, "chained"},
+		{"dead_nonfinal_expr", `package p; kernel def f(x: F32): F32 = { x + 1.0; x }`, "'val'"},
+		{"trailing_val", `package p; kernel def f(x: F32): F32 = { val y = x }`, "final"},
+		{"unbound_ident", `package p; kernel def f(x: F32): F32 = y + x`, "unbound"},
+		{"direct_cycle", `package p; def a(x: F32): F32 = a(x); kernel def k(x: F32): F32 = a(x)`, "cycl"},
+		{"mutual_cycle", `package p; def a(x: F32): F32 = b(x); def b(x: F32): F32 = a(x); kernel def k(x: F32): F32 = a(x)`, "cycl"},
+		{"unknown_method", `package p; kernel def f(x: F32): F32 = x.bogusSelector`, "bogusSelector"},
+		{"leading_dot_float", `package p; kernel def f(): F32 = .5`, `"."`},
+		{"unbound_return_dim", `package p; kernel def f(x: F32): Buf[F32, N] = (0 until 4).map { _ => x }.toBuf`, "N"},
+		{"product_dim_buf", `package p; kernel def f[N](xs: Buf[F32, N*N]): F32 = 0.0f`, "']'"},
+		{"arr_product_dim_slot", `package p; case class Bad[N](a: Arr[F32, N*N]); kernel def f(): F32 = 0.0f`, "']'"},
+		{"int_param_type_in_lay", `package p; kernel def f(n: Int): I32 = n`, "Int"},
+		{"float_param_type_in_lay", `package p; kernel def f(x: Float): F32 = x`, "Float"},
+		{"this_inside_kernel", `package p; kernel def f(x: F32): F32 = this`, "this"},
+		{"package_name_as_value", `package p; kernel def f(x: F32): F32 = p`, "unbound"},
+		{"reserved_grad_shape", `package p; case class Foo__Grad(x: F32); kernel def f(x: F32): F32 = x`, "'__'"},
+		{"self_read_in_initializer", `package p; kernel def f(x: F32): F32 = { val y = y + 1.0f; y }`, "unbound"},
+		{"outer_mutation_in_lambda", `package p; kernel def f(x: F32): F32 = { val y = x; Arr(1.0f).map { e => y = e }(0) }`, "mutable assignment"},
+		{"reserved_cast_slot_name", `package p; case class B(toF64: F32); kernel def f(): F32 = 0.0f`, "reserved"},
+		{"reserved_solves_slot_name", `package p; case class B(solves: F32); kernel def f(): F32 = 0.0f`, "reserved"},
+		{"ctor_def_overlap", `package p; case class Complex(re: F32, im: F32); def Complex(re: F32, im: F32): F32 = re; kernel def f(): F32 = 0.0f`, "lowercamelcase"},
 	}
 
-	for _, tc := range cases {
+	for _, tc := range layCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ParseCorpus(tc.src)
-			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
-				t.Fatalf("ParseCorpus(%q): got err=%v, want substring %q", tc.src, err, tc.wantSub)
+			_, err := ParseScalaLay(tc.src)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
+				t.Fatalf("ParseScalaLay(%s): got err=%v, want substring %q", tc.name, err, tc.wantSub)
 			}
 		})
 	}
+
+	// Companion `.lam` + `.lay` field-mismatch rejection:
+	if _, err := ParseScalaLayWithCompanion(
+		`package p; case class Pair(a, b)`,
+		`package p; case class Pair(a: F32, c: F32); kernel def k(p: Pair): F32 = p.a`,
+	); err == nil || !strings.Contains(err.Error(), "Pair") {
+		t.Fatalf("expected companion field-name mismatch rejection, got %v", err)
+	}
+
+	// Multi-file import cycle (both wildcard and module-qualified) + duplicate case class across packages + bundled `stdlib` resolution outside repo:
+	tmpDir := t.TempDir()
+	aPath := filepath.Join(tmpDir, "a.lam")
+	bPath := filepath.Join(tmpDir, "b.lam")
+	if err := os.WriteFile(aPath, []byte("package a\nimport b as B\ndef fa(x) = B.fb(x)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte("package b\nimport a as A\ndef fb(x) = A.fa(x)\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadScalaLamFile(aPath); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycl") {
+		t.Fatalf("expected multi-file qualified import cycle rejection, got %v", err)
+	}
+
+	dupDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dupDir, "laminate.toml"), []byte("[workspace]\nname = \"dup\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dupDir, "p1.lam"), []byte("package p1\ncase class Shared(x)\ndef f1(s) = s.x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dupDir, "p2.lam"), []byte("package p2\ncase class Shared(y)\ndef f2(s) = s.y\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	appDup := filepath.Join(dupDir, "app.lay")
+	if err := os.WriteFile(appDup, []byte("package app\nimport p1 as P1\nimport p2 as P2\nkernel def k(x: F32): F32 = x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCorpusFile(appDup); err == nil || !strings.Contains(err.Error(), "duplicate case class") {
+		t.Fatalf("expected duplicate case class across packages rejection, got %v", err)
+	}
+
+	extDir := t.TempDir()
+	extLay := filepath.Join(extDir, "standalone.lay")
+	if err := os.WriteFile(extLay, []byte(`
+package standalone
+import stdlib.math.*
+import stdlib.complex.*
+kernel def unitCis(theta: F32): Complex[F32] = theta.cis
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCorpusFile(extLay); err != nil {
+		t.Fatalf("expected bundled stdlib to resolve outside repo without -stdlib flag, got: %v", err)
+	}
+
+	// Built-in primitive redefinition rejected in `.lam`:
+	if _, err := ParseScalaLam(`
+package p
+extension (x: Float) {
+  def +(other) = other
+}
+`); err == nil || !strings.Contains(err.Error(), "built-in") {
+		t.Fatalf("expected primitive redefinition rejection, got %v", err)
+	}
 }
 
-func TestLedgerAndWordStats(t *testing.T) {
-	initTestPrimitives()
+func TestDAGSortAndIdentifierLengthInvariantLedger(t *testing.T) {
+	lamSrc := `
+package geometry
 
-	c, err := ParseCorpus(`
-: ~^ [ ^ ] \ ~ ;
-: scale_sin sin * ;
-@p ~^ scale_sin [ 1.0 + ] map ;
-`)
+case class Complex(re, im) {
+  def normSq = re.sq + im.sq
+}
+
+extension (theta: Float) {
+  def cis = Complex(theta.cos, theta.sin)
+}
+
+extension (x: Num) {
+  def sq = x * x
+}
+`
+	laySrc := `
+package geometry
+
+kernel def rotatePoints[N](pts: Buf[Complex[F32], N], phi: F32): Buf[Complex[F32], N] = {
+  val rot = phi.cis
+  pts.map { p => Complex(rot.re * p.re - rot.im * p.im, rot.re * p.im + rot.im * p.re) }
+}
+`
+	c, err := ParseScalaLayWithCompanion(lamSrc, laySrc)
 	if err != nil {
-		t.Fatalf("ParseCorpus: %v", err)
+		t.Fatalf("ParseScalaLayWithCompanion: %v", err)
 	}
-	led := c.ComputeLedger()
-	if led.PlumbWords != 1 || led.CompWords != 1 {
-		t.Fatalf("unexpected word classification: plumb=%d comp=%d", led.PlumbWords, led.CompWords)
+	// `Number>>sq` must be sorted before `Complex>>normSq` in the call DAG.
+	sqIdx, normIdx := -1, -1
+	for i, m := range c.Methods {
+		if m.Key() == "Number>>sq" {
+			sqIdx = i
+		}
+		if m.Key() == "Complex>>normSq" {
+			normIdx = i
+		}
 	}
-	if led.StaticUnits != led.ComputeUnits+led.PlumbingUnits {
-		t.Fatalf("ledger sum mismatch: %d != %d + %d", led.StaticUnits, led.ComputeUnits, led.PlumbingUnits)
+	if sqIdx < 0 || normIdx < 0 || sqIdx > normIdx {
+		t.Fatalf("expected Number>>sq (%d) before Complex>>normSq (%d)", sqIdx, normIdx)
 	}
 
-	stats := ComputeWordStats(c)
-	if len(stats) != 2 {
-		t.Fatalf("expected 2 word stats, got %d", len(stats))
+	// Identifier-length invariance of `L_static` (`ComputeUnits` and `PlumbingUnits`):
+	shortLam := `
+package s
+case class C(r, i) {
+  def m(b) = C(r * b.r - i * b.i, r * b.i + i * b.r)
+}
+`
+	shortLay := `
+package s
+kernel def k[N](a: Buf[C[F32], N], p: F32): Buf[C[F32], N] = {
+  val q = C(p.cos, p.sin)
+  a.map { z => q.m(z) }
+}
+`
+	longLam := `
+package longPackageName
+case class ComplexPhasor2D(realComponent, imaginaryComponent) {
+  def multiplyByPhasor(secondOperand) = ComplexPhasor2D(
+    realComponent * secondOperand.realComponent - imaginaryComponent * secondOperand.imaginaryComponent,
+    realComponent * secondOperand.imaginaryComponent + imaginaryComponent * secondOperand.realComponent,
+  )
+}
+`
+	longLay := `
+package longPackageName
+kernel def rotateComplexArray[NumberOfPoints](
+  inputPointArray: Buf[ComplexPhasor2D[F32], NumberOfPoints],
+  rotationAngleRadians: F32,
+): Buf[ComplexPhasor2D[F32], NumberOfPoints] = {
+  val unitRotationPhasor = ComplexPhasor2D(rotationAngleRadians.cos, rotationAngleRadians.sin)
+  inputPointArray.map { currentPoint => unitRotationPhasor.multiplyByPhasor(currentPoint) }
+}
+`
+	cShort, err := ParseScalaLayWithCompanion(shortLam, shortLay)
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion(short): %v", err)
 	}
-	if stats[0].Name != "~^" || !stats[0].IsPlumbing || stats[0].Tag != "[plumb]" || stats[0].Uses != 1 {
-		t.Fatalf("unexpected stat[0]: %+v", stats[0])
+	cLong, err := ParseScalaLayWithCompanion(longLam, longLay)
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion(long): %v", err)
 	}
-	if stats[1].Name != "scale_sin" || stats[1].IsPlumbing || stats[1].Tag != "[comp]" || stats[1].Uses != 1 {
-		t.Fatalf("unexpected stat[1]: %+v", stats[1])
+	lShort := cShort.ComputeLedger()
+	lLong := cLong.ComputeLedger()
+	if lShort.ComputeUnits != lLong.ComputeUnits || lShort.PlumbingUnits != lLong.PlumbingUnits {
+		t.Fatalf("L_static is NOT identifier-length-invariant: short=(%d, %d) vs long=(%d, %d)",
+			lShort.ComputeUnits, lShort.PlumbingUnits, lLong.ComputeUnits, lLong.PlumbingUnits)
 	}
 }
 
-func TestModuleImportsDiamondAndTreeShaking(t *testing.T) {
-	initTestPrimitives()
+func TestPackagesDiamondTreeShakingCompanionAndStratification(t *testing.T) {
 	dir := t.TempDir()
 	stdDir := filepath.Join(dir, "stdlib")
 	appDir := filepath.Join(dir, "app")
-	if err := os.MkdirAll(stdDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(appDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	write := func(p, content string) {
-		t.Helper()
-		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+	for _, d := range []string{stdDir, appDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(dir, "laminate.toml"), "[workspace]\nname = \"ast_pkg_test\"\n")
 
-	// Base module imported via two paths (diamond: app -> {vec, trig} -> core), plus unused words.
-	write(filepath.Join(stdDir, "core.lam"), `
-: ~^ [ ^ ] \ ~ ;
-: .~_ . ~ _ ;
-: sq ^ * ;
-: unused_core 99.0 + ;
+	// 1. Diamond package import, alias, & dead-definition tree-shaking.
+	write(filepath.Join(stdDir, "math_core.lam"), `
+package stdlib.math_core
+
+extension (x: Num) {
+  def sq = x * x
+  def unusedCube = x * x * x
+}
 `)
-	write(filepath.Join(stdDir, "vec.lam"), `
-import "core.lam" ;
-: hypot_sq ~^ _ sq ~ sq + ;
-: unused_vec .~_ unused_core ;
+	write(filepath.Join(stdDir, "complex.lam"), `
+package stdlib.complex
+
+import stdlib.math_core.*
+
+case class Complex(re, im) {
+  def normSq = re.sq + im.sq
+}
+
+def complexZero() = Complex(0.0, 0.0)
+def unusedFactory(r) = Complex(r, 0.0)
 `)
-	write(filepath.Join(stdDir, "trig.lam"), `
-import "./core.lam" ;
-: sin_sq sin sq ;
-`)
-	mainPath := filepath.Join(appDir, "main.lam")
-	write(mainPath, `
-import "../stdlib/vec.lam" ;
-import "../stdlib/trig.lam" ;
-: local_fn sin_sq + ;
-@entry hypot_sq 0.5 local_fn ;
+	write(filepath.Join(stdDir, "geom_util.lam"), `
+package stdlib.geom_util
+
+import stdlib.math_core.*
+import stdlib.complex.*
+
+def unitCircleAt(theta) = Complex(theta.cos, theta.sin)
 `)
 
-	c, err := LoadCorpusFile(mainPath)
+	appPath := filepath.Join(appDir, "main.lay")
+	write(appPath, `
+package app
+
+import stdlib.math_core.*
+import stdlib.complex.*
+import stdlib.geom_util as geom
+
+kernel def distSqFromUnit(theta: F32, target: Complex[F32]): F32 = {
+  val p = geom.unitCircleAt(theta)
+  val z = complexZero()
+  Complex(p.re - target.re + z.re, p.im - target.im + z.im).normSq
+}
+`)
+
+	c, err := LoadCorpusFile(appPath)
 	if err != nil {
 		t.Fatalf("LoadCorpusFile(diamond): %v", err)
 	}
-	dm := c.DictMap()
-	for _, want := range []string{"~^", "sq", "hypot_sq", "sin_sq", "local_fn"} {
-		if _, ok := dm[want]; !ok {
-			t.Fatalf("expected reachable word %q in Dict, got %v", want, c.Dict)
-		}
+	im := c.InstanceMethodMap()
+	mm := c.ModuleMethodMap()
+	if _, ok := im["Number>>sq"]; !ok {
+		t.Fatalf("expected reachable Number>>sq")
 	}
-	for _, pruned := range []string{".~_", "unused_core", "unused_vec"} {
-		if _, ok := dm[pruned]; ok {
-			t.Fatalf("expected unused imported word %q to be tree-shaken", pruned)
-		}
+	if _, ok := mm["stdlib__complex.complexZero"]; !ok {
+		t.Fatalf("expected reachable stdlib__complex.complexZero, got %v", mm)
 	}
-	if dm["local_fn"].ImportedFrom != "" || dm["sq"].ImportedFrom == "" {
-		t.Fatalf("unexpected ImportedFrom tags: local_fn=%q sq=%q", dm["local_fn"].ImportedFrom, dm["sq"].ImportedFrom)
+	if _, ok := mm["stdlib__geom_util.unitCircleAt"]; !ok {
+		t.Fatalf("expected reachable stdlib__geom_util.unitCircleAt, got %v", mm)
+	}
+	if _, ok := im["Number>>unusedCube"]; ok {
+		t.Fatalf("expected Number>>unusedCube to be tree-shaken")
+	}
+	if _, ok := mm["stdlib__complex.unusedFactory"]; ok {
+		t.Fatalf("expected stdlib__complex.unusedFactory to be tree-shaken")
 	}
 
-	// ExtraRoots retains an otherwise-unreferenced imported word and its transitive deps.
-	cExtra, err := LoadCorpusFileWithRoots(mainPath, "unused_vec")
+	// ExtraRoots retains an otherwise-unused imported function.
+	cExtra, err := LoadCorpusFileWithRoots(appPath, "stdlib__complex.unusedFactory")
 	if err != nil {
 		t.Fatalf("LoadCorpusFileWithRoots: %v", err)
 	}
-	dmExtra := cExtra.DictMap()
-	for _, want := range []string{"unused_vec", "unused_core", ".~_"} {
-		if _, ok := dmExtra[want]; !ok {
-			t.Fatalf("expected extra-root dependency %q to be retained", want)
-		}
+	if _, ok := cExtra.ModuleMethodMap()["stdlib__complex.unusedFactory"]; !ok {
+		t.Fatalf("expected stdlib__complex.unusedFactory retained via extraRoots")
 	}
 
-	// Cyclic imports must be rejected cleanly.
-	cycA := filepath.Join(dir, "cyc_a.lam")
-	cycB := filepath.Join(dir, "cyc_b.lam")
-	write(cycA, `import "cyc_b.lam" ; : fa 1.0 + ;`)
-	write(cycB, `import "cyc_a.lam" ; : fb 2.0 + ;`)
-	if _, err := LoadCorpusFile(cycA); err == nil || !strings.Contains(err.Error(), "cyclic import") {
-		t.Fatalf("expected cyclic import error, got %v", err)
+	// 2. Same-directory `rankine.lam` + `rankine.lay` = two halves of one module `app.rankine`!
+	write(filepath.Join(appDir, "rankine.lam"), `
+package app.rankine
+
+case class Panel(area)
+
+def panelWeight(p) = p.area * 0.5
+`)
+	layPath := filepath.Join(appDir, "rankine.lay")
+	write(layPath, `
+package app.rankine
+
+def stageTotal[N](panels: Buf[Panel[F32], N]): Buf[F32, N] = {
+  panels.map { p => panelWeight(p) }
+}
+
+kernel def solvePanels[N](panels: Buf[Panel[F32], N]): Buf[F32, N] = {
+  stageTotal(panels)
+}
+`)
+	cLay, err := LoadCorpusFile(layPath)
+	if err != nil {
+		t.Fatalf("LoadCorpusFile(paired rankine.lay + rankine.lam): %v", err)
+	}
+	if cLay.Package != "app.rankine" || cLay.Module != "app__rankine" {
+		t.Fatalf("expected package app.rankine (module app__rankine), got pkg=%s mod=%s", cLay.Package, cLay.Module)
 	}
 
-	// Duplicate word across distinct modules or between local and imported must be rejected.
-	dupMod := filepath.Join(dir, "dup_mod.lam")
-	write(dupMod, `: sq ^ * ;`)
-	dupApp := filepath.Join(dir, "dup_app.lam")
-	write(dupApp, `import "stdlib/core.lam" ; import "dup_mod.lam" ; @p 2.0 sq ;`)
-	if _, err := LoadCorpusFile(dupApp); err == nil || !strings.Contains(err.Error(), "duplicate imported word") {
-		t.Fatalf("expected duplicate imported word error, got %v", err)
+	// 3. `.lam` importing `.lay`-only package must fail stratification (§2.3).
+	write(filepath.Join(appDir, "only_lay.lay"), `
+package app.only_lay
+kernel def k(x: F32): F32 = x
+`)
+	badStrat := filepath.Join(appDir, "bad_strat.lam")
+	write(badStrat, `
+package app.bad_strat
+import app.only_lay.*
+def f(x) = x
+`)
+	if _, err := LoadCorpusFile(badStrat); err == nil || !strings.Contains(err.Error(), "stratification") {
+		t.Fatalf("expected stratification error, got %v", err)
 	}
+}
 
-	dupLocal := filepath.Join(dir, "dup_local.lam")
-	write(dupLocal, `import "stdlib/core.lam" ; : sq ^ * ; @p 2.0 sq ;`)
-	if _, err := LoadCorpusFile(dupLocal); err == nil || !strings.Contains(err.Error(), "already imported") {
-		t.Fatalf("expected local-vs-imported duplicate word error, got %v", err)
+func TestLocalValShadowingClearsPreviousShapeType(t *testing.T) {
+	lamSrc := `
+package shadow
+
+case class A(p, q)
+case class B(r)
+
+val UnitA = A(1.0, 0.0)
+
+def foo(b) = {
+  val x = A(1.0, 2.0)
+  val x = b
+  val y = A(3.0, 4.0)
+  val (y, _) = (b, 1.0)
+  val inner = {
+    val x = b
+    x.r
+  }
+  x.r + y.r + inner
+}
+`
+	laySrc := `
+package shadow
+
+kernel def entry(b: B[F32]): F32 = {
+  val ua: A[F32] = UnitA
+  foo(b) + ua.p
+}
+`
+	c, err := ParseScalaLayWithCompanion(lamSrc, laySrc)
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion failed on local val shadowing: %v", err)
 	}
-
-	// Syntax/naming errors inside an unused word of an imported module must still be caught!
-	badStd := filepath.Join(dir, "bad_std.lam")
-	write(badStd, `: good ^ * ; : over [ ^ ] \ ~ ;`)
-	useBad := filepath.Join(dir, "use_bad.lam")
-	write(useBad, `import "bad_std.lam" ; @p 2.0 good ;`)
-	if _, err := LoadCorpusFile(useBad); err == nil || !strings.Contains(err.Error(), "pure-plumbing word") {
-		t.Fatalf("expected validation error inside imported module, got %v", err)
+	if len(c.Consts) == 0 || c.Consts[0].Value.SendKind != SendShapeCtor {
+		t.Fatalf("expected post-DAG Consts[0] to retain SendShapeCtor, got %+v", c.Consts)
 	}
 }

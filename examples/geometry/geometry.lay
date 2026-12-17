@@ -1,0 +1,49 @@
+// Runtime-[N] multi-stage geometry & 2D df64 wave-spectrum layup in Laminate (.lay).
+// Companion to geometry.lam as the two halves of package geometry.
+package geometry
+
+import stdlib.complex.*
+import stdlib.vec3.*
+
+@grad
+kernel def polyArea[N](pts: Buf[Complex[F32], N]): F32 = {
+  val dims = (pts.size, 1, 1)
+  val nextPts = pts.shift3d(dims, (1, 0, 0), Halo.Periodic)
+  pts.zip(nextPts).map { (a, b) => a.cross(b) }.sum * 0.5
+}
+
+@grad
+kernel def rotatePoints[N](pts: Buf[Complex[F32], N], phi: F32): Buf[Complex[F32], N] = {
+  val rot = phi.cis
+  pts.map { p => rot * p }
+}
+
+@grad
+kernel def quadGauss9[N](
+  panels: Buf[Panel[Vec3[F32]], N],
+  gauss:  Arr[GaussPt[F32], 9],
+  zFree:  F32,
+): Buf[Arr[QuadSample[F32], 9], N] = {
+  panels.map { panel => panel.gauss9At(gauss, zFree) }
+}
+
+@grad
+kernel def clipLevelRoot(
+  poly:       Arr[Complex[F32], 4],
+  angle:      F32,
+  targetArea: F32,
+): F32 = {
+  clipLevelRootOf(poly, angle, targetArea)
+}
+
+@grad
+kernel def waveSpectrumWeights[M, P](
+  weights: Buf[F64, M],
+  modes:   Buf[WaveMode[F64], M],
+  sources: Buf[WaveSource[F64], P],
+): F64 = {
+  val amps = modes.reduce2d(sources, Complex(0.0, 0.0)) { (mode, src) =>
+    mode.pairWithSource(src)
+  }
+  weights.zip(amps).map { (w, z) => w * z.normSq }.sum
+}

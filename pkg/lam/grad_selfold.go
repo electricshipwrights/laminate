@@ -1,47 +1,48 @@
 package lam
 
 import (
-	"fmt"
-
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
 
 // =============================================================================
-// Selection folds: reverse-mode AD for `reduce` bodies such as max, min, argmax,
-// "last element matching a condition".
+// Selection Folds in ANF Value Smalltalk (`max`, `min`, `argmax`, range `(min, max)`,
+// "last element matching a condition"):
 //
-// A selection fold is one where every float leaf of the accumulator is, after each
-// step, either unchanged or replaced by a value that has no differentiable dependence
-// on the accumulator (it may depend on it through comparisons). The result is then
-// always "the candidate produced at step w", so the gradient goes to element w alone.
-//
-// Forward runs an augmented fold over `zip(arr, iota)` in which each float leaf v is
-// carried as `(v, (w, snap))`: w is the step that last set it (-1 = still the initial
-// value) and snap is the plain accumulator just before that step. Backward re-evaluates
-// the body's VJP once per leaf at `(snap, arr[w])` and scatters it with a one-hot map.
+// Recognizes fold bodies where every float leaf `k` of the accumulator is
+// either kept unchanged (`selS(k)`) or replaced by a value with zero differentiable
+// dependence on the accumulator (`selN` — comparisons against `acc` are allowed).
 // =============================================================================
 
 type selTag int
 
 const (
 	selN selTag = iota // no differentiable dependence on the accumulator
-	selT               // differentiable dependence on the accumulator ("tainted")
-	selS               // an accumulator leaf, kept or replaced; carried as (v, (w, snap))
+	selT               // tainted by differentiable arithmetic dependence on the accumulator
+	selS               // accumulator float leaf `Leaf`, carried as `{ val. { winnerIdx. snap } }`
 )
 
 type selItem struct {
-	Shape       Shape
-	Left, Right *selItem
-	Tag         selTag // float leaves and arrays
-	Leaf        int    // accumulator leaf index when Tag == selS
+	Shape  Shape
+	Left   *selItem
+	Right  *selItem
+	Fields []selItem
+	Tag    selTag
+	Leaf   int
 }
 
 func selPlain(s Shape, tag selTag) selItem {
 	switch s.Kind {
 	case KindPair:
-		l, r := selPlain(*s.Left, tag), selPlain(*s.Right, tag)
+		l := selPlain(*s.Left, tag)
+		r := selPlain(*s.Right, tag)
 		return selItem{Shape: s, Left: &l, Right: &r}
-	case KindFloat, KindArray:
+	case KindShape:
+		flds := make([]selItem, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			flds[i] = selPlain(sl, tag)
+		}
+		return selItem{Shape: s, Fields: flds}
+	case KindFloat, KindFloat64, KindFloatLit, KindArray:
 		return selItem{Shape: s, Tag: tag}
 	}
 	return selItem{Shape: s}
@@ -53,7 +54,13 @@ func selAcc(s Shape, next *int) selItem {
 		l := selAcc(*s.Left, next)
 		r := selAcc(*s.Right, next)
 		return selItem{Shape: s, Left: &l, Right: &r}
-	case KindFloat:
+	case KindShape:
+		flds := make([]selItem, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			flds[i] = selAcc(sl, next)
+		}
+		return selItem{Shape: s, Fields: flds}
+	case KindFloat, KindFloat64, KindFloatLit:
 		k := *next
 		*next++
 		return selItem{Shape: s, Tag: selS, Leaf: k}
@@ -65,85 +72,28 @@ func (it selItem) tainted() bool {
 	if it.Left != nil {
 		return it.Left.tainted() || it.Right.tainted()
 	}
-	return it.Tag != selN
-}
-
-func countFloatLeaves(s Shape) int {
-	switch s.Kind {
-	case KindPair:
-		return countFloatLeaves(*s.Left) + countFloatLeaves(*s.Right)
-	case KindFloat:
-		return 1
-	}
-	return 0
-}
-
-func sym(names ...string) []ast.Node {
-	out := make([]ast.Node, len(names))
-	for i, n := range names {
-		out[i] = ast.SymNode(n)
-	}
-	return out
-}
-
-func cat(parts ...[]ast.Node) []ast.Node {
-	var out []ast.Node
-	for _, p := range parts {
-		out = append(out, p...)
-	}
-	return out
-}
-
-func quot(parts ...[]ast.Node) []ast.Node {
-	return []ast.Node{ast.QuotNode(cat(parts...))}
-}
-
-func dip(parts ...[]ast.Node) []ast.Node {
-	return dipN(1, cat(parts...))
-}
-
-type selRewriter struct {
-	stack    []selItem
-	out      []ast.Node
-	zeroSnap []ast.Node
-}
-
-func (r *selRewriter) pop() (selItem, bool) {
-	if len(r.stack) == 0 {
-		return selItem{}, false
-	}
-	v := r.stack[len(r.stack)-1]
-	r.stack = r.stack[:len(r.stack)-1]
-	return v, true
-}
-
-// coerce returns code turning the top-of-stack value from representation `from` into `to`.
-func (r *selRewriter) coerce(from, to selItem) []ast.Node {
-	if from.Left != nil {
-		l := r.coerce(*from.Left, *to.Left)
-		rr := r.coerce(*from.Right, *to.Right)
-		if len(l) == 0 && len(rr) == 0 {
-			return nil
+	if len(it.Fields) > 0 {
+		for _, f := range it.Fields {
+			if f.tainted() {
+				return true
+			}
 		}
-		return cat(sym("."), dip(l), rr, sym(","))
+		return false
 	}
-	if from.Shape.Kind != KindFloat || from.Tag == to.Tag {
-		return nil
-	}
-	if from.Tag == selS {
-		return sym(".", "_") // drop provenance
-	}
-	if to.Tag == selS {
-		// Promote a fresh candidate: w = -2 marks "set in this step"; fixed up at the end of the step.
-		return cat([]ast.Node{ast.IntNode(-2)}, r.zeroSnap, sym(",", ","))
-	}
-	return nil
+	return it.Tag != selN
 }
 
 func selToPlain(it selItem) selItem {
 	if it.Left != nil {
 		l, r := selToPlain(*it.Left), selToPlain(*it.Right)
 		return selItem{Shape: it.Shape, Left: &l, Right: &r}
+	}
+	if len(it.Fields) > 0 {
+		flds := make([]selItem, len(it.Fields))
+		for i, f := range it.Fields {
+			flds[i] = selToPlain(f)
+		}
+		return selItem{Shape: it.Shape, Fields: flds}
 	}
 	if it.Tag == selS {
 		return selItem{Shape: it.Shape, Tag: selT}
@@ -152,10 +102,21 @@ func selToPlain(it selItem) selItem {
 }
 
 func selMerge(a, b selItem) (selItem, bool) {
-	if a.Left != nil {
+	if a.Left != nil && b.Left != nil {
 		l, ok1 := selMerge(*a.Left, *b.Left)
 		r, ok2 := selMerge(*a.Right, *b.Right)
 		return selItem{Shape: a.Shape, Left: &l, Right: &r}, ok1 && ok2
+	}
+	if len(a.Fields) > 0 && len(b.Fields) == len(a.Fields) {
+		flds := make([]selItem, len(a.Fields))
+		for i := range a.Fields {
+			m, ok := selMerge(a.Fields[i], b.Fields[i])
+			if !ok {
+				return selItem{}, false
+			}
+			flds[i] = m
+		}
+		return selItem{Shape: a.Shape, Fields: flds}, true
 	}
 	switch {
 	case a.Tag == selS && b.Tag == selS:
@@ -170,502 +131,678 @@ func selMerge(a, b selItem) (selItem, bool) {
 	return a, true
 }
 
-var selArity = map[string]int{
-	"+": 2, "-": 2, "*": 2, "/": 2, "%": 2, "=": 2, "<": 2, ">": 2, "and": 2, "or": 2, "at": 2, "rotate": 2,
-	"sin": 1, "cos": 1, "exp": 1, "sqrt": 1, "not": 1, "length": 1, "iota": 1,
-	"slice": 3, "shift3d": 3,
+func countFloatLeaves(s Shape) int {
+	switch s.Kind {
+	case KindFloat, KindFloat64, KindFloatLit:
+		return 1
+	case KindPair:
+		return countFloatLeaves(*s.Left) + countFloatLeaves(*s.Right)
+	case KindShape:
+		n := 0
+		for _, sl := range s.SlotShapes {
+			n += countFloatLeaves(sl)
+		}
+		return n
+	}
+	return 0
 }
 
-// opaque handles an operation that consumes `n` plain values and is emitted unchanged.
-func (r *selRewriter) opaque(n int, nodes []ast.Node) bool {
-	if len(r.stack) < n {
-		return false
+// selItemRuntimeShape returns the actual Value Smalltalk Tuple/scalar Shape used to carry `it` at runtime
+// (converting any `KindShape` that holds augmented `selS` float leaves into an anonymous right-nested Tuple).
+func selItemRuntimeShape(it selItem, accShape Shape) Shape {
+	if it.Left != nil {
+		return PairShape(selItemRuntimeShape(*it.Left, accShape), selItemRuntimeShape(*it.Right, accShape))
 	}
-	ins := r.stack[len(r.stack)-n:]
-	taint := false
-	sub := &dfState{dict: map[string][]ast.Node{}}
-	for i, in := range ins {
-		taint = taint || in.tainted()
-		r.out = append(r.out, dipN(n-1-i, r.coerce(in, selToPlain(in)))...)
-		sub.push(dfItem{Shape: in.Shape})
-	}
-	if err := sub.evalSeq(nodes); err != nil {
-		return false
-	}
-	r.stack = r.stack[:len(r.stack)-n]
-	tag := selN
-	if taint {
-		tag = selT
-	}
-	for _, o := range sub.stack {
-		if o.IsQuot {
-			return false
+	if len(it.Fields) > 0 {
+		if !hasAnySelS(it) {
+			return it.Shape
 		}
-		r.stack = append(r.stack, selPlain(o.Shape, tag))
+		if len(it.Fields) == 1 {
+			return selItemRuntimeShape(it.Fields[0], accShape)
+		}
+		shs := make([]Shape, len(it.Fields))
+		for i, f := range it.Fields {
+			shs[i] = selItemRuntimeShape(f, accShape)
+		}
+		return TupleShape(shs)
 	}
-	r.out = append(r.out, ast.CloneNodes(nodes)...)
-	return true
+	if IsFloatKind(it.Shape.Kind) && it.Tag == selS {
+		return PairShape(it.Shape, PairShape(ScalarShape(KindInt), accShape))
+	}
+	return it.Shape
 }
 
-func (r *selRewriter) evalSeq(nodes []ast.Node) bool {
-	for i := 0; i < len(nodes); i++ {
-		n := nodes[i]
-		if n.IsQuot {
-			if i+1 >= len(nodes) || nodes[i+1].IsQuot || nodes[i+1].Atom != ast.AtomSym {
-				return false
+func hasAnySelS(it selItem) bool {
+	if it.Left != nil {
+		return hasAnySelS(*it.Left) || hasAnySelS(*it.Right)
+	}
+	if len(it.Fields) > 0 {
+		for _, f := range it.Fields {
+			if hasAnySelS(f) {
+				return true
 			}
-			op := nodes[i+1].Sym
-			switch {
-			case op == `\`:
-				x, ok := r.pop()
-				if !ok {
-					return false
-				}
-				saved := r.out
-				r.out = nil
-				if !r.evalSeq(n.Items) {
-					return false
-				}
-				inner := r.out
-				r.out = append(saved, ast.QuotNode(inner), ast.SymNode(`\`))
-				r.stack = append(r.stack, x)
-				i++
-			case op == "map":
-				if !r.opaque(1, nodes[i:i+2]) {
-					return false
-				}
-				i++
-			case op == "zip" || op == "reduce":
-				if !r.opaque(2, nodes[i:i+2]) {
-					return false
-				}
-				i++
-			case op == "'" && i+2 < len(nodes) && !nodes[i+2].IsQuot && nodes[i+2].Sym == "map":
-				if !r.opaque(2, nodes[i:i+3]) {
-					return false
-				}
-				i += 2
-			case op == "'" && i+2 < len(nodes) && !nodes[i+2].IsQuot && nodes[i+2].Sym == "reduce":
-				if !r.opaque(3, nodes[i:i+3]) {
-					return false
-				}
-				i += 2
-			default:
-				return false
-			}
-			continue
 		}
-		if n.Atom != ast.AtomSym {
-			var sh Shape
-			switch n.Atom {
-			case ast.AtomInt:
-				sh = ScalarShape(KindInt)
-			case ast.AtomFloat:
-				sh = ScalarShape(KindFloat)
-			case ast.AtomBool:
-				sh = ScalarShape(KindBool)
-			default:
-				return false
-			}
-			r.out = append(r.out, n.Clone())
-			r.stack = append(r.stack, selPlain(sh, selN))
-			continue
+		return false
+	}
+	return it.Tag == selS
+}
+
+func selCoerceExpr(g *astGen, expr ast.Expr, from, to selItem, zeroAccExpr ast.Expr) ast.Expr {
+	if from.Left != nil && to.Left != nil {
+		if !hasAnySelS(from) && !hasAnySelS(to) {
+			return expr
 		}
-		switch n.Sym {
-		case "^":
-			v, ok := r.pop()
+		v := g.bind("sc", expr)
+		l, r := g.unpackPair(v)
+		cl := selCoerceExpr(g, l, *from.Left, *to.Left, zeroAccExpr)
+		cr := selCoerceExpr(g, r, *from.Right, *to.Right, zeroAccExpr)
+		return astTuple2(cl, cr)
+	}
+	if len(from.Fields) > 0 && len(to.Fields) == len(from.Fields) {
+		fromAug := hasAnySelS(from)
+		toAug := hasAnySelS(to)
+		if !fromAug && !toAug {
+			return expr
+		}
+		v := g.bind("shc", expr)
+		var fExprs []ast.Expr
+		if fromAug {
+			if len(from.Fields) == 1 {
+				fExprs = []ast.Expr{v}
+			} else {
+				shs := make([]Shape, len(from.Fields))
+				fExprs = unpackTapeTupleExpr(g, v, shs)
+			}
+		} else {
+			fExprs = make([]ast.Expr, len(from.Fields))
+			for i, sn := range from.Shape.SlotNames {
+				fExprs[i] = astSlotRead(v, sn)
+			}
+		}
+		cExprs := make([]ast.Expr, len(from.Fields))
+		for i := range from.Fields {
+			cExprs[i] = selCoerceExpr(g, fExprs[i], from.Fields[i], to.Fields[i], zeroAccExpr)
+		}
+		if toAug {
+			if len(cExprs) == 1 {
+				return cExprs[0]
+			}
+			return packTapeTupleExpr(cExprs)
+		}
+		return astShapeCtor(to.Shape, cExprs)
+	}
+	if !IsFloatKind(from.Shape.Kind) || from.Tag == to.Tag {
+		return expr
+	}
+	if from.Tag == selS {
+		// Strip provenance `{ val. { w. snap } } -> val`
+		l, _ := g.unpackPair(g.bind("sp", expr))
+		return l
+	}
+	if to.Tag == selS {
+		// Promote fresh candidate `val -> { val. { -2. zeroAcc } }`
+		return astTuple2(expr, astTuple2(astInt(-2), zeroAccExpr))
+	}
+	return expr
+}
+
+// selPromoteInit replaces every float leaf `v` of `initExpr` (`s`) with `{ v. { -1. fullInitExpr } }`.
+func selPromoteInit(g *astGen, expr ast.Expr, it selItem, fullInitExpr ast.Expr) ast.Expr {
+	if it.Left != nil {
+		v := g.bind("pi", expr)
+		l, r := g.unpackPair(v)
+		return astTuple2(selPromoteInit(g, l, *it.Left, fullInitExpr), selPromoteInit(g, r, *it.Right, fullInitExpr))
+	}
+	if len(it.Fields) > 0 {
+		if !hasAnySelS(it) {
+			return expr
+		}
+		v := g.bind("pis", expr)
+		parts := make([]ast.Expr, len(it.Fields))
+		for i, sn := range it.Shape.SlotNames {
+			parts[i] = selPromoteInit(g, astSlotRead(v, sn), it.Fields[i], fullInitExpr)
+		}
+		if len(parts) == 1 {
+			return parts[0]
+		}
+		return packTapeTupleExpr(parts)
+	}
+	if IsFloatKind(it.Shape.Kind) && it.Tag == selS {
+		return astTuple2(expr, astTuple2(astInt(-1), fullInitExpr))
+	}
+	return expr
+}
+
+// selFixStepLeaves updates any leaf in `augExpr` (`it`) whose `w == -2` to `{ v. { stepIdx. plainAcc } }`.
+func selFixStepLeaves(g *astGen, augExpr ast.Expr, it selItem, stepIdxExpr, plainAccExpr ast.Expr) ast.Expr {
+	if it.Left != nil {
+		if !hasAnySelS(it) {
+			return augExpr
+		}
+		v := g.bind("fx", augExpr)
+		l, r := g.unpackPair(v)
+		return astTuple2(
+			selFixStepLeaves(g, l, *it.Left, stepIdxExpr, plainAccExpr),
+			selFixStepLeaves(g, r, *it.Right, stepIdxExpr, plainAccExpr),
+		)
+	}
+	if len(it.Fields) > 0 {
+		if !hasAnySelS(it) {
+			return augExpr
+		}
+		v := g.bind("fxs", augExpr)
+		var parts []ast.Expr
+		if len(it.Fields) == 1 {
+			parts = []ast.Expr{v}
+		} else {
+			parts = unpackTapeTupleExpr(g, v, make([]Shape, len(it.Fields)))
+		}
+		fixed := make([]ast.Expr, len(parts))
+		for i := range parts {
+			fixed[i] = selFixStepLeaves(g, parts[i], it.Fields[i], stepIdxExpr, plainAccExpr)
+		}
+		if len(fixed) == 1 {
+			return fixed[0]
+		}
+		return packTapeTupleExpr(fixed)
+	}
+	if IsFloatKind(it.Shape.Kind) && it.Tag == selS {
+		val, prov := g.unpackPair(g.bind("fl", augExpr))
+		wOld, _ := g.unpackPair(prov)
+		isNew := g.prim(ast.OpEq, wOld, astInt(-2))
+		newProv := astTuple2(stepIdxExpr, plainAccExpr)
+		chosenProv := g.prim(ast.OpSelect, isNew, newProv, prov)
+		return astTuple2(val, chosenProv)
+	}
+	return augExpr
+}
+
+// selExtractLeafProvenance extracts `(w_k, snap_k)` for float leaf `targetLeaf` from `augAccExpr` (`it`).
+func selExtractLeafProvenance(g *astGen, augAccExpr ast.Expr, it selItem, targetLeaf int) (ast.Expr, ast.Expr) {
+	if it.Left != nil {
+		nl := countFloatLeaves(it.Left.Shape)
+		l, r := g.unpackPair(g.bind("ep", augAccExpr))
+		if targetLeaf < nl {
+			return selExtractLeafProvenance(g, l, *it.Left, targetLeaf)
+		}
+		return selExtractLeafProvenance(g, r, *it.Right, targetLeaf)
+	}
+	if len(it.Fields) > 0 {
+		v := g.bind("eps", augAccExpr)
+		var parts []ast.Expr
+		if len(it.Fields) == 1 {
+			parts = []ast.Expr{v}
+		} else {
+			parts = unpackTapeTupleExpr(g, v, make([]Shape, len(it.Fields)))
+		}
+		for i, f := range it.Fields {
+			if containsSelLeaf(f, targetLeaf) {
+				return selExtractLeafProvenance(g, parts[i], f, targetLeaf)
+			}
+		}
+	}
+	_, prov := g.unpackPair(g.bind("el", augAccExpr))
+	return g.unpackPair(prov)
+}
+
+func containsSelLeaf(it selItem, targetLeaf int) bool {
+	if it.Left != nil {
+		return containsSelLeaf(*it.Left, targetLeaf) || containsSelLeaf(*it.Right, targetLeaf)
+	}
+	if len(it.Fields) > 0 {
+		for _, f := range it.Fields {
+			if containsSelLeaf(f, targetLeaf) {
+				return true
+			}
+		}
+		return false
+	}
+	return it.Tag == selS && it.Leaf == targetLeaf
+}
+
+// selMaskCotangent zeroes every float leaf of `dv` (`cotSh`) except float leaf `keepLeaf` (using `ZeroCot`/`0`/`false` on non-float leaves).
+func selMaskCotangent(g *astGen, dv ast.Expr, cotSh Shape, keepLeaf int, curLeaf *int) ast.Expr {
+	switch cotSh.Kind {
+	case KindZeroCot:
+		return astZeroCot()
+	case KindInt:
+		return astInt(0)
+	case KindBool:
+		return astBool(false)
+	case KindFloat, KindFloatLit:
+		idx := *curLeaf
+		*curLeaf++
+		if idx == keepLeaf {
+			return dv
+		}
+		return astFloat(0.0)
+	case KindFloat64:
+		idx := *curLeaf
+		*curLeaf++
+		if idx == keepLeaf {
+			return dv
+		}
+		return g.prim(ast.OpToF64, astFloat(0.0))
+	case KindPair:
+		l, r := g.unpackPair(g.bind("mp", dv))
+		ml := selMaskCotangent(g, l, *cotSh.Left, keepLeaf, curLeaf)
+		mr := selMaskCotangent(g, r, *cotSh.Right, keepLeaf, curLeaf)
+		return astTuple2(ml, mr)
+	case KindShape:
+		v := g.bind("ms", dv)
+		flds := make([]ast.Expr, len(cotSh.SlotShapes))
+		for i, sl := range cotSh.SlotShapes {
+			flds[i] = selMaskCotangent(g, astSlotRead(v, cotSh.SlotNames[i]), sl, keepLeaf, curLeaf)
+		}
+		return astShapeCtor(cotSh, flds)
+	}
+	return dv
+}
+
+type selReducePlan struct {
+	TapeShapes []Shape
+	emitFwd    func(g *astGen, arrExpr, initExpr ast.Expr, capExprs []ast.Expr, wMap map[string]ast.Expr) (ast.Expr, []ast.Expr, error)
+	emitBwd    func(g *astGen, tapeExprs []ast.Expr, dv ast.Expr, dimWitness map[string]ast.Expr) (ast.Expr, ast.Expr, []ast.Expr, error)
+}
+
+func tryPlanSelectionReduce(
+	stepFn *anfFunc,
+	arrSh Shape,
+	accSh Shape,
+	capVars []string,
+	parentAct map[string]bool,
+) (*selReducePlan, bool, error) {
+	nLeaves := countFloatLeaves(accSh)
+	if nLeaves == 0 || shapeHasArray(accSh) {
+		return nil, false, nil
+	}
+
+	// 1. Analyze ANF statements of `stepFn` to assign `selItem` tags to every variable.
+	tags := map[string]selItem{}
+	nextLeaf := 0
+	wantAccItem := selAcc(accSh, &nextLeaf)
+	tags[stepFn.Params[0].Name] = wantAccItem
+	for i := 1; i < len(stepFn.Params); i++ {
+		tags[stepFn.Params[i].Name] = selPlain(stepFn.Params[i].Shape, selN)
+	}
+
+	for _, st := range stepFn.Stmts {
+		switch st.Op {
+		case opLitInt, opLitFloat, opLitBool, opLitZeroCot:
+			tags[st.Dst] = selPlain(st.DstShape, selN)
+		case opPairMake:
+			l, r := tags[st.Args[0]], tags[st.Args[1]]
+			tags[st.Dst] = selItem{Shape: st.DstShape, Left: &l, Right: &r}
+		case opPairLeft:
+			pt := tags[st.Args[0]]
+			if pt.Left == nil {
+				return nil, false, nil
+			}
+			tags[st.Dst] = *pt.Left
+		case opPairRight:
+			pt := tags[st.Args[0]]
+			if pt.Right == nil {
+				return nil, false, nil
+			}
+			tags[st.Dst] = *pt.Right
+		case opShapeMake:
+			flds := make([]selItem, len(st.Args))
+			for i, a := range st.Args {
+				flds[i] = tags[a]
+			}
+			tags[st.Dst] = selItem{Shape: st.DstShape, Fields: flds}
+		case opShapeGet:
+			stTag := tags[st.Args[0]]
+			if st.SlotIdx >= len(stTag.Fields) {
+				return nil, false, nil
+			}
+			tags[st.Dst] = stTag.Fields[st.SlotIdx]
+		case opSelect:
+			m, ok := selMerge(tags[st.Args[1]], tags[st.Args[2]])
 			if !ok {
-				return false
+				return nil, false, nil
 			}
-			r.stack = append(r.stack, v, v)
-			r.out = append(r.out, n.Clone())
-		case "_":
-			if _, ok := r.pop(); !ok {
-				return false
-			}
-			r.out = append(r.out, n.Clone())
-		case "~":
-			b, ok1 := r.pop()
-			a, ok2 := r.pop()
-			if !ok1 || !ok2 {
-				return false
-			}
-			r.stack = append(r.stack, b, a)
-			r.out = append(r.out, n.Clone())
-		case ",":
-			b, ok1 := r.pop()
-			a, ok2 := r.pop()
-			if !ok1 || !ok2 {
-				return false
-			}
-			r.stack = append(r.stack, selItem{Shape: PairShape(a.Shape, b.Shape), Left: &a, Right: &b})
-			r.out = append(r.out, n.Clone())
-		case ".":
-			p, ok := r.pop()
-			if !ok || p.Left == nil {
-				return false
-			}
-			r.stack = append(r.stack, *p.Left, *p.Right)
-			r.out = append(r.out, n.Clone())
-		case "select":
-			f, ok1 := r.pop()
-			t, ok2 := r.pop()
-			c, ok3 := r.pop()
-			if !ok1 || !ok2 || !ok3 || c.Shape.Kind != KindBool || !t.Shape.Equal(f.Shape) {
-				return false
-			}
-			m, ok := selMerge(t, f)
-			if !ok {
-				return false
-			}
-			r.out = append(r.out, dip(r.coerce(t, m))...)
-			r.out = append(r.out, r.coerce(f, m)...)
-			r.out = append(r.out, n.Clone())
-			r.stack = append(r.stack, m)
+			tags[st.Dst] = m
+		case opBranch:
+			// Keep `opBranch` folds on the general sequential scan path for simplicity.
+			return nil, false, nil
 		default:
-			ar, ok := selArity[n.Sym]
-			if !ok || !r.opaque(ar, nodes[i:i+1]) {
-				return false
+			tainted := false
+			for _, a := range st.Args {
+				if tags[a].tainted() {
+					tainted = true
+				}
 			}
+			for _, c := range st.Captures {
+				if tags[c].tainted() {
+					tainted = true
+				}
+			}
+			tag := selN
+			if tainted && shapeHasFloat(st.DstShape) {
+				tag = selT
+			}
+			tags[st.Dst] = selPlain(st.DstShape, tag)
 		}
 	}
-	return true
-}
 
-// selAugShape is the accumulator shape with every float leaf v replaced by (v, (w, snap)).
-func selAugShape(s, acc Shape) Shape {
-	switch s.Kind {
-	case KindPair:
-		return PairShape(selAugShape(*s.Left, acc), selAugShape(*s.Right, acc))
-	case KindFloat:
-		return PairShape(s, PairShape(ScalarShape(KindInt), acc))
-	}
-	return s
-}
-
-// selAugToPlain: `augmented -- plain`.
-func selAugToPlain(s Shape) []ast.Node {
-	switch s.Kind {
-	case KindPair:
-		l, r := selAugToPlain(*s.Left), selAugToPlain(*s.Right)
-		if len(l) == 0 && len(r) == 0 {
-			return nil
-		}
-		return cat(sym("."), dip(l), r, sym(","))
-	case KindFloat:
-		return sym(".", "_")
-	}
-	return nil
-}
-
-// selWithAux: `x aux -- x'`, applying `leaf` (`leaf aux -- leaf'`) at every float leaf of x.
-func selWithAux(s Shape, leaf []ast.Node) []ast.Node {
-	if countFloatLeaves(s) == 0 {
-		return sym("_")
-	}
-	if s.Kind == KindPair {
-		return cat(dip(sym(".")), sym("^"), dip(sym("~")),
-			dipN(2, selWithAux(*s.Left, leaf)), selWithAux(*s.Right, leaf), sym(","))
-	}
-	return leaf
-}
-
-// selZip2: `x y -- z`, applying `leaf` (`xleaf yleaf -- zleaf`) at every float leaf; elsewhere x is kept.
-func selZip2(s Shape, leaf []ast.Node) []ast.Node {
-	if countFloatLeaves(s) == 0 {
-		return sym("_")
-	}
-	if s.Kind == KindPair {
-		return cat(dip(sym(".")), sym("."), dip(sym("~")),
-			dipN(2, selZip2(*s.Left, leaf)), selZip2(*s.Right, leaf), sym(","))
-	}
-	return leaf
-}
-
-// selMask: `d -- d'`, zeroing every float leaf except leaf k.
-func selMask(s Shape, k int, next *int) []ast.Node {
-	switch s.Kind {
-	case KindPair:
-		l := selMask(*s.Left, k, next)
-		r := selMask(*s.Right, k, next)
-		if len(l) == 0 && len(r) == 0 {
-			return nil
-		}
-		return cat(sym("."), dip(l), r, sym(","))
-	case KindFloat:
-		i := *next
-		*next++
-		if i != k {
-			return cat(sym("_"), []ast.Node{ast.FloatNode(0)})
-		}
-	}
-	return nil
-}
-
-// selGet: `augmented -- (v, (w, snap))` for float leaf k.
-func selGet(s Shape, k int) []ast.Node {
-	if s.Kind != KindPair {
-		return nil
-	}
-	nl := countFloatLeaves(*s.Left)
-	if k < nl {
-		return cat(sym(".", "_"), selGet(*s.Left, k))
-	}
-	return cat(sym(".", "~", "_"), selGet(*s.Right, k-nl))
-}
-
-// traceSelectionReduce differentiates a selection fold. It returns handled == false (and no error)
-// when the body is not a selection fold.
-func (t *adTracer) traceSelectionReduce(body []ast.Node, arr, initV, ctx adVal, hasCtx bool) (bool, error) {
-	acc := initV.Shape
-	elem := *arr.Shape.Elem
-	nLeaves := countFloatLeaves(acc)
-	if nLeaves == 0 || shapeHasArray(acc) {
-		return false, nil
-	}
-	zeroSnap, err := ZeroShapeNodes(acc)
-	if err != nil {
-		return false, nil
-	}
-
-	// 1. Recognise the fold and rewrite its body to carry provenance.
-	next := 0
-	rw := &selRewriter{zeroSnap: zeroSnap}
-	rw.stack = []selItem{selAcc(acc, &next), selPlain(elem, selN)}
-	if hasCtx {
-		rw.stack = append(rw.stack, selPlain(ctx.Shape, selN))
-	}
-	if !rw.evalSeq(body) || len(rw.stack) != 1 || !rw.stack[0].Shape.Equal(acc) {
-		return false, nil
-	}
-	next = 0
-	want := selAcc(acc, &next)
 	var compatible func(got, want selItem) bool
 	compatible = func(got, want selItem) bool {
-		if got.Left != nil {
+		if got.Left != nil && want.Left != nil {
 			return compatible(*got.Left, *want.Left) && compatible(*got.Right, *want.Right)
 		}
-		if got.Shape.Kind != KindFloat {
+		if len(got.Fields) > 0 && len(got.Fields) == len(want.Fields) {
+			for i := range got.Fields {
+				if !compatible(got.Fields[i], want.Fields[i]) {
+					return false
+				}
+			}
+			return true
+		}
+		if !IsFloatKind(got.Shape.Kind) {
 			return true
 		}
 		return got.Tag == selN || (got.Tag == selS && got.Leaf == want.Leaf)
 	}
-	if !compatible(rw.stack[0], want) {
-		return false, nil
+	resTag := tags[stepFn.Result]
+	if !compatible(resTag, wantAccItem) {
+		return nil, false, nil
 	}
-	body2 := cat(rw.out, rw.coerce(rw.stack[0], want))
 
-	zElem, err := ZeroShapeNodes(elem)
+	// 2. Differentiate `stepFn` with `acc` INACTIVE (`Params[0].Active = false`) and `elem` + active `caps` active!
+	subForBwd := *stepFn
+	subForBwd.Params = make([]anfParam, len(stepFn.Params))
+	copy(subForBwd.Params, stepFn.Params)
+	subForBwd.Params[0].Active = false
+	subForBwd.Params[1].Active = shapeHasFloat(subForBwd.Params[1].Shape)
+	for ci, cVar := range capVars {
+		subForBwd.Params[2+ci].Active = parentAct[cVar] && shapeHasFloat(subForBwd.Params[2+ci].Shape)
+	}
+	stepConstAccAD, err := diffANFFunc(&subForBwd)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 
-	// 2. The body's own VJP with the accumulator held constant: `acc elem (ctx) d_acc' -- d_acc d_elem (d_ctx)`.
-	subStack := []adVal{makeADVal(acc, false), *arr.Elem}
-	if hasCtx {
-		subStack = append(subStack, ctx)
+	augAccRuntimeShape := selItemRuntimeShape(wantAccItem, accSh)
+	tapeShapes := []Shape{arrSh, augAccRuntimeShape}
+	for ci := range capVars {
+		tapeShapes = append(tapeShapes, stepFn.Params[2+ci].Shape)
 	}
-	sub, err := traceFirstOrderAD(body, subStack)
-	if err != nil {
-		return false, err
-	}
-	bodyVJP := cat(dip(ast.CloneNodes(sub.fwd)), sym("~", "_"), sub.buildBwdSeq())
+	plainTarget := selPlain(accSh, selN)
 
-	// 3. Per-step wrapper: `accT (elem, i) (ctx) -- accT'`.
-	lit := func(v int64) []ast.Node { return []ast.Node{ast.IntNode(v)} }
-	toPlain := selAugToPlain(acc)
-	fixLeaf := cat(dip(sym(".")), sym(".", "~", ","),
-		dip(sym("^", ".", "_"), lit(-2), sym("=", "~")),
-		sym("~", "select", ","))
-	var step []ast.Node
-	if hasCtx {
-		step = cat(dip(dip(sym("^"), toPlain, sym("~")), sym(".")), sym("~"))
-	} else {
-		step = cat(dip(sym("^"), toPlain, sym("~")), sym("."))
+	plan := &selReducePlan{
+		TapeShapes: tapeShapes,
 	}
-	step = cat(step, dip(body2), dip(sym("~")), sym(","), selWithAux(acc, fixLeaf))
 
-	// 4. Forward: `arr init (ctx) -- out saved`, saved = (arr, accT) or (arr, (accT, ctx)).
-	indexed := cat(sym("^"), iotaNodes(arr.Shape.ArrayLen), quot(sym(",")), sym("zip"))
-	promote := cat(sym("^"), selWithAux(acc, cat(lit(-1), sym("~", ",", ","))))
-	augSh := selAugShape(acc, acc)
-	var savedSh Shape
-	if hasCtx {
-		t.emitFwd(cat(
-			dip(dip(indexed), promote),
-			sym("^"), dip(quot(step), sym("'", "reduce")),
-			dip(sym("^"), toPlain, sym("~")),
-			sym(","), dip(sym("~")), sym(","),
-		)...)
-		savedSh = PairShape(arr.Shape, PairShape(augSh, ctx.Shape))
-	} else {
-		t.emitFwd(cat(
-			dip(indexed), promote,
-			quot(step), sym("reduce"),
-			sym("^"), toPlain,
-			dip(sym(",")), sym("~"),
-		)...)
-		savedSh = PairShape(arr.Shape, augSh)
-	}
-	active := initV.AnyActive() || arr.AnyActive() || (hasCtx && ctx.AnyActive())
-	t.push(makeADVal(acc, active))
-	t.pushTapeFwd(len(t.stack), savedSh)
-	tc := len(t.tapeShapes)
-
-	// 5. Backward: `d_out saved -- d_arr d_init (d_ctx)`.
-	clamp := cat(sym("^"), lit(0), sym("<", "~"), lit(0), sym("~", "select"))
-	gather := cat(sym(",", "^", "."), clamp, sym("at")) // `arr w -- (arr, w) elem`
-	oneHot := cat(dip(sym("."), dip(sym("_"), iotaNodes(arr.Shape.ArrayLen))), sym(","),
-		quot(sym("."), dip(sym("=")), zElem, SelectShapeNodes(elem)), sym("'", "map")) // `(arr, w) d_elem -- d_arr`
-	leafCode := func(k int) []ast.Node {
-		n := 0
-		code := cat(sym("."), dip(selMask(acc, k, &n)), sym("."))
-		unpack := cat(selGet(acc, k), sym(".", "~", "_", ".")) // `accT -- w snap`
-		if hasCtx {
-			code = cat(code, sym("."), dip(unpack),
-				dip(dip(gather), sym("~")), bubbleUp(4),
-				bodyVJP, dip(sym("~", "_")), dip(oneHot), sym(","))
-		} else {
-			code = cat(code, unpack,
-				dip(gather), sym("~"), bubbleUp(3),
-				bodyVJP, sym("~", "_"), oneHot)
+	plan.emitFwd = func(g *astGen, arrExpr, initExpr ast.Expr, capExprs []ast.Expr, wMap map[string]ast.Expr) (ast.Expr, []ast.Expr, error) {
+		indices, err := buildIndicesExpr(g, arrSh, wMap)
+		if err != nil {
+			return ast.Expr{}, nil, err
 		}
-		return code
+		pe, pi := g.freshParam("se"), g.freshParam("si")
+		indexedArr := g.bind("idxa", g.zipMap(arrExpr, indices, pe, pi, ast.Body{Result: astTuple2(astIdent(pe), astIdent(pi))}))
+
+		initBound := g.bind("ini", initExpr)
+		augInit := g.bind("agini", selPromoteInit(g, initBound, wantAccItem, initBound))
+		zeroAcc, err := buildZeroExpr(g, accSh, wMap)
+		if err != nil {
+			return ast.Expr{}, nil, err
+		}
+		zeroAccBound := g.bind("zac", zeroAcc)
+
+		// Build augmented fold step `[ :augAcc :elemAndIdx | ... ]`:
+		pAug, pPair := g.freshParam("ag"), g.freshParam("ep")
+		sg := g.subGen()
+		elemExpr, idxExpr := sg.unpackPair(astIdent(pPair))
+		plainAccBefore := sg.bind("placc", selCoerceExpr(sg, astIdent(pAug), wantAccItem, plainTarget, zeroAccBound))
+
+		// Evaluate rewritten ANF statements carrying provenance:
+		sEnv := map[string]ast.Expr{
+			stepFn.Params[0].Name: astIdent(pAug),
+			stepFn.Params[1].Name: elemExpr,
+		}
+		for ci := range capExprs {
+			sEnv[stepFn.Params[2+ci].Name] = capExprs[ci]
+		}
+
+		for _, st := range stepFn.Stmts {
+			var expr ast.Expr
+			switch st.Op {
+			case opLitInt:
+				expr = astInt(int(st.IntVal))
+			case opLitFloat:
+				if st.DstShape.Kind == KindFloat64 {
+					expr = sg.prim(ast.OpToF64, astFloat(st.FloatVal))
+				} else {
+					expr = astFloat(st.FloatVal)
+				}
+			case opLitBool:
+				expr = astBool(st.BoolVal)
+			case opLitZeroCot:
+				expr = astZeroCot()
+			case opPairMake:
+				expr = astPrependTupleElem(sg, sEnv[st.Args[0]], sEnv[st.Args[1]], st.DstShape.TupleArity)
+			case opPairLeft:
+				expr = astPairLeftForShape(sg, sEnv[st.Args[0]], stepFn.VarShapes[st.Args[0]])
+			case opPairRight:
+				expr = astPairRightForShape(sg, sEnv[st.Args[0]], stepFn.VarShapes[st.Args[0]])
+			case opShapeMake:
+				if hasAnySelS(tags[st.Dst]) {
+					flds := make([]ast.Expr, len(st.Args))
+					for k, a := range st.Args {
+						flds[k] = sEnv[a]
+					}
+					if len(flds) == 1 {
+						expr = flds[0]
+					} else {
+						expr = packTapeTupleExpr(flds)
+					}
+				} else {
+					flds := make([]ast.Expr, len(st.Args))
+					for k, a := range st.Args {
+						flds[k] = sEnv[a]
+					}
+					expr = astShapeCtor(st.DstShape, flds)
+				}
+			case opShapeGet:
+				srcIt := tags[st.Args[0]]
+				if hasAnySelS(srcIt) {
+					if len(srcIt.Fields) == 1 {
+						expr = sEnv[st.Args[0]]
+					} else {
+						parts := unpackTapeTupleExpr(sg, sEnv[st.Args[0]], make([]Shape, len(srcIt.Fields)))
+						expr = parts[st.SlotIdx]
+					}
+				} else {
+					expr = astSlotRead(sEnv[st.Args[0]], srcIt.Shape.SlotNames[st.SlotIdx])
+				}
+			case opSelect:
+				mTag := tags[st.Dst]
+				tCoerced := selCoerceExpr(sg, sEnv[st.Args[1]], tags[st.Args[1]], mTag, zeroAccBound)
+				fCoerced := selCoerceExpr(sg, sEnv[st.Args[2]], tags[st.Args[2]], mTag, zeroAccBound)
+				expr = sg.prim(ast.OpSelect, sEnv[st.Args[0]], tCoerced, fCoerced)
+			default:
+				// Plain operation: coerce any augmented `selS` operands to plain values first!
+				coercedArgs := make([]ast.Expr, len(st.Args))
+				for k, a := range st.Args {
+					aIt := tags[a]
+					coercedArgs[k] = selCoerceExpr(sg, sEnv[a], aIt, selToPlain(aIt), zeroAccBound)
+				}
+				coercedCaps := make([]ast.Expr, len(st.Captures))
+				for k, c := range st.Captures {
+					cIt := tags[c]
+					coercedCaps[k] = selCoerceExpr(sg, sEnv[c], cIt, selToPlain(cIt), zeroAccBound)
+				}
+				expr = emitSinglePlainANFOp(sg, stepFn, st, coercedArgs, coercedCaps)
+			}
+			sEnv[st.Dst] = sg.bind("sv", expr)
+		}
+
+		rawRes := selCoerceExpr(sg, sEnv[stepFn.Result], resTag, wantAccItem, zeroAccBound)
+		fixedRes := selFixStepLeaves(sg, rawRes, wantAccItem, idxExpr, plainAccBefore)
+
+		finalAug := g.bind("agf", g.prim(ast.OpFoldLeft, indexedArr,
+			augInit,
+			astBlock([]string{pAug, pPair}, sg.finish(fixedRes)),
+		))
+		plainOut := g.bind("selout", selCoerceExpr(g, finalAug, wantAccItem, plainTarget, zeroAccBound))
+
+		tapes := append([]ast.Expr{arrExpr, finalAug}, capExprs...)
+		return plainOut, tapes, nil
 	}
-	contribSh := arr.Shape
-	if hasCtx {
-		contribSh = PairShape(arr.Shape, ctx.Shape)
+
+	plan.emitBwd = func(g *astGen, tapeExprs []ast.Expr, dv ast.Expr, dimWitness map[string]ast.Expr) (ast.Expr, ast.Expr, []ast.Expr, error) {
+		arrExpr := tapeExprs[0]
+		finalAug := tapeExprs[1]
+		capExprs := tapeExprs[2:]
+
+		arrCotSh := CotShape(arrSh)
+		elemCotSh := CotShape(*arrSh.Elem)
+		accCotSh := CotShape(accSh)
+		capCotShapes := make([]Shape, len(capVars))
+		for ci := range capVars {
+			capCotShapes[ci] = CotShape(stepFn.Params[2+ci].Shape)
+		}
+
+		indices, err := buildIndicesExpr(g, arrSh, dimWitness)
+		if err != nil {
+			return ast.Expr{}, ast.Expr{}, nil, err
+		}
+
+		zArr, err := buildZeroExpr(g, arrCotSh, dimWitness)
+		if err != nil {
+			return ast.Expr{}, ast.Expr{}, nil, err
+		}
+		zElem, err := buildZeroExpr(g, elemCotSh, dimWitness)
+		if err != nil {
+			return ast.Expr{}, ast.Expr{}, nil, err
+		}
+		zElemBound := g.bind("zel", zElem)
+		zAcc, err := buildZeroExpr(g, accCotSh, dimWitness)
+		if err != nil {
+			return ast.Expr{}, ast.Expr{}, nil, err
+		}
+		zCaps := make([]ast.Expr, len(capCotShapes))
+		for ci, csh := range capCotShapes {
+			zc, err := buildZeroExpr(g, csh, dimWitness)
+			if err != nil {
+				return ast.Expr{}, ast.Expr{}, nil, err
+			}
+			zCaps[ci] = g.bind("zcp", zc)
+		}
+
+		dArrTotal := g.bind("dar", zArr)
+		dInitTotal := g.bind("din", zAcc)
+		dCapsTotal := make([]ast.Expr, len(capCotShapes))
+		copy(dCapsTotal, zCaps)
+
+		contribShapes := append([]Shape{arrCotSh, accCotSh}, capCotShapes...)
+
+		for k := 0; k < nLeaves; k++ {
+			wK, snapK := selExtractLeafProvenance(g, finalAug, wantAccItem, k)
+			curLeaf := 0
+			dvMasked := g.bind("dvm", selMaskCotangent(g, dv, accCotSh, k, &curLeaf))
+
+			// When `wK = -1` (initial value won): `{ zArr. dvMasked. zCaps... }`
+			tg := g.subGen()
+			zArrK, err := buildZeroExpr(tg, arrCotSh, dimWitness)
+			if err != nil {
+				return ast.Expr{}, ast.Expr{}, nil, err
+			}
+			initWinTuple := packTapeTupleExpr(append([]ast.Expr{zArrK, dvMasked}, zCaps...))
+
+			// When `wK >= 0` (step `wK` won): evaluate `stepConstAccAD` at `(snapK, arr(wK), caps...)`!
+			fg := g.subGen()
+			winElem := fg.bind("wel", fg.prim(ast.OpAt, arrExpr, wK))
+			stepIns := append([]ast.Expr{snapK, winElem}, capExprs...)
+			_, stepTapes, err := stepConstAccAD.emitFwd(fg, stepIns)
+			if err != nil {
+				return ast.Expr{}, ast.Expr{}, nil, err
+			}
+			stepGrads, err := stepConstAccAD.emitBwd(fg, stepTapes, dvMasked, dimWitness)
+			if err != nil {
+				return ast.Expr{}, ast.Expr{}, nil, err
+			}
+			dElemWin := stepGrads[1]
+			var dArrK ast.Expr
+			if arrCotSh.Kind == KindZeroCot || elemCotSh.Kind == KindZeroCot {
+				dArrK = astZeroCot()
+			} else {
+				pi := fg.freshParam("i")
+				dArrK = fg.bind("oh", fg.prim(ast.OpMap, indices,
+					astBlock([]string{pi}, ast.Body{
+						Result: fg.condMux(fg.prim(ast.OpEq, astIdent(pi), wK), dElemWin, zElemBound, elemCotSh),
+					}),
+				))
+			}
+			zAccK, err := buildZeroExpr(fg, accCotSh, dimWitness)
+			if err != nil {
+				return ast.Expr{}, ast.Expr{}, nil, err
+			}
+			stepWinTuple := packTapeTupleExpr(append([]ast.Expr{dArrK, zAccK}, stepGrads[2:]...))
+
+			leafContrib := g.bind("lfc", g.prim(ast.OpIf, g.prim(ast.OpEq, wK, astInt(-1)),
+				astBlock(nil, tg.finish(initWinTuple)),
+				astBlock(nil, fg.finish(stepWinTuple)),
+			))
+			parts := unpackTapeTupleExpr(g, leafContrib, contribShapes)
+			if arrCotSh.Kind != KindZeroCot {
+				dArrTotal = g.bind("dar", buildAddCotExpr(g, arrCotSh, dArrTotal, parts[0]))
+			}
+			if accCotSh.Kind != KindZeroCot {
+				dInitTotal = g.bind("din", buildAddCotExpr(g, accCotSh, dInitTotal, parts[1]))
+			}
+			for ci, csh := range capCotShapes {
+				if csh.Kind != KindZeroCot {
+					dCapsTotal[ci] = g.bind("dcp", buildAddCotExpr(g, csh, dCapsTotal[ci], parts[2+ci]))
+				}
+			}
+		}
+
+		return dArrTotal, dInitTotal, dCapsTotal, nil
 	}
-	bwd := cat(popTapeBwd(len(t.stack), tc), sym(","), sym("^"), leafCode(0), sym("~"))
-	for k := 1; k < nLeaves; k++ {
-		bwd = cat(bwd, sym("^"), leafCode(k), sym("~"), dip(AddShapeNodes(contribSh)))
-	}
-	// d_init: a leaf still holding its initial value (w == -1) passes its cotangent through.
-	bwd = cat(bwd, sym(".", ".", "~", "_"))
-	if hasCtx {
-		bwd = cat(bwd, sym(".", "_"))
-	}
-	initLeaf := cat(sym(".", "~", "_", ".", "_"), lit(-1), sym("=", "~"), []ast.Node{ast.FloatNode(0)}, sym("select"))
-	bwd = cat(bwd, selZip2(acc, initLeaf))
-	if hasCtx {
-		bwd = cat(bwd, dip(sym(".")), sym("~"))
-	}
-	t.addBwd(bwd...)
-	return true, nil
+
+	return plan, true, nil
 }
 
-// traceScan differentiates `arr init (ctx) [op] scan`, which returns the accumulator after every step.
-//
-// Forward saves the inputs and the scan itself. Backward walks the steps in reverse order with a second
-// scan: it adds the cotangent of step i's output to the running accumulator cotangent, applies the
-// body's VJP at the state before step i, and records that step's element cotangent.
-func (t *adTracer) traceScan(body []ast.Node, hasCtx bool) error {
-	var ctx adVal
-	var err error
-	if hasCtx {
-		if ctx, err = t.pop("curry scan ctx"); err != nil {
-			return err
+func emitSinglePlainANFOp(g *astGen, fn *anfFunc, st anfStmt, args []ast.Expr, caps []ast.Expr) ast.Expr {
+	switch st.Op {
+	case opUnary:
+		if st.Prim == ast.OpIota {
+			return g.prim(ast.OpIota, astInt(st.Start))
 		}
+		return g.prim(st.Prim, args[0])
+	case opBinary:
+		return g.prim(st.Prim, args[0], args[1])
+	case opViewAt:
+		return g.prim(ast.OpAt, args[0], args[1])
+	case opViewRotate:
+		return g.prim(ast.OpRotate, args[0], args[1])
+	case opViewSlice:
+		return g.prim(ast.OpSlice, args[0], astInt(st.Start), astInt(st.DropLast))
+	case opViewShift3D:
+		return g.prim(ast.OpShift3D, args[0], args[1], args[2])
+	case opMap:
+		pe := g.freshParam("el")
+		sg := g.subGen()
+		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pe)}, caps...))
+		return g.prim(ast.OpMap, args[0], astBlock([]string{pe}, sg.finish(subOut)))
+	case opZip:
+		pa, pb := g.freshParam("ea"), g.freshParam("eb")
+		sg := g.subGen()
+		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pb)}, caps...))
+		return g.zipMap(args[0], args[1], pa, pb, sg.finish(subOut))
+	case opReduce:
+		pa, pe := g.freshParam("acc"), g.freshParam("el")
+		sg := g.subGen()
+		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pe)}, caps...))
+		return g.prim(ast.OpFoldLeft, args[0], args[1], astBlock([]string{pa, pe}, sg.finish(subOut)))
+	case opScan:
+		pa, pe := g.freshParam("acc"), g.freshParam("el")
+		sg := g.subGen()
+		subOut := emitPrimalOnly(sg, st.SubFn1, append([]ast.Expr{astIdent(pa), astIdent(pe)}, caps...))
+		return g.prim(ast.OpScan, args[0], args[1], astBlock([]string{pa, pe}, sg.finish(subOut)))
 	}
-	initV, err := t.pop("scan init")
-	if err != nil {
-		return err
-	}
-	arr, err := t.pop("scan arr")
-	if err != nil {
-		return err
-	}
-	if arr.Shape.Kind != KindArray {
-		return fmt.Errorf("grad scan: expected array, got %s", arr.Shape.String())
-	}
-	acc := initV.Shape
-	elem := *arr.Shape.Elem
-	n := arr.Shape.ArrayLen
-	statesSh := ArrayShape(n, acc)
-	lit := func(v int) []ast.Node { return []ast.Node{ast.IntNode(int64(v))} }
-
-	// The body's VJP with every input active: `acc elem (ctx) d_acc' -- d_acc d_elem (d_ctx)`.
-	subStack := []adVal{makeADVal(acc, true), makeADVal(elem, true)}
-	if hasCtx {
-		subStack = append(subStack, makeADVal(ctx.Shape, true))
-	}
-	sub, err := traceFirstOrderAD(body, subStack)
-	if err != nil {
-		return err
-	}
-	if len(sub.stack) != 1 || !sub.stack[0].Shape.Equal(acc) {
-		return fmt.Errorf("grad scan: step must preserve accumulator shape %s", acc.String())
-	}
-	bodyVJP := cat(dip(ast.CloneNodes(sub.fwd)), sym("~", "_"), sub.buildBwdSeq())
-
-	zAcc, err := ZeroShapeNodes(acc)
-	if err != nil {
-		return err
-	}
-	zElem, err := ZeroShapeNodes(elem)
-	if err != nil {
-		return err
-	}
-
-	// Forward: `arr init (ctx) -- states saved`, saved = (inputs, states).
-	var savedSh Shape
-	if hasCtx {
-		t.emitFwd(cat(sym(",", ",", "^", ".", "."), quot(body), sym("'", "scan"))...)
-		savedSh = PairShape(PairShape(arr.Shape, PairShape(acc, ctx.Shape)), statesSh)
-	} else {
-		t.emitFwd(cat(sym(",", "^", "."), quot(body), sym("scan"))...)
-		savedSh = PairShape(PairShape(arr.Shape, acc), statesSh)
-	}
-	t.emitFwd(cat(sym("^"), dip(sym(",")), sym("~"))...)
-	active := initV.AnyActive() || arr.AnyActive() || (hasCtx && ctx.AnyActive())
-	t.push(makeADVal(statesSh, active))
-	t.pushTapeFwd(len(t.stack), savedSh)
-	tc := len(t.tapeShapes)
-
-	// Per reverse step j (original step i = n-1-j), gather `(d_states[i], (before_i, elem_i))`
-	// from the captured `(d_states, (arr, (init, states)))`.
-	clamp := cat(sym("^"), lit(0), sym("<", "~"), lit(0), sym("~", "select"))
-	before := cat(sym("^"), dip(lit(1), sym("-"), clamp, sym("at")), lit(0), sym("="), bubbleDown(2), SelectShapeNodes(acc))
-	gather := cat(dip(lit(n-1), sym("~", "-")), sym(".", ".", "."), bubbleUp(4),
-		sym("^"), dip(before),
-		sym("~"), dip(sym("^"), dip(sym("at"))),
-		dip(sym("~")), dip(dip(sym("at"))),
-		sym("~", ",", ","))
-	steps := cat(sym(",", ",", ","), iotaNodes(n), sym("~"), quot(gather), sym("'", "map"))
-
-	addAcc := AddShapeNodes(acc)
-	var bwd []ast.Node
-	if hasCtx {
-		zCtx, err := ZeroShapeNodes(ctx.Shape)
-		if err != nil {
-			return err
-		}
-		step := cat(
-			dip(dip(sym(".")), sym("."), dip(sym("~"), dip(addAcc)), dip(sym(".", "~", "_")), sym(".")),
-			bubbleUp(4), bodyVJP, bubbleUp(3), AddShapeNodes(ctx.Shape), sym(",", ","))
-		start := cat(zAcc, zElem, zCtx, sym(",", ","))
-		bwd = cat(popTapeBwd(len(t.stack), tc),
-			sym("."), dip(sym(".", ".")), sym("~"),
-			dip(steps, start), quot(step), sym("'", "scan"))
-	} else {
-		step := cat(dip(sym(".", "_")), sym("."), dip(addAcc), sym("."), bubbleUp(2), bodyVJP, sym(","))
-		start := cat(zAcc, zElem, sym(","))
-		bwd = cat(popTapeBwd(len(t.stack), tc),
-			sym("."), dip(sym(".")),
-			steps, start, quot(step), sym("scan"))
-	}
-	// `[R] -> [d_arr, d_init, (d_ctx)]`: d_arr[i] is the element slot of reverse step n-1-i; the last
-	// reverse step holds the cotangent of `init` (and the summed cotangent of `ctx`).
-	pick := cat(dip(lit(n-1), sym("~", "-")), sym("~", "at", ".", "~", "_"))
-	if hasCtx {
-		pick = cat(pick, sym(".", "_"))
-	}
-	bwd = cat(bwd, sym("^"), dip(iotaNodes(n), sym("~"), quot(pick), sym("'", "map")), lit(n-1), sym("at"))
-	if hasCtx {
-		bwd = cat(bwd, sym(".", ".", "~", "_"))
-	} else {
-		bwd = cat(bwd, sym(".", "_"))
-	}
-	t.addBwd(bwd...)
-	return nil
+	_ = fn
+	return astZeroCot()
 }

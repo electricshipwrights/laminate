@@ -1,6 +1,6 @@
 package lam
 
-// GradStatus classifies how `lam grad` (reverse-mode AD) treats a base primitive.
+// GradStatus classifies how reverse-mode AD treats a base primitive.
 type GradStatus string
 
 const (
@@ -10,69 +10,59 @@ const (
 	GradZero GradStatus = "zero"
 )
 
-// GradSupportInfo documents `lam grad` support for one base primitive.
+// GradSupportInfo documents reverse-mode AD support for one base Scala-lite `.lam` primitive.
 type GradSupportInfo struct {
 	Status GradStatus
 	Note   string
 }
 
-// GradSupport records how `lam grad` differentiates each base primitive. Every primitive is accepted:
-// the language has no construct that reverse-mode AD rejects.
-// It drives `lam primitives`, `lam grad -h`, and the support tables in README.md and docs/index.html,
-// and TestGradSupportTableMatchesBehavior checks every entry against DifferentiateSeq.
+// GradSupport records how Laminate differentiates each base `.lam` primitive (`docs/language.md` §5.1).
+// Every primitive is accepted: `.lam` has no construct that reverse-mode AD rejects.
 var GradSupport = map[string]GradSupportInfo{
-	"^":       {GradYes, "cotangents of the two copies are summed"},
-	"_":       {GradYes, "dropped value receives a zero cotangent"},
-	"~":       {GradYes, "self-adjoint"},
-	`\`:       {GradYes, "quotation is inlined, then differentiated"},
-	",":       {GradYes, "adjoint is ."},
-	".":       {GradYes, "adjoint is ,"},
-	"'":       {GradYes, "captured value is differentiated like any other input"},
-	"i":       {GradYes, "quotation is inlined, then differentiated"},
-	"+":       {GradYes, ""},
-	"-":       {GradYes, ""},
-	"*":       {GradYes, ""},
-	"/":       {GradYes, "f32 division; i32 / i32 carries no gradient"},
-	"%":       {GradZero, "integer result"},
-	"sin":     {GradYes, ""},
-	"cos":     {GradYes, ""},
-	"exp":     {GradYes, ""},
-	"sqrt":    {GradYes, "gradient is defined as 0 where sqrt(x) is 0"},
-	"=":       {GradZero, "bool result"},
-	"<":       {GradZero, "bool result"},
-	">":       {GradZero, "bool result"},
-	"not":     {GradZero, "bool result"},
-	"and":     {GradZero, "bool result"},
-	"or":      {GradZero, "bool result"},
-	"select":  {GradYes, "gradient flows to the chosen arm only; none to the condition"},
-	"branch":  {GradYes, "the condition is saved; backward runs the adjoint of the arm that was taken"},
-	"map":     {GradYes, ""},
-	"zip":     {GradYes, ""},
-	"reduce":  {GradYes, "sums and max/min-style folds get a parallel adjoint; any other fold saves its states with scan and is replayed in reverse"},
-	"scan":    {GradYes, "adjoint is a second scan over the steps in reverse order"},
-	"rotate":  {GradYes, "adjoint is rotate by -k"},
-	"shift3d": {GradYes, "adjoint is shift3d by -delta"},
-	"slice":   {GradYes, "adjoint is zero-padding"},
-	"at":      {GradYes, "adjoint is a one-hot array, so a gather (at inside map) costs N work per lookup"},
-	"length":  {GradZero, "integer result"},
-	"iota":    {GradZero, "integer result"},
+	"+":        {GradYes, ""},
+	"-":        {GradYes, ""},
+	"*":        {GradYes, ""},
+	"/":        {GradYes, "F32/F64 division; I32 / I32 carries no gradient"},
+	"%":        {GradZero, "integer result"},
+	"unary_-":  {GradYes, "F32/F64 negation; I32 negation carries no gradient"},
+	"sin":      {GradYes, ""},
+	"cos":      {GradYes, ""},
+	"exp":      {GradYes, ""},
+	"sqrt":     {GradYes, "gradient is defined as 0 where sqrt(x) is 0"},
+	"toF32":    {GradYes, "scalar & recursive composite cast to F32; adjoint is toF64 (or ZeroCot on I32)"},
+	"toF64":    {GradYes, "scalar & recursive composite cast to F64; adjoint is toF32 (or ZeroCot on I32)"},
+	"==":       {GradZero, "Bool result"},
+	"!=":       {GradZero, "Bool result"},
+	"<":        {GradZero, "Bool result"},
+	">":        {GradZero, "Bool result"},
+	"<=":       {GradZero, "Bool result"},
+	">=":       {GradZero, "Bool result"},
+	"!":        {GradZero, "Bool result"},
+	"&&":       {GradZero, "Bool result"},
+	"||":       {GradZero, "Bool result"},
+	"select":   {GradYes, "unselected arm gated with structural 0_adj; none to condition"},
+	"if":       {GradYes, "condition saved; backward runs only the taken arm's adjoint"},
+	"Arr":      {GradYes, "cotangent projects elementwise"},
+	"until":    {GradZero, "integer index range"},
+	"apply":    {GradYes, "adjoint is a one-hot Arr of matching length"},
+	"size":     {GradZero, "integer result"},
+	"rotate":   {GradYes, "adjoint is rotate(-k)"},
+	"slice":    {GradYes, "adjoint zero-pads leading and trailing elements"},
+	"map":      {GradYes, "parallel per-element VJP"},
+	"zip":      {GradYes, "parallel per-pair VJP"},
+	"foldLeft": {GradYes, "parallel adjoint for additive and selection (max/min) folds; scan-replayed adjoint for general sequential folds"},
+	"scan":     {GradYes, "adjoint walks steps in reverse order via a second scan"},
+	"solves":   {GradYes, "O(1)-register Implicit-Function-Theorem solve over 1 <= K <= 4 float unknowns"},
 }
 
-// GradSupportSummary is the short text printed by `lam grad -h`.
-const GradSupportSummary = `Every primitive is differentiable (run 'lam primitives' for the per-primitive GRAD column):
-  yes      ^ _ ~ \ , . ' i   + - * /   sin cos exp sqrt   select branch
-           map zip reduce scan   rotate shift3d slice at
-  zero     % = < > not and or length iota   (integer/bool results carry no gradient)
+// GradSupportSummary is the short help text printed by `lam grad -h`.
+const GradSupportSummary = `Usage: lam grad [-out <output.lay>] path/to/file.lay
 
-How reduce is differentiated:
-  sum-like     0.0 [ + ] reduce, 0.0 [ ^ * + ] reduce     parallel adjoint, nothing saved per step
-  max/min-like -1e30 [ , ^ . > ~ . select ] reduce        gradient goes to the element that was selected
-  anything else  1.0 [ * ] reduce, 0.0 [ ~ 0.9 * + ] reduce
-               the accumulator after every step is saved (scan) and the steps are replayed in reverse;
-               this is sequential and stores N accumulators
+Prints compiler-synthesized @grad companion blocks (@synthesized grad <fn> { ... })
+for every @grad def and @grad kernel def in a Laminate .lay package.
 
-Loops are folds over an index array, e.g. twelve steps:  state 12 iota ~ [ _ step ] reduce
-
-Cost notes:
-  at       the adjoint is a one-hot array, so 'at' inside a map costs N work per lookup
-  branch   the saved state has room for both arms, whichever one runs`
+Every .lam and .lay primitive is differentiable (run 'lam primitives' for the GRAD table):
+  yes      + - * / unary_-   sin cos exp sqrt   toF32 toF64
+           select if   Arr apply rotate slice
+           map zip foldLeft scan solves
+  zero     %   == != < > <= >=   ! && ||   until size   (integer/bool results carry no gradient)`

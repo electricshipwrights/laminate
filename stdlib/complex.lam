@@ -1,0 +1,18 @@
+// 2D complex phasors & SO(2) rotations in Laminate stdlib (.lam).
+package stdlib.complex
+
+import stdlib.math.*
+
+case class Complex(re, im) {
+  def +(other) = Complex(re + other.re, im + other.im)
+  def -(other) = Complex(re - other.re, im - other.im)
+  def *(other) = Complex(re * other.re - im * other.im, re * other.im + im * other.re)
+  def unary_- = Complex(-re, -im)
+  def normSq = re.sq + im.sq
+  def cross(other) = re * other.im - im * other.re
+  def rotateCwBy(cs) = Complex(re * cs.re + im * cs.im, cs.re * im - cs.im * re)
+}
+
+extension (theta: Float) {
+  def cis = Complex(theta.cos, theta.sin)
+}

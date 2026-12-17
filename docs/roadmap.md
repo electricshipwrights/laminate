@@ -1,6 +1,6 @@
 # Laminate v2 Roadmap: Scala-Lite `.lam`, Typed `.lay`, Split Precision, and Solver AD
 
-Status: proposal, 2026-12-15. Language and compiler roadmap paired with [`electricshipwrights/Chine#178`](https://github.com/electricshipwrights/Chine/pull/178) (`docs/laminate-roadmap.md`). **Where this document differs from `Chine#178`, this roadmap takes precedence** (see §9 for the companion edits to `Chine#178`). Complete surface-language grammar, type rules, and AD contract: **[`docs/language.md`](language.md)**.
+Status: Phase 1 compiler landed on `main` 2026-12-16 (§8); Phases 2 and 3 are proposals. Language and compiler roadmap paired with [`electricshipwrights/Chine#178`](https://github.com/electricshipwrights/Chine/pull/178) (`docs/laminate-roadmap.md`). **Where this document differs from `Chine#178`, this roadmap takes precedence** (see §9 for the companion edits to `Chine#178`). Complete surface-language grammar, type rules, and AD contract: **[`docs/language.md`](language.md)**.
 
 `Chine#178` motivates the numerical gates (**G1–G7**), language capabilities (**C1–C9**), and physics benchmarks (**M1, M2, V1, S1, U1**) required before Chine relies on Laminate beyond Stage 1 `froude_blended` kernels. This document maps those requirements onto a concrete v2 design for Laminate that preserves its two core invariants:
 
@@ -330,16 +330,24 @@ kernel def vofStage3[P, C, F](
 
 ## 8. Phased Implementation Order, Prototype Reuse, & Adoption Tiers
 
-### Incremental 6-Step Landing Order & Prototype Reuse (`#2`–`#7`)
+### Phase 1 Compiler Landing (Complete)
 
-To keep every PR small, independently reviewable, and validated against an active test oracle at each step, Phase 1 lands onto `main` in six sequential steps:
+The Phase 1 compiler landed on `main` as one stack on 2026-12-16:
 
-1. **Step 1 — Merge PR #8 (spec), review PR #7 (`feat/core-lay-compiler`), & land the backend stack (`#2` $\rightarrow$ `#3` $\rightarrow$ `#4` $\rightarrow$ `#5` $\rightarrow$ `#7`) onto `main`:** PRs `#2`–`#5` have completed multi-round reviews and CPU/Metal verification (`df64` / Cody–Waite runtime, 64-bit partial evaluation & constant-table hoisting, and `fault_bits` & `lam check -grad`); PR `#7` (~17k LOC `.lay` multi-buffer C99/Metal codegen, associativity checker, and 2-pass SIMD/threadgroup `fold` / split-K `reduce2d` kernels) undergoes full review and fixes before merging `#2`–`#7` in stack order onto `main` (PR `#6` closed).
-2. **Step 2 — Typed IR opcode & diagnostic refactoring PR (validated by the existing test suite):** Replace Smalltalk selector-string dispatch (`collect:`, `scan:into:`, `at:`, `ifTrue:ifFalse:`) across `peval.go`, `vm.go`, `compile.go`, and `grad.go` with typed IR opcodes and frontend-agnostic diagnostics *while the Value Smalltalk parser remains attached*, using the full existing CPU + Metal test suite as an exact regression oracle.
-3. **Step 3a — Braced Scala `.lam` parser, package loader, & `x.solves` PR:** Add the Scala `.lam` lexer/parser (with targeted Scala-subset diagnostics), package loader, and `x.solves(resTol)` ($1 \le K \le 4$ register IFT), exercised immediately on translated `.lam` unit tests against the existing backend.
-4. **Step 3b — Typed `.lay` parser & Pass-0/Pass-1 static typechecker PR:** Add the `.lay` parser and static typechecker (`[M, N]` `I32` witnesses vs. `[T: Float]`/`[T: Val]` kinding and monomorphization, `View` vs. `Buf`, `unzipToBuf`, companion heterogeneous layout refinement, expected-type float literals), exercised on primal `.lay` kernels across all 4 backends.
-5. **Step 3c — In-memory `@grad` synthesis & `@synthesized` `lam grad` printer PR:** Add Pass-0 `@grad` member registration (nested `StructName.Cot`, float-only boundary tuples, scalar `Grad.dot`), single-pass in-memory AD synthesis, same-file `.lay` `grad f` overrides, and paste-safe `@synthesized` `lam grad` dumps, verified under `lam check -grad`.
-6. **Step 4 — 1-for-1 corpus translation, parity gate, legacy frontend removal, & `solves` upgrade:** First translate `stdlib`, `examples/{geometry,stencil3d}`, and regression test fixtures **1-for-1** from Value Smalltalk to Scala `.lam`/`.lay`—verifying unchanged `W_dyn` and full 4-backend + `lam check -grad` Metal parity across every existing kernel, then removing the legacy Value Smalltalk frontend from `pkg/ast/`. Finally, upgrade `clipLevelRoot` in `examples/geometry` to `x.solves(resTol)` in a separate follow-up commit/PR verified by `lam check -grad`.
+| Step | PRs |
+|---|---|
+| Split-precision backend, partial evaluation, `fault_bits`, and core `.lay` compiler | #2, #3, #4, #5, #7 |
+| Typed IR opcodes in place of Smalltalk selector dispatch | #9 |
+| Scala `.lam` parser, package loader, and `x.solves` | #10 |
+| Typed `.lay` parser and static typechecker | #11 |
+| In-memory `@grad` synthesis and `grad f` overrides | #12 |
+| Corpus translation and removal of the Value Smalltalk frontend | #13 |
+| `clipLevelRoot` on `x.solves` | #14 |
+| Swift bindings (`lam compile -target swift`) | #15 |
+
+**Still open in Phase 1:** the `laminate-physics` migration, profiling Chine Stage 1, and regenerating `LaminateFroude*.swift` (item 4 below).
+
+### Adoption Tiers
 
 Each module completed in Phases 1–3 progresses through `Chine#178`'s three adoption tiers (**Experimental $\rightarrow$ Optional $\rightarrow$ Default**):
 
