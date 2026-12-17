@@ -284,6 +284,9 @@ func TestSwiftCodegenShapesCotAndLiveMetalGPU(t *testing.T) {
 	const geomMainSwift = `import Foundation
 import Metal
 
+typealias Complex = GeometryKernels.Complex
+typealias Vec3 = GeometryKernels.Vec3
+
 @main
 struct GeomTestMain {
     static func approx(_ a: Double, _ b: Double, tol: Double = 1e-4, label: String) {
@@ -840,5 +843,141 @@ struct AwkMain {
 	CompilerVersion = savedVer
 	if !strings.Contains(verStr, "(") {
 		t.Fatalf("expected parenthesized revision or '(commit unknown)' in CompilerVersionString(), got %q", verStr)
+	}
+}
+
+func TestPR15SecondReviewRegressions(t *testing.T) {
+	InitLamPrimitives()
+
+	const layA = `package mod.alpha
+
+import stdlib.complex.*
+
+case class Cell[T: Float](v: T, n: I32)
+
+@grad
+kernel def cell[N](xs: Buf[Cell[F32], N]): F32 = { xs.map { x => x.v * x.v }.sum }
+
+@grad
+kernel def own(x: F64): F64 = { x * x }
+
+grad own {
+  opaque type Tape = F64
+  case class Grad(x: F64)
+  def fwd(x: F64): (F64, Tape) = { (x * x, x) }
+  def bwd(tape: Tape, dOut: F64): Grad = { Grad(tape * 10.0 * dOut) }
+  def vjp(x: F64)(dOut: F64): Grad = { Grad(x * 1000.0 * dOut) }
+}
+
+@grad
+kernel def ownBuf[N](xs: Buf[F64, N], k: F64): F64 = { xs.map { x => x * k }.sum }
+
+grad ownBuf[N] {
+  opaque type Tape = (Buf[F64, N], F64)
+  case class Grad(xs: Buf[F64, N], k: F64)
+  def fwd(xs: Buf[F64, N], k: F64): (F64, Tape) = { (xs.map { x => x * k }.sum, (xs, k)) }
+  def bwd(tape: Tape, dOut: F64): Grad = { Grad(tape._1.map { x => tape._2 * dOut }, tape._1.view.sum * dOut) }
+  def vjp(xs: Buf[F64, N], k: F64)(dOut: F64): Grad = { Grad(xs.map { x => k * dOut * 100.0 }, xs.view.sum * dOut * 100.0) }
+}
+
+kernel def swift[N](z: Buf[Complex[F32], N], await: F32): F32 = { z.map { c => c.re * await + c.im }.sum }
+`
+	const layB = `package mod.beta
+
+import stdlib.complex.*
+
+@grad
+kernel def mag[N](z: Buf[Complex[F32], N]): F32 = { z.map { c => c.re * c.re + c.im * c.im }.sum }
+`
+	load := func(stem, src string) *ast.Corpus {
+		t.Helper()
+		c, err := ast.LoadCorpusFile(writeScalaPackageFiles(t, t.TempDir(), stem, "", src))
+		if err != nil {
+			t.Fatalf("%s: %v", stem, err)
+		}
+		return c
+	}
+	cA := load("alpha", layA)
+
+	for _, bad := range []string{"LaminateRuntime", "laminateruntime", "Swift", "Grad", "PendingResult", "_", "OwnKernel"} {
+		if _, err := CompileSwiftModule(cA.Clone(), CompileSwiftOptions{ModuleStructName: bad}); err == nil {
+			t.Errorf("expected -swift-type %q to be rejected", bad)
+		}
+	}
+	for name, src := range map[string]string{
+		"Grad inside a container": `package p; case class Grad(x: F32); case class Bun[N](a: Buf[F32, N], g: Grad); @grad kernel def f[N](b: Bun[N]): F32 = b.a.view.sum * b.g.x`,
+		"Cot field in a struct":   `package p; case class Cot(x: F32); case class P(c: Cot, w: F32, n: I32); @grad kernel def f(p: P): F32 = p.c.x * p.w`,
+	} {
+		c, err := ast.ParseScalaLay(src)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := CompileSwiftModule(c, CompileSwiftOptions{}); err == nil {
+			t.Errorf("%s: expected a name collision error", name)
+		}
+	}
+
+	if !HasSwiftCompiler() {
+		return
+	}
+	dir := t.TempDir()
+	modA, err := WriteSwiftModule(cA, CompileSwiftOptions{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modB, err := WriteSwiftModule(load("beta", layB), CompileSwiftOptions{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainPath := filepath.Join(dir, "TwoMain.swift")
+	const mainSrc = `import Foundation
+import Metal
+
+@main
+struct TwoMain {
+    static func main() throws {
+        guard let dev = MTLCreateSystemDefaultDevice() else { print("NO_METAL_DEVICE"); return }
+        let a = try AlphaKernels(device: dev)
+        let b = try BetaKernels(device: dev)
+        // A hand-written vjp runs as written; fwd/bwd stay independent of it.
+        let g = try a.own.vjp(x: 3.0, dOut: 2.0)
+        precondition(g.x == 6000.0, "own.vjp \(g.x)")
+        let (_, tape) = try a.own.fwd(x: 3.0)
+        let go = try a.own.bwd(tape, dOut: 2.0)
+        precondition(go.x == 60.0)
+        let gb = try a.ownBuf.vjp(xs: [1.0, 2.0], k: 3.0, dOut: 1.0)
+        precondition(gb.xs == [300.0, 300.0] && gb.k == 300.0, "ownBuf.vjp \(gb)")
+        guard let cb = a.commandQueue.makeCommandBuffer() else { fatalError() }
+        let pending = try a.own.vjp.encode(into: cb, x: 1.0, dOut: 1.0)
+        cb.commit()
+        cb.waitUntilCompleted()
+        let gp = try pending.resolve()
+        precondition(gp.x == 1000.0)
+
+        let gc = try a.cell.vjp(xs: [Cell_F32(v: 2.0, n: 1), Cell_F32(v: -1.0, n: 2)], dOut: 1.0)
+        precondition(gc.xs.map { $0.v } == [4.0, -2.0], "cell.vjp \(gc)")
+        let sv = try a.swift(z: [AlphaKernels.Complex(re: 2.0, im: 1.0)], await: 3.0)
+        precondition(sv == 7.0)
+        let gm = try b.mag.vjp(z: [BetaKernels.Complex(re: 2.0, im: 1.0)], dOut: 1.0)
+        precondition(gm.z == [BetaKernels.Complex(re: 4.0, im: 2.0)])
+        print("TWO_SWIFT_OK")
+    }
+}
+`
+	if err := os.WriteFile(mainPath, []byte(mainSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "two_bin")
+	cmd, err := BuildSwiftCommand(bin, true, filepath.Join(dir, modA.RuntimeFileName), filepath.Join(dir, modA.SwiftFileName), filepath.Join(dir, modB.SwiftFileName), mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("swiftc: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(bin).CombinedOutput(); err != nil {
+		t.Fatalf("two_bin: %v\n%s", err, out)
+	} else if HasMetalDevice() && !strings.Contains(string(out), "TWO_SWIFT_OK") {
+		t.Fatalf("unexpected output: %s", out)
 	}
 }

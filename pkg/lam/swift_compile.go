@@ -35,7 +35,7 @@ const sharedRuntimeMaxArrLen = 16
 
 var swiftReservedKeywords = map[string]bool{
 	"Any": true, "Protocol": true, "Self": true, "Type": true,
-	"as": true, "associatedtype": true, "associativity": true, "borrowing": true,
+	"as": true, "associatedtype": true, "associativity": true, "await": true, "borrowing": true,
 	"break": true, "case": true, "catch": true, "class": true,
 	"consume": true, "consuming": true, "continue": true, "convenience": true,
 	"default": true, "defer": true, "deinit": true, "didSet": true,
@@ -61,6 +61,7 @@ var swiftReservedKeywords = map[string]bool{
 var swiftForbiddenTypeNames = map[string]bool{
 	"LaminateFault": true, "LaminateRuntimeError": true, "LaminateBuf2D": true,
 	"_LamTapeLeaf": true,
+	"Swift": true, "Foundation": true, "Metal": true, "simd": true,
 	"Bool": true, "Int": true, "Int8": true, "Int16": true, "Int32": true, "Int64": true,
 	"UInt": true, "UInt8": true, "UInt16": true, "UInt32": true, "UInt64": true,
 	"Float": true, "Double": true, "String": true, "Character": true,
@@ -116,6 +117,15 @@ func validateSwiftModuleTypeName(name string) error {
 	}
 	if swiftReservedKeywords[name] {
 		return fmt.Errorf("invalid -swift-type %q: %q is a reserved Swift keyword", name, name)
+	}
+	if name == "_" {
+		return fmt.Errorf("invalid -swift-type %q: not usable as a type name", name)
+	}
+	if strings.EqualFold(name, "LaminateRuntime") {
+		return fmt.Errorf("invalid -swift-type %q: would overwrite the generated LaminateRuntime.swift", name)
+	}
+	if swiftReservedNestedGradNames[name] {
+		return fmt.Errorf("invalid -swift-type %q: collides with the nested type %q of every kernel runner", name, name)
 	}
 	if swiftForbiddenTypeNames[name] || isReservedLaminateArrName(name) {
 		return fmt.Errorf("invalid -swift-type %q: collides with a built-in Swift, Metal, or Laminate runtime type", name)
@@ -219,6 +229,7 @@ type swiftTupleABI struct {
 type swiftGenCtx struct {
 	corpus           *ast.Corpus
 	moduleStructName string
+	rootModule       string // `Corpus` module of the compiled package; shapes from other modules nest inside `moduleStructName`
 	shapeMap         map[string]ast.ShapeDecl
 	gradByKern       map[string]ast.ScalaGradSpec
 	cotOfStruct      map[string]ast.ShapeDecl // `<BaseStruct>` -> `<BaseStruct>__Cot`
@@ -231,15 +242,32 @@ type swiftGenCtx struct {
 	synthSwiftName map[string]string
 }
 
-func newSwiftGenCtx(c *ast.Corpus, moduleStructName string) *swiftGenCtx {
+// cotBaseStructName maps a synthesized cotangent shape to its struct: `P__Cot` -> `P`, and for a monomorphized generic
+// struct `Cell__Cot_lay_F32` -> `Cell_lay_F32`.
+func cotBaseStructName(name string) (string, bool) {
+	i := strings.LastIndex(name, "__Cot")
+	if i < 0 {
+		return "", false
+	}
+	rest := name[i+len("__Cot"):]
+	if rest != "" && !strings.HasPrefix(rest, "_lay_") {
+		return "", false
+	}
+	return name[:i] + rest, true
+}
+
+func newSwiftGenCtx(c *ast.Corpus, moduleStructName, rootModule string) *swiftGenCtx {
 	sm := c.ShapeMap()
+	g := &swiftGenCtx{moduleStructName: moduleStructName, rootModule: rootModule, shapeMap: sm}
 	cotMap := map[string]ast.ShapeDecl{}
 	synthNames := map[string]string{}
 	for _, sd := range c.Shapes {
-		if sd.IsSynthesized && strings.HasSuffix(sd.Name, "__Cot") {
-			base := strings.TrimSuffix(sd.Name, "__Cot")
+		if !sd.IsSynthesized {
+			continue
+		}
+		if base, ok := cotBaseStructName(sd.Name); ok {
 			cotMap[base] = sd
-			synthNames[sd.Name] = swiftPublicStructBaseName(base) + ".Cot"
+			synthNames[sd.Name] = g.publicStructName(base) + ".Cot"
 		}
 	}
 	gradMap := map[string]ast.ScalaGradSpec{}
@@ -251,16 +279,28 @@ func newSwiftGenCtx(c *ast.Corpus, moduleStructName string) *swiftGenCtx {
 			synthNames[sp.TapeShapeName] = kStruct + ".Tape"
 		}
 	}
-	return &swiftGenCtx{
-		corpus:           c,
-		moduleStructName: moduleStructName,
-		shapeMap:         sm,
-		gradByKern:       gradMap,
-		cotOfStruct:      cotMap,
-		arrLengths:       map[int]bool{},
-		tupByKey:         map[string]swiftTupleABI{},
-		synthSwiftName:   synthNames,
+	g.corpus = c
+	g.gradByKern = gradMap
+	g.cotOfStruct = cotMap
+	g.arrLengths = map[int]bool{}
+	g.tupByKey = map[string]swiftTupleABI{}
+	g.synthSwiftName = synthNames
+	return g
+}
+
+// isImportedShape reports whether `rawName` comes from another package. Those are emitted inside the module struct, so
+// that two generated modules importing the same shape (such as `stdlib.complex`'s `Complex`) can share a Swift target.
+func (g *swiftGenCtx) isImportedShape(rawName string) bool {
+	sd, ok := g.shapeMap[rawName]
+	return ok && sd.Module != g.rootModule
+}
+
+func (g *swiftGenCtx) publicStructName(rawName string) string {
+	base := swiftPublicStructBaseName(rawName)
+	if g.isImportedShape(rawName) {
+		return g.moduleStructName + "." + base
 	}
+	return base
 }
 
 func (g *swiftGenCtx) swiftArrTypeName(k int) string {
@@ -397,7 +437,7 @@ func (g *swiftGenCtx) swiftAPIType(t ast.TypeExpr) string {
 			return mapped
 		}
 		sd, hasSD := g.shapeMap[t.Name]
-		base := swiftPublicStructBaseName(t.Name)
+		base := g.publicStructName(t.Name)
 		if hasSD && sd.Untyped {
 			argTy := "Float"
 			if len(t.ValTypeArgs) > 0 {
@@ -626,7 +666,7 @@ func (g *swiftGenCtx) swiftABITypeForShape(s Shape) string {
 			return mapped
 		}
 		sd, hasSD := g.shapeMap[s.ShapeName]
-		base := swiftPublicStructBaseName(s.ShapeName)
+		base := g.publicStructName(s.ShapeName)
 		if hasSD && sd.Untyped && len(s.SlotShapes) > 0 {
 			slotABI := g.swiftABITypeForShape(s.SlotShapes[0])
 			return fmt.Sprintf("%s<%s>", base, slotABI)
@@ -669,7 +709,7 @@ func (g *swiftGenCtx) emitPackAPIToABIExpr(t ast.TypeExpr, s Shape, apiExpr stri
 				packed := g.emitPackAPIToABIExpr(t.ValTypeArgs[0], s.SlotShapes[i], fmt.Sprintf("(%s).%s", apiExpr, swiftIdent(sl.Name)))
 				args = append(args, fmt.Sprintf("%s: %s", swiftIdent(sl.Name), packed))
 			}
-			return fmt.Sprintf("%s(%s)", swiftPublicStructBaseName(t.Name), strings.Join(args, ", "))
+			return fmt.Sprintf("%s(%s)", g.publicStructName(t.Name), strings.Join(args, ", "))
 		}
 	}
 	return apiExpr
@@ -724,7 +764,7 @@ func (g *swiftGenCtx) emitUnpackABIToAPIExpr(t ast.TypeExpr, s Shape, abiExpr st
 				unp := g.emitUnpackABIToAPIExpr(t.ValTypeArgs[0], s.SlotShapes[i], fmt.Sprintf("(%s).%s", abiExpr, swiftIdent(sl.Name)))
 				args = append(args, fmt.Sprintf("%s: %s", swiftIdent(sl.Name), unp))
 			}
-			return fmt.Sprintf("%s(%s)", swiftPublicStructBaseName(t.Name), strings.Join(args, ", "))
+			return fmt.Sprintf("%s(%s)", g.publicStructName(t.Name), strings.Join(args, ", "))
 		}
 	}
 	return abiExpr
@@ -1717,22 +1757,34 @@ func emitSwiftDimValidation(sb *strings.Builder, plan *LayKernelPlan, km *swiftK
 	}
 }
 
-func collectNamedTypeRefs(t ast.TypeExpr, out map[string]bool) {
-	switch t.Kind {
-	case ast.TypeTuple:
-		for _, el := range t.Tuple {
-			collectNamedTypeRefs(el, out)
-		}
-	case ast.TypeArray:
-		if t.Elem != nil {
-			collectNamedTypeRefs(*t.Elem, out)
-		}
-	case ast.TypeNamed:
-		out[swiftPublicStructBaseName(t.Name)] = true
-		for _, va := range t.ValTypeArgs {
-			collectNamedTypeRefs(va, out)
+// collectNamedTypeRefs records the public name of every struct `t` mentions, including through struct fields.
+func (g *swiftGenCtx) collectNamedTypeRefs(t ast.TypeExpr, out map[string]bool) {
+	seen := map[string]bool{}
+	var visit func(t ast.TypeExpr)
+	visit = func(t ast.TypeExpr) {
+		switch t.Kind {
+		case ast.TypeTuple:
+			for _, el := range t.Tuple {
+				visit(el)
+			}
+		case ast.TypeArray:
+			if t.Elem != nil {
+				visit(*t.Elem)
+			}
+		case ast.TypeNamed:
+			out[swiftPublicStructBaseName(t.Name)] = true
+			for _, va := range t.ValTypeArgs {
+				visit(va)
+			}
+			if sd, ok := g.shapeMap[t.Name]; ok && !sd.Untyped && !seen[t.Name] {
+				seen[t.Name] = true
+				for _, sl := range sd.Slots {
+					visit(sl.Type)
+				}
+			}
 		}
 	}
+	visit(t)
 }
 
 // CompileSwiftModule compiles all exported `kernel def`s (or `opts.EntryFilter`) of a Scala `.lay` `*ast.Corpus`
@@ -1832,12 +1884,26 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 			return nil, fmt.Errorf("kernels %q and %q both map to Swift runner struct %q under -target swift", prevSel, kd.Selector, runnerName)
 		}
 		seenRunnerTypes[runnerName] = kd.Selector
+		if runnerName == modStruct {
+			return nil, fmt.Errorf("Swift module type %q collides with the runner struct of kernel %q (pass a different -swift-type)", modStruct, kd.Selector)
+		}
 		if origSD, clash := userStructNames[runnerName]; clash {
 			return nil, fmt.Errorf("kernel %q Swift runner struct %q collides with case class %q under -target swift", kd.Selector, runnerName, origSD)
 		}
 	}
 
-	g := newSwiftGenCtx(c, modStruct)
+	g := newSwiftGenCtx(c, modStruct, userKernels[0].Module)
+	if rawCot, ok := userStructNames["Cot"]; ok {
+		for base := range g.cotOfStruct {
+			refs := map[string]bool{}
+			for _, sl := range g.shapeMap[base].Slots {
+				g.collectNamedTypeRefs(sl.Type, refs)
+			}
+			if refs["Cot"] {
+				return nil, fmt.Errorf("case class %q is used by %q, whose cotangent is the nested type %s.Cot under -target swift; rename %q", rawCot, base, swiftPublicStructBaseName(base), rawCot)
+			}
+		}
+	}
 	mb := newSwiftMetalModuleBuilder()
 
 	type compiledEntry struct {
@@ -1849,6 +1915,7 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 		bwdKD    ast.KernelDecl
 		fwdKM    *swiftKernelMetalPlan
 		bwdKM    *swiftKernelMetalPlan
+		vjp      *swiftCustomVJP
 	}
 	entries := make([]compiledEntry, 0, len(userKernels))
 	var exportedNames []string
@@ -1880,9 +1947,9 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 				if p.Name == "dOut" {
 					return nil, fmt.Errorf("@grad kernel %q parameter name \"dOut\" is reserved for .vjp(..., dOut:) under -target swift", kd.Selector)
 				}
-				collectNamedTypeRefs(p.Type, refNames)
+				g.collectNamedTypeRefs(p.Type, refNames)
 			}
-			collectNamedTypeRefs(kd.ReturnType, refNames)
+			g.collectNamedTypeRefs(kd.ReturnType, refNames)
 			for rn := range swiftReservedNestedGradNames {
 				if refNames[rn] {
 					if _, isUser := userStructNames[rn]; isUser {
@@ -1928,6 +1995,21 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 			ce.bwdKD = bwdKD
 			ce.fwdKM = fwdKM
 			ce.bwdKM = bwdKM
+			if hasHandWrittenVJP(c, sp) {
+				vjpKD, ok := kernMap[sp.VJPKernelSel]
+				if !ok {
+					return nil, fmt.Errorf("kernel %s is missing its custom .vjp kernel", kd.Selector)
+				}
+				vjpPlan, err := LowerLayKernel(c, vjpKD)
+				if err != nil {
+					return nil, fmt.Errorf("kernel %s.vjp: %w", kd.Selector, err)
+				}
+				vjpKM, err := mb.compileKernelPlan(vjpPlan, defaultLayKernelSymbol(c, vjpKD))
+				if err != nil {
+					return nil, fmt.Errorf("kernel %s.vjp Metal codegen: %w", kd.Selector, err)
+				}
+				ce.vjp = &swiftCustomVJP{kd: vjpKD, km: vjpKM}
+			}
 		}
 		entries = append(entries, ce)
 	}
@@ -1965,7 +2047,8 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 
 	// Emit user shapes (auto-lifted `.lam` generic `@frozen` structs, concrete `.lay` `@frozen` structs + nested `.Cot`,
 	// and `.lay` runtime buffer containers + nested `.Cot`):
-	var shapeBuf strings.Builder
+	// Shapes imported from other packages go inside the module struct (`importedBuf`).
+	var shapeBuf, importedBuf, importedExts strings.Builder
 	emittedShape := map[string]bool{}
 	for _, sd := range c.Shapes {
 		if sd.IsSynthesized || gradOrTapeShapes[sd.Name] || emittedShape[sd.Name] {
@@ -1973,34 +2056,42 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 		}
 		emittedShape[sd.Name] = true
 		pubName := swiftPublicStructBaseName(sd.Name)
-		shapeBuf.WriteByte('\n')
+		out, ind := &shapeBuf, ""
+		if g.isImportedShape(sd.Name) {
+			out, ind = &importedBuf, "    "
+		}
+		out.WriteByte('\n')
 		if sd.Untyped {
-			fmt.Fprintf(&shapeBuf, "@frozen public struct %s<T: Sendable>: Sendable {\n", pubName)
+			fmt.Fprintf(out, "%s@frozen public struct %s<T: Sendable>: Sendable {\n", ind, pubName)
 			var initParams, initLines []string
 			for _, sl := range sd.Slots {
 				fn := swiftIdent(sl.Name)
-				fmt.Fprintf(&shapeBuf, "    public var %s: T\n", fn)
+				fmt.Fprintf(out, "%s    public var %s: T\n", ind, fn)
 				initParams = append(initParams, fmt.Sprintf("%s: T", fn))
-				initLines = append(initLines, fmt.Sprintf("        self.%s = %s", fn, fn))
+				initLines = append(initLines, fmt.Sprintf("%s        self.%s = %s", ind, fn, fn))
 			}
-			fmt.Fprintf(&shapeBuf, "\n    @inlinable\n    public init(%s) {\n%s\n    }\n}\n",
+			fmt.Fprintf(out, "\n%[1]s    @inlinable\n%[1]s    public init(%[2]s) {\n%[3]s\n%[1]s    }\n%[1]s}\n", ind,
 				strings.Join(initParams, ", "), strings.Join(initLines, "\n"))
-			fmt.Fprintf(&shapeBuf, "extension %s: Equatable where T: Equatable {}\n", pubName)
+			exts := out
+			if g.isImportedShape(sd.Name) {
+				exts = &importedExts
+			}
+			fmt.Fprintf(exts, "extension %s: Equatable where T: Equatable {}\n", g.publicStructName(sd.Name))
 		} else if shapeDeclIsLayContainer(sd) {
 			cotSD, hasCot := g.cotOfStruct[sd.Name]
-			g.emitContainerStruct(&shapeBuf, pubName, sd, "", func(sub *strings.Builder) {
+			g.emitContainerStruct(out, pubName, sd, ind, func(sub *strings.Builder) {
 				if hasCot {
 					sub.WriteByte('\n')
-					g.emitContainerStruct(sub, "Cot", cotSD, "    ", nil)
+					g.emitContainerStruct(sub, "Cot", cotSD, ind+"    ", nil)
 				}
 			})
 		} else {
 			cotSD, hasCot := g.cotOfStruct[sd.Name]
 			var nestedErr error
-			if err := g.emitFrozenValueStruct(&shapeBuf, pubName, sd, "", func(sub *strings.Builder) {
+			if err := g.emitFrozenValueStruct(out, pubName, sd, ind, func(sub *strings.Builder) {
 				if hasCot {
 					sub.WriteByte('\n')
-					nestedErr = g.emitFrozenValueStruct(sub, "Cot", cotSD, "    ", nil)
+					nestedErr = g.emitFrozenValueStruct(sub, "Cot", cotSD, ind+"    ", nil)
 				}
 			}); err != nil {
 				return nil, err
@@ -2015,7 +2106,7 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 	// get registered before we emit `_LamTup_*` and large nested `LaminateArr<K>` structs!
 	var kernelsBuf strings.Builder
 	for _, ce := range entries {
-		if err := g.emitOneKernelRunnerStruct(&kernelsBuf, ce.kd, ce.primalKM, ce.hasGrad, ce.gradSpec, ce.fwdKD, ce.bwdKD, ce.fwdKM, ce.bwdKM, mb.psoIdxByName); err != nil {
+		if err := g.emitOneKernelRunnerStruct(&kernelsBuf, ce.kd, ce.primalKM, ce.hasGrad, ce.gradSpec, ce.fwdKD, ce.bwdKD, ce.fwdKM, ce.bwdKM, ce.vjp, mb.psoIdxByName); err != nil {
 			return nil, err
 		}
 	}
@@ -2115,8 +2206,10 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 		emitSwiftArrStructDecl(&sw, k, "    ")
 	}
 
+	sw.WriteString(importedBuf.String())
 	sw.WriteString(kernelsBuf.String())
 	sw.WriteString("}\n")
+	sw.WriteString(importedExts.String())
 	for _, k := range largeArrLens {
 		fmt.Fprintf(&sw, "extension %s.LaminateArr%d: Equatable where T: Equatable {}\n", modStruct, k)
 	}
@@ -2167,6 +2260,20 @@ func swiftMultilineStringLiteral(s string) string {
 	return hashes + "\"\"\"\n" + trimmed + "\n\"\"\"" + hashes
 }
 
+// swiftCustomVJP is the compiled `vjp` of a `grad` block that defines its own, instead of running `fwd` then `bwd`.
+type swiftCustomVJP struct {
+	kd ast.KernelDecl
+	km *swiftKernelMetalPlan
+}
+
+func hasHandWrittenVJP(c *ast.Corpus, sp ast.ScalaGradSpec) bool {
+	if !sp.IsCustom {
+		return false
+	}
+	md, ok := c.ModuleMethodMap()[sp.Module+"."+sp.VJPMethodSel]
+	return ok && !md.IsSynthesized
+}
+
 func (g *swiftGenCtx) emitOneKernelRunnerStruct(
 	sb *strings.Builder,
 	kd ast.KernelDecl,
@@ -2175,6 +2282,7 @@ func (g *swiftGenCtx) emitOneKernelRunnerStruct(
 	sp ast.ScalaGradSpec,
 	fwdKD, bwdKD ast.KernelDecl,
 	fwdKM, bwdKM *swiftKernelMetalPlan,
+	customVJP *swiftCustomVJP,
 	psoIdxByName map[string]int,
 ) error {
 	kStruct := kernelRunnerStructName(kd.Selector)
@@ -2196,7 +2304,11 @@ func (g *swiftGenCtx) emitOneKernelRunnerStruct(
 		sb.WriteString("            let _b = Bwd(device: device, commandQueue: commandQueue, pipelines: pipelines)\n")
 		sb.WriteString("            self.fwd = _f\n")
 		sb.WriteString("            self.bwd = _b\n")
-		sb.WriteString("            self.vjp = Vjp(device: device, commandQueue: commandQueue, fwd: _f, bwd: _b)\n")
+		if customVJP != nil {
+			sb.WriteString("            self.vjp = Vjp(device: device, commandQueue: commandQueue, pipelines: pipelines)\n")
+		} else {
+			sb.WriteString("            self.vjp = Vjp(device: device, commandQueue: commandQueue, fwd: _f, bwd: _b)\n")
+		}
 	}
 	sb.WriteString("        }\n")
 
@@ -2230,7 +2342,14 @@ func (g *swiftGenCtx) emitOneKernelRunnerStruct(
 		if err := g.emitGradBwdStruct(sb, sp, bwdKD, bwdKM, psoIdxByName, "        "); err != nil {
 			return err
 		}
-		if err := g.emitGradVjpStruct(sb, kd, fwdKD, sp, primalKM, fwdKM, bwdKM, "        "); err != nil {
+		if customVJP != nil {
+			sb.WriteString("\n        public struct Vjp: @unchecked Sendable {\n")
+			sb.WriteString("            internal let device: MTLDevice\n            internal let commandQueue: MTLCommandQueue\n            internal let pipelines: [MTLComputePipelineState]\n")
+			if err := g.emitStandardPlanMethods(sb, customVJP.kd.Selector, customVJP.kd.Params, customVJP.kd.ReturnType, customVJP.km, psoIdxByName, "            "); err != nil {
+				return err
+			}
+			sb.WriteString("        }\n")
+		} else if err := g.emitGradVjpStruct(sb, kd, fwdKD, sp, primalKM, fwdKM, bwdKM, "        "); err != nil {
 			return err
 		}
 	}
