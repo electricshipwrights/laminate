@@ -3387,6 +3387,15 @@ func (l *layLowerer) lowerLayReduce2D(outerView, innerView *LayBufView, initVal 
 // so the trial leaves no statements, buffers or names behind. A trial that
 // fails reports false, and the normal path reports the error.
 func (l *layLowerer) armsLaunchStage(exprs []ast.Expr, env *layEnv) bool {
+	mayLaunch := false
+	for _, a := range exprs {
+		if exprMayLaunchStage(a) {
+			mayLaunch = true
+		}
+	}
+	if !mayLaunch {
+		return false
+	}
 	saved := *l
 	saved.bufs = make(map[string]LayBufMeta, len(l.bufs))
 	for k, v := range l.bufs {
@@ -3418,6 +3427,44 @@ func (l *layLowerer) armsLaunchStage(exprs []ast.Expr, env *layEnv) bool {
 	for _, st := range l.stmts {
 		if st.Kind != LayStmtHost {
 			return true
+		}
+	}
+	return false
+}
+
+// exprMayLaunchStage is a cheap syntactic filter for armsLaunchStage: false
+// means e certainly launches no stage. It is true for a stage primitive or any
+// call that isn't a built-in (module functions, methods, field reads), whose
+// bodies it doesn't follow.
+func exprMayLaunchStage(e ast.Expr) bool {
+	switch e.Kind {
+	case ast.ExprTuple:
+		for _, el := range e.Tuple {
+			if exprMayLaunchStage(el) {
+				return true
+			}
+		}
+	case ast.ExprBlock:
+		if e.BlockBody != nil {
+			for _, a := range e.BlockBody.Assigns {
+				if exprMayLaunchStage(a.Value) {
+					return true
+				}
+			}
+			return exprMayLaunchStage(e.BlockBody.Result)
+		}
+	case ast.ExprSend:
+		op := e.EffectiveOp()
+		if op.IsLayOnly() || op == ast.OpNone || e.SendKind == ast.SendModuleMethod {
+			return true
+		}
+		if e.Receiver != nil && exprMayLaunchStage(*e.Receiver) {
+			return true
+		}
+		for _, a := range e.Args {
+			if exprMayLaunchStage(a) {
+				return true
+			}
 		}
 	}
 	return false
