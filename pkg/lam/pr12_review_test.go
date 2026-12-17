@@ -644,3 +644,47 @@ kernel def checkDot(a: Arr[F64, 3], s: F64, da: Arr[F64, 3], ds: F64): F64 = {
 		}
 	})
 }
+
+// A `select` (or nested `if`) inside one arm of a host `if` must not leak its arm-local condition into the guards of
+// values defined outside the `if` (previously `unbound variable "ssa_h_*"` in the synthesized `fwd`).
+func TestPR12SelectInsideHostIfArmGrad(t *testing.T) {
+	layPath := writeScalaPackageFiles(t, t.TempDir(), "armguard", "", `
+package armguard
+
+@grad
+kernel def selInElse[N](u: Buf[F64, N], s: F64, b: Bool): F64 =
+  if (b) u.view.sum * s else {
+    val c = s * 2.0
+    select(c > 0.1, c.sqrt, s * u.view.sum)
+  }
+
+@grad
+kernel def ifInThen[N](u: Buf[F64, N], s: F64, b: Bool): F64 = {
+  val q = s * 2.0
+  if (b) (if (q > 0.0) u.view.sum * q else u.view.map { x => x * x }.sum * q) else q
+}
+`)
+	probs := parseTestProblemsJSON(t, `[
+		{"id": "selInElse", "tests": [
+			{"in": [[1.0, 2.5], 2.0, true], "out": 7.0},
+			{"in": [[1.0, 2.5], 2.0, false], "out": 2.0},
+			{"in": [[1.0, 2.5], -2.0, false], "out": -7.0}
+		]},
+		{"id": "ifInThen", "tests": [
+			{"in": [[1.0, 2.5], 2.0, true], "out": 14.0},
+			{"in": [[1.0, 2.5], -2.0, true], "out": -29.0},
+			{"in": [[1.0, 2.5], 2.0, false], "out": 4.0}
+		]}
+	]`)
+	c, err := ast.LoadCorpusFile(layPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := activeGradBackend()
+	if _, err := VerifyLamCorpus(c, probs, true, backend); err != nil {
+		t.Fatalf("VerifyLamCorpus: %v", err)
+	}
+	if _, err := VerifyLamCorpusGrad(c, probs, true, backend); err != nil {
+		t.Fatalf("VerifyLamCorpusGrad: %v", err)
+	}
+}

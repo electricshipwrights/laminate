@@ -3611,6 +3611,30 @@ func remapFwdGuardVars(fg *fwdGuard, m map[string]string) *fwdGuard {
 	return fg
 }
 
+// widenFwdGuardAtoms replaces every atom over a variable in `drop` with `true`. Negation only occurs on atoms, so the
+// result is always implied by `fg`: it may keep a cotangent contribution live, but never masks one that is needed.
+func widenFwdGuardAtoms(fg *fwdGuard, drop map[string]bool, memo map[*fwdGuard]*fwdGuard) *fwdGuard {
+	if fg == nil || fg.kind == fgFalse || fg.kind == fgTrue {
+		return fg
+	}
+	if out, ok := memo[fg]; ok {
+		return out
+	}
+	out := fg
+	switch fg.kind {
+	case fgAtom:
+		if drop[fg.varName] {
+			out = fwdGuardTrue
+		}
+	case fgAnd:
+		out = fgMakeAnd(widenFwdGuardAtoms(fg.left, drop, memo), widenFwdGuardAtoms(fg.right, drop, memo))
+	case fgOr:
+		out = fgMakeOr(widenFwdGuardAtoms(fg.left, drop, memo), widenFwdGuardAtoms(fg.right, drop, memo))
+	}
+	memo[fg] = out
+	return out
+}
+
 func propagateLayClosureBodyGuards(
 	body ast.Body,
 	blockPars []string,
@@ -3731,6 +3755,19 @@ func computeLayHostStmtGuards(plan *LayKernelPlan, stmts []LayStmt, liveSeeds ma
 				}
 				walkStmtsBackward(st.ThenStmts, gThen)
 				walkStmtsBackward(st.ElseStmts, gElse)
+				// Conditions computed inside a branch are out of scope outside it, so guards on values defined
+				// outside this `if` must not mention them.
+				branchLocal, _ := collectScalaDefinedIDsInStmts(st.ThenStmts)
+				elseLocal, _ := collectScalaDefinedIDsInStmts(st.ElseStmts)
+				for hv := range elseLocal {
+					branchLocal[hv] = true
+				}
+				memo := map[*fwdGuard]*fwdGuard{}
+				for hv, fg := range guards {
+					if !branchLocal[hv] {
+						guards[hv] = widenFwdGuardAtoms(fg, branchLocal, memo)
+					}
+				}
 
 			default:
 				addGuard(st.OutDim.HostVar, outerGuard)
