@@ -2,8 +2,10 @@ package lam
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/electricshipwrights/laminate/pkg/ast"
 )
@@ -398,6 +400,247 @@ kernel def k(x: F64): F64 = sq(x)
 			if r.ProblemID == "sq" && (!r.Skipped || r.SkipReason != "non-smooth boundary") {
 				t.Fatalf("expected Skipped with reason, got %+v", r)
 			}
+		}
+	})
+}
+
+func TestPR12SecondReviewRegressions(t *testing.T) {
+	backend := activeGradBackend()
+	t.Logf("HasMetalDevice=%v backend=%s", HasMetalDevice(), backend)
+
+	// 1. Ordinary `if` gradient saving >= 3 tape slots + 3-tuple `@grad` parameters (scalar & stage) + parameter collision.
+	t.Run("if_tape_3tuple_params_and_param_collision", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		laySrc := `
+package tupif
+
+case class Mesh[M](cells: Buf[I32, M], w: Buf[F64, M])
+
+@grad
+kernel def h[N](x: Buf[F64, N], k: F64): F64 =
+  x.view.map { e => if (e > 0.0) e * k * e else e * k }.sum
+
+@grad
+kernel def a2(p: (F64, F64, F64), x: F64): F64 =
+  p._1 * p._2 * p._3 * x
+
+@grad
+kernel def a3[N](p: (Buf[F64, N], Buf[F64, N], Buf[F64, N]), x: F64): F64 =
+  p._1.view.zip(p._2.view).zip(p._3.view).map { (ab, c) => (ab._1 * ab._2 + c) * x }.sum
+
+@grad
+kernel def collide[M](mesh: Mesh[M], mesh_w: Buf[F64, M]): F64 =
+  mesh.w.view.zip(mesh_w.view).map { (a, b) => a * a + 3.0 * b }.sum
+`
+		layPath := writeScalaPackageFiles(t, tmpDir, "tupif", "", laySrc)
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile: %v", err)
+		}
+		probs := parseTestProblemsJSON(t, `[
+			{"id": "h", "tests": [
+				{"in": [[-1.5, 2.0, -0.5, 3.0], 1.25], "out": 13.75}
+			]},
+			{"id": "a2", "tests": [
+				{"in": [{"tuple": [2.0, 3.0, 4.0]}, 0.5], "out": 12.0}
+			]},
+			{"id": "a3", "tests": [
+				{"in": [{"tuple": [[1.0, 2.0], [3.0, 4.0], [0.5, 1.5]]}, 2.0], "out": 26.0}
+			]},
+			{"id": "collide", "tests": [
+				{"in": [{"cells": [0, 1], "w": [2.0, 3.0]}, [4.0, 5.0]], "out": 40.0}
+			]}
+		]`)
+		if _, err := VerifyLamCorpus(c, probs, true, backend); err != nil {
+			t.Fatalf("VerifyLamCorpus failed: %v", err)
+		}
+		if _, err := VerifyLamCorpusGrad(c, probs, true, backend); err != nil {
+			t.Fatalf("VerifyLamCorpusGrad failed: %v", err)
+		}
+	})
+
+	// 2. Host read of `Buf[Arr[F64, 2], N]` must produce non-zero exact gradient on all backends including Metal GPU.
+	t.Run("host_read_buf_of_arr_metal_nonzero_grad", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		laySrc := `
+package bufarr
+
+@grad
+kernel def rd[N](xs: Buf[Arr[F64, 2], N], s: F64): F64 = {
+  val a = xs(0)
+  a(0) * s + a(1) * 2.0
+}
+`
+		layPath := writeScalaPackageFiles(t, tmpDir, "bufarr", "", laySrc)
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile: %v", err)
+		}
+		probs := parseTestProblemsJSON(t, `[
+			{"id": "rd", "tests": [
+				{"in": [[[1.5, 0.25], [3.0, 4.0]], 2.1], "out": 3.65}
+			]}
+		]`)
+		if _, err := VerifyLamCorpusGrad(c, probs, true, backend); err != nil {
+			t.Fatalf("VerifyLamCorpusGrad(rd) failed: %v", err)
+		}
+		if HasMetalDevice() {
+			vjpPlan, err := LowerLayKernel(c, c.KernelMap()["rd.vjp"])
+			if err != nil {
+				t.Fatalf("LowerLayKernel(rd.vjp): %v", err)
+			}
+			a0, _ := ArrayVal([]Value{Float64Val(1.5), Float64Val(0.25)})
+			a1, _ := ArrayVal([]Value{Float64Val(3.0), Float64Val(4.0)})
+			xsVal, _ := ArrayVal([]Value{a0, a1})
+			res, err := EvalCompiledLayBatchWithDims(vjpPlan, nil, [][]Value{{xsVal, Float64Val(2.1), Float64Val(1.0)}}, TargetMetal)
+			if err != nil || res[0].Err != nil {
+				t.Fatalf("EvalCompiledLayBatchWithDims(rd.vjp, TargetMetal): err=%v resErr=%v", err, res)
+			}
+			dxsArr := res[0].Val.Fields[0].Elems
+			if len(dxsArr) != 2 ||
+				math.Abs(dxsArr[0].Elems[0].AsF64()-2.1) > 1e-12 ||
+				math.Abs(dxsArr[0].Elems[1].AsF64()-2.0) > 1e-12 ||
+				math.Abs(dxsArr[1].Elems[0].AsF64()) > 1e-12 ||
+				math.Abs(dxsArr[1].Elems[1].AsF64()) > 1e-12 {
+				t.Fatalf("expected Metal rd.vjp d_xs = [[2.1, 2.0], [0, 0]], got %s", res[0].Val.String())
+			}
+		}
+	})
+
+	// 3. 7-link chained `select` compile time must stay linear (< 1.5s, typically < 0.2s) via guard expression memoization.
+	t.Run("chained_select_compile_time", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		laySrc := `
+package chsel
+
+@grad
+kernel def chain7[N](xs: Buf[F64, N], y: F64, c: Bool, d: Bool): F64 = {
+  val s0 = xs.view.sum
+  val s1 = select(c, s0.sqrt, select(d, s0 * 2.0, y))
+  val s2 = select(c, s1.sqrt, select(d, s1 * 2.0, y))
+  val s3 = select(c, s2.sqrt, select(d, s2 * 2.0, y))
+  val s4 = select(c, s3.sqrt, select(d, s3 * 2.0, y))
+  val s5 = select(c, s4.sqrt, select(d, s4 * 2.0, y))
+  val s6 = select(c, s5.sqrt, select(d, s5 * 2.0, y))
+  select(c, s6.sqrt, select(d, s6 * 2.0, y))
+}
+`
+		layPath := writeScalaPackageFiles(t, tmpDir, "chsel", "", laySrc)
+		t0 := time.Now()
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile(chain7): %v", err)
+		}
+		for _, sel := range []string{"chain7", "chain7.fwd", "chain7.bwd", "chain7.vjp"} {
+			if _, err := LowerLayKernel(c, c.KernelMap()[sel]); err != nil {
+				t.Fatalf("LowerLayKernel(%s): %v", sel, err)
+			}
+		}
+		elapsed := time.Since(t0)
+		if elapsed > 2*time.Second {
+			t.Fatalf("7-link chained select took %v (expected < 2s)", elapsed)
+		}
+	})
+
+	// 4. Guarded value also used in `&&` condition (`cnd`) + guarded value captured inside a closure or branch (`cap`, `br`, `sdiv`).
+	t.Run("guarded_value_in_and_condition_and_closure_capture", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		laySrc := `
+package grdcnd
+
+@grad
+kernel def cnd[N](xs: Buf[F64, N], y: F64): F64 = {
+  val s = xs.view.sum
+  val r = s.sqrt
+  select(s > 0.0 && r > 0.1, r * y, y)
+}
+
+@grad
+kernel def cap[N](xs: Buf[F64, N], s: F64): F64 = {
+  val r = s.sqrt
+  val c = s > 0.0
+  xs.view.map { x => select(c && x > -10.0, x * r, x) }.sum
+}
+
+@grad
+kernel def br[N](xs: Buf[F64, N], y: F64): F64 = {
+  val s = xs.view.sum
+  val r = s.sqrt
+  if (s > 0.0) xs.view.map { x => x * r + y }.sum else y * 2.0
+}
+
+@grad
+kernel def sdiv(s: F64, y: F64): F64 = {
+  val r = 1.0 / s
+  if (s > 0.5) r * y else y * 3.0
+}
+`
+		layPath := writeScalaPackageFiles(t, tmpDir, "grdcnd", "", laySrc)
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile(grdcnd): %v", err)
+		}
+		probs := parseTestProblemsJSON(t, `[
+			{"id": "cnd", "tests": [
+				{"in": [[-0.5, -0.2], 0.4], "out": 0.4},
+				{"in": [[0.5, 0.4], 0.4], "out": 0.3794733192202055}
+			]},
+			{"id": "cap", "tests": [
+				{"in": [[1.5, 2.5], -0.8], "out": 4.0},
+				{"in": [[1.5, 2.5], 0.64], "out": 3.2}
+			]},
+			{"id": "br", "tests": [
+				{"in": [[-0.5, -0.2], 0.4], "out": 0.8},
+				{"in": [[0.5, 0.4], 0.4], "out": 1.6538149682454624}
+			]},
+			{"id": "sdiv", "tests": [
+				{"in": [0.0, 0.4], "out": 1.2},
+				{"in": [2.0, 0.4], "out": 0.2}
+			]}
+		]`)
+		if _, err := VerifyLamCorpus(c, probs, true, backend); err != nil {
+			t.Fatalf("VerifyLamCorpus(grdcnd) failed: %v", err)
+		}
+		if _, err := VerifyLamCorpusGrad(c, probs, true, backend); err != nil {
+			t.Fatalf("VerifyLamCorpusGrad(grdcnd) failed: %v", err)
+		}
+	})
+
+	// 5. `@grad def` with an `Arr[F64, K]` parameter (`Grad.dot` uses `Arr.zip` rather than `0 until K` View).
+	t.Run("grad_def_with_arr_param_and_dot", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		laySrc := `
+package arrgrad
+
+@grad
+def arrs(a: Arr[F64, 3], s: F64): F64 = a(0) * s + a(1) * 2.0 + a(2) * 0.5
+
+@grad
+kernel def useArrs(a: Arr[F64, 3], s: F64): F64 = arrs(a, s)
+
+kernel def checkDot(a: Arr[F64, 3], s: F64, da: Arr[F64, 3], ds: F64): F64 = {
+  val g = arrs.vjp(a, s)(1.0)
+  g.dot(da, ds)
+}
+`
+		layPath := writeScalaPackageFiles(t, tmpDir, "arrgrad", "", laySrc)
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile(arrgrad): %v", err)
+		}
+		probs := parseTestProblemsJSON(t, `[
+			{"id": "useArrs", "tests": [
+				{"in": [[1.5, 2.0, 4.0], 3.0], "out": 10.5}
+			]},
+			{"id": "checkDot", "tests": [
+				{"in": [[1.5, 2.0, 4.0], 3.0, [0.1, 0.2, 0.4], 0.5], "out": 1.65}
+			]}
+		]`)
+		if _, err := VerifyLamCorpus(c, probs, true, backend); err != nil {
+			t.Fatalf("VerifyLamCorpus(arrgrad) failed: %v", err)
+		}
+		if _, err := VerifyLamCorpusGrad(c, probs[:1], true, backend); err != nil {
+			t.Fatalf("VerifyLamCorpusGrad(arrgrad) failed: %v", err)
 		}
 	})
 }

@@ -979,25 +979,21 @@ func (c *scalaLayChecker) buildValueCotDotAst(gExpr, dExpr Expr, cotTy, primalTy
 		}
 
 	case LayArr:
-		// `(0 until K).foldLeft(0.0) { (_acc, _idx) => _acc + dot(g(_idx), d(_idx)) }`
-		kExpr := Expr{Kind: ExprInt, IntVal: int64(cotTy.ArrLen)}
-		rng := MakePrimSend(DialectScala, OpIota, &kExpr)
-		accName := "_dacc"
-		idxName := "_didx"
-		accId := Expr{Kind: ExprIdent, Sym: accName}
-		idxId := Expr{Kind: ExprIdent, Sym: idxName}
+		// `g.zip(d).foldLeft(0.0) { (_dacc, _dp) => _dacc + dot(_dp._1, _dp._2) }`
 		gc := gExpr.Clone()
-		dc := dExpr.Clone()
-		gAt := Expr{Kind: ExprSend, Op: OpAt, SendKind: SendValue, Receiver: &gc, Args: []Expr{idxId}}
-		dAt := Expr{Kind: ExprSend, Op: OpAt, SendKind: SendValue, Receiver: &dc, Args: []Expr{idxId}}
+		zipExpr := MakePrimSend(DialectScala, OpZip, &gc, dExpr.Clone())
+		accName := "_dacc"
+		pairName := "_dp"
+		accId := Expr{Kind: ExprIdent, Sym: accName}
+		pairId := Expr{Kind: ExprIdent, Sym: pairName}
 		var subTerms []Expr
-		c.buildValueCotDotAst(gAt, dAt, *cotTy.Elem, *primalTy.Elem, scalarTy, &subTerms)
+		c.buildValueCotDotAst(MakeTupleProj(pairId, 1), MakeTupleProj(pairId, 2), *cotTy.Elem, *primalTy.Elem, scalarTy, &subTerms)
 		elemDot := sumScalarAstTerms(subTerms, scalarTy)
 		stepSum := MakePrimSend(DialectScala, OpAdd, &accId, elemDot)
 		lamBody := Body{Result: stepSum}
-		lam := Expr{Kind: ExprBlock, BlockPars: []string{accName, idxName}, BlockBody: &lamBody}
+		lam := Expr{Kind: ExprBlock, BlockPars: []string{accName, pairName}, BlockBody: &lamBody}
 		initZero := makeTypedZeroFloatLitAst(scalarTy)
-		*terms = append(*terms, MakePrimSend(DialectScala, OpFoldLeft, &rng, initZero, lam))
+		*terms = append(*terms, MakePrimSend(DialectScala, OpFoldLeft, &zipExpr, initZero, lam))
 
 	case LayStruct:
 		primalFieldMap := make(map[string]LayType, len(primalTy.Fields))

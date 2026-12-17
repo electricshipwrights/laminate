@@ -897,6 +897,36 @@ type layADScope struct {
 	cotHost        map[string][]ast.Expr
 	cotBuf         map[string][]layBufCotContrib
 	hostStmtGuards map[string]*fwdGuard
+	guardCaches    map[*astGen]map[*fwdGuard]ast.Expr
+}
+
+func (s *layADScope) guardCacheFor(g *astGen) map[*fwdGuard]ast.Expr {
+	if s.guardCaches == nil {
+		s.guardCaches = map[*astGen]map[*fwdGuard]ast.Expr{}
+	}
+	cache, ok := s.guardCaches[g]
+	if !ok {
+		cache = map[*fwdGuard]ast.Expr{}
+		s.guardCaches[g] = cache
+	}
+	return cache
+}
+
+func layTupleValChildren(v LayVal) []LayVal {
+	if v.Kind != LayValPair {
+		return []LayVal{v}
+	}
+	if v.TupleArity >= 3 {
+		out := make([]LayVal, 0, v.TupleArity)
+		cur := v
+		for i := 0; i < v.TupleArity-1 && cur.Kind == LayValPair; i++ {
+			out = append(out, *cur.Left)
+			cur = *cur.Right
+		}
+		out = append(out, cur)
+		return out
+	}
+	return []LayVal{*v.Left, *v.Right}
 }
 
 func compileLayPlanAD(
@@ -1785,21 +1815,18 @@ func (s *layADScope) seedResultCotangent(g *astGen, res LayVal, retType ast.Type
 		}
 		return nil
 	case LayValPair:
-		bound := g.bind("dp", dOutExpr)
-		l, r := g.unpackPair(bound)
-		var lTy, rTy ast.TypeExpr
-		if retType.Kind == ast.TypeTuple && len(retType.Tuple) >= 2 {
-			lTy = retType.Tuple[0]
-			if len(retType.Tuple) == 2 {
-				rTy = retType.Tuple[1]
-			} else {
-				rTy = ast.TypeExpr{Kind: ast.TypeTuple, Tuple: retType.Tuple[1:]}
+		children := layTupleValChildren(res)
+		parts := g.unpackTuple(g.bind("dp", dOutExpr), len(children))
+		for i, ch := range children {
+			var elTy ast.TypeExpr
+			if retType.Kind == ast.TypeTuple && i < len(retType.Tuple) {
+				elTy = retType.Tuple[i]
+			}
+			if err := s.seedResultCotangent(g, ch, elTy, parts[i]); err != nil {
+				return err
 			}
 		}
-		if err := s.seedResultCotangent(g, *res.Left, lTy, l); err != nil {
-			return err
-		}
-		return s.seedResultCotangent(g, *res.Right, rTy, r)
+		return nil
 	case LayValContainer:
 		bound := g.bind("dc", dOutExpr)
 		sd := s.shapeMap[res.ShapeName]
@@ -2253,7 +2280,7 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 	}
 	var stmtGuardExpr *ast.Expr
 	if stmtFG != nil && stmtFG.kind != fgTrue {
-		ge := emitFwdGuardExpr(g, s.fwdHost, stmtFG, nil)
+		ge := emitFwdGuardExpr(g, s.fwdHost, stmtFG, s.guardCacheFor(g))
 		stmtGuardExpr = &ge
 	}
 
@@ -2515,11 +2542,12 @@ func (s *layADScope) emitBwdHost(g *astGen, st LayStmt) error {
 		if err != nil {
 			return err
 		}
-		zBound := g.bind("zat", sgZ.finish(zEl).Result)
-		if len(sgZ.stmts) > 0 {
-			g.temps = append(g.temps, sgZ.temps...)
-			g.stmts = append(g.stmts, sgZ.stmts...)
+		zFinished := sgZ.finish(zEl)
+		if len(zFinished.Assigns) > 0 {
+			g.temps = append(g.temps, zFinished.Temps...)
+			g.stmts = append(g.stmts, zFinished.Assigns...)
 		}
+		zBound := g.bind("zat", zFinished.Result)
 		dAtBounds := make([]ast.Expr, len(idxs))
 		for k, i := range idxs {
 			da := g.bind("hd", grads[baseEx+i])

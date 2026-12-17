@@ -91,11 +91,16 @@ func projectInternalCotToScalaCotExpr(g *astGen, expr ast.Expr, internalCotSh, s
 	switch scalaCotSh.Kind {
 	case KindPair:
 		if internalCotSh.Kind == KindPair {
-			l, r := g.unpackPair(g.bind("pc", expr))
-			return astTuple2(
-				projectInternalCotToScalaCotExpr(g, l, *internalCotSh.Left, *scalaCotSh.Left),
-				projectInternalCotToScalaCotExpr(g, r, *internalCotSh.Right, *scalaCotSh.Right),
-			)
+			inChildren := TupleChildShapes(internalCotSh)
+			scChildren := TupleChildShapes(scalaCotSh)
+			if len(inChildren) == len(scChildren) {
+				parts := g.unpackTuple(g.bind("pc", expr), len(inChildren))
+				out := make([]ast.Expr, len(inChildren))
+				for i := range inChildren {
+					out[i] = projectInternalCotToScalaCotExpr(g, parts[i], inChildren[i], scChildren[i])
+				}
+				return astMakeTuple(out)
+			}
 		}
 	case KindArray:
 		if internalCotSh.Kind == KindArray {
@@ -140,16 +145,20 @@ func embedScalaCotToInternalCotExpr(
 	switch internalCotSh.Kind {
 	case KindPair:
 		if scalaCotSh.Kind == KindPair {
-			l, r := g.unpackPair(g.bind("ec", expr))
-			le, err := embedScalaCotToInternalCotExpr(g, l, *scalaCotSh.Left, *internalCotSh.Left, dimWitness)
-			if err != nil {
-				return ast.Expr{}, err
+			scChildren := TupleChildShapes(scalaCotSh)
+			inChildren := TupleChildShapes(internalCotSh)
+			if len(scChildren) == len(inChildren) {
+				parts := g.unpackTuple(g.bind("ec", expr), len(inChildren))
+				out := make([]ast.Expr, len(inChildren))
+				for i := range inChildren {
+					el, err := embedScalaCotToInternalCotExpr(g, parts[i], scChildren[i], inChildren[i], dimWitness)
+					if err != nil {
+						return ast.Expr{}, err
+					}
+					out[i] = el
+				}
+				return astMakeTuple(out), nil
 			}
-			re, err := embedScalaCotToInternalCotExpr(g, r, *scalaCotSh.Right, *internalCotSh.Right, dimWitness)
-			if err != nil {
-				return ast.Expr{}, err
-			}
-			return astTuple2(le, re), nil
 		}
 	case KindArray:
 		if scalaCotSh.Kind == KindArray {
@@ -669,17 +678,18 @@ func LowerLayKernelForAD(c *ast.Corpus, kd ast.KernelDecl) (*LayKernelPlan, erro
 	}
 
 	return &LayKernelPlan{
-		Corpus:      c,
-		Kernel:      kd,
-		DimParams:   dimParams,
-		DimHostVars: l.dimHostVars,
-		Inputs:      inputs,
-		Outputs:     outputs,
-		Bufs:        l.bufs,
-		BufOrder:    l.bufOrder,
-		HostShapes:  l.hostShapes,
-		Stmts:       l.stmts,
-		Result:      resCoerced,
+		Corpus:          c,
+		Kernel:          kd,
+		DimParams:       dimParams,
+		DimHostVars:     l.dimHostVars,
+		Inputs:          inputs,
+		AllInputLeafIDs: l.allInputLeafIDs,
+		Outputs:         outputs,
+		Bufs:            l.bufs,
+		BufOrder:        l.bufOrder,
+		HostShapes:      l.hostShapes,
+		Stmts:           l.stmts,
+		Result:          resCoerced,
 	}, nil
 }
 
@@ -1508,8 +1518,9 @@ func compileScalaStagePlanAD(
 	actHost := map[string]bool{}
 	actBuf := map[string]bool{}
 
-	// 1. Seed parameter leaf activity (`in_<cPrefix>`) and propagate forward across `plan.Stmts`:
+	// 1. Seed parameter leaf activity (`plan.AllInputLeafIDs`) and propagate forward across `plan.Stmts`:
 	anonSeed := 0
+	seedLeafIdx := 0
 	var seedParamAct func(ty ast.TypeExpr, cPrefix string, subst map[string]LayDim, isActive bool) error
 	seedParamAct = func(ty ast.TypeExpr, cPrefix string, subst map[string]LayDim, isActive bool) error {
 		if ty.Kind == ast.TypeNamed {
@@ -1536,7 +1547,8 @@ func compileScalaStagePlanAD(
 			return err
 		}
 		if !hasBuf {
-			id := "in_" + sanitizeABIIdent(cPrefix)
+			id := plan.AllInputLeafIDs[seedLeafIdx]
+			seedLeafIdx++
 			if isActive && shapeHasFloat(plan.HostShapes[id]) {
 				actHost[id] = true
 			}
@@ -1551,7 +1563,8 @@ func compileScalaStagePlanAD(
 			}
 		case ast.TypeArray:
 			_, _ = makeLayDimFromSpec(ty.Dim, subst, &anonSeed)
-			id := "in_" + sanitizeABIIdent(cPrefix)
+			id := plan.AllInputLeafIDs[seedLeafIdx]
+			seedLeafIdx++
 			if isActive && shapeHasFloat(plan.Bufs[id].ElemShape) {
 				actBuf[id] = true
 			}
@@ -1821,12 +1834,17 @@ func compileScalaStagePlanAD(
 
 	// Pack active parameter cotangents (projecting internal `CotShape` leaves to Scala `Cot(Ti)` / `Struct.Cot`):
 	var activeGradArgs []ast.Expr
+	packLeafIdx := 0
+	zeroCotTy := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}
 	for i, p := range spec.Params {
+		anonPack := 0
 		if !spec.ParamActive[i] {
+			if _, err := bwdScope.packScalaParamCotangent(gBwdCore, p.Type, zeroCotTy, p.Name, nil, &anonPack, &packLeafIdx); err != nil {
+				return nil, err
+			}
 			continue
 		}
-		anonPack := 0
-		ga, err := bwdScope.packScalaParamCotangent(gBwdCore, p.Type, spec.ParamCotTypes[i], p.Name, nil, &anonPack)
+		ga, err := bwdScope.packScalaParamCotangent(gBwdCore, p.Type, spec.ParamCotTypes[i], p.Name, nil, &anonPack, &packLeafIdx)
 		if err != nil {
 			return nil, err
 		}
@@ -2093,6 +2111,7 @@ func emitScalaLayPrimalIntoGen(
 	}
 
 	anonIn := 0
+	unpackLeafIdx := 0
 	var unpackParam func(ty ast.TypeExpr, expr ast.Expr, cPrefix string, subst map[string]LayDim) error
 	unpackParam = func(ty ast.TypeExpr, expr ast.Expr, cPrefix string, subst map[string]LayDim) error {
 		if ty.Kind == ast.TypeNamed {
@@ -2120,28 +2139,22 @@ func emitScalaLayPrimalIntoGen(
 			return err
 		}
 		if !hasBuf {
-			bindSSA("in_"+sanitizeABIIdent(cPrefix), expr)
+			bindSSA(plan.AllInputLeafIDs[unpackLeafIdx], expr)
+			unpackLeafIdx++
 			return nil
 		}
 		switch ty.Kind {
 		case ast.TypeTuple:
-			cur := g.bind("pt", expr)
+			parts := g.unpackTuple(g.bind("pt", expr), len(ty.Tuple))
 			for i := 0; i < len(ty.Tuple); i++ {
-				var part ast.Expr
-				if i < len(ty.Tuple)-1 {
-					l, r := g.unpackPair(cur)
-					part = l
-					cur = r
-				} else {
-					part = cur
-				}
-				if err := unpackParam(ty.Tuple[i], part, fmt.Sprintf("%s_%d", cPrefix, i), subst); err != nil {
+				if err := unpackParam(ty.Tuple[i], parts[i], fmt.Sprintf("%s_%d", cPrefix, i), subst); err != nil {
 					return err
 				}
 			}
 		case ast.TypeArray:
 			_, _ = makeLayDimFromSpec(ty.Dim, subst, &anonIn)
-			bindSSA("in_"+sanitizeABIIdent(cPrefix), expr)
+			bindSSA(plan.AllInputLeafIDs[unpackLeafIdx], expr)
+			unpackLeafIdx++
 		}
 		return nil
 	}
@@ -2169,10 +2182,11 @@ func bindLayValIntoSSAGen(g *astGen, v LayVal, expr ast.Expr, ssaName func(strin
 			bindSSA(v.View.BufID, expr)
 		}
 	case LayValPair:
-		b := g.bind("cup", expr)
-		l, r := g.unpackPair(b)
-		bindLayValIntoSSAGen(g, *v.Left, l, ssaName)
-		bindLayValIntoSSAGen(g, *v.Right, r, ssaName)
+		children := layTupleValChildren(v)
+		parts := g.unpackTuple(g.bind("cup", expr), len(children))
+		for i, ch := range children {
+			bindLayValIntoSSAGen(g, ch, parts[i], ssaName)
+		}
 	case LayValContainer:
 		b := g.bind("cuc", expr)
 		for i, sn := range v.SlotNames {
@@ -2367,21 +2381,18 @@ func (s *layADScope) seedScalaResultCotangent(g *astGen, res LayVal, scalaCotTy 
 		return nil
 
 	case LayValPair:
-		bound := g.bind("dp", dOutExpr)
-		l, r := g.unpackPair(bound)
-		var lTy, rTy ast.TypeExpr
-		if scalaCotTy.Kind == ast.TypeTuple && len(scalaCotTy.Tuple) >= 2 {
-			lTy = scalaCotTy.Tuple[0]
-			if len(scalaCotTy.Tuple) == 2 {
-				rTy = scalaCotTy.Tuple[1]
-			} else {
-				rTy = ast.TypeExpr{Kind: ast.TypeTuple, Tuple: scalaCotTy.Tuple[1:]}
+		children := layTupleValChildren(res)
+		parts := g.unpackTuple(g.bind("dp", dOutExpr), len(children))
+		for i, ch := range children {
+			var elTy ast.TypeExpr
+			if scalaCotTy.Kind == ast.TypeTuple && i < len(scalaCotTy.Tuple) {
+				elTy = scalaCotTy.Tuple[i]
+			}
+			if err := s.seedScalaResultCotangent(g, ch, elTy, parts[i]); err != nil {
+				return err
 			}
 		}
-		if err := s.seedScalaResultCotangent(g, *res.Left, lTy, l); err != nil {
-			return err
-		}
-		return s.seedScalaResultCotangent(g, *res.Right, rTy, r)
+		return nil
 
 	case LayValContainer:
 		bound := g.bind("dc", dOutExpr)
@@ -2414,16 +2425,12 @@ func (s *layADScope) packScalaParamCotangent(
 	cPrefix string,
 	subst map[string]LayDim,
 	anonCounter *int,
+	leafIdx *int,
 ) (ast.Expr, error) {
-	if cotTy.Kind == ast.TypeBuiltin && cotTy.Name == "ZeroCot" {
-		return astZeroCot(), nil
-	}
+	isZeroCot := cotTy.Kind == ast.TypeBuiltin && cotTy.Name == "ZeroCot"
+	zTy := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}
 	if primalTy.Kind == ast.TypeNamed {
 		if sd, ok := s.shapeMap[primalTy.Name]; ok && shapeDeclIsLayContainer(sd) {
-			cotSD, okCot := s.shapeMap[cotTy.Name]
-			if !okCot {
-				return ast.Expr{}, fmt.Errorf("internal error: missing cotangent container shape %q", cotTy.Name)
-			}
 			childSubst := make(map[string]LayDim, len(sd.DimParams))
 			for i, dp := range sd.DimParams {
 				d, err := makeLayDimFromSpec(primalTy.TypeArgs[i], subst, anonCounter)
@@ -2432,20 +2439,43 @@ func (s *layADScope) packScalaParamCotangent(
 				}
 				childSubst[dp] = d
 			}
-			args := make([]ast.Expr, len(cotSD.Slots))
-			for i, csl := range cotSD.Slots {
-				var pSlTy ast.TypeExpr
+			if isZeroCot {
 				for _, psl := range sd.Slots {
-					if psl.Name == csl.Name {
-						pSlTy = psl.Type
-						break
+					if _, err := s.packScalaParamCotangent(g, psl.Type, zTy, cPrefix+"_"+psl.Name, childSubst, anonCounter, leafIdx); err != nil {
+						return ast.Expr{}, err
 					}
 				}
-				fa, err := s.packScalaParamCotangent(g, pSlTy, csl.Type, cPrefix+"_"+csl.Name, childSubst, anonCounter)
+				return astZeroCot(), nil
+			}
+			cotSD, okCot := s.shapeMap[cotTy.Name]
+			if !okCot {
+				return ast.Expr{}, fmt.Errorf("internal error: missing cotangent container shape %q", cotTy.Name)
+			}
+			cotSlotByName := make(map[string]ast.TypeExpr, len(cotSD.Slots))
+			for _, csl := range cotSD.Slots {
+				cotSlotByName[csl.Name] = csl.Type
+			}
+			packedByName := make(map[string]ast.Expr, len(cotSD.Slots))
+			for _, psl := range sd.Slots {
+				cSlTy, hasCotSlot := cotSlotByName[psl.Name]
+				if !hasCotSlot {
+					cSlTy = zTy
+				}
+				fa, err := s.packScalaParamCotangent(g, psl.Type, cSlTy, cPrefix+"_"+psl.Name, childSubst, anonCounter, leafIdx)
 				if err != nil {
 					return ast.Expr{}, err
 				}
-				args[i] = fa
+				if hasCotSlot {
+					packedByName[psl.Name] = fa
+				}
+			}
+			args := make([]ast.Expr, len(cotSD.Slots))
+			for i, csl := range cotSD.Slots {
+				if fa, ok := packedByName[csl.Name]; ok {
+					args[i] = fa
+				} else {
+					args[i] = astZeroCot()
+				}
 			}
 			return astLayShapeCtor(cotSD, args), nil
 		}
@@ -2457,7 +2487,11 @@ func (s *layADScope) packScalaParamCotangent(
 		return ast.Expr{}, err
 	}
 	if !hasBuf {
-		id := "in_" + sanitizeABIIdent(cPrefix)
+		id := s.plan.AllInputLeafIDs[*leafIdx]
+		*leafIdx++
+		if isZeroCot {
+			return astZeroCot(), nil
+		}
 		expr, _, err := s.materializeHostCot(g, id)
 		if err != nil {
 			return ast.Expr{}, err
@@ -2475,17 +2509,30 @@ func (s *layADScope) packScalaParamCotangent(
 	case ast.TypeTuple:
 		parts := make([]ast.Expr, len(primalTy.Tuple))
 		for i, el := range primalTy.Tuple {
-			pe, err := s.packScalaParamCotangent(g, el, cotTy.Tuple[i], fmt.Sprintf("%s_%d", cPrefix, i), subst, anonCounter)
+			var elCot ast.TypeExpr
+			if !isZeroCot && cotTy.Kind == ast.TypeTuple && i < len(cotTy.Tuple) {
+				elCot = cotTy.Tuple[i]
+			} else {
+				elCot = zTy
+			}
+			pe, err := s.packScalaParamCotangent(g, el, elCot, fmt.Sprintf("%s_%d", cPrefix, i), subst, anonCounter, leafIdx)
 			if err != nil {
 				return ast.Expr{}, err
 			}
 			parts[i] = pe
 		}
-		return packExprTupleRight(parts), nil
+		if isZeroCot {
+			return astZeroCot(), nil
+		}
+		return astMakeTuple(parts), nil
 
 	case ast.TypeArray:
 		_, _ = makeLayDimFromSpec(primalTy.Dim, subst, anonCounter)
-		id := "in_" + sanitizeABIIdent(cPrefix)
+		id := s.plan.AllInputLeafIDs[*leafIdx]
+		*leafIdx++
+		if isZeroCot {
+			return astZeroCot(), nil
+		}
 		bufExpr, _, err := s.materializeBufCot(g, id)
 		if err != nil {
 			return ast.Expr{}, err
@@ -2698,7 +2745,7 @@ func (s *layADScope) emitBwdUnzip(g *astGen, st LayStmt) error {
 				}
 			}
 		}
-		grads, err := ad.emitBwd(eg, tapes, packExprTupleRight(dElems), nil)
+		grads, err := ad.emitBwd(eg, tapes, astMakeTuple(dElems), nil)
 		if err != nil {
 			return ast.Expr{}, nil, err
 		}
@@ -3224,24 +3271,24 @@ func (s *layADScope) packLayValScalaCot(g *astGen, v LayVal, cotTy ast.TypeExpr)
 		return be, has, nil
 
 	case LayValPair:
-		var lTy, rTy ast.TypeExpr
-		if cotTy.Kind == ast.TypeTuple && len(cotTy.Tuple) >= 2 {
-			lTy = cotTy.Tuple[0]
-			if len(cotTy.Tuple) == 2 {
-				rTy = cotTy.Tuple[1]
-			} else {
-				rTy = ast.TypeExpr{Kind: ast.TypeTuple, Tuple: cotTy.Tuple[1:]}
+		children := layTupleValChildren(v)
+		parts := make([]ast.Expr, len(children))
+		anyHas := false
+		for i, ch := range children {
+			var elTy ast.TypeExpr
+			if cotTy.Kind == ast.TypeTuple && i < len(cotTy.Tuple) {
+				elTy = cotTy.Tuple[i]
+			}
+			pe, ph, err := s.packLayValScalaCot(g, ch, elTy)
+			if err != nil {
+				return ast.Expr{}, false, err
+			}
+			parts[i] = pe
+			if ph {
+				anyHas = true
 			}
 		}
-		le, lHas, err := s.packLayValScalaCot(g, *v.Left, lTy)
-		if err != nil {
-			return ast.Expr{}, false, err
-		}
-		re, rHas, err := s.packLayValScalaCot(g, *v.Right, rTy)
-		if err != nil {
-			return ast.Expr{}, false, err
-		}
-		return astTuple2(le, re), lHas || rHas, nil
+		return astMakeTuple(parts), anyHas, nil
 
 	case LayValContainer:
 		cotSD, okCot := s.shapeMap[cotTy.Name]
@@ -3349,6 +3396,192 @@ func collectBranchSlotHostSeeds(slots []LayBranchSlot, isThen bool) map[string]b
 	return out
 }
 
+type hostBoolCondGuard struct {
+	gTrue  *fwdGuard
+	gFalse *fwdGuard
+	exact  bool
+}
+
+func evalLayHostBoolCondGuard(
+	e ast.Expr,
+	inSet map[string]bool,
+	hostShapes map[string]Shape,
+	shadowed map[string]bool,
+	localBool map[string]hostBoolCondGuard,
+) hostBoolCondGuard {
+	switch e.Kind {
+	case ast.ExprBool:
+		if e.BoolVal {
+			return hostBoolCondGuard{gTrue: fwdGuardTrue, gFalse: fwdGuardFalse, exact: true}
+		}
+		return hostBoolCondGuard{gTrue: fwdGuardFalse, gFalse: fwdGuardTrue, exact: true}
+	case ast.ExprIdent:
+		if lb, ok := localBool[e.Sym]; ok {
+			return lb
+		}
+		if !shadowed[e.Sym] && inSet[e.Sym] && hostShapes[e.Sym].Kind == KindBool {
+			return hostBoolCondGuard{
+				gTrue:  fgMakeAtom(e.Sym, false),
+				gFalse: fgMakeAtom(e.Sym, true),
+				exact:  true,
+			}
+		}
+	case ast.ExprSend:
+		if e.SendKind == ast.SendValue && e.Receiver != nil {
+			switch e.EffectiveOp() {
+			case ast.OpNot:
+				if len(e.Args) == 0 {
+					sub := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
+					return hostBoolCondGuard{gTrue: sub.gFalse, gFalse: sub.gTrue, exact: sub.exact}
+				}
+			case ast.OpAnd:
+				if len(e.Args) == 1 {
+					lhs := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
+					if !lhs.exact {
+						return hostBoolCondGuard{gTrue: lhs.gTrue, gFalse: fwdGuardTrue, exact: false}
+					}
+					rhs := evalLayHostBoolCondGuard(e.Args[0], inSet, hostShapes, shadowed, localBool)
+					return hostBoolCondGuard{
+						gTrue:  fgMakeAnd(lhs.gTrue, rhs.gTrue),
+						gFalse: fgMakeOr(lhs.gFalse, rhs.gFalse),
+						exact:  lhs.exact && rhs.exact,
+					}
+				}
+			case ast.OpOr:
+				if len(e.Args) == 1 {
+					lhs := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
+					if !lhs.exact {
+						return hostBoolCondGuard{gTrue: fwdGuardTrue, gFalse: lhs.gFalse, exact: false}
+					}
+					rhs := evalLayHostBoolCondGuard(e.Args[0], inSet, hostShapes, shadowed, localBool)
+					return hostBoolCondGuard{
+						gTrue:  fgMakeOr(lhs.gTrue, rhs.gTrue),
+						gFalse: fgMakeAnd(lhs.gFalse, rhs.gFalse),
+						exact:  lhs.exact && rhs.exact,
+					}
+				}
+			}
+		}
+	}
+	return hostBoolCondGuard{gTrue: fwdGuardTrue, gFalse: fwdGuardTrue, exact: false}
+}
+
+func propagateLayHostExprGuardsRec(
+	e ast.Expr,
+	g *fwdGuard,
+	inSet map[string]bool,
+	hostShapes map[string]Shape,
+	shadowed map[string]bool,
+	localBool map[string]hostBoolCondGuard,
+	localSet map[string]bool,
+	addLocal func(string, *fwdGuard),
+	add func(string, *fwdGuard),
+) {
+	if g == nil || g.kind == fgFalse {
+		return
+	}
+	switch e.Kind {
+	case ast.ExprIdent:
+		if localSet[e.Sym] {
+			addLocal(e.Sym, g)
+			return
+		}
+		if !shadowed[e.Sym] && inSet[e.Sym] {
+			add(e.Sym, g)
+		}
+	case ast.ExprTuple:
+		for _, el := range e.Tuple {
+			propagateLayHostExprGuardsRec(el, g, inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+		}
+	case ast.ExprBlock:
+		if e.BlockBody != nil {
+			b := e.BlockBody
+			subShadow := make(map[string]bool, len(shadowed)+len(e.BlockPars)+len(b.Assigns))
+			for k, v := range shadowed {
+				subShadow[k] = v
+			}
+			for _, bp := range e.BlockPars {
+				subShadow[bp] = true
+			}
+			subLocalBool := make(map[string]hostBoolCondGuard, len(localBool)+len(b.Assigns))
+			for k, v := range localBool {
+				subLocalBool[k] = v
+			}
+			subLocalSet := make(map[string]bool, len(localSet)+len(b.Assigns)*2)
+			for k, v := range localSet {
+				subLocalSet[k] = v
+			}
+			definedHere := map[string]bool{}
+			for _, asgn := range b.Assigns {
+				if asgn.Var != "" {
+					subLocalBool[asgn.Var] = evalLayHostBoolCondGuard(asgn.Value, inSet, hostShapes, subShadow, subLocalBool)
+					subShadow[asgn.Var] = true
+					subLocalSet[asgn.Var] = true
+					definedHere[asgn.Var] = true
+				}
+				for _, tp := range asgn.TuplePat {
+					delete(subLocalBool, tp)
+					subShadow[tp] = true
+					subLocalSet[tp] = true
+					definedHere[tp] = true
+				}
+			}
+			localGuards := map[string]*fwdGuard{}
+			subAddLocal := func(lv string, fg *fwdGuard) {
+				if definedHere[lv] {
+					localGuards[lv] = fgMakeOr(localGuards[lv], fg)
+				} else if addLocal != nil {
+					addLocal(lv, fg)
+				}
+			}
+			propagateLayHostExprGuardsRec(b.Result, g, inSet, hostShapes, subShadow, subLocalBool, subLocalSet, subAddLocal, add)
+			for i := len(b.Assigns) - 1; i >= 0; i-- {
+				asgn := b.Assigns[i]
+				gAsgn := fwdGuardFalse
+				if asgn.Var != "" {
+					gAsgn = fgMakeOr(gAsgn, localGuards[asgn.Var])
+				}
+				for _, tp := range asgn.TuplePat {
+					gAsgn = fgMakeOr(gAsgn, localGuards[tp])
+				}
+				if gAsgn.kind == fgFalse {
+					continue
+				}
+				propagateLayHostExprGuardsRec(asgn.Value, gAsgn, inSet, hostShapes, subShadow, subLocalBool, subLocalSet, subAddLocal, add)
+			}
+		}
+	case ast.ExprSend:
+		if e.SendKind == ast.SendValue && e.Receiver != nil {
+			op := e.EffectiveOp()
+			if (op == ast.OpSelect || op == ast.OpIf) && len(e.Args) == 2 {
+				propagateLayHostExprGuardsRec(*e.Receiver, g, inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+				cg := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
+				propagateLayHostExprGuardsRec(e.Args[0], fgMakeAnd(g, cg.gTrue), inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+				propagateLayHostExprGuardsRec(e.Args[1], fgMakeAnd(g, cg.gFalse), inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+				return
+			}
+			if op == ast.OpAnd && len(e.Args) == 1 {
+				propagateLayHostExprGuardsRec(*e.Receiver, g, inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+				cg := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
+				propagateLayHostExprGuardsRec(e.Args[0], fgMakeAnd(g, cg.gTrue), inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+				return
+			}
+			if op == ast.OpOr && len(e.Args) == 1 {
+				propagateLayHostExprGuardsRec(*e.Receiver, g, inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+				cg := evalLayHostBoolCondGuard(*e.Receiver, inSet, hostShapes, shadowed, localBool)
+				propagateLayHostExprGuardsRec(e.Args[0], fgMakeAnd(g, cg.gFalse), inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+				return
+			}
+		}
+		if e.Receiver != nil {
+			propagateLayHostExprGuardsRec(*e.Receiver, g, inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+		}
+		for _, a := range e.Args {
+			propagateLayHostExprGuardsRec(a, g, inSet, hostShapes, shadowed, localBool, localSet, addLocal, add)
+		}
+	}
+}
+
 func propagateLayHostExprGuards(
 	e ast.Expr,
 	g *fwdGuard,
@@ -3357,55 +3590,64 @@ func propagateLayHostExprGuards(
 	shadowed map[string]bool,
 	add func(string, *fwdGuard),
 ) {
-	if g == nil || g.kind == fgFalse {
-		return
+	propagateLayHostExprGuardsRec(e, g, inSet, hostShapes, shadowed, nil, nil, nil, add)
+}
+
+func remapFwdGuardVars(fg *fwdGuard, m map[string]string) *fwdGuard {
+	if fg == nil || fg.kind == fgFalse || fg.kind == fgTrue {
+		return fg
 	}
-	switch e.Kind {
-	case ast.ExprIdent:
-		if !shadowed[e.Sym] && inSet[e.Sym] {
-			add(e.Sym, g)
+	switch fg.kind {
+	case fgAtom:
+		if mapped, ok := m[fg.varName]; ok {
+			return fgMakeAtom(mapped, fg.neg)
 		}
-	case ast.ExprTuple:
-		for _, el := range e.Tuple {
-			propagateLayHostExprGuards(el, g, inSet, hostShapes, shadowed, add)
-		}
-	case ast.ExprBlock:
-		if e.BlockBody != nil {
-			sub := make(map[string]bool, len(shadowed)+len(e.BlockPars)+len(e.BlockBody.Assigns))
-			for k, v := range shadowed {
-				sub[k] = v
-			}
-			for _, bp := range e.BlockPars {
-				sub[bp] = true
-			}
-			for _, asgn := range e.BlockBody.Assigns {
-				propagateLayHostExprGuards(asgn.Value, g, inSet, hostShapes, sub, add)
-				if asgn.Var != "" {
-					sub[asgn.Var] = true
-				}
-				for _, tp := range asgn.TuplePat {
-					sub[tp] = true
-				}
-			}
-			propagateLayHostExprGuards(e.BlockBody.Result, g, inSet, hostShapes, sub, add)
-		}
-	case ast.ExprSend:
-		if e.SendKind == ast.SendValue && (e.EffectiveOp() == ast.OpSelect || e.EffectiveOp() == ast.OpIf) && len(e.Args) == 2 && e.Receiver != nil {
-			propagateLayHostExprGuards(*e.Receiver, g, inSet, hostShapes, shadowed, add)
-			if e.Receiver.Kind == ast.ExprIdent && !shadowed[e.Receiver.Sym] && inSet[e.Receiver.Sym] && hostShapes[e.Receiver.Sym].Kind == KindBool {
-				condHV := e.Receiver.Sym
-				propagateLayHostExprGuards(e.Args[0], fgMakeAnd(g, fgMakeAtom(condHV, false)), inSet, hostShapes, shadowed, add)
-				propagateLayHostExprGuards(e.Args[1], fgMakeAnd(g, fgMakeAtom(condHV, true)), inSet, hostShapes, shadowed, add)
-				return
-			}
-		}
-		if e.Receiver != nil {
-			propagateLayHostExprGuards(*e.Receiver, g, inSet, hostShapes, shadowed, add)
-		}
-		for _, a := range e.Args {
-			propagateLayHostExprGuards(a, g, inSet, hostShapes, shadowed, add)
-		}
+		return fg
+	case fgAnd:
+		return fgMakeAnd(remapFwdGuardVars(fg.left, m), remapFwdGuardVars(fg.right, m))
+	case fgOr:
+		return fgMakeOr(remapFwdGuardVars(fg.left, m), remapFwdGuardVars(fg.right, m))
 	}
+	return fg
+}
+
+func propagateLayClosureBodyGuards(
+	body ast.Body,
+	blockPars []string,
+	hostCaps []string,
+	outerGuard *fwdGuard,
+	hostShapes map[string]Shape,
+	add func(string, *fwdGuard),
+) map[string]*fwdGuard {
+	if outerGuard == nil || outerGuard.kind == fgFalse {
+		return nil
+	}
+	inSet := make(map[string]bool, len(hostCaps)+len(blockPars))
+	paramShapes := make(map[string]Shape, len(hostCaps)+len(blockPars))
+	capToHost := make(map[string]string, len(hostCaps))
+	for _, hc := range hostCaps {
+		cp := layHostCapParam(hc)
+		inSet[cp] = true
+		paramShapes[cp] = hostShapes[hc]
+		capToHost[cp] = hc
+	}
+	blockParSet := make(map[string]bool, len(blockPars))
+	for _, bp := range blockPars {
+		inSet[bp] = true
+		paramShapes[bp] = ScalarShape(KindZeroCot)
+		blockParSet[bp] = true
+	}
+	parGuards := make(map[string]*fwdGuard, len(blockPars))
+	blk := ast.Expr{Kind: ast.ExprBlock, BlockBody: &body}
+	propagateLayHostExprGuardsRec(blk, outerGuard, inSet, paramShapes, nil, nil, nil, nil, func(sym string, fg *fwdGuard) {
+		remapped := remapFwdGuardVars(fg, capToHost)
+		if hc, isCap := capToHost[sym]; isCap {
+			add(hc, remapped)
+		} else if blockParSet[sym] {
+			parGuards[sym] = fgMakeOr(parGuards[sym], remapped)
+		}
+	})
+	return parGuards
 }
 
 func computeLayHostStmtGuards(plan *LayKernelPlan, stmts []LayStmt, liveSeeds map[string]bool) map[string]*fwdGuard {
@@ -3413,140 +3655,119 @@ func computeLayHostStmtGuards(plan *LayKernelPlan, stmts []LayStmt, liveSeeds ma
 		return nil
 	}
 	guards := map[string]*fwdGuard{}
-	markTrue := func(hv string) {
-		if hv != "" {
-			guards[hv] = fwdGuardTrue
-		}
-	}
-	for hv := range liveSeeds {
-		markTrue(hv)
-	}
-	var markView func(v *LayBufView)
-	markView = func(v *LayBufView) {
-		if v == nil {
+	addGuard := func(hv string, fg *fwdGuard) {
+		if hv == "" || fg == nil || fg.kind == fgFalse {
 			return
 		}
-		markTrue(v.Dim.HostVar)
-		markTrue(v.RowsDim.HostVar)
-		markTrue(v.ColsDim.HostVar)
-		markTrue(v.IotaLenHost)
-		markTrue(v.DimsHostVar)
-		markTrue(v.DeltaHostVar)
-		for _, hc := range v.MapHostCaps {
-			markTrue(hc)
+		guards[hv] = fgMakeOr(guards[hv], fg)
+	}
+	for hv := range liveSeeds {
+		addGuard(hv, fwdGuardTrue)
+	}
+
+	var markView func(v *LayBufView, stageGuard, elemGuard *fwdGuard)
+	markView = func(v *LayBufView, stageGuard, elemGuard *fwdGuard) {
+		if v == nil || stageGuard == nil || stageGuard.kind == fgFalse {
+			return
 		}
+		addGuard(v.Dim.HostVar, stageGuard)
+		addGuard(v.RowsDim.HostVar, stageGuard)
+		addGuard(v.ColsDim.HostVar, stageGuard)
+		addGuard(v.IotaLenHost, stageGuard)
+		addGuard(v.DimsHostVar, stageGuard)
+		addGuard(v.DeltaHostVar, stageGuard)
 		for _, bc := range v.MapBufCaps {
-			markTrue(bc.Dim.HostVar)
+			addGuard(bc.Dim.HostVar, stageGuard)
 		}
-		markView(v.Base)
-		markView(v.Left)
-		markView(v.Right)
+		if v.Kind == LayViewMap {
+			parGuards := propagateLayClosureBodyGuards(v.MapBody, []string{v.MapPar}, v.MapHostCaps, elemGuard, plan.HostShapes, addGuard)
+			baseElemGuard := fgMakeAnd(elemGuard, parGuards[v.MapPar])
+			markView(v.Base, stageGuard, baseElemGuard)
+			return
+		}
+		markView(v.Base, stageGuard, elemGuard)
+		markView(v.Left, stageGuard, elemGuard)
+		markView(v.Right, stageGuard, elemGuard)
 	}
-	var markBranchReads func(list []LayStmt)
-	markBranchReads = func(list []LayStmt) {
-		for _, sub := range list {
-			for _, hv := range sub.HostInVars {
-				markTrue(hv)
-			}
-			for _, bc := range sub.HostBufCaps {
-				markTrue(bc.Dim.HostVar)
-			}
-			markTrue(sub.OutDim.HostVar)
-			markTrue(sub.InitHostVar)
-			markTrue(sub.CondHostVar)
-			for _, hc := range sub.HostCaps {
-				markTrue(hc)
-			}
-			for _, bc := range sub.BufCaps {
-				markTrue(bc.Dim.HostVar)
-			}
-			markView(sub.SrcView)
-			markView(sub.OuterView)
-			markView(sub.InnerView)
-			for _, vw := range sub.Views {
-				markView(vw)
-			}
-			for _, av := range sub.CustomArgVals {
-				for hv := range collectLayValHostVarsSet(av) {
-					markTrue(hv)
+
+	var walkStmtsBackward func(list []LayStmt, outerGuard *fwdGuard)
+	walkStmtsBackward = func(list []LayStmt, outerGuard *fwdGuard) {
+		if outerGuard == nil || outerGuard.kind == fgFalse {
+			return
+		}
+		for i := len(list) - 1; i >= 0; i-- {
+			st := list[i]
+			switch st.Kind {
+			case LayStmtHost:
+				gOut := fgMakeAnd(outerGuard, guards[st.OutHostVar])
+				if guards[st.OutHostVar] == nil {
+					guards[st.OutHostVar] = fwdGuardFalse
+				}
+				if gOut.kind == fgFalse {
+					continue
+				}
+				for _, bc := range st.HostBufCaps {
+					addGuard(bc.Dim.HostVar, gOut)
+				}
+				inSet := make(map[string]bool, len(st.HostInVars))
+				for _, hv := range st.HostInVars {
+					inSet[hv] = true
+				}
+				propagateLayHostExprGuards(st.HostExpr, gOut, inSet, plan.HostShapes, nil, addGuard)
+
+			case LayStmtIf:
+				addGuard(st.CondHostVar, outerGuard)
+				gThen := fgMakeAnd(outerGuard, fgMakeAtom(st.CondHostVar, false))
+				gElse := fgMakeAnd(outerGuard, fgMakeAtom(st.CondHostVar, true))
+				for _, bs := range st.BranchSlots {
+					if !bs.IsBuf {
+						slotG := guards[bs.OutID]
+						if slotG == nil {
+							slotG = outerGuard
+						}
+						addGuard(bs.ThenID, fgMakeAnd(gThen, slotG))
+						addGuard(bs.ElseID, fgMakeAnd(gElse, slotG))
+					}
+				}
+				walkStmtsBackward(st.ThenStmts, gThen)
+				walkStmtsBackward(st.ElseStmts, gElse)
+
+			default:
+				addGuard(st.OutDim.HostVar, outerGuard)
+				addGuard(st.InitHostVar, outerGuard)
+				addGuard(st.CondHostVar, outerGuard)
+				for _, bc := range st.BufCaps {
+					addGuard(bc.Dim.HostVar, outerGuard)
+				}
+				if len(st.HostCaps) > 0 {
+					propagateLayClosureBodyGuards(st.PlyBody, st.BlockPars, st.HostCaps, outerGuard, plan.HostShapes, addGuard)
+				}
+				markView(st.SrcView, outerGuard, outerGuard)
+				markView(st.OuterView, outerGuard, outerGuard)
+				markView(st.InnerView, outerGuard, outerGuard)
+				for _, vw := range st.Views {
+					markView(vw, outerGuard, outerGuard)
+				}
+				for _, av := range st.CustomArgVals {
+					for hv := range collectLayValHostVarsSet(av) {
+						addGuard(hv, outerGuard)
+					}
 				}
 			}
-			for _, bs := range sub.BranchSlots {
-				if !bs.IsBuf {
-					markTrue(bs.ThenID)
-					markTrue(bs.ElseID)
-				}
-			}
-			if sub.Kind == LayStmtIf {
-				markBranchReads(sub.ThenStmts)
-				markBranchReads(sub.ElseStmts)
-			}
-		}
-	}
-	for _, st := range stmts {
-		if st.Kind == LayStmtHost {
-			continue
-		}
-		markTrue(st.OutDim.HostVar)
-		markTrue(st.InitHostVar)
-		markTrue(st.CondHostVar)
-		for _, hc := range st.HostCaps {
-			markTrue(hc)
-		}
-		for _, bc := range st.BufCaps {
-			markTrue(bc.Dim.HostVar)
-		}
-		markView(st.SrcView)
-		markView(st.OuterView)
-		markView(st.InnerView)
-		for _, vw := range st.Views {
-			markView(vw)
-		}
-		for _, av := range st.CustomArgVals {
-			for hv := range collectLayValHostVarsSet(av) {
-				markTrue(hv)
-			}
-		}
-		if st.Kind == LayStmtIf {
-			for _, bs := range st.BranchSlots {
-				if !bs.IsBuf {
-					markTrue(bs.ThenID)
-					markTrue(bs.ElseID)
-				}
-			}
-			markBranchReads(st.ThenStmts)
-			markBranchReads(st.ElseStmts)
 		}
 	}
 
+	walkStmtsBackward(stmts, fwdGuardTrue)
+
 	hasNonTrue := false
-	for i := len(stmts) - 1; i >= 0; i-- {
-		st := stmts[i]
-		if st.Kind != LayStmtHost {
-			continue
-		}
-		gOut := guards[st.OutHostVar]
-		if gOut == nil {
-			gOut = fwdGuardFalse
-			guards[st.OutHostVar] = gOut
-		}
-		if gOut.kind != fgTrue {
-			hasNonTrue = true
-		}
-		if gOut.kind == fgFalse {
-			continue
-		}
-		inSet := make(map[string]bool, len(st.HostInVars))
-		for _, hv := range st.HostInVars {
-			inSet[hv] = true
-		}
-		propagateLayHostExprGuards(st.HostExpr, gOut, inSet, plan.HostShapes, nil, func(hv string, fg *fwdGuard) {
-			next := fgMakeOr(guards[hv], fg)
-			guards[hv] = next
-			if next.kind != fgTrue {
+	for _, st := range stmts {
+		if st.Kind == LayStmtHost {
+			fg := guards[st.OutHostVar]
+			if fg == nil || fg.kind != fgTrue {
 				hasNonTrue = true
+				break
 			}
-		})
+		}
 	}
 	if !hasNonTrue {
 		return nil
