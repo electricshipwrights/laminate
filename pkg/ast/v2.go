@@ -168,6 +168,9 @@ func (c *Corpus) BodyCostUnits(b Body, selfType string) (int, int) {
 					cSum += rc
 					pSum += rp
 				}
+				if pc, pp, isPrim := PrimOpCostUnits(e.Op); isPrim {
+					return cSum + pc, pSum + pp
+				}
 				if pc, pp, isPrim := PrimSelectorCostUnits(e.Selector); isPrim {
 					return cSum + pc, pSum + pp
 				}

@@ -636,6 +636,8 @@ type Expr struct {
 	BlockBody *Body
 
 	// ExprSend fields:
+	Op           PrimOp // typed built-in primitive opcode (OpNone for user sends / slot reads / constructors)
+	TupleIdx     int    // 1-based tuple projection index when Op == OpTupleProj
 	Receiver     *Expr
 	Selector     string
 	IsBinary     bool
@@ -679,6 +681,7 @@ func (e Expr) Clone() Expr {
 
 // Corpus holds a parsed, import-resolved, and DAG-sorted Value Smalltalk program.
 type Corpus struct {
+	Dialect   SyntaxDialect
 	Module    string
 	IsLay     bool
 	Imports   []ImportDecl
@@ -696,6 +699,7 @@ type Corpus struct {
 
 func (c *Corpus) Clone() *Corpus {
 	out := &Corpus{
+		Dialect:       c.Dialect,
 		Module:        c.Module,
 		IsLay:         c.IsLay,
 		Imports:       append([]ImportDecl(nil), c.Imports...),
@@ -869,6 +873,9 @@ func FormatExpr(e Expr) string {
 		sb.WriteString(" ]")
 		return sb.String()
 	case ExprSend:
+		if e.Selector == "" && e.Op != OpNone {
+			return formatScalaPrimExpr(e)
+		}
 		tier := exprPrecTier(e)
 		recvStr := FormatExpr(*e.Receiver)
 		recvTier := exprPrecTier(*e.Receiver)
@@ -913,6 +920,57 @@ func FormatExpr(e Expr) string {
 		return sb.String()
 	}
 	return "?"
+}
+
+func formatScalaPrimExpr(e Expr) string {
+	if e.Op == OpArrLit {
+		parts := make([]string, len(e.Args))
+		for i, a := range e.Args {
+			parts[i] = FormatExpr(a)
+		}
+		return "Arr(" + strings.Join(parts, ", ") + ")"
+	}
+	recvStr := ""
+	if e.Receiver != nil {
+		recvStr = FormatExpr(*e.Receiver)
+	}
+	if e.Op == OpTupleProj {
+		return fmt.Sprintf("(%s)._%d", recvStr, e.TupleIdx)
+	}
+	switch e.Op {
+	case OpNeg:
+		return fmt.Sprintf("-(%s)", recvStr)
+	case OpNot:
+		return fmt.Sprintf("!(%s)", recvStr)
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpEq, OpNe, OpLt, OpGt, OpLe, OpGe, OpAnd, OpOr:
+		if len(e.Args) == 1 {
+			return fmt.Sprintf("(%s %s %s)", recvStr, e.Op.Format(DialectScala), FormatExpr(e.Args[0]))
+		}
+	case OpIota:
+		return fmt.Sprintf("(0 until %s)", recvStr)
+	case OpSelect:
+		if len(e.Args) == 2 {
+			return fmt.Sprintf("select(%s, %s, %s)", recvStr, FormatExpr(e.Args[0]), FormatExpr(e.Args[1]))
+		}
+	case OpIf:
+		if len(e.Args) == 2 {
+			return fmt.Sprintf("if (%s) %s else %s", recvStr, FormatExpr(e.Args[0]), FormatExpr(e.Args[1]))
+		}
+	case OpAt:
+		parts := make([]string, len(e.Args))
+		for i, a := range e.Args {
+			parts[i] = FormatExpr(a)
+		}
+		return fmt.Sprintf("(%s)(%s)", recvStr, strings.Join(parts, ", "))
+	}
+	if len(e.Args) == 0 {
+		return fmt.Sprintf("(%s).%s", recvStr, e.Op.Format(DialectScala))
+	}
+	parts := make([]string, len(e.Args))
+	for i, a := range e.Args {
+		parts[i] = FormatExpr(a)
+	}
+	return fmt.Sprintf("(%s).%s(%s)", recvStr, e.Op.Format(DialectScala), strings.Join(parts, ", "))
 }
 
 // FormatBodyInline formats a Body on a single line (used for compact blocks and stats summaries).
