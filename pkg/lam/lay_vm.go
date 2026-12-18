@@ -1498,7 +1498,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 					return err
 				}
 				if len(aRB.elems) != n*n {
-					return fmt.Errorf("Solver.__luFactor dimension mismatch: aMat has %d elems, N=%d", len(aRB.elems), n)
+					return fmt.Errorf("Solver.luFactor dimension mismatch: aMat has %d elems, N=%d", len(aRB.elems), n)
 				}
 				stats.Dispatches++
 				stats.DRAMBytesRead += int64(n*n) * 8
@@ -1517,7 +1517,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				bRB := bufEnv[st.LuRhsBufID]
 				n := len(bRB.elems)
 				if len(luRB.elems) != n*n || len(pivRB.elems) != n {
-					return fmt.Errorf("Solver.__luSolveFactored dimension mismatch: lu=%d piv=%d rhs=%d", len(luRB.elems), len(pivRB.elems), n)
+					return fmt.Errorf("Solver.luSolveFactored dimension mismatch: lu=%d piv=%d rhs=%d", len(luRB.elems), len(pivRB.elems), n)
 				}
 				stats.Dispatches++
 				stats.DRAMBytesRead += int64(n*n+n)*8 + int64(n)*4

@@ -2833,6 +2833,55 @@ func (bc *layBodyChecker) checkPrimSend(
 		}
 		return layTypedVal{ty: wantRhs}, nil
 
+	case OpLuFactor:
+		av, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		at := av.ty.Deref()
+		if at.Kind != LayBuf2D || at.Elem.Deref().Kind != LayF64 || !at.Rows.Equal(at.Cols) {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.luFactor(aMat)' requires square 'Buf2D[F64, N, N]', got '%s'", at.String())
+		}
+		i32Ty := LayType{Kind: LayI32}
+		pivTy := LayType{Kind: LayBuf, Elem: &i32Ty, Dim: at.Rows}
+		return layTypedVal{ty: LayType{Kind: LayTuple, Elems: []LayType{at, pivTy}}}, nil
+
+	case OpLuSolveFactored:
+		luv, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		pivv, err := bc.checkExpr(&e.Args[0], env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		bv, err := bc.checkExpr(&e.Args[1], env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		trv, err := bc.checkExpr(&e.Args[2], env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		lut, pivt, bt, trt := luv.ty.Deref(), pivv.ty.Deref(), bv.ty.Deref(), trv.ty.Deref()
+		if lut.Kind != LayBuf2D || lut.Elem.Deref().Kind != LayF64 || !lut.Rows.Equal(lut.Cols) {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.luSolveFactored' requires square 'Buf2D[F64, N, N]', got '%s'", lut.String())
+		}
+		i32Ty := LayType{Kind: LayI32}
+		wantPiv := LayType{Kind: LayBuf, Elem: &i32Ty, Dim: lut.Rows}
+		if _, err := unifyLayTypes(pivt, wantPiv); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'Solver.luSolveFactored' requires piv '%s', got '%s'", wantPiv.String(), pivt.String())
+		}
+		f64Ty := LayType{Kind: LayF64}
+		wantRhs := LayType{Kind: LayBuf, Elem: &f64Ty, Dim: lut.Rows}
+		if _, err := unifyLayTypes(bt, wantRhs); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'Solver.luSolveFactored' requires rhs '%s', got '%s'", wantRhs.String(), bt.String())
+		}
+		if trt.Kind != LayBool {
+			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'Solver.luSolveFactored' requires Bool transpose flag, got '%s'", trt.String())
+		}
+		return layTypedVal{ty: wantRhs}, nil
+
 	case OpPcg, OpBicgstab:
 		sName := "Solver.pcg"
 		if op == OpBicgstab {

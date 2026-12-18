@@ -65,17 +65,82 @@ kernel def reuseLuTape[N](pts: Buf[F64, N], rhs: Buf[F64, N], reg: F64): (F64, F
 		t.Fatalf("LoadCorpusFile: %v", err)
 	}
 
-	// Verify `lam grad` prints clean `@synthesized` cached-LU AD (`Solver.__luFactor` & `Solver.__luSolveFactored`)
+	// Verify `lam grad` prints clean `@synthesized` cached-LU AD (`Solver.luFactor` & `Solver.luSolveFactored`)
 	// and that `bemSolve.bwd` fuses `-lambda(i)*x(j)` matrix-free without materializing an N*N `dluA` buffer!
 	gradDump, err := FormatScalaSynthesizedGrad(c, "bemSolve")
 	if err != nil {
 		t.Fatalf("FormatScalaSynthesizedGrad(bemSolve): %v", err)
 	}
-	if !strings.Contains(gradDump, "Solver.__luFactor") || !strings.Contains(gradDump, "Solver.__luSolveFactored") {
+	if !strings.Contains(gradDump, "Solver.luFactor") || !strings.Contains(gradDump, "Solver.luSolveFactored") {
 		t.Fatalf("expected cached-LU ops in bemSolve grad dump:\n%s", gradDump)
 	}
 	if strings.Contains(gradDump, "dluA") {
 		t.Fatalf("expected matrix-free tabulate2d+luSolve fusion (no dluA N*N buffer), got:\n%s", gradDump)
+	}
+	// Fourth-review Finding 1: verify `Solver.luFactor` and `Solver.luSolveFactored` (as printed by `lam grad`)
+	// parse, Pass-1 typecheck, lower, and execute cleanly in `.lay` source!
+	{
+		pastedSrc := `
+package phase2.lu_pasted
+
+kernel def bemSolve[N](pts: Buf[F64, N], rhs: Buf[F64, N], reg: F64): F64 = {
+  val aMat = pts.tabulate2d(pts) { (xi, xj) =>
+    val d = xi - xj
+    1.0 / (d * d + reg) + select(d == 0.0, 2.5, 0.0)
+  }
+  val phi = Solver.luSolve(aMat, rhs)
+  phi.zip(rhs).map { (p, r) => p * r }.sum
+}
+
+kernel def factoredRoundTrip[N](pts: Buf[F64, N], rhs: Buf[F64, N], reg: F64): (Buf[F64, N], Buf[F64, N]) = {
+  val aMat = pts.tabulate2d(pts) { (xi, xj) =>
+    val d = xi - xj
+    1.0 / (d * d + reg) + select(d == 0.0, 2.5, 0.0)
+  }
+  val (lu, piv) = Solver.luFactor(aMat)
+  val xPrimal = Solver.luSolveFactored(lu, piv, rhs, false)
+  val xAdj = Solver.luSolveFactored(lu, piv, xPrimal, true)
+  (xPrimal, xAdj)
+}
+`
+		pastedPath := writeScalaPackageFiles(t, tmpDir, "lu_pasted", "", pastedSrc)
+		cPasted, err := ast.LoadCorpusFile(pastedPath)
+		if err != nil {
+			t.Fatalf("parsing Solver.luFactor/luSolveFactored failed LoadCorpusFile: %v", err)
+		}
+		rtPlan, err := LowerLayKernel(cPasted, findKernelBySel(t, cPasted, "factoredRoundTrip"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(factoredRoundTrip): %v", err)
+		}
+		mkF64 := func(xs []float64) Value {
+			els := make([]Value, len(xs))
+			for i, x := range xs {
+				els[i] = Float64Val(x)
+			}
+			v, _ := TypedArrayVal(els, ScalarShape(KindFloat64))
+			return v
+		}
+		testIns := []Value{mkF64([]float64{-1.2, -0.4, 0.3, 1.1}), mkF64([]float64{0.8, -0.5, 1.0, -0.2}), Float64Val(0.4)}
+		rtOut, err := EvalLayKernel(rtPlan, testIns)
+		if err != nil {
+			t.Fatalf("VM factoredRoundTrip: %v", err)
+		}
+		// Verify `Solver.luSolve` primal matches `Solver.luFactor` + `Solver.luSolveFactored(..., false)`!
+		bemPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "bemSolve"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(bemSolve): %v", err)
+		}
+		bemOut, err := EvalLayKernel(bemPlan, testIns)
+		if err != nil {
+			t.Fatalf("VM bemSolve: %v", err)
+		}
+		dot := 0.0
+		for i, r := range []float64{0.8, -0.5, 1.0, -0.2} {
+			dot += rtOut.Left.Elems[i].AsF64() * r
+		}
+		if math.Abs(dot-bemOut.AsF64()) > 1e-13 {
+			t.Fatalf("factoredRoundTrip dot=%.15g, want bemSolve=%.15g", dot, bemOut.AsF64())
+		}
 	}
 
 	// 1. Direct LU solve (4x4 with zero on diagonal requiring row pivoting):
@@ -569,12 +634,12 @@ kernel def containerConv[N](a: Buf[F64, N], b: Buf[F64, N], coup: F64): F64 = {
 		t.Fatalf("LoadCorpusFile: %v", err)
 	}
 
-	// Verify `lam grad` prints clean `@synthesized` IFT adjoint using `Solver.bicgstab` and `Solver.__luFactor`:
+	// Verify `lam grad` prints clean `@synthesized` IFT adjoint using `Solver.bicgstab` and `Solver.luFactor`:
 	gradDump, err := FormatScalaSynthesizedGrad(c, "rankineEq")
 	if err != nil {
 		t.Fatalf("FormatScalaSynthesizedGrad(rankineEq): %v", err)
 	}
-	if !strings.Contains(gradDump, "Solver.bicgstab") || !strings.Contains(gradDump, "Solver.__luFactor") {
+	if !strings.Contains(gradDump, "Solver.bicgstab") || !strings.Contains(gradDump, "Solver.luFactor") {
 		t.Fatalf("expected IFT Solver.bicgstab + cached LU in rankineEq grad dump:\n%s", gradDump)
 	}
 

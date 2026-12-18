@@ -330,8 +330,8 @@ const (
 	LayStmtIf               // host-dispatched `ifTrue:ifFalse:` / `if (...) ... else ...` conditional
 	LayStmtCustomGrad       // AD-only call to a stage `@grad def` backed by a hand-written `grad f { ... }` block
 	LayStmtLuSolve          // deterministic partial-pivoted dense `Solver.luSolve(aMat, rhs)` (`F64[N,N]`, `F64[N]` -> `F64[N]`)
-	LayStmtLuFactor         // internal `@grad` cached-LU factorization `Solver.__luFactor(aMat)` -> `(lu: F64[N,N], piv: I32[N])`
-	LayStmtLuSolveFactored  // internal `@grad` O(N^2) solve `Solver.__luSolveFactored(lu, piv, rhs, transpose)` -> `F64[N]`
+	LayStmtLuFactor         // internal `@grad` cached-LU factorization `Solver.luFactor(aMat)` -> `(lu: F64[N,N], piv: I32[N])`
+	LayStmtLuSolveFactored  // internal `@grad` O(N^2) solve `Solver.luSolveFactored(lu, piv, rhs, transpose)` -> `F64[N]`
 	LayStmtKrylov           // matrix-free `Solver.pcg` (`!KrylovIsBiCGSTAB`) / `Solver.bicgstab` (`KrylovIsBiCGSTAB`)
 	LayStmtConverge         // implicit fixed-point loop `Solver.converge(x0, tol, maxIters) { x => (xNext, relRes) }`
 )

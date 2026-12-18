@@ -85,8 +85,8 @@ const (
 	OpScatterAdd // `scatterAddFrom:using:` / `scatterAdd`
 	OpSolves     // `.lam` `x.solves(resTol) { s => ... }`
 	OpLuSolve         // `aMat luSolve: rhs` / `Solver.luSolve(aMat, rhs)`
-	OpLuFactor        // internal `@grad` cached-LU factorization `Solver.__luFactor(aMat) -> (lu, piv)`
-	OpLuSolveFactored // internal `@grad` O(N^2) solve `Solver.__luSolveFactored(lu, piv, rhs, transpose)`
+	OpLuFactor        // cached-LU factorization `Solver.luFactor(aMat) -> (lu, piv)`
+	OpLuSolveFactored // O(N^2) solve `Solver.luSolveFactored(lu, piv, rhs, transpose)`
 	OpPcg        // `rhs pcgFrom:...` / `Solver.pcg(rhs, ...)`
 	OpBicgstab   // `rhs bicgstabFrom:...` / `Solver.bicgstab(rhs, ...)`
 	OpConverge   // `x0 convergeTol:...` / `Solver.converge(x0, ...)`
@@ -467,9 +467,9 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 	case OpLuSolve:
 		return "Solver.luSolve"
 	case OpLuFactor:
-		return "Solver.__luFactor"
+		return "Solver.luFactor"
 	case OpLuSolveFactored:
-		return "Solver.__luSolveFactored"
+		return "Solver.luSolveFactored"
 	case OpPcg:
 		return "Solver.pcg"
 	case OpBicgstab:

@@ -632,12 +632,12 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		rhsStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
 		return fmt.Sprintf("Solver.luSolve(%s, %s)", recvStr, rhsStr)
 	case ast.OpLuFactor:
-		return fmt.Sprintf("Solver.__luFactor(%s)", recvStr)
+		return fmt.Sprintf("Solver.luFactor(%s)", recvStr)
 	case ast.OpLuSolveFactored:
 		pivStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
 		rhsStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
 		trStr := formatScalaExpr(e.Args[2], indent, curGradName, curTapeName)
-		return fmt.Sprintf("Solver.__luSolveFactored(%s, %s, %s, %s)", recvStr, pivStr, rhsStr, trStr)
+		return fmt.Sprintf("Solver.luSolveFactored(%s, %s, %s, %s)", recvStr, pivStr, rhsStr, trStr)
 	case ast.OpPcg, ast.OpBicgstab:
 		name := "Solver.pcg"
 		if op == ast.OpBicgstab {

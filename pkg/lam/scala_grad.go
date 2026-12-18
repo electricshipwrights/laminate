@@ -2023,8 +2023,8 @@ func compileScalaStagePlanAD(
 				addTapeHostOrBuf(st.OutBufID, true)
 				aMeta := plan.Bufs[st.LuMatBufID]
 				if st.LuDim.HostVar == "" && aMeta.Dim.HostVar == "" {
-					luID := st.OutBufID + "__lu"
-					pivID := st.OutBufID + "__piv"
+					luID := st.OutBufID + "_lu"
+					pivID := st.OutBufID + "_piv"
 					svLU := ssaName(luID)
 					if usedSSA[svLU] && !seenTapeSSA[svLU] {
 						seenTapeSSA[svLU] = true
@@ -2437,8 +2437,8 @@ func emitScalaLayStmtsPrimal(
 			}
 
 		case LayStmtLuSolve:
-			luID := st.OutBufID + "__lu"
-			pivID := st.OutBufID + "__piv"
+			luID := st.OutBufID + "_lu"
+			pivID := st.OutBufID + "_piv"
 			if usedSSA == nil || usedSSA[ssaName(luID)] || usedSSA[ssaName(pivID)] {
 				luPair := g.bind("luf", g.prim(ast.OpLuFactor, astIdent(ssaName(st.LuMatBufID))))
 				luE, pivE := g.unpackPair(luPair)
@@ -2840,7 +2840,7 @@ func (s *layADScope) emitScalaBackwardStmts(g *astGen, stmts []LayStmt) error {
 			}
 		case LayStmtLuFactor:
 			if s.actBuf[st.LuMatBufID] || len(s.cotBuf[st.OutBufID]) > 0 {
-				return fmt.Errorf("@grad does not support direct differentiation of internal op Solver.__luFactor; differentiate Solver.luSolve instead")
+				return fmt.Errorf("@grad does not support direct differentiation of internal op Solver.luFactor; differentiate Solver.luSolve instead")
 			}
 		case LayStmtLuSolveFactored:
 			if err := s.emitBwdLuSolveFactored(g, st); err != nil {
@@ -3030,8 +3030,8 @@ func (s *layADScope) emitBwdLuSolve(g *astGen, st LayStmt) error {
 	if err != nil || !hasCot {
 		return err
 	}
-	luID := st.OutBufID + "__lu"
-	pivID := st.OutBufID + "__piv"
+	luID := st.OutBufID + "_lu"
+	pivID := st.OutBufID + "_piv"
 	// Solve A^T * lambda = dX in O(N^2) reusing cached (LU, piv) factors from Tape!
 	lambda := g.bind("lul", g.prim(
 		ast.OpLuSolveFactored,
@@ -3062,7 +3062,7 @@ func (s *layADScope) emitBwdLuSolveFactored(g *astGen, st LayStmt) error {
 		return err
 	}
 	if s.actBuf[st.LuMatBufID] {
-		return fmt.Errorf("@grad does not support differentiating internal op Solver.__luSolveFactored with respect to an active LU factor; differentiate Solver.luSolve instead")
+		return fmt.Errorf("@grad does not support differentiating internal op Solver.luSolveFactored with respect to an active LU factor; differentiate Solver.luSolve instead")
 	}
 	lambda := g.bind("lulf", g.prim(
 		ast.OpLuSolveFactored,
@@ -4322,8 +4322,8 @@ func collectScalaDefinedIDsInStmts(stmts []LayStmt) (hosts map[string]bool, bufs
 				}
 			case LayStmtLuSolve:
 				bufs[st.OutBufID] = true
-				bufs[st.OutBufID+"__lu"] = true
-				bufs[st.OutBufID+"__piv"] = true
+				bufs[st.OutBufID+"_lu"] = true
+				bufs[st.OutBufID+"_piv"] = true
 			case LayStmtLuFactor:
 				bufs[st.OutBufID] = true
 				bufs[st.LuOutPivBufID] = true
