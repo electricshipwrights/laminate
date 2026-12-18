@@ -951,3 +951,384 @@ struct Phase2SwiftMain {
 	}
 	t.Logf("Swift 6 + Metal Phase 2 output: %s", strings.TrimSpace(string(runOut)))
 }
+
+// TestPhase2PR29ReviewRegressions verifies all 7 findings from the PR #29 code review:
+//  1. Legacy `.lam` AD (`emitLayStmtsPrimal` / `emitBackwardStmts`) rejects Phase 2 solver statements explicitly.
+//  2. `Solver.converge` with aliased state slots `(x, xPrev) => (g(x, xPrev), x)` for both host tuples and multi-buffer containers.
+//  3. Krylov breakdown (`pAp <= 0`) and faulted `tol`/`maxIters` parity across VM, C99, c-emu, Metal, and Swift.
+//  4. Direct `@grad` of internal `LayStmtLuFactor` / active-LU `LayStmtLuSolveFactored` returns an explicit error.
+//  5. Adjoint BiCGSTAB iteration budget in `Solver.converge` Cases 1 & 3 succeeds with small forward `maxIters`.
+//  6. Swift `HasHostSync` `encode`/`encodeBuffers` documents committed-input precondition + executes aliased `converge` on GPU.
+//  7. `@grad` of `Solver.luSolve` works on flat `Buf[F64, N*N]` matrices (not just `Buf2D[F64, N, N]`).
+func TestPhase2PR29ReviewRegressions(t *testing.T) {
+	InitLamPrimitives()
+	tmpDir := t.TempDir()
+
+	// 1. Legacy `.lam` AD rejects Phase 2 solver statements instead of silently skipping them:
+	{
+		g := newASTGen(nil)
+		err := emitLayStmtsPrimal(g, []LayStmt{{Kind: LayStmtLuSolve}}, func(s string) string { return s })
+		if err == nil {
+			t.Fatalf("expected error from legacy emitLayStmtsPrimal on LayStmtLuSolve, got nil")
+		}
+		sc := &layADScope{}
+		if err := sc.emitBackwardStmts(g, []LayStmt{{Kind: LayStmtConverge}}); err == nil {
+			t.Fatalf("expected error from legacy emitBackwardStmts on LayStmtConverge, got nil")
+		}
+	}
+
+	// 4. Direct `@grad` of internal `LayStmtLuFactor` and active-LU `LayStmtLuSolveFactored` returns an explicit error:
+	{
+		g := newASTGen(nil)
+		g.dialect = ast.DialectScala
+		sc := &layADScope{
+			actBuf: map[string]bool{"mat": true, "lu": true, "x": true},
+			cotBuf: map[string][]layBufCotContrib{
+				"lu": {{srcBufExpr: astIdent("dlu")}},
+				"x":  {{srcBufExpr: astIdent("dx")}},
+			},
+			fwdBuf: map[string]ast.Expr{
+				"lu":  astIdent("lu"),
+				"piv": astIdent("piv"),
+			},
+			plan: &LayKernelPlan{
+				Bufs: map[string]LayBufMeta{
+					"x": {ElemShape: ScalarShape(KindFloat64)},
+				},
+			},
+		}
+		if err := sc.emitScalaBackwardStmts(g, []LayStmt{{Kind: LayStmtLuFactor, LuMatBufID: "mat", OutBufID: "lu"}}); err == nil {
+			t.Fatalf("expected error differentiating active LayStmtLuFactor, got nil")
+		}
+		if err := sc.emitScalaBackwardStmts(g, []LayStmt{{Kind: LayStmtLuSolveFactored, LuMatBufID: "lu", LuPivBufID: "piv", LuRhsBufID: "rhs", OutBufID: "x"}}); err == nil {
+			t.Fatalf("expected error differentiating active-LU LayStmtLuSolveFactored, got nil")
+		}
+	}
+
+	// 7. Flat `Buf[F64, N*N]` and concrete `Buf[F64, 9]` matrix support in `laySquareDimOfMat(..., nil)` (used by `lowerLayLuFactor`):
+	{
+		symFlat := &LayBufView{Kind: LayViewPhysical, ElemShape: ScalarShape(KindFloat64), Dim: LayDim{Atoms: []string{"N", "N"}}}
+		nDim, err := laySquareDimOfMat(symFlat, nil)
+		if err != nil || !nDim.Equal(LayDim{Atoms: []string{"N"}}) {
+			t.Fatalf("laySquareDimOfMat(N*N, nil): got (%v, %v), want N", nDim, err)
+		}
+		concFlat := &LayBufView{Kind: LayViewPhysical, ElemShape: ScalarShape(KindFloat64), Dim: LayDim{Concrete: 9, Atoms: []string{"9"}}}
+		nDim2, err := laySquareDimOfMat(concFlat, nil)
+		if err != nil || nDim2.Concrete != 3 {
+			t.Fatalf("laySquareDimOfMat(9, nil): got (%v, %v), want 3", nDim2, err)
+		}
+		nonSq := &LayBufView{Kind: LayViewPhysical, ElemShape: ScalarShape(KindFloat64), Dim: LayDim{Atoms: []string{"M", "N"}}}
+		if _, err := laySquareDimOfMat(nonSq, nil); err == nil {
+			t.Fatalf("laySquareDimOfMat(M*N, nil): expected error, got nil")
+		}
+	}
+
+	// 2, 3, 5, 6: Scala `.lay` corpus covering aliased (cur, prev) converge,
+	// small-maxIters vector converge, and Krylov breakdown / faulted tol:
+	laySrc := `
+package phase2.reg
+
+case class HistState[N](cur: Buf[F64, N], prev: Buf[F64, N])
+
+// Finding 2 (host tuple): aliased state slots (x, xPrev) => (0.3*x + 0.15*xPrev + 0.55*target, x)
+// Fixed point satisfies x* = target, xPrev* = target.
+@grad
+kernel def aliasHostConv(target: F64): (F64, F64) = {
+  val init = (0.0, 1.0)
+  Solver.converge(init, 1e-12, 120) { st =>
+    val (x, xPrev) = st
+    val xNext = 0.3 * x + 0.15 * xPrev + 0.55 * target
+    val d = xNext - x
+    val dp = x - xPrev
+    val relRes = (d * d + dp * dp).sqrt
+    ((xNext, x), relRes)
+  }
+}
+
+// Finding 2 (multi-buffer container): aliased buffer slots HistState(cur, prev) => HistState(g(cur, prev), cur)
+@grad
+kernel def aliasBufConv[N](rhs: Buf[F64, N], alpha: F64): F64 = {
+  val z0 = rhs.map { _ => 0.0 }
+  val z1 = rhs.map { _ => 1.0 }
+  val eq = Solver.converge(HistState(z0, z1), 1e-11, 120) { st =>
+    val curNext = st.cur.zip(st.prev).zip(rhs).map { (cp, b) =>
+      val (c, p) = cp
+      0.3 * c + alpha * p + (0.7 - alpha) * b
+    }.toBuf
+    val d1 = curNext.zip(st.cur).map { (a, b) => (a - b) * (a - b) }.sum
+    val d2 = st.cur.zip(st.prev).map { (a, b) => (a - b) * (a - b) }.sum
+    val relRes = (d1 + d2).sqrt
+    (HistState(curNext, st.cur), relRes)
+  }
+  eq.cur.zip(eq.prev).map { (c, p) => c * c + 0.25 * p }.sum
+}
+
+// Direct 1-step aliasing check: returns (curNext, cur0); fails immediately if In0 is clobbered before In1 reads it!
+kernel def aliasSwapOneStep[N](cur0: Buf[F64, N], prev0: Buf[F64, N]): Buf[F64, N] = {
+  val eq = Solver.converge(HistState(cur0, prev0), 1.0, 5) { st =>
+    val curNext = st.cur.map { x => x * 100.0 }
+    (HistState(curNext, st.cur), 0.0)
+  }
+  eq.prev
+}
+
+// Finding 5: fast-converging vector fixed point with small forward maxIters = 6 on N = 8
+// (exercises Case 1 adjoint BiCGSTAB budget >= 2*N + 20):
+@grad
+kernel def smallMaxItConv[N](rhs: Buf[F64, N], coup: F64): F64 = {
+  val dims = (N, 1, 1)
+  val x0 = rhs.map { b => b }
+  val xStar = Solver.converge(x0, 1e-10, 6) { x =>
+    val xR = x.shift3d(dims, (1, 0, 0), Halo.Periodic)
+    val xNext = x.zip(xR).zip(rhs).map { (xr, b) =>
+      b + coup * (xr._2 - 0.1 * xr._1 * xr._1)
+    }.toBuf
+    val relRes = xNext.zip(x).map { (a, b) => (a - b) * (a - b) }.sum.sqrt
+    (xNext, relRes)
+  }
+  xStar.map { v => v * v }.sum
+}
+
+// Finding 3: PCG on indefinite operator (pAp <= 0 breakdown) and faulted tol:
+kernel def pcgIndef[N](rhs: Buf[F64, N], scale: F64, tolDiv: F64): Buf[F64, N] = {
+  val x0 = rhs.map { _ => 0.0 }
+  val tol = 1e-10 / tolDiv
+  Solver.pcg(rhs, x0, tol, 20)(
+    operator = { v => v.map { x => scale * x } },
+    precond = { r => r },
+  )
+}
+`
+	layPath := writeScalaPackageFiles(t, tmpDir, "reg_test", "", laySrc)
+	c, err := ast.LoadCorpusFile(layPath)
+	if err != nil {
+		t.Fatalf("LoadCorpusFile: %v", err)
+	}
+
+	makeF64Arr := func(xs []float64) Value {
+		els := make([]Value, len(xs))
+		for i, x := range xs {
+			els[i] = Float64Val(x)
+		}
+		v, _ := TypedArrayVal(els, ScalarShape(KindFloat64))
+		return v
+	}
+	targets := []Target{}
+	if HasCCompiler() {
+		targets = append(targets, TargetC, TargetCEmu)
+	}
+	if HasMetalDevice() {
+		targets = append(targets, TargetMetal)
+	}
+
+	// Verify aliased host & buffer converge primal parity across VM, C99, c-emu, Metal:
+	{
+		ahPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "aliasHostConv"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(aliasHostConv): %v", err)
+		}
+		ins := []Value{Float64Val(2.5)}
+		vmOut, err := EvalLayKernel(ahPlan, ins)
+		if err != nil {
+			t.Fatalf("VM aliasHostConv: %v", err)
+		}
+		if math.Abs(vmOut.Left.AsF64()-2.5) > 1e-10 || math.Abs(vmOut.Right.AsF64()-2.5) > 1e-10 {
+			t.Fatalf("VM aliasHostConv got (%.12g, %.12g), want (2.5, 2.5)", vmOut.Left.AsF64(), vmOut.Right.AsF64())
+		}
+		for _, tgt := range targets {
+			res, err := EvalCompiledLayBatch(ahPlan, [][]Value{ins}, tgt)
+			if err != nil || res[0].Err != nil {
+				t.Fatalf("target %v aliasHostConv: err=%v itemErr=%v", tgt, err, res[0].Err)
+			}
+			if math.Abs(res[0].Val.Left.AsF64()-vmOut.Left.AsF64()) > 1e-11 || math.Abs(res[0].Val.Right.AsF64()-vmOut.Right.AsF64()) > 1e-11 {
+				t.Fatalf("target %v aliasHostConv mismatch: got (%v, %v), want (%v, %v)",
+					tgt, res[0].Val.Left.AsF64(), res[0].Val.Right.AsF64(), vmOut.Left.AsF64(), vmOut.Right.AsF64())
+			}
+		}
+
+		abPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "aliasBufConv"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(aliasBufConv): %v", err)
+		}
+		rhsVals := []float64{1.2, -0.7, 0.4, 2.1}
+		abIns := []Value{makeF64Arr(rhsVals), Float64Val(0.2)}
+		abVM, err := EvalLayKernel(abPlan, abIns)
+		if err != nil {
+			t.Fatalf("VM aliasBufConv: %v", err)
+		}
+		for _, tgt := range targets {
+			res, err := EvalCompiledLayBatch(abPlan, [][]Value{abIns}, tgt)
+			if err != nil || res[0].Err != nil {
+				t.Fatalf("target %v aliasBufConv: err=%v itemErr=%v", tgt, err, res[0].Err)
+			}
+			if math.Abs(res[0].Val.AsF64()-abVM.AsF64()) > 1e-10 {
+				t.Fatalf("target %v aliasBufConv mismatch: got %.15g, want %.15g", tgt, res[0].Val.AsF64(), abVM.AsF64())
+			}
+		}
+
+		swPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "aliasSwapOneStep"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(aliasSwapOneStep): %v", err)
+		}
+		swIns := []Value{makeF64Arr([]float64{1.0, 2.0, 3.0}), makeF64Arr([]float64{10.0, 20.0, 30.0})}
+		swVM, err := EvalLayKernel(swPlan, swIns)
+		if err != nil {
+			t.Fatalf("VM aliasSwapOneStep: %v", err)
+		}
+		for i, want := range []float64{1.0, 2.0, 3.0} {
+			if swVM.Elems[i].AsF64() != want {
+				t.Fatalf("VM aliasSwapOneStep[%d] = %v, want %v (aliased slot clobbered!)", i, swVM.Elems[i].AsF64(), want)
+			}
+		}
+		for _, tgt := range targets {
+			res, err := EvalCompiledLayBatch(swPlan, [][]Value{swIns}, tgt)
+			if err != nil || res[0].Err != nil {
+				t.Fatalf("target %v aliasSwapOneStep: err=%v itemErr=%v", tgt, err, res[0].Err)
+			}
+			for i, want := range []float64{1.0, 2.0, 3.0} {
+				if res[0].Val.Elems[i].AsF64() != want {
+					t.Fatalf("target %v aliasSwapOneStep[%d] = %v, want %v (aliased slot clobbered!)", tgt, i, res[0].Val.Elems[i].AsF64(), want)
+				}
+			}
+		}
+	}
+
+	// Verify Finding 3: Krylov indefinite breakdown (pAp <= 0) & faulted tol (divZero) parity across all backends:
+	{
+		indefPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "pcgIndef"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(pcgIndef): %v", err)
+		}
+		rhs := makeF64Arr([]float64{1.0, 2.0, -1.0})
+		// Breakdown: scale = -2.0 => pAp < 0 => FaultNoConverge
+		bdIns := []Value{rhs, Float64Val(-2.0), Float64Val(1.0)}
+		_, errVM := EvalLayKernel(indefPlan, bdIns)
+		if flt, ok := ExtractRuntimeFault(errVM); !ok || (flt&FaultNoConverge) == 0 {
+			t.Fatalf("VM pcgIndef breakdown: expected FaultNoConverge, got %v", errVM)
+		}
+		for _, tgt := range targets {
+			res, err := EvalCompiledLayBatch(indefPlan, [][]Value{bdIns}, tgt)
+			if flt, ok := ExtractRuntimeFault(res[0].Err); err != nil || !ok || (flt&FaultNoConverge) == 0 {
+				t.Fatalf("target %v pcgIndef breakdown: expected FaultNoConverge, got err=%v itemErr=%v", tgt, err, res[0].Err)
+			}
+		}
+		// Faulted tol: tolDiv = 0.0 => FaultDivZero
+		ftIns := []Value{rhs, Float64Val(2.0), Float64Val(0.0)}
+		_, errVM2 := EvalLayKernel(indefPlan, ftIns)
+		if flt, ok := ExtractRuntimeFault(errVM2); !ok || (flt&FaultDivZero) == 0 {
+			t.Fatalf("VM pcgIndef faulted tol: expected FaultDivZero, got %v", errVM2)
+		}
+		for _, tgt := range targets {
+			res, err := EvalCompiledLayBatch(indefPlan, [][]Value{ftIns}, tgt)
+			if flt, ok := ExtractRuntimeFault(res[0].Err); err != nil || !ok || (flt&FaultDivZero) == 0 {
+				t.Fatalf("target %v pcgIndef faulted tol: expected FaultDivZero, got err=%v itemErr=%v", tgt, err, res[0].Err)
+			}
+		}
+	}
+
+	// Verify G4 central-FD gradients for Finding 2 (aliasHostConv, aliasBufConv) and Finding 5 (smallMaxItConv):
+	if HasCCompiler() {
+		probs := []LamProblem{
+			{
+				ID: "aliasHostConv",
+				Tests: []LamTestCase{{
+					In:  []any{2.5},
+					Out: []any{},
+				}},
+			},
+			{
+				ID: "aliasBufConv",
+				Tests: []LamTestCase{{
+					In:  []any{toAnySlice([]float64{1.2, -0.7, 0.4, 2.1}), 0.2},
+					Out: []any{},
+				}},
+			},
+			{
+				ID: "smallMaxItConv",
+				Tests: []LamTestCase{{
+					In:  []any{toAnySlice([]float64{0.3, -0.2, 0.4, 0.1, -0.3, 0.2, 0.5, -0.1}), 0.015},
+					Out: []any{},
+				}},
+			},
+		}
+		gradRes, err := VerifyLamCorpusGrad(c, probs, false, activeGradBackend())
+		if err != nil {
+			t.Fatalf("VerifyLamCorpusGrad(PR29Regressions): %v (results=%+v)", err, gradRes)
+		}
+		for _, gr := range gradRes {
+			t.Logf("G4 PASS %+v", gr)
+		}
+	}
+
+	// Finding 6 & 2 on Swift 6 + Metal: verify doc comment AND live execution of aliased buffer/host converge + flatLu:
+	if HasSwiftCompiler() {
+		swiftDir := filepath.Join(tmpDir, "swift_reg")
+		mod, err := WriteSwiftModule(c, CompileSwiftOptions{}, swiftDir)
+		if err != nil {
+			t.Fatalf("WriteSwiftModule: %v", err)
+		}
+		if !strings.Contains(mod.SwiftSource, "Contains host-synchronized solver stages") {
+			t.Fatalf("expected HasHostSync doc comment on Swift encode methods")
+		}
+		abPlan, _ := LowerLayKernel(c, findKernelBySel(t, c, "aliasBufConv"))
+		abVM, err := EvalLayKernel(abPlan, []Value{makeF64Arr([]float64{1.2, -0.7, 0.4, 2.1}), Float64Val(0.2)})
+		if err != nil {
+			t.Fatalf("VM aliasBufConv: %v", err)
+		}
+		mainPath := filepath.Join(swiftDir, "Main.swift")
+		mainSrc := fmt.Sprintf(`import Foundation
+import Metal
+
+@main
+struct RegMain {
+    static func main() throws {
+        guard let dev = MTLCreateSystemDefaultDevice() else {
+            print("NO_METAL_DEVICE")
+            return
+        }
+        let k = try RegKernels(device: dev)
+        let (x, xp) = try k.aliasHostConv(target: 2.5)
+        precondition(abs(x - 2.5) < 1e-10 && abs(xp - 2.5) < 1e-10)
+        let ab = try k.aliasBufConv(rhs: [1.2, -0.7, 0.4, 2.1], alpha: 0.2)
+        precondition(abs(ab - %.17g) < 1e-9)
+        let sw = try k.aliasSwapOneStep(cur0: [1.0, 2.0, 3.0], prev0: [10.0, 20.0, 30.0])
+        precondition(sw == [1.0, 2.0, 3.0])
+        let sm = try k.smallMaxItConv.vjp(rhs: [0.3, -0.2, 0.4, 0.1, -0.3, 0.2, 0.5, -0.1], coup: 0.015, dOut: 1.0)
+        precondition(sm.coup.isFinite)
+        do {
+            _ = try k.pcgIndef(rhs: [1.0, 2.0, -1.0], scale: -2.0, tolDiv: 1.0)
+            exit(1)
+        } catch let f as LaminateFault {
+            precondition(f.contains(.noConverge))
+        }
+        do {
+            _ = try k.pcgIndef(rhs: [1.0, 2.0, -1.0], scale: 2.0, tolDiv: 0.0)
+            exit(2)
+        } catch let f as LaminateFault {
+            precondition(f.contains(.divZero))
+        }
+        print("PR29_REG_SWIFT_OK")
+    }
+}
+`, abVM.AsF64())
+		if err := os.WriteFile(mainPath, []byte(mainSrc), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		binPath := filepath.Join(swiftDir, "reg_swift_test")
+		cmd, err := BuildSwiftCommand(binPath, false, filepath.Join(swiftDir, mod.RuntimeFileName), filepath.Join(swiftDir, mod.SwiftFileName), mainPath)
+		if err != nil {
+			t.Fatalf("BuildSwiftCommand: %v", err)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("swiftc failed: %v\n%s", err, string(out))
+		}
+		runOut, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("Swift reg binary failed: %v\n%s", err, string(runOut))
+		}
+		if !strings.Contains(string(runOut), "PR29_REG_SWIFT_OK") && !strings.Contains(string(runOut), "NO_METAL_DEVICE") {
+			t.Fatalf("unexpected Swift reg output:\n%s", string(runOut))
+		}
+		t.Logf("Swift 6 + Metal PR #29 regressions: %s", strings.TrimSpace(string(runOut)))
+	}
+}

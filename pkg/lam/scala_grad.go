@@ -2834,6 +2834,10 @@ func (s *layADScope) emitScalaBackwardStmts(g *astGen, stmts []LayStmt) error {
 			if err := s.emitBwdLuSolve(g, st); err != nil {
 				return err
 			}
+		case LayStmtLuFactor:
+			if s.actBuf[st.LuMatBufID] || len(s.cotBuf[st.OutBufID]) > 0 {
+				return fmt.Errorf("@grad does not support direct differentiation of internal op Solver.__luFactor; differentiate Solver.luSolve instead")
+			}
 		case LayStmtLuSolveFactored:
 			if err := s.emitBwdLuSolveFactored(g, st); err != nil {
 				return err
@@ -3052,6 +3056,9 @@ func (s *layADScope) emitBwdLuSolveFactored(g *astGen, st LayStmt) error {
 	dX, hasCot, err := s.materializeBufCot(g, st.OutBufID)
 	if err != nil || !hasCot {
 		return err
+	}
+	if s.actBuf[st.LuMatBufID] {
+		return fmt.Errorf("@grad does not support differentiating internal op Solver.__luSolveFactored with respect to an active LU factor; differentiate Solver.luSolve instead")
 	}
 	lambda := g.bind("lulf", g.prim(
 		ast.OpLuSolveFactored,
@@ -3788,6 +3795,16 @@ func (s *layADScope) emitBwdConverge(g *astGen, st LayStmt) error {
 		if err != nil {
 			return err
 		}
+		nLenExpr, err := s.dimLenScalarExpr(g, sl.Dim)
+		if err != nil {
+			return err
+		}
+		minBudget := g.bind("cmin", g.prim(ast.OpAdd, g.prim(ast.OpMul, astInt(2), nLenExpr), astInt(20)))
+		adjMaxIt := g.bind("cmax", g.prim(ast.OpSelect,
+			g.prim(ast.OpLt, maxItExpr, minBudget),
+			minBudget,
+			maxItExpr,
+		))
 		zEl, err := buildZeroExpr(g, elSh, nil)
 		if err != nil {
 			return err
@@ -3811,7 +3828,7 @@ func (s *layADScope) emitBwdConverge(g *astGen, st LayStmt) error {
 		pR := g.freshParam("cr")
 		preClos := astBlock([]string{pR}, ast.Body{Result: astIdent(pR)})
 
-		lam := g.bind("clam", g.prim(ast.OpBicgstab, dOutSlots[0], zeroBuf, adjTol, maxItExpr, opClos, preClos))
+		lam := g.bind("clam", g.prim(ast.OpBicgstab, dOutSlots[0], zeroBuf, adjTol, adjMaxIt, opClos, preClos))
 		lambdaSlots = []ast.Expr{lam}
 	} else if allHost {
 		// Case 2: Pure host state (scalar `F64`/`F32`, tuple `(F64, F64)`, value `case class Attitude`, ...):
@@ -3948,7 +3965,13 @@ func (s *layADScope) emitBwdConverge(g *astGen, st LayStmt) error {
 		pR := g.freshParam("cr")
 		preClos := astBlock([]string{pR}, ast.Body{Result: astIdent(pR)})
 
-		lamFlat := g.bind("clam", g.prim(ast.OpBicgstab, dXBuf, zeroBuf, tightTol, maxItExpr, opClos, preClos))
+		minBudget := g.bind("cmin", g.prim(ast.OpAdd, g.prim(ast.OpMul, astInt(2), totalLenVar), astInt(20)))
+		adjMaxIt := g.bind("cmax", g.prim(ast.OpSelect,
+			g.prim(ast.OpLt, maxItExpr, minBudget),
+			minBudget,
+			maxItExpr,
+		))
+		lamFlat := g.bind("clam", g.prim(ast.OpBicgstab, dXBuf, zeroBuf, tightTol, adjMaxIt, opClos, preClos))
 		lambdaSlots = unpackFlatToBufs(g, lamFlat)
 	}
 

@@ -1418,6 +1418,8 @@ func emitLayStmtsPrimal(g *astGen, stmts []LayStmt, ssaName func(string) string)
 			for i, bs := range st.BranchSlots {
 				bindSSA(bs.OutID, unpacked[i])
 			}
+		case LayStmtLuSolve, LayStmtLuFactor, LayStmtLuSolveFactored, LayStmtKrylov, LayStmtConverge:
+			return fmt.Errorf("AD for Phase 2 solver statement %v is only supported in Scala .lay @grad kernels", st.Kind)
 		}
 	}
 	return nil
@@ -2047,6 +2049,8 @@ func (s *layADScope) emitBackwardStmts(g *astGen, stmts []LayStmt) error {
 			if err := s.emitBwdIf(g, st); err != nil {
 				return err
 			}
+		case LayStmtLuSolve, LayStmtLuFactor, LayStmtLuSolveFactored, LayStmtKrylov, LayStmtConverge:
+			return fmt.Errorf("AD for Phase 2 solver statement %v is only supported in Scala .lay @grad kernels", st.Kind)
 		}
 	}
 	return nil

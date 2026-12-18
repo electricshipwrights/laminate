@@ -2065,7 +2065,8 @@ func emitLayKrylovStateMachine(
 	emit(in1, "int32_t %sn = (%s);", p, nExpr)
 	emit(in1, "double %stol = %s;", p, readTol(st.KrylovTolHostVar))
 	emit(in1, "int32_t %smaxIt = %s;", p, st.KrylovMaxItersHostVar)
-	emit(in1, "*(%s) |= (%s_flt | %s_flt);", faultPtr, st.KrylovTolHostVar, st.KrylovMaxItersHostVar)
+	emit(in1, "uint32_t %sinFlt = (%s_flt | %s_flt);", p, st.KrylovTolHostVar, st.KrylovMaxItersHostVar)
+	emit(in1, "*(%s) |= %sinFlt;", faultPtr, p)
 	emit(in1, "if (%sn < 0) { *(%s) |= LAM_FAULT_OOB; } else if (%sn > 0) {", p, faultPtr, p)
 	in2 := indent + 2
 	emit(in2, "double* %sb = (double*)calloc((size_t)%sn, sizeof(double));", p, p)
@@ -2087,7 +2088,7 @@ func emitLayKrylovStateMachine(
 			p, p, p, p, p, p, p, p, p, p)
 	}
 
-	emit(in2, "int %sbadIn = 0;", p)
+	emit(in2, "int %sbadIn = (%sinFlt != 0u) ? 1 : 0;", p, p)
 	emit(in2, "double %snormB2 = 0.0;", p)
 	emit(in2, "for (int32_t _i = 0; _i < %sn; _i++) {", p)
 	emit(in2+1, "double _bv = %s; double _xv = %s;", readElem(st.KrylovRhsBufID, "_i"), readElem(st.KrylovX0BufID, "_i"))
@@ -2132,7 +2133,7 @@ func emitLayKrylovStateMachine(
 		emit(in4, "if (%sstate == 0) {", p)
 		emit(in4+1, "double _nr2 = 0.0;")
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { double _ri = %sb[_i] - %s; %sr[_i] = _ri; _nr2 += _ri * _ri; }", p, p, readElem(st.KrylovOpOutBufID, "_i"), p)
-		emit(in4+1, "if (!isfinite(_nr2)) { *(%s) |= LAM_FAULT_NONFINITE; break; }", faultPtr)
+		emit(in4+1, "if (!isfinite(_nr2)) { *(%s) |= LAM_FAULT_NONFINITE; %sbadIn = 1; break; }", faultPtr, p)
 		emit(in4+1, "if (sqrt(_nr2) <= %stolAbs) { %sconv = 1; break; }", p, p)
 		emit(in4+1, "if (%siter >= %smaxIt) { break; }", p, p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %s }", p, writeElem(st.KrylovPreInBufID, "_i", p+"r[_i]"))
@@ -2140,16 +2141,16 @@ func emitLayKrylovStateMachine(
 		emit(in4, "} else if (%sstate == 1) {", p)
 		emit(in4+1, "%srz = 0.0;", p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { double _zi = %s; %sz[_i] = _zi; %sp[_i] = _zi; %srz += %sr[_i] * _zi; }", p, readElem(st.KrylovPreOutBufID, "_i"), p, p, p, p)
-		emit(in4+1, "if (!isfinite(%srz)) { *(%s) |= LAM_FAULT_NOCONVERGE; break; }", p, faultPtr)
+		emit(in4+1, "if (!isfinite(%srz)) { *(%s) |= LAM_FAULT_NOCONVERGE; %sbadIn = 1; break; }", p, faultPtr, p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %s }", p, writeElem(st.KrylovOpInBufID, "_i", p+"p[_i]"))
 		emit(in4+1, "%sneedOp = 1; %sstate = 2;", p, p)
 		emit(in4, "} else if (%sstate == 2) {", p)
 		emit(in4+1, "double _pAp = 0.0;")
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { double _ai = %s; %sap[_i] = _ai; _pAp += %sp[_i] * _ai; }", p, readElem(st.KrylovOpOutBufID, "_i"), p, p)
-		emit(in4+1, "if (!isfinite(_pAp) || _pAp <= 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; break; }", faultPtr)
+		emit(in4+1, "if (!isfinite(_pAp) || _pAp <= 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; %sbadIn = 1; break; }", faultPtr, p)
 		emit(in4+1, "double _alpha = %srz / _pAp; double _nr2 = 0.0;", p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %sx[_i] += _alpha * %sp[_i]; %sr[_i] -= _alpha * %sap[_i]; _nr2 += %sr[_i] * %sr[_i]; }", p, p, p, p, p, p, p)
-		emit(in4+1, "if (!isfinite(_nr2)) { *(%s) |= LAM_FAULT_NONFINITE; break; }", faultPtr)
+		emit(in4+1, "if (!isfinite(_nr2)) { *(%s) |= LAM_FAULT_NONFINITE; %sbadIn = 1; break; }", faultPtr, p)
 		emit(in4+1, "if (sqrt(_nr2) <= %stolAbs) { %sconv = 1; break; }", p, p)
 		emit(in4+1, "%siter++; if (%siter >= %smaxIt) { break; }", p, p, p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %s }", p, writeElem(st.KrylovPreInBufID, "_i", p+"r[_i]"))
@@ -2157,7 +2158,7 @@ func emitLayKrylovStateMachine(
 		emit(in4, "} else {")
 		emit(in4+1, "double _rzNew = 0.0;")
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { double _zi = %s; %sz[_i] = _zi; _rzNew += %sr[_i] * _zi; }", p, readElem(st.KrylovPreOutBufID, "_i"), p, p)
-		emit(in4+1, "if (!isfinite(_rzNew) || %srz == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; break; }", p, faultPtr)
+		emit(in4+1, "if (!isfinite(_rzNew) || %srz == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; %sbadIn = 1; break; }", p, faultPtr, p)
 		emit(in4+1, "double _beta = _rzNew / %srz;", p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %sp[_i] = %sz[_i] + _beta * %sp[_i]; %s }", p, p, p, p, writeElem(st.KrylovOpInBufID, "_i", p+"p[_i]"))
 		emit(in4+1, "%srz = _rzNew; %sneedOp = 1; %sstate = 2;", p, p, p)
@@ -2167,11 +2168,11 @@ func emitLayKrylovStateMachine(
 		emit(in4, "if (%sstate == 0) {", p)
 		emit(in4+1, "double _nr2 = 0.0;")
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { double _ri = %sb[_i] - %s; %sr[_i] = _ri; %srHat[_i] = _ri; _nr2 += _ri * _ri; }", p, p, readElem(st.KrylovOpOutBufID, "_i"), p, p)
-		emit(in4+1, "if (!isfinite(_nr2)) { *(%s) |= LAM_FAULT_NONFINITE; break; }", faultPtr)
+		emit(in4+1, "if (!isfinite(_nr2)) { *(%s) |= LAM_FAULT_NONFINITE; %sbadIn = 1; break; }", faultPtr, p)
 		emit(in4+1, "if (sqrt(_nr2) <= %stolAbs) { %sconv = 1; break; }", p, p)
 		emit(in4+1, "if (%siter >= %smaxIt) { break; }", p, p)
 		emit(in4+1, "%srhoNew = _nr2;", p)
-		emit(in4+1, "if (!isfinite(%srhoNew) || %srhoNew == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; break; }", p, p, faultPtr)
+		emit(in4+1, "if (!isfinite(%srhoNew) || %srhoNew == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; %sbadIn = 1; break; }", p, p, faultPtr, p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %sp[_i] = %sr[_i]; %s }", p, p, p, writeElem(st.KrylovPreInBufID, "_i", p+"p[_i]"))
 		emit(in4+1, "%sneedPre = 1; %sstate = 1;", p, p)
 		emit(in4, "} else if (%sstate == 1) {", p)
@@ -2180,10 +2181,10 @@ func emitLayKrylovStateMachine(
 		emit(in4, "} else if (%sstate == 2) {", p)
 		emit(in4+1, "double _rhv = 0.0;")
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { double _vi = %s; %sv[_i] = _vi; _rhv += %srHat[_i] * _vi; }", p, readElem(st.KrylovOpOutBufID, "_i"), p, p)
-		emit(in4+1, "if (!isfinite(_rhv) || _rhv == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; break; }", faultPtr)
+		emit(in4+1, "if (!isfinite(_rhv) || _rhv == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; %sbadIn = 1; break; }", faultPtr, p)
 		emit(in4+1, "%salpha = %srhoNew / _rhv; double _ns2 = 0.0;", p, p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { double _si = %sr[_i] - %salpha * %sv[_i]; %ss[_i] = _si; _ns2 += _si * _si; }", p, p, p, p, p)
-		emit(in4+1, "if (!isfinite(_ns2)) { *(%s) |= LAM_FAULT_NONFINITE; break; }", faultPtr)
+		emit(in4+1, "if (!isfinite(_ns2)) { *(%s) |= LAM_FAULT_NONFINITE; %sbadIn = 1; break; }", faultPtr, p)
 		emit(in4+1, "if (sqrt(_ns2) <= %stolAbs) { for (int32_t _i = 0; _i < %sn; _i++) %sx[_i] += %salpha * %spHat[_i]; %sconv = 1; break; }", p, p, p, p, p, p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %s }", p, writeElem(st.KrylovPreInBufID, "_i", p+"s[_i]"))
 		emit(in4+1, "%sneedPre = 1; %sstate = 3;", p, p)
@@ -2193,18 +2194,18 @@ func emitLayKrylovStateMachine(
 		emit(in4, "} else {")
 		emit(in4+1, "double _tt = 0.0, _ts = 0.0;")
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { double _ti = %s; %st[_i] = _ti; _tt += _ti * _ti; _ts += _ti * %ss[_i]; }", p, readElem(st.KrylovOpOutBufID, "_i"), p, p)
-		emit(in4+1, "if (!isfinite(_tt) || _tt == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; break; }", faultPtr)
+		emit(in4+1, "if (!isfinite(_tt) || _tt == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; %sbadIn = 1; break; }", faultPtr, p)
 		emit(in4+1, "%somega = _ts / _tt;", p)
-		emit(in4+1, "if (!isfinite(%somega)) { *(%s) |= LAM_FAULT_NOCONVERGE; break; }", p, faultPtr)
+		emit(in4+1, "if (!isfinite(%somega)) { *(%s) |= LAM_FAULT_NOCONVERGE; %sbadIn = 1; break; }", p, faultPtr, p)
 		emit(in4+1, "double _nr2 = 0.0;")
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %sx[_i] += %salpha * %spHat[_i] + %somega * %ssHat[_i]; %sr[_i] = %ss[_i] - %somega * %st[_i]; _nr2 += %sr[_i] * %sr[_i]; }",
 			p, p, p, p, p, p, p, p, p, p, p, p)
 		emit(in4+1, "%srho = %srhoNew;", p, p)
-		emit(in4+1, "if (!isfinite(_nr2)) { *(%s) |= LAM_FAULT_NONFINITE; break; }", faultPtr)
+		emit(in4+1, "if (!isfinite(_nr2)) { *(%s) |= LAM_FAULT_NONFINITE; %sbadIn = 1; break; }", faultPtr, p)
 		emit(in4+1, "if (sqrt(_nr2) <= %stolAbs) { %sconv = 1; break; }", p, p)
 		emit(in4+1, "%siter++; if (%siter >= %smaxIt) { break; }", p, p, p)
 		emit(in4+1, "%srhoNew = 0.0; for (int32_t _i = 0; _i < %sn; _i++) %srhoNew += %srHat[_i] * %sr[_i];", p, p, p, p, p)
-		emit(in4+1, "if (!isfinite(%srhoNew) || %srhoNew == 0.0 || %somega == 0.0 || %srho == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; break; }", p, p, p, p, faultPtr)
+		emit(in4+1, "if (!isfinite(%srhoNew) || %srhoNew == 0.0 || %somega == 0.0 || %srho == 0.0) { *(%s) |= LAM_FAULT_NOCONVERGE; %sbadIn = 1; break; }", p, p, p, p, faultPtr, p)
 		emit(in4+1, "double _beta = (%srhoNew / %srho) * (%salpha / %somega);", p, p, p, p)
 		emit(in4+1, "for (int32_t _i = 0; _i < %sn; _i++) { %sp[_i] = %sr[_i] + _beta * (%sp[_i] - %somega * %sv[_i]); %s }",
 			p, p, p, p, p, p, writeElem(st.KrylovPreInBufID, "_i", p+"p[_i]"))
@@ -2320,13 +2321,76 @@ func emitLayConvergeLoop(
 	}
 	flushGPU(in3)
 	emit(in3, "if (*(%s) != %sprevFlt) { %sflt |= *(%s); break; }", faultPtr, p, p, faultPtr)
+	// Stage any slot InID that is read as a later slot's NextID (e.g. (x, xPrev) => (g(x), x))
+	// so parallel state updates never clobber aliased slots.
+	stagedBuf := map[string]string{}
+	stagedHost := map[string]string{}
+	var stagedBufFree []string
+	for j, slJ := range st.ConvSlots {
+		aliased := false
+		for i := j + 1; i < len(st.ConvSlots); i++ {
+			if st.ConvSlots[i].IsBuf == slJ.IsBuf && st.ConvSlots[i].NextID == slJ.InID {
+				aliased = true
+				break
+			}
+		}
+		if !aliased {
+			continue
+		}
+		stg := fmt.Sprintf("%sstg%d", p, j)
+		if slJ.IsBuf {
+			sz, _ := LayElemLayout(slJ.ElemShape, target)
+			if sz > 0 {
+				nExpr := layDimCExpr(slJ.Dim, hostExpr)
+				emit(in3, "size_t %s_bytes = ((%s) > 0) ? (size_t)(%s) * %du : 0u;", stg, nExpr, nExpr, sz)
+				emit(in3, "void* %s = (%s_bytes > 0u) ? malloc(%s_bytes) : NULL;", stg, stg, stg)
+				if target == TargetMetal {
+					emit(in3, "if (%s_bytes > 0u) { if (!%s) lam_trap(\"out of memory in converge stage\"); memcpy(%s, [%s contents], %s_bytes); }",
+						stg, stg, stg, slJ.InID, stg)
+				} else {
+					emit(in3, "if (%s_bytes > 0u) { if (!%s) lam_trap(\"out of memory in converge stage\"); memcpy(%s, %s, %s_bytes); }",
+						stg, stg, stg, slJ.InID, stg)
+				}
+				stagedBuf[slJ.InID] = stg
+				stagedBufFree = append(stagedBufFree, stg)
+			}
+		} else {
+			sz, _ := LayElemLayout(slJ.HostShape, target)
+			if sz > 0 {
+				emit(in3, "%s %s = %s;", reg.cType(slJ.HostShape), stg, slJ.InID)
+			}
+			emit(in3, "uint32_t %s_flt = %s_flt;", stg, slJ.InID)
+			if isCompositeHostFaultShape(slJ.HostShape) {
+				emit(in3, "%s %s_eflt = %s_eflt;", reg.faultType(slJ.HostShape), stg, slJ.InID)
+			}
+			stagedHost[slJ.InID] = stg
+		}
+	}
 	for _, sl := range st.ConvSlots {
 		if sl.IsBuf {
-			copyBuf(in3, sl.InID, sl.NextID, sl.ElemShape, sl.Dim)
+			if stg, ok := stagedBuf[sl.NextID]; ok {
+				sz, _ := LayElemLayout(sl.ElemShape, target)
+				if sz > 0 {
+					if target == TargetMetal {
+						emit(in3, "if (%s_bytes > 0u) { memcpy([%s contents], %s, %s_bytes); }", stg, sl.InID, stg, stg)
+					} else {
+						emit(in3, "if (%s_bytes > 0u) { memcpy(%s, %s, %s_bytes); }", stg, sl.InID, stg, stg)
+					}
+				}
+			} else {
+				copyBuf(in3, sl.InID, sl.NextID, sl.ElemShape, sl.Dim)
+			}
 		} else {
-			copyHost(in3, sl.InID, sl.NextID, sl.HostShape, "")
-			emit(in3, "%sflt |= %s_flt;", p, sl.NextID)
+			src := sl.NextID
+			if stg, ok := stagedHost[sl.NextID]; ok {
+				src = stg
+			}
+			copyHost(in3, sl.InID, src, sl.HostShape, "")
+			emit(in3, "%sflt |= %s_flt;", p, src)
 		}
+	}
+	for _, stg := range stagedBufFree {
+		emit(in3, "free(%s);", stg)
 	}
 	emit(in3, "double %sres = %s;", p, readF64(st.ConvResHostVar))
 	emit(in3, "%sflt |= %s_flt;", p, st.ConvResHostVar)

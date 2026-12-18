@@ -1609,7 +1609,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 
 				var xOut []float64
 				var kFlt FaultMask
-				if inFlt&(FaultNonFinite|FaultNoConverge) != 0 {
+				if inFlt != FaultNone {
 					xOut = make([]float64, n)
 				} else if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
 					xOut = make([]float64, n)
@@ -1663,16 +1663,24 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 						if committedStageFault != prevStageFlt {
 							break
 						}
-						for _, sl := range st.ConvSlots {
+						nextBufs := make([]*layRuntimeBuf, len(st.ConvSlots))
+						nextHosts := make([]Value, len(st.ConvSlots))
+						for i, sl := range st.ConvSlots {
 							if sl.IsBuf {
 								nxt := bufEnv[sl.NextID]
 								convFlt |= nxt.fault
-								cpElems := append([]Value(nil), nxt.elems...)
-								bufEnv[sl.InID] = &layRuntimeBuf{elems: cpElems, elemShape: sl.ElemShape, fault: nxt.fault}
+								nextBufs[i] = &layRuntimeBuf{elems: append([]Value(nil), nxt.elems...), elemShape: sl.ElemShape, fault: nxt.fault}
 							} else {
 								nv := hostEnv[sl.NextID]
 								convFlt |= collectValueFaultBits(nv)
-								hostEnv[sl.InID] = nv
+								nextHosts[i] = nv
+							}
+						}
+						for i, sl := range st.ConvSlots {
+							if sl.IsBuf {
+								bufEnv[sl.InID] = nextBufs[i]
+							} else {
+								hostEnv[sl.InID] = nextHosts[i]
 							}
 						}
 						resV := hostEnv[st.ConvResHostVar]
@@ -2831,8 +2839,15 @@ func runKrylovPCGDouble(
 	for i := 0; i < n; i++ {
 		r[i] = b[i] - ax[i]
 	}
-	if krylovNorm2(r) <= tol*denom {
+	nr := krylovNorm2(r)
+	if math.IsNaN(nr) || math.IsInf(nr, 0) {
+		return make([]float64, n), FaultNonFinite, nil
+	}
+	if nr <= tol*denom {
 		return x, FaultNone, nil
+	}
+	if maxIters == 0 {
+		return x, FaultNoConverge, nil
 	}
 	z, flt, err := applyPre(r)
 	if err != nil {
@@ -2863,8 +2878,15 @@ func runKrylovPCGDouble(
 			x[i] += alpha * p[i]
 			r[i] -= alpha * ap[i]
 		}
-		if krylovNorm2(r) <= tol*denom {
+		nr = krylovNorm2(r)
+		if math.IsNaN(nr) || math.IsInf(nr, 0) {
+			return make([]float64, n), FaultNonFinite, nil
+		}
+		if nr <= tol*denom {
 			return x, FaultNone, nil
+		}
+		if iter+1 >= maxIters {
+			break
 		}
 		z, flt, err = applyPre(r)
 		if err != nil {
@@ -2911,7 +2933,11 @@ func runKrylovBiCGSTABDouble(
 	for i := 0; i < n; i++ {
 		r[i] = b[i] - ax[i]
 	}
-	if krylovNorm2(r) <= tol*denom {
+	nrBi := krylovNorm2(r)
+	if math.IsNaN(nrBi) || math.IsInf(nrBi, 0) {
+		return make([]float64, n), FaultNonFinite, nil
+	}
+	if nrBi <= tol*denom {
 		return x, FaultNone, nil
 	}
 	rHat := append([]float64(nil), r...)
@@ -2960,7 +2986,11 @@ func runKrylovBiCGSTABDouble(
 		for i := 0; i < n; i++ {
 			s[i] = r[i] - alpha*v[i]
 		}
-		if krylovNorm2(s) <= tol*denom {
+		ns := krylovNorm2(s)
+		if math.IsNaN(ns) || math.IsInf(ns, 0) {
+			return make([]float64, n), FaultNonFinite, nil
+		}
+		if ns <= tol*denom {
 			for i := 0; i < n; i++ {
 				x[i] += alpha * pHat[i]
 			}
@@ -2993,7 +3023,11 @@ func runKrylovBiCGSTABDouble(
 			r[i] = s[i] - omega*tVec[i]
 		}
 		rho = rhoNew
-		if krylovNorm2(r) <= tol*denom {
+		nrBi = krylovNorm2(r)
+		if math.IsNaN(nrBi) || math.IsInf(nrBi, 0) {
+			return make([]float64, n), FaultNonFinite, nil
+		}
+		if nrBi <= tol*denom {
 			return x, FaultNone, nil
 		}
 	}

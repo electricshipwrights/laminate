@@ -3638,6 +3638,69 @@ func (l *layLowerer) canPackAsHostVal(v LayVal) bool {
 	return false
 }
 
+func intExactSqrt(n int) (int, bool) {
+	if n < 0 {
+		return 0, false
+	}
+	r := 0
+	for (r+1)*(r+1) <= n {
+		r++
+	}
+	return r, r*r == n
+}
+
+func laySquareRootDim(d LayDim) (LayDim, bool) {
+	if d.Concrete == 0 && len(d.Atoms) == 0 {
+		return LayDim{Concrete: 0}, true
+	}
+	if d.Concrete > 0 && len(d.Atoms) <= 1 {
+		if r, ok := intExactSqrt(d.Concrete); ok {
+			return LayDim{Concrete: r, Atoms: []string{strconv.Itoa(r)}}, true
+		}
+		return LayDim{}, false
+	}
+	if len(d.Atoms) == 0 {
+		return LayDim{}, false
+	}
+	numProd := 1
+	symOrder := []string{}
+	symCount := map[string]int{}
+	for _, a := range d.Atoms {
+		if n, err := strconv.Atoi(a); err == nil {
+			if n < 0 {
+				return LayDim{}, false
+			}
+			numProd *= n
+		} else {
+			if symCount[a] == 0 {
+				symOrder = append(symOrder, a)
+			}
+			symCount[a]++
+		}
+	}
+	numRoot, ok := intExactSqrt(numProd)
+	if !ok {
+		return LayDim{}, false
+	}
+	var atoms []string
+	if numRoot > 1 || len(symOrder) == 0 {
+		atoms = append(atoms, strconv.Itoa(numRoot))
+	}
+	for _, sym := range symOrder {
+		c := symCount[sym]
+		if c%2 != 0 {
+			return LayDim{}, false
+		}
+		for k := 0; k < c/2; k++ {
+			atoms = append(atoms, sym)
+		}
+	}
+	if len(symOrder) == 0 {
+		return LayDim{Concrete: numRoot, Atoms: atoms}, true
+	}
+	return LayDim{Atoms: atoms}, true
+}
+
 func laySquareDimOfMat(matView *LayBufView, rhsDim *LayDim) (LayDim, error) {
 	if matView == nil {
 		return LayDim{}, fmt.Errorf("expected square Buf2D[F64, N, N]")
@@ -3664,6 +3727,8 @@ func laySquareDimOfMat(matView *LayBufView, rhsDim *LayDim) (LayDim, error) {
 		if matView.Dim.Equal(prod) {
 			return *rhsDim, nil
 		}
+	} else if rootDim, ok := laySquareRootDim(matView.Dim); ok {
+		return rootDim, nil
 	}
 	return LayDim{}, fmt.Errorf("matrix must be square Buf2D[F64, N, N], got %s[%s]", matView.ElemShape.String(), matView.Dim.Display())
 }
