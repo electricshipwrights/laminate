@@ -13,10 +13,17 @@ import (
 // Coupled `.lay` + `.lam` Reverse-Mode Automatic Differentiation (`docs/value-smalltalk.md` §5)
 // =============================================================================
 
+type layOuterProdCot struct {
+	rowBufExpr ast.Expr // lambda: Buf[F64, N]
+	colBufExpr ast.Expr // x:      Buf[F64, N]
+	negate     bool     // true for -lambda(i) * x(j)
+}
+
 type layBufCotContrib struct {
 	srcBufExpr ast.Expr
 	shift      *layShiftCotSpec
 	projFn     func(g *astGen, elem ast.Expr) ast.Expr // nil => identity projection `elem -> elem`
+	outerProd  *layOuterProdCot                        // non-nil => rank-1 outer product `(+/-) row(i) * col(j)`
 }
 
 type layShiftCotSpec struct {
@@ -1809,6 +1816,32 @@ func (s *layADScope) materializeBufCot(g *astGen, bufID string) (ast.Expr, bool,
 	}
 
 	// Fast path: 1 direct unshifted buffer with identity projection -> 0 extra dispatches!
+	if len(contribs) == 1 && contribs[0].shift == nil && contribs[0].projFn == nil && contribs[0].outerProd == nil {
+		return contribs[0].srcBufExpr, true, nil
+	}
+
+	// Materialize any rank-1 outer-product cotangents (e.g. from `Solver.luSolve` when `aMat` is a direct
+	// `Buf2D` input rather than a `tabulate2d` stage where `emitBwdTabulate2D` fuses them matrix-free).
+	normContribs := make([]layBufCotContrib, len(contribs))
+	for i, c := range contribs {
+		if c.outerProd != nil {
+			pr := g.freshParam("opr")
+			pc := g.freshParam("opc")
+			prod := g.prim(ast.OpMul, astIdent(pr), astIdent(pc))
+			if c.outerProd.negate {
+				prod = g.prim(ast.OpNeg, prod)
+			}
+			matExpr := g.bind("dluA", g.prim(ast.OpTabulate2D,
+				c.outerProd.rowBufExpr,
+				c.outerProd.colBufExpr,
+				astBlock([]string{pr, pc}, ast.Body{Result: prod}),
+			))
+			normContribs[i] = layBufCotContrib{srcBufExpr: matExpr}
+		} else {
+			normContribs[i] = c
+		}
+	}
+	contribs = normContribs
 	if len(contribs) == 1 && contribs[0].shift == nil && contribs[0].projFn == nil {
 		return contribs[0].srcBufExpr, true, nil
 	}

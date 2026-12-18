@@ -26,12 +26,41 @@ type swiftScratchBuf struct {
 type swiftStageKind string
 
 const (
-	swiftStageHost1Thread  swiftStageKind = "host1"
-	swiftStage1D           swiftStageKind = "1d"
-	swiftStageInject2Pass  swiftStageKind = "inject2"
-	swiftStageReduce2D     swiftStageKind = "reduce2d"
-	swiftStageIfMuxBuf1D   swiftStageKind = "mux_buf1d"
+	swiftStageHost1Thread      swiftStageKind = "host1"
+	swiftStage1D               swiftStageKind = "1d"
+	swiftStageInject2Pass      swiftStageKind = "inject2"
+	swiftStageReduce2D         swiftStageKind = "reduce2d"
+	swiftStageIfMuxBuf1D       swiftStageKind = "mux_buf1d"
+	swiftStageLuSolve          swiftStageKind = "lu_solve"
+	swiftStageLuFactor         swiftStageKind = "lu_factor"
+	swiftStageLuSolveFactored  swiftStageKind = "lu_solve_factored"
+	swiftStageKrylov           swiftStageKind = "krylov"
+	swiftStageConverge         swiftStageKind = "converge"
 )
+
+type swiftConvSlot struct {
+	IsBuf        bool
+	ElemBytes    int
+	Dim          LayDim
+	InitBufID    string
+	InBufID      string
+	NextBufID    string
+	OutBufID     string
+	ValBytes     int
+	InitValOff   int
+	InValOff     int
+	NextValOff   int
+	OutValOff    int
+	InitFltOff   int
+	InFltOff     int
+	NextFltOff   int
+	OutFltOff    int
+	EfltBytes    int
+	InitEfltOff  int
+	InEfltOff    int
+	NextEfltOff  int
+	OutEfltOff   int
+}
 
 type swiftStageDispatch struct {
 	Kind       swiftStageKind
@@ -39,27 +68,45 @@ type swiftStageDispatch struct {
 	PSO2Name   string   // used by `inject2` and `reduce2d`
 	BufIDs     []string // physical `BufID`s bound sequentially starting at `[[buffer(0)]]` (or after `_args` for `host1`)
 	OutBufIDs  []string // output physical `BufID`s bound right after `BufIDs`
-	Dim        LayDim   // 1D / inject length
+	Dim        LayDim   // 1D / inject / LU / Krylov length
 	InnerDim   LayDim   // `reduce2d` inner `P` dimension
 	TGSize     int      // threadgroup width for `inject2` / `reduce2d` pass 1
 	MaxGroups  int      // pass-2 threadgroup width (`maxGroups` for `inject2`, `maxSplitK` for `reduce2d`)
 	StateBytes int      // partial accumulator element byte stride for `inject2` / `reduce2d`
+
+	// Phase 2 solver fields:
+	LuTranspose      bool
+	KrylovIsBiCGSTAB bool
+	KrylovIsF32      bool
+	TolOff           int
+	TolFltOff        int
+	MaxItOff         int
+	MaxItFltOff      int
+	ResOff           int
+	ResFltOff        int
+	OpDispatches     []swiftStageDispatch
+	PreDispatches    []swiftStageDispatch
+	StepDispatches   []swiftStageDispatch
+	ConvSlots        []swiftConvSlot
 }
 
 type swiftKernelMetalPlan struct {
-	FnName         string
-	Plan           *LayKernelPlan
-	HostStructName string
+	FnName          string
+	Plan            *LayKernelPlan
+	HostStructName  string
 	HostStructBytes int
-	DimOffsets     map[string]int // `dp` -> byte offset of `int dim_<dp>` in `host_buf`
-	ValOffsets     map[string]int // `hv` -> byte offset of `<hv>` in `host_buf` (-1 if 0-byte `ZeroCot`)
-	ValBytes       map[string]int // `hv` -> byte size of `<hv>` in `host_buf`
-	FltOffsets     map[string]int // `hv` -> byte offset of `uint <hv>_flt` in `host_buf`
-	OutBufByID     map[string]int // physical `BufID` -> index in `plan.Outputs`
-	OutHostByIndex map[int]string // index in `plan.Outputs` -> `HostVar` (for `!out.IsBuf`)
-	ScratchBufs    []swiftScratchBuf
-	Dispatches     []swiftStageDispatch
-	StageNames     []string
+	DimOffsets      map[string]int // `dp` -> byte offset of `int dim_<dp>` in `host_buf`
+	ValOffsets      map[string]int // `hv` -> byte offset of `<hv>` in `host_buf` (-1 if 0-byte `ZeroCot`)
+	ValBytes        map[string]int // `hv` -> byte size of `<hv>` in `host_buf`
+	FltOffsets      map[string]int // `hv` -> byte offset of `uint <hv>_flt` in `host_buf`
+	EfltOffsets     map[string]int // `hv` -> byte offset of `<hv>_eflt` in `host_buf` (-1 if scalar)
+	EfltBytes       map[string]int // `hv` -> byte size of `<hv>_eflt` in `host_buf`
+	OutBufByID      map[string]int // physical `BufID` -> index in `plan.Outputs`
+	OutHostByIndex  map[int]string // index in `plan.Outputs` -> `HostVar` (for `!out.IsBuf`)
+	ScratchBufs     []swiftScratchBuf
+	Dispatches      []swiftStageDispatch
+	StageNames      []string
+	HasHostSync     bool // true when kernel contains Phase 2 host-synchronized solver stages
 }
 
 type swiftMetalModuleBuilder struct {
@@ -253,6 +300,8 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 	valOffsets := map[string]int{}
 	valBytes := map[string]int{}
 	fltOffsets := map[string]int{}
+	efltOffsets := map[string]int{}
+	efltBytes := map[string]int{}
 	var hsLines []string
 	curOff := 0
 	maxAlign := 4
@@ -293,7 +342,12 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 		fltOffsets[hv] = appendAligned(fmt.Sprintf("uint %s_flt;", hv), 4, 4)
 		if isCompositeHostFaultShape(shC) {
 			// Per-leaf fault words, matching the C and Metal backends: reading one leaf must not raise another leaf's fault.
-			appendAligned(fmt.Sprintf("%s %s_eflt;", b.mslReg.faultType(shC), hv), 4*hostFaultWordCount(shC), 4)
+			efSz := 4 * hostFaultWordCount(shC)
+			efltOffsets[hv] = appendAligned(fmt.Sprintf("%s %s_eflt;", b.mslReg.faultType(shC), hv), efSz, 4)
+			efltBytes[hv] = efSz
+		} else {
+			efltOffsets[hv] = -1
+			efltBytes[hv] = 0
 		}
 	}
 	if curOff == 0 {
@@ -363,6 +417,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 
 	var dispatches []swiftStageDispatch
 	var localStages []string
+	hasHostSync := false
 	addLocalStage := func(name, code string) {
 		localStages = append(localStages, name)
 		b.addKernel(name, code)
@@ -1384,6 +1439,126 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 						PSOName: hmName,
 					})
 				}
+
+			case LayStmtLuSolve:
+				hasHostSync = true
+				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)
+				dispatches = append(dispatches, swiftStageDispatch{
+					Kind:      swiftStageLuSolve,
+					BufIDs:    []string{st.LuMatBufID, st.LuRhsBufID},
+					OutBufIDs: []string{st.OutBufID},
+					Dim:       st.LuDim,
+				})
+
+			case LayStmtLuFactor:
+				hasHostSync = true
+				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)
+				ensureScratch(st.LuOutPivBufID, ScalarShape(KindInt), st.LuDim)
+				dispatches = append(dispatches, swiftStageDispatch{
+					Kind:      swiftStageLuFactor,
+					BufIDs:    []string{st.LuMatBufID},
+					OutBufIDs: []string{st.OutBufID, st.LuOutPivBufID},
+					Dim:       st.LuDim,
+				})
+
+			case LayStmtLuSolveFactored:
+				hasHostSync = true
+				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)
+				dispatches = append(dispatches, swiftStageDispatch{
+					Kind:        swiftStageLuSolveFactored,
+					BufIDs:      []string{st.LuMatBufID, st.LuPivBufID, st.LuRhsBufID},
+					OutBufIDs:   []string{st.OutBufID},
+					Dim:         st.LuDim,
+					LuTranspose: st.LuTranspose,
+				})
+
+			case LayStmtKrylov:
+				hasHostSync = true
+				ensureScratch(st.KrylovOpInBufID, st.KrylovElemShape, st.KrylovDim)
+				ensureScratch(st.KrylovPreInBufID, st.KrylovElemShape, st.KrylovDim)
+				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)
+				saved := dispatches
+				dispatches = nil
+				if err := emitStmts(st.KrylovOpStmts, pred); err != nil {
+					return err
+				}
+				opDisps := dispatches
+				dispatches = nil
+				if err := emitStmts(st.KrylovPreStmts, pred); err != nil {
+					return err
+				}
+				preDisps := dispatches
+				dispatches = saved
+				dispatches = append(dispatches, swiftStageDispatch{
+					Kind:             swiftStageKrylov,
+					KrylovIsBiCGSTAB: st.KrylovIsBiCGSTAB,
+					KrylovIsF32:      DefaultConcreteShape(st.KrylovElemShape).Kind == KindFloat,
+					BufIDs:           []string{st.KrylovRhsBufID, st.KrylovX0BufID, st.KrylovOpInBufID, st.KrylovOpOutBufID, st.KrylovPreInBufID, st.KrylovPreOutBufID},
+					OutBufIDs:        []string{st.OutBufID},
+					Dim:              st.KrylovDim,
+					TolOff:           valOffsets[st.KrylovTolHostVar],
+					TolFltOff:        fltOffsets[st.KrylovTolHostVar],
+					MaxItOff:         valOffsets[st.KrylovMaxItersHostVar],
+					MaxItFltOff:      fltOffsets[st.KrylovMaxItersHostVar],
+					OpDispatches:     opDisps,
+					PreDispatches:    preDisps,
+				})
+
+			case LayStmtConverge:
+				hasHostSync = true
+				cSlots := make([]swiftConvSlot, len(st.ConvSlots))
+				for i, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						ensureScratch(sl.InID, sl.ElemShape, sl.Dim)
+						ensureScratch(sl.OutID, sl.ElemShape, sl.Dim)
+						eSz, _ := LayElemLayout(sl.ElemShape, TargetMetal)
+						cSlots[i] = swiftConvSlot{
+							IsBuf:     true,
+							ElemBytes: eSz,
+							Dim:       sl.Dim,
+							InitBufID: sl.InitID,
+							InBufID:   sl.InID,
+							NextBufID: sl.NextID,
+							OutBufID:  sl.OutID,
+						}
+					} else {
+						cSlots[i] = swiftConvSlot{
+							IsBuf:       false,
+							ValBytes:    valBytes[sl.InID],
+							InitValOff:  valOffsets[sl.InitID],
+							InValOff:    valOffsets[sl.InID],
+							NextValOff:  valOffsets[sl.NextID],
+							OutValOff:   valOffsets[sl.OutID],
+							InitFltOff:  fltOffsets[sl.InitID],
+							InFltOff:    fltOffsets[sl.InID],
+							NextFltOff:  fltOffsets[sl.NextID],
+							OutFltOff:   fltOffsets[sl.OutID],
+							EfltBytes:   efltBytes[sl.InID],
+							InitEfltOff: efltOffsets[sl.InitID],
+							InEfltOff:   efltOffsets[sl.InID],
+							NextEfltOff: efltOffsets[sl.NextID],
+							OutEfltOff:  efltOffsets[sl.OutID],
+						}
+					}
+				}
+				saved := dispatches
+				dispatches = nil
+				if err := emitStmts(st.ConvStepStmts, pred); err != nil {
+					return err
+				}
+				stepDisps := dispatches
+				dispatches = saved
+				dispatches = append(dispatches, swiftStageDispatch{
+					Kind:           swiftStageConverge,
+					TolOff:         valOffsets[st.ConvTolHostVar],
+					TolFltOff:      fltOffsets[st.ConvTolHostVar],
+					MaxItOff:       valOffsets[st.ConvMaxItersHostVar],
+					MaxItFltOff:    fltOffsets[st.ConvMaxItersHostVar],
+					ResOff:         valOffsets[st.ConvResHostVar],
+					ResFltOff:      fltOffsets[st.ConvResHostVar],
+					ConvSlots:      cSlots,
+					StepDispatches: stepDisps,
+				})
 			}
 		}
 		return nil
@@ -1440,10 +1615,13 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 		ValOffsets:      valOffsets,
 		ValBytes:        valBytes,
 		FltOffsets:      fltOffsets,
+		EfltOffsets:     efltOffsets,
+		EfltBytes:       efltBytes,
 		OutBufByID:      outBufByID,
 		OutHostByIndex:  outHostByIndex,
 		ScratchBufs:     scratchBufs,
 		Dispatches:      dispatches,
 		StageNames:      localStages,
+		HasHostSync:     hasHostSync,
 	}, nil
 }

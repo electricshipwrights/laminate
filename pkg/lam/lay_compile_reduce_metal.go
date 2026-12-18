@@ -1035,6 +1035,7 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	seenHostConst := map[string]bool{}
 	mslUsesDF64 := false
 	hostUsesDF64 := false
+	hostUsesLU := false
 
 	var mslKernels []string
 	var stageNames []string
@@ -1343,6 +1344,67 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 					}
 				}
 				emitHost(indent, "}")
+
+			case LayStmtLuSolve:
+				hostUsesLU = true
+				ensureMTLBufAllocated(indent, st.OutBufID, st.OutElemShape, st.OutDim)
+				nExpr := layDimCExpr(st.LuDim, hostExpr)
+				emitHost(indent, "lam_flush_gpu(&cb, &enc);")
+				emitHost(indent, "lam_lu_solve_f64([%s contents], [%s contents], [%s contents], (%s), (uint32_t*)[fault_buf contents]);",
+					st.LuMatBufID, st.LuRhsBufID, st.OutBufID, nExpr)
+
+			case LayStmtLuFactor:
+				hostUsesLU = true
+				ensureMTLBufAllocated(indent, st.OutBufID, st.OutElemShape, st.OutDim)
+				ensureMTLBufAllocated(indent, st.LuOutPivBufID, ScalarShape(KindInt), st.LuDim)
+				nExpr := layDimCExpr(st.LuDim, hostExpr)
+				emitHost(indent, "lam_flush_gpu(&cb, &enc);")
+				emitHost(indent, "lam_lu_factor_f64([%s contents], [%s contents], (int32_t*)[%s contents], (%s), (uint32_t*)[fault_buf contents]);",
+					st.LuMatBufID, st.OutBufID, st.LuOutPivBufID, nExpr)
+
+			case LayStmtLuSolveFactored:
+				hostUsesLU = true
+				ensureMTLBufAllocated(indent, st.OutBufID, st.OutElemShape, st.OutDim)
+				nExpr := layDimCExpr(st.LuDim, hostExpr)
+				trInt := 0
+				if st.LuTranspose {
+					trInt = 1
+				}
+				emitHost(indent, "lam_flush_gpu(&cb, &enc);")
+				emitHost(indent, "lam_lu_solve_factored_f64([%s contents], (const int32_t*)[%s contents], [%s contents], [%s contents], (%s), %d, (uint32_t*)[fault_buf contents]);",
+					st.LuMatBufID, st.LuPivBufID, st.LuRhsBufID, st.OutBufID, nExpr, trInt)
+
+			case LayStmtKrylov:
+				hostUsesLU = true
+				ensureMTLBufAllocated(indent, st.KrylovOpInBufID, st.KrylovElemShape, st.KrylovDim)
+				ensureMTLBufAllocated(indent, st.KrylovPreInBufID, st.KrylovElemShape, st.KrylovDim)
+				ensureMTLBufAllocated(indent, st.OutBufID, st.OutElemShape, st.OutDim)
+				stageCounter++
+				err := emitLayKrylovStateMachine(
+					st, stageCounter, TargetMetal, hostExpr, emitHost, indent,
+					func(subIndent int) error { return emitStmtsMetal(st.KrylovOpStmts, subIndent) },
+					func(subIndent int) error { return emitStmtsMetal(st.KrylovPreStmts, subIndent) },
+				)
+				if err != nil {
+					return err
+				}
+
+			case LayStmtConverge:
+				hostUsesLU = true
+				for _, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						ensureMTLBufAllocated(indent, sl.InID, sl.ElemShape, sl.Dim)
+						ensureMTLBufAllocated(indent, sl.OutID, sl.ElemShape, sl.Dim)
+					}
+				}
+				stageCounter++
+				err := emitLayConvergeLoop(
+					st, stageCounter, TargetMetal, hostReg, hostExpr, emitHost, indent,
+					func(subIndent int) error { return emitStmtsMetal(st.ConvStepStmts, subIndent) },
+				)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -1433,6 +1495,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	drv.WriteString(cEmuRuntimeHelpers)
 	if hostUsesDF64 {
 		drv.WriteString(cEmuDF64Runtime)
+	}
+	if hostUsesLU {
+		drv.WriteString("\n" + cLayLUHelpers + "\n")
 	}
 	drv.WriteString("\n")
 	for _, td := range hostReg.decls {
