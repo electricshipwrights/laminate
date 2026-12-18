@@ -183,6 +183,7 @@ From tightest to loosest:
 
 - **`select(cond, onTrue, onFalse)` vs. `if (cond) onTrue else onFalse`:**
   - `select(cond, t, f)` (valid on register value types) evaluates `t` and `f` eagerly into a branchless hardware MUX while discarding fault taints (`FAULT_DIV_ZERO`, `FAULT_DOMAIN`, `FAULT_OOB`) from the unselected arm (§6.2).
+    - In `.lay` host code, if either arm launches a stage (such as `.sum` or a call to a `def` that does), `select` is evaluated like `if`: only the chosen arm runs, so the other arm's stage neither costs a dispatch nor reports faults.
   - `if (cond) t else f` evaluates only the taken branch:
     - On per-thread value expressions (inside `.lam` or `.lay` closures), it lowers to a structured per-thread `branch` (`lam stats` charges `max(W_dyn(t), W_dyn(f))`).
     - On `.lay` buffer stages (returning `Buf` / `Buf2D` / containers or launching stage reductions), it lowers to a host-dispatched conditional over scalar `cond: Bool`, reported explicitly in the `lam stats` Stage Ledger (`host branches`, `min..max` dispatches, and `max` peak DRAM across arms).
@@ -463,6 +464,7 @@ grad quad1Img {
 - **Provenance headers (`G1`) & Swift bindings (`lam compile -target swift`, capability `C8`):**
   - Generated C99, Metal, and Swift outputs record **both** the `lam` compiler version/commit identifier and the SHA-256 of the transitive `.lam`/`.lay` source closure (**G1**), ensuring compiler upgrades that affect in-memory `@grad` synthesis always surface in generated provenance headers.
   - Emits a shared `LaminateRuntime.swift` support file (`LaminateFault`, `LaminateRuntimeError`, `LaminateBuf2D`, `LaminateArr1..16`, so multiple generated `*Kernels.swift` files can share one Swift target) alongside `<ModuleKernels>.swift` containing `@frozen public struct` definitions for value shapes, nested `StructName.Cot` shapes (`FacePair.Cot`), and `Grad` structs.
+  - Structs declared in the compiled package are top-level Swift types. Structs imported from other packages nest inside the module struct (`GeometryKernels.Complex`), so two generated modules that import the same struct can share one Swift target.
   - Exposes each `kernel def` as a callable Swift struct property (`<PascalName>Kernel` with `callAsFunction`, plus a non-shadowing `typealias <PascalName>` when distinct from struct/Swift names) on the module runner so Swift mirrors `.lay` syntax without string-mangled method names:
     - Primal: `try kernels.kochinRw(weights: w, modes: m, panels: p)` (plus `encode(into: commandBuffer, ...)` and zero-copy `encodeBuffers(into: commandBuffer, ...)` returning `PendingResult` with `outputBuffers` for multi-kernel GPU batching, **G7**).
     - One-shot VJP: `try kernels.kochinRw.vjp(weights: w, modes: m, panels: p, dOut: 1.0)` $\rightarrow$ `KochinKernels.KochinRw.Grad` (`dOut` is reserved on `@grad kernel def` parameters so flattening `.vjp`'s second parameter clause never collides).

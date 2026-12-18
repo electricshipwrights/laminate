@@ -1,6 +1,8 @@
 # Laminate Value Smalltalk Specification (`.lam` & `.lay`)
 
-Status: v2 frontend specification, 2026-12-13. Companion to [`docs/roadmap.md`](roadmap.md).
+> **Superseded (2026-12-15):** Replaced by the Scala-lite `.lam` and typed `.lay` specification in **[`docs/language.md`](language.md)** and updated **[`docs/roadmap.md`](roadmap.md)**.
+
+Status: historical v2 draft, 2026-12-13. Companion to [`docs/roadmap.md`](roadmap.md).
 
 Laminate replaces its v1 concatenative stack surface with **Value Smalltalk**: declarative top-level definitions (`module`, `import`, `shape`, module methods, `Type >>` instance methods, and typed `kernel` entrypoints) paired with Smalltalk message and block syntax inside method bodies over **pure, statically-unboxed `SymVal` values**. Every construct lowers at compile time to flat scalar SSA registers, lazy pull-arrays (`.lam`), or fused GPU/SIMD buffer stages (`.lay`), with **zero heap objects, zero runtime dynamic dispatch, and 100% source-to-source reverse-mode differentiability (`lam grad`)**.
 

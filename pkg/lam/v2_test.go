@@ -356,6 +356,22 @@ kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
 			t.Fatalf("stats output missing %q:\n%s", wantSub, string(statsOut))
 		}
 	}
+	// Method and kernel bodies print in .lam/.lay syntax, not the old Smalltalk-style syntax.
+	for _, wantSub := range []string{
+		"Complex.+", "Complex((re + other.re), (im + other.im))",
+		"Num.sq", "(this * this)",
+		"clippedPolyArea", "{ val cs = angle.cis; val rotPoly = poly.map { p => p.rotateCwBy(cs) }; clippedAreaOf(rotPoly, h) }",
+		"-> Buf[Complex[F32], N] = { val rot = phi.cis; pts.map { p => (rot * p) } }",
+	} {
+		if !strings.Contains(string(statsOut), wantSub) {
+			t.Fatalf("stats output missing %q:\n%s", wantSub, string(statsOut))
+		}
+	}
+	for _, oldSyntax := range []string{" >> ", ":=", "[ :", "self ", "#periodic", "{ 1. ", "[f32]", "geometry."} {
+		if strings.Contains(string(statsOut), oldSyntax) {
+			t.Fatalf("stats output still contains old syntax %q:\n%s", oldSyntax, string(statsOut))
+		}
+	}
 
 	// Standalone runtime-[N] `lam compile` on `.lay` with ZERO `-dims` and ZERO `problems.json`!
 	if HasMetalToolchain() {
@@ -1098,7 +1114,7 @@ kernel def goodDouble(x: F32): F32 = x * 2.0f
 	}
 
 	// 8. `BuildBenchmarkBinariesFromShapes` (`lam compile -dims`) overwrites stale `input.bin` in shared `-out`.
-	if backendMode == "both" {
+	if backendMode == "both" && HasMetalToolchain() { // builds C and Metal benchmark runners
 		tmpBuild := t.TempDir()
 		cSharedRaw, err := ast.ParseScalaLay(`
 package sharedout

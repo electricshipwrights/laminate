@@ -485,7 +485,7 @@ type compiler struct {
 	pureIdxCSE        map[string][]scopedSymVal
 	nextPolyID        int
 	polyScopes        []map[polySpecKey]SymVal
-	faultOrInputs     map[string][]string
+	faultNodes        map[string]faultNode
 	viewFaults        []string
 }
 
@@ -513,7 +513,7 @@ func newCompiler(c *ast.Corpus, target Target) *compiler {
 		activeScopes: map[int]bool{0: true},
 		pureIdxCSE:    map[string][]scopedSymVal{},
 		polyScopes:    []map[polySpecKey]SymVal{{}},
-		faultOrInputs: map[string][]string{},
+		faultNodes:    map[string]faultNode{},
 	}
 }
 
@@ -646,7 +646,7 @@ type compilerCheckpoint struct {
 	constCacheSnap    map[string]SymVal
 	fileConstDeclsLen int
 	nextTableID       int
-	faultOrInputsSnap map[string][]string
+	faultNodesSnap    map[string]faultNode
 }
 
 func (c *compiler) checkpoint() compilerCheckpoint {
@@ -654,9 +654,9 @@ func (c *compiler) checkpoint() compilerCheckpoint {
 	for k, v := range c.constCache {
 		ccSnap[k] = v
 	}
-	foSnap := make(map[string][]string, len(c.faultOrInputs))
-	for k, v := range c.faultOrInputs {
-		foSnap[k] = v
+	fnSnap := make(map[string]faultNode, len(c.faultNodes))
+	for k, v := range c.faultNodes {
+		fnSnap[k] = v
 	}
 	heapLens := make([]int, len(c.heapScopes))
 	for i, hs := range c.heapScopes {
@@ -685,7 +685,7 @@ func (c *compiler) checkpoint() compilerCheckpoint {
 		constCacheSnap:    ccSnap,
 		fileConstDeclsLen: len(c.fileConstDecls),
 		nextTableID:       c.nextTableID,
-		faultOrInputsSnap: foSnap,
+		faultNodesSnap:    fnSnap,
 	}
 }
 
@@ -719,11 +719,11 @@ func (c *compiler) restore(cp compilerCheckpoint) {
 		ccSnap[k] = v
 	}
 	c.constCache = ccSnap
-	foSnap := make(map[string][]string, len(cp.faultOrInputsSnap))
-	for k, v := range cp.faultOrInputsSnap {
-		foSnap[k] = v
+	fnSnap := make(map[string]faultNode, len(cp.faultNodesSnap))
+	for k, v := range cp.faultNodesSnap {
+		fnSnap[k] = v
 	}
-	c.faultOrInputs = foSnap
+	c.faultNodes = fnSnap
 	c.fileConstDecls = c.fileConstDecls[:cp.fileConstDeclsLen]
 	c.nextTableID = cp.nextTableID
 }
@@ -855,6 +855,7 @@ func (c *compiler) letFault(expr string) string {
 	}
 	v := c.fresh("flt")
 	c.emit("const %s %s = %s;", c.faultUintType(), v, expr)
+	c.faultNodes[v] = faultNode{atom: expr}
 	return v
 }
 
@@ -879,12 +880,7 @@ func (c *compiler) orFaultExprs(exprs ...string) string {
 		parts[i] = "(" + u + ")"
 	}
 	v := c.letFault(strings.Join(parts, " | "))
-	if v != "" {
-		if c.faultOrInputs == nil {
-			c.faultOrInputs = map[string][]string{}
-		}
-		c.faultOrInputs[v] = uniq
-	}
+	c.faultNodes[v] = faultNode{or: uniq}
 	return v
 }
 
@@ -895,7 +891,7 @@ func (c *compiler) faultAlwaysIncludes(outFault, targetVar string) bool {
 	if outFault == targetVar {
 		return true
 	}
-	for _, ch := range c.faultOrInputs[outFault] {
+	for _, ch := range c.faultNodes[outFault].or {
 		if c.faultAlwaysIncludes(ch, targetVar) {
 			return true
 		}
@@ -918,7 +914,9 @@ func (c *compiler) muxFaultExpr(condExpr, tFault, fFault string) string {
 	if ff == "" {
 		ff = "0u"
 	}
-	return c.letFault(fmt.Sprintf("((%s) ? (%s) : (%s))", condExpr, tf, ff))
+	v := c.letFault(fmt.Sprintf("((%s) ? (%s) : (%s))", condExpr, tf, ff))
+	c.faultNodes[v] = faultNode{cond: condExpr, t: tf, f: ff}
+	return v
 }
 
 func (c *compiler) attachFaultToSym(v SymVal, fExpr string) SymVal {
@@ -5597,24 +5595,21 @@ func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string,
 	return nil
 }
 
-func (c *compiler) emitThreadFaultCommit(faults []string) {
+// emitThreadFaultCommit reports the OR of `faults` for this thread. `readOnly` names the input buffers.
+func (c *compiler) emitThreadFaultCommit(faults []string, readOnly ...string) {
+	if c.target == TargetMetal {
+		c.emitMetalFaultCommit(faults, readOnly)
+		return
+	}
 	tf := c.orFaultExprs(faults...)
 	if tf == "" {
 		return
 	}
-	if c.target == TargetMetal {
-		c.emit("if (%s != 0u) {", tf)
-		c.indent++
-		c.emit("atomic_fetch_or_explicit(fault_bits, %s, memory_order_relaxed);", tf)
-		c.indent--
-		c.emit("}")
-	} else {
-		c.emit("if (__builtin_expect(%s != 0u, 0) && fault_bits != NULL) {", tf)
-		c.indent++
-		c.emit("__atomic_fetch_or(fault_bits, %s, __ATOMIC_RELAXED);", tf)
-		c.indent--
-		c.emit("}")
-	}
+	c.emit("if (__builtin_expect(%s != 0u, 0) && fault_bits != NULL) {", tf)
+	c.indent++
+	c.emit("__atomic_fetch_or(fault_bits, %s, __ATOMIC_RELAXED);", tf)
+	c.indent--
+	c.emit("}")
 }
 
 // CompiledKernel holds generated C99, c-emu, or Metal MSL source and ABI metadata for an entrypoint.
@@ -5757,10 +5752,14 @@ inline int euclid_mod_safe(int a, int b) {
     if (r < 0) { if (b > 0) r += b; else r -= b; }
     return r;
 }
+// 32-bit only: Apple GPUs emulate 64-bit division, and periodic stencils wrap three times per neighbour load.
 inline int euclid_mod_add(int a, int b, int m) {
     if (m <= 0) return 0;
-    long r = ((long)a + (long)b) % (long)m;
-    return (int)(r < 0 ? r + (long)m : r);
+    int x = a % m;
+    int y = b % m;
+    if (x < 0) x += m;
+    if (y < 0) y += m;
+    return x >= m - y ? x - (m - y) : x + y;
 }
 inline int lam_clamp_at(int idx, int len) {
     return len <= 0 ? 0 : (idx < 0 ? 0 : (idx >= len ? len - 1 : idx));
@@ -5940,14 +5939,14 @@ func compileBodyInternal(
 			} else if el.FaultExpr != "" {
 				faults = append(faults, el.FaultExpr)
 			}
-			comp.emitThreadFaultCommit(faults)
+			comp.emitThreadFaultCommit(faults, "in_buf")
 		} else {
 			fnBody.WriteString("    if (gid >= 1u) return;\n")
 			var faults []string
 			if err := comp.writeToOutBufAndCollectFault("out_buf", "0", res, &faults); err != nil {
 				return nil, err
 			}
-			comp.emitThreadFaultCommit(faults)
+			comp.emitThreadFaultCommit(faults, "in_buf")
 		}
 		for _, line := range comp.constLines {
 			fnBody.WriteString(line + "\n")
