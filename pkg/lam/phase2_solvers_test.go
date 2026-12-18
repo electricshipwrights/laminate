@@ -1138,6 +1138,18 @@ kernel def pcgRepeatFault[N](rhs: Buf[F64, N], div: F64): (F64, Buf[F64, N]) = {
   )
   (prior, sol)
 }
+
+// Third-review Finding 3: relRes aliases a state host slot (err).
+// Iter 0: (0, 10) -> ((1, 0), relRes=10 > 1.0) -> must continue!
+// Iter 1: (1,  0) -> ((2, 0), relRes=0  <= 1.0) -> must stop with x == 2.0!
+// If relRes were read after overwriting state with xNext, it would wrongly stop at x == 1.0.
+kernel def resAliasesState(initErr: F64): F64 = {
+  val eq = Solver.converge((0.0, initErr), 1.0, 5) { st =>
+    val (x, err) = st
+    ((x + 1.0, 0.0), err)
+  }
+  eq._1
+}
 `
 	layPath := writeScalaPackageFiles(t, tmpDir, "reg_test", "", laySrc)
 	c, err := ast.LoadCorpusFile(layPath)
@@ -1313,6 +1325,28 @@ kernel def pcgRepeatFault[N](rhs: Buf[F64, N], div: F64): (F64, Buf[F64, N]) = {
 		}
 	}
 
+	// Verify Third-review Finding 3: relRes aliasing state slot `err` stops at x == 2.0 (not 1.0) across all backends:
+	{
+		raPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "resAliasesState"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(resAliasesState): %v", err)
+		}
+		raIns := []Value{Float64Val(10.0)}
+		raVM, err := EvalLayKernel(raPlan, raIns)
+		if err != nil {
+			t.Fatalf("VM resAliasesState: %v", err)
+		}
+		if raVM.AsF64() != 2.0 {
+			t.Fatalf("VM resAliasesState = %v, want 2.0 (relRes read after state overwrite!)", raVM.AsF64())
+		}
+		for _, tgt := range targets {
+			res, err := EvalCompiledLayBatch(raPlan, [][]Value{raIns}, tgt)
+			if err != nil || res[0].Err != nil || res[0].Val.AsF64() != 2.0 {
+				t.Fatalf("target %v resAliasesState: err=%v itemErr=%v val=%v, want 2.0", tgt, err, res[0].Err, res[0].Val)
+			}
+		}
+	}
+
 	// Verify Re-review Finding 4: pre-existing FaultDivZero + re-raised FaultDivZero inside operator stops cleanly without FAULT_NOCONVERGE:
 	{
 		rfPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "pcgRepeatFault"))
@@ -1402,6 +1436,8 @@ struct RegMain {
         let a2 = try LaminateBuf2D<Double>(rows: 2, cols: 2, elements: [4.0, 1.0, 1.0, 3.0])
         let luArm = try k.ifSolverBranch(useLu: true, a: a2, b: [1.0, 2.0])
         precondition(abs(luArm[0] - (1.0 / 11.0)) < 1e-12 && abs(luArm[1] - (7.0 / 11.0)) < 1e-12)
+        let ra = try k.resAliasesState(initErr: 10.0)
+        precondition(ra == 2.0)
         do {
             _ = try k.pcgRepeatFault(rhs: [1.0, 2.0, 3.0], div: 0.0)
             exit(3)

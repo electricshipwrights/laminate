@@ -4054,6 +4054,10 @@ func (l *layLowerer) lowerLayKrylov(recv LayVal, args []LayVal, e ast.Expr, isBi
 	if err != nil || DefaultConcreteShape(maxH.HostShape).Kind != KindInt {
 		return LayVal{}, fmt.Errorf("%s%s: maxIters must be I32, got %s", formatLayExprPos(e), opName, args[2].TypeString())
 	}
+	maxC, err := l.coerceHostToConcrete(maxH, ScalarShape(KindInt))
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: maxIters must be I32: %w", formatLayExprPos(e), opName, err)
+	}
 	opQ := args[3]
 	preQ := args[4]
 	if opQ.Kind != LayValQuot || len(opQ.BlockPars) != 1 {
@@ -4124,7 +4128,7 @@ func (l *layLowerer) lowerLayKrylov(recv LayVal, args []LayVal, e ast.Expr, isBi
 		KrylovRhsBufID:        rhsPhys,
 		KrylovX0BufID:         x0Phys,
 		KrylovTolHostVar:      tolC.HostVar,
-		KrylovMaxItersHostVar: maxH.HostVar,
+		KrylovMaxItersHostVar: maxC.HostVar,
 		KrylovElemShape:       elemSh,
 		KrylovDim:             nDim,
 		KrylovOpInBufID:       opInID,
@@ -4164,6 +4168,10 @@ func (l *layLowerer) lowerLayConverge(recv LayVal, args []LayVal, e ast.Expr) (L
 	maxH, err := l.packHostVal(args[1])
 	if err != nil || DefaultConcreteShape(maxH.HostShape).Kind != KindInt {
 		return LayVal{}, fmt.Errorf("%s%s: maxIters must be I32, got %s", formatLayExprPos(e), opName, args[1].TypeString())
+	}
+	maxC, err := l.coerceHostToConcrete(maxH, ScalarShape(KindInt))
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: maxIters must be I32: %w", formatLayExprPos(e), opName, err)
 	}
 	stepQ := args[2]
 	if stepQ.Kind != LayValQuot || len(stepQ.BlockPars) != 1 {
@@ -4406,7 +4414,7 @@ func (l *layLowerer) lowerLayConverge(recv LayVal, args []LayVal, e ast.Expr) (L
 	l.stmts = append(l.stmts, LayStmt{
 		Kind:                LayStmtConverge,
 		ConvTolHostVar:      tolC.HostVar,
-		ConvMaxItersHostVar: maxH.HostVar,
+		ConvMaxItersHostVar: maxC.HostVar,
 		ConvResHostVar:      resC.HostVar,
 		ConvStepStmts:       stepStmts,
 		ConvSlots:           slots,

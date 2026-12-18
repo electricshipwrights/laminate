@@ -2021,40 +2021,42 @@ func compileScalaStagePlanAD(
 				}
 			case LayStmtLuSolve:
 				addTapeHostOrBuf(st.OutBufID, true)
-				luID := st.OutBufID + "__lu"
-				pivID := st.OutBufID + "__piv"
-				svLU := ssaName(luID)
-				if usedSSA[svLU] && !seenTapeSSA[svLU] {
-					seenTapeSSA[svLU] = true
-					f64Ty := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "f64"}
-					aMeta := plan.Bufs[st.LuMatBufID]
-					nSpec := parseDimStringToSpec(st.LuDim.Display())
-					tapeItems = append(tapeItems, scalaTapeItem{
-						ssaVar: svLU,
-						typeExpr: ast.TypeExpr{
-							Kind:     ast.TypeArray,
-							Elem:     &f64Ty,
-							Dim:      parseDimStringToSpec(aMeta.Dim.Display()),
-							IsLayBuf: true,
-							IsBuf2D:  true,
-							RowsDim:  nSpec,
-							ColsDim:  nSpec,
-						},
-					})
-				}
-				svPiv := ssaName(pivID)
-				if usedSSA[svPiv] && !seenTapeSSA[svPiv] {
-					seenTapeSSA[svPiv] = true
-					i32Ty := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "i32"}
-					tapeItems = append(tapeItems, scalaTapeItem{
-						ssaVar: svPiv,
-						typeExpr: ast.TypeExpr{
-							Kind:     ast.TypeArray,
-							Elem:     &i32Ty,
-							Dim:      parseDimStringToSpec(st.LuDim.Display()),
-							IsLayBuf: true,
-						},
-					})
+				aMeta := plan.Bufs[st.LuMatBufID]
+				if st.LuDim.HostVar == "" && aMeta.Dim.HostVar == "" {
+					luID := st.OutBufID + "__lu"
+					pivID := st.OutBufID + "__piv"
+					svLU := ssaName(luID)
+					if usedSSA[svLU] && !seenTapeSSA[svLU] {
+						seenTapeSSA[svLU] = true
+						f64Ty := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "f64"}
+						nSpec := parseDimStringToSpec(st.LuDim.Display())
+						tapeItems = append(tapeItems, scalaTapeItem{
+							ssaVar: svLU,
+							typeExpr: ast.TypeExpr{
+								Kind:     ast.TypeArray,
+								Elem:     &f64Ty,
+								Dim:      parseDimStringToSpec(aMeta.Dim.Display()),
+								IsLayBuf: true,
+								IsBuf2D:  true,
+								RowsDim:  nSpec,
+								ColsDim:  nSpec,
+							},
+						})
+					}
+					svPiv := ssaName(pivID)
+					if usedSSA[svPiv] && !seenTapeSSA[svPiv] {
+						seenTapeSSA[svPiv] = true
+						i32Ty := ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "i32"}
+						tapeItems = append(tapeItems, scalaTapeItem{
+							ssaVar: svPiv,
+							typeExpr: ast.TypeExpr{
+								Kind:     ast.TypeArray,
+								Elem:     &i32Ty,
+								Dim:      parseDimStringToSpec(st.LuDim.Display()),
+								IsLayBuf: true,
+							},
+						})
+					}
 				}
 			case LayStmtLuFactor:
 				addTapeHostOrBuf(st.OutBufID, true)

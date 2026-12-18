@@ -2323,6 +2323,8 @@ func emitLayConvergeLoop(
 	flushGPU(in3)
 	emit(in3, "uint32_t %sstepFlt = *(%s); *(%s) |= %ssavedFlt;", p, faultPtr, faultPtr, p)
 	emit(in3, "if (%sstepFlt != 0u) { %sflt |= %sstepFlt; break; }", p, p, p)
+	emit(in3, "double %sres = %s;", p, readF64(st.ConvResHostVar))
+	emit(in3, "uint32_t %sresFlt = %s_flt;", p, st.ConvResHostVar)
 	// Stage any slot InID that is read as a later slot's NextID (e.g. (x, xPrev) => (g(x), x))
 	// so parallel state updates never clobber aliased slots.
 	stagedBuf := map[string]string{}
@@ -2394,10 +2396,9 @@ func emitLayConvergeLoop(
 	for _, stg := range stagedBufFree {
 		emit(in3, "free(%s);", stg)
 	}
-	emit(in3, "double %sres = %s;", p, readF64(st.ConvResHostVar))
-	emit(in3, "%sflt |= %s_flt;", p, st.ConvResHostVar)
+	emit(in3, "%sflt |= %sresFlt;", p, p)
 	emit(in3, "if (!isfinite(%sres)) { %sflt |= (LAM_FAULT_NONFINITE | LAM_FAULT_NOCONVERGE); break; }", p, p)
-	emit(in3, "if (%s_flt == 0u && %sres <= %stol) { %sconv = 1; break; }", st.ConvResHostVar, p, p, p)
+	emit(in3, "if (%sresFlt == 0u && %sres <= %stol) { %sconv = 1; break; }", p, p, p, p)
 	emit(in2, "}")
 	emit(in2, "if (!%sconv) { %sflt |= LAM_FAULT_NOCONVERGE; }", p, p)
 	emit(in1, "}")

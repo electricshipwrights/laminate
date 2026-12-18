@@ -1476,18 +1476,14 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				inFlt := aFlt | bFlt
 				var xVals []float64
 				var solveFlt FaultMask
-				if inFlt&(FaultNonFinite|FaultNoConverge) != 0 {
-					xVals = make([]float64, n)
+				lu, perm, fFlt := luFactorDouble(aVals, n)
+				solveFlt |= fFlt
+				if fFlt == FaultNone {
+					var sFlt FaultMask
+					xVals, sFlt = luSolveFactoredDouble(lu, perm, bVals, n, false)
+					solveFlt |= sFlt
 				} else {
-					lu, perm, fFlt := luFactorDouble(aVals, n)
-					solveFlt |= fFlt
-					if fFlt == FaultNone {
-						var sFlt FaultMask
-						xVals, sFlt = luSolveFactoredDouble(lu, perm, bVals, n, false)
-						solveFlt |= sFlt
-					} else {
-						xVals = make([]float64, n)
-					}
+					xVals = make([]float64, n)
 				}
 				outFlt := inFlt | solveFlt
 				committedStageFault |= outFlt
@@ -1508,18 +1504,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				stats.DRAMBytesRead += int64(n*n) * 8
 				stats.DRAMBytesWritten += int64(n*n)*8 + int64(n)*4
 				aVals, aFlt := extractF64Slice(aRB)
-				var luVals []float64
-				var permVals []int32
-				var fFlt FaultMask
-				if aFlt&(FaultNonFinite|FaultNoConverge) != 0 {
-					luVals = make([]float64, n*n)
-					permVals = make([]int32, n)
-					for i := 0; i < n; i++ {
-						permVals[i] = int32(i)
-					}
-				} else {
-					luVals, permVals, fFlt = luFactorDouble(aVals, n)
-				}
+				luVals, permVals, fFlt := luFactorDouble(aVals, n)
 				outFlt := aFlt | fFlt
 				committedStageFault |= outFlt
 				allocRuntimeBuf(st.OutBufID, makeF64RuntimeBuf(luVals, outFlt))
@@ -1541,13 +1526,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				pivVals, pivFlt := extractI32Slice(pivRB)
 				bVals, bFlt := extractF64Slice(bRB)
 				inFlt := luFlt | pivFlt | bFlt
-				var xVals []float64
-				var sFlt FaultMask
-				if inFlt&(FaultNonFinite|FaultNoConverge) != 0 {
-					xVals = make([]float64, n)
-				} else {
-					xVals, sFlt = luSolveFactoredDouble(luVals, pivVals, bVals, n, st.LuTranspose)
-				}
+				xVals, sFlt := luSolveFactoredDouble(luVals, pivVals, bVals, n, st.LuTranspose)
 				outFlt := inFlt | sFlt
 				committedStageFault |= outFlt
 				allocRuntimeBuf(st.OutBufID, makeF64RuntimeBuf(xVals, outFlt))
@@ -1639,7 +1618,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 
 				var xOut []float64
 				var kFlt FaultMask
-				skipSolve := (tolFlt|maxFlt) != FaultNone || ((bFlt|x0Flt)&FaultNonFinite) != 0
+				skipSolve := (tolFlt|maxFlt) != FaultNone || sliceHasNonFinite(bVals) || sliceHasNonFinite(x0Vals)
 				if skipSolve {
 					xOut = make([]float64, n)
 				} else if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
@@ -1668,28 +1647,30 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				maxV := hostEnv[st.ConvMaxItersHostVar]
 				tol := tolV.AsF64()
 				maxIters := int(maxV.I32)
-				convFlt := collectValueFaultBits(tolV) | collectValueFaultBits(maxV)
+				hostInitFlt := collectValueFaultBits(tolV) | collectValueFaultBits(maxV)
+				var bufInitFlt FaultMask
 				convInIDs := map[string]bool{}
 				for _, sl := range st.ConvSlots {
 					if sl.IsBuf {
 						convInIDs[sl.InID] = true
 						src := bufEnv[sl.InitID]
-						convFlt |= src.fault
+						bufInitFlt |= src.fault
 						cpElems := append([]Value(nil), src.elems...)
 						bufEnv[sl.InID] = &layRuntimeBuf{elems: cpElems, elemShape: sl.ElemShape, fault: src.fault}
 					} else {
 						hv := hostEnv[sl.InitID]
-						convFlt |= collectValueFaultBits(hv)
+						hostInitFlt |= collectValueFaultBits(hv)
 						hostEnv[sl.InID] = hv
 					}
 				}
+				convFlt := hostInitFlt | bufInitFlt
 				stepDefs := collectLayBufDefs(st.ConvStepStmts)
 				stepOuter := collectLayOuterBufReads(st.ConvStepStmts, stepDefs, convInIDs)
 				stepInnerUses := countLayBufferReads(st.ConvStepStmts)
 				converged := false
 				if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
 					convFlt |= FaultNoConverge
-				} else if convFlt&(FaultNonFinite|FaultNoConverge) == 0 {
+				} else if hostInitFlt&(FaultNonFinite|FaultNoConverge) == 0 {
 					for iter := 0; iter < maxIters; iter++ {
 						savedUses := bufRemainingUses
 						iterUses := make(map[string]int, len(stepDefs))
@@ -1716,6 +1697,9 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 							}
 							break
 						}
+						resV := hostEnv[st.ConvResHostVar]
+						resFlt := collectValueFaultBits(resV)
+						relRes := resV.AsF64()
 						nextBufs := make([]*layRuntimeBuf, len(st.ConvSlots))
 						nextHosts := make([]Value, len(st.ConvSlots))
 						for i, sl := range st.ConvSlots {
@@ -1739,10 +1723,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 								hostEnv[sl.InID] = nextHosts[i]
 							}
 						}
-						resV := hostEnv[st.ConvResHostVar]
-						resFlt := collectValueFaultBits(resV)
 						convFlt |= resFlt
-						relRes := resV.AsF64()
 						if math.IsNaN(relRes) || math.IsInf(relRes, 0) {
 							convFlt |= FaultNonFinite | FaultNoConverge
 							break
@@ -2865,6 +2846,15 @@ func collectLayOuterBufReads(stmts []LayStmt, innerDefs map[string]bool, localIn
 		}
 	}
 	return out
+}
+
+func sliceHasNonFinite(xs []float64) bool {
+	for _, v := range xs {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractF64Slice(rb *layRuntimeBuf) ([]float64, FaultMask) {
