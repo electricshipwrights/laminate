@@ -2109,7 +2109,7 @@ func emitLayKrylovStateMachine(
 		emit(in3, "double %srho = 1.0, %srhoNew = 1.0, %salpha = 1.0, %somega = 1.0;", p, p, p, p)
 	}
 	emit(in3, "for (int32_t _i = 0; _i < %sn; _i++) { %s }", p, writeElem(st.KrylovOpInBufID, "_i", p+"x[_i]"))
-	emit(in3, "uint32_t %sprevFlt = *(%s);", p, faultPtr)
+	emit(in3, "uint32_t %ssavedFlt = *(%s); *(%s) = 0u;", p, faultPtr, faultPtr)
 	emit(in3, "while (1) {")
 	in4 := indent + 4
 	emit(in4, "if (%sneedPre) {", p)
@@ -2126,7 +2126,7 @@ func emitLayKrylovStateMachine(
 	flushGPU(in4 + 1)
 	emit(in4+1, "%sneedOp = 0;", p)
 	emit(in4, "}")
-	emit(in4, "if (*(%s) != %sprevFlt) { for (int32_t _i = 0; _i < %sn; _i++) %sx[_i] = 0.0; %sconv = 1; break; }", faultPtr, p, p, p, p)
+	emit(in4, "if (*(%s) != 0u) { %sbadIn = 1; %sconv = 1; break; }", faultPtr, p, p)
 
 	if !st.KrylovIsBiCGSTAB {
 		// PCG state machine:
@@ -2214,6 +2214,7 @@ func emitLayKrylovStateMachine(
 	}
 
 	emit(in3, "}")
+	emit(in3, "*(%s) |= %ssavedFlt;", faultPtr, p)
 	emit(in3, "if (!%sconv) { *(%s) |= LAM_FAULT_NOCONVERGE; }", p, faultPtr)
 	emit(in2, "}")
 	emit(in2, "for (int32_t _i = 0; _i < %sn; _i++) {", p)
@@ -2315,12 +2316,13 @@ func emitLayConvergeLoop(
 	in2 := indent + 2
 	emit(in2, "for (int32_t %sit = 0; %sit < %smaxIt; %sit++) {", p, p, p, p)
 	in3 := indent + 3
-	emit(in3, "uint32_t %sprevFlt = *(%s);", p, faultPtr)
+	emit(in3, "uint32_t %ssavedFlt = *(%s); *(%s) = 0u;", p, faultPtr, faultPtr)
 	if err := emitStep(in3); err != nil {
 		return err
 	}
 	flushGPU(in3)
-	emit(in3, "if (*(%s) != %sprevFlt) { %sflt |= *(%s); break; }", faultPtr, p, p, faultPtr)
+	emit(in3, "uint32_t %sstepFlt = *(%s); *(%s) |= %ssavedFlt;", p, faultPtr, faultPtr, p)
+	emit(in3, "if (%sstepFlt != 0u) { %sflt |= %sstepFlt; break; }", p, p, p)
 	// Stage any slot InID that is read as a later slot's NextID (e.g. (x, xPrev) => (g(x), x))
 	// so parallel state updates never clobber aliased slots.
 	stagedBuf := map[string]string{}

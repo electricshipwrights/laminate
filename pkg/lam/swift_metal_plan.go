@@ -62,6 +62,12 @@ type swiftConvSlot struct {
 	OutEfltOff   int
 }
 
+type swiftHostPred struct {
+	CondOff   int
+	CondBytes int
+	Negate    bool
+}
+
 type swiftStageDispatch struct {
 	Kind       swiftStageKind
 	PSOName    string
@@ -75,6 +81,7 @@ type swiftStageDispatch struct {
 	StateBytes int      // partial accumulator element byte stride for `inject2` / `reduce2d`
 
 	// Phase 2 solver fields:
+	HostPreds        []swiftHostPred
 	LuTranspose      bool
 	KrylovIsBiCGSTAB bool
 	KrylovIsF32      bool
@@ -467,8 +474,8 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 		})
 	}
 
-	var emitStmts func(stmts []LayStmt, pred string) error
-	emitStmts = func(stmts []LayStmt, pred string) error {
+	var emitStmts func(stmts []LayStmt, pred string, hostPreds []swiftHostPred) error
+	emitStmts = func(stmts []LayStmt, pred string, hostPreds []swiftHostPred) error {
 		for idx := 0; idx < len(stmts); idx++ {
 			st := stmts[idx]
 			switch st.Kind {
@@ -1371,10 +1378,20 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 
 				thenPred := andMetalPred(pred, fmt.Sprintf("(_args.%s != 0u)", st.CondHostVar))
 				elsePred := andMetalPred(pred, fmt.Sprintf("(_args.%s == 0u)", st.CondHostVar))
-				if err := emitStmts(st.ThenStmts, thenPred); err != nil {
+				thenHostPreds := append(append([]swiftHostPred(nil), hostPreds...), swiftHostPred{
+					CondOff:   valOffsets[st.CondHostVar],
+					CondBytes: valBytes[st.CondHostVar],
+					Negate:    false,
+				})
+				elseHostPreds := append(append([]swiftHostPred(nil), hostPreds...), swiftHostPred{
+					CondOff:   valOffsets[st.CondHostVar],
+					CondBytes: valBytes[st.CondHostVar],
+					Negate:    true,
+				})
+				if err := emitStmts(st.ThenStmts, thenPred, thenHostPreds); err != nil {
 					return err
 				}
-				if err := emitStmts(st.ElseStmts, elsePred); err != nil {
+				if err := emitStmts(st.ElseStmts, elsePred, elseHostPreds); err != nil {
 					return err
 				}
 
@@ -1445,6 +1462,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)
 				dispatches = append(dispatches, swiftStageDispatch{
 					Kind:      swiftStageLuSolve,
+					HostPreds: append([]swiftHostPred(nil), hostPreds...),
 					BufIDs:    []string{st.LuMatBufID, st.LuRhsBufID},
 					OutBufIDs: []string{st.OutBufID},
 					Dim:       st.LuDim,
@@ -1456,6 +1474,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				ensureScratch(st.LuOutPivBufID, ScalarShape(KindInt), st.LuDim)
 				dispatches = append(dispatches, swiftStageDispatch{
 					Kind:      swiftStageLuFactor,
+					HostPreds: append([]swiftHostPred(nil), hostPreds...),
 					BufIDs:    []string{st.LuMatBufID},
 					OutBufIDs: []string{st.OutBufID, st.LuOutPivBufID},
 					Dim:       st.LuDim,
@@ -1466,6 +1485,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)
 				dispatches = append(dispatches, swiftStageDispatch{
 					Kind:        swiftStageLuSolveFactored,
+					HostPreds:   append([]swiftHostPred(nil), hostPreds...),
 					BufIDs:      []string{st.LuMatBufID, st.LuPivBufID, st.LuRhsBufID},
 					OutBufIDs:   []string{st.OutBufID},
 					Dim:         st.LuDim,
@@ -1479,18 +1499,19 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)
 				saved := dispatches
 				dispatches = nil
-				if err := emitStmts(st.KrylovOpStmts, pred); err != nil {
+				if err := emitStmts(st.KrylovOpStmts, pred, hostPreds); err != nil {
 					return err
 				}
 				opDisps := dispatches
 				dispatches = nil
-				if err := emitStmts(st.KrylovPreStmts, pred); err != nil {
+				if err := emitStmts(st.KrylovPreStmts, pred, hostPreds); err != nil {
 					return err
 				}
 				preDisps := dispatches
 				dispatches = saved
 				dispatches = append(dispatches, swiftStageDispatch{
 					Kind:             swiftStageKrylov,
+					HostPreds:        append([]swiftHostPred(nil), hostPreds...),
 					KrylovIsBiCGSTAB: st.KrylovIsBiCGSTAB,
 					KrylovIsF32:      DefaultConcreteShape(st.KrylovElemShape).Kind == KindFloat,
 					BufIDs:           []string{st.KrylovRhsBufID, st.KrylovX0BufID, st.KrylovOpInBufID, st.KrylovOpOutBufID, st.KrylovPreInBufID, st.KrylovPreOutBufID},
@@ -1543,13 +1564,14 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				}
 				saved := dispatches
 				dispatches = nil
-				if err := emitStmts(st.ConvStepStmts, pred); err != nil {
+				if err := emitStmts(st.ConvStepStmts, pred, hostPreds); err != nil {
 					return err
 				}
 				stepDisps := dispatches
 				dispatches = saved
 				dispatches = append(dispatches, swiftStageDispatch{
 					Kind:           swiftStageConverge,
+					HostPreds:      append([]swiftHostPred(nil), hostPreds...),
 					TolOff:         valOffsets[st.ConvTolHostVar],
 					TolFltOff:      fltOffsets[st.ConvTolHostVar],
 					MaxItOff:       valOffsets[st.ConvMaxItersHostVar],
@@ -1564,7 +1586,7 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 		return nil
 	}
 
-	if err := emitStmts(plan.Stmts, ""); err != nil {
+	if err := emitStmts(plan.Stmts, "", nil); err != nil {
 		return nil, err
 	}
 

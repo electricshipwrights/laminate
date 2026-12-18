@@ -924,12 +924,25 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 	// Count static uses of non-input, non-output physical buffers so we release intermediate buffers after their final read
 	// for realistic buffer-pool peak RAM accounting!
 	bufRemainingUses := countLayBufferReads(plan.Stmts)
+	liveBufBytes := map[string]int64{}
+	releaseIntermediateBuf := func(bid string) {
+		if sz, ok := liveBufBytes[bid]; ok {
+			liveIntermediateBytes -= sz
+			if liveIntermediateBytes < 0 {
+				liveIntermediateBytes = 0
+			}
+			delete(liveBufBytes, bid)
+		}
+	}
 	allocRuntimeBuf := func(id string, rb *layRuntimeBuf) {
+		releaseIntermediateBuf(id)
 		bufEnv[id] = rb
 		meta := plan.Bufs[id]
 		if !meta.IsInput {
 			eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
-			liveIntermediateBytes += int64(len(rb.elems)) * int64(eSz)
+			sz := int64(len(rb.elems)) * int64(eSz)
+			liveBufBytes[id] = sz
+			liveIntermediateBytes += sz
 			updatePeak(0)
 		}
 	}
@@ -939,13 +952,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 			bufRemainingUses[bid] = rem
 			meta := plan.Bufs[bid]
 			if rem == 0 && !meta.IsInput && !meta.IsOutput {
-				if rb, okB := bufEnv[bid]; okB {
-					eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
-					liveIntermediateBytes -= int64(len(rb.elems)) * int64(eSz)
-					if liveIntermediateBytes < 0 {
-						liveIntermediateBytes = 0
-					}
-				}
+				releaseIntermediateBuf(bid)
 			}
 		}
 	}
@@ -965,20 +972,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 						stats.DRAMBytesRead += int64(len(rb.elems)) * int64(eSz)
 					}
 				}
-				if rem, ok := bufRemainingUses[v.BufID]; ok {
-					rem--
-					bufRemainingUses[v.BufID] = rem
-					meta := plan.Bufs[v.BufID]
-					if rem == 0 && !meta.IsInput && !meta.IsOutput {
-						if rb, okB := bufEnv[v.BufID]; okB {
-							eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
-							liveIntermediateBytes -= int64(len(rb.elems)) * int64(eSz)
-							if liveIntermediateBytes < 0 {
-								liveIntermediateBytes = 0
-							}
-						}
-					}
-				}
+				consumePhysBufUse(v.BufID)
 			case LayViewShift3D, LayViewGrid2DRow, LayViewGrid2DCol:
 				walk(v.Base)
 			case LayViewMap:
@@ -1572,16 +1566,32 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				maxV := hostEnv[st.KrylovMaxItersHostVar]
 				tol := tolV.AsF64()
 				maxIters := int(maxV.I32)
-				inFlt := bRB.fault | x0RB.fault | collectValueFaultBits(tolV) | collectValueFaultBits(maxV)
+				tolFlt := collectValueFaultBits(tolV)
+				maxFlt := collectValueFaultBits(maxV)
 				bVals, bFlt := extractF64Slice(bRB)
 				x0Vals, x0Flt := extractF64Slice(x0RB)
-				inFlt |= bFlt | x0Flt
+				inFlt := bRB.fault | x0RB.fault | tolFlt | maxFlt | bFlt | x0Flt
+				opDefs := collectLayBufDefs(st.KrylovOpStmts)
+				preDefs := collectLayBufDefs(st.KrylovPreStmts)
+				opOuter := collectLayOuterBufReads(st.KrylovOpStmts, opDefs, map[string]bool{st.KrylovOpInBufID: true})
+				preOuter := collectLayOuterBufReads(st.KrylovPreStmts, preDefs, map[string]bool{st.KrylovPreInBufID: true})
+				opInnerUses := countLayBufferReads(st.KrylovOpStmts)
+				preInnerUses := countLayBufferReads(st.KrylovPreStmts)
+				releaseKrylovOuter := func() {
+					consumePhysBufUse(st.KrylovRhsBufID)
+					consumePhysBufUse(st.KrylovX0BufID)
+					for _, bid := range opOuter {
+						consumePhysBufUse(bid)
+					}
+					for _, bid := range preOuter {
+						consumePhysBufUse(bid)
+					}
+				}
 
 				if n == 0 {
 					committedStageFault |= inFlt
 					allocRuntimeBuf(st.OutBufID, makeTypedFloatRuntimeBuf(nil, st.KrylovElemShape, inFlt))
-					consumePhysBufUse(st.KrylovRhsBufID)
-					consumePhysBufUse(st.KrylovX0BufID)
+					releaseKrylovOuter()
 					break
 				}
 				eSz, _ := LayElemLayout(st.KrylovElemShape, TargetMetal)
@@ -1591,25 +1601,46 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				}
 				updatePeak(scratchVecs * int64(n) * int64(eSz))
 
-				applySub := func(inBufID string, subStmts []LayStmt, outBufID string, vec []float64) ([]float64, FaultMask, error) {
+				applySub := func(inBufID string, subStmts []LayStmt, outBufID string, innerDefs map[string]bool, innerUses map[string]int, vec []float64) ([]float64, FaultMask, error) {
 					bufEnv[inBufID] = makeTypedFloatRuntimeBuf(vec, st.KrylovElemShape, FaultNone)
-					if err := execStmts(subStmts); err != nil {
-						return nil, FaultNone, err
+					savedUses := bufRemainingUses
+					iterUses := make(map[string]int, len(innerDefs))
+					for id := range innerDefs {
+						iterUses[id] = innerUses[id]
+					}
+					bufRemainingUses = iterUses
+					prevCommitted := committedStageFault
+					committedStageFault = FaultNone
+					execErr := execStmts(subStmts)
+					stepStageFlt := committedStageFault
+					committedStageFault = prevCommitted | stepStageFlt
+					bufRemainingUses = savedUses
+					if execErr != nil {
+						for id := range innerDefs {
+							releaseIntermediateBuf(id)
+						}
+						return nil, FaultNone, execErr
 					}
 					outRB := bufEnv[outBufID]
 					vals, flt := extractF64Slice(outRB)
-					return vals, flt, nil
+					for id := range innerDefs {
+						releaseIntermediateBuf(id)
+					}
+					stepFlt := stepStageFlt | flt
+					committedStageFault |= stepFlt
+					return vals, stepFlt, nil
 				}
 				applyOp := func(vec []float64) ([]float64, FaultMask, error) {
-					return applySub(st.KrylovOpInBufID, st.KrylovOpStmts, st.KrylovOpOutBufID, vec)
+					return applySub(st.KrylovOpInBufID, st.KrylovOpStmts, st.KrylovOpOutBufID, opDefs, opInnerUses, vec)
 				}
 				applyPre := func(vec []float64) ([]float64, FaultMask, error) {
-					return applySub(st.KrylovPreInBufID, st.KrylovPreStmts, st.KrylovPreOutBufID, vec)
+					return applySub(st.KrylovPreInBufID, st.KrylovPreStmts, st.KrylovPreOutBufID, preDefs, preInnerUses, vec)
 				}
 
 				var xOut []float64
 				var kFlt FaultMask
-				if inFlt != FaultNone {
+				skipSolve := (tolFlt|maxFlt) != FaultNone || ((bFlt|x0Flt)&FaultNonFinite) != 0
+				if skipSolve {
 					xOut = make([]float64, n)
 				} else if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
 					xOut = make([]float64, n)
@@ -1630,8 +1661,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				outFlt := inFlt | kFlt
 				committedStageFault |= outFlt
 				allocRuntimeBuf(st.OutBufID, makeTypedFloatRuntimeBuf(xOut, st.KrylovElemShape, outFlt))
-				consumePhysBufUse(st.KrylovRhsBufID)
-				consumePhysBufUse(st.KrylovX0BufID)
+				releaseKrylovOuter()
 
 			case LayStmtConverge:
 				tolV := hostEnv[st.ConvTolHostVar]
@@ -1639,8 +1669,10 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				tol := tolV.AsF64()
 				maxIters := int(maxV.I32)
 				convFlt := collectValueFaultBits(tolV) | collectValueFaultBits(maxV)
+				convInIDs := map[string]bool{}
 				for _, sl := range st.ConvSlots {
 					if sl.IsBuf {
+						convInIDs[sl.InID] = true
 						src := bufEnv[sl.InitID]
 						convFlt |= src.fault
 						cpElems := append([]Value(nil), src.elems...)
@@ -1651,16 +1683,37 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 						hostEnv[sl.InID] = hv
 					}
 				}
+				stepDefs := collectLayBufDefs(st.ConvStepStmts)
+				stepOuter := collectLayOuterBufReads(st.ConvStepStmts, stepDefs, convInIDs)
+				stepInnerUses := countLayBufferReads(st.ConvStepStmts)
 				converged := false
 				if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
 					convFlt |= FaultNoConverge
 				} else if convFlt&(FaultNonFinite|FaultNoConverge) == 0 {
 					for iter := 0; iter < maxIters; iter++ {
-						prevStageFlt := committedStageFault
-						if err := execStmts(st.ConvStepStmts); err != nil {
-							return err
+						savedUses := bufRemainingUses
+						iterUses := make(map[string]int, len(stepDefs))
+						for id := range stepDefs {
+							iterUses[id] = stepInnerUses[id]
 						}
-						if committedStageFault != prevStageFlt {
+						bufRemainingUses = iterUses
+						prevCommitted := committedStageFault
+						committedStageFault = FaultNone
+						execErr := execStmts(st.ConvStepStmts)
+						stepFlt := committedStageFault
+						committedStageFault = prevCommitted | stepFlt
+						bufRemainingUses = savedUses
+						if execErr != nil {
+							for id := range stepDefs {
+								releaseIntermediateBuf(id)
+							}
+							return execErr
+						}
+						if stepFlt != FaultNone {
+							convFlt |= stepFlt
+							for id := range stepDefs {
+								releaseIntermediateBuf(id)
+							}
 							break
 						}
 						nextBufs := make([]*layRuntimeBuf, len(st.ConvSlots))
@@ -1675,6 +1728,9 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 								convFlt |= collectValueFaultBits(nv)
 								nextHosts[i] = nv
 							}
+						}
+						for id := range stepDefs {
+							releaseIntermediateBuf(id)
 						}
 						for i, sl := range st.ConvSlots {
 							if sl.IsBuf {
@@ -1713,6 +1769,9 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 					} else {
 						hostEnv[sl.OutID] = attachFaultToValue(hostEnv[sl.InID], convFlt)
 					}
+				}
+				for _, bid := range stepOuter {
+					consumePhysBufUse(bid)
 				}
 			}
 		}
@@ -2727,20 +2786,85 @@ func countLayBufferReads(stmts []LayStmt) map[string]int {
 			case LayStmtKrylov:
 				uses[st.KrylovRhsBufID]++
 				uses[st.KrylovX0BufID]++
-				walkStmts(st.KrylovOpStmts)
-				walkStmts(st.KrylovPreStmts)
+				opDefs := collectLayBufDefs(st.KrylovOpStmts)
+				for _, bid := range collectLayOuterBufReads(st.KrylovOpStmts, opDefs, map[string]bool{st.KrylovOpInBufID: true}) {
+					uses[bid]++
+				}
+				preDefs := collectLayBufDefs(st.KrylovPreStmts)
+				for _, bid := range collectLayOuterBufReads(st.KrylovPreStmts, preDefs, map[string]bool{st.KrylovPreInBufID: true}) {
+					uses[bid]++
+				}
 			case LayStmtConverge:
+				convIn := map[string]bool{}
 				for _, sl := range st.ConvSlots {
 					if sl.IsBuf {
 						uses[sl.InitID]++
+						convIn[sl.InID] = true
 					}
 				}
-				walkStmts(st.ConvStepStmts)
+				stepDefs := collectLayBufDefs(st.ConvStepStmts)
+				for _, bid := range collectLayOuterBufReads(st.ConvStepStmts, stepDefs, convIn) {
+					uses[bid]++
+				}
 			}
 		}
 	}
 	walkStmts(stmts)
 	return uses
+}
+
+func collectLayBufDefs(stmts []LayStmt) map[string]bool {
+	defs := map[string]bool{}
+	var walk func([]LayStmt)
+	walk = func(list []LayStmt) {
+		for _, st := range list {
+			if st.OutBufID != "" {
+				defs[st.OutBufID] = true
+			}
+			for _, id := range st.UnzipBufIDs {
+				if id != "" {
+					defs[id] = true
+				}
+			}
+			if st.LuOutPivBufID != "" {
+				defs[st.LuOutPivBufID] = true
+			}
+			if st.Kind == LayStmtIf {
+				walk(st.ThenStmts)
+				walk(st.ElseStmts)
+				for _, bs := range st.BranchSlots {
+					if bs.IsBuf && bs.OutID != "" {
+						defs[bs.OutID] = true
+					}
+				}
+			}
+			if st.Kind == LayStmtKrylov {
+				walk(st.KrylovOpStmts)
+				walk(st.KrylovPreStmts)
+			}
+			if st.Kind == LayStmtConverge {
+				walk(st.ConvStepStmts)
+				for _, sl := range st.ConvSlots {
+					if sl.IsBuf && sl.OutID != "" {
+						defs[sl.OutID] = true
+					}
+				}
+			}
+		}
+	}
+	walk(stmts)
+	return defs
+}
+
+func collectLayOuterBufReads(stmts []LayStmt, innerDefs map[string]bool, localInputs map[string]bool) []string {
+	reads := countLayBufferReads(stmts)
+	var out []string
+	for bid := range reads {
+		if !innerDefs[bid] && !localInputs[bid] {
+			out = append(out, bid)
+		}
+	}
+	return out
 }
 
 func extractF64Slice(rb *layRuntimeBuf) ([]float64, FaultMask) {

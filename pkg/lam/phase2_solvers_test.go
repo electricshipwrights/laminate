@@ -1098,6 +1098,46 @@ kernel def pcgIndef[N](rhs: Buf[F64, N], scale: F64, tolDiv: F64): Buf[F64, N] =
     precond = { r => r },
   )
 }
+
+// Re-review Finding 1: PCG with an inner temporary buffer materialized on every iteration (PeakBufferBytes must stay O(1)!):
+kernel def pcgTempPeak[N](rhs: Buf[F64, N], coup: F64, maxIt: I32): Buf[F64, N] = {
+  val x0 = rhs.map { _ => 0.0 }
+  val dims = (N, 1, 1)
+  Solver.pcg(rhs, x0, 1e-13, maxIt)(
+    operator = { v =>
+      val tmp = v.map { x => x * 2.5 }
+      val tL = tmp.shift3d(dims, (-1, 0, 0), Halo.Periodic)
+      val tR = tmp.shift3d(dims, (1, 0, 0), Halo.Periodic)
+      tmp.zip(tL.zip(tR)).map { (ti, lr) => ti - coup * (lr._1 + lr._2) }.toBuf
+    },
+    precond = { r => r.map { x => x / 2.5 } },
+  )
+}
+
+// Re-review Finding 2: solver inside an untaken if-arm must NOT execute or raise faults (including on Swift!):
+kernel def ifSolverBranch[N](useLu: Bool, a: Buf2D[F64, N, N], b: Buf[F64, N]): Buf[F64, N] = {
+  val x0 = b.map { _ => 0.0 }
+  if (useLu) {
+    Solver.luSolve(a, b)
+  } else {
+    Solver.pcg(b, x0, 1e-11, 20)(
+      operator = { v => v.map { x => -2.0 * x } },
+      precond = { r => r },
+    )
+  }
+}
+
+// Re-review Finding 4: pre-existing fault bit before PCG + same fault bit re-raised inside operator
+// must stop PCG cleanly with only that fault bit (NO spurious FAULT_NOCONVERGE) across all backends!
+kernel def pcgRepeatFault[N](rhs: Buf[F64, N], div: F64): (F64, Buf[F64, N]) = {
+  val prior = 1.0 / div
+  val x0 = rhs.map { _ => 0.0 }
+  val sol = Solver.pcg(rhs, x0, 1e-10, 20)(
+    operator = { v => v.map { x => x / div } },
+    precond = { r => r },
+  )
+  (prior, sol)
+}
 `
 	layPath := writeScalaPackageFiles(t, tmpDir, "reg_test", "", laySrc)
 	c, err := ast.LoadCorpusFile(layPath)
@@ -1226,6 +1266,72 @@ kernel def pcgIndef[N](rhs: Buf[F64, N], scale: F64, tolDiv: F64): Buf[F64, N] =
 		}
 	}
 
+	// Verify Re-review Finding 1: VM PeakBufferBytes stays O(1) across 4 vs 40 PCG iterations (does NOT grow with iter count!):
+	{
+		pkPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "pcgTempPeak"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(pcgTempPeak): %v", err)
+		}
+		rhs32 := make([]float64, 32)
+		for i := range rhs32 {
+			rhs32[i] = float64(i+1) * 0.1
+		}
+		_, stShort, _ := EvalLayKernelWithStats(pkPlan, []Value{makeF64Arr(rhs32), Float64Val(0.49), IntVal(2)})
+		_, stLong, err := EvalLayKernelWithStats(pkPlan, []Value{makeF64Arr(rhs32), Float64Val(0.49), IntVal(60)})
+		if err != nil {
+			t.Fatalf("VM pcgTempPeak(60): %v", err)
+		}
+		if stLong.PeakBufferBytes != stShort.PeakBufferBytes {
+			t.Fatalf("VM PeakBufferBytes grew with PCG iterations: 2 iters=%d bytes, 60 iters=%d bytes", stShort.PeakBufferBytes, stLong.PeakBufferBytes)
+		}
+		t.Logf("VM pcgTempPeak PeakBufferBytes constant at %d bytes across 2 and 60 iters", stLong.PeakBufferBytes)
+	}
+
+	// Verify Re-review Finding 2: untaken if-arm solver does NOT run or raise faults on VM, C99, c-emu, Metal:
+	{
+		ifPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "ifSolverBranch"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(ifSolverBranch): %v", err)
+		}
+		aVals := makeF64Arr([]float64{4.0, 1.0, 1.0, 3.0})
+		bVals := makeF64Arr([]float64{1.0, 2.0})
+		ifIns := []Value{BoolVal(true), aVals, bVals}
+		ifVM, err := EvalLayKernel(ifPlan, ifIns)
+		if err != nil {
+			t.Fatalf("VM ifSolverBranch(useLu=true): %v", err)
+		}
+		for _, tgt := range targets {
+			res, err := EvalCompiledLayBatch(ifPlan, [][]Value{ifIns}, tgt)
+			if err != nil || res[0].Err != nil {
+				t.Fatalf("target %v ifSolverBranch(useLu=true): err=%v itemErr=%v", tgt, err, res[0].Err)
+			}
+			for i := 0; i < 2; i++ {
+				if math.Abs(res[0].Val.Elems[i].AsF64()-ifVM.Elems[i].AsF64()) > 1e-12 {
+					t.Fatalf("target %v ifSolverBranch[%d] mismatch: got %v, want %v", tgt, i, res[0].Val.Elems[i].AsF64(), ifVM.Elems[i].AsF64())
+				}
+			}
+		}
+	}
+
+	// Verify Re-review Finding 4: pre-existing FaultDivZero + re-raised FaultDivZero inside operator stops cleanly without FAULT_NOCONVERGE:
+	{
+		rfPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "pcgRepeatFault"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(pcgRepeatFault): %v", err)
+		}
+		rfIns := []Value{makeF64Arr([]float64{1.0, 2.0, 3.0}), Float64Val(0.0)}
+		_, errVM := EvalLayKernel(rfPlan, rfIns)
+		if flt, ok := ExtractRuntimeFault(errVM); !ok || (flt&FaultDivZero) == 0 || (flt&FaultNoConverge) != 0 {
+			t.Fatalf("VM pcgRepeatFault: expected FaultDivZero without FaultNoConverge, got %v", errVM)
+		}
+		for _, tgt := range targets {
+			res, err := EvalCompiledLayBatch(rfPlan, [][]Value{rfIns}, tgt)
+			if flt, ok := ExtractRuntimeFault(res[0].Err); err != nil || !ok || (flt&FaultDivZero) == 0 || (flt&FaultNoConverge) != 0 {
+				t.Fatalf("target %v pcgRepeatFault: expected FaultDivZero without FaultNoConverge, got err=%v itemErr=%v", tgt, err, res[0].Err)
+			}
+		}
+	}
+
 	// Verify G4 central-FD gradients for Finding 2 (aliasHostConv, aliasBufConv) and Finding 5 (smallMaxItConv):
 	if HasCCompiler() {
 		probs := []LamProblem{
@@ -1293,6 +1399,15 @@ struct RegMain {
         precondition(abs(ab - %.17g) < 1e-9)
         let sw = try k.aliasSwapOneStep(cur0: [1.0, 2.0, 3.0], prev0: [10.0, 20.0, 30.0])
         precondition(sw == [1.0, 2.0, 3.0])
+        let a2 = try LaminateBuf2D<Double>(rows: 2, cols: 2, elements: [4.0, 1.0, 1.0, 3.0])
+        let luArm = try k.ifSolverBranch(useLu: true, a: a2, b: [1.0, 2.0])
+        precondition(abs(luArm[0] - (1.0 / 11.0)) < 1e-12 && abs(luArm[1] - (7.0 / 11.0)) < 1e-12)
+        do {
+            _ = try k.pcgRepeatFault(rhs: [1.0, 2.0, 3.0], div: 0.0)
+            exit(3)
+        } catch let f as LaminateFault {
+            precondition(f.contains(.divZero) && !f.contains(.noConverge))
+        }
         let sm = try k.smallMaxItConv.vjp(rhs: [0.3, -0.2, 0.4, 0.1, -0.3, 0.2, 0.5, -0.1], coup: 0.015, dOut: 1.0)
         precondition(sm.coup.isFinite)
         do {

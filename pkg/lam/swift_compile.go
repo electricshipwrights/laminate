@@ -1418,11 +1418,13 @@ internal func _lamKrylovRun(
     if !badIn {
         let normB = normB2.squareRoot()
         let tolAbs = tol * (normB > 0.0 ? normB : 1.0)
-        let prevFlt = _lamLoadHost(faultBuf, offset: 0, as: UInt32.self)
+        let savedFlt = _lamLoadHost(faultBuf, offset: 0, as: UInt32.self)
+        _lamStoreHost(faultBuf, offset: 0, value: UInt32(0))
+        defer { _lamOrFault(faultBuf, savedFlt) }
         var conv = false
         let ax0 = try applyOp(x)
-        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != prevFlt {
-            x = [Double](repeating: 0.0, count: n)
+        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 {
+            badIn = true
             conv = true
         } else {
             var r = [Double](repeating: 0.0, count: n)
@@ -1439,7 +1441,7 @@ internal func _lamKrylovRun(
                 var z = try applyPre(r)
                 var p = z
                 var rz = dot(r, z)
-                if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != prevFlt {
+                if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 {
                     badIn = true; conv = true
                 } else if !rz.isFinite {
                     _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
@@ -1447,7 +1449,7 @@ internal func _lamKrylovRun(
                 } else {
                     for iter in 0..<maxIt {
                         let ap = try applyOp(p)
-                        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != prevFlt { badIn = true; conv = true; break }
+                        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
                         let pAp = dot(p, ap)
                         if !pAp.isFinite || pAp <= 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
                         let alpha = rz / pAp
@@ -1457,7 +1459,7 @@ internal func _lamKrylovRun(
                         if nr2.squareRoot() <= tolAbs { conv = true; break }
                         if iter + 1 >= maxIt { break }
                         z = try applyPre(r)
-                        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != prevFlt { badIn = true; conv = true; break }
+                        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
                         let rzNew = dot(r, z)
                         if !rzNew.isFinite || rz == 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
                         let beta = rzNew / rz
@@ -1482,9 +1484,9 @@ internal func _lamKrylovRun(
                         for i in 0..<n { p[i] = r[i] + beta * (p[i] - omega * v[i]) }
                     }
                     let pHat = try applyPre(p)
-                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != prevFlt { badIn = true; conv = true; break }
+                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
                     v = try applyOp(pHat)
-                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != prevFlt { badIn = true; conv = true; break }
+                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
                     let rhv = dot(rHat, v)
                     if !rhv.isFinite || rhv == 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
                     alpha = rhoNew / rhv
@@ -1496,9 +1498,9 @@ internal func _lamKrylovRun(
                         conv = true; break
                     }
                     let sHat = try applyPre(s)
-                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != prevFlt { badIn = true; conv = true; break }
+                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
                     let tVec = try applyOp(sHat)
-                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != prevFlt { badIn = true; conv = true; break }
+                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
                     let tt = dot(tVec, tVec)
                     if !tt.isFinite || tt == 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
                     omega = dot(tVec, s) / tt
@@ -1927,6 +1929,25 @@ func (g *swiftGenCtx) buildOutputUnpackExpr(
 	return "", fmt.Errorf("unsupported Swift output type %s", ast.FormatTypeExpr(ty))
 }
 
+func swiftHostPredExpr(preds []swiftHostPred) string {
+	if len(preds) == 0 {
+		return ""
+	}
+	parts := make([]string, len(preds))
+	for i, hp := range preds {
+		ty := "UInt8"
+		if hp.CondBytes == 4 {
+			ty = "UInt32"
+		}
+		cmp := "!= 0"
+		if hp.Negate {
+			cmp = "== 0"
+		}
+		parts[i] = fmt.Sprintf("(_lamLoadHost(_hostBuf, offset: %d, as: %s.self) %s)", hp.CondOff, ty, cmp)
+	}
+	return strings.Join(parts, " && ")
+}
+
 func swiftDimExprWithHost(d LayDim, dimVar func(dp string) string, km *swiftKernelMetalPlan, asInt bool) string {
 	if d.HostVar != "" && km != nil {
 		if off, ok := km.ValOffsets[d.HostVar]; ok && off >= 0 {
@@ -2219,8 +2240,16 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			for _, bid := range st.OutBufIDs {
 				ensureLazyBuf(bid, indent)
 			}
+			bodyInd := indent
+			if pe := swiftHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
+				bodyInd = indent + "    "
+			}
 			fmt.Fprintf(sb, "%stry _lamLuSolveF64(self.device, %s, %s, %s, %s, _faultBuf)\n",
-				indent, resolveBuf(st.BufIDs[0]), resolveBuf(st.BufIDs[1]), resolveBuf(st.OutBufIDs[0]), nExpr)
+				bodyInd, resolveBuf(st.BufIDs[0]), resolveBuf(st.BufIDs[1]), resolveBuf(st.OutBufIDs[0]), nExpr)
+			if len(st.HostPreds) > 0 {
+				fmt.Fprintf(sb, "%s}\n", indent)
+			}
 
 		case swiftStageLuFactor:
 			nExpr := swiftDimExprWithHost(st.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
@@ -2231,8 +2260,16 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			for _, bid := range st.OutBufIDs {
 				ensureLazyBuf(bid, indent)
 			}
+			bodyInd := indent
+			if pe := swiftHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
+				bodyInd = indent + "    "
+			}
 			fmt.Fprintf(sb, "%s_lamLuFactorF64(%s, %s, %s, %s, _faultBuf)\n",
-				indent, resolveBuf(st.BufIDs[0]), resolveBuf(st.OutBufIDs[0]), resolveBuf(st.OutBufIDs[1]), nExpr)
+				bodyInd, resolveBuf(st.BufIDs[0]), resolveBuf(st.OutBufIDs[0]), resolveBuf(st.OutBufIDs[1]), nExpr)
+			if len(st.HostPreds) > 0 {
+				fmt.Fprintf(sb, "%s}\n", indent)
+			}
 
 		case swiftStageLuSolveFactored:
 			nExpr := swiftDimExprWithHost(st.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
@@ -2247,8 +2284,16 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			if st.LuTranspose {
 				trStr = "true"
 			}
+			bodyInd := indent
+			if pe := swiftHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
+				bodyInd = indent + "    "
+			}
 			fmt.Fprintf(sb, "%s_lamLuSolveFactoredF64(%s, %s, %s, %s, %s, %s, _faultBuf)\n",
-				indent, resolveBuf(st.BufIDs[0]), resolveBuf(st.BufIDs[1]), resolveBuf(st.BufIDs[2]), resolveBuf(st.OutBufIDs[0]), nExpr, trStr)
+				bodyInd, resolveBuf(st.BufIDs[0]), resolveBuf(st.BufIDs[1]), resolveBuf(st.BufIDs[2]), resolveBuf(st.OutBufIDs[0]), nExpr, trStr)
+			if len(st.HostPreds) > 0 {
+				fmt.Fprintf(sb, "%s}\n", indent)
+			}
 
 		case swiftStageKrylov:
 			fmt.Fprintf(sb, "%stry _flushGPU()\n", indent)
@@ -2259,8 +2304,13 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 				ensureLazyBuf(bid, indent)
 			}
 			nExpr := swiftDimExprWithHost(st.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
-			fmt.Fprintf(sb, "%stry _lamKrylovRun(\n", indent)
-			sub := indent + "    "
+			bodyInd := indent
+			if pe := swiftHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
+				bodyInd = indent + "    "
+			}
+			fmt.Fprintf(sb, "%stry _lamKrylovRun(\n", bodyInd)
+			sub := bodyInd + "    "
 			fmt.Fprintf(sb, "%sisBiCGSTAB: %v, isF32: %v,\n", sub, st.KrylovIsBiCGSTAB, st.KrylovIsF32)
 			fmt.Fprintf(sb, "%srhsBuf: %s, x0Buf: %s,\n", sub, resolveBuf(st.BufIDs[0]), resolveBuf(st.BufIDs[1]))
 			fmt.Fprintf(sb, "%sopInBuf: %s, opOutBuf: %s,\n", sub, resolveBuf(st.BufIDs[2]), resolveBuf(st.BufIDs[3]))
@@ -2274,7 +2324,10 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%s    try _flushGPU()\n%s},\n", sub, sub)
 			fmt.Fprintf(sb, "%srunPre: {\n", sub)
 			g.emitSwiftDispatchList(sb, km, st.PreDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub+"    ", true, dispSeq)
-			fmt.Fprintf(sb, "%s    try _flushGPU()\n%s}\n%s)\n", sub, sub, indent)
+			fmt.Fprintf(sb, "%s    try _flushGPU()\n%s}\n%s)\n", sub, sub, bodyInd)
+			if len(st.HostPreds) > 0 {
+				fmt.Fprintf(sb, "%s}\n", indent)
+			}
 
 		case swiftStageConverge:
 			fmt.Fprintf(sb, "%stry _flushGPU()\n", indent)
@@ -2286,7 +2339,11 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 					ensureLazyBuf(sl.OutBufID, indent)
 				}
 			}
-			fmt.Fprintf(sb, "%sdo {\n", indent)
+			if pe := swiftHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
+			} else {
+				fmt.Fprintf(sb, "%sdo {\n", indent)
+			}
 			sub := indent + "    "
 			fmt.Fprintf(sb, "%slet _tol = Double(bitPattern: _lamLoadHost(_hostBuf, offset: %d, as: UInt64.self))\n", sub, st.TolOff)
 			fmt.Fprintf(sb, "%slet _maxIt = Int(_lamLoadHost(_hostBuf, offset: %d, as: Int32.self))\n", sub, st.MaxItOff)
@@ -2419,11 +2476,13 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			sub2 := sub + "    "
 			fmt.Fprintf(sb, "%sfor _ in 0..<_maxIt {\n", sub2)
 			sub3 := sub2 + "    "
-			fmt.Fprintf(sb, "%slet _prevFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+			fmt.Fprintf(sb, "%slet _savedFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+			fmt.Fprintf(sb, "%s_lamStoreHost(_faultBuf, offset: 0, value: UInt32(0))\n", sub3)
 			g.emitSwiftDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub3, true, dispSeq)
 			fmt.Fprintf(sb, "%stry _flushGPU()\n", sub3)
-			fmt.Fprintf(sb, "%slet _nowFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
-			fmt.Fprintf(sb, "%sif _nowFlt != _prevFlt { _cflt |= _nowFlt; break }\n", sub3)
+			fmt.Fprintf(sb, "%slet _stepFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _savedFlt)\n", sub3)
+			fmt.Fprintf(sb, "%sif _stepFlt != 0 { _cflt |= _stepFlt; break }\n", sub3)
 			emitCopyConvSlots(sub3, "next", "in", true, "")
 			fmt.Fprintf(sb, "%slet _res = Double(bitPattern: _lamLoadHost(_hostBuf, offset: %d, as: UInt64.self))\n", sub3, st.ResOff)
 			fmt.Fprintf(sb, "%slet _resFlt = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", sub3, st.ResFltOff)
