@@ -2559,6 +2559,103 @@ func countVarReadsInRemaining(name string, assigns []ast.AssignStmt, res ast.Exp
 	return total + countVarReadsInExpr(name, res)
 }
 
+// bodyAssignMultiRead precomputes in O(N) (via a single backward pass) whether each
+// assignment target in `body.Assigns` has > 1 live read in the remaining statements
+// and `body.Result` (matching `countVarReadsInRemaining(name, body.Assigns[idx+1:], body.Result) > 1`
+// including rebinding/shadowing and closure >= 2 amplification).
+type bodyAssignMultiRead struct {
+	varMulti   []bool
+	tupleMulti [][]bool
+}
+
+func computeBodyAssignMultiRead(body ast.Body) bodyAssignMultiRead {
+	n := len(body.Assigns)
+	out := bodyAssignMultiRead{
+		varMulti:   make([]bool, n),
+		tupleMulti: make([][]bool, n),
+	}
+	if n == 0 {
+		return out
+	}
+
+	var collectBlockFree func(b ast.Body, params []string) map[string]bool
+	var addExprReads func(e ast.Expr, counts map[string]int, weight int)
+	addExprReads = func(e ast.Expr, counts map[string]int, weight int) {
+		switch e.Kind {
+		case ast.ExprIdent:
+			if !e.IsConst {
+				counts[e.Sym] += weight
+			}
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				addExprReads(el, counts, weight)
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil {
+				free := collectBlockFree(*e.BlockBody, e.BlockPars)
+				for sym := range free {
+					counts[sym] += 2
+				}
+			}
+		case ast.ExprSend:
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				addExprReads(*e.Receiver, counts, weight)
+			}
+			for _, arg := range e.Args {
+				addExprReads(arg, counts, weight)
+			}
+		}
+	}
+	collectBlockFree = func(b ast.Body, params []string) map[string]bool {
+		live := map[string]int{}
+		addExprReads(b.Result, live, 1)
+		for i := len(b.Assigns) - 1; i >= 0; i-- {
+			a := b.Assigns[i]
+			if a.Var != "" {
+				delete(live, a.Var)
+			}
+			for _, p := range a.TuplePat {
+				delete(live, p)
+			}
+			addExprReads(a.Value, live, 1)
+		}
+		for _, bp := range params {
+			delete(live, bp)
+		}
+		for _, t := range b.Temps {
+			delete(live, t)
+		}
+		free := make(map[string]bool, len(live))
+		for k, v := range live {
+			if v > 0 {
+				free[k] = true
+			}
+		}
+		return free
+	}
+
+	reads := make(map[string]int, n)
+	addExprReads(body.Result, reads, 1)
+	for idx := n - 1; idx >= 0; idx-- {
+		asgn := body.Assigns[idx]
+		if len(asgn.TuplePat) > 0 {
+			tm := make([]bool, len(asgn.TuplePat))
+			for i, p := range asgn.TuplePat {
+				tm[i] = reads[p] > 1
+			}
+			out.tupleMulti[idx] = tm
+			for _, p := range asgn.TuplePat {
+				delete(reads, p)
+			}
+		} else if asgn.Var != "" {
+			out.varMulti[idx] = reads[asgn.Var] > 1
+			delete(reads, asgn.Var)
+		}
+		addExprReads(asgn.Value, reads, 1)
+	}
+	return out
+}
+
 func collectFreeVarsInBody(b ast.Body, params []string, out map[string]bool) {
 	bound := map[string]bool{}
 	for _, p := range params {
@@ -2620,6 +2717,7 @@ func (c *compiler) evalBody(body ast.Body, env *symEnv) (SymVal, error) {
 		self:    env.self,
 	}
 
+	multiReads := computeBodyAssignMultiRead(body)
 	for idx, asgn := range body.Assigns {
 		val, err := c.evalExpr(asgn.Value, localEnv)
 		if err != nil {
@@ -2635,13 +2733,14 @@ func (c *compiler) evalBody(body ast.Body, env *symEnv) (SymVal, error) {
 				}
 			}
 			cur := val
+			tm := multiReads.tupleMulti[idx]
 			for i := 0; i < len(asgn.TuplePat)-1; i++ {
 				if cur.Kind != KindPair {
 					return SymVal{}, fmt.Errorf("tuple destructuring '{ %s } :=' expected Tuple, got %s",
 						strings.Join(asgn.TuplePat, ". "), val.Shape.String())
 				}
 				item := *cur.Left
-				if item.Kind != KindQuot && countVarReadsInRemaining(asgn.TuplePat[i], body.Assigns[idx+1:], body.Result) > 1 {
+				if item.Kind != KindQuot && tm[i] {
 					item, err = c.materializeData(item)
 					if err != nil {
 						return SymVal{}, err
@@ -2650,8 +2749,9 @@ func (c *compiler) evalBody(body ast.Body, env *symEnv) (SymVal, error) {
 				localEnv.vars[asgn.TuplePat[i]] = item
 				cur = *cur.Right
 			}
-			lastVar := asgn.TuplePat[len(asgn.TuplePat)-1]
-			if cur.Kind != KindQuot && countVarReadsInRemaining(lastVar, body.Assigns[idx+1:], body.Result) > 1 {
+			lastIdx := len(asgn.TuplePat) - 1
+			lastVar := asgn.TuplePat[lastIdx]
+			if cur.Kind != KindQuot && tm[lastIdx] {
 				cur, err = c.materializeData(cur)
 				if err != nil {
 					return SymVal{}, err
@@ -2659,7 +2759,7 @@ func (c *compiler) evalBody(body ast.Body, env *symEnv) (SymVal, error) {
 			}
 			localEnv.vars[lastVar] = cur
 		} else {
-			if val.Kind != KindQuot && countVarReadsInRemaining(asgn.Var, body.Assigns[idx+1:], body.Result) > 1 {
+			if val.Kind != KindQuot && multiReads.varMulti[idx] {
 				val, err = c.materializeData(val)
 				if err != nil {
 					return SymVal{}, err

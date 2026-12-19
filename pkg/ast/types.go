@@ -1112,12 +1112,12 @@ func (c *Corpus) ModuleMethodMap() map[string]MethodDecl {
 	return m
 }
 
-// LookupInstanceMethod searches the §3.1 trait chain for `(concreteType, selector)`:
+// LookupInstanceMethodInMap searches the §3.1 trait chain for `(concreteType, selector)`
+// using a prebuilt InstanceMethodMap (O(1), zero allocations):
 //   - Float -> Number -> Value
 //   - Int -> Number -> Value
 //   - Bool / ZeroCot / Tuple / Array / Buffer / <Shape> -> Value
-func (c *Corpus) LookupInstanceMethod(concreteType, selector string) (MethodDecl, bool) {
-	im := c.InstanceMethodMap()
+func LookupInstanceMethodInMap(im map[string]MethodDecl, concreteType, selector string) (MethodDecl, bool) {
 	if md, ok := im[concreteType+">>"+selector]; ok {
 		return md, true
 	}
@@ -1130,6 +1130,39 @@ func (c *Corpus) LookupInstanceMethod(concreteType, selector string) (MethodDecl
 		if md, ok := im["Value>>"+selector]; ok {
 			return md, true
 		}
+	}
+	return MethodDecl{}, false
+}
+
+// LookupInstanceMethod searches the §3.1 trait chain for `(concreteType, selector)`:
+//   - Float -> Number -> Value
+//   - Int -> Number -> Value
+//   - Bool / ZeroCot / Tuple / Array / Buffer / <Shape> -> Value
+func (c *Corpus) LookupInstanceMethod(concreteType, selector string) (MethodDecl, bool) {
+	var exactMD, numMD, valMD MethodDecl
+	hasExact, hasNum, hasVal := false, false, false
+	checkNum := concreteType == "Float" || concreteType == "Int"
+	checkVal := concreteType != "Value"
+	for _, md := range c.Methods {
+		if !md.IsInstance || md.Selector != selector {
+			continue
+		}
+		if md.Receiver == concreteType {
+			exactMD, hasExact = md, true
+		} else if checkNum && md.Receiver == "Number" {
+			numMD, hasNum = md, true
+		} else if checkVal && md.Receiver == "Value" {
+			valMD, hasVal = md, true
+		}
+	}
+	if hasExact {
+		return exactMD, true
+	}
+	if hasNum {
+		return numMD, true
+	}
+	if hasVal {
+		return valMD, true
 	}
 	return MethodDecl{}, false
 }

@@ -543,19 +543,58 @@ func validateKernelDecl(kd *KernelDecl, shapeMap map[string]ShapeDecl) error {
 	return checkDims(kd.ReturnType, true)
 }
 
+type bodyScopeChain struct {
+	parent   *bodyScopeChain
+	params   map[string]bool
+	temps    map[string]bool
+	assigned map[string]bool
+}
+
+func (sc *bodyScopeChain) isAssignedOuter(name string) bool {
+	for cur := sc; cur != nil; cur = cur.parent {
+		if cur.params[name] || cur.assigned[name] {
+			return true
+		}
+	}
+	return false
+}
+
+func (sc *bodyScopeChain) isAnyOuter(name string) bool {
+	for cur := sc; cur != nil; cur = cur.parent {
+		if cur.params[name] || cur.temps[name] || cur.assigned[name] {
+			return true
+		}
+	}
+	return false
+}
+
 func validateBodyScope(b Body, allowSelf bool, params []string, outerVars map[string]bool) error {
-	paramSet := map[string]bool{}
+	var root *bodyScopeChain
+	if len(outerVars) > 0 {
+		root = &bodyScopeChain{assigned: outerVars}
+	}
+	return validateBodyScopeChain(b, allowSelf, params, root)
+}
+
+func validateBodyScopeChain(b Body, allowSelf bool, params []string, outer *bodyScopeChain) error {
+	paramSet := make(map[string]bool, len(params))
 	for _, p := range params {
 		paramSet[p] = true
 	}
-	tempSet := map[string]bool{}
+	tempSet := make(map[string]bool, len(b.Temps))
 	for _, t := range b.Temps {
 		if paramSet[t] {
 			return fmt.Errorf("temporary variable %q in '| ... |' shadows parameter %q in the same scope", t, t)
 		}
 		tempSet[t] = true
 	}
-	assigned := map[string]bool{}
+	assigned := make(map[string]bool, len(b.Temps))
+	curScope := &bodyScopeChain{
+		parent:   outer,
+		params:   paramSet,
+		temps:    tempSet,
+		assigned: assigned,
+	}
 
 	var checkExpr func(e Expr) error
 	checkExpr = func(e Expr) error {
@@ -574,7 +613,7 @@ func validateBodyScope(b Body, allowSelf bool, params []string, outerVars map[st
 				}
 				return nil
 			}
-			if paramSet[e.Sym] || outerVars[e.Sym] {
+			if paramSet[e.Sym] || outer.isAssignedOuter(e.Sym) {
 				return nil
 			}
 			return fmt.Errorf("unbound variable %q", e.Sym)
@@ -585,24 +624,8 @@ func validateBodyScope(b Body, allowSelf bool, params []string, outerVars map[st
 				}
 			}
 		case ExprBlock:
-			childOuter := map[string]bool{}
-			for k := range outerVars {
-				childOuter[k] = true
-			}
-			for k := range paramSet {
-				childOuter[k] = true
-			}
-			for k := range assigned {
-				childOuter[k] = true
-			}
-			// Also track unassigned outer temps so attempting to mutate or read them inside a block yields a clear error.
-			for t := range tempSet {
-				if !assigned[t] {
-					// If read inside block before assigned, we want a definite-assignment error; if assigned inside block, outer-mutation error.
-				}
-			}
 			if e.BlockBody != nil {
-				if err := validateBlockScope(*e.BlockBody, allowSelf, e.BlockPars, childOuter, tempSet, assigned); err != nil {
+				if err := validateBodyScopeChain(*e.BlockBody, allowSelf, e.BlockPars, curScope); err != nil {
 					return err
 				}
 			}
@@ -634,7 +657,7 @@ func validateBodyScope(b Body, allowSelf bool, params []string, outerVars map[st
 				return fmt.Errorf("cannot assign to parameter %q with ':=' (declare a local in '| ... |')", v)
 			}
 			if !tempSet[v] {
-				if outerVars[v] {
+				if outer.isAnyOuter(v) {
 					return fmt.Errorf("cannot assign to outer variable %q inside a block; use 'inject:into:' for stateful folds", v)
 				}
 				return fmt.Errorf("variable %q assigned with ':=' must be declared in the enclosing '| ... |' bar", v)
@@ -643,30 +666,6 @@ func validateBodyScope(b Body, allowSelf bool, params []string, outerVars map[st
 		}
 	}
 	return checkExpr(b.Result)
-}
-
-func validateBlockScope(b Body, allowSelf bool, blockPars []string, assignedOuter map[string]bool, enclosingTemps map[string]bool, enclosingAssigned map[string]bool) error {
-	// Check if any assignment inside the block targets an unassigned enclosing temp (still an outer mutation!).
-	blockTempSet := map[string]bool{}
-	for _, t := range b.Temps {
-		blockTempSet[t] = true
-	}
-	blockParSet := map[string]bool{}
-	for _, p := range blockPars {
-		blockParSet[p] = true
-	}
-	for _, a := range b.Assigns {
-		targets := a.TuplePat
-		if a.Var != "" {
-			targets = []string{a.Var}
-		}
-		for _, v := range targets {
-			if !blockTempSet[v] && !blockParSet[v] && (assignedOuter[v] || enclosingTemps[v]) {
-				return fmt.Errorf("cannot assign to outer variable %q inside a block; use 'inject:into:' for stateful folds", v)
-			}
-		}
-	}
-	return validateBodyScope(b, allowSelf, blockPars, assignedOuter)
 }
 
 // ValidateAndSortDAG verifies:
@@ -1132,6 +1131,30 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				localTypes[pn] = paramTags[i]
 			}
 		}
+		type localTypeUndo struct {
+			key string
+			val string
+			had bool
+		}
+		var undoStack []localTypeUndo
+		undoDepth := 0
+		setLocal := func(k, v string) {
+			if undoDepth > 0 {
+				old, had := localTypes[k]
+				undoStack = append(undoStack, localTypeUndo{key: k, val: old, had: had})
+			}
+			localTypes[k] = v
+		}
+		delLocal := func(k string) {
+			if undoDepth > 0 {
+				old, had := localTypes[k]
+				if !had {
+					return
+				}
+				undoStack = append(undoStack, localTypeUndo{key: k, val: old, had: true})
+			}
+			delete(localTypes, k)
+		}
 
 		var infer func(e Expr) (string, error)
 		var walkB func(bb Body) (string, error)
@@ -1139,22 +1162,29 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			if e.Kind != ExprBlock || e.BlockBody == nil {
 				return infer(e)
 			}
-			saved := make(map[string]string, len(localTypes))
-			for k, v := range localTypes {
-				saved[k] = v
-			}
+			mark := len(undoStack)
+			undoDepth++
 			for idx, bp := range e.BlockPars {
 				if idx < len(bParamTags) && bParamTags[idx] != "" {
-					localTypes[bp] = bParamTags[idx]
+					setLocal(bp, bParamTags[idx])
 				} else {
-					delete(localTypes, bp)
+					delLocal(bp)
 				}
 			}
 			for _, t := range e.BlockBody.Temps {
-				delete(localTypes, t)
+				delLocal(t)
 			}
 			ret, err := walkB(*e.BlockBody)
-			localTypes = saved
+			for i := len(undoStack) - 1; i >= mark; i-- {
+				u := undoStack[i]
+				if u.had {
+					localTypes[u.key] = u.val
+				} else {
+					delete(localTypes, u.key)
+				}
+			}
+			undoStack = undoStack[:mark]
+			undoDepth--
 			return ret, err
 		}
 		walkB = func(bb Body) (string, error) {
@@ -1165,9 +1195,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				}
 				if a.Var != "" {
 					if rt != "" {
-						localTypes[a.Var] = rt
+						setLocal(a.Var, rt)
 					} else {
-						delete(localTypes, a.Var)
+						delLocal(a.Var)
 					}
 				}
 				if len(a.TuplePat) > 0 {
@@ -1178,26 +1208,26 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					}
 					if rt == "Invalid" {
 						for _, p := range a.TuplePat {
-							localTypes[p] = "Invalid"
+							setLocal(p, "Invalid")
 						}
 					} else {
 						cur := rt
 						for idx, p := range a.TuplePat {
 							if idx == len(a.TuplePat)-1 {
 								if cur != "" {
-									localTypes[p] = cur
+									setLocal(p, cur)
 								} else {
-									delete(localTypes, p)
+									delLocal(p)
 								}
 							} else if h, tl, ok := splitPairTag(cur); ok {
 								if h != "" {
-									localTypes[p] = h
+									setLocal(p, h)
 								} else {
-									delete(localTypes, p)
+									delLocal(p)
 								}
 								cur = tl
 							} else {
-								delete(localTypes, p)
+								delLocal(p)
 								cur = ""
 							}
 						}
@@ -1618,7 +1648,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 								}
 							}
 						}
-						if md, ok := c.LookupInstanceMethod(baseRT, effSel); ok {
+						if md, ok := LookupInstanceMethodInMap(instMethods, baseRT, effSel); ok {
 							if !callerIsLay && md.IsLay {
 								return "", fmt.Errorf(".lam ply cannot invoke .lay stage method %q (stratification violation)", md.Key())
 							}
@@ -1635,7 +1665,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							return knownMethodRet[md.Key()], nil
 						}
 						if callerIsLay && baseRT == "Array" {
-							if md, ok := c.LookupInstanceMethod("Buffer", effSel); ok {
+							if md, ok := LookupInstanceMethodInMap(instMethods, "Buffer", effSel); ok {
 								addUnspecM(md.Key())
 								addSpecCall(md.Key(), argTags)
 								return knownMethodRet[md.Key()], nil
@@ -1691,10 +1721,19 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						}
 					}
 					if len(candidateRTs) > 0 {
+						smSel := effSel
+						if c.Dialect == DialectScala && e.Op != OpNone {
+							smSel, _, _ = e.Op.SmalltalkSelector(len(e.Args))
+						}
 						var unionRets []string
 						anyValid := false
-						addRet := func(r string) {
-							if r == "" || r == "Invalid" {
+						hasUnknownRet := false
+						addSingleRet := func(r string) {
+							if r == "Invalid" {
+								return
+							}
+							if r == "" || r == "?" {
+								hasUnknownRet = true
 								return
 							}
 							for _, ex := range unionRets {
@@ -1704,17 +1743,35 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							unionRets = append(unionRets, r)
 						}
+						addRet := func(r string) {
+							if strings.HasPrefix(r, "Union:") {
+								for _, part := range strings.Split(strings.TrimPrefix(r, "Union:"), "|") {
+									addSingleRet(part)
+								}
+								return
+							}
+							addSingleRet(r)
+						}
 						for _, crt := range candidateRTs {
+							if crt == "?" {
+								// Open-union unknown member: preserve openness without fanning out
+								// to unrelated implementations in the unannotated-receiver fallback.
+								anyValid = true
+								hasUnknownRet = true
+								continue
+							}
 							cb := crt
 							if strings.HasPrefix(crt, "Array:") {
 								cb = "Array"
+							} else if strings.HasPrefix(crt, "Tuple(") {
+								cb = "Tuple"
 							}
-							if md, ok := c.LookupInstanceMethod(cb, effSel); ok {
+							if md, ok := LookupInstanceMethodInMap(instMethods, cb, effSel); ok {
 								anyValid = true
 								addUnspecM(md.Key())
 								addSpecCall(md.Key(), argTags)
 								addRet(knownMethodRet[md.Key()])
-							} else if bRet, ok := inferBuiltinOnBase(cb, crt, effSel, argTags); ok {
+							} else if bRet, ok := inferBuiltinOnBase(cb, crt, smSel, argTags); ok {
 								anyValid = true
 								addRet(bRet)
 							} else if sh, isSh := shapeMap[cb]; isSh {
@@ -1726,9 +1783,13 @@ func (c *Corpus) ValidateAndSortDAG() error {
 									addRet("Tuple")
 								} else {
 									for _, sl := range sh.Slots {
-										if sl.Name == e.Selector {
+										if sl.Name == effSel && len(e.Args) == 0 {
 											anyValid = true
-											addRet(typeExprTag(sl.Type))
+											if sh.Untyped {
+												addRet("")
+											} else {
+												addRet(typeExprTag(sl.Type))
+											}
 										}
 									}
 								}
@@ -1736,6 +1797,12 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						}
 						if !anyValid && isSpeculative {
 							return "Invalid", nil
+						}
+						if hasUnknownRet {
+							if len(unionRets) > 0 {
+								return "Union:" + strings.Join(unionRets, "|") + "|?", nil
+							}
+							return "", nil
 						}
 						if len(unionRets) == 1 {
 							return unionRets[0], nil

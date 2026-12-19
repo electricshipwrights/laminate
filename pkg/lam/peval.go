@@ -288,7 +288,13 @@ func PartialEvalBody(
 	for _, p := range paramNames {
 		used[p] = true
 	}
-	outC := corpus.Clone()
+	// Shallow-copy the Corpus header and Consts slice: PartialEvalBody only ever
+	// appends hoisted inline const arrays to outC.Consts and never mutates Shapes,
+	// Methods, or Kernels. Avoiding a full AST deep-clone eliminates an O(N*M)
+	// bottleneck when PartialEvalBody is called per host/closure statement.
+	cCopy := *corpus
+	cCopy.Consts = append([]ast.ConstDecl(nil), corpus.Consts...)
+	outC := &cCopy
 	maxSteps := DefaultMaxSteps
 	if opts.MaxSteps > 0 {
 		maxSteps = opts.MaxSteps
@@ -1997,6 +2003,7 @@ func (pe *partialEvaluator) evalBody(b *peBuilder, body ast.Body, env *peEnv) (p
 		self:    env.self,
 	}
 
+	multiReads := computeBodyAssignMultiRead(body)
 	for idx, asgn := range body.Assigns {
 		val, err := pe.evalExpr(b, asgn.Value, localEnv)
 		if err != nil {
@@ -2015,27 +2022,29 @@ func (pe *partialEvaluator) evalBody(b *peBuilder, body ast.Body, env *peEnv) (p
 				}
 			}
 			cur := val
+			tm := multiReads.tupleMulti[idx]
 			for i := 0; i < len(asgn.TuplePat)-1; i++ {
 				cur = ensurePairChildren(b, cur)
 				if cur.shape.Kind != KindPair || cur.left == nil || cur.right == nil {
 					return peVal{}, fmt.Errorf("tuple destructuring '{ %s } :=' expected Tuple, got %s",
 						strings.Join(asgn.TuplePat, ". "), cur.shape.String())
 				}
-				bv, err := pe.bindIfMultiRead(b, *cur.left, asgn.TuplePat[i], body.Assigns[idx+1:], body.Result)
+				bv, err := pe.bindIfFlag(b, *cur.left, tm[i])
 				if err != nil {
 					return peVal{}, err
 				}
 				localEnv.vars[asgn.TuplePat[i]] = bv
 				cur = *cur.right
 			}
-			lastPat := asgn.TuplePat[len(asgn.TuplePat)-1]
-			bv, err := pe.bindIfMultiRead(b, cur, lastPat, body.Assigns[idx+1:], body.Result)
+			lastIdx := len(asgn.TuplePat) - 1
+			lastPat := asgn.TuplePat[lastIdx]
+			bv, err := pe.bindIfFlag(b, cur, tm[lastIdx])
 			if err != nil {
 				return peVal{}, err
 			}
 			localEnv.vars[lastPat] = bv
 		} else {
-			bv, err := pe.bindIfMultiRead(b, val, asgn.Var, body.Assigns[idx+1:], body.Result)
+			bv, err := pe.bindIfFlag(b, val, multiReads.varMulti[idx])
 			if err != nil {
 				return peVal{}, err
 			}
@@ -2045,8 +2054,8 @@ func (pe *partialEvaluator) evalBody(b *peBuilder, body ast.Body, env *peEnv) (p
 	return pe.evalExpr(b, body.Result, localEnv)
 }
 
-func (pe *partialEvaluator) bindIfMultiRead(b *peBuilder, v peVal, name string, rem []ast.AssignStmt, res ast.Expr) (peVal, error) {
-	if countVarReadsInRemaining(name, rem, res) > 1 {
+func (pe *partialEvaluator) bindIfFlag(b *peBuilder, v peVal, multiRead bool) (peVal, error) {
+	if multiRead {
 		mv, err := pe.materializePullTreeIfNeeded(b, v)
 		if err != nil {
 			return peVal{}, err
@@ -2054,6 +2063,10 @@ func (pe *partialEvaluator) bindIfMultiRead(b *peBuilder, v peVal, name string, 
 		return peBindDynamicLeaves(b, mv), nil
 	}
 	return v, nil
+}
+
+func (pe *partialEvaluator) bindIfMultiRead(b *peBuilder, v peVal, name string, rem []ast.AssignStmt, res ast.Expr) (peVal, error) {
+	return pe.bindIfFlag(b, v, countVarReadsInRemaining(name, rem, res) > 1)
 }
 
 func (pe *partialEvaluator) evalExpr(b *peBuilder, e ast.Expr, env *peEnv) (peVal, error) {

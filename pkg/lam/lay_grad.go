@@ -3995,31 +3995,66 @@ func collectFreeSSAIdentsInBody(b ast.Body) map[string]bool {
 		}
 	}
 	free := map[string]bool{}
-	var walkExpr func(e ast.Expr, bound map[string]bool)
-	var walkBody func(body ast.Body, bound map[string]bool)
-	walkBody = func(body ast.Body, bound map[string]bool) {
-		sub := make(map[string]bool, len(bound)+len(body.Temps))
-		for k := range bound {
-			sub[k] = true
+	type ssaBoundNode struct {
+		parent *ssaBoundNode
+		names  map[string]bool
+	}
+	isBound := func(n *ssaBoundNode, s string) bool {
+		for cur := n; cur != nil; cur = cur.parent {
+			if cur.names[s] {
+				return true
+			}
+		}
+		return false
+	}
+	var walkExpr func(e ast.Expr, bound *ssaBoundNode)
+	var walkBody func(body ast.Body, extraPars []string, bound *ssaBoundNode)
+	walkBody = func(body ast.Body, extraPars []string, bound *ssaBoundNode) {
+		var local map[string]bool
+		addLocal := func(s string) {
+			if !strings.HasPrefix(s, "ssa_") {
+				return
+			}
+			if local == nil {
+				local = map[string]bool{}
+			}
+			local[s] = true
+		}
+		for _, p := range extraPars {
+			addLocal(p)
 		}
 		for _, t := range body.Temps {
-			sub[t] = true
+			addLocal(t)
+		}
+		cur := bound
+		if local != nil {
+			cur = &ssaBoundNode{parent: bound, names: local}
 		}
 		for _, a := range body.Assigns {
-			walkExpr(a.Value, sub)
-			if a.Var != "" {
-				sub[a.Var] = true
+			walkExpr(a.Value, cur)
+			if strings.HasPrefix(a.Var, "ssa_") {
+				if cur == bound {
+					local = map[string]bool{}
+					cur = &ssaBoundNode{parent: bound, names: local}
+				}
+				local[a.Var] = true
 			}
 			for _, tp := range a.TuplePat {
-				sub[tp] = true
+				if strings.HasPrefix(tp, "ssa_") {
+					if cur == bound {
+						local = map[string]bool{}
+						cur = &ssaBoundNode{parent: bound, names: local}
+					}
+					local[tp] = true
+				}
 			}
 		}
-		walkExpr(body.Result, sub)
+		walkExpr(body.Result, cur)
 	}
-	walkExpr = func(e ast.Expr, bound map[string]bool) {
+	walkExpr = func(e ast.Expr, bound *ssaBoundNode) {
 		switch e.Kind {
 		case ast.ExprIdent:
-			if strings.HasPrefix(e.Sym, "ssa_") && !bound[e.Sym] {
+			if strings.HasPrefix(e.Sym, "ssa_") && !isBound(bound, e.Sym) {
 				free[e.Sym] = true
 			}
 		case ast.ExprTuple:
@@ -4028,14 +4063,7 @@ func collectFreeSSAIdentsInBody(b ast.Body) map[string]bool {
 			}
 		case ast.ExprBlock:
 			if e.BlockBody != nil {
-				sub := make(map[string]bool, len(bound)+len(e.BlockPars))
-				for k := range bound {
-					sub[k] = true
-				}
-				for _, p := range e.BlockPars {
-					sub[p] = true
-				}
-				walkBody(*e.BlockBody, sub)
+				walkBody(*e.BlockBody, e.BlockPars, bound)
 			}
 		case ast.ExprSend:
 			if e.Receiver != nil {
@@ -4046,7 +4074,11 @@ func collectFreeSSAIdentsInBody(b ast.Body) map[string]bool {
 			}
 		}
 	}
-	walkBody(b, defined)
+	var rootBound *ssaBoundNode
+	if len(defined) > 0 {
+		rootBound = &ssaBoundNode{names: defined}
+	}
+	walkBody(b, nil, rootBound)
 	return free
 }
 
