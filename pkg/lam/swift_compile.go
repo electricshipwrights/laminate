@@ -1179,30 +1179,88 @@ internal func _lamWriteF32Buf(_ buffer: MTLBuffer, _ idx: Int, _ val: Double) {
     }
 }
 
-internal func _lamLuFactorF64(_ aBuf: MTLBuffer, _ luBuf: MTLBuffer, _ pivBuf: MTLBuffer, _ n: Int, _ faultBuf: MTLBuffer) {
-    if n < 0 { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
-    let pivPtr = pivBuf.contents().assumingMemoryBound(to: Int32.self)
-    for i in 0..<n { pivPtr[i] = Int32(i) }
-    if n == 0 { return }
-    let nn = n * n
-    var lu = [Double](repeating: 0.0, count: nn)
-    var normA = 0.0
-    for idx in 0..<nn {
-        let v = _lamReadF64Buf(aBuf, idx)
-        if !v.isFinite {
-            _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
-            for z in 0..<nn { _lamWriteF64Buf(luBuf, z, 0.0) }
-            return
+#if canImport(Darwin)
+private typealias _LamLapackDgetrf64Fn = @convention(c) (
+    UnsafePointer<Int64>,
+    UnsafePointer<Int64>,
+    UnsafeMutablePointer<Double>,
+    UnsafePointer<Int64>,
+    UnsafeMutablePointer<Int64>,
+    UnsafeMutablePointer<Int64>
+) -> Void
+
+private typealias _LamLapackDgetrs64Fn = @convention(c) (
+    UnsafePointer<Int8>,
+    UnsafePointer<Int64>,
+    UnsafePointer<Int64>,
+    UnsafePointer<Double>,
+    UnsafePointer<Int64>,
+    UnsafePointer<Int64>,
+    UnsafeMutablePointer<Double>,
+    UnsafePointer<Int64>,
+    UnsafeMutablePointer<Int64>
+) -> Void
+
+private typealias _LamBlasGetThreadingFn = @convention(c) () -> UInt32
+private typealias _LamBlasSetThreadingFn = @convention(c) (UInt32) -> Int32
+
+private let _lamBlasThreadingSingleThreaded: UInt32 = 1
+
+private struct _LamAccelerateLapack: Sendable {
+    let dgetrf64: _LamLapackDgetrf64Fn
+    let dgetrs64: _LamLapackDgetrs64Fn
+    let getThreading: _LamBlasGetThreadingFn
+    let setThreading: _LamBlasSetThreadingFn
+
+    // Require BOTH ILP64 NEWLAPACK (64-bit indices, avoiding Int32 lda*n overflow for N > 46340)
+    // AND macOS 15+ / iOS 18+ BLASSetThreading (G5 single-threaded determinism). Loaded via dlsym
+    // so generated Swift compiles cleanly on older Xcode/macOS SDKs without macOS-15-only headers.
+    static let shared: _LamAccelerateLapack? = {
+        guard let h = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LAZY | RTLD_LOCAL),
+              let pRf = dlsym(h, "dgetrf$NEWLAPACK$ILP64"),
+              let pRs = dlsym(h, "dgetrs$NEWLAPACK$ILP64"),
+              let pGetT = dlsym(h, "BLASGetThreading"),
+              let pSetT = dlsym(h, "BLASSetThreading") else {
+            return nil
         }
-        let av = abs(v)
-        if av > normA { normA = av }
-        lu[idx] = v
+        return _LamAccelerateLapack(
+            dgetrf64: unsafeBitCast(pRf, to: _LamLapackDgetrf64Fn.self),
+            dgetrs64: unsafeBitCast(pRs, to: _LamLapackDgetrs64Fn.self),
+            getThreading: unsafeBitCast(pGetT, to: _LamBlasGetThreadingFn.self),
+            setThreading: unsafeBitCast(pSetT, to: _LamBlasSetThreadingFn.self)
+        )
+    }()
+}
+#endif
+
+@inline(__always)
+private func _lamZeroF64Buf(_ buf: MTLBuffer, _ count: Int) {
+    if count <= 0 { return }
+    memset(buf.contents(), 0, count * 8)
+}
+
+@inline(__always)
+private func _lamCopyF64FromBuf(_ buf: MTLBuffer, _ count: Int) -> [Double] {
+    return _lamReadBuffer(buf, count: count, as: Double.self)
+}
+
+@inline(__always)
+private func _lamCopyF64ToBuf(_ src: [Double], _ buf: MTLBuffer, _ count: Int) {
+    if count <= 0 { return }
+    let dst = buf.contents()
+    // Explicit "throws -> Void" avoids Swift 6 arm64 non-WMO -O throws(Never) closure thunk x21 (swifterror) clobber.
+    try! src.withUnsafeBytes { (raw: UnsafeRawBufferPointer) throws -> Void in
+        if let base = raw.baseAddress {
+            memcpy(dst, base, count * 8)
+        }
     }
-    if normA == 0.0 {
-        _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
-        for z in 0..<nn { _lamWriteF64Buf(luBuf, z, 0.0) }
-        return
-    }
+}
+
+private func _lamLuFactorPureSwift(_ aRow: [Double], _ n: Int, _ normA: Double) -> (luRow: [Double], perm: [Int32], fault: UInt32) {
+    let nn = n * n
+    var perm = [Int32](repeating: 0, count: n)
+    for i in 0..<n { perm[i] = Int32(i) }
+    var lu = aRow
     let pivTol = 1e-14 * normA
     for k in 0..<n {
         var p = k
@@ -1214,15 +1272,14 @@ internal func _lamLuFactorF64(_ aBuf: MTLBuffer, _ luBuf: MTLBuffer, _ pivBuf: M
             }
         }
         if !maxAbs.isFinite || maxAbs <= pivTol {
-            _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
-            for z in 0..<nn { _lamWriteF64Buf(luBuf, z, 0.0) }
-            return
+            for i in 0..<n { perm[i] = Int32(i) }
+            return ([Double](repeating: 0.0, count: nn), perm, LaminateFault.noConverge.rawValue)
         }
         if p != k {
-            let tp = pivPtr[k]; pivPtr[k] = pivPtr[p]; pivPtr[p] = tp
+            perm.swapAt(k, p)
             let rk = k * n, rp = p * n
             for j in 0..<n {
-                let t = lu[rk + j]; lu[rk + j] = lu[rp + j]; lu[rp + j] = t
+                lu.swapAt(rk + j, rp + j)
             }
         }
         let piv = lu[k * n + k]
@@ -1240,49 +1297,55 @@ internal func _lamLuFactorF64(_ aBuf: MTLBuffer, _ luBuf: MTLBuffer, _ pivBuf: M
     }
     for idx in 0..<nn {
         if !lu[idx].isFinite {
-            _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
-            for z in 0..<nn { _lamWriteF64Buf(luBuf, z, 0.0) }
-            return
+            for i in 0..<n { perm[i] = Int32(i) }
+            return ([Double](repeating: 0.0, count: nn), perm, LaminateFault.nonfinite.rawValue)
         }
-        _lamWriteF64Buf(luBuf, idx, lu[idx])
     }
+    return (lu, perm, 0)
 }
 
-internal func _lamLuSolveFactoredF64(_ luBuf: MTLBuffer, _ pivBuf: MTLBuffer, _ bBuf: MTLBuffer, _ xBuf: MTLBuffer, _ n: Int, _ transpose: Bool, _ faultBuf: MTLBuffer) {
+private func _lamLuSolveFactoredRowMajor(
+    _ lu: [Double],
+    _ perm: [Int32],
+    _ bBuf: MTLBuffer,
+    _ xBuf: MTLBuffer,
+    _ n: Int,
+    _ transpose: Bool,
+    _ faultBuf: MTLBuffer
+) {
     if n < 0 { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
     if n == 0 { return }
-    let nn = n * n
-    let pivPtr = pivBuf.contents().assumingMemoryBound(to: Int32.self)
-    var b = [Double](repeating: 0.0, count: n)
-    var lu = [Double](repeating: 0.0, count: nn)
+    let (nn, ovf) = n.multipliedReportingOverflow(by: n)
+    if ovf || lu.count < nn || perm.count < n {
+        _lamOrFault(faultBuf, LaminateFault.oob.rawValue)
+        _lamZeroF64Buf(xBuf, n)
+        return
+    }
+    let b = _lamCopyF64FromBuf(bBuf, n)
     for i in 0..<n {
-        if pivPtr[i] < 0 || Int(pivPtr[i]) >= n {
+        if perm[i] < 0 || Int(perm[i]) >= n {
             _lamOrFault(faultBuf, LaminateFault.oob.rawValue)
-            for z in 0..<n { _lamWriteF64Buf(xBuf, z, 0.0) }
+            _lamZeroF64Buf(xBuf, n)
             return
         }
-        let bv = _lamReadF64Buf(bBuf, i)
-        if !bv.isFinite {
+        if !b[i].isFinite {
             _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
-            for z in 0..<n { _lamWriteF64Buf(xBuf, z, 0.0) }
+            _lamZeroF64Buf(xBuf, n)
             return
         }
-        b[i] = bv
     }
     for idx in 0..<nn {
-        let v = _lamReadF64Buf(luBuf, idx)
-        if !v.isFinite {
+        if !lu[idx].isFinite {
             _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
-            for z in 0..<n { _lamWriteF64Buf(xBuf, z, 0.0) }
+            _lamZeroF64Buf(xBuf, n)
             return
         }
-        lu[idx] = v
     }
     var y = [Double](repeating: 0.0, count: n)
     var x = [Double](repeating: 0.0, count: n)
     if !transpose {
         for i in 0..<n {
-            var s = b[Int(pivPtr[i])]
+            var s = b[Int(perm[i])]
             let ri = i * n
             for j in 0..<i { s -= lu[ri + j] * y[j] }
             y[i] = s
@@ -1296,7 +1359,7 @@ internal func _lamLuSolveFactoredF64(_ luBuf: MTLBuffer, _ pivBuf: MTLBuffer, _ 
             let d = lu[ri + i]
             if d == 0.0 || !d.isFinite {
                 _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
-                for z in 0..<n { _lamWriteF64Buf(xBuf, z, 0.0) }
+                _lamZeroF64Buf(xBuf, n)
                 return
             }
             x[i] = s / d
@@ -1308,7 +1371,7 @@ internal func _lamLuSolveFactoredF64(_ luBuf: MTLBuffer, _ pivBuf: MTLBuffer, _ 
             let d = lu[i * n + i]
             if d == 0.0 || !d.isFinite {
                 _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
-                for z in 0..<n { _lamWriteF64Buf(xBuf, z, 0.0) }
+                _lamZeroF64Buf(xBuf, n)
                 return
             }
             y[i] = s / d
@@ -1321,32 +1384,226 @@ internal func _lamLuSolveFactoredF64(_ luBuf: MTLBuffer, _ pivBuf: MTLBuffer, _ 
             }
             z[i] = s
         }
-        for i in 0..<n { x[Int(pivPtr[i])] = z[i] }
+        for i in 0..<n { x[Int(perm[i])] = z[i] }
     }
     for i in 0..<n {
         if !x[i].isFinite {
             _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
-            for z in 0..<n { _lamWriteF64Buf(xBuf, z, 0.0) }
+            _lamZeroF64Buf(xBuf, n)
             return
         }
-        _lamWriteF64Buf(xBuf, i, x[i])
     }
+    _lamCopyF64ToBuf(x, xBuf, n)
 }
 
-internal func _lamLuSolveF64(_ device: MTLDevice, _ aBuf: MTLBuffer, _ bBuf: MTLBuffer, _ xBuf: MTLBuffer, _ n: Int, _ faultBuf: MTLBuffer) throws {
-    if n < 0 { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
+#if canImport(Darwin)
+private func _lamLuFactorAccelerateColMajor(
+    _ lapack: _LamAccelerateLapack,
+    _ aRow: [Double],
+    _ n: Int,
+    _ normA: Double
+) -> (colLU: [Double], ipiv64: [Int64], fault: UInt32)? {
+    let prev = lapack.getThreading()
+    guard lapack.setThreading(_lamBlasThreadingSingleThreaded) == 0 else {
+        return nil
+    }
+    defer { _ = lapack.setThreading(prev) }
+
+    let nn = n * n
+    // Transpose row-major A into column-major colLU so dgetrf performs row partial pivoting
+    // (P * A = L * U), matching VM/C99 pivots and G6 near-singular thresholds.
+    var colLU = [Double](repeating: 0.0, count: nn)
+    for i in 0..<n {
+        let ri = i * n
+        for j in 0..<n {
+            colLU[j * n + i] = aRow[ri + j]
+        }
+    }
+    var ipiv64 = [Int64](repeating: 0, count: n)
+    var m64 = Int64(n)
+    var n64 = Int64(n)
+    var lda64 = Int64(n)
+    var info64: Int64 = 0
+    lapack.dgetrf64(&m64, &n64, &colLU, &lda64, &ipiv64, &info64)
+    if info64 < 0 {
+        return ([], [], LaminateFault.oob.rawValue)
+    }
+    if info64 > 0 {
+        return ([], [], LaminateFault.noConverge.rawValue)
+    }
+    let pivTol = 1e-14 * normA
+    for i in 0..<n {
+        let uii = abs(colLU[i * n + i])
+        if !uii.isFinite || uii <= pivTol {
+            return ([], [], LaminateFault.noConverge.rawValue)
+        }
+    }
+    for idx in 0..<nn {
+        if !colLU[idx].isFinite {
+            return ([], [], LaminateFault.nonfinite.rawValue)
+        }
+    }
+    return (colLU, ipiv64, 0)
+}
+#endif
+
+internal func _lamLuFactorF64(_ aBuf: MTLBuffer, _ luBuf: MTLBuffer, _ pivBuf: MTLBuffer, _ n: Int, _ faultBuf: MTLBuffer) {
+    if n < 0 || n > Int(Int32.max) { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
+    let pivPtr = pivBuf.contents().assumingMemoryBound(to: Int32.self)
+    for i in 0..<n { pivPtr[i] = Int32(i) }
     if n == 0 { return }
-    let luTmp = try _lamAllocBuffer(device: device, byteCount: Swift.max(1, n * n) * 8)
-    let pivTmp = try _lamAllocBuffer(device: device, byteCount: Swift.max(1, n) * 4)
-    let localFlt = try _lamAllocBuffer(device: device, byteCount: 4)
-    _lamLuFactorF64(aBuf, luTmp, pivTmp, n, localFlt)
-    let lf = _lamLoadHost(localFlt, offset: 0, as: UInt32.self)
-    if lf != 0 {
-        _lamOrFault(faultBuf, lf)
-        for z in 0..<n { _lamWriteF64Buf(xBuf, z, 0.0) }
+    let (nn, ovf) = n.multipliedReportingOverflow(by: n)
+    if ovf { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
+
+    let aRow = _lamCopyF64FromBuf(aBuf, nn)
+    var normA = 0.0
+    for idx in 0..<nn {
+        let v = aRow[idx]
+        if !v.isFinite {
+            _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
+            _lamZeroF64Buf(luBuf, nn)
+            return
+        }
+        let av = abs(v)
+        if av > normA { normA = av }
+    }
+    if normA == 0.0 {
+        _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
+        _lamZeroF64Buf(luBuf, nn)
         return
     }
-    _lamLuSolveFactoredF64(luTmp, pivTmp, bBuf, xBuf, n, false, faultBuf)
+
+#if canImport(Darwin)
+    if let lapack = _LamAccelerateLapack.shared,
+       let res = _lamLuFactorAccelerateColMajor(lapack, aRow, n, normA) {
+        if res.fault != 0 {
+            _lamOrFault(faultBuf, res.fault)
+            _lamZeroF64Buf(luBuf, nn)
+            return
+        }
+        // Convert LAPACK's 1-based sequential row swaps to canonical 0-based permutation
+        // and transpose column-major LU back to canonical row-major P * A = L * U.
+        var perm = [Int32](repeating: 0, count: n)
+        for i in 0..<n { perm[i] = Int32(i) }
+        for k in 0..<n {
+            let p = Int(res.ipiv64[k]) - 1
+            if p < 0 || p >= n {
+                _lamOrFault(faultBuf, LaminateFault.oob.rawValue)
+                _lamZeroF64Buf(luBuf, nn)
+                return
+            }
+            if p != k { perm.swapAt(k, p) }
+        }
+        var luRow = [Double](repeating: 0.0, count: nn)
+        for i in 0..<n {
+            let ri = i * n
+            for j in 0..<n {
+                luRow[ri + j] = res.colLU[j * n + i]
+            }
+        }
+        for i in 0..<n { pivPtr[i] = perm[i] }
+        _lamCopyF64ToBuf(luRow, luBuf, nn)
+        return
+    }
+#endif
+
+    let (luRow, perm, flt) = _lamLuFactorPureSwift(aRow, n, normA)
+    if flt != 0 {
+        _lamOrFault(faultBuf, flt)
+        _lamZeroF64Buf(luBuf, nn)
+        return
+    }
+    for i in 0..<n { pivPtr[i] = perm[i] }
+    _lamCopyF64ToBuf(luRow, luBuf, nn)
+}
+
+internal func _lamLuSolveFactoredF64(_ luBuf: MTLBuffer, _ pivBuf: MTLBuffer, _ bBuf: MTLBuffer, _ xBuf: MTLBuffer, _ n: Int, _ transpose: Bool, _ faultBuf: MTLBuffer) {
+    if n < 0 { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
+    if n == 0 { return }
+    let (nn, ovf) = n.multipliedReportingOverflow(by: n)
+    if ovf { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
+    let pivPtr = pivBuf.contents().assumingMemoryBound(to: Int32.self)
+    var perm = [Int32](repeating: 0, count: n)
+    for i in 0..<n { perm[i] = pivPtr[i] }
+    let lu = _lamCopyF64FromBuf(luBuf, nn)
+    _lamLuSolveFactoredRowMajor(lu, perm, bBuf, xBuf, n, transpose, faultBuf)
+}
+
+internal func _lamLuSolveF64(_ device: MTLDevice, _ aBuf: MTLBuffer, _ bBuf: MTLBuffer, _ xBuf: MTLBuffer, _ n: Int, _ faultBuf: MTLBuffer) {
+    if n < 0 { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
+    if n == 0 { return }
+    let (nn, ovf) = n.multipliedReportingOverflow(by: n)
+    if ovf { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
+
+    let aRow = _lamCopyF64FromBuf(aBuf, nn)
+    var normA = 0.0
+    for idx in 0..<nn {
+        let v = aRow[idx]
+        if !v.isFinite {
+            _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
+            _lamZeroF64Buf(xBuf, n)
+            return
+        }
+        let av = abs(v)
+        if av > normA { normA = av }
+    }
+    if normA == 0.0 {
+        _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
+        _lamZeroF64Buf(xBuf, n)
+        return
+    }
+
+#if canImport(Darwin)
+    if let lapack = _LamAccelerateLapack.shared,
+       let res = _lamLuFactorAccelerateColMajor(lapack, aRow, n, normA) {
+        if res.fault != 0 {
+            _lamOrFault(faultBuf, res.fault)
+            _lamZeroF64Buf(xBuf, n)
+            return
+        }
+        var b = _lamCopyF64FromBuf(bBuf, n)
+        for i in 0..<n {
+            if !b[i].isFinite {
+                _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
+                _lamZeroF64Buf(xBuf, n)
+                return
+            }
+        }
+        let prev = lapack.getThreading()
+        if lapack.setThreading(_lamBlasThreadingSingleThreaded) == 0 {
+            defer { _ = lapack.setThreading(prev) }
+            var trans: Int8 = Int8(UInt8(ascii: "N"))
+            var n64 = Int64(n)
+            var nrhs64: Int64 = 1
+            var lda64 = Int64(n)
+            var ldb64 = Int64(n)
+            var info64: Int64 = 0
+            lapack.dgetrs64(&trans, &n64, &nrhs64, res.colLU, &lda64, res.ipiv64, &b, &ldb64, &info64)
+            if info64 != 0 {
+                _lamOrFault(faultBuf, info64 < 0 ? LaminateFault.oob.rawValue : LaminateFault.noConverge.rawValue)
+                _lamZeroF64Buf(xBuf, n)
+                return
+            }
+            for i in 0..<n {
+                if !b[i].isFinite {
+                    _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
+                    _lamZeroF64Buf(xBuf, n)
+                    return
+                }
+            }
+            _lamCopyF64ToBuf(b, xBuf, n)
+            return
+        }
+    }
+#endif
+
+    let (luRow, perm, flt) = _lamLuFactorPureSwift(aRow, n, normA)
+    if flt != 0 {
+        _lamOrFault(faultBuf, flt)
+        _lamZeroF64Buf(xBuf, n)
+        return
+    }
+    _lamLuSolveFactoredRowMajor(luRow, perm, bBuf, xBuf, n, false, faultBuf)
 }
 
 internal func _lamScatterAddReduce(
@@ -2416,7 +2673,7 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
 				bodyInd = indent + "    "
 			}
-			fmt.Fprintf(sb, "%stry _lamLuSolveF64(self.device, %s, %s, %s, %s, _faultBuf)\n",
+			fmt.Fprintf(sb, "%s_lamLuSolveF64(self.device, %s, %s, %s, %s, _faultBuf)\n",
 				bodyInd, resolveBuf(st.BufIDs[0]), resolveBuf(st.BufIDs[1]), resolveBuf(st.OutBufIDs[0]), nExpr)
 			if len(st.HostPreds) > 0 {
 				fmt.Fprintf(sb, "%s}\n", indent)
