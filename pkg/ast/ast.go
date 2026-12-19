@@ -1595,7 +1595,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							return argTags[0], nil
 						}
 						return "", nil
-					case OpLuFactor:
+					case OpLuFactor, OpEvolveCheckpointed, OpEvolveBwd:
 						return "Tuple", nil
 					case OpLuSolve, OpLuSolveFactored, OpPcg, OpBicgstab:
 						return "Array:Float", nil

@@ -2783,24 +2783,57 @@ func (p *scalaLayParser) buildSolverSend(tok scalaToken, mName string, callTArgs
 		res.CallTypeArgs = callTArgs
 		return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)
 
-	case "evolve":
+	case "evolve", "evolveCheckpointed":
 		if len(clauses) < 2 {
-			return Expr{}, p.errAt(tok, "'Solver.evolve(state0, steps, checkpoints) { s => ... }' expects '(state0, steps, checkpoints)' followed by a step closure")
+			return Expr{}, p.errAt(tok, "'Solver.%s(state0, steps, checkpoints) { s => ... }' expects '(state0, steps, checkpoints)' followed by a step closure", mName)
 		}
 		c0Exprs, c0Names, namedCnt0 := extractArgExprsAndNames(clauses[0])
 		c1Exprs, c1Names, namedCnt1 := extractArgExprsAndNames(clauses[1])
 		if len(c0Exprs) != 3 || len(c1Exprs) != 1 || len(c1Names) > 0 {
-			return Expr{}, p.errAt(tok, "'Solver.evolve(state0, steps, checkpoints) { s => ... }' expects 3 arguments and 1 step closure")
+			return Expr{}, p.errAt(tok, "'Solver.%s(state0, steps, checkpoints) { s => ... }' expects 3 arguments and 1 step closure", mName)
 		}
 		if len(c0Names) > 0 {
 			var err error
-			c0Exprs, err = ReorderNamedArgs([]string{"state0", "steps", "checkpoints"}, c0Exprs, c0Names, "Solver.evolve")
+			c0Exprs, err = ReorderNamedArgs([]string{"state0", "steps", "checkpoints"}, c0Exprs, c0Names, "Solver."+mName)
 			if err != nil {
 				return Expr{}, p.errAt(tok, "%s", err.Error())
 			}
 		}
 		fnArg := p.untupleLambdaForUnaryCombinator(c1Exprs[0])
-		res := p.withSpan(MakePrimSend(DialectScala, OpEvolve, &c0Exprs[0], c0Exprs[1], c0Exprs[2], fnArg), tok)
+		op := OpEvolve
+		if mName == "evolveCheckpointed" {
+			op = OpEvolveCheckpointed
+		}
+		res := p.withSpan(MakePrimSend(DialectScala, op, &c0Exprs[0], c0Exprs[1], c0Exprs[2], fnArg), tok)
+		res.NamedArgCount = namedCnt0 + namedCnt1
+		res.CallTypeArgs = callTArgs
+		return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)
+
+	case "evolveBwd":
+		if len(clauses) < 2 {
+			return Expr{}, p.errAt(tok, "'Solver.evolveBwd(anchors, dOut, steps, checkpoints)(stepFwd = ..., stepBwd = ...)' expects 2 parameter clauses")
+		}
+		c0Exprs, c0Names, namedCnt0 := extractArgExprsAndNames(clauses[0])
+		c1Exprs, c1Names, namedCnt1 := extractArgExprsAndNames(clauses[1])
+		if len(c0Exprs) != 4 || len(c1Exprs) != 2 {
+			return Expr{}, p.errAt(tok, "'Solver.evolveBwd' expects '(anchors, dOut, steps, checkpoints)(stepFwd, stepBwd)', got (%d args)(%d args)", len(c0Exprs), len(c1Exprs))
+		}
+		if len(c0Names) > 0 {
+			var err error
+			c0Exprs, err = ReorderNamedArgs([]string{"anchors", "dOut", "steps", "checkpoints"}, c0Exprs, c0Names, "Solver.evolveBwd")
+			if err != nil {
+				return Expr{}, p.errAt(tok, "%s", err.Error())
+			}
+		}
+		if len(c1Names) > 0 {
+			var err error
+			c1Exprs, err = ReorderNamedArgs([]string{"stepFwd", "stepBwd"}, c1Exprs, c1Names, "Solver.evolveBwd")
+			if err != nil {
+				return Expr{}, p.errAt(tok, "%s", err.Error())
+			}
+		}
+		fwdArg := p.untupleLambdaForUnaryCombinator(c1Exprs[0])
+		res := p.withSpan(MakePrimSend(DialectScala, OpEvolveBwd, &c0Exprs[0], c0Exprs[1], c0Exprs[2], c0Exprs[3], fwdArg, c1Exprs[1]), tok)
 		res.NamedArgCount = namedCnt0 + namedCnt1
 		res.CallTypeArgs = callTArgs
 		return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)

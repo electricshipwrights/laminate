@@ -2966,14 +2966,18 @@ func (bc *layBodyChecker) checkPrimSend(
 		}
 		return layTypedVal{ty: xt}, nil
 
-	case OpEvolve:
-		s0v, err := bc.checkExpr(e.Receiver, env, expected, inClosure)
+	case OpEvolve, OpEvolveCheckpointed:
+		var s0Exp *LayType
+		if op == OpEvolve {
+			s0Exp = expected
+		}
+		s0v, err := bc.checkExpr(e.Receiver, env, s0Exp, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
 		st := s0v.ty.Deref()
 		if st.HasView() {
-			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.evolve' state cannot be an unmaterialized 'View' ('%s')", st.String())
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'%s' state cannot be an unmaterialized 'View' ('%s')", op.Format(DialectScala), st.String())
 		}
 		i32Ty := LayType{Kind: LayI32}
 		stepsV, err := bc.checkExpr(&e.Args[0], env, &i32Ty, inClosure)
@@ -2981,23 +2985,160 @@ func (bc *layBodyChecker) checkPrimSend(
 			return layTypedVal{}, err
 		}
 		if _, err := unifyLayTypes(stepsV.ty, i32Ty); err != nil {
-			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'Solver.evolve' steps must have type I32, got '%s'", stepsV.ty.String())
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'%s' steps must have type I32, got '%s'", op.Format(DialectScala), stepsV.ty.String())
 		}
 		cpV, err := bc.checkExpr(&e.Args[1], env, &i32Ty, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
 		if cpV.constInt == nil || *cpV.constInt < 1 {
-			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'Solver.evolve' checkpoints must be a compile-time integer literal >= 1")
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'%s' checkpoints must be a compile-time integer literal >= 1", op.Format(DialectScala))
 		}
 		stepOut, err := bc.checkLambdaExpr(&e.Args[2], []LayType{st}, env, &st, false)
 		if err != nil {
 			return layTypedVal{}, err
 		}
 		if _, err := unifyLayTypes(stepOut, st); err != nil {
-			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'Solver.evolve' step closure must return '%s', got '%s'", st.String(), stepOut.String())
+			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'%s' step closure must return '%s', got '%s'", op.Format(DialectScala), st.String(), stepOut.String())
 		}
-		return layTypedVal{ty: st}, nil
+		if op == OpEvolve {
+			return layTypedVal{ty: st}, nil
+		}
+		cDim := LayDimArg{IntVal: int(*cpV.constInt)}
+		var ancTys []LayType
+		var collectAnc func(t LayType)
+		collectAnc = func(t LayType) {
+			t = t.Deref()
+			if t.Kind == LayTuple && !t.IsValueType() {
+				for _, el := range t.Elems {
+					collectAnc(el)
+				}
+				return
+			}
+			if t.Kind == LayContainer {
+				for _, f := range t.Fields {
+					collectAnc(f.Type)
+				}
+				return
+			}
+			if t.Kind == LayBuf {
+				el := t.Elem.Deref()
+				ancTys = append(ancTys, LayType{Kind: LayBuf2D, Elem: &el, Rows: cDim, Cols: t.Dim})
+				return
+			}
+			if t.Kind == LayBuf2D {
+				el := t.Elem.Deref()
+				// Flat 1D length for a 2D state slot uses a symbolic product dim string when non-concrete.
+				var flatDim LayDimArg
+				if t.Rows.IntVal > 0 && t.Cols.IntVal > 0 {
+					flatDim = LayDimArg{IntVal: t.Rows.IntVal * t.Cols.IntVal}
+				} else {
+					flatDim = LayDimArg{Sym: t.Rows.String() + "*" + t.Cols.String()}
+				}
+				ancTys = append(ancTys, LayType{Kind: LayBuf2D, Elem: &el, Rows: cDim, Cols: flatDim})
+				return
+			}
+			ancTys = append(ancTys, LayType{Kind: LayBuf, Elem: &t, Dim: cDim})
+		}
+		collectAnc(st)
+		if len(ancTys) == 0 {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.evolveCheckpointed' state '%s' must contain at least one leaf", st.String())
+		}
+		var ancRet LayType
+		if len(ancTys) == 1 {
+			ancRet = ancTys[0]
+		} else {
+			cur := ancTys[len(ancTys)-1]
+			for i := len(ancTys) - 2; i >= 0; i-- {
+				cur = LayType{Kind: LayTuple, Elems: []LayType{ancTys[i], cur}}
+			}
+			ancRet = cur
+		}
+		return layTypedVal{ty: LayType{Kind: LayTuple, Elems: []LayType{st, ancRet}}}, nil
+
+	case OpEvolveBwd:
+		ancV, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		dOutV, err := bc.checkExpr(&e.Args[0], env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		i32Ty := LayType{Kind: LayI32}
+		stepsV, err := bc.checkExpr(&e.Args[1], env, &i32Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(stepsV.ty, i32Ty); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'Solver.evolveBwd' steps must have type I32, got '%s'", stepsV.ty.String())
+		}
+		cpV, err := bc.checkExpr(&e.Args[2], env, &i32Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if cpV.constInt == nil || *cpV.constInt < 1 {
+			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'Solver.evolveBwd' checkpoints must be a compile-time integer literal >= 1")
+		}
+		cDim := LayDimArg{IntVal: int(*cpV.constInt)}
+		ancIdx := 0
+		var mapAncType func(a LayType) (LayType, error)
+		mapAncType = func(a LayType) (LayType, error) {
+			a = a.Deref()
+			switch a.Kind {
+			case LayTuple:
+				els := make([]LayType, len(a.Elems))
+				for i, el := range a.Elems {
+					mapped, err := mapAncType(el)
+					if err != nil {
+						return LayType{}, err
+					}
+					els[i] = mapped
+				}
+				return LayType{Kind: LayTuple, Elems: els}, nil
+			case LayBuf2D:
+				idx := ancIdx
+				ancIdx++
+				if !a.Rows.Equal(cDim) {
+					return LayType{}, bc.errAtExpr(*e.Receiver, "'Solver.evolveBwd' anchor %d rows must match checkpoints %d, got '%s'", idx, *cpV.constInt, a.String())
+				}
+				el := a.Elem.Deref()
+				return LayType{Kind: LayBuf, Elem: &el, Dim: a.Cols}, nil
+			case LayBuf:
+				idx := ancIdx
+				ancIdx++
+				if !a.Dim.Equal(cDim) {
+					return LayType{}, bc.errAtExpr(*e.Receiver, "'Solver.evolveBwd' host anchor %d length must match checkpoints %d, got '%s'", idx, *cpV.constInt, a.String())
+				}
+				return a.Elem.Deref(), nil
+			default:
+				return LayType{}, bc.errAtExpr(*e.Receiver, "'Solver.evolveBwd' anchor %d must be Buf2D[T, C, N] or Buf[T, C], got '%s'", ancIdx, a.String())
+			}
+		}
+		flatSTy, err := mapAncType(ancV.ty)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		fwdOut, err := bc.checkLambdaExpr(&e.Args[3], []LayType{flatSTy}, env, &flatSTy, false)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(fwdOut, flatSTy); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[3], "'Solver.evolveBwd' stepFwd must return '%s', got '%s'", flatSTy.String(), fwdOut.String())
+		}
+		dOutTy := dOutV.ty.Deref()
+		bwdOut, err := bc.checkLambdaExpr(&e.Args[4], []LayType{flatSTy, dOutTy}, env, nil, false)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		bwdOut = bwdOut.Deref()
+		if bwdOut.Kind != LayTuple || len(bwdOut.Elems) != 2 {
+			return layTypedVal{}, bc.errAtExpr(e.Args[4], "'Solver.evolveBwd' stepBwd must return '(dS, dOuter)', got '%s'", bwdOut.String())
+		}
+		if _, err := unifyLayTypes(bwdOut.Elems[0], dOutTy); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[4], "'Solver.evolveBwd' stepBwd dS '%s' must match dOut '%s'", bwdOut.Elems[0].String(), dOutTy.String())
+		}
+		return layTypedVal{ty: LayType{Kind: LayTuple, Elems: []LayType{dOutTy, bwdOut.Elems[1].Deref()}}}, nil
 
 	case OpToF32, OpToF64:
 		rv, err := bc.checkExpr(e.Receiver, env, nil, inClosure)

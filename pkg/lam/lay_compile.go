@@ -1117,6 +1117,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	usesDF64 := false
 	usesDD64 := false
 	usesLU := false
+	usesScatter := false
 	stageCounter := 0
 	var stageHelpers []string
 
@@ -1603,6 +1604,165 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				if err != nil {
 					return err
 				}
+
+			case LayStmtScatterAdd:
+				usesScatter = true
+				ensureBufAllocatedC(indent, st.OutBufID, st.OutElemShape, st.OutDim)
+				mExpr := layDimCExpr(st.Views[0].Dim, hostExprC)
+				nExpr := layDimCExpr(st.OutDim, hostExprC)
+				srcSh := DefaultConcreteShape(st.Views[0].ElemShape)
+				peNames, peShapes := buildPlyParamList(st.BlockPars, []Shape{srcSh}, st.HostCaps, st.HostCapShapes, st.BufCaps)
+				retSh := st.ScatterPairShape
+				peRes, err := PartialEvalBody(plan.Corpus, st.PlyBody, false, Shape{}, peNames, peShapes, PEOptions{
+					HoistInlineConstArrays:   true,
+					ReturnShape:              &retSh,
+					ForbidRuntimeBufferLoops: true,
+				})
+				if err != nil {
+					return err
+				}
+				stageCounter++
+				scID := stageCounter
+				comp := newCompiler(peRes.Corpus, target)
+				comp.fnName = fmt.Sprintf("%s_sca_%d", fnName, scID)
+				comp.knownConsts = peRes.KnownConsts
+				comp.pushHeapScope()
+
+				env := &symEnv{vars: make(map[string]SymVal)}
+				vs, err := readLayViewElemSym(comp, reg, st.Views[0], "_gid", mExpr, hostExprC)
+				if err != nil {
+					return err
+				}
+				env.vars[st.BlockPars[0]] = vs
+				for i, hc := range st.HostCaps {
+					env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hc, hc+"_flt", hc+"_eflt", st.HostCapShapes[i])
+				}
+				for _, bc := range st.BufCaps {
+					bLen := layDimCExpr(bc.Dim, hostExprC)
+					elSh := bc.ElemShape
+					bID := bc.BufID
+					env.vars[bc.VarName] = SymVal{
+						Kind:  KindArray,
+						Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
+						Arr: &SymArray{
+							Len:       bc.Dim.Concrete,
+							LenExpr:   bLen,
+							ElemShape: elSh,
+							ElemAt: func(cc *compiler, idx string) (SymVal, error) {
+								return readGuardedLayBufElemSym(cc, reg, fmt.Sprintf("%s[%s]", bID, idx), bLen, elSh), nil
+							},
+						},
+					}
+				}
+				resSym, err := comp.evalBody(peRes.Body, env)
+				if err != nil {
+					return err
+				}
+				var faults []string
+				faults = append(faults, comp.viewFaults...)
+				if err := emitScatterAddWritePairs(comp, resSym, st, fmt.Sprintf("_sc_idx_%d", scID), fmt.Sprintf("_sc_del_%d", scID), "_gid", &faults); err != nil {
+					return err
+				}
+				comp.emitThreadFaultCommit(faults)
+				comp.popAndEmitHeapScope()
+				addConstDecls(comp)
+
+				leaves := layFloatLeafLayouts(st.OutElemShape, target)
+				elemSz, _ := LayElemLayout(st.OutElemShape, target)
+				isTargetCInt := 0
+				if target == TargetC {
+					isTargetCInt = 1
+				}
+				var leafInits []string
+				for _, lf := range leaves {
+					f64i := 0
+					if lf.IsF64 {
+						f64i = 1
+					}
+					leafInits = append(leafInits, fmt.Sprintf("{%d, %d}", lf.ByteOff, f64i))
+				}
+				emitBody(indent, "{")
+				emitBody(indent+1, "int32_t _sc_m_%d = (int32_t)(%s);", scID, mExpr)
+				emitBody(indent+1, "int32_t _sc_n_%d = (int32_t)(%s);", scID, nExpr)
+				emitBody(indent+1, "static const lam_float_leaf_t _sc_lf_%d[%d] = { %s };", scID, len(leaves), strings.Join(leafInits, ", "))
+				emitBody(indent+1, "if (_sc_m_%d < 0 || _sc_n_%d < 0) {", scID, scID)
+				emitBody(indent+2, "*fault_bits |= LAM_FAULT_OOB;")
+				emitBody(indent+1, "} else if (_sc_m_%d == 0) {", scID)
+				for _, zl := range emitZeroLenShift3DFaultLinesC(st.Views, "*fault_bits") {
+					emitBody(indent+2, "%s", zl)
+				}
+				emitBody(indent+2, "lam_scatter_add_reduce(%s, %s, NULL, NULL, _sc_n_%d, 0, (size_t)%d, _sc_lf_%d, %d, %d, fault_bits);",
+					st.ScatterDestBufID, st.OutBufID, scID, elemSz, scID, len(leaves), isTargetCInt)
+				emitBody(indent+1, "} else {")
+				emitBody(indent+2, "int64_t _sc_e64_%d = (int64_t)_sc_m_%d * (int64_t)%d;", scID, scID, st.ScatterK)
+				emitBody(indent+2, "if (_sc_e64_%d > INT32_MAX) { *fault_bits |= LAM_FAULT_OOB; } else {", scID)
+				emitBody(indent+3, "int32_t _sc_e_%d = (int32_t)_sc_e64_%d;", scID, scID)
+				emitBody(indent+3, "int32_t* _sc_idx_%d = (int32_t*)malloc((size_t)_sc_e_%d * sizeof(int32_t));", scID, scID)
+				emitBody(indent+3, "%s* _sc_del_%d = (%s*)malloc((size_t)_sc_e_%d * sizeof(%s));",
+					reg.cType(st.OutElemShape), scID, reg.cType(st.OutElemShape), scID, reg.cType(st.OutElemShape))
+				for _, cl := range comp.constLines {
+					emitBody(indent+3, "%s", strings.TrimSpace(cl))
+				}
+				emitBody(indent+3, "for (int _gid = 0; _gid < _sc_m_%d; _gid++) {", scID)
+				for _, ln := range comp.lines {
+					emitBody(indent+4, "%s", strings.TrimLeft(ln, " "))
+				}
+				emitBody(indent+3, "}")
+				emitBody(indent+3, "lam_scatter_add_reduce(%s, %s, _sc_idx_%d, _sc_del_%d, _sc_n_%d, _sc_e_%d, (size_t)%d, _sc_lf_%d, %d, %d, fault_bits);",
+					st.ScatterDestBufID, st.OutBufID, scID, scID, scID, scID, elemSz, scID, len(leaves), isTargetCInt)
+				emitBody(indent+3, "free(_sc_idx_%d); free(_sc_del_%d);", scID, scID)
+				emitBody(indent+2, "}")
+				emitBody(indent+1, "}")
+				emitBody(indent, "}")
+
+			case LayStmtEvolve:
+				for i, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						ensureBufAllocatedC(indent, sl.InID, sl.ElemShape, sl.Dim)
+						ensureBufAllocatedC(indent, sl.OutID, sl.ElemShape, sl.Dim)
+						if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+							ensureBufAllocatedC(indent, st.EvolveAnchorBufIDs[i], sl.ElemShape, plan.Bufs[st.EvolveAnchorBufIDs[i]].Dim)
+						}
+					} else if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+						ensureBufAllocatedC(indent, st.EvolveAnchorBufIDs[i], sl.HostShape, plan.Bufs[st.EvolveAnchorBufIDs[i]].Dim)
+					}
+				}
+				stageCounter++
+				err := emitLayEvolveLoop(
+					st, stageCounter, target, reg, hostExprC, emitBody, indent,
+					func(subIndent int) error { return emitStmtsC(st.EvolveStepStmts, subIndent) },
+				)
+				if err != nil {
+					return err
+				}
+
+			case LayStmtEvolveBwd:
+				usesScatter = true
+				for _, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						ensureBufAllocatedC(indent, sl.InID, sl.ElemShape, sl.Dim)
+					}
+				}
+				for _, sl := range st.EvolveBwdCotSlots {
+					if sl.IsBuf {
+						ensureBufAllocatedC(indent, sl.InID, sl.ElemShape, sl.Dim)
+						ensureBufAllocatedC(indent, sl.OutID, sl.ElemShape, sl.Dim)
+					}
+				}
+				for _, sl := range st.EvolveBwdOuterSlots {
+					if sl.IsBuf {
+						ensureBufAllocatedC(indent, sl.OutID, sl.ElemShape, sl.Dim)
+					}
+				}
+				stageCounter++
+				err := emitLayEvolveBwdLoop(
+					st, stageCounter, target, reg, hostExprC, emitBody, indent,
+					func(subIndent int) error { return emitStmtsC(st.EvolveStepStmts, subIndent) },
+					func(subIndent int) error { return emitStmtsC(st.EvolveBwdStepStmts, subIndent) },
+				)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -1708,6 +1868,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	}
 	if usesLU {
 		src.WriteString("\n" + cLayLUHelpers + "\n")
+	}
+	if usesScatter {
+		src.WriteString("\n" + cLayScatterHelpers + "\n")
 	}
 	for _, sh := range stageHelpers {
 		src.WriteString("\n" + sh + "\n")
@@ -2408,6 +2571,864 @@ func emitLayConvergeLoop(
 			copyBuf(in1, sl.OutID, sl.InID, sl.ElemShape, sl.Dim)
 		} else {
 			copyHost(in1, sl.OutID, sl.InID, sl.HostShape, p+"flt")
+		}
+	}
+	emit(indent, "}")
+	return nil
+}
+
+func emitScatterAddWritePairs(
+	comp *compiler,
+	resSym SymVal,
+	st LayStmt,
+	idxBuf string,
+	deltaBuf string,
+	gidExpr string,
+	faults *[]string,
+) error {
+	var err error
+	resSym, err = comp.coerceSymToShape(resSym, st.ScatterPairShape)
+	if err != nil {
+		return err
+	}
+	if resSym.FaultExpr != "" {
+		*faults = append(*faults, resSym.FaultExpr)
+	}
+	writeOne := func(pair SymVal, slotExpr string) error {
+		if pair.FaultExpr != "" {
+			*faults = append(*faults, pair.FaultExpr)
+		}
+		if pair.Kind != KindPair || pair.Left == nil || pair.Right == nil {
+			return fmt.Errorf("scatterAdd internal error: expected pair (I32, C), got %v", pair.Kind)
+		}
+		if err := writeSymToTypedLVal(comp, fmt.Sprintf("%s[%s]", idxBuf, slotExpr), *pair.Left, ScalarShape(KindInt), faults); err != nil {
+			return err
+		}
+		if err := writeSymToTypedLVal(comp, fmt.Sprintf("%s[%s]", deltaBuf, slotExpr), *pair.Right, st.OutElemShape, faults); err != nil {
+			return err
+		}
+		return nil
+	}
+	if !st.ScatterIsArr {
+		return writeOne(resSym, gidExpr)
+	}
+	if resSym.Kind != KindArray || resSym.Arr == nil {
+		return fmt.Errorf("scatterAdd internal error: expected Arr[(I32, C), %d], got %v", st.ScatterK, resSym.Kind)
+	}
+	for k := 0; k < st.ScatterK; k++ {
+		elSym, err := resSym.Arr.ElemAt(comp, strconv.Itoa(k))
+		if err != nil {
+			return err
+		}
+		slotExpr := fmt.Sprintf("((%s) * %d + %d)", gidExpr, st.ScatterK, k)
+		if err := writeOne(elSym, slotExpr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cLayScatterHelpers implements deterministic O(N + E) counting-sort (CSR) + pairwise binary tree
+// segmented reduction for `dest.scatterAdd(src) { x => ... }` with zero float atomics (G5).
+const cLayScatterHelpers = `typedef struct { int32_t byte_off; int32_t is_f64; } lam_float_leaf_t;
+
+static void lam_scatter_add_reduce(
+    const void* dest_raw,
+    void* out_raw,
+    const int32_t* idxs,
+    const void* deltas_raw,
+    int32_t n,
+    int32_t e_count,
+    size_t elem_size,
+    const lam_float_leaf_t* leaves,
+    int32_t n_leaves,
+    int is_target_c,
+    uint32_t* fault_bits
+) {
+    if (n < 0 || e_count < 0) {
+        *fault_bits |= LAM_FAULT_OOB;
+        return;
+    }
+    const uint8_t* dest_b = (const uint8_t*)dest_raw;
+    uint8_t* out_b = (uint8_t*)out_raw;
+    const uint8_t* deltas_b = (const uint8_t*)deltas_raw;
+    if (n > 0 && elem_size > 0) {
+        memcpy(out_b, dest_b, (size_t)n * elem_size);
+        for (int32_t t = 0; t < n; t++) {
+            const uint8_t* dp = out_b + (size_t)t * elem_size;
+            for (int32_t l = 0; l < n_leaves; l++) {
+                if (is_target_c || leaves[l].is_f64) {
+                    double v;
+                    memcpy(&v, dp + leaves[l].byte_off, sizeof(double));
+                    if (!isfinite(v)) { *fault_bits |= LAM_FAULT_NONFINITE; }
+                } else {
+                    float v;
+                    memcpy(&v, dp + leaves[l].byte_off, sizeof(float));
+                    if (!isfinite(v)) { *fault_bits |= LAM_FAULT_NONFINITE; }
+                }
+            }
+        }
+    }
+    if (e_count == 0) {
+        return;
+    }
+    if (n == 0) {
+        *fault_bits |= LAM_FAULT_OOB;
+        return;
+    }
+    int32_t* counts = (int32_t*)calloc((size_t)n, sizeof(int32_t));
+    int32_t* offsets = (int32_t*)malloc((size_t)(n + 1) * sizeof(int32_t));
+    int32_t* cursor = (int32_t*)malloc((size_t)n * sizeof(int32_t));
+    int32_t* order = (int32_t*)malloc((size_t)e_count * sizeof(int32_t));
+    if (!counts || !offsets || !cursor || !order) {
+        free(counts); free(offsets); free(cursor); free(order);
+        *fault_bits |= LAM_FAULT_OOB;
+        return;
+    }
+    for (int32_t e = 0; e < e_count; e++) {
+        int32_t t = idxs[e];
+        if (t < 0 || t >= n) {
+            *fault_bits |= LAM_FAULT_OOB;
+        } else {
+            counts[t]++;
+        }
+    }
+    int32_t max_deg = 0;
+    offsets[0] = 0;
+    for (int32_t t = 0; t < n; t++) {
+        if (counts[t] > max_deg) max_deg = counts[t];
+        cursor[t] = offsets[t];
+        offsets[t + 1] = offsets[t] + counts[t];
+    }
+    for (int32_t e = 0; e < e_count; e++) {
+        int32_t t = idxs[e];
+        if (t >= 0 && t < n) {
+            order[cursor[t]++] = e;
+        }
+    }
+    if (max_deg > 0 && elem_size > 0) {
+        double* tmp_d = (double*)malloc((size_t)max_deg * sizeof(double));
+        float* tmp_f = (float*)malloc((size_t)max_deg * sizeof(float));
+        for (int32_t t = 0; t < n; t++) {
+            int32_t start = offsets[t];
+            int32_t deg = offsets[t + 1] - start;
+            if (deg == 0) continue;
+            uint8_t* op = out_b + (size_t)t * elem_size;
+            for (int32_t l = 0; l < n_leaves; l++) {
+                int32_t boff = leaves[l].byte_off;
+                if (is_target_c || leaves[l].is_f64) {
+                    for (int32_t j = 0; j < deg; j++) {
+                        int32_t e = order[start + j];
+                        memcpy(&tmp_d[j], deltas_b + (size_t)e * elem_size + boff, sizeof(double));
+                    }
+                    int32_t cur = deg;
+                    while (cur > 1) {
+                        int32_t half = cur / 2;
+                        for (int32_t k = 0; k < half; k++) {
+                            tmp_d[k] = tmp_d[2 * k] + tmp_d[2 * k + 1];
+                        }
+                        if (cur & 1) {
+                            tmp_d[half] = tmp_d[cur - 1];
+                        }
+                        cur = (cur + 1) / 2;
+                    }
+                    double base_v;
+                    memcpy(&base_v, op + boff, sizeof(double));
+                    double sum_v = base_v + tmp_d[0];
+                    if (!isfinite(sum_v)) { *fault_bits |= LAM_FAULT_NONFINITE; }
+                    memcpy(op + boff, &sum_v, sizeof(double));
+                } else {
+                    for (int32_t j = 0; j < deg; j++) {
+                        int32_t e = order[start + j];
+                        memcpy(&tmp_f[j], deltas_b + (size_t)e * elem_size + boff, sizeof(float));
+                    }
+                    int32_t cur = deg;
+                    while (cur > 1) {
+                        int32_t half = cur / 2;
+                        for (int32_t k = 0; k < half; k++) {
+                            tmp_f[k] = tmp_f[2 * k] + tmp_f[2 * k + 1];
+                        }
+                        if (cur & 1) {
+                            tmp_f[half] = tmp_f[cur - 1];
+                        }
+                        cur = (cur + 1) / 2;
+                    }
+                    float base_v;
+                    memcpy(&base_v, op + boff, sizeof(float));
+                    float sum_v = base_v + tmp_f[0];
+                    if (!isfinite(sum_v)) { *fault_bits |= LAM_FAULT_NONFINITE; }
+                    memcpy(op + boff, &sum_v, sizeof(float));
+                }
+            }
+        }
+        free(tmp_d);
+        free(tmp_f);
+    }
+    free(counts);
+    free(offsets);
+    free(cursor);
+    free(order);
+}
+
+static int32_t lam_revolve_opt_advance(int32_t rem, int32_t free_slots) {
+    if (free_slots <= 0 || rem <= 1) return rem;
+    int32_t r = 1;
+    while (1) {
+        int64_t b = 1;
+        for (int32_t i = 1; i <= r; i++) {
+            b = (b * (int64_t)(free_slots + 1 + i)) / (int64_t)i;
+            if (b >= (int64_t)rem) break;
+        }
+        if (b >= (int64_t)rem) break;
+        r++;
+    }
+    int64_t adv = 1;
+    for (int32_t i = 1; i <= r; i++) {
+        adv = (adv * (int64_t)(free_slots + i)) / (int64_t)i;
+        if (adv >= (int64_t)rem) break;
+    }
+    if (adv < 1) adv = 1;
+    if (adv >= (int64_t)rem) adv = (int64_t)rem - 1;
+    return (int32_t)adv;
+}
+
+static void lam_accum_float_leaves(
+    void* dst_raw,
+    const void* src_raw,
+    int32_t count,
+    size_t elem_size,
+    const lam_float_leaf_t* leaves,
+    int32_t n_leaves,
+    int is_target_c,
+    uint32_t* fault_bits
+) {
+    if (count <= 0 || elem_size == 0) return;
+    uint8_t* db = (uint8_t*)dst_raw;
+    const uint8_t* sb = (const uint8_t*)src_raw;
+    for (int32_t i = 0; i < count; i++) {
+        uint8_t* dp = db + (size_t)i * elem_size;
+        const uint8_t* sp = sb + (size_t)i * elem_size;
+        for (int32_t l = 0; l < n_leaves; l++) {
+            int32_t boff = leaves[l].byte_off;
+            if (is_target_c || leaves[l].is_f64) {
+                double a, b;
+                memcpy(&a, dp + boff, sizeof(double));
+                memcpy(&b, sp + boff, sizeof(double));
+                double s = a + b;
+                if (!isfinite(s)) *fault_bits |= LAM_FAULT_NONFINITE;
+                memcpy(dp + boff, &s, sizeof(double));
+            } else {
+                float a, b;
+                memcpy(&a, dp + boff, sizeof(float));
+                memcpy(&b, sp + boff, sizeof(float));
+                float s = a + b;
+                if (!isfinite(s)) *fault_bits |= LAM_FAULT_NONFINITE;
+                memcpy(dp + boff, &s, sizeof(float));
+            }
+        }
+    }
+}
+`
+
+// emitLayEvolveLoop emits the O(1) ping-pong (plus optional C-anchor checkpoint recording) loop
+// for `Solver.evolve`, shared across TargetC, TargetCEmu, and TargetMetal Objective-C host drivers.
+func emitLayEvolveLoop(
+	st LayStmt,
+	uid int,
+	target Target,
+	reg *layCTypeReg,
+	hostExpr func(string) string,
+	emit func(indent int, format string, args ...any),
+	indent int,
+	emitStep func(subIndent int) error,
+) error {
+	faultPtr := "fault_bits"
+	if target == TargetMetal {
+		faultPtr = "(uint32_t*)[fault_buf contents]"
+	}
+	flushGPU := func(ind int) {
+		if target == TargetMetal {
+			emit(ind, "lam_flush_gpu(&cb, &enc);")
+		}
+	}
+	copyBuf := func(ind int, dstID, srcID string, elemShape Shape, dim LayDim) {
+		sz, _ := LayElemLayout(elemShape, target)
+		if sz == 0 {
+			return
+		}
+		nExpr := layDimCExpr(dim, hostExpr)
+		if target == TargetMetal {
+			emit(ind, "if (%s != %s && (%s) > 0) { memcpy([%s contents], [%s contents], (size_t)(%s) * %du); }",
+				dstID, srcID, nExpr, dstID, srcID, nExpr, sz)
+		} else {
+			emit(ind, "if (%s != %s && (%s) > 0) { memcpy(%s, %s, (size_t)(%s) * sizeof(%s)); }",
+				dstID, srcID, nExpr, dstID, srcID, nExpr, reg.cType(elemShape))
+		}
+	}
+	copyBufToAnchor := func(ind int, ancID, srcID string, kExpr string, elemShape Shape, dim LayDim) {
+		sz, _ := LayElemLayout(elemShape, target)
+		if sz == 0 {
+			return
+		}
+		nExpr := layDimCExpr(dim, hostExpr)
+		if target == TargetMetal {
+			emit(ind, "if ((%s) > 0) { memcpy((uint8_t*)[%s contents] + (size_t)(%s) * (size_t)(%s) * %du, [%s contents], (size_t)(%s) * %du); }",
+				nExpr, ancID, kExpr, nExpr, sz, srcID, nExpr, sz)
+		} else {
+			emit(ind, "if ((%s) > 0) { memcpy(%s + (size_t)(%s) * (size_t)(%s), %s, (size_t)(%s) * sizeof(%s)); }",
+				nExpr, ancID, kExpr, nExpr, srcID, nExpr, reg.cType(elemShape))
+		}
+	}
+	copyHostToAnchor := func(ind int, ancID, srcID string, kExpr string, sh Shape) {
+		sz, _ := LayElemLayout(sh, target)
+		if sz == 0 {
+			return
+		}
+		if target == TargetMetal {
+			emit(ind, "memcpy((uint8_t*)[%s contents] + (size_t)(%s) * %du, &%s, %du);", ancID, kExpr, sz, srcID, sz)
+		} else {
+			emit(ind, "%s[%s] = %s;", ancID, kExpr, srcID)
+		}
+	}
+	copyHost := func(ind int, dstID, srcID string, sh Shape, extraFlt string) {
+		sz, _ := LayElemLayout(sh, target)
+		if sz > 0 {
+			emit(ind, "%s = %s;", dstID, srcID)
+		}
+		if extraFlt != "" {
+			emit(ind, "%s_flt = %s_flt | %s;", dstID, srcID, extraFlt)
+		} else {
+			emit(ind, "%s_flt = %s_flt;", dstID, srcID)
+		}
+		if isCompositeHostFaultShape(sh) {
+			if extraFlt != "" {
+				emit(ind, "%s_eflt = %s_eflt; %s_eflt.top |= %s;", dstID, srcID, dstID, extraFlt)
+			} else {
+				emit(ind, "%s_eflt = %s_eflt;", dstID, srcID)
+			}
+		}
+	}
+
+	hasAnchors := len(st.EvolveAnchorBufIDs) == len(st.EvolveSlots) && len(st.EvolveAnchorBufIDs) > 0
+	C := st.EvolveCheckpoints
+	if C < 1 {
+		C = 1
+	}
+
+	p := fmt.Sprintf("_ev%d_", uid)
+	emit(indent, "{")
+	in1 := indent + 1
+	flushGPU(in1)
+	emit(in1, "int32_t %ssteps = %s;", p, st.EvolveStepsHostVar)
+	emit(in1, "uint32_t %sflt = %s_flt;", p, st.EvolveStepsHostVar)
+	for _, sl := range st.EvolveSlots {
+		if sl.IsBuf {
+			copyBuf(in1, sl.InID, sl.InitID, sl.ElemShape, sl.Dim)
+		} else {
+			copyHost(in1, sl.InID, sl.InitID, sl.HostShape, "")
+			emit(in1, "%sflt |= %s_flt;", p, sl.InitID)
+		}
+	}
+	if hasAnchors {
+		emit(in1, "for (int32_t %sak = 0; %sak < %d; %sak++) {", p, p, C, p)
+		for i, sl := range st.EvolveSlots {
+			if sl.IsBuf {
+				copyBufToAnchor(in1+1, st.EvolveAnchorBufIDs[i], sl.InID, p+"ak", sl.ElemShape, sl.Dim)
+			} else {
+				copyHostToAnchor(in1+1, st.EvolveAnchorBufIDs[i], sl.InID, p+"ak", sl.HostShape)
+			}
+		}
+		emit(in1, "}")
+	}
+	emit(in1, "*(%s) |= %sflt;", faultPtr, p)
+	emit(in1, "if (%ssteps < 0) {", p)
+	emit(in1+1, "%sflt |= LAM_FAULT_OOB;", p)
+	emit(in1, "} else if (%ssteps > 0 && %sflt == 0u) {", p, p)
+	in2 := indent + 2
+	if hasAnchors {
+		emit(in2, "int32_t %snumAnc = (%ssteps < %d) ? %ssteps : %d;", p, p, C, p, C)
+		emit(in2, "int32_t %snextAnc = 0;", p)
+	}
+	emit(in2, "for (int32_t %sit = 0; %sit < %ssteps; %sit++) {", p, p, p, p)
+	in3 := indent + 3
+	if hasAnchors {
+		emit(in3, "if (%snextAnc < %snumAnc && %sit == (int32_t)(((int64_t)%snextAnc * (int64_t)%ssteps) / (int64_t)%snumAnc)) {",
+			p, p, p, p, p, p)
+		for i, sl := range st.EvolveSlots {
+			if sl.IsBuf {
+				copyBufToAnchor(in3+1, st.EvolveAnchorBufIDs[i], sl.InID, p+"nextAnc", sl.ElemShape, sl.Dim)
+			} else {
+				copyHostToAnchor(in3+1, st.EvolveAnchorBufIDs[i], sl.InID, p+"nextAnc", sl.HostShape)
+			}
+		}
+		emit(in3+1, "%snextAnc++;", p)
+		emit(in3, "}")
+	}
+	emit(in3, "uint32_t %ssavedFlt = *(%s); *(%s) = 0u;", p, faultPtr, faultPtr)
+	if err := emitStep(in3); err != nil {
+		return err
+	}
+	flushGPU(in3)
+	emit(in3, "uint32_t %sstepFlt = *(%s); *(%s) |= %ssavedFlt;", p, faultPtr, faultPtr, p)
+	emit(in3, "if (%sstepFlt != 0u) { %sflt |= %sstepFlt; break; }", p, p, p)
+	stagedBuf := map[string]string{}
+	stagedHost := map[string]string{}
+	var stagedBufFree []string
+	for j, slJ := range st.EvolveSlots {
+		aliased := false
+		for i := j + 1; i < len(st.EvolveSlots); i++ {
+			if st.EvolveSlots[i].IsBuf == slJ.IsBuf && st.EvolveSlots[i].NextID == slJ.InID {
+				aliased = true
+				break
+			}
+		}
+		if !aliased {
+			continue
+		}
+		stg := fmt.Sprintf("%sstg%d", p, j)
+		if slJ.IsBuf {
+			sz, _ := LayElemLayout(slJ.ElemShape, target)
+			if sz > 0 {
+				nExpr := layDimCExpr(slJ.Dim, hostExpr)
+				emit(in3, "size_t %s_bytes = ((%s) > 0) ? (size_t)(%s) * %du : 0u;", stg, nExpr, nExpr, sz)
+				emit(in3, "void* %s = (%s_bytes > 0u) ? malloc(%s_bytes) : NULL;", stg, stg, stg)
+				if target == TargetMetal {
+					emit(in3, "if (%s_bytes > 0u) { if (!%s) lam_trap(\"out of memory in evolve stage\"); memcpy(%s, [%s contents], %s_bytes); }",
+						stg, stg, stg, slJ.InID, stg)
+				} else {
+					emit(in3, "if (%s_bytes > 0u) { if (!%s) lam_trap(\"out of memory in evolve stage\"); memcpy(%s, %s, %s_bytes); }",
+						stg, stg, stg, slJ.InID, stg)
+				}
+				stagedBuf[slJ.InID] = stg
+				stagedBufFree = append(stagedBufFree, stg)
+			}
+		} else {
+			sz, _ := LayElemLayout(slJ.HostShape, target)
+			if sz > 0 {
+				emit(in3, "%s %s = %s;", reg.cType(slJ.HostShape), stg, slJ.InID)
+			}
+			emit(in3, "uint32_t %s_flt = %s_flt;", stg, slJ.InID)
+			if isCompositeHostFaultShape(slJ.HostShape) {
+				emit(in3, "%s %s_eflt = %s_eflt;", reg.faultType(slJ.HostShape), stg, slJ.InID)
+			}
+			stagedHost[slJ.InID] = stg
+		}
+	}
+	for _, sl := range st.EvolveSlots {
+		if sl.IsBuf {
+			if stg, ok := stagedBuf[sl.NextID]; ok {
+				sz, _ := LayElemLayout(sl.ElemShape, target)
+				if sz > 0 {
+					if target == TargetMetal {
+						emit(in3, "if (%s_bytes > 0u) { memcpy([%s contents], %s, %s_bytes); }", stg, sl.InID, stg, stg)
+					} else {
+						emit(in3, "if (%s_bytes > 0u) { memcpy(%s, %s, %s_bytes); }", stg, sl.InID, stg, stg)
+					}
+				}
+			} else {
+				copyBuf(in3, sl.InID, sl.NextID, sl.ElemShape, sl.Dim)
+			}
+		} else {
+			src := sl.NextID
+			if stg, ok := stagedHost[sl.NextID]; ok {
+				src = stg
+			}
+			copyHost(in3, sl.InID, src, sl.HostShape, "")
+			emit(in3, "%sflt |= %s_flt;", p, src)
+		}
+	}
+	for _, stg := range stagedBufFree {
+		emit(in3, "free(%s);", stg)
+	}
+	emit(in2, "}")
+	emit(in1, "}")
+	emit(in1, "*(%s) |= %sflt;", faultPtr, p)
+	for _, sl := range st.EvolveSlots {
+		if sl.IsBuf {
+			copyBuf(in1, sl.OutID, sl.InID, sl.ElemShape, sl.Dim)
+		} else {
+			copyHost(in1, sl.OutID, sl.InID, sl.HostShape, p+"flt")
+		}
+	}
+	emit(indent, "}")
+	return nil
+}
+
+// emitLayEvolveBwdLoop emits the offline Griewank–Walther Revolve reverse-mode checkpoint replay loop
+// for `Solver.evolveBwd`, shared across TargetC, TargetCEmu, and TargetMetal Objective-C host drivers.
+func emitLayEvolveBwdLoop(
+	st LayStmt,
+	uid int,
+	target Target,
+	reg *layCTypeReg,
+	hostExpr func(string) string,
+	emit func(indent int, format string, args ...any),
+	indent int,
+	emitStepFwd func(subIndent int) error,
+	emitStepBwd func(subIndent int) error,
+) error {
+	faultPtr := "fault_bits"
+	if target == TargetMetal {
+		faultPtr = "(uint32_t*)[fault_buf contents]"
+	}
+	flushGPU := func(ind int) {
+		if target == TargetMetal {
+			emit(ind, "lam_flush_gpu(&cb, &enc);")
+		}
+	}
+	isTargetCInt := 0
+	if target == TargetC {
+		isTargetCInt = 1
+	}
+	bufPtr := func(id string) string {
+		if target == TargetMetal {
+			return fmt.Sprintf("[%s contents]", id)
+		}
+		return id
+	}
+	copyBuf := func(ind int, dstID, srcID string, elemShape Shape, dim LayDim) {
+		sz, _ := LayElemLayout(elemShape, target)
+		if sz == 0 {
+			return
+		}
+		nExpr := layDimCExpr(dim, hostExpr)
+		emit(ind, "if (%s != %s && (%s) > 0) { memcpy(%s, %s, (size_t)(%s) * %du); }",
+			dstID, srcID, nExpr, bufPtr(dstID), bufPtr(srcID), nExpr, sz)
+	}
+	copyHost := func(ind int, dstID, srcID string, sh Shape, extraFlt string) {
+		sz, _ := LayElemLayout(sh, target)
+		if sz > 0 {
+			emit(ind, "%s = %s;", dstID, srcID)
+		}
+		if extraFlt != "" {
+			emit(ind, "%s_flt = %s_flt | %s;", dstID, srcID, extraFlt)
+		} else {
+			emit(ind, "%s_flt = %s_flt;", dstID, srcID)
+		}
+		if isCompositeHostFaultShape(sh) {
+			if extraFlt != "" {
+				emit(ind, "%s_eflt = %s_eflt; %s_eflt.top |= %s;", dstID, srcID, dstID, extraFlt)
+			} else {
+				emit(ind, "%s_eflt = %s_eflt;", dstID, srcID)
+			}
+		}
+	}
+	emitParallelSlotUpdate := func(ind int, slots []LayConvergeSlot, tag string, addHostFlt string) {
+		stagedBuf := map[string]string{}
+		stagedHost := map[string]string{}
+		var stagedBufFree []string
+		for j, slJ := range slots {
+			aliased := false
+			for i := j + 1; i < len(slots); i++ {
+				if slots[i].IsBuf == slJ.IsBuf && slots[i].NextID == slJ.InID {
+					aliased = true
+					break
+				}
+			}
+			if !aliased {
+				continue
+			}
+			stg := fmt.Sprintf("%s_stg%d", tag, j)
+			if slJ.IsBuf {
+				sz, _ := LayElemLayout(slJ.ElemShape, target)
+				if sz > 0 {
+					nExpr := layDimCExpr(slJ.Dim, hostExpr)
+					emit(ind, "size_t %s_bytes = ((%s) > 0) ? (size_t)(%s) * %du : 0u;", stg, nExpr, nExpr, sz)
+					emit(ind, "void* %s = (%s_bytes > 0u) ? malloc(%s_bytes) : NULL;", stg, stg, stg)
+					emit(ind, "if (%s_bytes > 0u) { memcpy(%s, %s, %s_bytes); }", stg, stg, bufPtr(slJ.InID), stg)
+					stagedBuf[slJ.InID] = stg
+					stagedBufFree = append(stagedBufFree, stg)
+				}
+			} else {
+				sz, _ := LayElemLayout(slJ.HostShape, target)
+				if sz > 0 {
+					emit(ind, "%s %s = %s;", reg.cType(slJ.HostShape), stg, slJ.InID)
+				}
+				emit(ind, "uint32_t %s_flt = %s_flt;", stg, slJ.InID)
+				if isCompositeHostFaultShape(slJ.HostShape) {
+					emit(ind, "%s %s_eflt = %s_eflt;", reg.faultType(slJ.HostShape), stg, slJ.InID)
+				}
+				stagedHost[slJ.InID] = stg
+			}
+		}
+		for _, sl := range slots {
+			if sl.IsBuf {
+				if stg, ok := stagedBuf[sl.NextID]; ok {
+					sz, _ := LayElemLayout(sl.ElemShape, target)
+					if sz > 0 {
+						emit(ind, "if (%s_bytes > 0u) { memcpy(%s, %s, %s_bytes); }", stg, bufPtr(sl.InID), stg, stg)
+					}
+				} else {
+					copyBuf(ind, sl.InID, sl.NextID, sl.ElemShape, sl.Dim)
+				}
+			} else {
+				src := sl.NextID
+				if stg, ok := stagedHost[sl.NextID]; ok {
+					src = stg
+				}
+				copyHost(ind, sl.InID, src, sl.HostShape, "")
+				if addHostFlt != "" {
+					emit(ind, "%s |= %s_flt;", addHostFlt, src)
+				}
+			}
+		}
+		for _, stg := range stagedBufFree {
+			emit(ind, "free(%s);", stg)
+		}
+	}
+
+	C := st.EvolveCheckpoints
+	if C < 1 {
+		C = 1
+	}
+	p := fmt.Sprintf("_eb%d_", uid)
+	emit(indent, "{")
+	in1 := indent + 1
+	flushGPU(in1)
+	emit(in1, "int32_t %ssteps = %s;", p, st.EvolveStepsHostVar)
+	emit(in1, "uint32_t %sflt = %s_flt;", p, st.EvolveStepsHostVar)
+	for _, sl := range st.EvolveBwdCotSlots {
+		if sl.IsBuf {
+			copyBuf(in1, sl.InID, sl.InitID, sl.ElemShape, sl.Dim)
+		} else {
+			copyHost(in1, sl.InID, sl.InitID, sl.HostShape, "")
+			emit(in1, "%sflt |= %s_flt;", p, sl.InitID)
+		}
+	}
+	// Zero-initialize outer-parameter accumulators:
+	for i, sl := range st.EvolveBwdOuterSlots {
+		if sl.IsBuf {
+			sz, _ := LayElemLayout(sl.ElemShape, target)
+			if sz > 0 {
+				nExpr := layDimCExpr(sl.Dim, hostExpr)
+				emit(in1, "if ((%s) > 0) { memset(%s, 0, (size_t)(%s) * %du); }", nExpr, bufPtr(sl.OutID), nExpr, sz)
+			}
+		} else {
+			sz, _ := LayElemLayout(sl.HostShape, target)
+			if sz > 0 {
+				emit(in1, "memset(&%s, 0, sizeof(%s));", sl.OutID, sl.OutID)
+			}
+			emit(in1, "%s_flt = 0u;", sl.OutID)
+			if isCompositeHostFaultShape(sl.HostShape) {
+				emit(in1, "memset(&%s_eflt, 0, sizeof(%s_eflt));", sl.OutID, sl.OutID)
+			}
+		}
+		_ = i
+	}
+	// Emit static leaf descriptors for outer accumulators:
+	for i, sl := range st.EvolveBwdOuterSlots {
+		sh := sl.HostShape
+		if sl.IsBuf {
+			sh = sl.ElemShape
+		}
+		leaves := layFloatLeafLayouts(sh, target)
+		if len(leaves) > 0 {
+			var inits []string
+			for _, lf := range leaves {
+				f64i := 0
+				if lf.IsF64 {
+					f64i = 1
+				}
+				inits = append(inits, fmt.Sprintf("{%d, %d}", lf.ByteOff, f64i))
+			}
+			emit(in1, "static const lam_float_leaf_t %solf_%d[%d] = { %s };", p, i, len(leaves), strings.Join(inits, ", "))
+		}
+	}
+
+	emit(in1, "*(%s) |= %sflt;", faultPtr, p)
+	emit(in1, "if (%ssteps < 0) {", p)
+	emit(in1+1, "%sflt |= LAM_FAULT_OOB;", p)
+	emit(in1, "} else if (%ssteps > 0) {", p)
+	in2 := indent + 2
+	// Allocate transient C-slot replay scratch on the heap (never mutates read-only Tape anchors
+	// and avoids unbounded C stack allocation for large `checkpoints` literals):
+	emit(in2, "int %sfailed = 0;", p)
+	for i, sl := range st.EvolveSlots {
+		if sl.IsBuf {
+			sz, _ := LayElemLayout(sl.ElemShape, target)
+			if sz > 0 {
+				nExpr := layDimCExpr(sl.Dim, hostExpr)
+				emit(in2, "size_t %sslotB_%d = ((%s) > 0) ? (size_t)(%s) * %du : 0u;", p, i, nExpr, nExpr, sz)
+				emit(in2, "uint8_t* %sscrB_%d = (%sslotB_%d > 0u) ? (uint8_t*)malloc((size_t)%d * %sslotB_%d) : NULL;", p, i, p, i, C, p, i)
+				emit(in2, "if (%sslotB_%d > 0u && !%sscrB_%d) { %sflt |= LAM_FAULT_OOB; %sfailed = 1; }", p, i, p, i, p, p)
+			}
+		} else {
+			sz, _ := LayElemLayout(sl.HostShape, target)
+			if sz > 0 {
+				ct := reg.cType(sl.HostShape)
+				emit(in2, "%s* %sscrH_%d = (%s*)malloc((size_t)%d * sizeof(%s));", ct, p, i, ct, C, ct)
+				emit(in2, "if (!%sscrH_%d) { %sflt |= LAM_FAULT_OOB; %sfailed = 1; }", p, i, p, p)
+			}
+		}
+	}
+	emit(in2, "int32_t* %ssnapStep = (int32_t*)malloc((size_t)%d * sizeof(int32_t));", p, C)
+	emit(in2, "if (!%ssnapStep) { %sflt |= LAM_FAULT_OOB; %sfailed = 1; }", p, p, p)
+	emit(in2, "int32_t %snumAnc = (%ssteps < %d) ? %ssteps : %d;", p, p, C, p, C)
+
+	emitLoadAnchorToScratch0 := func(ind int, segExpr string) {
+		for i, sl := range st.EvolveSlots {
+			ancID := st.EvolveAnchorBufIDs[i]
+			if sl.IsBuf {
+				sz, _ := LayElemLayout(sl.ElemShape, target)
+				if sz > 0 {
+					emit(ind, "if (%sslotB_%d > 0u) { memcpy(%sscrB_%d, (const uint8_t*)%s + (size_t)(%s) * %sslotB_%d, %sslotB_%d); }",
+						p, i, p, i, bufPtr(ancID), segExpr, p, i, p, i)
+				}
+			} else {
+				sz, _ := LayElemLayout(sl.HostShape, target)
+				if sz > 0 {
+					emit(ind, "memcpy(&%sscrH_%d[0], (const uint8_t*)%s + (size_t)(%s) * %du, %du);",
+						p, i, bufPtr(ancID), segExpr, sz, sz)
+				}
+			}
+		}
+	}
+	emitInstallScratch := func(ind int, idxExpr string) {
+		for i, sl := range st.EvolveSlots {
+			if sl.IsBuf {
+				sz, _ := LayElemLayout(sl.ElemShape, target)
+				if sz > 0 {
+					emit(ind, "if (%sslotB_%d > 0u) { memcpy(%s, %sscrB_%d + (size_t)(%s) * %sslotB_%d, %sslotB_%d); }",
+						p, i, bufPtr(sl.InID), p, i, idxExpr, p, i, p, i)
+				}
+			} else {
+				sz, _ := LayElemLayout(sl.HostShape, target)
+				if sz > 0 {
+					emit(ind, "%s = %sscrH_%d[%s];", sl.InID, p, i, idxExpr)
+				}
+				emit(ind, "%s_flt = 0u;", sl.InID)
+				if isCompositeHostFaultShape(sl.HostShape) {
+					emit(ind, "memset(&%s_eflt, 0, sizeof(%s_eflt));", sl.InID, sl.InID)
+				}
+			}
+		}
+	}
+	emitCaptureScratch := func(ind int, idxExpr string) {
+		for i, sl := range st.EvolveSlots {
+			if sl.IsBuf {
+				sz, _ := LayElemLayout(sl.ElemShape, target)
+				if sz > 0 {
+					emit(ind, "if (%sslotB_%d > 0u) { memcpy(%sscrB_%d + (size_t)(%s) * %sslotB_%d, %s, %sslotB_%d); }",
+						p, i, p, i, idxExpr, p, i, bufPtr(sl.InID), p, i)
+				}
+			} else {
+				sz, _ := LayElemLayout(sl.HostShape, target)
+				if sz > 0 {
+					emit(ind, "%sscrH_%d[%s] = %s;", p, i, idxExpr, sl.InID)
+				}
+			}
+		}
+	}
+	emitAdvanceSteps := func(ind int, countExpr string, tag string) error {
+		emit(ind, "for (int32_t %s = 0; %s < (%s) && !%sfailed; %s++) {", tag, tag, countExpr, p, tag)
+		sub := ind + 1
+		emit(sub, "uint32_t %s_sf = *(%s); *(%s) = 0u;", tag, faultPtr, faultPtr)
+		if err := emitStepFwd(sub); err != nil {
+			return err
+		}
+		flushGPU(sub)
+		emit(sub, "uint32_t %s_ef = *(%s); *(%s) |= %s_sf;", tag, faultPtr, faultPtr, tag)
+		emit(sub, "if (%s_ef != 0u) { %sflt |= %s_ef; %sfailed = 1; break; }", tag, p, tag, p)
+		emitParallelSlotUpdate(sub, st.EvolveSlots, tag, p+"flt")
+		emit(ind, "}")
+		return nil
+	}
+
+	emit(in2, "for (int32_t %sseg = %snumAnc - 1; %sseg >= 0 && !%sfailed; %sseg--) {", p, p, p, p, p)
+	in3 := indent + 3
+	emit(in3, "int32_t %ssegStart = (int32_t)(((int64_t)%sseg * (int64_t)%ssteps) / (int64_t)%snumAnc);", p, p, p, p)
+	emit(in3, "int32_t %ssegEnd = (%sseg + 1 < %snumAnc) ? (int32_t)(((int64_t)(%sseg + 1) * (int64_t)%ssteps) / (int64_t)%snumAnc) : %ssteps;",
+		p, p, p, p, p, p, p)
+	emit(in3, "int32_t %stop = 0;", p)
+	emitLoadAnchorToScratch0(in3, p+"seg")
+	emit(in3, "%ssnapStep[0] = %ssegStart;", p, p)
+	emit(in3, "for (int32_t %st = %ssegEnd - 1; %st >= %ssegStart && !%sfailed; %st--) {", p, p, p, p, p, p)
+	in4 := indent + 4
+	emit(in4, "while (%stop > 0 && %ssnapStep[%stop] > %st) { %stop--; }", p, p, p, p, p)
+	emit(in4, "int %sloaded = 0;", p)
+	emit(in4, "while (%ssnapStep[%stop] < %st && !%sfailed) {", p, p, p, p)
+	in5 := indent + 5
+	emit(in5, "int32_t %scur = %ssnapStep[%stop];", p, p, p)
+	emit(in5, "int32_t %srem = %st - %scur;", p, p, p)
+	emit(in5, "int32_t %sfree = (%d - 1) - %stop;", p, C, p)
+	emit(in5, "if (%sfree <= 0 || %srem <= 1) {", p, p)
+	emitInstallScratch(in5+1, p+"top")
+	if err := emitAdvanceSteps(in5+1, p+"rem", p+"af"); err != nil {
+		return err
+	}
+	emit(in5+1, "%sloaded = 1; break;", p)
+	emit(in5, "}")
+	emit(in5, "int32_t %sadv = lam_revolve_opt_advance(%srem, %sfree);", p, p, p)
+	emitInstallScratch(in5, p+"top")
+	if err := emitAdvanceSteps(in5, p+"adv", p+"ac"); err != nil {
+		return err
+	}
+	emit(in5, "if (%sfailed) break;", p)
+	emit(in5, "%stop++;", p)
+	emitCaptureScratch(in5, p+"top")
+	emit(in5, "%ssnapStep[%stop] = %scur + %sadv;", p, p, p, p)
+	emit(in4, "}")
+	emit(in4, "if (%sfailed) break;", p)
+	emit(in4, "if (!%sloaded) {", p)
+	emitInstallScratch(in4+1, p+"top")
+	emit(in4, "}")
+	// Single-step backward VJP at `state[t]`:
+	emit(in4, "uint32_t %sbsf = *(%s); *(%s) = 0u;", p, faultPtr, faultPtr)
+	if err := emitStepBwd(in4); err != nil {
+		return err
+	}
+	flushGPU(in4)
+	emit(in4, "uint32_t %sbef = *(%s); *(%s) |= %sbsf;", p, faultPtr, faultPtr, p)
+	emit(in4, "if (%sbef != 0u) { %sflt |= %sbef; %sfailed = 1; break; }", p, p, p, p)
+	emitParallelSlotUpdate(in4, st.EvolveBwdCotSlots, p+"cb", p+"flt")
+	for i, sl := range st.EvolveBwdOuterSlots {
+		sh := sl.HostShape
+		if sl.IsBuf {
+			sh = sl.ElemShape
+		}
+		leaves := layFloatLeafLayouts(sh, target)
+		sz, _ := LayElemLayout(sh, target)
+		if len(leaves) > 0 && sz > 0 {
+			if sl.IsBuf {
+				nExpr := layDimCExpr(sl.Dim, hostExpr)
+				emit(in4, "lam_accum_float_leaves(%s, %s, (int32_t)(%s), (size_t)%d, %solf_%d, %d, %d, &%sflt);",
+					bufPtr(sl.OutID), bufPtr(sl.NextID), nExpr, sz, p, i, len(leaves), isTargetCInt, p)
+			} else {
+				emit(in4, "lam_accum_float_leaves(&%s, &%s, 1, (size_t)%d, %solf_%d, %d, %d, &%sflt);",
+					sl.OutID, sl.NextID, sz, p, i, len(leaves), isTargetCInt, p)
+				emit(in4, "%sflt |= %s_flt;", p, sl.NextID)
+			}
+		}
+	}
+	emit(in3, "}")
+	emit(in2, "}")
+	for i, sl := range st.EvolveSlots {
+		if sl.IsBuf {
+			if sz, _ := LayElemLayout(sl.ElemShape, target); sz > 0 {
+				emit(in2, "free(%sscrB_%d);", p, i)
+			}
+		} else {
+			if sz, _ := LayElemLayout(sl.HostShape, target); sz > 0 {
+				emit(in2, "free(%sscrH_%d);", p, i)
+			}
+		}
+	}
+	emit(in2, "free(%ssnapStep);", p)
+	emit(in1, "}")
+	emit(in1, "*(%s) |= %sflt;", faultPtr, p)
+	for _, sl := range st.EvolveBwdCotSlots {
+		if sl.IsBuf {
+			copyBuf(in1, sl.OutID, sl.InID, sl.ElemShape, sl.Dim)
+		} else {
+			copyHost(in1, sl.OutID, sl.InID, sl.HostShape, p+"flt")
+		}
+	}
+	for _, sl := range st.EvolveBwdOuterSlots {
+		if !sl.IsBuf {
+			emit(in1, "%s_flt |= %sflt;", sl.OutID, p)
+			if isCompositeHostFaultShape(sl.HostShape) {
+				emit(in1, "%s_eflt.top |= %sflt;", sl.OutID, p)
+			}
 		}
 	}
 	emit(indent, "}")

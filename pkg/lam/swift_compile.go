@@ -1349,6 +1349,177 @@ internal func _lamLuSolveF64(_ device: MTLDevice, _ aBuf: MTLBuffer, _ bBuf: MTL
     _lamLuSolveFactoredF64(luTmp, pivTmp, bBuf, xBuf, n, false, faultBuf)
 }
 
+internal func _lamScatterAddReduce(
+    _ destBuf: MTLBuffer,
+    _ outBuf: MTLBuffer,
+    _ idxBuf: MTLBuffer,
+    _ deltaBuf: MTLBuffer,
+    _ n: Int,
+    _ eCount: Int,
+    _ elemBytes: Int,
+    _ leaves: [(Int, Bool)],
+    _ faultBuf: MTLBuffer
+) {
+    if n < 0 || eCount < 0 {
+        _lamOrFault(faultBuf, LaminateFault.oob.rawValue)
+        return
+    }
+    let destRaw = destBuf.contents()
+    let outRaw = outBuf.contents()
+    let deltaRaw = deltaBuf.contents()
+    if n > 0 && elemBytes > 0 {
+        memcpy(outRaw, destRaw, n * elemBytes)
+        for t in 0..<n {
+            let baseOff = t * elemBytes
+            for (boff, isF64) in leaves {
+                if isF64 {
+                    let bits = outRaw.loadUnaligned(fromByteOffset: baseOff + boff, as: UInt64.self)
+                    if !Double(bitPattern: bits).isFinite {
+                        _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
+                    }
+                } else {
+                    let v = outRaw.loadUnaligned(fromByteOffset: baseOff + boff, as: Float.self)
+                    if !v.isFinite {
+                        _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
+                    }
+                }
+            }
+        }
+    }
+    if eCount == 0 { return }
+    if n == 0 {
+        _lamOrFault(faultBuf, LaminateFault.oob.rawValue)
+        return
+    }
+    let idxPtr = idxBuf.contents().assumingMemoryBound(to: Int32.self)
+    var counts = [Int](repeating: 0, count: n)
+    for e in 0..<eCount {
+        let t = Int(idxPtr[e])
+        if t < 0 || t >= n {
+            _lamOrFault(faultBuf, LaminateFault.oob.rawValue)
+        } else {
+            counts[t] += 1
+        }
+    }
+    var offsets = [Int](repeating: 0, count: n + 1)
+    var cursor = [Int](repeating: 0, count: n)
+    var maxDeg = 0
+    for t in 0..<n {
+        if counts[t] > maxDeg { maxDeg = counts[t] }
+        cursor[t] = offsets[t]
+        offsets[t + 1] = offsets[t] + counts[t]
+    }
+    var order = [Int](repeating: 0, count: eCount)
+    for e in 0..<eCount {
+        let t = Int(idxPtr[e])
+        if t >= 0 && t < n {
+            order[cursor[t]] = e
+            cursor[t] += 1
+        }
+    }
+    if maxDeg > 0 && elemBytes > 0 {
+        var tmpD = [Double](repeating: 0.0, count: maxDeg)
+        var tmpF = [Float](repeating: 0.0, count: maxDeg)
+        for t in 0..<n {
+            let start = offsets[t]
+            let deg = offsets[t + 1] - start
+            if deg == 0 { continue }
+            let outBase = t * elemBytes
+            for (boff, isF64) in leaves {
+                if isF64 {
+                    for j in 0..<deg {
+                        let e = order[start + j]
+                        let bits = deltaRaw.loadUnaligned(fromByteOffset: e * elemBytes + boff, as: UInt64.self)
+                        tmpD[j] = Double(bitPattern: bits)
+                    }
+                    var cur = deg
+                    while cur > 1 {
+                        let half = cur / 2
+                        for k in 0..<half { tmpD[k] = tmpD[2 * k] + tmpD[2 * k + 1] }
+                        if (cur & 1) != 0 { tmpD[half] = tmpD[cur - 1] }
+                        cur = (cur + 1) / 2
+                    }
+                    let baseBits = outRaw.loadUnaligned(fromByteOffset: outBase + boff, as: UInt64.self)
+                    let sumV = Double(bitPattern: baseBits) + tmpD[0]
+                    if !sumV.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue) }
+                    var outBits = sumV.bitPattern
+                    _ = withUnsafeBytes(of: &outBits) { memcpy(outRaw.advanced(by: outBase + boff), $0.baseAddress!, 8) }
+                } else {
+                    for j in 0..<deg {
+                        let e = order[start + j]
+                        tmpF[j] = deltaRaw.loadUnaligned(fromByteOffset: e * elemBytes + boff, as: Float.self)
+                    }
+                    var cur = deg
+                    while cur > 1 {
+                        let half = cur / 2
+                        for k in 0..<half { tmpF[k] = tmpF[2 * k] + tmpF[2 * k + 1] }
+                        if (cur & 1) != 0 { tmpF[half] = tmpF[cur - 1] }
+                        cur = (cur + 1) / 2
+                    }
+                    let baseV = outRaw.loadUnaligned(fromByteOffset: outBase + boff, as: Float.self)
+                    let sumV = baseV + tmpF[0]
+                    if !sumV.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue) }
+                    var outV = sumV
+                    _ = withUnsafeBytes(of: &outV) { memcpy(outRaw.advanced(by: outBase + boff), $0.baseAddress!, 4) }
+                }
+            }
+        }
+    }
+}
+
+internal func _lamRevolveOptAdvance(_ rem: Int, _ freeSlots: Int) -> Int {
+    if freeSlots <= 0 || rem <= 1 { return rem }
+    var r = 1
+    while true {
+        var b: Int64 = 1
+        for i in 1...r {
+            b = (b * Int64(freeSlots + 1 + i)) / Int64(i)
+            if b >= Int64(rem) { break }
+        }
+        if b >= Int64(rem) { break }
+        r += 1
+    }
+    var adv: Int64 = 1
+    for i in 1...r {
+        adv = (adv * Int64(freeSlots + i)) / Int64(i)
+        if adv >= Int64(rem) { break }
+    }
+    if adv < 1 { adv = 1 }
+    if adv >= Int64(rem) { adv = Int64(rem) - 1 }
+    return Int(adv)
+}
+
+internal func _lamAccumFloatLeaves(
+    _ dstRaw: UnsafeMutableRawPointer,
+    _ srcRaw: UnsafeRawPointer,
+    _ count: Int,
+    _ elemBytes: Int,
+    _ leaves: [(Int, Bool)],
+    _ fltOut: inout UInt32
+) {
+    if count <= 0 || elemBytes <= 0 { return }
+    for i in 0..<count {
+        let baseOff = i * elemBytes
+        for (boff, isF64) in leaves {
+            if isF64 {
+                let ab = dstRaw.loadUnaligned(fromByteOffset: baseOff + boff, as: UInt64.self)
+                let bb = srcRaw.loadUnaligned(fromByteOffset: baseOff + boff, as: UInt64.self)
+                let s = Double(bitPattern: ab) + Double(bitPattern: bb)
+                if !s.isFinite { fltOut |= LaminateFault.nonfinite.rawValue }
+                var sb = s.bitPattern
+                _ = withUnsafeBytes(of: &sb) { memcpy(dstRaw.advanced(by: baseOff + boff), $0.baseAddress!, 8) }
+            } else {
+                let a = dstRaw.loadUnaligned(fromByteOffset: baseOff + boff, as: Float.self)
+                let b = srcRaw.loadUnaligned(fromByteOffset: baseOff + boff, as: Float.self)
+                let s = a + b
+                if !s.isFinite { fltOut |= LaminateFault.nonfinite.rawValue }
+                var sv = s
+                _ = withUnsafeBytes(of: &sv) { memcpy(dstRaw.advanced(by: baseOff + boff), $0.baseAddress!, 4) }
+            }
+        }
+    }
+}
+
 internal func _lamKrylovRun(
     isBiCGSTAB: Bool,
     isF32: Bool,
@@ -2382,7 +2553,7 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 							if slJ.ValBytes > 0 && slJ.InValOff >= 0 {
 								sv := fmt.Sprintf("_cvStgV_%d_%d", di, j)
 								fmt.Fprintf(sb, "%svar %s = [UInt8](repeating: 0, count: %d)\n", ind, sv, slJ.ValBytes)
-								fmt.Fprintf(sb, "%s%s.withUnsafeMutableBytes { memcpy($0.baseAddress!, _hostBuf.contents().advanced(by: %d), %d) }\n", ind, sv, slJ.InValOff, slJ.ValBytes)
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeMutableBytes { memcpy($0.baseAddress!, _hostBuf.contents().advanced(by: %d), %d) }\n", ind, sv, slJ.InValOff, slJ.ValBytes)
 								stagedHostVal[slJ.InValOff] = sv
 							}
 							sf := fmt.Sprintf("_cvStgF_%d_%d", di, j)
@@ -2391,7 +2562,7 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 							if slJ.EfltBytes > 0 && slJ.InEfltOff >= 0 {
 								se := fmt.Sprintf("_cvStgE_%d_%d", di, j)
 								fmt.Fprintf(sb, "%svar %s = [UInt8](repeating: 0, count: %d)\n", ind, se, slJ.EfltBytes)
-								fmt.Fprintf(sb, "%s%s.withUnsafeMutableBytes { memcpy($0.baseAddress!, _hostBuf.contents().advanced(by: %d), %d) }\n", ind, se, slJ.InEfltOff, slJ.EfltBytes)
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeMutableBytes { memcpy($0.baseAddress!, _hostBuf.contents().advanced(by: %d), %d) }\n", ind, se, slJ.InEfltOff, slJ.EfltBytes)
 								stagedHostEflt[slJ.InEfltOff] = se
 							}
 						}
@@ -2433,7 +2604,7 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 						}
 						if sl.ValBytes > 0 && dstV >= 0 && srcV >= 0 {
 							if sv, ok := stagedHostVal[srcV]; ok {
-								fmt.Fprintf(sb, "%s%s.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!, %d) }\n",
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!, %d) }\n",
 									ind, sv, dstV, sl.ValBytes)
 							} else if dstV != srcV {
 								fmt.Fprintf(sb, "%s_hostBuf.contents().advanced(by: %d).copyMemory(from: _hostBuf.contents().advanced(by: %d), byteCount: %d)\n",
@@ -2451,7 +2622,7 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 						}
 						if sl.EfltBytes > 0 && dstE >= 0 && srcE >= 0 {
 							if se, ok := stagedHostEflt[srcE]; ok {
-								fmt.Fprintf(sb, "%s%s.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!, %d) }\n",
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!, %d) }\n",
 									ind, se, dstE, sl.EfltBytes)
 							} else if dstE != srcE {
 								fmt.Fprintf(sb, "%s_hostBuf.contents().advanced(by: %d).copyMemory(from: _hostBuf.contents().advanced(by: %d), byteCount: %d)\n",
@@ -2494,6 +2665,615 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%s}\n", sub)
 			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _cflt)\n", sub)
 			emitCopyConvSlots(sub, "in", "out", false, "_cflt")
+			fmt.Fprintf(sb, "%s}\n", indent)
+
+		case swiftStageScatterAdd:
+			psoIdx := psoIdxByName[st.PSOName]
+			fmt.Fprintf(sb, "%stry _flushGPU()\n", indent)
+			for _, bid := range st.BufIDs {
+				ensureLazyBuf(bid, indent)
+			}
+			ensureLazyBuf(st.ScatterDestBufID, indent)
+			for _, bid := range st.OutBufIDs {
+				ensureLazyBuf(bid, indent)
+			}
+			if pe := swiftHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
+			} else {
+				fmt.Fprintf(sb, "%sdo {\n", indent)
+			}
+			sub := indent + "    "
+			mExpr := swiftDimExprWithHost(st.Dim, dimI32Expr, km, false)
+			nExpr := swiftDimExprWithHost(st.ScatterDestDim, dimI32Expr, km, false)
+			fmt.Fprintf(sb, "%svar _scM: Int32 = %s\n", sub, mExpr)
+			fmt.Fprintf(sb, "%slet _scN: Int32 = %s\n", sub, nExpr)
+			fmt.Fprintf(sb, "%sif _scM < 0 || _scN < 0 {\n", sub)
+			fmt.Fprintf(sb, "%s    _lamOrFault(_faultBuf, LaminateFault.oob.rawValue)\n", sub)
+			fmt.Fprintf(sb, "%s} else {\n", sub)
+			sub2 := sub + "    "
+			fmt.Fprintf(sb, "%slet _scE64: Int64 = Int64(_scM) * Int64(%d)\n", sub2, st.ScatterK)
+			fmt.Fprintf(sb, "%sif _scE64 > Int64(Int32.max) {\n", sub2)
+			fmt.Fprintf(sb, "%s    _lamOrFault(_faultBuf, LaminateFault.oob.rawValue)\n", sub2)
+			fmt.Fprintf(sb, "%s} else {\n", sub2)
+			sub3 := sub2 + "    "
+			fmt.Fprintf(sb, "%slet _scE: Int = Int(_scE64)\n", sub3)
+			fmt.Fprintf(sb, "%slet _scIdxBuf = try _lamAllocBuffer(device: self.device, byteCount: Swift.max(1, _scE) * 4)\n", sub3)
+			fmt.Fprintf(sb, "%slet _scDelBuf = try _lamAllocBuffer(device: self.device, byteCount: Swift.max(1, _scE) * %d)\n", sub3, st.ScatterElemBytes)
+			e := encVar(sub3)
+			fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub3, e, psoIdx)
+			bIdx := 0
+			for _, bid := range st.BufIDs {
+				fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: %d)\n", sub3, e, resolveBuf(bid), bIdx)
+				bIdx++
+			}
+			fmt.Fprintf(sb, "%s%s.setBuffer(_scIdxBuf, offset: 0, index: %d)\n", sub3, e, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s%s.setBuffer(_scDelBuf, offset: 0, index: %d)\n", sub3, e, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: %d)\n", sub3, e, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s%s.setBytes(&_scM, length: MemoryLayout<Int32>.size, index: %d)\n", sub3, e, bIdx)
+			bIdx++
+			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub3, e, bIdx)
+			fmt.Fprintf(sb, "%slet _scTG = Swift.max(1, Swift.min(256, self.pipelines[%d].maxTotalThreadsPerThreadgroup))\n", sub3, psoIdx)
+			fmt.Fprintf(sb, "%s%s.dispatchThreads(MTLSize(width: Swift.max(1, Int(_scM)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: _scTG, height: 1, depth: 1))\n", sub3, e)
+			fmt.Fprintf(sb, "%stry _flushGPU()\n", sub3)
+			var leafPairs []string
+			for _, lf := range st.ScatterLeaves {
+				leafPairs = append(leafPairs, fmt.Sprintf("(%d, %v)", lf.ByteOff, lf.IsF64))
+			}
+			fmt.Fprintf(sb, "%s_lamScatterAddReduce(%s, %s, _scIdxBuf, _scDelBuf, Int(_scN), _scE, %d, [%s], _faultBuf)\n",
+				sub3, resolveBuf(st.ScatterDestBufID), resolveBuf(st.OutBufIDs[0]), st.ScatterElemBytes, strings.Join(leafPairs, ", "))
+			fmt.Fprintf(sb, "%s}\n", sub2)
+			fmt.Fprintf(sb, "%s}\n", sub)
+			fmt.Fprintf(sb, "%s}\n", indent)
+
+		case swiftStageEvolve:
+			fmt.Fprintf(sb, "%stry _flushGPU()\n", indent)
+			for i, sl := range st.ConvSlots {
+				if sl.IsBuf {
+					ensureLazyBuf(sl.InitBufID, indent)
+					ensureLazyBuf(sl.InBufID, indent)
+					ensureLazyBuf(sl.NextBufID, indent)
+					ensureLazyBuf(sl.OutBufID, indent)
+				}
+				if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+					ensureLazyBuf(st.EvolveAnchorBufIDs[i], indent)
+				}
+			}
+			if pe := swiftHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
+			} else {
+				fmt.Fprintf(sb, "%sdo {\n", indent)
+			}
+			sub := indent + "    "
+			fmt.Fprintf(sb, "%slet _evSteps = Int(_lamLoadHost(_hostBuf, offset: %d, as: Int32.self))\n", sub, st.EvolveStepsOff)
+			fmt.Fprintf(sb, "%svar _eflt: UInt32 = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", sub, st.EvolveStepsFltOff)
+			hasAnchors := len(st.EvolveAnchorBufIDs) == len(st.ConvSlots) && len(st.EvolveAnchorBufIDs) > 0
+			C := st.EvolveCheckpoints
+			if C < 1 {
+				C = 1
+			}
+			emitCopyEvSlots := func(ind, fromKind, toKind string, addFlt bool, extraFltExpr string) {
+				stagedBuf := map[string]string{}
+				stagedHostVal := map[int]string{}
+				stagedHostFlt := map[int]string{}
+				stagedHostEflt := map[int]string{}
+				if fromKind == "next" && toKind == "in" {
+					for j, slJ := range st.ConvSlots {
+						aliased := false
+						for i := j + 1; i < len(st.ConvSlots); i++ {
+							if slJ.IsBuf {
+								if st.ConvSlots[i].IsBuf && st.ConvSlots[i].NextBufID == slJ.InBufID {
+									aliased = true
+									break
+								}
+							} else if !st.ConvSlots[i].IsBuf && st.ConvSlots[i].NextValOff == slJ.InValOff && st.ConvSlots[i].NextFltOff == slJ.InFltOff {
+								aliased = true
+								break
+							}
+						}
+						if !aliased {
+							continue
+						}
+						if slJ.IsBuf {
+							if slJ.ElemBytes > 0 {
+								nE := swiftDimExprWithHost(slJ.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
+								sv := fmt.Sprintf("_evStgB%d", j)
+								fmt.Fprintf(sb, "%slet %s_cnt = (%s) * %d\n", ind, sv, nE, slJ.ElemBytes)
+								fmt.Fprintf(sb, "%svar %s = [UInt8](repeating: 0, count: Swift.max(0, %s_cnt))\n", ind, sv, sv)
+								fmt.Fprintf(sb, "%sif %s_cnt > 0 { _ = %s.withUnsafeMutableBytes { memcpy($0.baseAddress!, %s.contents(), %s_cnt) } }\n",
+									ind, sv, sv, resolveBuf(slJ.InBufID), sv)
+								stagedBuf[slJ.InBufID] = sv
+							}
+						} else {
+							if slJ.ValBytes > 0 && slJ.InValOff >= 0 {
+								sv := fmt.Sprintf("_evStgV%d", j)
+								fmt.Fprintf(sb, "%svar %s = [UInt8](repeating: 0, count: %d)\n", ind, sv, slJ.ValBytes)
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeMutableBytes { memcpy($0.baseAddress!, _hostBuf.contents().advanced(by: %d), %d) }\n",
+									ind, sv, slJ.InValOff, slJ.ValBytes)
+								stagedHostVal[slJ.InValOff] = sv
+							}
+							sf := fmt.Sprintf("_evStgF%d", j)
+							fmt.Fprintf(sb, "%slet %s = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", ind, sf, slJ.InFltOff)
+							stagedHostFlt[slJ.InFltOff] = sf
+							if slJ.EfltBytes > 0 && slJ.InEfltOff >= 0 {
+								se := fmt.Sprintf("_evStgE%d", j)
+								fmt.Fprintf(sb, "%svar %s = [UInt8](repeating: 0, count: %d)\n", ind, se, slJ.EfltBytes)
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeMutableBytes { memcpy($0.baseAddress!, _hostBuf.contents().advanced(by: %d), %d) }\n",
+									ind, se, slJ.InEfltOff, slJ.EfltBytes)
+								stagedHostEflt[slJ.InEfltOff] = se
+							}
+						}
+					}
+				}
+				for _, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						if sl.ElemBytes == 0 {
+							continue
+						}
+						srcID := sl.InitBufID
+						if fromKind == "next" {
+							srcID = sl.NextBufID
+						} else if fromKind == "in" {
+							srcID = sl.InBufID
+						}
+						dstID := sl.InBufID
+						if toKind == "out" {
+							dstID = sl.OutBufID
+						}
+						if sv, ok := stagedBuf[srcID]; ok {
+							fmt.Fprintf(sb, "%sif %s_cnt > 0 { _ = %s.withUnsafeBytes { memcpy(%s.contents(), $0.baseAddress!, %s_cnt) } }\n",
+								ind, sv, sv, resolveBuf(dstID), sv)
+						} else if srcID != dstID {
+							nE := swiftDimExprWithHost(sl.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
+							fmt.Fprintf(sb, "%sif (%s) > 0 { memcpy(%s.contents(), %s.contents(), (%s) * %d) }\n",
+								ind, nE, resolveBuf(dstID), resolveBuf(srcID), nE, sl.ElemBytes)
+						}
+					} else {
+						srcV, srcF, srcE := sl.InitValOff, sl.InitFltOff, sl.InitEfltOff
+						if fromKind == "next" {
+							srcV, srcF, srcE = sl.NextValOff, sl.NextFltOff, sl.NextEfltOff
+						} else if fromKind == "in" {
+							srcV, srcF, srcE = sl.InValOff, sl.InFltOff, sl.InEfltOff
+						}
+						dstV, dstF, dstE := sl.InValOff, sl.InFltOff, sl.InEfltOff
+						if toKind == "out" {
+							dstV, dstF, dstE = sl.OutValOff, sl.OutFltOff, sl.OutEfltOff
+						}
+						if sl.ValBytes > 0 && dstV >= 0 && srcV >= 0 {
+							if sv, ok := stagedHostVal[srcV]; ok {
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!, %d) }\n",
+									ind, sv, dstV, sl.ValBytes)
+							} else if dstV != srcV {
+								fmt.Fprintf(sb, "%s_hostBuf.contents().advanced(by: %d).copyMemory(from: _hostBuf.contents().advanced(by: %d), byteCount: %d)\n",
+									ind, dstV, srcV, sl.ValBytes)
+							}
+						}
+						fltValExpr := fmt.Sprintf("_lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)", srcF)
+						if sf, ok := stagedHostFlt[srcF]; ok {
+							fltValExpr = sf
+						}
+						if extraFltExpr != "" {
+							fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: %s | %s)\n", ind, dstF, fltValExpr, extraFltExpr)
+						} else {
+							fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: %s)\n", ind, dstF, fltValExpr)
+						}
+						if sl.EfltBytes > 0 && dstE >= 0 && srcE >= 0 {
+							if se, ok := stagedHostEflt[srcE]; ok {
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!, %d) }\n",
+									ind, se, dstE, sl.EfltBytes)
+							} else if dstE != srcE {
+								fmt.Fprintf(sb, "%s_hostBuf.contents().advanced(by: %d).copyMemory(from: _hostBuf.contents().advanced(by: %d), byteCount: %d)\n",
+									ind, dstE, srcE, sl.EfltBytes)
+							}
+							if extraFltExpr != "" {
+								fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self) | %s)\n",
+									ind, dstE, dstE, extraFltExpr)
+							}
+						}
+						if addFlt {
+							fmt.Fprintf(sb, "%s_eflt |= %s\n", ind, fltValExpr)
+						}
+					}
+				}
+			}
+			emitSaveAnchor := func(ind, kExpr string) {
+				for i, sl := range st.ConvSlots {
+					ancID := st.EvolveAnchorBufIDs[i]
+					if sl.IsBuf {
+						if sl.ElemBytes == 0 {
+							continue
+						}
+						nE := swiftDimExprWithHost(sl.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
+						fmt.Fprintf(sb, "%sif (%s) > 0 { memcpy(%s.contents().advanced(by: (%s) * (%s) * %d), %s.contents(), (%s) * %d) }\n",
+							ind, nE, resolveBuf(ancID), kExpr, nE, sl.ElemBytes, resolveBuf(sl.InBufID), nE, sl.ElemBytes)
+					} else if sl.ValBytes > 0 && sl.InValOff >= 0 {
+						fmt.Fprintf(sb, "%smemcpy(%s.contents().advanced(by: (%s) * %d), _hostBuf.contents().advanced(by: %d), %d)\n",
+							ind, resolveBuf(ancID), kExpr, sl.ValBytes, sl.InValOff, sl.ValBytes)
+					}
+				}
+			}
+			emitCopyEvSlots(sub, "init", "in", true, "")
+			if hasAnchors {
+				fmt.Fprintf(sb, "%sfor _ak in 0..<%d {\n", sub, C)
+				emitSaveAnchor(sub+"    ", "_ak")
+				fmt.Fprintf(sb, "%s}\n", sub)
+			}
+			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _eflt)\n", sub)
+			fmt.Fprintf(sb, "%sif _evSteps < 0 {\n%s    _eflt |= LaminateFault.oob.rawValue\n", sub, sub)
+			fmt.Fprintf(sb, "%s} else if _evSteps > 0 && _eflt == 0 {\n", sub)
+			sub2 := sub + "    "
+			if hasAnchors {
+				fmt.Fprintf(sb, "%slet _numAnc = Swift.min(_evSteps, %d)\n", sub2, C)
+				fmt.Fprintf(sb, "%svar _nextAnc = 0\n", sub2)
+			}
+			if hasAnchors {
+				fmt.Fprintf(sb, "%sfor _evIt in 0..<_evSteps {\n", sub2)
+			} else {
+				fmt.Fprintf(sb, "%sfor _ in 0..<_evSteps {\n", sub2)
+			}
+			sub3 := sub2 + "    "
+			if hasAnchors {
+				fmt.Fprintf(sb, "%sif _nextAnc < _numAnc && _evIt == (_nextAnc * _evSteps) / _numAnc {\n", sub3)
+				emitSaveAnchor(sub3+"    ", "_nextAnc")
+				fmt.Fprintf(sb, "%s    _nextAnc += 1\n%s}\n", sub3, sub3)
+			}
+			fmt.Fprintf(sb, "%slet _savedFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+			fmt.Fprintf(sb, "%s_lamStoreHost(_faultBuf, offset: 0, value: UInt32(0))\n", sub3)
+			g.emitSwiftDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub3, true, dispSeq)
+			fmt.Fprintf(sb, "%stry _flushGPU()\n", sub3)
+			fmt.Fprintf(sb, "%slet _stepFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _savedFlt)\n", sub3)
+			fmt.Fprintf(sb, "%sif _stepFlt != 0 { _eflt |= _stepFlt; break }\n", sub3)
+			emitCopyEvSlots(sub3, "next", "in", true, "")
+			fmt.Fprintf(sb, "%s}\n", sub2)
+			fmt.Fprintf(sb, "%s}\n", sub)
+			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _eflt)\n", sub)
+			emitCopyEvSlots(sub, "in", "out", false, "_eflt")
+			fmt.Fprintf(sb, "%s}\n", indent)
+
+		case swiftStageEvolveBwd:
+			fmt.Fprintf(sb, "%stry _flushGPU()\n", indent)
+			for _, aid := range st.EvolveAnchorBufIDs {
+				ensureLazyBuf(aid, indent)
+			}
+			for _, sl := range st.ConvSlots {
+				if sl.IsBuf {
+					ensureLazyBuf(sl.InBufID, indent)
+					ensureLazyBuf(sl.NextBufID, indent)
+				}
+			}
+			for _, sl := range st.EvolveBwdCotSlots {
+				if sl.IsBuf {
+					ensureLazyBuf(sl.InitBufID, indent)
+					ensureLazyBuf(sl.InBufID, indent)
+					ensureLazyBuf(sl.NextBufID, indent)
+					ensureLazyBuf(sl.OutBufID, indent)
+				}
+			}
+			for _, sl := range st.EvolveBwdOuterSlots {
+				if sl.IsBuf {
+					ensureLazyBuf(sl.NextBufID, indent)
+					ensureLazyBuf(sl.OutBufID, indent)
+				}
+			}
+			if pe := swiftHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif %s {\n", indent, pe)
+			} else {
+				fmt.Fprintf(sb, "%sdo {\n", indent)
+			}
+			sub := indent + "    "
+			C := st.EvolveCheckpoints
+			if C < 1 {
+				C = 1
+			}
+			fmt.Fprintf(sb, "%slet _ebSteps = Int(_lamLoadHost(_hostBuf, offset: %d, as: Int32.self))\n", sub, st.EvolveStepsOff)
+			fmt.Fprintf(sb, "%svar _ebFlt: UInt32 = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", sub, st.EvolveStepsFltOff)
+
+			emitSwCopySlots := func(ind string, slots []swiftConvSlot, fromKind, toKind string, addFlt bool, extraFltExpr string, tag string) {
+				stagedBuf := map[string]string{}
+				stagedHostVal := map[int]string{}
+				stagedHostFlt := map[int]string{}
+				stagedHostEflt := map[int]string{}
+				if fromKind == "next" && toKind == "in" {
+					for j, slJ := range slots {
+						aliased := false
+						for i := j + 1; i < len(slots); i++ {
+							if slJ.IsBuf {
+								if slots[i].IsBuf && slots[i].NextBufID == slJ.InBufID {
+									aliased = true
+									break
+								}
+							} else if !slots[i].IsBuf && slots[i].NextValOff == slJ.InValOff && slots[i].NextFltOff == slJ.InFltOff {
+								aliased = true
+								break
+							}
+						}
+						if !aliased {
+							continue
+						}
+						if slJ.IsBuf {
+							if slJ.ElemBytes > 0 {
+								nE := swiftDimExprWithHost(slJ.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
+								sv := fmt.Sprintf("_%sStgB%d", tag, j)
+								fmt.Fprintf(sb, "%slet %s_cnt = (%s) * %d\n", ind, sv, nE, slJ.ElemBytes)
+								fmt.Fprintf(sb, "%svar %s = [UInt8](repeating: 0, count: Swift.max(0, %s_cnt))\n", ind, sv, sv)
+								fmt.Fprintf(sb, "%sif %s_cnt > 0 { _ = %s.withUnsafeMutableBytes { memcpy($0.baseAddress!, %s.contents(), %s_cnt) } }\n",
+									ind, sv, sv, resolveBuf(slJ.InBufID), sv)
+								stagedBuf[slJ.InBufID] = sv
+							}
+						} else {
+							if slJ.ValBytes > 0 && slJ.InValOff >= 0 {
+								sv := fmt.Sprintf("_%sStgV%d", tag, j)
+								fmt.Fprintf(sb, "%svar %s = [UInt8](repeating: 0, count: %d)\n", ind, sv, slJ.ValBytes)
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeMutableBytes { memcpy($0.baseAddress!, _hostBuf.contents().advanced(by: %d), %d) }\n",
+									ind, sv, slJ.InValOff, slJ.ValBytes)
+								stagedHostVal[slJ.InValOff] = sv
+							}
+							sf := fmt.Sprintf("_%sStgF%d", tag, j)
+							fmt.Fprintf(sb, "%slet %s = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", ind, sf, slJ.InFltOff)
+							stagedHostFlt[slJ.InFltOff] = sf
+							if slJ.EfltBytes > 0 && slJ.InEfltOff >= 0 {
+								se := fmt.Sprintf("_%sStgE%d", tag, j)
+								fmt.Fprintf(sb, "%svar %s = [UInt8](repeating: 0, count: %d)\n", ind, se, slJ.EfltBytes)
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeMutableBytes { memcpy($0.baseAddress!, _hostBuf.contents().advanced(by: %d), %d) }\n",
+									ind, se, slJ.InEfltOff, slJ.EfltBytes)
+								stagedHostEflt[slJ.InEfltOff] = se
+							}
+						}
+					}
+				}
+				for _, sl := range slots {
+					if sl.IsBuf {
+						if sl.ElemBytes == 0 {
+							continue
+						}
+						srcID := sl.InitBufID
+						if fromKind == "next" {
+							srcID = sl.NextBufID
+						} else if fromKind == "in" {
+							srcID = sl.InBufID
+						}
+						dstID := sl.InBufID
+						if toKind == "out" {
+							dstID = sl.OutBufID
+						}
+						if sv, ok := stagedBuf[srcID]; ok {
+							fmt.Fprintf(sb, "%sif %s_cnt > 0 { _ = %s.withUnsafeBytes { memcpy(%s.contents(), $0.baseAddress!, %s_cnt) } }\n",
+								ind, sv, sv, resolveBuf(dstID), sv)
+						} else if srcID != dstID {
+							nE := swiftDimExprWithHost(sl.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
+							fmt.Fprintf(sb, "%sif (%s) > 0 { memcpy(%s.contents(), %s.contents(), (%s) * %d) }\n",
+								ind, nE, resolveBuf(dstID), resolveBuf(srcID), nE, sl.ElemBytes)
+						}
+					} else {
+						srcV, srcF, srcE := sl.InitValOff, sl.InitFltOff, sl.InitEfltOff
+						if fromKind == "next" {
+							srcV, srcF, srcE = sl.NextValOff, sl.NextFltOff, sl.NextEfltOff
+						} else if fromKind == "in" {
+							srcV, srcF, srcE = sl.InValOff, sl.InFltOff, sl.InEfltOff
+						}
+						dstV, dstF, dstE := sl.InValOff, sl.InFltOff, sl.InEfltOff
+						if toKind == "out" {
+							dstV, dstF, dstE = sl.OutValOff, sl.OutFltOff, sl.OutEfltOff
+						}
+						if sl.ValBytes > 0 && dstV >= 0 && srcV >= 0 {
+							if sv, ok := stagedHostVal[srcV]; ok {
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!, %d) }\n",
+									ind, sv, dstV, sl.ValBytes)
+							} else if dstV != srcV {
+								fmt.Fprintf(sb, "%s_hostBuf.contents().advanced(by: %d).copyMemory(from: _hostBuf.contents().advanced(by: %d), byteCount: %d)\n",
+									ind, dstV, srcV, sl.ValBytes)
+							}
+						}
+						fltValExpr := fmt.Sprintf("_lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)", srcF)
+						if sf, ok := stagedHostFlt[srcF]; ok {
+							fltValExpr = sf
+						}
+						if extraFltExpr != "" {
+							fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: %s | %s)\n", ind, dstF, fltValExpr, extraFltExpr)
+						} else {
+							fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: %s)\n", ind, dstF, fltValExpr)
+						}
+						if sl.EfltBytes > 0 && dstE >= 0 && srcE >= 0 {
+							if se, ok := stagedHostEflt[srcE]; ok {
+								fmt.Fprintf(sb, "%s_ = %s.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!, %d) }\n",
+									ind, se, dstE, sl.EfltBytes)
+							} else if dstE != srcE {
+								fmt.Fprintf(sb, "%s_hostBuf.contents().advanced(by: %d).copyMemory(from: _hostBuf.contents().advanced(by: %d), byteCount: %d)\n",
+									ind, dstE, srcE, sl.EfltBytes)
+							}
+							if extraFltExpr != "" {
+								fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self) | %s)\n",
+									ind, dstE, dstE, extraFltExpr)
+							}
+						}
+						if addFlt {
+							fmt.Fprintf(sb, "%s_ebFlt |= %s\n", ind, fltValExpr)
+						}
+					}
+				}
+			}
+
+			emitSwCopySlots(sub, st.EvolveBwdCotSlots, "init", "in", true, "", "ebc0")
+			for _, sl := range st.EvolveBwdOuterSlots {
+				if sl.IsBuf {
+					if sl.ElemBytes > 0 {
+						nE := swiftDimExprWithHost(sl.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
+						fmt.Fprintf(sb, "%sif (%s) > 0 { memset(%s.contents(), 0, (%s) * %d) }\n", sub, nE, resolveBuf(sl.OutBufID), nE, sl.ElemBytes)
+					}
+				} else {
+					if sl.ValBytes > 0 && sl.OutValOff >= 0 {
+						fmt.Fprintf(sb, "%smemset(_hostBuf.contents().advanced(by: %d), 0, %d)\n", sub, sl.OutValOff, sl.ValBytes)
+					}
+					fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: UInt32(0))\n", sub, sl.OutFltOff)
+					if sl.EfltBytes > 0 && sl.OutEfltOff >= 0 {
+						fmt.Fprintf(sb, "%smemset(_hostBuf.contents().advanced(by: %d), 0, %d)\n", sub, sl.OutEfltOff, sl.EfltBytes)
+					}
+				}
+			}
+			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _ebFlt)\n", sub)
+			fmt.Fprintf(sb, "%sif _ebSteps < 0 {\n%s    _ebFlt |= LaminateFault.oob.rawValue\n", sub, sub)
+			fmt.Fprintf(sb, "%s} else if _ebSteps > 0 {\n", sub)
+			sub2 := sub + "    "
+			// Transient C-slot replay scratch (read-only Tape anchors are never mutated):
+			for i, sl := range st.ConvSlots {
+				if sl.IsBuf {
+					if sl.ElemBytes > 0 {
+						nE := swiftDimExprWithHost(sl.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
+						fmt.Fprintf(sb, "%slet _ebSlotB%d = Swift.max(0, (%s) * %d)\n", sub2, i, nE, sl.ElemBytes)
+						fmt.Fprintf(sb, "%svar _ebScrB%d = [UInt8](repeating: 0, count: %d * _ebSlotB%d)\n", sub2, i, C, i)
+					}
+				} else if sl.ValBytes > 0 && sl.InValOff >= 0 {
+					fmt.Fprintf(sb, "%svar _ebScrH%d = [UInt8](repeating: 0, count: %d * %d)\n", sub2, i, C, sl.ValBytes)
+				}
+			}
+			fmt.Fprintf(sb, "%svar _ebSnapStep = [Int](repeating: 0, count: %d)\n", sub2, C)
+			fmt.Fprintf(sb, "%slet _ebNumAnc = Swift.min(_ebSteps, %d)\n", sub2, C)
+			fmt.Fprintf(sb, "%svar _ebFailed = false\n", sub2)
+
+			emitSwLoadAnc0 := func(ind, segExpr string) {
+				for i, sl := range st.ConvSlots {
+					ancID := st.EvolveAnchorBufIDs[i]
+					if sl.IsBuf {
+						if sl.ElemBytes > 0 {
+							fmt.Fprintf(sb, "%sif _ebSlotB%d > 0 { _ = _ebScrB%d.withUnsafeMutableBytes { memcpy($0.baseAddress!, %s.contents().advanced(by: (%s) * _ebSlotB%d), _ebSlotB%d) } }\n",
+								ind, i, i, resolveBuf(ancID), segExpr, i, i)
+						}
+					} else if sl.ValBytes > 0 && sl.InValOff >= 0 {
+						fmt.Fprintf(sb, "%s_ = _ebScrH%d.withUnsafeMutableBytes { memcpy($0.baseAddress!, %s.contents().advanced(by: (%s) * %d), %d) }\n",
+							ind, i, resolveBuf(ancID), segExpr, sl.ValBytes, sl.ValBytes)
+					}
+				}
+			}
+			emitSwInstall := func(ind, idxExpr string) {
+				for i, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						if sl.ElemBytes > 0 {
+							fmt.Fprintf(sb, "%sif _ebSlotB%d > 0 { _ = _ebScrB%d.withUnsafeBytes { memcpy(%s.contents(), $0.baseAddress!.advanced(by: (%s) * _ebSlotB%d), _ebSlotB%d) } }\n",
+								ind, i, i, resolveBuf(sl.InBufID), idxExpr, i, i)
+						}
+					} else {
+						if sl.ValBytes > 0 && sl.InValOff >= 0 {
+							fmt.Fprintf(sb, "%s_ = _ebScrH%d.withUnsafeBytes { memcpy(_hostBuf.contents().advanced(by: %d), $0.baseAddress!.advanced(by: (%s) * %d), %d) }\n",
+								ind, i, sl.InValOff, idxExpr, sl.ValBytes, sl.ValBytes)
+						}
+						fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: UInt32(0))\n", ind, sl.InFltOff)
+						if sl.EfltBytes > 0 && sl.InEfltOff >= 0 {
+							fmt.Fprintf(sb, "%smemset(_hostBuf.contents().advanced(by: %d), 0, %d)\n", ind, sl.InEfltOff, sl.EfltBytes)
+						}
+					}
+				}
+			}
+			emitSwCapture := func(ind, idxExpr string) {
+				for i, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						if sl.ElemBytes > 0 {
+							fmt.Fprintf(sb, "%sif _ebSlotB%d > 0 { _ = _ebScrB%d.withUnsafeMutableBytes { memcpy($0.baseAddress!.advanced(by: (%s) * _ebSlotB%d), %s.contents(), _ebSlotB%d) } }\n",
+								ind, i, i, idxExpr, i, resolveBuf(sl.InBufID), i)
+						}
+					} else if sl.ValBytes > 0 && sl.InValOff >= 0 {
+						fmt.Fprintf(sb, "%s_ = _ebScrH%d.withUnsafeMutableBytes { memcpy($0.baseAddress!.advanced(by: (%s) * %d), _hostBuf.contents().advanced(by: %d), %d) }\n",
+							ind, i, idxExpr, sl.ValBytes, sl.InValOff, sl.ValBytes)
+					}
+				}
+			}
+			emitSwAdvance := func(ind, cntExpr, tag string) {
+				fmt.Fprintf(sb, "%sfor _ in 0..<%s {\n", ind, cntExpr)
+				aSub := ind + "    "
+				fmt.Fprintf(sb, "%sif _ebFailed { break }\n", aSub)
+				fmt.Fprintf(sb, "%slet _%sSF = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", aSub, tag)
+				fmt.Fprintf(sb, "%s_lamStoreHost(_faultBuf, offset: 0, value: UInt32(0))\n", aSub)
+				g.emitSwiftDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, aSub, true, dispSeq)
+				fmt.Fprintf(sb, "%stry _flushGPU()\n", aSub)
+				fmt.Fprintf(sb, "%slet _%sEF = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", aSub, tag)
+				fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _%sSF)\n", aSub, tag)
+				fmt.Fprintf(sb, "%sif _%sEF != 0 { _ebFlt |= _%sEF; _ebFailed = true; break }\n", aSub, tag, tag)
+				emitSwCopySlots(aSub, st.ConvSlots, "next", "in", true, "", tag)
+				fmt.Fprintf(sb, "%s}\n", ind)
+			}
+
+			fmt.Fprintf(sb, "%sfor _ebSeg in stride(from: _ebNumAnc - 1, through: 0, by: -1) {\n", sub2)
+			sub3 := sub2 + "    "
+			fmt.Fprintf(sb, "%sif _ebFailed { break }\n", sub3)
+			fmt.Fprintf(sb, "%slet _ebSegStart = (_ebSeg * _ebSteps) / _ebNumAnc\n", sub3)
+			fmt.Fprintf(sb, "%slet _ebSegEnd = (_ebSeg + 1 < _ebNumAnc) ? ((_ebSeg + 1) * _ebSteps) / _ebNumAnc : _ebSteps\n", sub3)
+			fmt.Fprintf(sb, "%svar _ebTop = 0\n", sub3)
+			emitSwLoadAnc0(sub3, "_ebSeg")
+			fmt.Fprintf(sb, "%s_ebSnapStep[0] = _ebSegStart\n", sub3)
+			fmt.Fprintf(sb, "%sfor _ebT in stride(from: _ebSegEnd - 1, through: _ebSegStart, by: -1) {\n", sub3)
+			sub4 := sub3 + "    "
+			fmt.Fprintf(sb, "%sif _ebFailed { break }\n", sub4)
+			fmt.Fprintf(sb, "%swhile _ebTop > 0 && _ebSnapStep[_ebTop] > _ebT { _ebTop -= 1 }\n", sub4)
+			fmt.Fprintf(sb, "%svar _ebLoaded = false\n", sub4)
+			fmt.Fprintf(sb, "%swhile _ebSnapStep[_ebTop] < _ebT && !_ebFailed {\n", sub4)
+			sub5 := sub4 + "    "
+			fmt.Fprintf(sb, "%slet _ebCur = _ebSnapStep[_ebTop]\n", sub5)
+			fmt.Fprintf(sb, "%slet _ebRem = _ebT - _ebCur\n", sub5)
+			fmt.Fprintf(sb, "%slet _ebFree = (%d - 1) - _ebTop\n", sub5, C)
+			fmt.Fprintf(sb, "%sif _ebFree <= 0 || _ebRem <= 1 {\n", sub5)
+			emitSwInstall(sub5+"    ", "_ebTop")
+			emitSwAdvance(sub5+"    ", "_ebRem", "ebaf")
+			fmt.Fprintf(sb, "%s    _ebLoaded = true; break\n%s}\n", sub5, sub5)
+			fmt.Fprintf(sb, "%slet _ebAdv = _lamRevolveOptAdvance(_ebRem, _ebFree)\n", sub5)
+			emitSwInstall(sub5, "_ebTop")
+			emitSwAdvance(sub5, "_ebAdv", "ebac")
+			fmt.Fprintf(sb, "%sif _ebFailed { break }\n", sub5)
+			fmt.Fprintf(sb, "%s_ebTop += 1\n", sub5)
+			emitSwCapture(sub5, "_ebTop")
+			fmt.Fprintf(sb, "%s_ebSnapStep[_ebTop] = _ebCur + _ebAdv\n", sub5)
+			fmt.Fprintf(sb, "%s}\n", sub4)
+			fmt.Fprintf(sb, "%sif _ebFailed { break }\n", sub4)
+			fmt.Fprintf(sb, "%sif !_ebLoaded {\n", sub4)
+			emitSwInstall(sub4+"    ", "_ebTop")
+			fmt.Fprintf(sb, "%s}\n", sub4)
+			// Single-step backward VJP at `state[_ebT]`:
+			fmt.Fprintf(sb, "%slet _ebBSF = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub4)
+			fmt.Fprintf(sb, "%s_lamStoreHost(_faultBuf, offset: 0, value: UInt32(0))\n", sub4)
+			g.emitSwiftDispatchList(sb, km, st.BwdStepDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub4, true, dispSeq)
+			fmt.Fprintf(sb, "%stry _flushGPU()\n", sub4)
+			fmt.Fprintf(sb, "%slet _ebBEF = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub4)
+			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _ebBSF)\n", sub4)
+			fmt.Fprintf(sb, "%sif _ebBEF != 0 { _ebFlt |= _ebBEF; _ebFailed = true; break }\n", sub4)
+			emitSwCopySlots(sub4, st.EvolveBwdCotSlots, "next", "in", true, "", "ebcb")
+			for i, sl := range st.EvolveBwdOuterSlots {
+				leaves := st.EvolveBwdOuterLeaves[i]
+				if len(leaves) == 0 {
+					continue
+				}
+				var lps []string
+				for _, lf := range leaves {
+					lps = append(lps, fmt.Sprintf("(%d, %v)", lf.ByteOff, lf.IsF64))
+				}
+				lArr := "[" + strings.Join(lps, ", ") + "]"
+				if sl.IsBuf {
+					if sl.ElemBytes > 0 {
+						nE := swiftDimExprWithHost(sl.Dim, func(dp string) string { return fmt.Sprintf("Int(%s)", dimI32Expr(dp)) }, km, true)
+						fmt.Fprintf(sb, "%s_lamAccumFloatLeaves(%s.contents(), %s.contents(), %s, %d, %s, &_ebFlt)\n",
+							sub4, resolveBuf(sl.OutBufID), resolveBuf(sl.NextBufID), nE, sl.ElemBytes, lArr)
+					}
+				} else if sl.ValBytes > 0 && sl.OutValOff >= 0 && sl.NextValOff >= 0 {
+					fmt.Fprintf(sb, "%s_lamAccumFloatLeaves(_hostBuf.contents().advanced(by: %d), _hostBuf.contents().advanced(by: %d), 1, %d, %s, &_ebFlt)\n",
+						sub4, sl.OutValOff, sl.NextValOff, sl.ValBytes, lArr)
+					fmt.Fprintf(sb, "%s_ebFlt |= _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", sub4, sl.NextFltOff)
+				}
+			}
+			fmt.Fprintf(sb, "%s}\n", sub3)
+			fmt.Fprintf(sb, "%s}\n", sub2)
+			fmt.Fprintf(sb, "%s}\n", sub)
+			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _ebFlt)\n", sub)
+			emitSwCopySlots(sub, st.EvolveBwdCotSlots, "in", "out", false, "_ebFlt", "ebco")
+			for _, sl := range st.EvolveBwdOuterSlots {
+				if !sl.IsBuf {
+					fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self) | _ebFlt)\n",
+						sub, sl.OutFltOff, sl.OutFltOff)
+					if sl.EfltBytes > 0 && sl.OutEfltOff >= 0 {
+						fmt.Fprintf(sb, "%s_lamStoreHost(_hostBuf, offset: %d, value: _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self) | _ebFlt)\n",
+							sub, sl.OutEfltOff, sl.OutEfltOff)
+					}
+				}
+			}
 			fmt.Fprintf(sb, "%s}\n", indent)
 		}
 	}

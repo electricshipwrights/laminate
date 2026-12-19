@@ -90,7 +90,9 @@ const (
 	OpPcg        // `rhs pcgFrom:...` / `Solver.pcg(rhs, ...)`
 	OpBicgstab   // `rhs bicgstabFrom:...` / `Solver.bicgstab(rhs, ...)`
 	OpConverge   // `x0 convergeTol:...` / `Solver.converge(x0, ...)`
-	OpEvolve     // `s0 evolveSteps:...` / `Solver.evolve(s0, ...)`
+	OpEvolve             // `s0 evolveSteps:...` / `Solver.evolve(s0, ...)`
+	OpEvolveCheckpointed // `Solver.evolveCheckpointed(s0, steps, checkpoints) { s => sNext } -> (sFinal, anchors)`
+	OpEvolveBwd          // `Solver.evolveBwd(anchors, dOut, steps, checkpoints)(stepFwd = ..., stepBwd = ...) -> (dS0, dOuter)`
 )
 
 // PrimOpFromSmalltalkSelector maps a built-in Value Smalltalk selector to its canonical PrimOp.
@@ -209,7 +211,9 @@ func (op PrimOp) IsLayOnly() bool {
 		OpPcg,
 		OpBicgstab,
 		OpConverge,
-		OpEvolve:
+		OpEvolve,
+		OpEvolveCheckpointed,
+		OpEvolveBwd:
 		return true
 	}
 	return false
@@ -478,6 +482,10 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 		return "Solver.converge"
 	case OpEvolve:
 		return "Solver.evolve"
+	case OpEvolveCheckpointed:
+		return "Solver.evolveCheckpointed"
+	case OpEvolveBwd:
+		return "Solver.evolveBwd"
 	}
 	return "?"
 }
@@ -822,7 +830,7 @@ func PrimOpCostUnits(op PrimOp) (int, int, bool) {
 		return 60, 0, true // 3.00
 	case OpMap, OpWithMap, OpTabulate2D, OpFoldLeft, OpFold, OpSum, OpScan, OpIf,
 		OpReduce2D, OpScatterAdd, OpSolves,
-		OpLuSolve, OpLuFactor, OpLuSolveFactored, OpPcg, OpBicgstab, OpConverge, OpEvolve:
+		OpLuSolve, OpLuFactor, OpLuSolveFactored, OpPcg, OpBicgstab, OpConverge, OpEvolve, OpEvolveCheckpointed, OpEvolveBwd:
 		return 30, 0, true // 1.50
 	case OpAdd, OpSub, OpMul, OpNeg, OpToF32, OpToF64,
 		OpEq, OpNe, OpLt, OpGt, OpLe, OpGe, OpNot, OpAnd, OpOr,

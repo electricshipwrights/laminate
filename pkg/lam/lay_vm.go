@@ -389,7 +389,7 @@ func ComputeLayStaticKernelStats(plan *LayKernelPlan) LayStaticKernelStats {
 			case LayStmtHost:
 			case LayStmtMatView, LayStmtCollect, LayStmtUnzip, LayStmtLuSolve, LayStmtLuFactor, LayStmtLuSolveFactored:
 				d += 1
-			case LayStmtInject, LayStmtReduce2D:
+			case LayStmtInject, LayStmtReduce2D, LayStmtScatterAdd:
 				d += 2
 			case LayStmtIf:
 				td := countStmts(st.ThenStmts)
@@ -403,6 +403,10 @@ func ComputeLayStaticKernelStats(plan *LayKernelPlan) LayStaticKernelStats {
 				d += 1 + countStmts(st.KrylovOpStmts) + countStmts(st.KrylovPreStmts)
 			case LayStmtConverge:
 				d += 1 + countStmts(st.ConvStepStmts)
+			case LayStmtEvolve:
+				d += 1 + countStmts(st.EvolveStepStmts)
+			case LayStmtEvolveBwd:
+				d += 1 + countStmts(st.EvolveStepStmts) + countStmts(st.EvolveBwdStepStmts)
 			}
 		}
 		return d
@@ -1422,6 +1426,14 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				committedStageFault |= rb.fault
 				allocRuntimeBuf(st.OutBufID, rb)
 
+			case LayStmtScatterAdd:
+				rb, err := execLayVMScatterAdd(plan.Corpus, st, dimMap, hostEnv, bufEnv, allowZero, evalViewAt, &stats, updatePeak, consumeViewDRAMAndUses, consumePhysBufUse)
+				if err != nil {
+					return err
+				}
+				committedStageFault |= rb.fault
+				allocRuntimeBuf(st.OutBufID, rb)
+
 			case LayStmtIf:
 				condV := hostEnv[st.CondHostVar]
 				condFault := collectValueFaultBits(condV)
@@ -1752,6 +1764,513 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 					}
 				}
 				for _, bid := range stepOuter {
+					consumePhysBufUse(bid)
+				}
+
+			case LayStmtEvolve:
+				stepsV := hostEnv[st.EvolveStepsHostVar]
+				steps := int(stepsV.I32)
+				hostInitFlt := collectValueFaultBits(stepsV)
+				var bufInitFlt FaultMask
+				evInIDs := map[string]bool{}
+				for _, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						evInIDs[sl.InID] = true
+						src := bufEnv[sl.InitID]
+						bufInitFlt |= src.fault
+						cpElems := append([]Value(nil), src.elems...)
+						bufEnv[sl.InID] = &layRuntimeBuf{elems: cpElems, elemShape: sl.ElemShape, fault: src.fault}
+					} else {
+						hv := hostEnv[sl.InitID]
+						hostInitFlt |= collectValueFaultBits(hv)
+						hostEnv[sl.InID] = hv
+					}
+				}
+				evFlt := hostInitFlt | bufInitFlt
+				hasAnchors := len(st.EvolveAnchorBufIDs) == len(st.EvolveSlots) && len(st.EvolveAnchorBufIDs) > 0
+				C := st.EvolveCheckpoints
+				if C < 1 {
+					C = 1
+				}
+				var anchorElems [][]Value
+				if hasAnchors {
+					anchorElems = make([][]Value, len(st.EvolveSlots))
+					for i, sl := range st.EvolveSlots {
+						if sl.IsBuf {
+							cur := bufEnv[sl.InID]
+							n := len(cur.elems)
+							buf := make([]Value, C*n)
+							for k := 0; k < C; k++ {
+								copy(buf[k*n:(k+1)*n], cur.elems)
+							}
+							anchorElems[i] = buf
+						} else {
+							hv := hostEnv[sl.InID]
+							buf := make([]Value, C)
+							for k := 0; k < C; k++ {
+								buf[k] = hv
+							}
+							anchorElems[i] = buf
+						}
+					}
+				}
+				stepDefs := collectLayBufDefs(st.EvolveStepStmts)
+				stepOuter := collectLayOuterBufReads(st.EvolveStepStmts, stepDefs, evInIDs)
+				stepInnerUses := countLayBufferReads(st.EvolveStepStmts)
+				if steps < 0 {
+					evFlt |= FaultOOB
+				} else if steps > 0 && hostInitFlt&(FaultNonFinite|FaultOOB|FaultDivZero|FaultDomain|FaultNoConverge) == 0 {
+					numAnchors := C
+					if steps < numAnchors {
+						numAnchors = steps
+					}
+					nextAnchor := 0
+					for iter := 0; iter < steps; iter++ {
+						if hasAnchors && nextAnchor < numAnchors && iter == (nextAnchor*steps)/numAnchors {
+							for i, sl := range st.EvolveSlots {
+								if sl.IsBuf {
+									cur := bufEnv[sl.InID]
+									n := len(cur.elems)
+									copy(anchorElems[i][nextAnchor*n:(nextAnchor+1)*n], cur.elems)
+								} else {
+									anchorElems[i][nextAnchor] = hostEnv[sl.InID]
+								}
+							}
+							nextAnchor++
+						}
+						savedUses := bufRemainingUses
+						iterUses := make(map[string]int, len(stepDefs))
+						for id := range stepDefs {
+							iterUses[id] = stepInnerUses[id]
+						}
+						bufRemainingUses = iterUses
+						prevCommitted := committedStageFault
+						committedStageFault = FaultNone
+						execErr := execStmts(st.EvolveStepStmts)
+						stepFlt := committedStageFault
+						committedStageFault = prevCommitted | stepFlt
+						bufRemainingUses = savedUses
+						if execErr != nil {
+							for id := range stepDefs {
+								releaseIntermediateBuf(id)
+							}
+							return execErr
+						}
+						if stepFlt != FaultNone {
+							evFlt |= stepFlt
+							for id := range stepDefs {
+								releaseIntermediateBuf(id)
+							}
+							break
+						}
+						nextBufs := make([]*layRuntimeBuf, len(st.EvolveSlots))
+						nextHosts := make([]Value, len(st.EvolveSlots))
+						for i, sl := range st.EvolveSlots {
+							if sl.IsBuf {
+								nxt := bufEnv[sl.NextID]
+								evFlt |= nxt.fault
+								nextBufs[i] = &layRuntimeBuf{elems: append([]Value(nil), nxt.elems...), elemShape: sl.ElemShape, fault: nxt.fault}
+							} else {
+								nv := hostEnv[sl.NextID]
+								evFlt |= collectValueFaultBits(nv)
+								nextHosts[i] = nv
+							}
+						}
+						for id := range stepDefs {
+							releaseIntermediateBuf(id)
+						}
+						for i, sl := range st.EvolveSlots {
+							if sl.IsBuf {
+								bufEnv[sl.InID] = nextBufs[i]
+							} else {
+								hostEnv[sl.InID] = nextHosts[i]
+							}
+						}
+					}
+				}
+				committedStageFault |= evFlt
+				for i, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						cur := bufEnv[sl.InID]
+						allocRuntimeBuf(sl.OutID, &layRuntimeBuf{
+							elems:     append([]Value(nil), cur.elems...),
+							elemShape: sl.ElemShape,
+							fault:     cur.fault | evFlt,
+						})
+						if hasAnchors {
+							allocRuntimeBuf(st.EvolveAnchorBufIDs[i], &layRuntimeBuf{
+								elems:     anchorElems[i],
+								elemShape: sl.ElemShape,
+								fault:     evFlt,
+							})
+						}
+						consumePhysBufUse(sl.InitID)
+					} else {
+						hostEnv[sl.OutID] = attachFaultToValue(hostEnv[sl.InID], evFlt)
+						if hasAnchors {
+							allocRuntimeBuf(st.EvolveAnchorBufIDs[i], &layRuntimeBuf{
+								elems:     anchorElems[i],
+								elemShape: sl.HostShape,
+								fault:     evFlt,
+							})
+						}
+					}
+				}
+				for _, bid := range stepOuter {
+					consumePhysBufUse(bid)
+				}
+
+			case LayStmtEvolveBwd:
+				stepsV := hostEnv[st.EvolveStepsHostVar]
+				steps := int(stepsV.I32)
+				ebFlt := collectValueFaultBits(stepsV)
+				C := st.EvolveCheckpoints
+				if C < 1 {
+					C = 1
+				}
+				primalInIDs := map[string]bool{}
+				for _, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						primalInIDs[sl.InID] = true
+					}
+				}
+				cotInIDs := map[string]bool{}
+				for _, sl := range st.EvolveBwdCotSlots {
+					if sl.IsBuf {
+						cotInIDs[sl.InID] = true
+						src := bufEnv[sl.InitID]
+						ebFlt |= src.fault
+						bufEnv[sl.InID] = &layRuntimeBuf{elems: append([]Value(nil), src.elems...), elemShape: sl.ElemShape, fault: src.fault}
+					} else {
+						hv := hostEnv[sl.InitID]
+						ebFlt |= collectValueFaultBits(hv)
+						hostEnv[sl.InID] = hv
+					}
+				}
+				// Zero-initialize outer parameter cotangent accumulators:
+				outerAccBufs := make([][]Value, len(st.EvolveBwdOuterSlots))
+				outerAccHosts := make([]Value, len(st.EvolveBwdOuterSlots))
+				for i, sl := range st.EvolveBwdOuterSlots {
+					if sl.IsBuf {
+						n, err := evalLayDimConcreteMode(sl.Dim, dimMap, hostEnv, allowZero)
+						if err != nil {
+							return err
+						}
+						if n < 0 {
+							ebFlt |= FaultOOB
+							n = 0
+						}
+						z := makeTypedZeroValue(sl.ElemShape)
+						arr := make([]Value, n)
+						for j := 0; j < n; j++ {
+							arr[j] = z
+						}
+						outerAccBufs[i] = arr
+					} else {
+						outerAccHosts[i] = makeTypedZeroValue(sl.HostShape)
+					}
+				}
+				// Check anchor buffer fault bits (read-only):
+				for _, aid := range st.EvolveAnchorBufIDs {
+					if arb, ok := bufEnv[aid]; ok {
+						ebFlt |= arb.fault
+					}
+				}
+
+				fwdDefs := collectLayBufDefs(st.EvolveStepStmts)
+				fwdInnerUses := countLayBufferReads(st.EvolveStepStmts)
+				bwdDefs := collectLayBufDefs(st.EvolveBwdStepStmts)
+				bwdInnerUses := countLayBufferReads(st.EvolveBwdStepStmts)
+				bwdLocalIn := map[string]bool{}
+				for id := range primalInIDs {
+					bwdLocalIn[id] = true
+				}
+				for id := range cotInIDs {
+					bwdLocalIn[id] = true
+				}
+				outerReadsSet := map[string]bool{}
+				for _, bid := range collectLayOuterBufReads(st.EvolveStepStmts, fwdDefs, primalInIDs) {
+					outerReadsSet[bid] = true
+				}
+				for _, bid := range collectLayOuterBufReads(st.EvolveBwdStepStmts, bwdDefs, bwdLocalIn) {
+					outerReadsSet[bid] = true
+				}
+
+				type vmEvolveSnap struct {
+					bufs  [][]Value
+					hosts []Value
+				}
+				loadAnchor := func(k int) vmEvolveSnap {
+					sn := vmEvolveSnap{
+						bufs:  make([][]Value, len(st.EvolveSlots)),
+						hosts: make([]Value, len(st.EvolveSlots)),
+					}
+					for i, sl := range st.EvolveSlots {
+						arb := bufEnv[st.EvolveAnchorBufIDs[i]]
+						if sl.IsBuf {
+							n := len(arb.elems) / C
+							cp := make([]Value, n)
+							copy(cp, arb.elems[k*n:(k+1)*n])
+							sn.bufs[i] = cp
+						} else {
+							sn.hosts[i] = arb.elems[k]
+						}
+					}
+					return sn
+				}
+				installPrimal := func(sn vmEvolveSnap) {
+					for i, sl := range st.EvolveSlots {
+						if sl.IsBuf {
+							bufEnv[sl.InID] = &layRuntimeBuf{elems: append([]Value(nil), sn.bufs[i]...), elemShape: sl.ElemShape}
+						} else {
+							hostEnv[sl.InID] = sn.hosts[i]
+						}
+					}
+				}
+				capturePrimal := func() vmEvolveSnap {
+					sn := vmEvolveSnap{
+						bufs:  make([][]Value, len(st.EvolveSlots)),
+						hosts: make([]Value, len(st.EvolveSlots)),
+					}
+					for i, sl := range st.EvolveSlots {
+						if sl.IsBuf {
+							sn.bufs[i] = append([]Value(nil), bufEnv[sl.InID].elems...)
+						} else {
+							sn.hosts[i] = hostEnv[sl.InID]
+						}
+					}
+					return sn
+				}
+				runOneFwd := func() (bool, error) {
+					savedUses := bufRemainingUses
+					iterUses := make(map[string]int, len(fwdDefs))
+					for id := range fwdDefs {
+						iterUses[id] = fwdInnerUses[id]
+					}
+					bufRemainingUses = iterUses
+					prevCommitted := committedStageFault
+					committedStageFault = FaultNone
+					execErr := execStmts(st.EvolveStepStmts)
+					stepFlt := committedStageFault
+					committedStageFault = prevCommitted | stepFlt
+					bufRemainingUses = savedUses
+					if execErr != nil {
+						for id := range fwdDefs {
+							releaseIntermediateBuf(id)
+						}
+						return false, execErr
+					}
+					if stepFlt != FaultNone {
+						ebFlt |= stepFlt
+						for id := range fwdDefs {
+							releaseIntermediateBuf(id)
+						}
+						return false, nil
+					}
+					nextB := make([]*layRuntimeBuf, len(st.EvolveSlots))
+					nextH := make([]Value, len(st.EvolveSlots))
+					for i, sl := range st.EvolveSlots {
+						if sl.IsBuf {
+							nxt := bufEnv[sl.NextID]
+							ebFlt |= nxt.fault
+							nextB[i] = &layRuntimeBuf{elems: append([]Value(nil), nxt.elems...), elemShape: sl.ElemShape, fault: nxt.fault}
+						} else {
+							nv := hostEnv[sl.NextID]
+							ebFlt |= collectValueFaultBits(nv)
+							nextH[i] = nv
+						}
+					}
+					for id := range fwdDefs {
+						releaseIntermediateBuf(id)
+					}
+					for i, sl := range st.EvolveSlots {
+						if sl.IsBuf {
+							bufEnv[sl.InID] = nextB[i]
+						} else {
+							hostEnv[sl.InID] = nextH[i]
+						}
+					}
+					return true, nil
+				}
+
+				// Account for transient O(checkpoints) replay scratch ring:
+				var snapBytes int64
+				for i, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						eSz, _ := LayElemLayout(sl.ElemShape, TargetC)
+						n := len(bufEnv[st.EvolveAnchorBufIDs[i]].elems) / C
+						snapBytes += int64(n) * int64(eSz)
+					}
+				}
+				updatePeak(int64(C) * snapBytes)
+
+				if steps < 0 {
+					ebFlt |= FaultOOB
+				} else if steps > 0 {
+					numAnchors := C
+					if steps < numAnchors {
+						numAnchors = steps
+					}
+					scratch := make([]vmEvolveSnap, C)
+					snapStep := make([]int, C)
+					failed := false
+					for seg := numAnchors - 1; seg >= 0 && !failed; seg-- {
+						segStart := (seg * steps) / numAnchors
+						segEnd := steps
+						if seg+1 < numAnchors {
+							segEnd = ((seg + 1) * steps) / numAnchors
+						}
+						top := 0
+						scratch[0] = loadAnchor(seg)
+						snapStep[0] = segStart
+
+						for t := segEnd - 1; t >= segStart && !failed; t-- {
+							for top > 0 && snapStep[top] > t {
+								top--
+							}
+							loaded := false
+							for snapStep[top] < t && !failed {
+								cur := snapStep[top]
+								rem := t - cur
+								freeSlots := (C - 1) - top
+								if freeSlots <= 0 || rem <= 1 {
+									installPrimal(scratch[top])
+									for step := cur; step < t; step++ {
+										ok, fErr := runOneFwd()
+										if fErr != nil {
+											return fErr
+										}
+										if !ok {
+											failed = true
+											break
+										}
+									}
+									loaded = true
+									break
+								}
+								adv := revolveOptAdvance(rem, freeSlots)
+								installPrimal(scratch[top])
+								for step := 0; step < adv; step++ {
+									ok, fErr := runOneFwd()
+									if fErr != nil {
+										return fErr
+									}
+									if !ok {
+										failed = true
+										break
+									}
+								}
+								if failed {
+									break
+								}
+								top++
+								scratch[top] = capturePrimal()
+								snapStep[top] = cur + adv
+							}
+							if failed {
+								break
+							}
+							if !loaded {
+								installPrimal(scratch[top])
+							}
+							// Run single-step backward VJP at `state[t]` (now in `EvolveSlots.InID`):
+							savedUses := bufRemainingUses
+							iterUses := make(map[string]int, len(bwdDefs))
+							for id := range bwdDefs {
+								iterUses[id] = bwdInnerUses[id]
+							}
+							bufRemainingUses = iterUses
+							prevCommitted := committedStageFault
+							committedStageFault = FaultNone
+							bwdErr := execStmts(st.EvolveBwdStepStmts)
+							stepFlt := committedStageFault
+							committedStageFault = prevCommitted | stepFlt
+							bufRemainingUses = savedUses
+							if bwdErr != nil {
+								for id := range bwdDefs {
+									releaseIntermediateBuf(id)
+								}
+								return bwdErr
+							}
+							if stepFlt != FaultNone {
+								ebFlt |= stepFlt
+								for id := range bwdDefs {
+									releaseIntermediateBuf(id)
+								}
+								failed = true
+								break
+							}
+							nextCotB := make([]*layRuntimeBuf, len(st.EvolveBwdCotSlots))
+							nextCotH := make([]Value, len(st.EvolveBwdCotSlots))
+							for i, sl := range st.EvolveBwdCotSlots {
+								if sl.IsBuf {
+									nxt := bufEnv[sl.NextID]
+									ebFlt |= nxt.fault
+									nextCotB[i] = &layRuntimeBuf{elems: append([]Value(nil), nxt.elems...), elemShape: sl.ElemShape, fault: nxt.fault}
+								} else {
+									nv := hostEnv[sl.NextID]
+									ebFlt |= collectValueFaultBits(nv)
+									nextCotH[i] = nv
+								}
+							}
+							for i, sl := range st.EvolveBwdOuterSlots {
+								if sl.IsBuf {
+									nxt := bufEnv[sl.NextID]
+									ebFlt |= nxt.fault
+									acc := outerAccBufs[i]
+									for j := 0; j < len(acc) && j < len(nxt.elems); j++ {
+										acc[j] = addCotValuesVM(acc[j], nxt.elems[j], sl.ElemShape)
+										ebFlt |= checkValueNonFiniteFault(acc[j])
+									}
+								} else {
+									nv := hostEnv[sl.NextID]
+									ebFlt |= collectValueFaultBits(nv)
+									outerAccHosts[i] = addCotValuesVM(outerAccHosts[i], nv, sl.HostShape)
+									ebFlt |= checkValueNonFiniteFault(outerAccHosts[i])
+								}
+							}
+							for id := range bwdDefs {
+								releaseIntermediateBuf(id)
+							}
+							for i, sl := range st.EvolveBwdCotSlots {
+								if sl.IsBuf {
+									bufEnv[sl.InID] = nextCotB[i]
+								} else {
+									hostEnv[sl.InID] = nextCotH[i]
+								}
+							}
+						}
+					}
+				}
+				committedStageFault |= ebFlt
+				for _, sl := range st.EvolveBwdCotSlots {
+					if sl.IsBuf {
+						cur := bufEnv[sl.InID]
+						allocRuntimeBuf(sl.OutID, &layRuntimeBuf{
+							elems:     append([]Value(nil), cur.elems...),
+							elemShape: sl.ElemShape,
+							fault:     cur.fault | ebFlt,
+						})
+						consumePhysBufUse(sl.InitID)
+					} else {
+						hostEnv[sl.OutID] = attachFaultToValue(hostEnv[sl.InID], ebFlt)
+					}
+				}
+				for i, sl := range st.EvolveBwdOuterSlots {
+					if sl.IsBuf {
+						allocRuntimeBuf(sl.OutID, &layRuntimeBuf{
+							elems:     outerAccBufs[i],
+							elemShape: sl.ElemShape,
+							fault:     ebFlt,
+						})
+					} else {
+						hostEnv[sl.OutID] = attachFaultToValue(outerAccHosts[i], ebFlt)
+					}
+				}
+				for _, aid := range st.EvolveAnchorBufIDs {
+					consumePhysBufUse(aid)
+				}
+				for bid := range outerReadsSet {
 					consumePhysBufUse(bid)
 				}
 			}
@@ -2758,6 +3277,8 @@ func countLayBufferReads(stmts []LayStmt) map[string]int {
 			case LayStmtLuSolve:
 				uses[st.LuMatBufID]++
 				uses[st.LuRhsBufID]++
+			case LayStmtScatterAdd:
+				uses[st.ScatterDestBufID]++
 			case LayStmtLuFactor:
 				uses[st.LuMatBufID]++
 			case LayStmtLuSolveFactored:
@@ -2786,6 +3307,53 @@ func countLayBufferReads(stmts []LayStmt) map[string]int {
 				stepDefs := collectLayBufDefs(st.ConvStepStmts)
 				for _, bid := range collectLayOuterBufReads(st.ConvStepStmts, stepDefs, convIn) {
 					uses[bid]++
+				}
+			case LayStmtEvolve:
+				evIn := map[string]bool{}
+				for _, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						uses[sl.InitID]++
+						evIn[sl.InID] = true
+					}
+				}
+				stepDefs := collectLayBufDefs(st.EvolveStepStmts)
+				for _, bid := range collectLayOuterBufReads(st.EvolveStepStmts, stepDefs, evIn) {
+					uses[bid]++
+				}
+			case LayStmtEvolveBwd:
+				for _, aid := range st.EvolveAnchorBufIDs {
+					uses[aid]++
+				}
+				primalIn := map[string]bool{}
+				for _, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						primalIn[sl.InID] = true
+					}
+				}
+				bwdLocalIn := map[string]bool{}
+				for id := range primalIn {
+					bwdLocalIn[id] = true
+				}
+				for _, sl := range st.EvolveBwdCotSlots {
+					if sl.IsBuf {
+						uses[sl.InitID]++
+						bwdLocalIn[sl.InID] = true
+					}
+				}
+				fwdDefs := collectLayBufDefs(st.EvolveStepStmts)
+				bwdDefs := collectLayBufDefs(st.EvolveBwdStepStmts)
+				seenOuter := map[string]bool{}
+				for _, bid := range collectLayOuterBufReads(st.EvolveStepStmts, fwdDefs, primalIn) {
+					if !seenOuter[bid] {
+						seenOuter[bid] = true
+						uses[bid]++
+					}
+				}
+				for _, bid := range collectLayOuterBufReads(st.EvolveBwdStepStmts, bwdDefs, bwdLocalIn) {
+					if !seenOuter[bid] {
+						seenOuter[bid] = true
+						uses[bid]++
+					}
 				}
 			}
 		}
@@ -2826,6 +3394,33 @@ func collectLayBufDefs(stmts []LayStmt) map[string]bool {
 			if st.Kind == LayStmtConverge {
 				walk(st.ConvStepStmts)
 				for _, sl := range st.ConvSlots {
+					if sl.IsBuf && sl.OutID != "" {
+						defs[sl.OutID] = true
+					}
+				}
+			}
+			if st.Kind == LayStmtEvolve {
+				walk(st.EvolveStepStmts)
+				for _, sl := range st.EvolveSlots {
+					if sl.IsBuf && sl.OutID != "" {
+						defs[sl.OutID] = true
+					}
+				}
+				for _, aid := range st.EvolveAnchorBufIDs {
+					if aid != "" {
+						defs[aid] = true
+					}
+				}
+			}
+			if st.Kind == LayStmtEvolveBwd {
+				walk(st.EvolveStepStmts)
+				walk(st.EvolveBwdStepStmts)
+				for _, sl := range st.EvolveBwdCotSlots {
+					if sl.IsBuf && sl.OutID != "" {
+						defs[sl.OutID] = true
+					}
+				}
+				for _, sl := range st.EvolveBwdOuterSlots {
 					if sl.IsBuf && sl.OutID != "" {
 						defs[sl.OutID] = true
 					}
@@ -2914,6 +3509,234 @@ func makeTypedFloatRuntimeBuf(vals []float64, elemSh Shape, flt FaultMask) *layR
 		elems[i] = el
 	}
 	return &layRuntimeBuf{elems: elems, elemShape: elemSh, fault: flt}
+}
+
+func execLayVMScatterAdd(
+	corpus *ast.Corpus,
+	st LayStmt,
+	dimMap map[string]int,
+	hostEnv map[string]Value,
+	bufEnv map[string]*layRuntimeBuf,
+	allowZero bool,
+	evalViewAt func(vw *LayBufView, idx int, totalLen int) (Value, FaultMask, error),
+	stats *LayDynamicExecStats,
+	updatePeak func(extra int64),
+	consumeDRAM func(views []*LayBufView, caps []LayCapturedBuf),
+	consumePhys func(id string),
+) (*layRuntimeBuf, error) {
+	destRB := bufEnv[st.ScatterDestBufID]
+	nLen := len(destRB.elems)
+	mLen, err := evalLayDimConcreteMode(st.Views[0].Dim, dimMap, hostEnv, allowZero)
+	if err != nil {
+		return nil, err
+	}
+	elemSz, _ := LayElemLayout(st.OutElemShape, TargetC)
+	if mLen < 0 || nLen < 0 {
+		consumeDRAM(st.Views, st.BufCaps)
+		consumePhys(st.ScatterDestBufID)
+		return &layRuntimeBuf{elems: nil, elemShape: st.OutElemShape, fault: FaultOOB}, nil
+	}
+	outElems := make([]Value, nLen)
+	copy(outElems, destRB.elems)
+	bufFault := destRB.fault
+	for _, el := range outElems {
+		bufFault |= collectValueFaultBits(el) | checkValueNonFiniteFault(el)
+	}
+	if mLen == 0 {
+		fm := checkViewsZeroLenFault(st.Views, hostEnv)
+		bufFault |= fm
+		consumeDRAM(st.Views, st.BufCaps)
+		consumePhys(st.ScatterDestBufID)
+		stats.DRAMBytesRead += int64(nLen) * int64(elemSz)
+		stats.DRAMBytesWritten += int64(nLen) * int64(elemSz)
+		return &layRuntimeBuf{elems: outElems, elemShape: st.OutElemShape, fault: bufFault}, nil
+	}
+
+	srcShape := DefaultConcreteShape(st.Views[0].ElemShape)
+	peNames, peShapes := buildConcreteVMPEParams(st.BlockPars, []Shape{srcShape}, st.HostCaps, st.HostCapShapes, st.BufCaps, bufEnv)
+	retSh := st.ScatterPairShape
+	peRes, err := PartialEvalBody(corpus, st.PlyBody, false, Shape{}, peNames, peShapes, PEOptions{
+		HoistInlineConstArrays:   true,
+		ReturnShape:              &retSh,
+		ForbidRuntimeBufferLoops: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	subVM := NewVM(peRes.Corpus)
+	subVM.peKnownConsts = peRes.KnownConsts
+	for k, kv := range peRes.KnownConsts {
+		subVM.ConstCache[k] = kv
+	}
+
+	eCount := mLen * st.ScatterK
+	scratchBytes := int64(eCount)*int64(4+elemSz) + int64(nLen+1)*4
+	updatePeak(scratchBytes)
+	stats.Dispatches += 2
+	consumeDRAM(st.Views, st.BufCaps)
+	stats.DRAMBytesRead += int64(nLen)*int64(elemSz) + int64(eCount)*int64(4+elemSz)
+	stats.DRAMBytesWritten += int64(nLen)*int64(elemSz) + int64(eCount)*int64(4+elemSz)
+
+	buckets := make([][][]float64, nLen)
+	leafKinds, _ := FlattenLayValueLeaves(DefaultConcreteShape(st.OutElemShape), "")
+	numFloats := len(leafKinds)
+	isF32Leaf := make([]bool, numFloats)
+	for f, k := range leafKinds {
+		isF32Leaf[f] = k == KindFloat || k == KindFloatLit
+	}
+	for i := 0; i < mLen; i++ {
+		sv, sFm, err := evalViewAt(st.Views[0], i, mLen)
+		if err != nil {
+			return nil, err
+		}
+		env := &vmEnv{vars: make(map[string]Value, 1+len(st.HostCaps)+len(st.BufCaps))}
+		env.vars[st.BlockPars[0]] = attachFaultToValue(sv, sFm)
+		for _, hc := range st.HostCaps {
+			env.vars[layHostCapParam(hc)] = hostEnv[hc]
+		}
+		for _, bc := range st.BufCaps {
+			rb := bufEnv[bc.BufID]
+			av, aErr := makeLayRuntimeArrayVal(rb)
+			if aErr != nil {
+				return nil, aErr
+			}
+			env.vars[bc.VarName] = attachFaultToValue(av, rb.fault)
+		}
+		resV, err := subVM.EvalBody(peRes.Body, env)
+		if err != nil {
+			return nil, err
+		}
+		bufFault |= sFm | collectValueFaultBits(resV) | checkValueNonFiniteFault(resV)
+		pushPair := func(pv Value) {
+			idx := int(pv.Left.I32)
+			if idx < 0 || idx >= nLen {
+				bufFault |= FaultOOB
+				return
+			}
+			buckets[idx] = append(buckets[idx], flattenFloatLeavesVM(*pv.Right, st.OutElemShape))
+		}
+		if st.ScatterIsArr {
+			for k := 0; k < st.ScatterK; k++ {
+				pushPair(resV.Elems[k])
+			}
+		} else {
+			pushPair(resV)
+		}
+	}
+
+	consumePhys(st.ScatterDestBufID)
+
+	for t := 0; t < nLen; t++ {
+		seg := buckets[t]
+		if len(seg) == 0 {
+			continue
+		}
+		// Deterministic iterative pairwise binary tree reduction in ascending source_rank order.
+		cur := seg
+		for len(cur) > 1 {
+			nextLen := (len(cur) + 1) / 2
+			next := make([][]float64, nextLen)
+			for k := 0; k < len(cur)/2; k++ {
+				sum := make([]float64, numFloats)
+				a, b := cur[2*k], cur[2*k+1]
+				for f := 0; f < numFloats; f++ {
+					s := a[f] + b[f]
+					if isF32Leaf[f] {
+						s = float64(float32(s))
+					}
+					sum[f] = s
+				}
+				next[k] = sum
+			}
+			if len(cur)&1 == 1 {
+				next[nextLen-1] = cur[len(cur)-1]
+			}
+			cur = next
+		}
+		base := flattenFloatLeavesVM(outElems[t], st.OutElemShape)
+		for f := 0; f < numFloats; f++ {
+			s := base[f] + cur[0][f]
+			if isF32Leaf[f] {
+				s = float64(float32(s))
+			}
+			base[f] = s
+			if math.IsNaN(base[f]) || math.IsInf(base[f], 0) {
+				bufFault |= FaultNonFinite
+			}
+		}
+		off := 0
+		outElems[t] = unflattenFloatLeavesVM(base, &off, st.OutElemShape)
+	}
+
+	return &layRuntimeBuf{elems: outElems, elemShape: st.OutElemShape, fault: bufFault}, nil
+}
+
+// revolveOptAdvance computes the Griewank–Walther optimal binomial Revolve advance length
+// for a sub-interval of `rem` steps with `freeSlots` spare checkpoint slots (`freeSlots >= 1`).
+func revolveOptAdvance(rem, freeSlots int) int {
+	if freeSlots <= 0 || rem <= 1 {
+		return rem
+	}
+	binom := func(c, r int) int64 {
+		var res int64 = 1
+		for i := 1; i <= r; i++ {
+			res = (res * int64(c+i)) / int64(i)
+			if res >= int64(rem) {
+				return res
+			}
+		}
+		return res
+	}
+	r := 1
+	for binom(freeSlots+1, r) < int64(rem) {
+		r++
+	}
+	adv := int(binom(freeSlots, r))
+	if adv < 1 {
+		adv = 1
+	}
+	if adv >= rem {
+		adv = rem - 1
+	}
+	return adv
+}
+
+// addCotValuesVM adds two cotangent Values leafwise (handling ZeroCot, scalars, pairs, shapes, arrays).
+func addCotValuesVM(a, b Value, s Shape) Value {
+	s = DefaultConcreteShape(s)
+	switch s.Kind {
+	case KindZeroCot, KindInt, KindBool:
+		return a
+	case KindFloat, KindFloatLit:
+		v := FloatVal(a.AsF32() + b.AsF32())
+		v.Fault = a.Fault | b.Fault
+		return v
+	case KindFloat64:
+		v := Float64Val(a.AsF64() + b.AsF64())
+		v.Fault = a.Fault | b.Fault
+		return v
+	case KindPair:
+		l := addCotValuesVM(*a.Left, *b.Left, *s.Left)
+		r := addCotValuesVM(*a.Right, *b.Right, *s.Right)
+		return Value{Kind: KindPair, Left: &l, Right: &r, Shape: s, Fault: a.Fault | b.Fault | l.Fault | r.Fault}
+	case KindShape:
+		flds := make([]Value, len(s.SlotShapes))
+		flt := a.Fault | b.Fault
+		for i, sl := range s.SlotShapes {
+			flds[i] = addCotValuesVM(a.Fields[i], b.Fields[i], sl)
+			flt |= flds[i].Fault
+		}
+		return Value{Kind: KindShape, Fields: flds, Shape: s, Fault: flt}
+	case KindArray:
+		els := make([]Value, len(a.Elems))
+		flt := a.Fault | b.Fault
+		for i := range a.Elems {
+			els[i] = addCotValuesVM(a.Elems[i], b.Elems[i], *s.Elem)
+			flt |= els[i].Fault
+		}
+		return Value{Kind: KindArray, Elems: els, Shape: s, Fault: flt}
+	}
+	return a
 }
 
 func krylovDot(a, b []float64) float64 {

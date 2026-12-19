@@ -786,9 +786,10 @@ const (
 )
 
 type anfParam struct {
-	Name   string
-	Shape  Shape
-	Active bool
+	Name       string
+	Shape      Shape
+	Active     bool
+	ScatterCap bool // true for active captured `.lay` runtime buffers differentiated via `scatterAdd` (Phase 3)
 }
 
 type scalaCustomGradCall struct {
@@ -2499,6 +2500,11 @@ func (l *anfLowerer) lowerBranchArms(parentFn *anfFunc, tQ, fQ anfEnvVal) (*anfF
 type compiledAD struct {
 	OutShape   Shape
 	TapeShapes []Shape
+	// For each `fn.Params[i]` with `ScatterCap == true`:
+	// `ParamScatterCounts[i]` is the number of `(I32, Cot(Elem))` scatter pairs returned in `grads[i]`
+	// (`0` => ZeroCot, `1` => Pair(I32, Cot(Elem)), `K > 1` => Arr[(I32, Cot(Elem)), K]).
+	ParamScatterCounts  []int
+	ParamScatterGuarded []bool
 	// emitFwd emits primal + tape expressions into `g`, binding `paramExprs` to `fn.Params`.
 	// Returns `(primalOutExpr, tapeSlotExprs)`.
 	emitFwd func(g *astGen, paramExprs []ast.Expr) (ast.Expr, []ast.Expr, error)
@@ -3510,6 +3516,42 @@ func computeEffectiveActivity(fn *anfFunc) map[string]bool {
 // diffANFFunc compiles an `*anfFunc` into its exact forward + tape and reverse cotangent AST emitters.
 func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 	act := computeEffectiveActivity(fn)
+	isScatterCap := map[string]bool{}
+	for _, p := range fn.Params {
+		if p.ScatterCap && p.Active {
+			isScatterCap[p.Name] = true
+		}
+	}
+	// Reject any non-`opViewAt` active use of a `ScatterCap` runtime buffer so dense cotangents
+	// (e.g. from `slice`, `rotate`, `shift3d`, or nested `map`/`reduce` captures) are never silently dropped.
+	if len(isScatterCap) > 0 {
+		if isScatterCap[fn.Result] {
+			return nil, fmt.Errorf("differentiating direct return of active captured runtime buffer %q is not supported via scatterAdd; index elements with apply (buf(i)) or mark it inactive", fn.Result)
+		}
+		for _, st := range fn.Stmts {
+			for ai, a := range st.Args {
+				if !isScatterCap[a] {
+					continue
+				}
+				if st.Op == opViewAt && ai == 0 {
+					continue
+				}
+				if st.Op == opUnary && st.Prim == ast.OpSize && ai == 0 {
+					continue
+				}
+				return nil, fmt.Errorf("differentiating %v on active captured runtime buffer %q is not supported via scatterAdd; index the buffer directly with apply (buf(i)) or mark it inactive", st.Op, a)
+			}
+			for _, cv := range st.Captures {
+				if !isScatterCap[cv] {
+					continue
+				}
+				if st.Op == opBranch {
+					continue
+				}
+				return nil, fmt.Errorf("differentiating nested %v capturing active runtime buffer %q is not supported via scatterAdd; index the buffer directly with apply (buf(i)) or mark it inactive", st.Op, cv)
+			}
+		}
+	}
 
 	// Pre-plan per-statement AD handlers and collect the exact tape slot shapes!
 	type stmtPlan struct {
@@ -3614,7 +3656,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			if _, isConst := fn.ConstInts[idxVar]; !isConst {
 				ts = append(ts, ScalarShape(KindInt))
 			}
-			if arrSh.ArrayLen == 0 && arrSh.DimSym != "" {
+			if !isScatterCap[arrVar] && arrSh.ArrayLen == 0 && arrSh.DimSym != "" {
 				ts = append(ts, SymbolicArrayShape(arrSh.DimSym, ScalarShape(KindInt)))
 			}
 			if len(ts) > 0 {
@@ -3645,9 +3687,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 			}
 
 		case opBranch:
-			// Propagate outer capture activity into both branch sub-functions:
-			tSub := cloneANFFuncWithCapActivity(st.SubFn1, st.Captures, act)
-			fSub := cloneANFFuncWithCapActivity(st.SubFn2, st.Captures, act)
+			// Propagate outer capture activity (and ScatterCap flags) into both branch sub-functions:
+			tSub := cloneANFFuncWithCapActivityAndScatter(st.SubFn1, st.Captures, act, isScatterCap)
+			fSub := cloneANFFuncWithCapActivityAndScatter(st.SubFn2, st.Captures, act, isScatterCap)
 			tAD, err := diffANFFunc(tSub)
 			if err != nil {
 				return nil, err
@@ -3858,7 +3900,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 		}
 	}
 	for pi, p := range fn.Params {
-		if !p.Active {
+		if !p.Active || p.ScatterCap {
 			continue
 		}
 		walkParamWitness(pi, p.Shape, nil)
@@ -3866,8 +3908,10 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 	// Build `emitFwd` and `emitBwd` closures!
 	ad := &compiledAD{
-		OutShape:   fn.OutShape,
-		TapeShapes: tapeShapes,
+		OutShape:            fn.OutShape,
+		TapeShapes:          tapeShapes,
+		ParamScatterCounts:  make([]int, len(fn.Params)),
+		ParamScatterGuarded: make([]bool, len(fn.Params)),
 	}
 
 	ad.emitFwd = func(g *astGen, paramExprs []ast.Expr) (ast.Expr, []ast.Expr, error) {
@@ -4390,6 +4434,8 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 		}
 
 		cots := map[string]*cotNode{}
+		scatterPairs := map[string][]ast.Expr{}
+		scatterGuarded := map[string]bool{}
 		addCotNodeVar := func(vName string, delta *cotNode) error {
 			if !act[vName] || cotNodeIsZero(delta) {
 				return nil
@@ -4676,10 +4722,17 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 
 				var activeCapIdx []int
 				var activeCapCotShapes []Shape
+				var activeCapIsScatter []bool
+				anyScatterCap := false
 				for ci, cVar := range st.Captures {
 					if act[cVar] && CotShape(fn.VarShapes[cVar]).Kind != KindZeroCot {
 						activeCapIdx = append(activeCapIdx, ci)
 						activeCapCotShapes = append(activeCapCotShapes, CotShape(fn.VarShapes[cVar]))
+						sc := isScatterCap[cVar]
+						activeCapIsScatter = append(activeCapIsScatter, sc)
+						if sc {
+							anyScatterCap = true
+						}
 					}
 				}
 				if len(activeCapIdx) == 0 {
@@ -4687,53 +4740,210 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				}
 
 				capDeltas := make([]ast.Expr, len(activeCapIdx))
-				err = runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, func(vn string, d ast.Expr, cg *cotGuard) error {
-					for k, ci := range activeCapIdx {
-						if st.Captures[ci] == vn {
-							capDeltas[k] = d
-							return nil
+				if !anyScatterCap {
+					err = runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, func(vn string, d ast.Expr, cg *cotGuard) error {
+						for k, ci := range activeCapIdx {
+							if st.Captures[ci] == vn {
+								capDeltas[k] = d
+								return nil
+							}
 						}
-					}
-					return addCotGuarded(vn, d, cg)
-				}, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
-					tTapePacked, fTapePacked := eg.unpackPair(tapeExprs[pl.tapeStart+1])
+						return addCotGuarded(vn, d, cg)
+					}, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
+						tTapePacked, fTapePacked := eg.unpackPair(tapeExprs[pl.tapeStart+1])
 
-					tg := eg.subGen()
+						tg := eg.subGen()
+						tTapes := unpackTapeTupleExpr(tg, tTapePacked, pl.subAD1.TapeShapes)
+						tGrads, err := pl.subAD1.emitBwd(tg, tTapes, dv, dimWitness)
+						if err != nil {
+							return err
+						}
+						tActive := make([]ast.Expr, len(activeCapIdx))
+						for k, ci := range activeCapIdx {
+							tActive[k] = tGrads[ci]
+						}
+
+						fg := eg.subGen()
+						fTapes := unpackTapeTupleExpr(fg, fTapePacked, pl.subAD2.TapeShapes)
+						fGrads, err := pl.subAD2.emitBwd(fg, fTapes, dv, dimWitness)
+						if err != nil {
+							return err
+						}
+						fActive := make([]ast.Expr, len(activeCapIdx))
+						for k, ci := range activeCapIdx {
+							fActive[k] = fGrads[ci]
+						}
+
+						brCot := eg.bind("brc", eg.prim(ast.OpIf, condBound,
+							astBlock(nil, tg.finish(packTapeTupleExpr(tActive))),
+							astBlock(nil, fg.finish(packTapeTupleExpr(fActive))),
+						))
+						unpacked := unpackTapeTupleExpr(eg, brCot, activeCapCotShapes)
+						for k, ci := range activeCapIdx {
+							emitAdd(st.Captures[ci], unpacked[k])
+						}
+						return nil
+					})
+					if err != nil {
+						return nil, err
+					}
+				} else {
+					// Branch has at least one scatter-captured runtime buffer. Emit the branch cotangent
+					// (and any outer `stmtGuard`) directly in `g` so scatter pair expressions stay in scope
+					// even when `stmtGuard != nil` and no other capture is active.
+					bg := g.subGen()
+					tTapePacked, fTapePacked := bg.unpackPair(tapeExprs[pl.tapeStart+1])
+
+					tg := bg.subGen()
 					tTapes := unpackTapeTupleExpr(tg, tTapePacked, pl.subAD1.TapeShapes)
 					tGrads, err := pl.subAD1.emitBwd(tg, tTapes, dv, dimWitness)
 					if err != nil {
-						return err
-					}
-					tActive := make([]ast.Expr, len(activeCapIdx))
-					for k, ci := range activeCapIdx {
-						tActive[k] = tGrads[ci]
+						return nil, err
 					}
 
-					fg := eg.subGen()
+					fg := bg.subGen()
 					fTapes := unpackTapeTupleExpr(fg, fTapePacked, pl.subAD2.TapeShapes)
 					fGrads, err := pl.subAD2.emitBwd(fg, fTapes, dv, dimWitness)
 					if err != nil {
-						return err
-					}
-					fActive := make([]ast.Expr, len(activeCapIdx))
-					for k, ci := range activeCapIdx {
-						fActive[k] = fGrads[ci]
+						return nil, err
 					}
 
-					brCot := eg.bind("brc", eg.prim(ast.OpIf, condBound,
-						astBlock(nil, tg.finish(packTapeTupleExpr(tActive))),
-						astBlock(nil, fg.finish(packTapeTupleExpr(fActive))),
-					))
-					unpacked := unpackTapeTupleExpr(eg, brCot, activeCapCotShapes)
-					for k, ci := range activeCapIdx {
-						emitAdd(st.Captures[ci], unpacked[k])
+					unpackScatterList := func(sg *astGen, expr ast.Expr, cnt int) []ast.Expr {
+						if cnt <= 0 {
+							return nil
+						}
+						if cnt == 1 {
+							return []ast.Expr{expr}
+						}
+						b := sg.bind("sba", expr)
+						ps := make([]ast.Expr, cnt)
+						for j := 0; j < cnt; j++ {
+							ps[j] = sg.bind("sbp", sg.prim(ast.OpAt, b, astInt(j)))
+						}
+						return ps
 					}
-					return nil
-				})
-				if err != nil {
-					return nil, err
+					padScatter := func(sg *astGen, pairs []ast.Expr, want int, elCotSh Shape) (ast.Expr, error) {
+						zEl, err := buildZeroExpr(sg, elCotSh, dimWitness)
+						if err != nil {
+							return ast.Expr{}, err
+						}
+						for len(pairs) < want {
+							pairs = append(pairs, astTuple2(astInt(0), zEl))
+						}
+						if want == 1 {
+							return pairs[0], nil
+						}
+						return ast.MakePrimSend(sg.dialect, ast.OpArrLit, nil, pairs...), nil
+					}
+
+					capScatterCounts := make([]int, len(activeCapIdx))
+					capScatterGuarded := make([]bool, len(activeCapIdx))
+					var packIdx []int
+					var tPacked, fPacked []ast.Expr
+					var packShapes []Shape
+					for k, ci := range activeCapIdx {
+						if !activeCapIsScatter[k] {
+							packIdx = append(packIdx, k)
+							tPacked = append(tPacked, tGrads[ci])
+							fPacked = append(fPacked, fGrads[ci])
+							packShapes = append(packShapes, activeCapCotShapes[k])
+							continue
+						}
+						rt := pl.subAD1.ParamScatterCounts[ci]
+						re := pl.subAD2.ParamScatterCounts[ci]
+						rmax := rt
+						if re > rmax {
+							rmax = re
+						}
+						capScatterCounts[k] = rmax
+						if rt != re || stmtGuard != nil || pl.subAD1.ParamScatterGuarded[ci] || pl.subAD2.ParamScatterGuarded[ci] {
+							capScatterGuarded[k] = true
+						}
+						if rmax == 0 {
+							continue
+						}
+						elCotSh := CotShape(*fn.VarShapes[st.Captures[ci]].Elem)
+						pairSh := PairShape(ScalarShape(KindInt), elCotSh)
+						rSh := pairSh
+						if rmax > 1 {
+							rSh = ArrayShape(rmax, pairSh)
+						}
+						tp, err := padScatter(tg, unpackScatterList(tg, tGrads[ci], rt), rmax, elCotSh)
+						if err != nil {
+							return nil, err
+						}
+						fp, err := padScatter(fg, unpackScatterList(fg, fGrads[ci], re), rmax, elCotSh)
+						if err != nil {
+							return nil, err
+						}
+						packIdx = append(packIdx, k)
+						tPacked = append(tPacked, tp)
+						fPacked = append(fPacked, fp)
+						packShapes = append(packShapes, rSh)
+					}
+
+					if len(packIdx) > 0 {
+						innerIf := bg.prim(ast.OpIf, condBound,
+							astBlock(nil, tg.finish(packTapeTupleExpr(tPacked))),
+							astBlock(nil, fg.finish(packTapeTupleExpr(fPacked))),
+						)
+						var brCot ast.Expr
+						if stmtGuard == nil {
+							g.temps = append(g.temps, bg.temps...)
+							g.stmts = append(g.stmts, bg.stmts...)
+							brCot = g.bind("brc", innerIf)
+						} else {
+							zg := g.subGen()
+							zPacked := make([]ast.Expr, len(packIdx))
+							for pi, k := range packIdx {
+								ci := activeCapIdx[k]
+								if activeCapIsScatter[k] {
+									elCotSh := CotShape(*fn.VarShapes[st.Captures[ci]].Elem)
+									zp, err := padScatter(zg, nil, capScatterCounts[k], elCotSh)
+									if err != nil {
+										return nil, err
+									}
+									zPacked[pi] = zp
+								} else {
+									ze, err := buildZeroExpr(zg, packShapes[pi], dimWitness)
+									if err != nil {
+										return nil, err
+									}
+									zPacked[pi] = ze
+								}
+							}
+							brCot = g.bind("brc", g.prim(ast.OpIf, stmtGuard.expr,
+								astBlock(nil, bg.finish(innerIf)),
+								astBlock(nil, zg.finish(packTapeTupleExpr(zPacked))),
+							))
+						}
+						unpacked := unpackTapeTupleExpr(g, brCot, packShapes)
+						for pi, k := range packIdx {
+							ci := activeCapIdx[k]
+							if !activeCapIsScatter[k] {
+								capDeltas[k] = unpacked[pi]
+								continue
+							}
+							rmax := capScatterCounts[k]
+							cVar := st.Captures[ci]
+							if capScatterGuarded[k] || stmtGuard != nil {
+								scatterGuarded[cVar] = true
+							}
+							if rmax == 1 {
+								scatterPairs[cVar] = append(scatterPairs[cVar], unpacked[pi])
+							} else {
+								arrB := g.bind("bsa", unpacked[pi])
+								for j := 0; j < rmax; j++ {
+									scatterPairs[cVar] = append(scatterPairs[cVar], g.bind("bsel", g.prim(ast.OpAt, arrB, astInt(j))))
+								}
+							}
+						}
+					}
 				}
 				for k, ci := range activeCapIdx {
+					if activeCapIsScatter[k] {
+						continue
+					}
 					if capDeltas[k].Kind == ast.ExprZeroCot || (capDeltas[k].Kind == 0 && capDeltas[k].Sym == "") {
 						continue
 					}
@@ -4767,6 +4977,33 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					return nil, err
 				}
 				stmtGuard, _ := cotNodeEffectiveGuard(g, dn)
+				if st.Op == opViewAt && isScatterCap[st.Args[0]] {
+					arrVar, idxVar := st.Args[0], st.Args[1]
+					if !act[arrVar] {
+						continue
+					}
+					arrSh := fn.VarShapes[arrVar]
+					var idxExpr ast.Expr
+					if cIdx, isConst := fn.ConstInts[idxVar]; isConst {
+						idxExpr = astInt(cIdx)
+					} else {
+						idxExpr = tapeExprs[pl.tapeStart]
+					}
+					elCotSh := CotShape(*arrSh.Elem)
+					if stmtGuard != nil {
+						zEl, zErr := buildZeroExpr(g, elCotSh, dimWitness)
+						if zErr != nil {
+							return nil, zErr
+						}
+						safeIdx := g.bind("si", g.prim(ast.OpSelect, stmtGuard.expr, idxExpr, astInt(0)))
+						safeDv := g.bind("sd", g.condMux(stmtGuard.expr, dv, zEl, elCotSh))
+						scatterPairs[arrVar] = append(scatterPairs[arrVar], g.bind("sp", astTuple2(safeIdx, safeDv)))
+						scatterGuarded[arrVar] = true
+					} else {
+						scatterPairs[arrVar] = append(scatterPairs[arrVar], g.bind("sp", astTuple2(idxExpr, dv)))
+					}
+					continue
+				}
 				err = runGuardedStmtBwd(g, stmtGuard, dimWitness, fn, act, addCotGuarded, func(eg *astGen, emitAdd func(string, ast.Expr)) error {
 					switch st.Op {
 					case opViewAt:
@@ -4932,6 +5169,20 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 		// Assemble parameter cotangents!
 		out := make([]ast.Expr, len(fn.Params))
 		for pi, p := range fn.Params {
+			if p.ScatterCap && p.Active {
+				pairs := scatterPairs[p.Name]
+				ad.ParamScatterCounts[pi] = len(pairs)
+				ad.ParamScatterGuarded[pi] = scatterGuarded[p.Name]
+				switch len(pairs) {
+				case 0:
+					out[pi] = astZeroCot()
+				case 1:
+					out[pi] = pairs[0]
+				default:
+					out[pi] = g.bind("sca", ast.MakePrimSend(g.dialect, ast.OpArrLit, nil, pairs...))
+				}
+				continue
+			}
 			cotSh := CotShape(p.Shape)
 			if !p.Active || cotSh.Kind == KindZeroCot {
 				out[pi] = astZeroCot()
@@ -5755,6 +6006,16 @@ func cloneANFFuncWithActivity(fn *anfFunc, parentVars []string, parentAct map[st
 
 func cloneANFFuncWithCapActivity(fn *anfFunc, capVars []string, parentAct map[string]bool) *anfFunc {
 	return cloneANFFuncWithActivity(fn, capVars, parentAct)
+}
+
+func cloneANFFuncWithCapActivityAndScatter(fn *anfFunc, capVars []string, parentAct map[string]bool, parentScatter map[string]bool) *anfFunc {
+	cp := cloneANFFuncWithActivity(fn, capVars, parentAct)
+	for i, cv := range capVars {
+		if i < len(cp.Params) && parentScatter[cv] {
+			cp.Params[i].ScatterCap = true
+		}
+	}
+	return cp
 }
 
 func cloneANFFuncAllFloatActive(fn *anfFunc) *anfFunc {

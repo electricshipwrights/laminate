@@ -36,6 +36,9 @@ const (
 	swiftStageLuSolveFactored  swiftStageKind = "lu_solve_factored"
 	swiftStageKrylov           swiftStageKind = "krylov"
 	swiftStageConverge         swiftStageKind = "converge"
+	swiftStageScatterAdd       swiftStageKind = "scatter_add"
+	swiftStageEvolve           swiftStageKind = "evolve"
+	swiftStageEvolveBwd        swiftStageKind = "evolve_bwd"
 )
 
 type swiftConvSlot struct {
@@ -95,6 +98,21 @@ type swiftStageDispatch struct {
 	PreDispatches    []swiftStageDispatch
 	StepDispatches   []swiftStageDispatch
 	ConvSlots        []swiftConvSlot
+
+	// Phase 3 scatterAdd & evolve fields:
+	ScatterDestBufID  string
+	ScatterDestDim    LayDim
+	ScatterK          int
+	ScatterElemBytes  int
+	ScatterLeaves     []layFloatLeaf
+	EvolveStepsOff        int
+	EvolveStepsFltOff     int
+	EvolveCheckpoints     int
+	EvolveAnchorBufIDs    []string
+	EvolveBwdCotSlots     []swiftConvSlot
+	EvolveBwdOuterSlots   []swiftConvSlot
+	EvolveBwdOuterLeaves  [][]layFloatLeaf
+	BwdStepDispatches     []swiftStageDispatch
 }
 
 type swiftKernelMetalPlan struct {
@@ -1580,6 +1598,271 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 					ResFltOff:      fltOffsets[st.ConvResHostVar],
 					ConvSlots:      cSlots,
 					StepDispatches: stepDisps,
+				})
+
+			case LayStmtScatterAdd:
+				hasHostSync = true
+				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)
+				stageCounter++
+				kName := fmt.Sprintf("%s_sca%d", fnName, stageCounter)
+				views := st.Views
+				srcSh := DefaultConcreteShape(views[0].ElemShape)
+				peNames, peShapes := buildPlyParamList(st.BlockPars, []Shape{srcSh}, st.HostCaps, st.HostCapShapes, st.BufCaps)
+				retSh := st.ScatterPairShape
+				peRes, err := PartialEvalBody(plan.Corpus, st.PlyBody, false, Shape{}, peNames, peShapes, PEOptions{
+					HoistInlineConstArrays:   true,
+					ReturnShape:              &retSh,
+					ForbidRuntimeBufferLoops: true,
+				})
+				if err != nil {
+					return err
+				}
+				comp := newCompiler(peRes.Corpus, TargetMetal)
+				comp.knownConsts = peRes.KnownConsts
+				comp.fnName = kName
+
+				physBufs := collectViewPhysBufs(views, st.BufCaps)
+				env := &symEnv{vars: make(map[string]SymVal)}
+				vs, vErr := readLayViewElemSym(comp, b.mslReg, views[0], "((int)gid)", "_stage_n", mslHostExpr)
+				if vErr != nil {
+					return vErr
+				}
+				env.vars[st.BlockPars[0]] = vs
+				for i, hc := range st.HostCaps {
+					env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
+				}
+				for _, bc := range st.BufCaps {
+					bLen := mslDimExpr(bc.Dim)
+					elSh := bc.ElemShape
+					bID := bc.BufID
+					env.vars[bc.VarName] = SymVal{
+						Kind:  KindArray,
+						Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
+						Arr: &SymArray{
+							Len:       bc.Dim.Concrete,
+							LenExpr:   bLen,
+							ElemShape: elSh,
+							ElemAt: func(cc *compiler, idx string) (SymVal, error) {
+								return readGuardedLayBufElemSym(cc, b.mslReg, fmt.Sprintf("%s[%s]", bID, idx), bLen, elSh), nil
+							},
+						},
+					}
+				}
+				resSym, err := comp.evalBody(peRes.Body, env)
+				if err != nil {
+					return err
+				}
+				var faults []string
+				faults = append(faults, comp.viewFaults...)
+				if err := emitScatterAddWritePairs(comp, resSym, st, "out_idxs", "out_deltas", "((int)gid)", &faults); err != nil {
+					return err
+				}
+				comp.emitThreadFaultCommit(faults, physBufs...)
+				if comp.usesDF64 || comp.hasHoistedDF64 {
+					b.usesDF64 = true
+				}
+				b.addConstDecls(comp.fileConstDecls)
+
+				var ks strings.Builder
+				fmt.Fprintf(&ks, "kernel void %s(\n", kName)
+				bufIdx := 0
+				var nonEmptyPhys []string
+				for _, bid := range physBufs {
+					meta := plan.Bufs[bid]
+					if sz, _ := LayElemLayout(meta.ElemShape, TargetMetal); sz > 0 {
+						fmt.Fprintf(&ks, "    device const %s* %s [[buffer(%d)]],\n", b.mslReg.cType(meta.ElemShape), bid, bufIdx)
+						nonEmptyPhys = append(nonEmptyPhys, bid)
+						bufIdx++
+					}
+				}
+				fmt.Fprintf(&ks, "    device int* out_idxs [[buffer(%d)]],\n", bufIdx)
+				bufIdx++
+				fmt.Fprintf(&ks, "    device %s* out_deltas [[buffer(%d)]],\n", b.mslReg.cType(st.OutElemShape), bufIdx)
+				bufIdx++
+				fmt.Fprintf(&ks, "    device const %s& _args [[buffer(%d)]],\n", hsName, bufIdx)
+				bufIdx++
+				fmt.Fprintf(&ks, "    constant int& _stage_n [[buffer(%d)]],\n", bufIdx)
+				bufIdx++
+				fmt.Fprintf(&ks, "    device atomic_uint* fault_bits [[buffer(%d)]],\n    uint gid [[thread_position_in_grid]]\n) {\n", bufIdx)
+				if pred != "" {
+					fmt.Fprintf(&ks, "    if (!(%s)) return;\n", pred)
+				}
+				ks.WriteString("    if (_stage_n < 0) { if (gid == 0u) atomic_fetch_or_explicit(fault_bits, LAM_FAULT_OOB, memory_order_relaxed); return; }\n")
+				ks.WriteString("    if (_stage_n == 0) {\n        if (gid == 0u) {\n")
+				for _, zl := range emitZeroLenShift3DFaultLinesMetal(views, "_args.", "fault_bits") {
+					ks.WriteString("            " + zl + "\n")
+				}
+				ks.WriteString("        }\n        return;\n    }\n")
+				ks.WriteString("    if ((int)gid >= _stage_n) return;\n")
+				for _, cl := range comp.constLines {
+					ks.WriteString(cl + "\n")
+				}
+				for _, ln := range comp.lines {
+					ks.WriteString(ln + "\n")
+				}
+				ks.WriteString("}")
+				addLocalStage(kName, ks.String())
+
+				elemSz, _ := LayElemLayout(st.OutElemShape, TargetMetal)
+				dispatches = append(dispatches, swiftStageDispatch{
+					Kind:             swiftStageScatterAdd,
+					PSOName:          kName,
+					HostPreds:        append([]swiftHostPred(nil), hostPreds...),
+					BufIDs:           nonEmptyPhys,
+					OutBufIDs:        []string{st.OutBufID},
+					Dim:              views[0].Dim,
+					ScatterDestBufID: st.ScatterDestBufID,
+					ScatterDestDim:   st.OutDim,
+					ScatterK:         st.ScatterK,
+					ScatterElemBytes: elemSz,
+					ScatterLeaves:    layFloatLeafLayouts(st.OutElemShape, TargetMetal),
+				})
+
+			case LayStmtEvolve:
+				hasHostSync = true
+				eSlots := make([]swiftConvSlot, len(st.EvolveSlots))
+				for i, sl := range st.EvolveSlots {
+					if sl.IsBuf {
+						ensureScratch(sl.InID, sl.ElemShape, sl.Dim)
+						ensureScratch(sl.OutID, sl.ElemShape, sl.Dim)
+						if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+							ensureScratch(st.EvolveAnchorBufIDs[i], sl.ElemShape, plan.Bufs[st.EvolveAnchorBufIDs[i]].Dim)
+						}
+						eSz, _ := LayElemLayout(sl.ElemShape, TargetMetal)
+						eSlots[i] = swiftConvSlot{
+							IsBuf:     true,
+							ElemBytes: eSz,
+							Dim:       sl.Dim,
+							InitBufID: sl.InitID,
+							InBufID:   sl.InID,
+							NextBufID: sl.NextID,
+							OutBufID:  sl.OutID,
+						}
+					} else {
+						if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+							ensureScratch(st.EvolveAnchorBufIDs[i], sl.HostShape, plan.Bufs[st.EvolveAnchorBufIDs[i]].Dim)
+						}
+						eSlots[i] = swiftConvSlot{
+							IsBuf:       false,
+							ValBytes:    valBytes[sl.InID],
+							InitValOff:  valOffsets[sl.InitID],
+							InValOff:    valOffsets[sl.InID],
+							NextValOff:  valOffsets[sl.NextID],
+							OutValOff:   valOffsets[sl.OutID],
+							InitFltOff:  fltOffsets[sl.InitID],
+							InFltOff:    fltOffsets[sl.InID],
+							NextFltOff:  fltOffsets[sl.NextID],
+							OutFltOff:   fltOffsets[sl.OutID],
+							EfltBytes:   efltBytes[sl.InID],
+							InitEfltOff: efltOffsets[sl.InitID],
+							InEfltOff:   efltOffsets[sl.InID],
+							NextEfltOff: efltOffsets[sl.NextID],
+							OutEfltOff:  efltOffsets[sl.OutID],
+						}
+					}
+				}
+				saved := dispatches
+				dispatches = nil
+				if err := emitStmts(st.EvolveStepStmts, pred, hostPreds); err != nil {
+					return err
+				}
+				stepDisps := dispatches
+				dispatches = saved
+				dispatches = append(dispatches, swiftStageDispatch{
+					Kind:               swiftStageEvolve,
+					HostPreds:          append([]swiftHostPred(nil), hostPreds...),
+					EvolveStepsOff:     valOffsets[st.EvolveStepsHostVar],
+					EvolveStepsFltOff:  fltOffsets[st.EvolveStepsHostVar],
+					EvolveCheckpoints:  st.EvolveCheckpoints,
+					EvolveAnchorBufIDs: append([]string(nil), st.EvolveAnchorBufIDs...),
+					ConvSlots:          eSlots,
+					StepDispatches:     stepDisps,
+				})
+
+			case LayStmtEvolveBwd:
+				hasHostSync = true
+				buildSwSlots := func(src []LayConvergeSlot, allocIn, allocOut bool) []swiftConvSlot {
+					out := make([]swiftConvSlot, len(src))
+					for i, sl := range src {
+						if sl.IsBuf {
+							if allocIn && sl.InID != "" {
+								ensureScratch(sl.InID, sl.ElemShape, sl.Dim)
+							}
+							if allocOut && sl.OutID != "" {
+								ensureScratch(sl.OutID, sl.ElemShape, sl.Dim)
+							}
+							eSz, _ := LayElemLayout(sl.ElemShape, TargetMetal)
+							out[i] = swiftConvSlot{
+								IsBuf:     true,
+								ElemBytes: eSz,
+								Dim:       sl.Dim,
+								InitBufID: sl.InitID,
+								InBufID:   sl.InID,
+								NextBufID: sl.NextID,
+								OutBufID:  sl.OutID,
+							}
+						} else {
+							refID := sl.InID
+							if refID == "" {
+								refID = sl.OutID
+							}
+							out[i] = swiftConvSlot{
+								IsBuf:       false,
+								ValBytes:    valBytes[refID],
+								InitValOff:  valOffsets[sl.InitID],
+								InValOff:    valOffsets[sl.InID],
+								NextValOff:  valOffsets[sl.NextID],
+								OutValOff:   valOffsets[sl.OutID],
+								InitFltOff:  fltOffsets[sl.InitID],
+								InFltOff:    fltOffsets[sl.InID],
+								NextFltOff:  fltOffsets[sl.NextID],
+								OutFltOff:   fltOffsets[sl.OutID],
+								EfltBytes:   efltBytes[refID],
+								InitEfltOff: efltOffsets[sl.InitID],
+								InEfltOff:   efltOffsets[sl.InID],
+								NextEfltOff: efltOffsets[sl.NextID],
+								OutEfltOff:  efltOffsets[sl.OutID],
+							}
+						}
+					}
+					return out
+				}
+				primalSw := buildSwSlots(st.EvolveSlots, true, false)
+				cotSw := buildSwSlots(st.EvolveBwdCotSlots, true, true)
+				outerSw := buildSwSlots(st.EvolveBwdOuterSlots, false, true)
+				outerLeaves := make([][]layFloatLeaf, len(st.EvolveBwdOuterSlots))
+				for i, sl := range st.EvolveBwdOuterSlots {
+					sh := sl.HostShape
+					if sl.IsBuf {
+						sh = sl.ElemShape
+					}
+					outerLeaves[i] = layFloatLeafLayouts(sh, TargetMetal)
+				}
+				saved := dispatches
+				dispatches = nil
+				if err := emitStmts(st.EvolveStepStmts, pred, hostPreds); err != nil {
+					return err
+				}
+				fwdDisps := dispatches
+				dispatches = nil
+				if err := emitStmts(st.EvolveBwdStepStmts, pred, hostPreds); err != nil {
+					return err
+				}
+				bwdDisps := dispatches
+				dispatches = saved
+				dispatches = append(dispatches, swiftStageDispatch{
+					Kind:                 swiftStageEvolveBwd,
+					HostPreds:            append([]swiftHostPred(nil), hostPreds...),
+					EvolveStepsOff:       valOffsets[st.EvolveStepsHostVar],
+					EvolveStepsFltOff:    fltOffsets[st.EvolveStepsHostVar],
+					EvolveCheckpoints:    st.EvolveCheckpoints,
+					EvolveAnchorBufIDs:   append([]string(nil), st.EvolveAnchorBufIDs...),
+					ConvSlots:            primalSw,
+					EvolveBwdCotSlots:    cotSw,
+					EvolveBwdOuterSlots:  outerSw,
+					EvolveBwdOuterLeaves: outerLeaves,
+					StepDispatches:       fwdDisps,
+					BwdStepDispatches:    bwdDisps,
 				})
 			}
 		}
