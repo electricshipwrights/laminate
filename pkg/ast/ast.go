@@ -1728,11 +1728,11 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						var unionRets []string
 						anyValid := false
 						hasUnknownRet := false
-						addRet := func(r string) {
+						addSingleRet := func(r string) {
 							if r == "Invalid" {
 								return
 							}
-							if r == "" {
+							if r == "" || r == "?" {
 								hasUnknownRet = true
 								return
 							}
@@ -1743,7 +1743,23 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							}
 							unionRets = append(unionRets, r)
 						}
+						addRet := func(r string) {
+							if strings.HasPrefix(r, "Union:") {
+								for _, part := range strings.Split(strings.TrimPrefix(r, "Union:"), "|") {
+									addSingleRet(part)
+								}
+								return
+							}
+							addSingleRet(r)
+						}
 						for _, crt := range candidateRTs {
+							if crt == "?" {
+								// Open-union unknown member: preserve openness without fanning out
+								// to unrelated implementations in the unannotated-receiver fallback.
+								anyValid = true
+								hasUnknownRet = true
+								continue
+							}
 							cb := crt
 							if strings.HasPrefix(crt, "Array:") {
 								cb = "Array"
@@ -1783,6 +1799,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 							return "Invalid", nil
 						}
 						if hasUnknownRet {
+							if len(unionRets) > 0 {
+								return "Union:" + strings.Join(unionRets, "|") + "|?", nil
+							}
 							return "", nil
 						}
 						if len(unionRets) == 1 {
