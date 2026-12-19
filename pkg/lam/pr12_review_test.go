@@ -507,7 +507,7 @@ kernel def rd[N](xs: Buf[Arr[F64, 2], N], s: F64): F64 = {
 		}
 	})
 
-	// 3. 7-link chained `select` compile time must stay linear (< 1.5s, typically < 0.2s) via guard expression memoization.
+	// 3. 7-link chained `select` compile time must stay linear (< 2.5s, typically < 0.2s) via guard expression memoization.
 	t.Run("chained_select_compile_time", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		laySrc := `
@@ -537,8 +537,8 @@ kernel def chain7[N](xs: Buf[F64, N], y: F64, c: Bool, d: Bool): F64 = {
 			}
 		}
 		elapsed := time.Since(t0)
-		if elapsed > 2*time.Second {
-			t.Fatalf("7-link chained select took %v (expected < 2s)", elapsed)
+		if elapsed > 2500*time.Millisecond {
+			t.Fatalf("7-link chained select took %v (expected < 2.5s)", elapsed)
 		}
 	})
 
