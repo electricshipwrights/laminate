@@ -1028,15 +1028,23 @@ struct Phase2SwiftMain {
 func TestSwiftAccelerateLapackNonsymFaultsAndDeterminism(t *testing.T) {
 	rtSrc := GenerateSwiftRuntimeSource()
 	for _, needle := range []string{
-		"#if canImport(Accelerate)",
-		`"dgetrf$NEWLAPACK"`,
-		`"dgetrs$NEWLAPACK"`,
+		"#if canImport(Darwin)",
+		`"dgetrf$NEWLAPACK$ILP64"`,
+		`"dgetrs$NEWLAPACK$ILP64"`,
+		`"BLASGetThreading"`,
+		`"BLASSetThreading"`,
 		"@convention(c)",
-		"BLASSetThreading(BLAS_THREADING_SINGLE_THREADED)",
-		"private func _lamUseAccelerateLapack",
 	} {
 		if !strings.Contains(rtSrc, needle) {
 			t.Fatalf("GenerateSwiftRuntimeSource() missing expected Accelerate LAPACK marker %q", needle)
+		}
+	}
+	for _, forbidden := range []string{
+		"import Accelerate",
+		"BLAS_THREADING_SINGLE_THREADED",
+	} {
+		if strings.Contains(rtSrc, forbidden) {
+			t.Fatalf("GenerateSwiftRuntimeSource() must not contain SDK-version-dependent %q", forbidden)
 		}
 	}
 	if !HasSwiftCompiler() {
@@ -1050,6 +1058,14 @@ package phase2.swift_lapack
 @grad
 kernel def nonsymSolve[N](a: Buf2D[F64, N, N], rhs: Buf[F64, N]): Buf[F64, N] = {
   Solver.luSolve(a, rhs)
+}
+
+kernel def factorOnly[N](a: Buf2D[F64, N, N]): (Buf2D[F64, N, N], Buf[I32, N]) = {
+  Solver.luFactor(a)
+}
+
+kernel def solveFactoredDirect[N](lu: Buf2D[F64, N, N], piv: Buf[I32, N], rhs: Buf[F64, N]): Buf[F64, N] = {
+  Solver.luSolveFactored(lu, piv, rhs, false)
 }
 
 @grad
@@ -1099,6 +1115,22 @@ kernel def nonsymLoss[N](pts: Buf[F64, N], rhs: Buf[F64, N], skew: F64): F64 = {
 	dRhs1 := gradVM[1].Elems[1].AsF64()
 	dRhs3 := gradVM[1].Elems[3].AsF64()
 	dSkew := gradVM[2].AsF64()
+
+	// Regression check for PR #32 review Comment 1: `(lu, piv)` layout parity with VM on a matrix requiring row swaps:
+	pivAFlat := []float64{
+		0.0, 2.0, 1.0,
+		4.0, 1.0, -1.0,
+		2.0, -3.0, 5.0,
+	}
+	facVM := evalVM("factorOnly", []Value{makeF64Arr(pivAFlat)})
+	facLUVM := facVM.Left.Elems
+	facPivVM := facVM.Right.Elems
+
+	// Regression check for PR #32 review Comment 2: row-pivoting vs column-pivoting near-singular G6 parity:
+	rowPivFlat := []float64{0.5, 1.0, 0.5, 1.0 + 1.6e-14}
+	rowPivSolVM := evalVM("nonsymSolve", []Value{makeF64Arr(rowPivFlat), makeF64Arr([]float64{1.5, 1.5 + 1.6e-14})})
+	rowPivX0VM := rowPivSolVM.Elems[0].AsF64()
+	rowPivX1VM := rowPivSolVM.Elems[1].AsF64()
 
 	swiftDir := filepath.Join(tmpDir, "swift_out")
 	mod, err := WriteSwiftModule(c, CompileSwiftOptions{}, swiftDir)
@@ -1151,6 +1183,31 @@ struct SwiftLapackMain {
         approx(gDir.rhs[0], 2.0, tol: 1e-12, label: "nonsymSolve.vjp.rhs[0]")
         approx(gDir.rhs[1], -1.0, tol: 1e-12, label: "nonsymSolve.vjp.rhs[1]")
         approx(gDir.rhs[2], 3.0, tol: 1e-12, label: "nonsymSolve.vjp.rhs[2]")
+
+        // 1b. PR #32 review Comment 1: Solver.luFactor (lu, piv) matches VM row-major + 0-based permutation exactly,
+        // and Solver.luSolveFactored accepts user-constructed 0-based identity piv = [0, 1, 2]:
+        let pivA = try LaminateBuf2D(rows: 3, cols: 3, elements: [
+            0.0, 2.0, 1.0,
+            4.0, 1.0, -1.0,
+            2.0, -3.0, 5.0,
+        ])
+        let (facLU, facPiv) = try k.factorOnly(a: pivA)
+        precondition(facPiv == [%d, %d, %d], "Solver.luFactor piv layout mismatch: got \(facPiv)")
+        let wantLU: [Double] = [%.17g, %.17g, %.17g, %.17g, %.17g, %.17g, %.17g, %.17g, %.17g]
+        for idx in 0..<9 {
+            approx(facLU.elements[idx], wantLU[idx], tol: 1e-12, label: "factorOnly.lu[\(idx)]")
+        }
+        // User-constructed canonical row-major L/U (identity L, upper U = [[2, 1], [0, 4]]) with 0-based identity piv [0, 1]:
+        let userLU = try LaminateBuf2D(rows: 2, cols: 2, elements: [2.0, 1.0, 0.0, 4.0])
+        let userSol = try k.solveFactoredDirect(lu: userLU, piv: [0, 1], rhs: [5.0, 12.0])
+        approx(userSol[0], 1.0, tol: 1e-12, label: "solveFactoredDirect.user[0]")
+        approx(userSol[1], 3.0, tol: 1e-12, label: "solveFactoredDirect.user[1]")
+
+        // 1c. PR #32 review Comment 2: row-pivoting G6 parity on [[0.5, 1], [0.5, 1 + 1.6e-14]] (VM solves without fault):
+        let rowPivA = try LaminateBuf2D(rows: 2, cols: 2, elements: [0.5, 1.0, 0.5, 1.0 + 1.6e-14])
+        let rowPivSol = try k.nonsymSolve(a: rowPivA, rhs: [1.5, 1.5 + 1.6e-14])
+        approx(rowPivSol[0], %.17g, tol: 1e-6, label: "rowPiv.x[0]")
+        approx(rowPivSol[1], %.17g, tol: 1e-6, label: "rowPiv.x[1]")
 
         // 2. Non-symmetric tabulate2d + Solver.luSolve primal + VJP + multi-call Tape reuse vs VM oracle:
         let pts = [-1.4, -0.6, 0.1, 0.8, 1.7]
@@ -1261,7 +1318,13 @@ struct SwiftLapackMain {
         print("SWIFT_LAPACK_OK")
     }
 }
-`, lossVM, dPts0, dPts4, dRhs1, dRhs3, dSkew, lossVM, dSkew, dSkew)
+`,
+		facPivVM[0].I32, facPivVM[1].I32, facPivVM[2].I32,
+		facLUVM[0].AsF64(), facLUVM[1].AsF64(), facLUVM[2].AsF64(),
+		facLUVM[3].AsF64(), facLUVM[4].AsF64(), facLUVM[5].AsF64(),
+		facLUVM[6].AsF64(), facLUVM[7].AsF64(), facLUVM[8].AsF64(),
+		rowPivX0VM, rowPivX1VM,
+		lossVM, dPts0, dPts4, dRhs1, dRhs3, dSkew, lossVM, dSkew, dSkew)
 	if err := os.WriteFile(mainPath, []byte(mainSrc), 0644); err != nil {
 		t.Fatalf("WriteFile(Main.swift): %v", err)
 	}
