@@ -125,6 +125,36 @@ func (d LayDim) Equal(o LayDim) bool {
 	return d.CanonicalKey() == o.CanonicalKey()
 }
 
+// mulLayDims multiplies two symbolic/concrete LayDims when neither depends on an
+// anonymous computed host variable, preserving exact symbolic product equality
+// (e.g. `mat.rows * mat.cols` -> `NF*NF`) across separate host expressions.
+func mulLayDims(a, b LayDim) (LayDim, bool) {
+	if a.HostVar != "" || b.HostVar != "" {
+		return LayDim{}, false
+	}
+	if a.Concrete > 0 && b.Concrete > 0 {
+		if a.Concrete > MaxArrayLen/b.Concrete {
+			return LayDim{}, false
+		}
+		prod := a.Concrete * b.Concrete
+		return LayDim{Concrete: prod, Atoms: []string{strconv.Itoa(prod)}}, true
+	}
+	var atoms []string
+	appendDim := func(d LayDim) {
+		if len(d.Atoms) > 0 {
+			atoms = append(atoms, d.Atoms...)
+		} else if d.Concrete > 0 {
+			atoms = append(atoms, strconv.Itoa(d.Concrete))
+		}
+	}
+	appendDim(a)
+	appendDim(b)
+	if len(atoms) == 0 {
+		return LayDim{}, false
+	}
+	return LayDim{Atoms: atoms}, true
+}
+
 // LayViewKind classifies zero-copy `.lay` buffer sources.
 type LayViewKind int
 
@@ -2499,7 +2529,16 @@ func (l *layLowerer) evalPureHostPrimitive(recv LayVal, e ast.Expr, op ast.PrimO
 	} else {
 		return LayVal{}, fmt.Errorf("receiver %s does not understand %q in .lay", recv.TypeString(), label)
 	}
-	return l.evalHostLamSend(sendExpr, inVars, inShapes, bufCaps)
+	out, err := l.evalHostLamSend(sendExpr, inVars, inShapes, bufCaps)
+	if err != nil {
+		return LayVal{}, err
+	}
+	if op == ast.OpMul && len(args) == 1 && out.Kind == LayValHost && out.HostShape.Kind == KindInt && recv.DimWitness != nil && args[0].DimWitness != nil {
+		if pd, ok := mulLayDims(*recv.DimWitness, *args[0].DimWitness); ok {
+			out.DimWitness = &pd
+		}
+	}
+	return out, nil
 }
 
 func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp, args []LayVal) (LayVal, error) {
