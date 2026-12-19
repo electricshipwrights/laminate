@@ -334,6 +334,9 @@ const (
 	LayStmtLuSolveFactored  // internal `@grad` O(N^2) solve `Solver.luSolveFactored(lu, piv, rhs, transpose)` -> `F64[N]`
 	LayStmtKrylov           // matrix-free `Solver.pcg` (`!KrylovIsBiCGSTAB`) / `Solver.bicgstab` (`KrylovIsBiCGSTAB`)
 	LayStmtConverge         // implicit fixed-point loop `Solver.converge(x0, tol, maxIters) { x => (xNext, relRes) }`
+	LayStmtScatterAdd       // deterministic `dest.scatterAdd(src) { x => (idx, delta) | Arr[(I32, C), K] }`
+	LayStmtEvolve           // checkpointed time loop `Solver.evolve(state0, steps, checkpoints) { s => sNext }`
+	LayStmtEvolveBwd        // offline Revolve reverse sweep `Solver.evolveBwd(anchors, dOut, steps, checkpoints)(stepFwd, stepBwd)`
 )
 
 // LayConvergeSlot binds one flattened state leaf (host value or physical buffer) across `Solver.converge` iterations.
@@ -447,6 +450,28 @@ type LayStmt struct {
 	ConvInVal           LayVal
 	ConvNextVal         LayVal
 	ConvOutVal          LayVal
+
+	// LayStmtScatterAdd (`dest.scatterAdd(src) { x => (idx, delta) | Arr[(I32, C), K] }`):
+	ScatterDestBufID string // physical `Buf[C, N]` destination base buffer
+	ScatterK         int    // number of `(idx, delta)` pairs emitted per source element (`1` for pair, `K` for `Arr`)
+	ScatterIsArr     bool   // true when closure returns `Arr[(I32, C), K]`, false for `(I32, C)`
+	ScatterPairShape Shape  // concrete closure return shape: `Pair(I32, C)` or `Array(Pair(I32, C), K)`
+
+	// LayStmtEvolve (`Solver.evolve(state0, steps, checkpoints) { s => sNext }`):
+	EvolveStepsHostVar string            // `steps: I32` host variable
+	EvolveCheckpoints  int               // compile-time positive integer literal `checkpoints >= 1`
+	EvolveStepStmts    []LayStmt         // nested step closure statements
+	EvolveSlots        []LayConvergeSlot // flattened state leaves (host values and physical buffers)
+	EvolveAnchorBufIDs []string          // optional (`len == len(EvolveSlots)` in `@grad` fwd): `C`-snapshot anchor buffers
+	EvolveInitVal      LayVal            // initial `state0` LayVal
+	EvolveInVal        LayVal            // step-parameter `s` LayVal
+	EvolveNextVal      LayVal            // step-output `sNext` LayVal
+	EvolveOutVal       LayVal            // final result LayVal
+
+	// LayStmtEvolveBwd (offline Revolve reverse sweep):
+	EvolveBwdCotSlots   []LayConvergeSlot // state cotangent `dS` slots (`InitID=dOut`, `InID=dSNext`, `NextID=dS`, `OutID=dS0`)
+	EvolveBwdOuterSlots []LayConvergeSlot // accumulated outer-param cotangent slots (`NextID=stepDOuter`, `OutID=dOuterTotal`)
+	EvolveBwdStepStmts  []LayStmt         // single-step VJP statements `(s, dSNext) -> (dS, dOuter)`
 
 	// HostConds (populated only for `@grad` synthesis) maps each comparison in `PlyBody` that depends only on host
 	// values, by `hostCondKey`, to the host `Bool` variable holding the same comparison.
@@ -1929,6 +1954,14 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 		return l.lowerLayKrylov(recv, args, e, true)
 	case ast.OpConverge:
 		return l.lowerLayConverge(recv, args, e)
+	case ast.OpScatterAdd:
+		return l.lowerLayScatterAdd(recv, args, e)
+	case ast.OpEvolve:
+		return l.lowerLayEvolve(recv, args, e, false)
+	case ast.OpEvolveCheckpointed:
+		return l.lowerLayEvolve(recv, args, e, true)
+	case ast.OpEvolveBwd:
+		return l.lowerLayEvolveBwd(recv, args, e)
 	}
 
 	effSel := e.EffectiveSelector(dialect)
@@ -4424,4 +4457,903 @@ func (l *layLowerer) lowerLayConverge(recv LayVal, args []LayVal, e ast.Expr) (L
 		ConvOutVal:          outVal,
 	})
 	return outVal, nil
+}
+
+// layFloatLeaf describes one scalar float leaf inside a packed C/MSL/Swift value element.
+type layFloatLeaf struct {
+	ByteOff int
+	IsF64   bool
+}
+
+// layFloatLeafLayouts walks a concrete float-only value shape and returns every scalar float
+// leaf's byte offset (matching `LayElemLayout`) and precision (`IsF64`).
+func layFloatLeafLayouts(s Shape, target Target) []layFloatLeaf {
+	var out []layFloatLeaf
+	var walk func(sh Shape, baseOff int)
+	walk = func(sh Shape, baseOff int) {
+		sh = DefaultConcreteShape(sh)
+		switch sh.Kind {
+		case KindFloat, KindFloatLit:
+			out = append(out, layFloatLeaf{ByteOff: baseOff, IsF64: false})
+		case KindFloat64:
+			out = append(out, layFloatLeaf{ByteOff: baseOff, IsF64: true})
+		case KindPair:
+			lSz, lAl := LayElemLayout(*sh.Left, target)
+			rSz, rAl := LayElemLayout(*sh.Right, target)
+			off := baseOff
+			if lSz > 0 {
+				off = alignUpInt(off, lAl)
+				walk(*sh.Left, off)
+				off += lSz
+			}
+			if rSz > 0 {
+				off = alignUpInt(off, rAl)
+				walk(*sh.Right, off)
+			}
+		case KindShape:
+			off := baseOff
+			for _, sl := range sh.SlotShapes {
+				fSz, fAl := LayElemLayout(sl, target)
+				if fSz == 0 {
+					continue
+				}
+				off = alignUpInt(off, fAl)
+				walk(sl, off)
+				off += fSz
+			}
+		case KindArray:
+			if sh.ArrayLen <= 0 || sh.Elem == nil {
+				return
+			}
+			eSz, _ := LayElemLayout(*sh.Elem, target)
+			for i := 0; i < sh.ArrayLen; i++ {
+				walk(*sh.Elem, baseOff+i*eSz)
+			}
+		}
+	}
+	walk(s, 0)
+	return out
+}
+
+func (l *layLowerer) lowerLayScatterAdd(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	opName := ast.OpScatterAdd.Format(l.dialect())
+	if len(args) != 2 {
+		return LayVal{}, fmt.Errorf("%s%s expects (src, closure), got %d arguments", formatLayExprPos(e), opName, len(args))
+	}
+	destView, err := recv.AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s destination must be Buf[C, N], got %s", formatLayExprPos(e), opName, recv.TypeString())
+	}
+	if destView.Is2D {
+		return LayVal{}, fmt.Errorf("%s%s destination must be 1D Buf[C, N], got Buf2D", formatLayExprPos(e), opName)
+	}
+	destElem := DefaultConcreteShape(destView.ElemShape)
+	if !IsLayFloatOnlyValueShape(l.shapeMap, destElem) {
+		return LayVal{}, fmt.Errorf("%s%s destination element %s must have float-only leaves", formatLayExprPos(e), opName, destElem.String())
+	}
+	srcView, err := args[0].AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s source must be 1D Buf[A, M] or View[A, M], got %s", formatLayExprPos(e), opName, args[0].TypeString())
+	}
+	if srcView.Is2D {
+		return LayVal{}, fmt.Errorf("%s%s source must be 1D Buf[A, M] or View[A, M], got Buf2D", formatLayExprPos(e), opName)
+	}
+	q := args[1]
+	if q.Kind != LayValQuot || len(q.BlockPars) != 1 {
+		return LayVal{}, fmt.Errorf("%s%s expects a 1-parameter closure", formatLayExprPos(e), opName)
+	}
+
+	destPhys := l.materializeViewToPhysical(destView)
+	plyBody, hostCaps, hostCapShapes, bufCaps, err := l.extractPlyBlockCaptures(q, q.BlockPars)
+	if err != nil {
+		return LayVal{}, err
+	}
+	srcElem := DefaultConcreteShape(srcView.ElemShape)
+	peNames, peShapes := buildPlyParamList(q.BlockPars, []Shape{srcElem}, hostCaps, hostCapShapes, bufCaps)
+	peRes, err := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames, peShapes, PEOptions{
+		HoistInlineConstArrays:   false,
+		ForbidRuntimeBufferLoops: true,
+		OpaqueMethods:            l.peOpaqueMethods(),
+	})
+	if err != nil {
+		return LayVal{}, fmt.Errorf("in %s closure: %w", opName, err)
+	}
+	wantPair := PairShape(ScalarShape(KindInt), destElem)
+	scatterIsArr := false
+	scatterK := 1
+	scatterPairShape := wantPair
+	if peRes.OutShape.Kind == KindArray && peRes.OutShape.Elem != nil && peRes.OutShape.ArrayLen >= 1 {
+		if _, ok := UnifyShapes(*peRes.OutShape.Elem, wantPair); !ok {
+			return LayVal{}, fmt.Errorf("%s%s closure must return (I32, %s) or Arr[(I32, %s), K], got %s",
+				formatLayExprPos(e), opName, destElem.String(), destElem.String(), peRes.OutShape.String())
+		}
+		scatterIsArr = true
+		scatterK = peRes.OutShape.ArrayLen
+		scatterPairShape = ArrayShape(scatterK, wantPair)
+	} else {
+		if _, ok := UnifyShapes(peRes.OutShape, wantPair); !ok {
+			return LayVal{}, fmt.Errorf("%s%s closure must return (I32, %s) or Arr[(I32, %s), K], got %s",
+				formatLayExprPos(e), opName, destElem.String(), destElem.String(), peRes.OutShape.String())
+		}
+	}
+	// Re-run PE with concrete ReturnShape to enforce precision-scoped literal range guards on F32/F64.
+	if _, err := PartialEvalBody(l.corpus, plyBody, false, Shape{}, peNames, peShapes, PEOptions{
+		HoistInlineConstArrays:   false,
+		ReturnShape:              &scatterPairShape,
+		ForbidRuntimeBufferLoops: true,
+		OpaqueMethods:            l.peOpaqueMethods(),
+	}); err != nil {
+		return LayVal{}, fmt.Errorf("in %s closure: %w", opName, err)
+	}
+
+	outID := l.freshBuf(destElem, destView.Dim, false, false)
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:             LayStmtScatterAdd,
+		ScatterDestBufID: destPhys,
+		ScatterK:         scatterK,
+		ScatterIsArr:     scatterIsArr,
+		ScatterPairShape: scatterPairShape,
+		Views:            []*LayBufView{srcView},
+		BlockPars:        append([]string(nil), q.BlockPars...),
+		PlyBody:          plyBody,
+		HostCaps:         hostCaps,
+		HostCapShapes:    hostCapShapes,
+		BufCaps:          bufCaps,
+		OutBufID:         outID,
+		OutElemShape:     destElem,
+		OutDim:           destView.Dim,
+	})
+	return LayVal{
+		Kind: LayValBuf,
+		View: &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: destElem,
+			Dim:       destView.Dim,
+			BufID:     outID,
+		},
+	}, nil
+}
+
+func (l *layLowerer) mulLayDimByConst(c int, d LayDim) LayDim {
+	if d.HostVar != "" {
+		hv := l.emitHostExpr(
+			l.prim(ast.OpMul, astInt(c), astIdent(d.HostVar)),
+			[]string{d.HostVar},
+			[]Shape{ScalarShape(KindInt)},
+			nil,
+			ScalarShape(KindInt),
+		)
+		return LayDim{HostVar: hv.HostVar}
+	}
+	if d.Concrete > 0 {
+		n := c * d.Concrete
+		return LayDim{Concrete: n, Atoms: []string{strconv.Itoa(n)}}
+	}
+	atoms := make([]string, 0, 1+len(d.Atoms))
+	atoms = append(atoms, strconv.Itoa(c))
+	atoms = append(atoms, d.Atoms...)
+	return LayDim{Atoms: atoms}
+}
+
+func (l *layLowerer) lowerLayEvolve(recv LayVal, args []LayVal, e ast.Expr, withAnchors bool) (LayVal, error) {
+	op := ast.OpEvolve
+	if withAnchors {
+		op = ast.OpEvolveCheckpointed
+	}
+	opName := op.Format(l.dialect())
+	if len(args) != 3 {
+		return LayVal{}, fmt.Errorf("%s%s expects (state0, steps, checkpoints) { s => sNext }", formatLayExprPos(e), opName)
+	}
+	stepsH, err := l.packHostVal(args[0])
+	if err != nil || DefaultConcreteShape(stepsH.HostShape).Kind != KindInt {
+		return LayVal{}, fmt.Errorf("%s%s: steps must be I32, got %s", formatLayExprPos(e), opName, args[0].TypeString())
+	}
+	stepsC, err := l.coerceHostToConcrete(stepsH, ScalarShape(KindInt))
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: steps must be I32: %w", formatLayExprPos(e), opName, err)
+	}
+	if args[1].ConstExpr == nil || args[1].ConstExpr.Kind != ast.ExprInt || args[1].ConstExpr.IntVal < 1 {
+		return LayVal{}, fmt.Errorf("%s%s: checkpoints must be a compile-time integer literal >= 1", formatLayExprPos(e), opName)
+	}
+	checkpoints := int(args[1].ConstExpr.IntVal)
+	stepQ := args[2]
+	if stepQ.Kind != LayValQuot || len(stepQ.BlockPars) != 1 {
+		return LayVal{}, fmt.Errorf("%s%s: step must be a 1-parameter closure", formatLayExprPos(e), opName)
+	}
+
+	var slots []LayConvergeSlot
+	var buildStateSkeleton func(v LayVal) (initV, inV, outV LayVal, err error)
+	buildStateSkeleton = func(v LayVal) (LayVal, LayVal, LayVal, error) {
+		if l.dialect() == ast.DialectScala && v.Kind == LayValPair && !l.canPackAsHostVal(v) {
+			il, nl, ol, err := buildStateSkeleton(*v.Left)
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			ir, nr, or, err := buildStateSkeleton(*v.Right)
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			return LayVal{Kind: LayValPair, Left: &il, Right: &ir, TupleArity: v.TupleArity},
+				LayVal{Kind: LayValPair, Left: &nl, Right: &nr, TupleArity: v.TupleArity},
+				LayVal{Kind: LayValPair, Left: &ol, Right: &or, TupleArity: v.TupleArity},
+				nil
+		}
+		if v.Kind == LayValContainer {
+			initF := make([]LayVal, len(v.Fields))
+			inF := make([]LayVal, len(v.Fields))
+			outF := make([]LayVal, len(v.Fields))
+			for i, f := range v.Fields {
+				iv, nv, ov, err := buildStateSkeleton(f)
+				if err != nil {
+					return LayVal{}, LayVal{}, LayVal{}, err
+				}
+				initF[i] = iv
+				inF[i] = nv
+				outF[i] = ov
+			}
+			mk := func(flds []LayVal) LayVal {
+				return LayVal{
+					Kind:      LayValContainer,
+					ShapeName: v.ShapeName,
+					TypeArgs:  append([]LayDim(nil), v.TypeArgs...),
+					SlotNames: append([]string(nil), v.SlotNames...),
+					Fields:    flds,
+				}
+			}
+			return mk(initF), mk(inF), mk(outF), nil
+		}
+		if l.isBufferVal(v) {
+			if v.IsLazyView {
+				return LayVal{}, LayVal{}, LayVal{}, fmt.Errorf("%s%s: state cannot contain an unmaterialized View (%s)", formatLayExprPos(e), opName, v.TypeString())
+			}
+			bv, err := v.AsBufView()
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			elemSh := DefaultConcreteShape(bv.ElemShape)
+			initPhys := l.materializeViewToPhysical(bv)
+			inID := l.freshBuf(elemSh, bv.Dim, false, false)
+			outID := l.freshBuf(elemSh, bv.Dim, false, false)
+			if bv.Is2D {
+				mIn := l.bufs[inID]
+				mIn.Is2D, mIn.RowsDim, mIn.ColsDim = true, bv.RowsDim, bv.ColsDim
+				l.bufs[inID] = mIn
+				mOut := l.bufs[outID]
+				mOut.Is2D, mOut.RowsDim, mOut.ColsDim = true, bv.RowsDim, bv.ColsDim
+				l.bufs[outID] = mOut
+			}
+			slots = append(slots, LayConvergeSlot{
+				IsBuf:     true,
+				ElemShape: elemSh,
+				Dim:       bv.Dim,
+				Is2D:      bv.Is2D,
+				RowsDim:   bv.RowsDim,
+				ColsDim:   bv.ColsDim,
+				InitID:    initPhys,
+				InID:      inID,
+				OutID:     outID,
+			})
+			mkBuf := func(id string) LayVal {
+				return LayVal{
+					Kind: LayValBuf,
+					View: &LayBufView{
+						Kind:      LayViewPhysical,
+						ElemShape: elemSh,
+						Dim:       bv.Dim,
+						Is2D:      bv.Is2D,
+						RowsDim:   bv.RowsDim,
+						ColsDim:   bv.ColsDim,
+						BufID:     id,
+					},
+				}
+			}
+			return mkBuf(initPhys), mkBuf(inID), mkBuf(outID), nil
+		}
+		hv, err := l.packHostVal(v)
+		if err != nil {
+			return LayVal{}, LayVal{}, LayVal{}, fmt.Errorf("%s%s: unsupported state %s", formatLayExprPos(e), opName, v.TypeString())
+		}
+		hSh := DefaultConcreteShape(hv.HostShape)
+		hvC, err := l.coerceHostToConcrete(hv, hSh)
+		if err != nil {
+			return LayVal{}, LayVal{}, LayVal{}, err
+		}
+		inHV := l.freshHostVar(hSh)
+		outHV := l.freshHostVar(hSh)
+		slots = append(slots, LayConvergeSlot{
+			IsBuf:     false,
+			HostShape: hSh,
+			InitID:    hvC.HostVar,
+			InID:      inHV,
+			OutID:     outHV,
+		})
+		return hvC, LayVal{Kind: LayValHost, HostVar: inHV, HostShape: hSh}, LayVal{Kind: LayValHost, HostVar: outHV, HostShape: hSh}, nil
+	}
+
+	initVal, inVal, outVal, err := buildStateSkeleton(recv)
+	if err != nil {
+		return LayVal{}, err
+	}
+
+	parentStmts := l.stmts
+	l.stmts = nil
+	stepEnv := stepQ.BlockEnv.clone()
+	stepEnv.vars[stepQ.BlockPars[0]] = inVal
+	nextRaw, err := l.evalBody(*stepQ.BlockBody, stepEnv)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s step: %w", formatLayExprPos(e), opName, err)
+	}
+
+	slotIdx := 0
+	var bindNextVal func(skel, nv LayVal) (LayVal, error)
+	bindNextVal = func(skel, nv LayVal) (LayVal, error) {
+		switch skel.Kind {
+		case LayValPair:
+			if nv.Kind != LayValPair {
+				return LayVal{}, fmt.Errorf("step sNext %s does not match state tuple %s", nv.TypeString(), skel.TypeString())
+			}
+			nl, err := bindNextVal(*skel.Left, *nv.Left)
+			if err != nil {
+				return LayVal{}, err
+			}
+			nr, err := bindNextVal(*skel.Right, *nv.Right)
+			if err != nil {
+				return LayVal{}, err
+			}
+			return LayVal{Kind: LayValPair, Left: &nl, Right: &nr, TupleArity: skel.TupleArity}, nil
+		case LayValContainer:
+			if nv.Kind != LayValContainer || nv.ShapeName != skel.ShapeName || len(nv.Fields) != len(skel.Fields) {
+				return LayVal{}, fmt.Errorf("step sNext %s does not match container state %s", nv.TypeString(), skel.TypeString())
+			}
+			nf := make([]LayVal, len(skel.Fields))
+			for i := range skel.Fields {
+				f, err := bindNextVal(skel.Fields[i], nv.Fields[i])
+				if err != nil {
+					return LayVal{}, err
+				}
+				nf[i] = f
+			}
+			return LayVal{
+				Kind:      LayValContainer,
+				ShapeName: skel.ShapeName,
+				TypeArgs:  append([]LayDim(nil), skel.TypeArgs...),
+				SlotNames: append([]string(nil), skel.SlotNames...),
+				Fields:    nf,
+			}, nil
+		case LayValBuf:
+			sl := &slots[slotIdx]
+			slotIdx++
+			bv, err := nv.AsBufView()
+			if err != nil {
+				return LayVal{}, fmt.Errorf("step sNext slot expects Buf, got %s", nv.TypeString())
+			}
+			if !bv.Dim.Equal(sl.Dim) {
+				return LayVal{}, fmt.Errorf("step sNext buffer dimension %s does not match %s", bv.Dim.Display(), sl.Dim.Display())
+			}
+			if u, ok := UnifyShapes(bv.ElemShape, sl.ElemShape); !ok || !DefaultConcreteShape(u).Equal(sl.ElemShape) {
+				return LayVal{}, fmt.Errorf("step sNext buffer element %s does not match %s", bv.ElemShape.String(), sl.ElemShape.String())
+			}
+			physID := l.materializeViewToPhysical(bv)
+			sl.NextID = physID
+			return LayVal{
+				Kind: LayValBuf,
+				View: &LayBufView{
+					Kind:      LayViewPhysical,
+					ElemShape: sl.ElemShape,
+					Dim:       sl.Dim,
+					Is2D:      sl.Is2D,
+					RowsDim:   sl.RowsDim,
+					ColsDim:   sl.ColsDim,
+					BufID:     physID,
+				},
+			}, nil
+		case LayValHost:
+			sl := &slots[slotIdx]
+			slotIdx++
+			nh, err := l.packHostVal(nv)
+			if err != nil {
+				return LayVal{}, fmt.Errorf("step sNext expects host %s, got %s", sl.HostShape.String(), nv.TypeString())
+			}
+			nhC, err := l.coerceHostToConcrete(nh, sl.HostShape)
+			if err != nil {
+				return LayVal{}, err
+			}
+			sl.NextID = nhC.HostVar
+			return nhC, nil
+		}
+		return LayVal{}, fmt.Errorf("unsupported evolve state kind %v", skel.Kind)
+	}
+
+	nextVal, err := bindNextVal(inVal, nextRaw)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s: %w", formatLayExprPos(e), opName, err)
+	}
+	stepStmts := l.stmts
+	l.stmts = parentStmts
+
+	var anchorBufIDs []string
+	var anchorVals []LayVal
+	if withAnchors {
+		cDim := LayDim{Concrete: checkpoints, Atoms: []string{strconv.Itoa(checkpoints)}}
+		anchorBufIDs = make([]string, len(slots))
+		anchorVals = make([]LayVal, len(slots))
+		for i, sl := range slots {
+			if sl.IsBuf {
+				ancDim := l.mulLayDimByConst(checkpoints, sl.Dim)
+				ancID := l.freshBuf(sl.ElemShape, ancDim, false, false)
+				m := l.bufs[ancID]
+				m.Is2D = true
+				m.RowsDim = cDim
+				m.ColsDim = sl.Dim
+				l.bufs[ancID] = m
+				anchorBufIDs[i] = ancID
+				anchorVals[i] = LayVal{
+					Kind: LayValBuf,
+					View: &LayBufView{
+						Kind:      LayViewPhysical,
+						ElemShape: sl.ElemShape,
+						Dim:       ancDim,
+						Is2D:      true,
+						RowsDim:   cDim,
+						ColsDim:   sl.Dim,
+						BufID:     ancID,
+					},
+				}
+			} else {
+				ancID := l.freshBuf(sl.HostShape, cDim, false, false)
+				anchorBufIDs[i] = ancID
+				anchorVals[i] = LayVal{
+					Kind: LayValBuf,
+					View: &LayBufView{
+						Kind:      LayViewPhysical,
+						ElemShape: sl.HostShape,
+						Dim:       cDim,
+						BufID:     ancID,
+					},
+				}
+			}
+		}
+	}
+
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:               LayStmtEvolve,
+		EvolveStepsHostVar: stepsC.HostVar,
+		EvolveCheckpoints:  checkpoints,
+		EvolveStepStmts:    stepStmts,
+		EvolveSlots:        slots,
+		EvolveAnchorBufIDs: anchorBufIDs,
+		EvolveInitVal:      initVal,
+		EvolveInVal:        inVal,
+		EvolveNextVal:      nextVal,
+		EvolveOutVal:       outVal,
+	})
+	if !withAnchors {
+		return outVal, nil
+	}
+	ancPack := packLayValTuple(anchorVals)
+	return LayVal{Kind: LayValPair, Left: &outVal, Right: &ancPack, TupleArity: 2}, nil
+}
+
+func packLayValTuple(vals []LayVal) LayVal {
+	if len(vals) == 1 {
+		return vals[0]
+	}
+	n := len(vals)
+	cur := vals[n-1]
+	for i := n - 2; i >= 0; i-- {
+		lhs := vals[i]
+		rhs := cur
+		cur = LayVal{Kind: LayValPair, Left: &lhs, Right: &rhs, TupleArity: 2}
+	}
+	return cur
+}
+
+func flattenLayValBuffers(v LayVal, out *[]*LayBufView) error {
+	if v.Kind == LayValPair {
+		if err := flattenLayValBuffers(*v.Left, out); err != nil {
+			return err
+		}
+		return flattenLayValBuffers(*v.Right, out)
+	}
+	bv, err := v.AsBufView()
+	if err != nil {
+		return err
+	}
+	*out = append(*out, bv)
+	return nil
+}
+
+func (l *layLowerer) lowerLayEvolveBwd(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	opName := ast.OpEvolveBwd.Format(l.dialect())
+	if len(args) != 5 {
+		return LayVal{}, fmt.Errorf("%s%s expects (anchors, dOut, steps, checkpoints)(stepFwd, stepBwd)", formatLayExprPos(e), opName)
+	}
+	var ancViews []*LayBufView
+	if err := flattenLayValBuffers(recv, &ancViews); err != nil || len(ancViews) == 0 {
+		return LayVal{}, fmt.Errorf("%s%s: invalid anchors argument: %v", formatLayExprPos(e), opName, err)
+	}
+	stepsH, err := l.packHostVal(args[1])
+	if err != nil || DefaultConcreteShape(stepsH.HostShape).Kind != KindInt {
+		return LayVal{}, fmt.Errorf("%s%s: steps must be I32, got %s", formatLayExprPos(e), opName, args[1].TypeString())
+	}
+	stepsC, err := l.coerceHostToConcrete(stepsH, ScalarShape(KindInt))
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: steps must be I32: %w", formatLayExprPos(e), opName, err)
+	}
+	if args[2].ConstExpr == nil || args[2].ConstExpr.Kind != ast.ExprInt || args[2].ConstExpr.IntVal < 1 {
+		return LayVal{}, fmt.Errorf("%s%s: checkpoints must be a compile-time integer literal >= 1", formatLayExprPos(e), opName)
+	}
+	checkpoints := int(args[2].ConstExpr.IntVal)
+	fwdQ := args[3]
+	if fwdQ.Kind != LayValQuot || len(fwdQ.BlockPars) != 1 {
+		return LayVal{}, fmt.Errorf("%s%s: stepFwd must be a 1-parameter closure", formatLayExprPos(e), opName)
+	}
+	bwdQ := args[4]
+	if bwdQ.Kind != LayValQuot || (len(bwdQ.BlockPars) != 2 && len(bwdQ.BlockPars) != 1) {
+		return LayVal{}, fmt.Errorf("%s%s: stepBwd must be a 2-parameter closure (s, dSNext)", formatLayExprPos(e), opName)
+	}
+
+	// Build primal state slots from anchor buffers: Buf2D[Elem, C, N] -> buffer slot; Buf[Host, C] -> host slot.
+	anchorBufIDs := make([]string, len(ancViews))
+	primalSlots := make([]LayConvergeSlot, len(ancViews))
+	primalInVals := make([]LayVal, len(ancViews))
+	for i, av := range ancViews {
+		anchorBufIDs[i] = l.materializeViewToPhysical(av)
+		elemSh := DefaultConcreteShape(av.ElemShape)
+		if av.Is2D {
+			inID := l.freshBuf(elemSh, av.ColsDim, false, false)
+			primalSlots[i] = LayConvergeSlot{
+				IsBuf:     true,
+				ElemShape: elemSh,
+				Dim:       av.ColsDim,
+				InID:      inID,
+			}
+			primalInVals[i] = LayVal{
+				Kind: LayValBuf,
+				View: &LayBufView{
+					Kind:      LayViewPhysical,
+					ElemShape: elemSh,
+					Dim:       av.ColsDim,
+					BufID:     inID,
+				},
+			}
+		} else {
+			inHV := l.freshHostVar(elemSh)
+			primalSlots[i] = LayConvergeSlot{
+				IsBuf:     false,
+				HostShape: elemSh,
+				InID:      inHV,
+			}
+			primalInVals[i] = LayVal{Kind: LayValHost, HostVar: inHV, HostShape: elemSh}
+		}
+	}
+	slotIdx := 0
+	var mirrorAncTuple func(v LayVal) LayVal
+	mirrorAncTuple = func(v LayVal) LayVal {
+		if v.Kind == LayValPair {
+			l := mirrorAncTuple(*v.Left)
+			r := mirrorAncTuple(*v.Right)
+			return LayVal{Kind: LayValPair, Left: &l, Right: &r, TupleArity: v.TupleArity}
+		}
+		res := primalInVals[slotIdx]
+		slotIdx++
+		return res
+	}
+	flatSInVal := mirrorAncTuple(recv)
+
+	// Build cotangent state slots (`dOut` -> `dSIn` -> `dSNext` -> `dS0Out`):
+	var cotSlots []LayConvergeSlot
+	var buildCotSkeleton func(v LayVal) (initV, inV, outV LayVal, err error)
+	buildCotSkeleton = func(v LayVal) (LayVal, LayVal, LayVal, error) {
+		if l.dialect() == ast.DialectScala && v.Kind == LayValPair && !l.canPackAsHostVal(v) {
+			il, nl, ol, err := buildCotSkeleton(*v.Left)
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			ir, nr, or, err := buildCotSkeleton(*v.Right)
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			return LayVal{Kind: LayValPair, Left: &il, Right: &ir, TupleArity: v.TupleArity},
+				LayVal{Kind: LayValPair, Left: &nl, Right: &nr, TupleArity: v.TupleArity},
+				LayVal{Kind: LayValPair, Left: &ol, Right: &or, TupleArity: v.TupleArity},
+				nil
+		}
+		if v.Kind == LayValContainer {
+			initF := make([]LayVal, len(v.Fields))
+			inF := make([]LayVal, len(v.Fields))
+			outF := make([]LayVal, len(v.Fields))
+			for i, f := range v.Fields {
+				iv, nv, ov, err := buildCotSkeleton(f)
+				if err != nil {
+					return LayVal{}, LayVal{}, LayVal{}, err
+				}
+				initF[i], inF[i], outF[i] = iv, nv, ov
+			}
+			mk := func(flds []LayVal) LayVal {
+				return LayVal{
+					Kind:      LayValContainer,
+					ShapeName: v.ShapeName,
+					TypeArgs:  append([]LayDim(nil), v.TypeArgs...),
+					SlotNames: append([]string(nil), v.SlotNames...),
+					Fields:    flds,
+				}
+			}
+			return mk(initF), mk(inF), mk(outF), nil
+		}
+		if l.isBufferVal(v) {
+			bv, err := v.AsBufView()
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			elemSh := DefaultConcreteShape(bv.ElemShape)
+			initPhys := l.materializeViewToPhysical(bv)
+			inID := l.freshBuf(elemSh, bv.Dim, false, false)
+			outID := l.freshBuf(elemSh, bv.Dim, false, false)
+			if bv.Is2D {
+				mIn := l.bufs[inID]
+				mIn.Is2D, mIn.RowsDim, mIn.ColsDim = true, bv.RowsDim, bv.ColsDim
+				l.bufs[inID] = mIn
+				mOut := l.bufs[outID]
+				mOut.Is2D, mOut.RowsDim, mOut.ColsDim = true, bv.RowsDim, bv.ColsDim
+				l.bufs[outID] = mOut
+			}
+			cotSlots = append(cotSlots, LayConvergeSlot{
+				IsBuf:     true,
+				ElemShape: elemSh,
+				Dim:       bv.Dim,
+				Is2D:      bv.Is2D,
+				RowsDim:   bv.RowsDim,
+				ColsDim:   bv.ColsDim,
+				InitID:    initPhys,
+				InID:      inID,
+				OutID:     outID,
+			})
+			mkBuf := func(id string) LayVal {
+				return LayVal{
+					Kind: LayValBuf,
+					View: &LayBufView{
+						Kind:      LayViewPhysical,
+						ElemShape: elemSh,
+						Dim:       bv.Dim,
+						Is2D:      bv.Is2D,
+						RowsDim:   bv.RowsDim,
+						ColsDim:   bv.ColsDim,
+						BufID:     id,
+					},
+				}
+			}
+			return mkBuf(initPhys), mkBuf(inID), mkBuf(outID), nil
+		}
+		hv, err := l.packHostVal(v)
+		if err != nil {
+			return LayVal{}, LayVal{}, LayVal{}, fmt.Errorf("%s%s: unsupported dOut %s", formatLayExprPos(e), opName, v.TypeString())
+		}
+		hSh := DefaultConcreteShape(hv.HostShape)
+		hvC, err := l.coerceHostToConcrete(hv, hSh)
+		if err != nil {
+			return LayVal{}, LayVal{}, LayVal{}, err
+		}
+		inHV := l.freshHostVar(hSh)
+		outHV := l.freshHostVar(hSh)
+		cotSlots = append(cotSlots, LayConvergeSlot{
+			IsBuf:     false,
+			HostShape: hSh,
+			InitID:    hvC.HostVar,
+			InID:      inHV,
+			OutID:     outHV,
+		})
+		return hvC, LayVal{Kind: LayValHost, HostVar: inHV, HostShape: hSh}, LayVal{Kind: LayValHost, HostVar: outHV, HostShape: hSh}, nil
+	}
+	_, dInVal, dOutResVal, err := buildCotSkeleton(args[0])
+	if err != nil {
+		return LayVal{}, err
+	}
+
+	// Helper to bind a step output LayVal to existing slots' NextID:
+	bindSlotNexts := func(targetSlots []LayConvergeSlot, skel, nv LayVal) error {
+		idx := 0
+		var walk func(sk, val LayVal) error
+		walk = func(sk, val LayVal) error {
+			switch sk.Kind {
+			case LayValPair:
+				if val.Kind != LayValPair {
+					return fmt.Errorf("expected tuple matching %s, got %s", sk.TypeString(), val.TypeString())
+				}
+				if err := walk(*sk.Left, *val.Left); err != nil {
+					return err
+				}
+				return walk(*sk.Right, *val.Right)
+			case LayValContainer:
+				if val.Kind != LayValContainer || val.ShapeName != sk.ShapeName || len(val.Fields) != len(sk.Fields) {
+					return fmt.Errorf("expected container %s, got %s", sk.ShapeName, val.TypeString())
+				}
+				for i := range sk.Fields {
+					if err := walk(sk.Fields[i], val.Fields[i]); err != nil {
+						return err
+					}
+				}
+				return nil
+			case LayValBuf:
+				sl := &targetSlots[idx]
+				idx++
+				bv, err := val.AsBufView()
+				if err != nil {
+					return err
+				}
+				sl.NextID = l.materializeViewToPhysical(bv)
+				return nil
+			case LayValHost:
+				sl := &targetSlots[idx]
+				idx++
+				nh, err := l.packHostVal(val)
+				if err != nil {
+					return err
+				}
+				nhC, err := l.coerceHostToConcrete(nh, sl.HostShape)
+				if err != nil {
+					return err
+				}
+				sl.NextID = nhC.HostVar
+				return nil
+			}
+			return fmt.Errorf("unsupported slot kind %v", sk.Kind)
+		}
+		return walk(skel, nv)
+	}
+
+	// 1. Lower `stepFwd` closure:
+	parentStmts := l.stmts
+	l.stmts = nil
+	fwdEnv := fwdQ.BlockEnv.clone()
+	fwdEnv.vars[fwdQ.BlockPars[0]] = flatSInVal
+	fwdNextRaw, err := l.evalBody(*fwdQ.BlockBody, fwdEnv)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s stepFwd: %w", formatLayExprPos(e), opName, err)
+	}
+	if err := bindSlotNexts(primalSlots, flatSInVal, fwdNextRaw); err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s stepFwd: %w", formatLayExprPos(e), opName, err)
+	}
+	fwdStepStmts := l.stmts
+
+	// 2. Lower `stepBwd` closure `(flatS, dSNext) => (dS, dOuter)`:
+	l.stmts = nil
+	bwdEnv := bwdQ.BlockEnv.clone()
+	if len(bwdQ.BlockPars) == 2 {
+		bwdEnv.vars[bwdQ.BlockPars[0]] = flatSInVal
+		bwdEnv.vars[bwdQ.BlockPars[1]] = dInVal
+	} else {
+		p := LayVal{Kind: LayValPair, Left: &flatSInVal, Right: &dInVal, TupleArity: 2}
+		bwdEnv.vars[bwdQ.BlockPars[0]] = p
+	}
+	bwdRaw, err := l.evalBody(*bwdQ.BlockBody, bwdEnv)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s stepBwd: %w", formatLayExprPos(e), opName, err)
+	}
+	dSRaw, err := l.projectLayTuple(bwdRaw, 1)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s stepBwd must return (dS, dOuter): %w", formatLayExprPos(e), opName, err)
+	}
+	dOuterRaw, err := l.projectLayTuple(bwdRaw, 2)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s stepBwd must return (dS, dOuter): %w", formatLayExprPos(e), opName, err)
+	}
+	if err := bindSlotNexts(cotSlots, dInVal, dSRaw); err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s stepBwd dS: %w", formatLayExprPos(e), opName, err)
+	}
+
+	// Build outer-parameter accumulator slots from `dOuterRaw`:
+	var outerSlots []LayConvergeSlot
+	var buildOuterAcc func(v LayVal) (LayVal, error)
+	buildOuterAcc = func(v LayVal) (LayVal, error) {
+		if l.dialect() == ast.DialectScala && v.Kind == LayValPair && !l.canPackAsHostVal(v) {
+			lOut, err := buildOuterAcc(*v.Left)
+			if err != nil {
+				return LayVal{}, err
+			}
+			rOut, err := buildOuterAcc(*v.Right)
+			if err != nil {
+				return LayVal{}, err
+			}
+			return LayVal{Kind: LayValPair, Left: &lOut, Right: &rOut, TupleArity: v.TupleArity}, nil
+		}
+		if v.Kind == LayValContainer {
+			outF := make([]LayVal, len(v.Fields))
+			for i, f := range v.Fields {
+				fo, err := buildOuterAcc(f)
+				if err != nil {
+					return LayVal{}, err
+				}
+				outF[i] = fo
+			}
+			return LayVal{
+				Kind:      LayValContainer,
+				ShapeName: v.ShapeName,
+				TypeArgs:  append([]LayDim(nil), v.TypeArgs...),
+				SlotNames: append([]string(nil), v.SlotNames...),
+				Fields:    outF,
+			}, nil
+		}
+		if l.isBufferVal(v) {
+			bv, err := v.AsBufView()
+			if err != nil {
+				return LayVal{}, err
+			}
+			elemSh := DefaultConcreteShape(bv.ElemShape)
+			nextPhys := l.materializeViewToPhysical(bv)
+			outID := l.freshBuf(elemSh, bv.Dim, false, false)
+			if bv.Is2D {
+				mOut := l.bufs[outID]
+				mOut.Is2D, mOut.RowsDim, mOut.ColsDim = true, bv.RowsDim, bv.ColsDim
+				l.bufs[outID] = mOut
+			}
+			outerSlots = append(outerSlots, LayConvergeSlot{
+				IsBuf:     true,
+				ElemShape: elemSh,
+				Dim:       bv.Dim,
+				Is2D:      bv.Is2D,
+				RowsDim:   bv.RowsDim,
+				ColsDim:   bv.ColsDim,
+				NextID:    nextPhys,
+				OutID:     outID,
+			})
+			return LayVal{
+				Kind: LayValBuf,
+				View: &LayBufView{
+					Kind:      LayViewPhysical,
+					ElemShape: elemSh,
+					Dim:       bv.Dim,
+					Is2D:      bv.Is2D,
+					RowsDim:   bv.RowsDim,
+					ColsDim:   bv.ColsDim,
+					BufID:     outID,
+				},
+			}, nil
+		}
+		nh, err := l.packHostVal(v)
+		if err != nil {
+			return LayVal{}, fmt.Errorf("%s%s: unsupported dOuter %s", formatLayExprPos(e), opName, v.TypeString())
+		}
+		hSh := DefaultConcreteShape(nh.HostShape)
+		nhC, err := l.coerceHostToConcrete(nh, hSh)
+		if err != nil {
+			return LayVal{}, err
+		}
+		outHV := l.freshHostVar(hSh)
+		outerSlots = append(outerSlots, LayConvergeSlot{
+			IsBuf:     false,
+			HostShape: hSh,
+			NextID:    nhC.HostVar,
+			OutID:     outHV,
+		})
+		return LayVal{Kind: LayValHost, HostVar: outHV, HostShape: hSh}, nil
+	}
+	dOuterOutVal, err := buildOuterAcc(dOuterRaw)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, err
+	}
+	bwdStepStmts := l.stmts
+	l.stmts = parentStmts
+
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:                LayStmtEvolveBwd,
+		EvolveStepsHostVar:  stepsC.HostVar,
+		EvolveCheckpoints:   checkpoints,
+		EvolveAnchorBufIDs:  anchorBufIDs,
+		EvolveSlots:         primalSlots,
+		EvolveStepStmts:     fwdStepStmts,
+		EvolveBwdCotSlots:   cotSlots,
+		EvolveBwdOuterSlots: outerSlots,
+		EvolveBwdStepStmts:  bwdStepStmts,
+	})
+	return LayVal{Kind: LayValPair, Left: &dOutResVal, Right: &dOuterOutVal, TupleArity: 2}, nil
 }

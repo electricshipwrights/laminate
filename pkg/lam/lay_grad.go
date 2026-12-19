@@ -1418,8 +1418,8 @@ func emitLayStmtsPrimal(g *astGen, stmts []LayStmt, ssaName func(string) string)
 			for i, bs := range st.BranchSlots {
 				bindSSA(bs.OutID, unpacked[i])
 			}
-		case LayStmtLuSolve, LayStmtLuFactor, LayStmtLuSolveFactored, LayStmtKrylov, LayStmtConverge:
-			return fmt.Errorf("AD for Phase 2 solver statement %v is only supported in Scala .lay @grad kernels", st.Kind)
+		case LayStmtLuSolve, LayStmtLuFactor, LayStmtLuSolveFactored, LayStmtKrylov, LayStmtConverge, LayStmtScatterAdd, LayStmtEvolve, LayStmtEvolveBwd:
+			return fmt.Errorf("AD for Phase 2/3 statement %v is only supported in Scala .lay @grad kernels", st.Kind)
 		}
 	}
 	return nil
@@ -2049,8 +2049,8 @@ func (s *layADScope) emitBackwardStmts(g *astGen, stmts []LayStmt) error {
 			if err := s.emitBwdIf(g, st); err != nil {
 				return err
 			}
-		case LayStmtLuSolve, LayStmtLuFactor, LayStmtLuSolveFactored, LayStmtKrylov, LayStmtConverge:
-			return fmt.Errorf("AD for Phase 2 solver statement %v is only supported in Scala .lay @grad kernels", st.Kind)
+		case LayStmtLuSolve, LayStmtLuFactor, LayStmtLuSolveFactored, LayStmtKrylov, LayStmtConverge, LayStmtScatterAdd, LayStmtEvolve, LayStmtEvolveBwd:
+			return fmt.Errorf("AD for Phase 2/3 statement %v is only supported in Scala .lay @grad kernels", st.Kind)
 		}
 	}
 	return nil
@@ -2453,6 +2453,104 @@ func (s *layADScope) checkActiveCapturedBuffersInPly(body ast.Body, bufCaps []La
 	return nil
 }
 
+func (s *layADScope) hasActiveScatterBufCap(bufCaps []LayCapturedBuf) bool {
+	if s.c == nil || s.c.Dialect != ast.DialectScala {
+		return false
+	}
+	for _, bc := range bufCaps {
+		if s.actBuf[bc.BufID] && shapeHasFloat(bc.ElemShape) {
+			return true
+		}
+	}
+	return false
+}
+
+// emitActiveBufCapScatters propagates reverse-mode cotangents into every active captured runtime buffer
+// (`buf(i)` / `mat(i, j)` gathers inside a `.lay` closure) in O(N + M) work via deterministic `scatterAdd`.
+func (s *layADScope) emitActiveBufCapScatters(
+	g *astGen,
+	ad *compiledAD,
+	bufCaps []LayCapturedBuf,
+	bufParamOffset int,
+	srcExpr ast.Expr,
+	emitGrads func(eg *astGen, elemExpr ast.Expr) ([]ast.Expr, error),
+) error {
+	if !s.hasActiveScatterBufCap(bufCaps) {
+		return nil
+	}
+	for bci, bc := range bufCaps {
+		if !s.actBuf[bc.BufID] || !shapeHasFloat(bc.ElemShape) {
+			continue
+		}
+		pIdx := bufParamOffset + bci
+		cotSh := CotShape(DefaultConcreteShape(bc.ElemShape))
+		if cotSh.Kind == KindZeroCot {
+			continue
+		}
+		pZ := g.freshParam("sz")
+		sg := g.subGen()
+		grads, err := emitGrads(sg, astIdent(pZ))
+		if err != nil {
+			return err
+		}
+		cnt := 0
+		if pIdx < len(ad.ParamScatterCounts) {
+			cnt = ad.ParamScatterCounts[pIdx]
+		}
+		if cnt == 0 {
+			continue
+		}
+		guarded := pIdx < len(ad.ParamScatterGuarded) && ad.ParamScatterGuarded[pIdx]
+		floatSh, needsFloatPack := floatOnlyCarrierShape(s.shapeMap, cotSh)
+		scatterOut := grads[pIdx]
+		if needsFloatPack {
+			packPair := func(pe ast.Expr) ast.Expr {
+				idxE, dE := sg.unpackPair(sg.bind("spp", pe))
+				return astTuple2(idxE, packFloatLeavesOnlyExpr(sg, cotSh, dE))
+			}
+			if cnt == 1 {
+				scatterOut = packPair(scatterOut)
+			} else {
+				arrB := sg.bind("spa", scatterOut)
+				packedPairs := make([]ast.Expr, cnt)
+				for k := 0; k < cnt; k++ {
+					packedPairs[k] = packPair(sg.bind("spe", sg.prim(ast.OpAt, arrB, astInt(k))))
+				}
+				scatterOut = ast.MakePrimSend(sg.dialect, ast.OpArrLit, nil, packedPairs...)
+			}
+		}
+		zEl, err := buildZeroExpr(g, floatSh, nil)
+		if err != nil {
+			return err
+		}
+		dimView, err := s.dimWitnessViewExpr(g, bc.Dim)
+		if err != nil {
+			return err
+		}
+		pZero := g.freshParam("zb")
+		zBuf := g.bind("zsb", g.matMap(dimView, astBlock([]string{pZero}, ast.Body{Result: zEl})))
+		scatterCall := g.prim(ast.OpScatterAdd, zBuf, srcExpr, astBlock([]string{pZ}, sg.finish(scatterOut)))
+		var scattered ast.Expr
+		if guarded {
+			hasElems := g.prim(ast.OpGt, g.prim(ast.OpSize, s.fwdBuf[bc.BufID]), astInt(0))
+			scattered = g.bind("dsc", g.prim(ast.OpIf, hasElems,
+				astBlock(nil, ast.Body{Result: scatterCall}),
+				astBlock(nil, ast.Body{Result: zBuf}),
+			))
+		} else {
+			scattered = g.bind("dsc", scatterCall)
+		}
+		if needsFloatPack {
+			px := g.freshParam("uf")
+			ug := g.subGen()
+			unpackedCot := unpackFloatLeavesToCotShapeExpr(ug, cotSh, astIdent(px))
+			scattered = g.bind("dscu", g.matMap(scattered, astBlock([]string{px}, ug.finish(unpackedCot))))
+		}
+		s.cotBuf[bc.BufID] = append(s.cotBuf[bc.BufID], layBufCotContrib{srcBufExpr: scattered})
+	}
+	return nil
+}
+
 func (s *layADScope) lowerPlyBlockAD(
 	body ast.Body,
 	parNames []string,
@@ -2464,8 +2562,11 @@ func (s *layADScope) lowerPlyBlockAD(
 	outShape Shape,
 	where string,
 ) (*compiledAD, []int, []Shape, error) {
-	if err := s.checkActiveCapturedBuffersInPly(body, bufCaps, where); err != nil {
-		return nil, nil, nil, err
+	isScala := s.c != nil && s.c.Dialect == ast.DialectScala
+	if !isScala {
+		if err := s.checkActiveCapturedBuffersInPly(body, bufCaps, where); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	var allNames []string
 	var allShapes []Shape
@@ -2489,10 +2590,15 @@ func (s *layADScope) lowerPlyBlockAD(
 		allShapes = append(allShapes, sh)
 		allAct = append(allAct, isAct)
 	}
+	bufStart := len(allNames)
+	var scatterFlags []bool
 	for _, bc := range bufCaps {
+		sh := DefaultConcreteShape(bc.ElemShape)
+		isSc := isScala && s.actBuf[bc.BufID] && CotShape(sh).Kind != KindZeroCot
 		allNames = append(allNames, bc.VarName)
-		allShapes = append(allShapes, SymbolicArrayShape("N_cap", DefaultConcreteShape(bc.ElemShape)))
-		allAct = append(allAct, false)
+		allShapes = append(allShapes, SymbolicArrayShape("N_cap", sh))
+		allAct = append(allAct, isSc)
+		scatterFlags = append(scatterFlags, isSc)
 	}
 
 	retConcrete := DefaultConcreteShape(outShape)
@@ -2500,6 +2606,11 @@ func (s *layADScope) lowerPlyBlockAD(
 	fn, err := lowerer.lowerEntry(body, false, Shape{}, false, allNames, allShapes, allAct, &retConcrete)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	for i, isSc := range scatterFlags {
+		if isSc && bufStart+i < len(fn.Params) {
+			fn.Params[bufStart+i].ScatterCap = true
+		}
 	}
 	ad, err := diffANFFunc(fn)
 	if err != nil {
@@ -2533,7 +2644,8 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 	if err != nil {
 		return err
 	}
-	if len(activeViewIdx) == 0 && len(activeCapIdx) == 0 {
+	hasActiveBufCap := s.hasActiveScatterBufCap(st.BufCaps)
+	if len(activeViewIdx) == 0 && len(activeCapIdx) == 0 && !hasActiveBufCap {
 		return nil
 	}
 
@@ -2547,7 +2659,7 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 	inViewExprs = append(inViewExprs, dOutBuf)
 	zippedIn := packViewsZipRight(g.dialect, inViewExprs)
 
-	buildElemBwdExprs := func(eg *astGen, zExpr ast.Expr) ([]ast.Expr, []ast.Expr, error) {
+	emitAllGrads := func(eg *astGen, zExpr ast.Expr) ([]ast.Expr, error) {
 		parts := unpackExprTupleRight(eg, zExpr, len(inViewExprs))
 		var dEl ast.Expr
 		var tapes []ast.Expr
@@ -2565,13 +2677,17 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 			var err error
 			_, tapes, err = ad.emitFwd(eg, fwdIns)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			dEl = parts[len(st.Views)]
 		} else {
 			dEl = parts[0]
 		}
-		grads, err := ad.emitBwd(eg, tapes, dEl, nil)
+		return ad.emitBwd(eg, tapes, dEl, nil)
+	}
+
+	buildElemBwdExprs := func(eg *astGen, zExpr ast.Expr) ([]ast.Expr, []ast.Expr, error) {
+		grads, err := emitAllGrads(eg, zExpr)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2586,30 +2702,32 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 		return viewCots, capCots, nil
 	}
 
-	// Case 1: Only captured host scalars are active -> fuse directly into 1 `inject:into:` tree reduction (`0` DRAM buffer)!
+	// Case 1: Only captured host scalars / captured buffers are active:
 	if len(activeViewIdx) == 0 {
-		capsTupleSh := TupleShapeOrSingle(activeCapCotShapes)
-		zInit, err := buildZeroExpr(g, capsTupleSh, nil)
-		if err != nil {
-			return err
+		if len(activeCapIdx) > 0 {
+			capsTupleSh := TupleShapeOrSingle(activeCapCotShapes)
+			zInit, err := buildZeroExpr(g, capsTupleSh, nil)
+			if err != nil {
+				return err
+			}
+			pAcc := g.freshParam("cacc")
+			pZ := g.freshParam("cz")
+			sg := g.subGen()
+			_, capCots, err := buildElemBwdExprs(sg, astIdent(pZ))
+			if err != nil {
+				return err
+			}
+			stepSum := buildAddCotExpr(sg, capsTupleSh, astIdent(pAcc), packExprTupleRight(capCots))
+			reduced := g.bind("dcaps", g.layFold(zippedIn,
+				zInit,
+				astBlock([]string{pAcc, pZ}, sg.finish(stepSum)),
+			))
+			unpackedCaps := unpackExprTupleRight(g, reduced, len(activeCapIdx))
+			for k, ci := range activeCapIdx {
+				s.addHostCot(st.HostCaps[ci], unpackedCaps[k])
+			}
 		}
-		pAcc := g.freshParam("cacc")
-		pZ := g.freshParam("cz")
-		sg := g.subGen()
-		_, capCots, err := buildElemBwdExprs(sg, astIdent(pZ))
-		if err != nil {
-			return err
-		}
-		stepSum := buildAddCotExpr(sg, capsTupleSh, astIdent(pAcc), packExprTupleRight(capCots))
-		reduced := g.bind("dcaps", g.layFold(zippedIn,
-			zInit,
-			astBlock([]string{pAcc, pZ}, sg.finish(stepSum)),
-		))
-		unpackedCaps := unpackExprTupleRight(g, reduced, len(activeCapIdx))
-		for k, ci := range activeCapIdx {
-			s.addHostCot(st.HostCaps[ci], unpackedCaps[k])
-		}
-		return nil
+		return s.emitActiveBufCapScatters(g, ad, st.BufCaps, len(st.Views)+len(st.HostCaps), zippedIn, emitAllGrads)
 	}
 
 	// Case 2: Active views (with optional active host captures):
@@ -2663,7 +2781,7 @@ func (s *layADScope) emitBwdCollect(g *astGen, st LayStmt) error {
 			s.addHostCot(st.HostCaps[ci], unpackedCaps[k])
 		}
 	}
-	return nil
+	return s.emitActiveBufCapScatters(g, ad, st.BufCaps, len(st.Views)+len(st.HostCaps), zippedIn, emitAllGrads)
 }
 
 // --- Rule D: `LayStmtInject` (additive & `max`/`min` selection) ---
@@ -2679,8 +2797,10 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 	elemSh := DefaultConcreteShape(view.ElemShape)
 	viewAct := s.viewHasActiveLeaf(view) && CotShape(elemSh).Kind != KindZeroCot
 
-	if err := s.checkActiveCapturedBuffersInPly(st.PlyBody, st.BufCaps, foldLabel); err != nil {
-		return err
+	if s.c == nil || s.c.Dialect != ast.DialectScala {
+		if err := s.checkActiveCapturedBuffersInPly(st.PlyBody, st.BufCaps, foldLabel); err != nil {
+			return err
+		}
 	}
 
 	if !fp.HasSelection {
@@ -2718,7 +2838,8 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 		if err != nil {
 			return err
 		}
-		if !viewAct && len(activeCapIdx) == 0 {
+		hasActiveBufCap := s.hasActiveScatterBufCap(st.BufCaps)
+		if !viewAct && len(activeCapIdx) == 0 && !hasActiveBufCap {
 			return nil
 		}
 
@@ -2733,7 +2854,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 			}
 		}
 
-		buildDeltaBwd := func(eg *astGen, elVar ast.Expr) (ast.Expr, []ast.Expr, error) {
+		emitAllDeltaGrads := func(eg *astGen, elVar ast.Expr) ([]ast.Expr, error) {
 			var tapes []ast.Expr
 			if needsPrimalView {
 				fwdIns := []ast.Expr{elVar}
@@ -2746,10 +2867,14 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 				var err error
 				_, tapes, err = ad.emitFwd(eg, fwdIns)
 				if err != nil {
-					return ast.Expr{}, nil, err
+					return nil, err
 				}
 			}
-			grads, err := ad.emitBwd(eg, tapes, dOut, nil)
+			return ad.emitBwd(eg, tapes, dOut, nil)
+		}
+
+		buildDeltaBwd := func(eg *astGen, elVar ast.Expr) (ast.Expr, []ast.Expr, error) {
+			grads, err := emitAllDeltaGrads(eg, elVar)
 			if err != nil {
 				return ast.Expr{}, nil, err
 			}
@@ -2765,28 +2890,30 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 		}
 
 		if !viewAct {
-			capsTupleSh := TupleShapeOrSingle(activeCapCotShapes)
-			zInit, err := buildZeroExpr(g, capsTupleSh, nil)
-			if err != nil {
-				return err
+			if len(activeCapIdx) > 0 {
+				capsTupleSh := TupleShapeOrSingle(activeCapCotShapes)
+				zInit, err := buildZeroExpr(g, capsTupleSh, nil)
+				if err != nil {
+					return err
+				}
+				pAcc := g.freshParam("iacc")
+				pEl := g.freshParam("iel")
+				sg := g.subGen()
+				_, capCots, err := buildDeltaBwd(sg, astIdent(pEl))
+				if err != nil {
+					return err
+				}
+				stepSum := buildAddCotExpr(sg, capsTupleSh, astIdent(pAcc), packExprTupleRight(capCots))
+				reduced := g.bind("dcaps", g.layFold(mapSrcExpr,
+					zInit,
+					astBlock([]string{pAcc, pEl}, sg.finish(stepSum)),
+				))
+				unpacked := unpackExprTupleRight(g, reduced, len(activeCapIdx))
+				for k, ci := range activeCapIdx {
+					s.addHostCot(st.HostCaps[ci], unpacked[k])
+				}
 			}
-			pAcc := g.freshParam("iacc")
-			pEl := g.freshParam("iel")
-			sg := g.subGen()
-			_, capCots, err := buildDeltaBwd(sg, astIdent(pEl))
-			if err != nil {
-				return err
-			}
-			stepSum := buildAddCotExpr(sg, capsTupleSh, astIdent(pAcc), packExprTupleRight(capCots))
-			reduced := g.bind("dcaps", g.layFold(mapSrcExpr,
-				zInit,
-				astBlock([]string{pAcc, pEl}, sg.finish(stepSum)),
-			))
-			unpacked := unpackExprTupleRight(g, reduced, len(activeCapIdx))
-			for k, ci := range activeCapIdx {
-				s.addHostCot(st.HostCaps[ci], unpacked[k])
-			}
-			return nil
+			return s.emitActiveBufCapScatters(g, ad, st.BufCaps, 1+len(st.HostCaps), mapSrcExpr, emitAllDeltaGrads)
 		}
 
 		pEl := g.freshParam("iel")
@@ -2832,7 +2959,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 				s.addHostCot(st.HostCaps[ci], unpacked[k])
 			}
 		}
-		return nil
+		return s.emitActiveBufCapScatters(g, ad, st.BufCaps, 1+len(st.HostCaps), mapSrcExpr, emitAllDeltaGrads)
 	}
 
 	// Selection fold (`fp.HasSelection == true`, e.g. `max`, `min`, `{ min. max }`, argmax payload):
@@ -2990,82 +3117,94 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 	if err != nil {
 		return err
 	}
-	if !viewAct && len(activeCapIdx) == 0 {
+	hasActiveBufCap := s.hasActiveScatterBufCap(st.BufCaps)
+	if !viewAct && len(activeCapIdx) == 0 && !hasActiveBufCap {
 		return nil
 	}
 
-	pPair := g.freshParam("spair")
-	sg := g.subGen()
-	elE, idxE := sg.unpackPair(astIdent(pPair))
-	elemDOutLeaves := make([]ast.Expr, len(fp.Rules))
-	for k, r := range fp.Rules {
-		if !IsFloatKind(r.LeafKind) {
-			elemDOutLeaves[k] = assocScalarZeroExpr(g.dialect, r.LeafKind)
-			continue
+	emitSelGrads := func(eg *astGen, pairExpr ast.Expr) ([]ast.Expr, error) {
+		elE, idxE := eg.unpackPair(pairExpr)
+		elemDOutLeaves := make([]ast.Expr, len(fp.Rules))
+		for k, r := range fp.Rules {
+			if !IsFloatKind(r.LeafKind) {
+				elemDOutLeaves[k] = assocScalarZeroExpr(eg.dialect, r.LeafKind)
+				continue
+			}
+			switch r.Op {
+			case LayFoldAdd:
+				elemDOutLeaves[k] = dOutLeaves[k]
+			case LayFoldSelectMax, LayFoldSelectMin:
+				wIdx := winIdxByKey[r.KeyLeaf]
+				elemDOutLeaves[k] = eg.prim(ast.OpSelect, eg.prim(ast.OpEq, idxE, wIdx),
+					dOutLeaves[k],
+					assocScalarZeroExpr(eg.dialect, r.LeafKind),
+				)
+			default:
+				elemDOutLeaves[k] = assocScalarZeroExpr(eg.dialect, r.LeafKind)
+			}
 		}
-		switch r.Op {
-		case LayFoldAdd:
-			elemDOutLeaves[k] = dOutLeaves[k]
-		case LayFoldSelectMax, LayFoldSelectMin:
-			wIdx := winIdxByKey[r.KeyLeaf]
-			elemDOutLeaves[k] = sg.prim(ast.OpSelect, sg.prim(ast.OpEq, idxE, wIdx),
-				dOutLeaves[k],
-				assocScalarZeroExpr(g.dialect, r.LeafKind),
-			)
-		default:
-			elemDOutLeaves[k] = assocScalarZeroExpr(g.dialect, r.LeafKind)
-		}
-	}
-	offD := 0
-	elemDOut := sg.bind("edout", unflattenScalarExprsToShape(g.dialect, elemDOutLeaves, &offD, accConcrete))
+		offD := 0
+		elemDOut := eg.bind("edout", unflattenScalarExprsToShape(eg.dialect, elemDOutLeaves, &offD, accConcrete))
 
-	fwdIns := []ast.Expr{elE}
-	for _, keyLeaf := range selKeyLeaves {
-		fwdIns = append(fwdIns, sg.prim(ast.OpEq, idxE, winIdxByKey[keyLeaf]))
-	}
-	for _, hc := range st.HostCaps {
-		fwdIns = append(fwdIns, s.fwdHost[hc])
-	}
-	for _, bc := range st.BufCaps {
-		fwdIns = append(fwdIns, s.fwdBuf[bc.BufID])
-	}
-	_, tapes, err := ad.emitFwd(sg, fwdIns)
-	if err != nil {
-		return err
-	}
-	grads, err := ad.emitBwd(sg, tapes, elemDOut, nil)
-	if err != nil {
-		return err
+		fwdIns := []ast.Expr{elE}
+		for _, keyLeaf := range selKeyLeaves {
+			fwdIns = append(fwdIns, eg.prim(ast.OpEq, idxE, winIdxByKey[keyLeaf]))
+		}
+		for _, hc := range st.HostCaps {
+			fwdIns = append(fwdIns, s.fwdHost[hc])
+		}
+		for _, bc := range st.BufCaps {
+			fwdIns = append(fwdIns, s.fwdBuf[bc.BufID])
+		}
+		_, tapes, err := ad.emitFwd(eg, fwdIns)
+		if err != nil {
+			return nil, err
+		}
+		return ad.emitBwd(eg, tapes, elemDOut, nil)
 	}
 	capGradOffset := 1 + len(wonParams)
 
 	if !viewAct {
-		capsTupleSh := TupleShapeOrSingle(activeCapCotShapes)
-		zInit, err := buildZeroExpr(g, capsTupleSh, nil)
-		if err != nil {
-			return err
+		if len(activeCapIdx) > 0 {
+			pPair := g.freshParam("spair")
+			sg := g.subGen()
+			grads, err := emitSelGrads(sg, astIdent(pPair))
+			if err != nil {
+				return err
+			}
+			capsTupleSh := TupleShapeOrSingle(activeCapCotShapes)
+			zInit, err := buildZeroExpr(g, capsTupleSh, nil)
+			if err != nil {
+				return err
+			}
+			capCots := make([]ast.Expr, len(activeCapIdx))
+			for k, ci := range activeCapIdx {
+				capCots[k] = grads[capGradOffset+ci]
+			}
+			bwdCapsBuf := g.bind("dscap", g.matMap(zipViewIdx,
+				astBlock([]string{pPair}, sg.finish(packExprTupleRight(capCots))),
+			))
+			pA := g.freshParam("ca")
+			pE := g.freshParam("ce")
+			rg := g.subGen()
+			reduced := g.bind("dcaps", g.layFold(bwdCapsBuf,
+				zInit,
+				astBlock([]string{pA, pE}, rg.finish(buildAddCotExpr(rg, capsTupleSh, astIdent(pA), astIdent(pE)))),
+			))
+			unpacked := unpackExprTupleRight(g, reduced, len(activeCapIdx))
+			for k, ci := range activeCapIdx {
+				s.addHostCot(st.HostCaps[ci], unpacked[k])
+			}
 		}
-		capCots := make([]ast.Expr, len(activeCapIdx))
-		for k, ci := range activeCapIdx {
-			capCots[k] = grads[capGradOffset+ci]
-		}
-		bwdCapsBuf := g.bind("dscap", g.matMap(zipViewIdx,
-			astBlock([]string{pPair}, sg.finish(packExprTupleRight(capCots))),
-		))
-		pA := g.freshParam("ca")
-		pE := g.freshParam("ce")
-		rg := g.subGen()
-		reduced := g.bind("dcaps", g.layFold(bwdCapsBuf,
-			zInit,
-			astBlock([]string{pA, pE}, rg.finish(buildAddCotExpr(rg, capsTupleSh, astIdent(pA), astIdent(pE)))),
-		))
-		unpacked := unpackExprTupleRight(g, reduced, len(activeCapIdx))
-		for k, ci := range activeCapIdx {
-			s.addHostCot(st.HostCaps[ci], unpacked[k])
-		}
-		return nil
+		return s.emitActiveBufCapScatters(g, ad, st.BufCaps, capGradOffset+len(st.HostCaps), zipViewIdx, emitSelGrads)
 	}
 
+	pPair := g.freshParam("spair")
+	sg := g.subGen()
+	grads, err := emitSelGrads(sg, astIdent(pPair))
+	if err != nil {
+		return err
+	}
 	var allSlots []ast.Expr
 	allSlots = append(allSlots, grads[0])
 	for _, ci := range activeCapIdx {
@@ -3104,7 +3243,7 @@ func (s *layADScope) emitBwdInject(g *astGen, st LayStmt) error {
 			s.addHostCot(st.HostCaps[ci], unpacked[k])
 		}
 	}
-	return nil
+	return s.emitActiveBufCapScatters(g, ad, st.BufCaps, capGradOffset+len(st.HostCaps), zipViewIdx, emitSelGrads)
 }
 
 // --- Rule E: `LayStmtReduce2D` (Transposed Zero-Atomic 2D Adjoint) ---
@@ -3301,6 +3440,36 @@ func (s *layADScope) emitBwdReduce2D(g *astGen, st LayStmt) error {
 			))
 		}
 		s.propagateViewCot(g, st.InnerView, dInnerBuf, nil, nil)
+	}
+	if s.hasActiveScatterBufCap(st.BufCaps) {
+		pOut := g.freshParam("ro")
+		outerMat := g.bind("r2om", g.matMap(outerViewExpr, astBlock([]string{pOut}, ast.Body{Result: astIdent(pOut)})))
+		pIn := g.freshParam("ri")
+		innerMat := g.bind("r2im", g.matMap(innerViewExpr, astBlock([]string{pIn}, ast.Body{Result: astIdent(pIn)})))
+		pLen := g.bind("r2pl", g.prim(ast.OpSize, innerMat))
+		mLen := g.bind("r2ml", g.prim(ast.OpSize, outerMat))
+		flatRange := g.prim(ast.OpIota, g.prim(ast.OpMul, mLen, pLen))
+		if err := s.emitActiveBufCapScatters(g, ad, st.BufCaps, 2+len(st.HostCaps), flatRange, func(eg *astGen, flatIdx ast.Expr) ([]ast.Expr, error) {
+			rIdx := eg.bind("r2r", eg.prim(ast.OpDiv, flatIdx, pLen))
+			cIdx := eg.bind("r2c", eg.prim(ast.OpMod, flatIdx, pLen))
+			mEl := eg.bind("r2me", eg.prim(ast.OpAt, outerMat, rIdx))
+			pEl := eg.bind("r2pe", eg.prim(ast.OpAt, innerMat, cIdx))
+			dyEl := eg.bind("r2dy", eg.prim(ast.OpAt, dOutBuf, rIdx))
+			fwdIns := []ast.Expr{mEl, pEl}
+			for _, hc := range st.HostCaps {
+				fwdIns = append(fwdIns, s.fwdHost[hc])
+			}
+			for _, bc := range st.BufCaps {
+				fwdIns = append(fwdIns, s.fwdBuf[bc.BufID])
+			}
+			_, tapes, err := ad.emitFwd(eg, fwdIns)
+			if err != nil {
+				return nil, err
+			}
+			return ad.emitBwd(eg, tapes, dyEl, nil)
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

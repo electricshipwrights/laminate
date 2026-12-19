@@ -654,6 +654,26 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		maxStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
 		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
 		return fmt.Sprintf("Solver.converge(%s, %s, %s) %s", recvStr, tolStr, maxStr, stepStr)
+	case ast.OpScatterAdd:
+		srcStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		fnStr := formatScalaClosure(e.Args[1], indent, curGradName, curTapeName)
+		return fmt.Sprintf("%s.scatterAdd(%s) %s", recvStr, srcStr, fnStr)
+	case ast.OpEvolve, ast.OpEvolveCheckpointed:
+		name := "Solver.evolve"
+		if op == ast.OpEvolveCheckpointed {
+			name = "Solver.evolveCheckpointed"
+		}
+		stepsStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		cpStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
+		return fmt.Sprintf("%s(%s, %s, %s) %s", name, recvStr, stepsStr, cpStr, stepStr)
+	case ast.OpEvolveBwd:
+		dOutStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		stepsStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		cpStr := formatScalaExpr(e.Args[2], indent, curGradName, curTapeName)
+		fwdStr := formatScalaClosure(e.Args[3], indent, curGradName, curTapeName)
+		bwdStr := formatScalaClosure(e.Args[4], indent, curGradName, curTapeName)
+		return fmt.Sprintf("Solver.evolveBwd(%s, %s, %s, %s)(stepFwd = %s, stepBwd = %s)", recvStr, dOutStr, stepsStr, cpStr, fwdStr, bwdStr)
 	case ast.OpCopy:
 		parts := make([]string, len(e.Args))
 		for i, a := range e.Args {
