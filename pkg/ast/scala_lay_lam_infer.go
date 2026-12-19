@@ -2967,7 +2967,11 @@ func (bc *layBodyChecker) checkPrimSend(
 		return layTypedVal{ty: xt}, nil
 
 	case OpEvolve, OpEvolveCheckpointed:
-		s0v, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
+		var s0Exp *LayType
+		if op == OpEvolve {
+			s0Exp = expected
+		}
+		s0v, err := bc.checkExpr(e.Receiver, env, s0Exp, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -3037,6 +3041,9 @@ func (bc *layBodyChecker) checkPrimSend(
 			ancTys = append(ancTys, LayType{Kind: LayBuf, Elem: &t, Dim: cDim})
 		}
 		collectAnc(st)
+		if len(ancTys) == 0 {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.evolveCheckpointed' state '%s' must contain at least one leaf", st.String())
+		}
 		var ancRet LayType
 		if len(ancTys) == 1 {
 			ancRet = ancTys[0]

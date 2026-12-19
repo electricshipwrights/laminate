@@ -1862,13 +1862,19 @@ func compileScalaStagePlanAD(
 					}
 				}
 				if active {
-					for _, sl := range st.EvolveSlots {
+					for i, sl := range st.EvolveSlots {
 						if sl.IsBuf {
 							if shapeHasFloat(sl.ElemShape) {
 								actBuf[sl.OutID] = true
+								if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+									actBuf[st.EvolveAnchorBufIDs[i]] = true
+								}
 							}
 						} else if shapeHasFloat(sl.HostShape) {
 							actHost[sl.OutID] = true
+							if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+								actBuf[st.EvolveAnchorBufIDs[i]] = true
+							}
 						}
 					}
 				}
@@ -2131,6 +2137,11 @@ func compileScalaStagePlanAD(
 			case LayStmtEvolve:
 				for _, sl := range st.EvolveSlots {
 					addTapeHostOrBuf(sl.OutID, sl.IsBuf)
+				}
+				for _, aid := range st.EvolveAnchorBufIDs {
+					if aid != "" {
+						addTapeHostOrBuf(aid, true)
+					}
 				}
 				C := st.EvolveCheckpoints
 				if C < 1 {
@@ -2656,21 +2667,22 @@ func emitScalaLayStmtsPrimal(
 			}
 			sg := g.subGen()
 			bindLayValIntoSSAGen(sg, st.EvolveInVal, astIdent(pS), stepSSA)
-			if err := emitScalaLayStmtsPrimal(sg, shapeMap, st.EvolveStepStmts, stepSSA, nil); err != nil {
+			if err := emitScalaLayStmtsPrimal(sg, shapeMap, st.EvolveStepStmts, stepSSA, map[string]bool{}); err != nil {
 				return err
 			}
 			nextExpr := reconstructLayValExpr(g.dialect, st.EvolveNextVal, stepSSA)
 			stepClos := astBlock([]string{pS}, sg.finish(nextExpr))
-			needAnchors := false
-			if usedSSA != nil {
+			hasUserAnchors := len(st.EvolveAnchorBufIDs) == len(st.EvolveSlots) && len(st.EvolveAnchorBufIDs) > 0
+			needInternalAnchors := usedSSA == nil
+			if !needInternalAnchors {
 				for i := range st.EvolveSlots {
 					if usedSSA[ssaName(evolveAnchorSSAID(st, i))] {
-						needAnchors = true
+						needInternalAnchors = true
 						break
 					}
 				}
 			}
-			if needAnchors {
+			if hasUserAnchors || needInternalAnchors {
 				evPair := g.bind("evcp", g.prim(ast.OpEvolveCheckpointed,
 					initExpr,
 					astIdent(ssaName(st.EvolveStepsHostVar)),
@@ -2681,7 +2693,14 @@ func emitScalaLayStmtsPrimal(
 				bindLayValIntoSSAGen(g, st.EvolveOutVal, outExpr, ssaName)
 				ancParts := unpackExprTupleRight(g, ancPack, len(st.EvolveSlots))
 				for i := range st.EvolveSlots {
-					bindSSA(evolveAnchorSSAID(st, i), ancParts[i])
+					if hasUserAnchors {
+						bindSSA(st.EvolveAnchorBufIDs[i], ancParts[i])
+						if needInternalAnchors {
+							bindSSA(evolveAnchorSSAID(st, i), astIdent(ssaName(st.EvolveAnchorBufIDs[i])))
+						}
+					} else {
+						bindSSA(evolveAnchorSSAID(st, i), ancParts[i])
+					}
 				}
 			} else {
 				evExpr := g.prim(ast.OpEvolve,
@@ -2692,6 +2711,9 @@ func emitScalaLayStmtsPrimal(
 				)
 				bindLayValIntoSSAGen(g, st.EvolveOutVal, evExpr, ssaName)
 			}
+
+		case LayStmtEvolveBwd:
+			return fmt.Errorf("@grad does not support differentiating internal op Solver.evolveBwd; differentiate Solver.evolve instead")
 		}
 	}
 	return nil
@@ -3036,9 +3058,16 @@ func (s *layADScope) emitScalaBackwardStmts(g *astGen, stmts []LayStmt) error {
 				return err
 			}
 		case LayStmtEvolve:
+			for _, aid := range st.EvolveAnchorBufIDs {
+				if aid != "" && len(s.cotBuf[aid]) > 0 {
+					return fmt.Errorf("@grad does not support direct differentiation through Solver.evolveCheckpointed anchors; differentiate Solver.evolve instead")
+				}
+			}
 			if err := s.emitBwdEvolve(g, st); err != nil {
 				return err
 			}
+		case LayStmtEvolveBwd:
+			return fmt.Errorf("@grad does not support differentiating internal op Solver.evolveBwd; differentiate Solver.evolve instead")
 		}
 	}
 	return nil
@@ -3399,6 +3428,52 @@ func evolveStepHasActiveOuterParam(st LayStmt, outerActHost, outerActBuf map[str
 	return false
 }
 
+func (s *layADScope) emitReshapeFlatTo2D(g *astGen, flatExpr ast.Expr, rowsDim, colsDim LayDim) (ast.Expr, error) {
+	rLen, err := s.dimLenScalarExpr(g, rowsDim)
+	if err != nil {
+		return ast.Expr{}, err
+	}
+	cLen, err := s.dimLenScalarExpr(g, colsDim)
+	if err != nil {
+		return ast.Expr{}, err
+	}
+	cLenVar := g.bind("eclen", cLen)
+	flatVar := g.bindAlways("efmat", flatExpr)
+	pi := g.freshParam("eri")
+	pj := g.freshParam("ecj")
+	flatIdx := g.prim(ast.OpAdd, g.prim(ast.OpMul, astIdent(pi), cLenVar), astIdent(pj))
+	return g.bind("emat2d", g.prim(ast.OpTabulate2D,
+		g.prim(ast.OpIota, rLen),
+		g.prim(ast.OpIota, cLenVar),
+		astBlock([]string{pi, pj}, ast.Body{Result: g.prim(ast.OpAt, astIdent(flatVar), flatIdx)}),
+	)), nil
+}
+
+func (s *layADScope) emitFlatten2DToFlat(g *astGen, mat2dExpr ast.Expr, rowsDim, colsDim LayDim) (ast.Expr, error) {
+	rLen, err := s.dimLenScalarExpr(g, rowsDim)
+	if err != nil {
+		return ast.Expr{}, err
+	}
+	cLen, err := s.dimLenScalarExpr(g, colsDim)
+	if err != nil {
+		return ast.Expr{}, err
+	}
+	cLenVar := g.bind("fclen", cLen)
+	totVar := g.bind("ftot", g.prim(ast.OpMul, rLen, cLenVar))
+	matVar := g.bindAlways("fmat2", mat2dExpr)
+	pk := g.freshParam("fk")
+	rIdx := g.prim(ast.OpDiv, astIdent(pk), cLenVar)
+	cIdx := g.prim(ast.OpMod, astIdent(pk), cLenVar)
+	return g.bind("eflat", g.matMap(
+		g.prim(ast.OpIota, totVar),
+		astBlock([]string{pk}, ast.Body{Result: g.prim(ast.OpAt, astIdent(matVar), rIdx, cIdx)}),
+	)), nil
+}
+
+func isSingleOuterProdBufCot(contribs []layBufCotContrib) bool {
+	return len(contribs) == 1 && contribs[0].outerProd != nil && contribs[0].shift == nil && contribs[0].projFn == nil
+}
+
 func (s *layADScope) emitBwdEvolve(g *astGen, st LayStmt) error {
 	// 1. Collect incoming cotangents for every float-bearing state slot:
 	var floatSlotIndices []int
@@ -3417,6 +3492,12 @@ func (s *layADScope) emitBwdEvolve(g *astGen, st LayStmt) error {
 					return err
 				}
 				if has {
+					if sl.Is2D && isSingleOuterProdBufCot(s.cotBuf[sl.OutID]) {
+						dBuf, err = s.emitFlatten2DToFlat(g, dBuf, sl.RowsDim, sl.ColsDim)
+						if err != nil {
+							return err
+						}
+					}
 					hasAnyCot = true
 					dOutSlotExprs = append(dOutSlotExprs, dBuf)
 					continue
@@ -3489,15 +3570,31 @@ func (s *layADScope) emitBwdEvolve(g *astGen, st LayStmt) error {
 	fwdParts := unpackExprTupleRight(fg, astIdent(pFwdS), len(st.EvolveSlots))
 	for i, sl := range st.EvolveSlots {
 		v := fwdSSA(sl.InID)
+		valExpr := fwdParts[i]
+		if sl.IsBuf && sl.Is2D {
+			var err error
+			valExpr, err = s.emitReshapeFlatTo2D(fg, valExpr, sl.RowsDim, sl.ColsDim)
+			if err != nil {
+				return err
+			}
+		}
 		fg.temps = append(fg.temps, v)
-		fg.stmts = append(fg.stmts, ast.AssignStmt{Var: v, Value: fwdParts[i]})
+		fg.stmts = append(fg.stmts, ast.AssignStmt{Var: v, Value: valExpr})
 	}
-	if err := emitScalaLayStmtsPrimal(fg, s.shapeMap, st.EvolveStepStmts, fwdSSA, nil); err != nil {
+	if err := emitScalaLayStmtsPrimal(fg, s.shapeMap, st.EvolveStepStmts, fwdSSA, map[string]bool{}); err != nil {
 		return err
 	}
 	fwdNextExprs := make([]ast.Expr, len(st.EvolveSlots))
 	for i, sl := range st.EvolveSlots {
-		fwdNextExprs[i] = astIdent(fwdSSA(sl.NextID))
+		nx := astIdent(fwdSSA(sl.NextID))
+		if sl.IsBuf && sl.Is2D {
+			var err error
+			nx, err = s.emitFlatten2DToFlat(fg, nx, sl.RowsDim, sl.ColsDim)
+			if err != nil {
+				return err
+			}
+		}
+		fwdNextExprs[i] = nx
 	}
 	stepFwdClos := astBlock([]string{pFwdS}, fg.finish(packExprTupleRight(fwdNextExprs)))
 
@@ -3515,8 +3612,16 @@ func (s *layADScope) emitBwdEvolve(g *astGen, st LayStmt) error {
 	bwdSParts := unpackExprTupleRight(bg, astIdent(pBwdS), len(st.EvolveSlots))
 	for i, sl := range st.EvolveSlots {
 		v := bwdSSA(sl.InID)
+		valExpr := bwdSParts[i]
+		if sl.IsBuf && sl.Is2D {
+			var err error
+			valExpr, err = s.emitReshapeFlatTo2D(bg, valExpr, sl.RowsDim, sl.ColsDim)
+			if err != nil {
+				return err
+			}
+		}
 		bg.temps = append(bg.temps, v)
-		bg.stmts = append(bg.stmts, ast.AssignStmt{Var: v, Value: bwdSParts[i]})
+		bg.stmts = append(bg.stmts, ast.AssignStmt{Var: v, Value: valExpr})
 	}
 	if err := emitScalaLayStmtsPrimal(bg, s.shapeMap, st.EvolveStepStmts, bwdSSA, nil); err != nil {
 		return err
@@ -3579,6 +3684,12 @@ func (s *layADScope) emitBwdEvolve(g *astGen, st LayStmt) error {
 				return err
 			}
 			if has {
+				if sl.Is2D && isSingleOuterProdBufCot(pScope.cotBuf[sl.InID]) {
+					dBuf, err = pScope.emitFlatten2DToFlat(bg, dBuf, sl.RowsDim, sl.ColsDim)
+					if err != nil {
+						return err
+					}
+				}
 				dSExprs[k] = dBuf
 			} else {
 				cSh := CotShape(DefaultConcreteShape(sl.ElemShape))
@@ -4005,13 +4116,19 @@ func propagateLayStmtsActivity(stmts []LayStmt, actHost, actBuf map[string]bool)
 					}
 				}
 				if active {
-					for _, sl := range st.EvolveSlots {
+					for i, sl := range st.EvolveSlots {
 						if sl.IsBuf {
 							if shapeHasFloat(sl.ElemShape) {
 								actBuf[sl.OutID] = true
+								if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+									actBuf[st.EvolveAnchorBufIDs[i]] = true
+								}
 							}
 						} else if shapeHasFloat(sl.HostShape) {
 							actHost[sl.OutID] = true
+							if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+								actBuf[st.EvolveAnchorBufIDs[i]] = true
+							}
 						}
 					}
 				}
@@ -5071,6 +5188,11 @@ func collectScalaDefinedIDsInStmts(stmts []LayStmt) (hosts map[string]bool, bufs
 						hosts[sl.OutID] = true
 					}
 					bufs[evolveAnchorSSAID(st, i)] = true
+				}
+				for _, aid := range st.EvolveAnchorBufIDs {
+					if aid != "" {
+						bufs[aid] = true
+					}
 				}
 			case LayStmtLuSolve:
 				bufs[st.OutBufID] = true

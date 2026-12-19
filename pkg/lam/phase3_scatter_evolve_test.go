@@ -1709,3 +1709,465 @@ kernel def evolveThreeRoundTrip[N](u0: Buf[F64, N], v0: Buf[F64, N], energy0: F6
 		}
 	}
 }
+
+// TestPhase3PR30ReviewRegressions covers all 8 findings from the PR #30 automated high-effort review:
+//   - Finding 1: guarded `if` branch with scatter-captured buffer (both alone and with an active scalar capture)
+//   - Finding 2: non-`apply` active use of captured runtime buffer (e.g. `slice`) fails explicitly instead of zero grad
+//   - Finding 3: direct `Solver.evolveCheckpointed` / `Solver.evolveBwd` inside `@grad`
+//   - Finding 4: nested `Solver.evolve` inside another `Solver.evolve` step and inside `Solver.converge` under `@grad`
+//   - Finding 5: `Buf2D[F64, R, C]` state slot inside `Solver.evolve` under `@grad` (with `g(i, j)` + `tabulate2d`)
+//   - Finding 6: plain `Solver.evolve` preserves `expected` type hint (`val s: F32 = Solver.evolve(0.0, ...)`)
+//   - Finding 7: zero-field state container in `Solver.evolveCheckpointed` errors cleanly without panicking
+//   - Finding 8: generated C `evolveBwd` heap-allocates `snapStep` and `scrH` (no stack VLAs/arrays sized by `C`)
+func TestPhase3PR30ReviewRegressions(t *testing.T) {
+	InitLamPrimitives()
+	tmpDir := t.TempDir()
+
+	// Findings 1, 4, 5, 6, 8 in one positive corpus:
+	laySrc := `
+package phase3.pr30_reg
+
+@grad
+kernel def guardedIfGatherOnly[N, M](xs: Buf[F64, N], idxs: Buf[I32, M], conds: Buf[Bool, M], masks: Buf[Bool, M]): F64 = {
+  idxs.zip(conds.zip(masks)).map { item =>
+    val (i, cm) = item
+    val (c, m) = cm
+    val y = if (c) { xs(i) * xs(i) } else { 0.0 }
+    select(m, y, 0.0)
+  }.sum
+}
+
+@grad
+kernel def guardedIfGatherWithScalar[N, M](xs: Buf[F64, N], idxs: Buf[I32, M], conds: Buf[Bool, M], masks: Buf[Bool, M], scale: F64): F64 = {
+  idxs.zip(conds.zip(masks)).map { item =>
+    val (i, cm) = item
+    val (c, m) = cm
+    val y = if (c) { xs(i) * scale } else { 0.0 }
+    select(m, y, 0.0)
+  }.sum
+}
+
+@grad
+kernel def nestedEvolveInEvolve[N](u0: Buf[F64, N], alpha: F64): F64 = {
+  val uOut = Solver.evolve(u0, 3, 2) { u =>
+    Solver.evolve(u, 2, 2) { s =>
+      s.map { x => x * (1.0 - alpha) + 0.05 * x * x }
+    }
+  }
+  uOut.map { x => 0.5 * x * x + 0.1 * x }.sum
+}
+
+@grad
+kernel def nestedEvolveInConverge[N](rhs: Buf[F64, N], alpha: F64): F64 = {
+  val xStar = Solver.converge(rhs, 1.0e-9, 40) { x =>
+    val xNext = Solver.evolve(x, 2, 2) { s =>
+      s.zip(rhs).map { (si, ri) => 0.4 * si + alpha * ri }.toBuf
+    }
+    val err = xNext.zip(x).map { (a, b) => (a - b) * (a - b) }.sum.sqrt
+    (xNext, err)
+  }
+  xStar.map { x => 0.5 * x * x + 0.2 * x }.sum
+}
+
+@grad
+kernel def evolveBuf2DState[R, C](grid0: Buf2D[F64, R, C], t0: F64, alpha: F64, steps: I32): F64 = {
+  val (gN, tN) = Solver.evolve((grid0, t0), steps, 2) { st =>
+    val (g, t) = st
+    val nr = g.rows
+    val nc = g.cols
+    val gNext = (0 until nr).tabulate2d(0 until nc) { (i, j) =>
+      val jNext = select(j + 1 < nc, j + 1, 0)
+      g(i, j) * (1.0 - alpha) + alpha * g(i, jNext) + 0.01 * t
+    }
+    (gNext, t + 0.1)
+  }
+  tN + (0 until gN.rows).reduce2d(0 until gN.cols, 0.0) { (i, j) => gN(i, j) * gN(i, j) }.sum
+}
+
+kernel def evolveExpectedF32(n: I32): F32 = {
+  val s: F32 = Solver.evolve(0.0, n, 4) { x => x * 0.5 + 1.0 }
+  s
+}
+
+@grad
+kernel def evolveCheckpointedIgnoredAnc[N](u0: Buf[F64, N], alpha: F64, steps: I32): F64 = {
+  val (uN, anc) = Solver.evolveCheckpointed(u0, steps, 2) { u =>
+    u.map { x => x * (1.0 - alpha) }
+  }
+  uN.map { x => 0.5 * x * x }.sum
+}
+`
+	layPath := writeScalaPackageFiles(t, tmpDir, "pr30_reg", "", laySrc)
+	c, err := ast.LoadCorpusFile(layPath)
+	if err != nil {
+		t.Fatalf("LoadCorpusFile(pr30_reg): %v", err)
+	}
+
+	// Finding 1a: guarded `if` branch with ONLY a scatter-captured buffer active:
+	{
+		pPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "guardedIfGatherOnly"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(guardedIfGatherOnly): %v", err)
+		}
+		vPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "guardedIfGatherOnly.vjp"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(guardedIfGatherOnly.vjp): %v", err)
+		}
+		xs := []float64{1.5, -0.8, 2.0}
+		idxs := []any{0, 1, 0, 2}
+		conds := []any{true, true, true, false}
+		masks := []any{true, false, true, true}
+		vIns, err := buildLayTestInputs(vPlan, []any{toAnySlice(xs), idxs, conds, masks, 1.0})
+		if err != nil {
+			t.Fatalf("buildLayTestInputs: %v", err)
+		}
+		vmG, err := EvalLayKernel(vPlan, vIns)
+		if err != nil {
+			t.Fatalf("VM guardedIfGatherOnly.vjp: %v", err)
+		}
+		// Only elements 0 and 2 have cond&&mask == true (both gather xs[0]), so d/dx0 = 4*1.5 = 6.0, d/dx1 = 0, d/dx2 = 0!
+		want := []float64{6.0, 0.0, 0.0}
+		for i, w := range want {
+			if math.Abs(vmG.Fields[0].Elems[i].AsF64()-w) > 1e-12 {
+				t.Fatalf("guardedIfGatherOnly dXs[%d]=%.12g, want %.12g", i, vmG.Fields[0].Elems[i].AsF64(), w)
+			}
+		}
+		_ = pPlan
+		for _, tgt := range []Target{TargetC, TargetCEmu, TargetMetal} {
+			if tgt == TargetMetal && !HasMetalGPU() {
+				continue
+			}
+			res, err := RunLayCompiledTarget(vPlan, [][]Value{vIns}, tgt)
+			if err != nil || res[0].Fault != FaultNone {
+				t.Fatalf("%v guardedIfGatherOnly.vjp: err=%v flt=%v", tgt, err, res[0].Fault)
+			}
+			if math.Abs(res[0].Val.Fields[0].Elems[0].AsF64()-6.0) > 1e-11 {
+				t.Fatalf("%v guardedIfGatherOnly dXs[0]=%.12g, want 6.0", tgt, res[0].Val.Fields[0].Elems[0].AsF64())
+			}
+		}
+	}
+
+	// Finding 1b: guarded `if` branch with scatter-captured buffer AND active scalar capture:
+	{
+		vPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "guardedIfGatherWithScalar.vjp"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(guardedIfGatherWithScalar.vjp): %v", err)
+		}
+		xs := []float64{1.5, -0.8, 2.0}
+		idxs := []any{0, 1, 2, 0}
+		conds := []any{true, true, false, true}
+		masks := []any{true, false, true, true}
+		scale := 2.5
+		vIns, _ := buildLayTestInputs(vPlan, []any{toAnySlice(xs), idxs, conds, masks, scale, 1.0})
+		vmG, err := EvalLayKernel(vPlan, vIns)
+		if err != nil {
+			t.Fatalf("VM guardedIfGatherWithScalar.vjp: %v", err)
+		}
+		// Elements 0 and 3 active -> y = 2 * xs[0] * scale -> dXs[0] = 5.0, dScale = 3.0
+		if math.Abs(vmG.Fields[0].Elems[0].AsF64()-5.0) > 1e-12 || math.Abs(vmG.Fields[1].AsF64()-3.0) > 1e-12 {
+			t.Fatalf("guardedIfGatherWithScalar got (dXs0=%.12g, dScale=%.12g), want (5.0, 3.0)",
+				vmG.Fields[0].Elems[0].AsF64(), vmG.Fields[1].AsF64())
+		}
+		for _, tgt := range []Target{TargetC, TargetCEmu, TargetMetal} {
+			if tgt == TargetMetal && !HasMetalGPU() {
+				continue
+			}
+			res, err := RunLayCompiledTarget(vPlan, [][]Value{vIns}, tgt)
+			if err != nil || res[0].Fault != FaultNone {
+				t.Fatalf("%v guardedIfGatherWithScalar.vjp: err=%v flt=%v", tgt, err, res[0].Fault)
+			}
+			if math.Abs(res[0].Val.Fields[1].AsF64()-3.0) > 1e-11 {
+				t.Fatalf("%v guardedIfGatherWithScalar dScale=%.12g, want 3.0", tgt, res[0].Val.Fields[1].AsF64())
+			}
+		}
+	}
+
+	// Finding 4a: nested Solver.evolve inside Solver.evolve under @grad + central FD:
+	{
+		pPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "nestedEvolveInEvolve"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(nestedEvolveInEvolve): %v", err)
+		}
+		vPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "nestedEvolveInEvolve.vjp"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(nestedEvolveInEvolve.vjp): %v", err)
+		}
+		u0 := []float64{0.4, -0.3, 0.7}
+		alpha := 0.1
+		vIns, _ := buildLayTestInputs(vPlan, []any{toAnySlice(u0), alpha, 1.0})
+		vmG, err := EvalLayKernel(vPlan, vIns)
+		if err != nil {
+			t.Fatalf("VM nestedEvolveInEvolve.vjp: %v", err)
+		}
+		eps := 1e-6
+		pP, _ := buildLayTestInputs(pPlan, []any{toAnySlice(u0), alpha + eps})
+		pM, _ := buildLayTestInputs(pPlan, []any{toAnySlice(u0), alpha - eps})
+		oP, _ := EvalLayKernel(pPlan, pP)
+		oM, _ := EvalLayKernel(pPlan, pM)
+		fd := (oP.AsF64() - oM.AsF64()) / (2 * eps)
+		if math.Abs(vmG.Fields[1].AsF64()-fd) > 1e-6*(1+math.Abs(fd)) {
+			t.Fatalf("nestedEvolveInEvolve dAlpha=%.10g, FD=%.10g", vmG.Fields[1].AsF64(), fd)
+		}
+		for _, tgt := range []Target{TargetC, TargetCEmu, TargetMetal} {
+			if tgt == TargetMetal && !HasMetalGPU() {
+				continue
+			}
+			res, err := RunLayCompiledTarget(vPlan, [][]Value{vIns}, tgt)
+			if err != nil || res[0].Fault != FaultNone {
+				t.Fatalf("%v nestedEvolveInEvolve.vjp: err=%v flt=%v", tgt, err, res[0].Fault)
+			}
+			if math.Abs(res[0].Val.Fields[1].AsF64()-vmG.Fields[1].AsF64()) > 1e-9 {
+				t.Fatalf("%v nestedEvolveInEvolve dAlpha=%.15g, VM=%.15g", tgt, res[0].Val.Fields[1].AsF64(), vmG.Fields[1].AsF64())
+			}
+		}
+	}
+
+	// Finding 4b: nested Solver.evolve inside Solver.converge under @grad + central FD:
+	{
+		pPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "nestedEvolveInConverge"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(nestedEvolveInConverge): %v", err)
+		}
+		vPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "nestedEvolveInConverge.vjp"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(nestedEvolveInConverge.vjp): %v", err)
+		}
+		rhs := []float64{0.5, -0.4, 0.8}
+		alpha := 0.25
+		vIns, _ := buildLayTestInputs(vPlan, []any{toAnySlice(rhs), alpha, 1.0})
+		vmG, err := EvalLayKernel(vPlan, vIns)
+		if err != nil {
+			t.Fatalf("VM nestedEvolveInConverge.vjp: %v", err)
+		}
+		eps := 1e-6
+		pP, _ := buildLayTestInputs(pPlan, []any{toAnySlice(rhs), alpha + eps})
+		pM, _ := buildLayTestInputs(pPlan, []any{toAnySlice(rhs), alpha - eps})
+		oP, _ := EvalLayKernel(pPlan, pP)
+		oM, _ := EvalLayKernel(pPlan, pM)
+		fd := (oP.AsF64() - oM.AsF64()) / (2 * eps)
+		if math.Abs(vmG.Fields[1].AsF64()-fd) > 1e-5*(1+math.Abs(fd)) {
+			t.Fatalf("nestedEvolveInConverge dAlpha=%.10g, FD=%.10g", vmG.Fields[1].AsF64(), fd)
+		}
+	}
+
+	// Finding 5: Buf2D[F64, R, C] state inside Solver.evolve under @grad + central FD across all backends:
+	{
+		pPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "evolveBuf2DState"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(evolveBuf2DState): %v", err)
+		}
+		vPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "evolveBuf2DState.vjp"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(evolveBuf2DState.vjp): %v", err)
+		}
+		// 2x3 Buf2D flattened row-major:
+		grid0 := []float64{0.5, -0.2, 0.8, -0.4, 0.6, 0.1}
+		t0, alpha, steps := 0.3, 0.2, 5
+		dims := map[string]int{"R": 2, "C": 3}
+		mkF64 := func(xs []float64) Value {
+			els := make([]Value, len(xs))
+			for i, x := range xs {
+				els[i] = Float64Val(x)
+			}
+			v, _ := TypedArrayVal(els, ScalarShape(KindFloat64))
+			return v
+		}
+		vIns := []Value{mkF64(grid0), Float64Val(t0), Float64Val(alpha), IntVal(int32(steps)), Float64Val(1.0)}
+		vmG, err := EvalLayKernelWithDims(vPlan, dims, vIns)
+		if err != nil {
+			t.Fatalf("VM evolveBuf2DState.vjp: %v", err)
+		}
+		eps := 1e-6
+		evalP := func(g []float64, tVal, aVal float64) float64 {
+			o, err := EvalLayKernelWithDims(pPlan, dims, []Value{mkF64(g), Float64Val(tVal), Float64Val(aVal), IntVal(int32(steps))})
+			if err != nil {
+				t.Fatalf("evalP: %v", err)
+			}
+			return o.AsF64()
+		}
+		fdAlpha := (evalP(grid0, t0, alpha+eps) - evalP(grid0, t0, alpha-eps)) / (2 * eps)
+		if math.Abs(vmG.Fields[2].AsF64()-fdAlpha) > 1e-6*(1+math.Abs(fdAlpha)) {
+			t.Fatalf("evolveBuf2DState dAlpha=%.10g, FD=%.10g", vmG.Fields[2].AsF64(), fdAlpha)
+		}
+		gP, gM := append([]float64(nil), grid0...), append([]float64(nil), grid0...)
+		gP[1] += eps
+		gM[1] -= eps
+		fdG1 := (evalP(gP, t0, alpha) - evalP(gM, t0, alpha)) / (2 * eps)
+		if math.Abs(vmG.Fields[0].Elems[1].AsF64()-fdG1) > 1e-6*(1+math.Abs(fdG1)) {
+			t.Fatalf("evolveBuf2DState dGrid[1]=%.10g, FD=%.10g", vmG.Fields[0].Elems[1].AsF64(), fdG1)
+		}
+		for _, tgt := range []Target{TargetC, TargetCEmu, TargetMetal} {
+			if tgt == TargetMetal && !HasMetalGPU() {
+				continue
+			}
+			res, err := EvalCompiledLayBatchWithDims(vPlan, []map[string]int{dims}, [][]Value{vIns}, tgt)
+			if err != nil || res[0].Err != nil {
+				t.Fatalf("%v evolveBuf2DState.vjp: err=%v itemErr=%v", tgt, err, res[0].Err)
+			}
+			if math.Abs(res[0].Val.Fields[2].AsF64()-vmG.Fields[2].AsF64()) > 1e-9 {
+				t.Fatalf("%v evolveBuf2DState dAlpha=%.15g, VM=%.15g", tgt, res[0].Val.Fields[2].AsF64(), vmG.Fields[2].AsF64())
+			}
+		}
+
+		// Finding 8: verify generated C code heap-allocates `snapStep` and `scrH` (zero stack arrays sized by `C`)!
+		compiledC, err := CompileLayPlan(vPlan, TargetC, "evolveBuf2D_vjp")
+		if err != nil {
+			t.Fatalf("CompileLayPlan(evolveBuf2DState.vjp): %v", err)
+		}
+		cSrc := compiledC.Source
+		if strings.Contains(cSrc, "snapStep[2]") || strings.Contains(cSrc, "scrH_1[2]") {
+			t.Fatalf("expected heap-allocated snapStep and scrH in C evolveBwd, found stack array")
+		}
+		if !strings.Contains(cSrc, "free(_eb") || !strings.Contains(cSrc, "snapStep = (int32_t*)malloc(") {
+			t.Fatalf("expected malloc/free for snapStep in C evolveBwd")
+		}
+	}
+
+	// Finding 6: plain Solver.evolve preserves F32 expected type hint:
+	{
+		f32Plan, err := LowerLayKernel(c, findKernelBySel(t, c, "evolveExpectedF32"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(evolveExpectedF32): %v", err)
+		}
+		out, err := EvalLayKernel(f32Plan, []Value{IntVal(4)})
+		if err != nil {
+			t.Fatalf("VM evolveExpectedF32: %v", err)
+		}
+		// 0 -> 1 -> 1.5 -> 1.75 -> 1.875
+		if out.Kind != KindFloat || math.Abs(float64(out.AsF32()-1.875)) > 1e-6 {
+			t.Fatalf("evolveExpectedF32 = %v (%v), want F32 1.875", out, out.Kind)
+		}
+	}
+
+	// Finding 3a: user Solver.evolveCheckpointed inside @grad ignoring anchors succeeds:
+	{
+		vPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "evolveCheckpointedIgnoredAnc.vjp"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(evolveCheckpointedIgnoredAnc.vjp): %v", err)
+		}
+		vIns, _ := buildLayTestInputs(vPlan, []any{toAnySlice([]float64{1.0, 2.0}), 0.1, 3, 1.0})
+		vmG, err := EvalLayKernel(vPlan, vIns)
+		if err != nil {
+			t.Fatalf("VM evolveCheckpointedIgnoredAnc.vjp: %v", err)
+		}
+		// out = sum 0.5*(u_i * 0.9^3)^2 -> d/dalpha = -3 * 0.9^5 * (1+4) = -15 * 0.59049 = -8.85735
+		want := -15.0 * math.Pow(0.9, 5)
+		if math.Abs(vmG.Fields[1].AsF64()-want) > 1e-11 {
+			t.Fatalf("evolveCheckpointedIgnoredAnc dAlpha=%.12g, want %.12g", vmG.Fields[1].AsF64(), want)
+		}
+	}
+
+	// Finding 2: non-`opViewAt` active use (`opViewSlice`, `opViewRotate`, `opViewShift3D`) of a
+	// `ScatterCap` runtime buffer in `diffANFFunc` must fail explicitly, never silently return 0:
+	{
+		arrSh := SymbolicArrayShape("N_cap", ScalarShape(KindFloat64))
+		i3Sh := PairShape(ScalarShape(KindInt), PairShape(ScalarShape(KindInt), ScalarShape(KindInt)))
+		for _, tc := range []struct {
+			name string
+			fn   *anfFunc
+		}{
+			{
+				name: "opViewSlice",
+				fn: &anfFunc{
+					Params:    []anfParam{{Name: "buf", Shape: arrSh, Active: true, ScatterCap: true}, {Name: "i", Shape: ScalarShape(KindInt)}},
+					VarShapes: map[string]Shape{"buf": arrSh, "i": ScalarShape(KindInt), "sl": ArrayShape(2, ScalarShape(KindFloat64)), "out": ScalarShape(KindFloat64)},
+					ConstInts: map[string]int{},
+					Stmts: []anfStmt{
+						{Dst: "sl", DstShape: ArrayShape(2, ScalarShape(KindFloat64)), Op: opViewSlice, Args: []string{"buf"}, Start: 0, DropLast: 0},
+						{Dst: "out", DstShape: ScalarShape(KindFloat64), Op: opViewAt, Args: []string{"sl", "i"}},
+					},
+					Result:   "out",
+					OutShape: ScalarShape(KindFloat64),
+				},
+			},
+			{
+				name: "opViewRotate",
+				fn: &anfFunc{
+					Params:    []anfParam{{Name: "buf", Shape: arrSh, Active: true, ScatterCap: true}, {Name: "k", Shape: ScalarShape(KindInt)}},
+					VarShapes: map[string]Shape{"buf": arrSh, "k": ScalarShape(KindInt), "rt": arrSh, "out": ScalarShape(KindFloat64)},
+					ConstInts: map[string]int{},
+					Stmts: []anfStmt{
+						{Dst: "rt", DstShape: arrSh, Op: opViewRotate, Args: []string{"buf", "k"}},
+						{Dst: "out", DstShape: ScalarShape(KindFloat64), Op: opViewAt, Args: []string{"rt", "k"}},
+					},
+					Result:   "out",
+					OutShape: ScalarShape(KindFloat64),
+				},
+			},
+			{
+				name: "opViewShift3D",
+				fn: &anfFunc{
+					Params:    []anfParam{{Name: "buf", Shape: arrSh, Active: true, ScatterCap: true}, {Name: "dims", Shape: i3Sh}, {Name: "delta", Shape: i3Sh}, {Name: "i", Shape: ScalarShape(KindInt)}},
+					VarShapes: map[string]Shape{"buf": arrSh, "dims": i3Sh, "delta": i3Sh, "i": ScalarShape(KindInt), "sh": arrSh, "out": ScalarShape(KindFloat64)},
+					ConstInts: map[string]int{},
+					Stmts: []anfStmt{
+						{Dst: "sh", DstShape: arrSh, Op: opViewShift3D, Args: []string{"buf", "dims", "delta"}},
+						{Dst: "out", DstShape: ScalarShape(KindFloat64), Op: opViewAt, Args: []string{"sh", "i"}},
+					},
+					Result:   "out",
+					OutShape: ScalarShape(KindFloat64),
+				},
+			},
+		} {
+			if _, err := diffANFFunc(tc.fn); err == nil || !strings.Contains(err.Error(), "scatterAdd") {
+				t.Fatalf("Finding 2 (%s): expected explicit scatterAdd rejection on ScatterCap buffer, got: %v", tc.name, err)
+			}
+		}
+	}
+
+	// Finding 3b: direct differentiation through Solver.evolveCheckpointed anchors fails explicitly:
+	{
+		badAnc := `
+package phase3.bad_anc
+
+@grad
+kernel def diffAnc[N](u0: Buf[F64, N], alpha: F64): F64 = {
+  val (uN, anc) = Solver.evolveCheckpointed(u0, 4, 2) { u => u.map { x => x * alpha } }
+  uN.sum + (0 until anc.rows).reduce2d(0 until anc.cols, 0.0) { (i, j) => anc(i, j) }.sum
+}
+`
+		badPath := writeScalaPackageFiles(t, tmpDir, "bad_anc", "", badAnc)
+		if _, err := ast.LoadCorpusFile(badPath); err == nil || !strings.Contains(err.Error(), "Solver.evolveCheckpointed") {
+			t.Fatalf("expected explicit Solver.evolveCheckpointed @grad error, got: %v", err)
+		}
+	}
+
+	// Finding 3c: direct Solver.evolveBwd inside @grad fails explicitly:
+	{
+		badBwd := `
+package phase3.bad_bwd
+
+@grad
+kernel def diffEvolveBwd[N](u0: Buf[F64, N], alpha: F64): F64 = {
+  val (uN, anc) = Solver.evolveCheckpointed(u0, 4, 2) { u => u.map { x => x * alpha } }
+  val (dU0, dA) = Solver.evolveBwd(anc, uN, 4, 2)(
+    { u => u.map { x => x * alpha } },
+    { (u, dNext) => (dNext.map { x => x * alpha }, u.zip(dNext).map { (a, b) => a * b }.sum) }
+  )
+  dA + dU0.sum
+}
+`
+		badPath := writeScalaPackageFiles(t, tmpDir, "bad_bwd", "", badBwd)
+		if _, err := ast.LoadCorpusFile(badPath); err == nil || !strings.Contains(err.Error(), "Solver.evolveBwd") {
+			t.Fatalf("expected explicit Solver.evolveBwd @grad error, got: %v", err)
+		}
+	}
+
+	// Finding 7: zero-field state container in Solver.evolveCheckpointed returns a clean error (no panic):
+	{
+		emptyState := `
+package phase3.empty_state
+
+case class EmptyState()
+
+kernel def badEmpty(): I32 = {
+  val (s, anc) = Solver.evolveCheckpointed(EmptyState(), 2, 2) { x => x }
+  0
+}
+`
+		badPath := writeScalaPackageFiles(t, tmpDir, "empty_state", "", emptyState)
+		if _, err := ast.LoadCorpusFile(badPath); err == nil || !strings.Contains(err.Error(), "at least one") {
+			t.Fatalf("expected explicit empty-state error on Solver.evolveCheckpointed, got: %v", err)
+		}
+	}
+}

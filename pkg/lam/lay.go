@@ -4932,6 +4932,9 @@ func (l *layLowerer) lowerLayEvolve(recv LayVal, args []LayVal, e ast.Expr, with
 	if !withAnchors {
 		return outVal, nil
 	}
+	if len(anchorVals) == 0 {
+		return LayVal{}, fmt.Errorf("%s%s: state must contain at least one leaf", formatLayExprPos(e), opName)
+	}
 	ancPack := packLayValTuple(anchorVals)
 	return LayVal{Kind: LayValPair, Left: &outVal, Right: &ancPack, TupleArity: 2}, nil
 }

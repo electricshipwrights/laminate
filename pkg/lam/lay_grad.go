@@ -2532,7 +2532,13 @@ func (s *layADScope) emitActiveBufCapScatters(
 		scatterCall := g.prim(ast.OpScatterAdd, zBuf, srcExpr, astBlock([]string{pZ}, sg.finish(scatterOut)))
 		var scattered ast.Expr
 		if guarded {
-			hasElems := g.prim(ast.OpGt, g.prim(ast.OpSize, s.fwdBuf[bc.BufID]), astInt(0))
+			var sizeExpr ast.Expr
+			if meta, ok := s.plan.Bufs[bc.BufID]; ok && meta.Is2D {
+				sizeExpr = g.prim(ast.OpMul, g.prim(ast.OpRows, s.fwdBuf[bc.BufID]), g.prim(ast.OpCols, s.fwdBuf[bc.BufID]))
+			} else {
+				sizeExpr = g.prim(ast.OpSize, s.fwdBuf[bc.BufID])
+			}
+			hasElems := g.prim(ast.OpGt, sizeExpr, astInt(0))
 			scattered = g.bind("dsc", g.prim(ast.OpIf, hasElems,
 				astBlock(nil, ast.Body{Result: scatterCall}),
 				astBlock(nil, ast.Body{Result: zBuf}),

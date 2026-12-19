@@ -3240,7 +3240,9 @@ func emitLayEvolveBwdLoop(
 	emit(in1+1, "%sflt |= LAM_FAULT_OOB;", p)
 	emit(in1, "} else if (%ssteps > 0) {", p)
 	in2 := indent + 2
-	// Allocate transient C-slot replay scratch (never mutates read-only Tape anchors!):
+	// Allocate transient C-slot replay scratch on the heap (never mutates read-only Tape anchors
+	// and avoids unbounded C stack allocation for large `checkpoints` literals):
+	emit(in2, "int %sfailed = 0;", p)
 	for i, sl := range st.EvolveSlots {
 		if sl.IsBuf {
 			sz, _ := LayElemLayout(sl.ElemShape, target)
@@ -3248,17 +3250,20 @@ func emitLayEvolveBwdLoop(
 				nExpr := layDimCExpr(sl.Dim, hostExpr)
 				emit(in2, "size_t %sslotB_%d = ((%s) > 0) ? (size_t)(%s) * %du : 0u;", p, i, nExpr, nExpr, sz)
 				emit(in2, "uint8_t* %sscrB_%d = (%sslotB_%d > 0u) ? (uint8_t*)malloc((size_t)%d * %sslotB_%d) : NULL;", p, i, p, i, C, p, i)
+				emit(in2, "if (%sslotB_%d > 0u && !%sscrB_%d) { %sflt |= LAM_FAULT_OOB; %sfailed = 1; }", p, i, p, i, p, p)
 			}
 		} else {
 			sz, _ := LayElemLayout(sl.HostShape, target)
 			if sz > 0 {
-				emit(in2, "%s %sscrH_%d[%d];", reg.cType(sl.HostShape), p, i, C)
+				ct := reg.cType(sl.HostShape)
+				emit(in2, "%s* %sscrH_%d = (%s*)malloc((size_t)%d * sizeof(%s));", ct, p, i, ct, C, ct)
+				emit(in2, "if (!%sscrH_%d) { %sflt |= LAM_FAULT_OOB; %sfailed = 1; }", p, i, p, p)
 			}
 		}
 	}
-	emit(in2, "int32_t %ssnapStep[%d];", p, C)
+	emit(in2, "int32_t* %ssnapStep = (int32_t*)malloc((size_t)%d * sizeof(int32_t));", p, C)
+	emit(in2, "if (!%ssnapStep) { %sflt |= LAM_FAULT_OOB; %sfailed = 1; }", p, p, p)
 	emit(in2, "int32_t %snumAnc = (%ssteps < %d) ? %ssteps : %d;", p, p, C, p, C)
-	emit(in2, "int %sfailed = 0;", p)
 
 	emitLoadAnchorToScratch0 := func(ind int, segExpr string) {
 		for i, sl := range st.EvolveSlots {
@@ -3402,8 +3407,13 @@ func emitLayEvolveBwdLoop(
 			if sz, _ := LayElemLayout(sl.ElemShape, target); sz > 0 {
 				emit(in2, "free(%sscrB_%d);", p, i)
 			}
+		} else {
+			if sz, _ := LayElemLayout(sl.HostShape, target); sz > 0 {
+				emit(in2, "free(%sscrH_%d);", p, i)
+			}
 		}
 	}
+	emit(in2, "free(%ssnapStep);", p)
 	emit(in1, "}")
 	emit(in1, "*(%s) |= %sflt;", faultPtr, p)
 	for _, sl := range st.EvolveBwdCotSlots {
