@@ -2689,6 +2689,46 @@ func (p *scalaLayParser) buildSolverSend(tok scalaToken, mName string, callTArgs
 		res.CallTypeArgs = callTArgs
 		return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
 
+	case "luFactor":
+		if len(clauses) < 1 {
+			return Expr{}, p.errAt(tok, "'Solver.luFactor(aMat)' expects 1 argument")
+		}
+		exprs, names, namedCnt := extractArgExprsAndNames(clauses[0])
+		if len(exprs) != 1 {
+			return Expr{}, p.errAt(tok, "'Solver.luFactor(aMat)' expects 1 argument, got %d", len(exprs))
+		}
+		if len(names) > 0 {
+			var err error
+			exprs, err = ReorderNamedArgs([]string{"aMat"}, exprs, names, "Solver.luFactor")
+			if err != nil {
+				return Expr{}, p.errAt(tok, "%s", err.Error())
+			}
+		}
+		res := p.withSpan(MakePrimSend(DialectScala, OpLuFactor, &exprs[0]), tok)
+		res.NamedArgCount = namedCnt
+		res.CallTypeArgs = callTArgs
+		return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
+	case "luSolveFactored":
+		if len(clauses) < 1 {
+			return Expr{}, p.errAt(tok, "'Solver.luSolveFactored(lu, piv, rhs, transpose)' expects 4 arguments")
+		}
+		exprs, names, namedCnt := extractArgExprsAndNames(clauses[0])
+		if len(exprs) != 4 {
+			return Expr{}, p.errAt(tok, "'Solver.luSolveFactored(lu, piv, rhs, transpose)' expects 4 arguments, got %d", len(exprs))
+		}
+		if len(names) > 0 {
+			var err error
+			exprs, err = ReorderNamedArgs([]string{"lu", "piv", "rhs", "transpose"}, exprs, names, "Solver.luSolveFactored")
+			if err != nil {
+				return Expr{}, p.errAt(tok, "%s", err.Error())
+			}
+		}
+		res := p.withSpan(MakePrimSend(DialectScala, OpLuSolveFactored, &exprs[0], exprs[1], exprs[2], exprs[3]), tok)
+		res.NamedArgCount = namedCnt
+		res.CallTypeArgs = callTArgs
+		return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
 	case "pcg", "bicgstab":
 		if len(clauses) < 2 {
 			return Expr{}, p.errAt(tok, "'Solver.%s(rhs, x0, tol, maxIters)(operator = ..., precond = ...)' expects 2 parameter clauses", mName)

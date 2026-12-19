@@ -628,6 +628,32 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 	case ast.OpSolves:
 		tolStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
 		return fmt.Sprintf("%s.solves(%s) %s", recvStr, tolStr, formatScalaClosure(e.Args[1], indent, curGradName, curTapeName))
+	case ast.OpLuSolve:
+		rhsStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		return fmt.Sprintf("Solver.luSolve(%s, %s)", recvStr, rhsStr)
+	case ast.OpLuFactor:
+		return fmt.Sprintf("Solver.luFactor(%s)", recvStr)
+	case ast.OpLuSolveFactored:
+		pivStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		rhsStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		trStr := formatScalaExpr(e.Args[2], indent, curGradName, curTapeName)
+		return fmt.Sprintf("Solver.luSolveFactored(%s, %s, %s, %s)", recvStr, pivStr, rhsStr, trStr)
+	case ast.OpPcg, ast.OpBicgstab:
+		name := "Solver.pcg"
+		if op == ast.OpBicgstab {
+			name = "Solver.bicgstab"
+		}
+		x0Str := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		tolStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		maxStr := formatScalaExpr(e.Args[2], indent, curGradName, curTapeName)
+		opStr := formatScalaClosure(e.Args[3], indent, curGradName, curTapeName)
+		preStr := formatScalaClosure(e.Args[4], indent, curGradName, curTapeName)
+		return fmt.Sprintf("%s(%s, %s, %s, %s)(operator = %s, precond = %s)", name, recvStr, x0Str, tolStr, maxStr, opStr, preStr)
+	case ast.OpConverge:
+		tolStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		maxStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
+		return fmt.Sprintf("Solver.converge(%s, %s, %s) %s", recvStr, tolStr, maxStr, stepStr)
 	case ast.OpCopy:
 		parts := make([]string, len(e.Args))
 		for i, a := range e.Args {

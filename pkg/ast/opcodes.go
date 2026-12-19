@@ -84,7 +84,9 @@ const (
 	OpReduce2D   // `reduce2dWith:init:into:` / `reduce2d`
 	OpScatterAdd // `scatterAddFrom:using:` / `scatterAdd`
 	OpSolves     // `.lam` `x.solves(resTol) { s => ... }`
-	OpLuSolve    // `aMat luSolve: rhs` / `Solver.luSolve(aMat, rhs)`
+	OpLuSolve         // `aMat luSolve: rhs` / `Solver.luSolve(aMat, rhs)`
+	OpLuFactor        // cached-LU factorization `Solver.luFactor(aMat) -> (lu, piv)`
+	OpLuSolveFactored // O(N^2) solve `Solver.luSolveFactored(lu, piv, rhs, transpose)`
 	OpPcg        // `rhs pcgFrom:...` / `Solver.pcg(rhs, ...)`
 	OpBicgstab   // `rhs bicgstabFrom:...` / `Solver.bicgstab(rhs, ...)`
 	OpConverge   // `x0 convergeTol:...` / `Solver.converge(x0, ...)`
@@ -202,6 +204,8 @@ func (op PrimOp) IsLayOnly() bool {
 		OpReduce2D,
 		OpScatterAdd,
 		OpLuSolve,
+		OpLuFactor,
+		OpLuSolveFactored,
 		OpPcg,
 		OpBicgstab,
 		OpConverge,
@@ -462,6 +466,10 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 		return "solves"
 	case OpLuSolve:
 		return "Solver.luSolve"
+	case OpLuFactor:
+		return "Solver.luFactor"
+	case OpLuSolveFactored:
+		return "Solver.luSolveFactored"
 	case OpPcg:
 		return "Solver.pcg"
 	case OpBicgstab:
@@ -801,6 +809,10 @@ var DefaultScalaLayPrimitives = []PrimitiveInfo{
 	{Name: "sum", Category: "stage", Effect: "xs.sum -> Acc", Desc: "Deterministic 2-pass additive GPU tree reduction (sugar for fold(0)(+))"},
 	{Name: "reduce2d", Category: "stage", Effect: "rows.reduce2d(cols, zero) { (r, c) => ... } -> Buf[Acc, M]", Desc: "2D tiled/split-K GPU additive contraction across M*P threads (0 M*P spill)"},
 	{Name: "if", Category: "ctrl", Effect: "if (cond) branchA else branchB -> R", Desc: "Host-dispatched stage conditional over non-View result"},
+	{Name: "Solver.luSolve", Category: "solver", Effect: "Solver.luSolve(aMat, rhs) -> Buf[F64, N]", Desc: "Deterministic 64-bit Doolittle LU solve with partial pivoting and matrix-free cached-LU^T @grad"},
+	{Name: "Solver.pcg", Category: "solver", Effect: "Solver.pcg(rhs, x0, tol, maxIters)(operator=..., precond=...) -> Buf[T, N]", Desc: "Matrix-free Preconditioned Conjugate Gradient (SPD) with zero-tape @grad"},
+	{Name: "Solver.bicgstab", Category: "solver", Effect: "Solver.bicgstab(rhs, x0, tol, maxIters)(operator=..., precond=...) -> Buf[T, N]", Desc: "Matrix-free preconditioned BiCGSTAB (nonsymmetric) with linear-transpose @grad"},
+	{Name: "Solver.converge", Category: "solver", Effect: "Solver.converge(x0, tol, maxIters) { x => (xNext, relRes) } -> S", Desc: "Implicit fixed-point convergence loop with Implicit-Function-Theorem (IFT) @grad"},
 }
 
 // PrimOpCostUnits returns `(computeUnits, plumbingUnits, true)` for a built-in PrimOp (20 units = 1.00).
@@ -810,7 +822,7 @@ func PrimOpCostUnits(op PrimOp) (int, int, bool) {
 		return 60, 0, true // 3.00
 	case OpMap, OpWithMap, OpTabulate2D, OpFoldLeft, OpFold, OpSum, OpScan, OpIf,
 		OpReduce2D, OpScatterAdd, OpSolves,
-		OpLuSolve, OpPcg, OpBicgstab, OpConverge, OpEvolve:
+		OpLuSolve, OpLuFactor, OpLuSolveFactored, OpPcg, OpBicgstab, OpConverge, OpEvolve:
 		return 30, 0, true // 1.50
 	case OpAdd, OpSub, OpMul, OpNeg, OpToF32, OpToF64,
 		OpEq, OpNe, OpLt, OpGt, OpLe, OpGe, OpNot, OpAnd, OpOr,

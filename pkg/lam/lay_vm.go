@@ -387,7 +387,7 @@ func ComputeLayStaticKernelStats(plan *LayKernelPlan) LayStaticKernelStats {
 		for _, st := range stmts {
 			switch st.Kind {
 			case LayStmtHost:
-			case LayStmtMatView, LayStmtCollect, LayStmtUnzip:
+			case LayStmtMatView, LayStmtCollect, LayStmtUnzip, LayStmtLuSolve, LayStmtLuFactor, LayStmtLuSolveFactored:
 				d += 1
 			case LayStmtInject, LayStmtReduce2D:
 				d += 2
@@ -399,6 +399,10 @@ func ComputeLayStaticKernelStats(plan *LayKernelPlan) LayStaticKernelStats {
 				} else {
 					d += ed
 				}
+			case LayStmtKrylov:
+				d += 1 + countStmts(st.KrylovOpStmts) + countStmts(st.KrylovPreStmts)
+			case LayStmtConverge:
+				d += 1 + countStmts(st.ConvStepStmts)
 			}
 		}
 		return d
@@ -920,13 +924,36 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 	// Count static uses of non-input, non-output physical buffers so we release intermediate buffers after their final read
 	// for realistic buffer-pool peak RAM accounting!
 	bufRemainingUses := countLayBufferReads(plan.Stmts)
+	liveBufBytes := map[string]int64{}
+	releaseIntermediateBuf := func(bid string) {
+		if sz, ok := liveBufBytes[bid]; ok {
+			liveIntermediateBytes -= sz
+			if liveIntermediateBytes < 0 {
+				liveIntermediateBytes = 0
+			}
+			delete(liveBufBytes, bid)
+		}
+	}
 	allocRuntimeBuf := func(id string, rb *layRuntimeBuf) {
+		releaseIntermediateBuf(id)
 		bufEnv[id] = rb
 		meta := plan.Bufs[id]
 		if !meta.IsInput {
 			eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
-			liveIntermediateBytes += int64(len(rb.elems)) * int64(eSz)
+			sz := int64(len(rb.elems)) * int64(eSz)
+			liveBufBytes[id] = sz
+			liveIntermediateBytes += sz
 			updatePeak(0)
+		}
+	}
+	consumePhysBufUse := func(bid string) {
+		if rem, ok := bufRemainingUses[bid]; ok {
+			rem--
+			bufRemainingUses[bid] = rem
+			meta := plan.Bufs[bid]
+			if rem == 0 && !meta.IsInput && !meta.IsOutput {
+				releaseIntermediateBuf(bid)
+			}
 		}
 	}
 	consumeViewDRAMAndUses := func(views []*LayBufView, bufCaps []LayCapturedBuf) {
@@ -945,20 +972,7 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 						stats.DRAMBytesRead += int64(len(rb.elems)) * int64(eSz)
 					}
 				}
-				if rem, ok := bufRemainingUses[v.BufID]; ok {
-					rem--
-					bufRemainingUses[v.BufID] = rem
-					meta := plan.Bufs[v.BufID]
-					if rem == 0 && !meta.IsInput && !meta.IsOutput {
-						if rb, okB := bufEnv[v.BufID]; okB {
-							eSz, _ := LayElemLayout(rb.elemShape, TargetMetal)
-							liveIntermediateBytes -= int64(len(rb.elems)) * int64(eSz)
-							if liveIntermediateBytes < 0 {
-								liveIntermediateBytes = 0
-							}
-						}
-					}
-				}
+				consumePhysBufUse(v.BufID)
 			case LayViewShift3D, LayViewGrid2DRow, LayViewGrid2DCol:
 				walk(v.Base)
 			case LayViewMap:
@@ -1444,6 +1458,301 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 							hostEnv[bs.OutID] = attachFaultToValue(hostEnv[bs.ElseID], condFault)
 						}
 					}
+				}
+
+			case LayStmtLuSolve:
+				aRB := bufEnv[st.LuMatBufID]
+				bRB := bufEnv[st.LuRhsBufID]
+				n := len(bRB.elems)
+				if len(aRB.elems) != n*n {
+					return fmt.Errorf("Solver.luSolve dimension mismatch: aMat has %d elems, rhs has %d", len(aRB.elems), n)
+				}
+				stats.Dispatches++
+				stats.DRAMBytesRead += int64(n*n+n) * 8
+				stats.DRAMBytesWritten += int64(n) * 8
+				updatePeak(int64(n*n)*8 + int64(n)*4)
+				aVals, aFlt := extractF64Slice(aRB)
+				bVals, bFlt := extractF64Slice(bRB)
+				inFlt := aFlt | bFlt
+				var xVals []float64
+				var solveFlt FaultMask
+				lu, perm, fFlt := luFactorDouble(aVals, n)
+				solveFlt |= fFlt
+				if fFlt == FaultNone {
+					var sFlt FaultMask
+					xVals, sFlt = luSolveFactoredDouble(lu, perm, bVals, n, false)
+					solveFlt |= sFlt
+				} else {
+					xVals = make([]float64, n)
+				}
+				outFlt := inFlt | solveFlt
+				committedStageFault |= outFlt
+				allocRuntimeBuf(st.OutBufID, makeF64RuntimeBuf(xVals, outFlt))
+				consumePhysBufUse(st.LuMatBufID)
+				consumePhysBufUse(st.LuRhsBufID)
+
+			case LayStmtLuFactor:
+				aRB := bufEnv[st.LuMatBufID]
+				n, err := evalLayDimConcreteMode(st.LuDim, dimMap, hostEnv, allowZero)
+				if err != nil {
+					return err
+				}
+				if len(aRB.elems) != n*n {
+					return fmt.Errorf("Solver.luFactor dimension mismatch: aMat has %d elems, N=%d", len(aRB.elems), n)
+				}
+				stats.Dispatches++
+				stats.DRAMBytesRead += int64(n*n) * 8
+				stats.DRAMBytesWritten += int64(n*n)*8 + int64(n)*4
+				aVals, aFlt := extractF64Slice(aRB)
+				luVals, permVals, fFlt := luFactorDouble(aVals, n)
+				outFlt := aFlt | fFlt
+				committedStageFault |= outFlt
+				allocRuntimeBuf(st.OutBufID, makeF64RuntimeBuf(luVals, outFlt))
+				allocRuntimeBuf(st.LuOutPivBufID, makeI32RuntimeBuf(permVals, outFlt))
+				consumePhysBufUse(st.LuMatBufID)
+
+			case LayStmtLuSolveFactored:
+				luRB := bufEnv[st.LuMatBufID]
+				pivRB := bufEnv[st.LuPivBufID]
+				bRB := bufEnv[st.LuRhsBufID]
+				n := len(bRB.elems)
+				if len(luRB.elems) != n*n || len(pivRB.elems) != n {
+					return fmt.Errorf("Solver.luSolveFactored dimension mismatch: lu=%d piv=%d rhs=%d", len(luRB.elems), len(pivRB.elems), n)
+				}
+				stats.Dispatches++
+				stats.DRAMBytesRead += int64(n*n+n)*8 + int64(n)*4
+				stats.DRAMBytesWritten += int64(n) * 8
+				luVals, luFlt := extractF64Slice(luRB)
+				pivVals, pivFlt := extractI32Slice(pivRB)
+				bVals, bFlt := extractF64Slice(bRB)
+				inFlt := luFlt | pivFlt | bFlt
+				xVals, sFlt := luSolveFactoredDouble(luVals, pivVals, bVals, n, st.LuTranspose)
+				outFlt := inFlt | sFlt
+				committedStageFault |= outFlt
+				allocRuntimeBuf(st.OutBufID, makeF64RuntimeBuf(xVals, outFlt))
+				consumePhysBufUse(st.LuMatBufID)
+				consumePhysBufUse(st.LuPivBufID)
+				consumePhysBufUse(st.LuRhsBufID)
+
+			case LayStmtKrylov:
+				bRB := bufEnv[st.KrylovRhsBufID]
+				x0RB := bufEnv[st.KrylovX0BufID]
+				n := len(bRB.elems)
+				if len(x0RB.elems) != n {
+					return fmt.Errorf("Krylov solver dimension mismatch: rhs=%d x0=%d", n, len(x0RB.elems))
+				}
+				tolV := hostEnv[st.KrylovTolHostVar]
+				maxV := hostEnv[st.KrylovMaxItersHostVar]
+				tol := tolV.AsF64()
+				maxIters := int(maxV.I32)
+				tolFlt := collectValueFaultBits(tolV)
+				maxFlt := collectValueFaultBits(maxV)
+				bVals, bFlt := extractF64Slice(bRB)
+				x0Vals, x0Flt := extractF64Slice(x0RB)
+				inFlt := bRB.fault | x0RB.fault | tolFlt | maxFlt | bFlt | x0Flt
+				opDefs := collectLayBufDefs(st.KrylovOpStmts)
+				preDefs := collectLayBufDefs(st.KrylovPreStmts)
+				opOuter := collectLayOuterBufReads(st.KrylovOpStmts, opDefs, map[string]bool{st.KrylovOpInBufID: true})
+				preOuter := collectLayOuterBufReads(st.KrylovPreStmts, preDefs, map[string]bool{st.KrylovPreInBufID: true})
+				opInnerUses := countLayBufferReads(st.KrylovOpStmts)
+				preInnerUses := countLayBufferReads(st.KrylovPreStmts)
+				releaseKrylovOuter := func() {
+					consumePhysBufUse(st.KrylovRhsBufID)
+					consumePhysBufUse(st.KrylovX0BufID)
+					for _, bid := range opOuter {
+						consumePhysBufUse(bid)
+					}
+					for _, bid := range preOuter {
+						consumePhysBufUse(bid)
+					}
+				}
+
+				if n == 0 {
+					committedStageFault |= inFlt
+					allocRuntimeBuf(st.OutBufID, makeTypedFloatRuntimeBuf(nil, st.KrylovElemShape, inFlt))
+					releaseKrylovOuter()
+					break
+				}
+				eSz, _ := LayElemLayout(st.KrylovElemShape, TargetMetal)
+				scratchVecs := int64(6)
+				if st.KrylovIsBiCGSTAB {
+					scratchVecs = 8
+				}
+				updatePeak(scratchVecs * int64(n) * int64(eSz))
+
+				applySub := func(inBufID string, subStmts []LayStmt, outBufID string, innerDefs map[string]bool, innerUses map[string]int, vec []float64) ([]float64, FaultMask, error) {
+					bufEnv[inBufID] = makeTypedFloatRuntimeBuf(vec, st.KrylovElemShape, FaultNone)
+					savedUses := bufRemainingUses
+					iterUses := make(map[string]int, len(innerDefs))
+					for id := range innerDefs {
+						iterUses[id] = innerUses[id]
+					}
+					bufRemainingUses = iterUses
+					prevCommitted := committedStageFault
+					committedStageFault = FaultNone
+					execErr := execStmts(subStmts)
+					stepStageFlt := committedStageFault
+					committedStageFault = prevCommitted | stepStageFlt
+					bufRemainingUses = savedUses
+					if execErr != nil {
+						for id := range innerDefs {
+							releaseIntermediateBuf(id)
+						}
+						return nil, FaultNone, execErr
+					}
+					outRB := bufEnv[outBufID]
+					vals, flt := extractF64Slice(outRB)
+					for id := range innerDefs {
+						releaseIntermediateBuf(id)
+					}
+					stepFlt := stepStageFlt | flt
+					committedStageFault |= stepFlt
+					return vals, stepFlt, nil
+				}
+				applyOp := func(vec []float64) ([]float64, FaultMask, error) {
+					return applySub(st.KrylovOpInBufID, st.KrylovOpStmts, st.KrylovOpOutBufID, opDefs, opInnerUses, vec)
+				}
+				applyPre := func(vec []float64) ([]float64, FaultMask, error) {
+					return applySub(st.KrylovPreInBufID, st.KrylovPreStmts, st.KrylovPreOutBufID, preDefs, preInnerUses, vec)
+				}
+
+				var xOut []float64
+				var kFlt FaultMask
+				skipSolve := (tolFlt|maxFlt) != FaultNone || sliceHasNonFinite(bVals) || sliceHasNonFinite(x0Vals)
+				if skipSolve {
+					xOut = make([]float64, n)
+				} else if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
+					xOut = make([]float64, n)
+					kFlt = FaultNoConverge
+				} else if !st.KrylovIsBiCGSTAB {
+					var err error
+					xOut, kFlt, err = runKrylovPCGDouble(bVals, x0Vals, tol, maxIters, applyOp, applyPre)
+					if err != nil {
+						return err
+					}
+				} else {
+					var err error
+					xOut, kFlt, err = runKrylovBiCGSTABDouble(bVals, x0Vals, tol, maxIters, applyOp, applyPre)
+					if err != nil {
+						return err
+					}
+				}
+				outFlt := inFlt | kFlt
+				committedStageFault |= outFlt
+				allocRuntimeBuf(st.OutBufID, makeTypedFloatRuntimeBuf(xOut, st.KrylovElemShape, outFlt))
+				releaseKrylovOuter()
+
+			case LayStmtConverge:
+				tolV := hostEnv[st.ConvTolHostVar]
+				maxV := hostEnv[st.ConvMaxItersHostVar]
+				tol := tolV.AsF64()
+				maxIters := int(maxV.I32)
+				hostInitFlt := collectValueFaultBits(tolV) | collectValueFaultBits(maxV)
+				var bufInitFlt FaultMask
+				convInIDs := map[string]bool{}
+				for _, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						convInIDs[sl.InID] = true
+						src := bufEnv[sl.InitID]
+						bufInitFlt |= src.fault
+						cpElems := append([]Value(nil), src.elems...)
+						bufEnv[sl.InID] = &layRuntimeBuf{elems: cpElems, elemShape: sl.ElemShape, fault: src.fault}
+					} else {
+						hv := hostEnv[sl.InitID]
+						hostInitFlt |= collectValueFaultBits(hv)
+						hostEnv[sl.InID] = hv
+					}
+				}
+				convFlt := hostInitFlt | bufInitFlt
+				stepDefs := collectLayBufDefs(st.ConvStepStmts)
+				stepOuter := collectLayOuterBufReads(st.ConvStepStmts, stepDefs, convInIDs)
+				stepInnerUses := countLayBufferReads(st.ConvStepStmts)
+				converged := false
+				if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
+					convFlt |= FaultNoConverge
+				} else if hostInitFlt&(FaultNonFinite|FaultNoConverge) == 0 {
+					for iter := 0; iter < maxIters; iter++ {
+						savedUses := bufRemainingUses
+						iterUses := make(map[string]int, len(stepDefs))
+						for id := range stepDefs {
+							iterUses[id] = stepInnerUses[id]
+						}
+						bufRemainingUses = iterUses
+						prevCommitted := committedStageFault
+						committedStageFault = FaultNone
+						execErr := execStmts(st.ConvStepStmts)
+						stepFlt := committedStageFault
+						committedStageFault = prevCommitted | stepFlt
+						bufRemainingUses = savedUses
+						if execErr != nil {
+							for id := range stepDefs {
+								releaseIntermediateBuf(id)
+							}
+							return execErr
+						}
+						if stepFlt != FaultNone {
+							convFlt |= stepFlt
+							for id := range stepDefs {
+								releaseIntermediateBuf(id)
+							}
+							break
+						}
+						resV := hostEnv[st.ConvResHostVar]
+						resFlt := collectValueFaultBits(resV)
+						relRes := resV.AsF64()
+						nextBufs := make([]*layRuntimeBuf, len(st.ConvSlots))
+						nextHosts := make([]Value, len(st.ConvSlots))
+						for i, sl := range st.ConvSlots {
+							if sl.IsBuf {
+								nxt := bufEnv[sl.NextID]
+								convFlt |= nxt.fault
+								nextBufs[i] = &layRuntimeBuf{elems: append([]Value(nil), nxt.elems...), elemShape: sl.ElemShape, fault: nxt.fault}
+							} else {
+								nv := hostEnv[sl.NextID]
+								convFlt |= collectValueFaultBits(nv)
+								nextHosts[i] = nv
+							}
+						}
+						for id := range stepDefs {
+							releaseIntermediateBuf(id)
+						}
+						for i, sl := range st.ConvSlots {
+							if sl.IsBuf {
+								bufEnv[sl.InID] = nextBufs[i]
+							} else {
+								hostEnv[sl.InID] = nextHosts[i]
+							}
+						}
+						convFlt |= resFlt
+						if math.IsNaN(relRes) || math.IsInf(relRes, 0) {
+							convFlt |= FaultNonFinite | FaultNoConverge
+							break
+						}
+						if resFlt == FaultNone && relRes <= tol {
+							converged = true
+							break
+						}
+					}
+					if !converged {
+						convFlt |= FaultNoConverge
+					}
+				}
+				committedStageFault |= convFlt
+				for _, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						cur := bufEnv[sl.InID]
+						allocRuntimeBuf(sl.OutID, &layRuntimeBuf{
+							elems:     append([]Value(nil), cur.elems...),
+							elemShape: sl.ElemShape,
+							fault:     cur.fault | convFlt,
+						})
+						consumePhysBufUse(sl.InitID)
+					} else {
+						hostEnv[sl.OutID] = attachFaultToValue(hostEnv[sl.InID], convFlt)
+					}
+				}
+				for _, bid := range stepOuter {
+					consumePhysBufUse(bid)
 				}
 			}
 		}
@@ -2445,8 +2754,540 @@ func countLayBufferReads(stmts []LayStmt) map[string]int {
 					}
 				}
 			}
+			switch st.Kind {
+			case LayStmtLuSolve:
+				uses[st.LuMatBufID]++
+				uses[st.LuRhsBufID]++
+			case LayStmtLuFactor:
+				uses[st.LuMatBufID]++
+			case LayStmtLuSolveFactored:
+				uses[st.LuMatBufID]++
+				uses[st.LuPivBufID]++
+				uses[st.LuRhsBufID]++
+			case LayStmtKrylov:
+				uses[st.KrylovRhsBufID]++
+				uses[st.KrylovX0BufID]++
+				opDefs := collectLayBufDefs(st.KrylovOpStmts)
+				for _, bid := range collectLayOuterBufReads(st.KrylovOpStmts, opDefs, map[string]bool{st.KrylovOpInBufID: true}) {
+					uses[bid]++
+				}
+				preDefs := collectLayBufDefs(st.KrylovPreStmts)
+				for _, bid := range collectLayOuterBufReads(st.KrylovPreStmts, preDefs, map[string]bool{st.KrylovPreInBufID: true}) {
+					uses[bid]++
+				}
+			case LayStmtConverge:
+				convIn := map[string]bool{}
+				for _, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						uses[sl.InitID]++
+						convIn[sl.InID] = true
+					}
+				}
+				stepDefs := collectLayBufDefs(st.ConvStepStmts)
+				for _, bid := range collectLayOuterBufReads(st.ConvStepStmts, stepDefs, convIn) {
+					uses[bid]++
+				}
+			}
 		}
 	}
 	walkStmts(stmts)
 	return uses
+}
+
+func collectLayBufDefs(stmts []LayStmt) map[string]bool {
+	defs := map[string]bool{}
+	var walk func([]LayStmt)
+	walk = func(list []LayStmt) {
+		for _, st := range list {
+			if st.OutBufID != "" {
+				defs[st.OutBufID] = true
+			}
+			for _, id := range st.UnzipBufIDs {
+				if id != "" {
+					defs[id] = true
+				}
+			}
+			if st.LuOutPivBufID != "" {
+				defs[st.LuOutPivBufID] = true
+			}
+			if st.Kind == LayStmtIf {
+				walk(st.ThenStmts)
+				walk(st.ElseStmts)
+				for _, bs := range st.BranchSlots {
+					if bs.IsBuf && bs.OutID != "" {
+						defs[bs.OutID] = true
+					}
+				}
+			}
+			if st.Kind == LayStmtKrylov {
+				walk(st.KrylovOpStmts)
+				walk(st.KrylovPreStmts)
+			}
+			if st.Kind == LayStmtConverge {
+				walk(st.ConvStepStmts)
+				for _, sl := range st.ConvSlots {
+					if sl.IsBuf && sl.OutID != "" {
+						defs[sl.OutID] = true
+					}
+				}
+			}
+		}
+	}
+	walk(stmts)
+	return defs
+}
+
+func collectLayOuterBufReads(stmts []LayStmt, innerDefs map[string]bool, localInputs map[string]bool) []string {
+	reads := countLayBufferReads(stmts)
+	var out []string
+	for bid := range reads {
+		if !innerDefs[bid] && !localInputs[bid] {
+			out = append(out, bid)
+		}
+	}
+	return out
+}
+
+func sliceHasNonFinite(xs []float64) bool {
+	for _, v := range xs {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractF64Slice(rb *layRuntimeBuf) ([]float64, FaultMask) {
+	out := make([]float64, len(rb.elems))
+	flt := rb.fault
+	for i, el := range rb.elems {
+		v := el.AsF64()
+		flt |= el.Fault
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			flt |= FaultNonFinite
+		}
+		out[i] = v
+	}
+	return out, flt
+}
+
+func extractI32Slice(rb *layRuntimeBuf) ([]int32, FaultMask) {
+	out := make([]int32, len(rb.elems))
+	flt := rb.fault
+	for i, el := range rb.elems {
+		flt |= el.Fault
+		out[i] = el.I32
+	}
+	return out, flt
+}
+
+func makeF64RuntimeBuf(vals []float64, flt FaultMask) *layRuntimeBuf {
+	elems := make([]Value, len(vals))
+	for i, v := range vals {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			flt |= FaultNonFinite
+			v = 0.0
+		}
+		elems[i] = Value{Kind: KindFloat64, F64: v, Shape: ScalarShape(KindFloat64), Fault: flt}
+	}
+	return &layRuntimeBuf{elems: elems, elemShape: ScalarShape(KindFloat64), fault: flt}
+}
+
+func makeI32RuntimeBuf(vals []int32, flt FaultMask) *layRuntimeBuf {
+	elems := make([]Value, len(vals))
+	for i, v := range vals {
+		elems[i] = Value{Kind: KindInt, I32: v, Shape: ScalarShape(KindInt), Fault: flt}
+	}
+	return &layRuntimeBuf{elems: elems, elemShape: ScalarShape(KindInt), fault: flt}
+}
+
+func makeTypedFloatRuntimeBuf(vals []float64, elemSh Shape, flt FaultMask) *layRuntimeBuf {
+	elemSh = DefaultConcreteShape(elemSh)
+	elems := make([]Value, len(vals))
+	for i, v := range vals {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			flt |= FaultNonFinite
+			v = 0.0
+		}
+		el := makeTypedFloatVal(elemSh.Kind, v)
+		el.Fault = flt
+		elems[i] = el
+	}
+	return &layRuntimeBuf{elems: elems, elemShape: elemSh, fault: flt}
+}
+
+func krylovDot(a, b []float64) float64 {
+	s := 0.0
+	for i := range a {
+		s += a[i] * b[i]
+	}
+	return s
+}
+
+func krylovNorm2(a []float64) float64 {
+	return math.Sqrt(krylovDot(a, a))
+}
+
+func runKrylovPCGDouble(
+	b, x0 []float64,
+	tol float64,
+	maxIters int,
+	applyOp func([]float64) ([]float64, FaultMask, error),
+	applyPre func([]float64) ([]float64, FaultMask, error),
+) ([]float64, FaultMask, error) {
+	n := len(b)
+	x := append([]float64(nil), x0...)
+	normB := krylovNorm2(b)
+	denom := normB
+	if denom == 0.0 {
+		denom = 1.0
+	}
+	ax, flt, err := applyOp(x)
+	if err != nil {
+		return nil, FaultNone, err
+	}
+	if flt != FaultNone {
+		return make([]float64, n), flt, nil
+	}
+	r := make([]float64, n)
+	for i := 0; i < n; i++ {
+		r[i] = b[i] - ax[i]
+	}
+	nr := krylovNorm2(r)
+	if math.IsNaN(nr) || math.IsInf(nr, 0) {
+		return make([]float64, n), FaultNonFinite, nil
+	}
+	if nr <= tol*denom {
+		return x, FaultNone, nil
+	}
+	if maxIters == 0 {
+		return x, FaultNoConverge, nil
+	}
+	z, flt, err := applyPre(r)
+	if err != nil {
+		return nil, FaultNone, err
+	}
+	if flt != FaultNone {
+		return make([]float64, n), flt, nil
+	}
+	p := append([]float64(nil), z...)
+	rz := krylovDot(r, z)
+	if math.IsNaN(rz) || math.IsInf(rz, 0) {
+		return make([]float64, n), FaultNoConverge, nil
+	}
+	for iter := 0; iter < maxIters; iter++ {
+		ap, flt, err := applyOp(p)
+		if err != nil {
+			return nil, FaultNone, err
+		}
+		if flt != FaultNone {
+			return make([]float64, n), flt, nil
+		}
+		pAp := krylovDot(p, ap)
+		if math.IsNaN(pAp) || math.IsInf(pAp, 0) || pAp <= 0.0 {
+			return make([]float64, n), FaultNoConverge, nil
+		}
+		alpha := rz / pAp
+		for i := 0; i < n; i++ {
+			x[i] += alpha * p[i]
+			r[i] -= alpha * ap[i]
+		}
+		nr = krylovNorm2(r)
+		if math.IsNaN(nr) || math.IsInf(nr, 0) {
+			return make([]float64, n), FaultNonFinite, nil
+		}
+		if nr <= tol*denom {
+			return x, FaultNone, nil
+		}
+		if iter+1 >= maxIters {
+			break
+		}
+		z, flt, err = applyPre(r)
+		if err != nil {
+			return nil, FaultNone, err
+		}
+		if flt != FaultNone {
+			return make([]float64, n), flt, nil
+		}
+		rzNew := krylovDot(r, z)
+		if math.IsNaN(rzNew) || math.IsInf(rzNew, 0) || rz == 0.0 {
+			return make([]float64, n), FaultNoConverge, nil
+		}
+		beta := rzNew / rz
+		for i := 0; i < n; i++ {
+			p[i] = z[i] + beta*p[i]
+		}
+		rz = rzNew
+	}
+	return x, FaultNoConverge, nil
+}
+
+func runKrylovBiCGSTABDouble(
+	b, x0 []float64,
+	tol float64,
+	maxIters int,
+	applyOp func([]float64) ([]float64, FaultMask, error),
+	applyPre func([]float64) ([]float64, FaultMask, error),
+) ([]float64, FaultMask, error) {
+	n := len(b)
+	x := append([]float64(nil), x0...)
+	normB := krylovNorm2(b)
+	denom := normB
+	if denom == 0.0 {
+		denom = 1.0
+	}
+	ax, flt, err := applyOp(x)
+	if err != nil {
+		return nil, FaultNone, err
+	}
+	if flt != FaultNone {
+		return make([]float64, n), flt, nil
+	}
+	r := make([]float64, n)
+	for i := 0; i < n; i++ {
+		r[i] = b[i] - ax[i]
+	}
+	nrBi := krylovNorm2(r)
+	if math.IsNaN(nrBi) || math.IsInf(nrBi, 0) {
+		return make([]float64, n), FaultNonFinite, nil
+	}
+	if nrBi <= tol*denom {
+		return x, FaultNone, nil
+	}
+	rHat := append([]float64(nil), r...)
+	p := make([]float64, n)
+	v := make([]float64, n)
+	s := make([]float64, n)
+	rho := 1.0
+	alpha := 1.0
+	omega := 1.0
+	for iter := 0; iter < maxIters; iter++ {
+		rhoNew := krylovDot(rHat, r)
+		if math.IsNaN(rhoNew) || math.IsInf(rhoNew, 0) || rhoNew == 0.0 {
+			return make([]float64, n), FaultNoConverge, nil
+		}
+		if iter == 0 {
+			copy(p, r)
+		} else {
+			if omega == 0.0 || rho == 0.0 {
+				return make([]float64, n), FaultNoConverge, nil
+			}
+			beta := (rhoNew / rho) * (alpha / omega)
+			for i := 0; i < n; i++ {
+				p[i] = r[i] + beta*(p[i]-omega*v[i])
+			}
+		}
+		pHat, flt, err := applyPre(p)
+		if err != nil {
+			return nil, FaultNone, err
+		}
+		if flt != FaultNone {
+			return make([]float64, n), flt, nil
+		}
+		vOut, flt, err := applyOp(pHat)
+		if err != nil {
+			return nil, FaultNone, err
+		}
+		if flt != FaultNone {
+			return make([]float64, n), flt, nil
+		}
+		v = vOut
+		rHatV := krylovDot(rHat, v)
+		if math.IsNaN(rHatV) || math.IsInf(rHatV, 0) || rHatV == 0.0 {
+			return make([]float64, n), FaultNoConverge, nil
+		}
+		alpha = rhoNew / rHatV
+		for i := 0; i < n; i++ {
+			s[i] = r[i] - alpha*v[i]
+		}
+		ns := krylovNorm2(s)
+		if math.IsNaN(ns) || math.IsInf(ns, 0) {
+			return make([]float64, n), FaultNonFinite, nil
+		}
+		if ns <= tol*denom {
+			for i := 0; i < n; i++ {
+				x[i] += alpha * pHat[i]
+			}
+			return x, FaultNone, nil
+		}
+		sHat, flt, err := applyPre(s)
+		if err != nil {
+			return nil, FaultNone, err
+		}
+		if flt != FaultNone {
+			return make([]float64, n), flt, nil
+		}
+		tVec, flt, err := applyOp(sHat)
+		if err != nil {
+			return nil, FaultNone, err
+		}
+		if flt != FaultNone {
+			return make([]float64, n), flt, nil
+		}
+		tt := krylovDot(tVec, tVec)
+		if math.IsNaN(tt) || math.IsInf(tt, 0) || tt == 0.0 {
+			return make([]float64, n), FaultNoConverge, nil
+		}
+		omega = krylovDot(tVec, s) / tt
+		if math.IsNaN(omega) || math.IsInf(omega, 0) {
+			return make([]float64, n), FaultNoConverge, nil
+		}
+		for i := 0; i < n; i++ {
+			x[i] += alpha*pHat[i] + omega*sHat[i]
+			r[i] = s[i] - omega*tVec[i]
+		}
+		rho = rhoNew
+		nrBi = krylovNorm2(r)
+		if math.IsNaN(nrBi) || math.IsInf(nrBi, 0) {
+			return make([]float64, n), FaultNonFinite, nil
+		}
+		if nrBi <= tol*denom {
+			return x, FaultNone, nil
+		}
+	}
+	return x, FaultNoConverge, nil
+}
+
+// luFactorDouble performs deterministic partial-pivoted Doolittle LU factorization (`P * A = L * U`)
+// in 64-bit IEEE double (strict `>` tie-break keeps lowest row index for G5 determinism).
+func luFactorDouble(a []float64, n int) ([]float64, []int32, FaultMask) {
+	lu := make([]float64, n*n)
+	perm := make([]int32, n)
+	for i := 0; i < n; i++ {
+		perm[i] = int32(i)
+	}
+	if n == 0 {
+		return lu, perm, FaultNone
+	}
+	normA := 0.0
+	for i, v := range a {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return make([]float64, n*n), perm, FaultNonFinite
+		}
+		av := math.Abs(v)
+		if av > normA {
+			normA = av
+		}
+		lu[i] = v
+	}
+	if normA == 0.0 {
+		return make([]float64, n*n), perm, FaultNoConverge
+	}
+	pivTol := 1e-14 * normA
+	for k := 0; k < n; k++ {
+		p := k
+		maxAbs := math.Abs(lu[k*n+k])
+		for i := k + 1; i < n; i++ {
+			v := math.Abs(lu[i*n+k])
+			if v > maxAbs {
+				maxAbs = v
+				p = i
+			}
+		}
+		if math.IsNaN(maxAbs) || math.IsInf(maxAbs, 0) || maxAbs <= pivTol {
+			return make([]float64, n*n), perm, FaultNoConverge
+		}
+		if p != k {
+			perm[k], perm[p] = perm[p], perm[k]
+			rk := k * n
+			rp := p * n
+			for j := 0; j < n; j++ {
+				lu[rk+j], lu[rp+j] = lu[rp+j], lu[rk+j]
+			}
+		}
+		piv := lu[k*n+k]
+		rk := k * n
+		for i := k + 1; i < n; i++ {
+			ri := i * n
+			lik := lu[ri+k] / piv
+			lu[ri+k] = lik
+			for j := k + 1; j < n; j++ {
+				lu[ri+j] -= lik * lu[rk+j]
+			}
+		}
+	}
+	for _, v := range lu {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return make([]float64, n*n), perm, FaultNonFinite
+		}
+	}
+	return lu, perm, FaultNone
+}
+
+// luSolveFactoredDouble solves `A x = b` (`transpose == false`) or `A^T x = b` (`transpose == true`)
+// in O(N^2) from Doolittle factors `(lu, perm)` where `P * A = L * U`.
+func luSolveFactoredDouble(lu []float64, perm []int32, b []float64, n int, transpose bool) ([]float64, FaultMask) {
+	x := make([]float64, n)
+	if n == 0 {
+		return x, FaultNone
+	}
+	for i := 0; i < n; i++ {
+		if perm[i] < 0 || int(perm[i]) >= n {
+			return make([]float64, n), FaultOOB
+		}
+		if math.IsNaN(b[i]) || math.IsInf(b[i], 0) {
+			return make([]float64, n), FaultNonFinite
+		}
+	}
+	for _, v := range lu {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return make([]float64, n), FaultNonFinite
+		}
+	}
+	y := make([]float64, n)
+	if !transpose {
+		// L y = P b
+		for i := 0; i < n; i++ {
+			s := b[perm[i]]
+			ri := i * n
+			for j := 0; j < i; j++ {
+				s -= lu[ri+j] * y[j]
+			}
+			y[i] = s
+		}
+		// U x = y
+		for i := n - 1; i >= 0; i-- {
+			s := y[i]
+			ri := i * n
+			for j := i + 1; j < n; j++ {
+				s -= lu[ri+j] * x[j]
+			}
+			d := lu[ri+i]
+			if d == 0.0 || math.IsNaN(d) || math.IsInf(d, 0) {
+				return make([]float64, n), FaultNoConverge
+			}
+			x[i] = s / d
+		}
+	} else {
+		// U^T y = b
+		for i := 0; i < n; i++ {
+			s := b[i]
+			for j := 0; j < i; j++ {
+				s -= lu[j*n+i] * y[j]
+			}
+			d := lu[i*n+i]
+			if d == 0.0 || math.IsNaN(d) || math.IsInf(d, 0) {
+				return make([]float64, n), FaultNoConverge
+			}
+			y[i] = s / d
+		}
+		// L^T z = y, then x = P^T z (x[perm[i]] = z[i])
+		z := make([]float64, n)
+		for i := n - 1; i >= 0; i-- {
+			s := y[i]
+			for j := i + 1; j < n; j++ {
+				s -= lu[j*n+i] * z[j]
+			}
+			z[i] = s
+		}
+		for i := 0; i < n; i++ {
+			x[perm[i]] = z[i]
+		}
+	}
+	for _, v := range x {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return make([]float64, n), FaultNonFinite
+		}
+	}
+	return x, FaultNone
 }

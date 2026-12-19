@@ -327,9 +327,29 @@ const (
 	LayStmtUnzip                       // 1D single-dispatch SoA tuple split `v.unzipToBuf` writing k (`2..8`) separate buffers
 	LayStmtInject                      // 2-pass associative `inject:into:` / `fold` / `sum` GPU tree reduction -> host value
 	LayStmtReduce2D                    // 2-pass tiled 2D `reduce2dWith:init:into:` / `reduce2d` GPU reduction -> `Acc[M]` buffer
-	LayStmtIf                          // host-dispatched `ifTrue:ifFalse:` / `if (...) ... else ...` conditional
-	LayStmtCustomGrad                  // AD-only call to a stage `@grad def` backed by a hand-written `grad f { ... }` block
+	LayStmtIf               // host-dispatched `ifTrue:ifFalse:` / `if (...) ... else ...` conditional
+	LayStmtCustomGrad       // AD-only call to a stage `@grad def` backed by a hand-written `grad f { ... }` block
+	LayStmtLuSolve          // deterministic partial-pivoted dense `Solver.luSolve(aMat, rhs)` (`F64[N,N]`, `F64[N]` -> `F64[N]`)
+	LayStmtLuFactor         // internal `@grad` cached-LU factorization `Solver.luFactor(aMat)` -> `(lu: F64[N,N], piv: I32[N])`
+	LayStmtLuSolveFactored  // internal `@grad` O(N^2) solve `Solver.luSolveFactored(lu, piv, rhs, transpose)` -> `F64[N]`
+	LayStmtKrylov           // matrix-free `Solver.pcg` (`!KrylovIsBiCGSTAB`) / `Solver.bicgstab` (`KrylovIsBiCGSTAB`)
+	LayStmtConverge         // implicit fixed-point loop `Solver.converge(x0, tol, maxIters) { x => (xNext, relRes) }`
 )
+
+// LayConvergeSlot binds one flattened state leaf (host value or physical buffer) across `Solver.converge` iterations.
+type LayConvergeSlot struct {
+	IsBuf     bool
+	ElemShape Shape  // IsBuf == true
+	Dim       LayDim // IsBuf == true
+	Is2D      bool   // IsBuf == true
+	RowsDim   LayDim // IsBuf == true
+	ColsDim   LayDim // IsBuf == true
+	HostShape Shape  // IsBuf == false
+	InitID    string // x0 leaf ID
+	InID      string // loop-parameter x leaf ID
+	NextID    string // step-output xNext leaf ID
+	OutID     string // converged x* leaf ID
+}
 
 // LayBranchSlot binds one leaf output (either a host variable or a physical buffer) across `LayStmtIf` arms.
 type LayBranchSlot struct {
@@ -393,6 +413,40 @@ type LayStmt struct {
 	CustomArgVals  []LayVal
 	CustomOutVal   LayVal
 	CustomTapeID   string
+
+	// LayStmtLuSolve / LayStmtLuFactor / LayStmtLuSolveFactored:
+	LuMatBufID    string // physical `Buf2D[F64, N, N]` (`aMat` or `lu`)
+	LuPivBufID    string // physical `Buf[I32, N]` (`piv` input for `LayStmtLuSolveFactored`)
+	LuRhsBufID    string // physical `Buf[F64, N]` (`rhs` input for `LayStmtLuSolve` / `LayStmtLuSolveFactored`)
+	LuOutPivBufID string // physical `Buf[I32, N]` (`piv` output for `LayStmtLuFactor`)
+	LuTranspose   bool   // `true` for $A^T \lambda = \bar{x}$ in `LayStmtLuSolveFactored`
+	LuDim         LayDim // square system dimension `N`
+
+	// LayStmtKrylov (`Solver.pcg` / `Solver.bicgstab`):
+	KrylovIsBiCGSTAB      bool
+	KrylovRhsBufID        string
+	KrylovX0BufID         string
+	KrylovTolHostVar      string
+	KrylovMaxItersHostVar string
+	KrylovElemShape       Shape
+	KrylovDim             LayDim
+	KrylovOpInBufID       string
+	KrylovOpStmts         []LayStmt
+	KrylovOpOutBufID      string
+	KrylovPreInBufID      string
+	KrylovPreStmts        []LayStmt
+	KrylovPreOutBufID     string
+
+	// LayStmtConverge (`Solver.converge`):
+	ConvTolHostVar      string
+	ConvMaxItersHostVar string
+	ConvResHostVar      string
+	ConvStepStmts       []LayStmt
+	ConvSlots           []LayConvergeSlot
+	ConvInitVal         LayVal
+	ConvInVal           LayVal
+	ConvNextVal         LayVal
+	ConvOutVal          LayVal
 
 	// HostConds (populated only for `@grad` synthesis) maps each comparison in `PlyBody` that depends only on host
 	// values, by `hostCondKey`, to the host `Bool` variable holding the same comparison.
@@ -1859,6 +1913,22 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 			return LayVal{}, err
 		}
 		args[i] = av
+	}
+
+	// Phase 2 `.lay` stage solvers (`Solver.luSolve`, `Solver.pcg`, `Solver.bicgstab`, + internal cached-LU AD ops):
+	switch op {
+	case ast.OpLuSolve:
+		return l.lowerLayLuSolve(recv, args, e)
+	case ast.OpLuFactor:
+		return l.lowerLayLuFactor(recv, args, e)
+	case ast.OpLuSolveFactored:
+		return l.lowerLayLuSolveFactored(recv, args, e)
+	case ast.OpPcg:
+		return l.lowerLayKrylov(recv, args, e, false)
+	case ast.OpBicgstab:
+		return l.lowerLayKrylov(recv, args, e, true)
+	case ast.OpConverge:
+		return l.lowerLayConverge(recv, args, e)
 	}
 
 	effSel := e.EffectiveSelector(dialect)
@@ -3673,4 +3743,685 @@ func (l *layLowerer) canPackAsHostVal(v LayVal) bool {
 		return l.canPackAsHostVal(*v.Left) && l.canPackAsHostVal(*v.Right)
 	}
 	return false
+}
+
+func intExactSqrt(n int) (int, bool) {
+	if n < 0 {
+		return 0, false
+	}
+	r := 0
+	for (r+1)*(r+1) <= n {
+		r++
+	}
+	return r, r*r == n
+}
+
+func laySquareRootDim(d LayDim) (LayDim, bool) {
+	if d.Concrete == 0 && len(d.Atoms) == 0 {
+		return LayDim{Concrete: 0}, true
+	}
+	if d.Concrete > 0 && len(d.Atoms) <= 1 {
+		if r, ok := intExactSqrt(d.Concrete); ok {
+			return LayDim{Concrete: r, Atoms: []string{strconv.Itoa(r)}}, true
+		}
+		return LayDim{}, false
+	}
+	if len(d.Atoms) == 0 {
+		return LayDim{}, false
+	}
+	numProd := 1
+	symOrder := []string{}
+	symCount := map[string]int{}
+	for _, a := range d.Atoms {
+		if n, err := strconv.Atoi(a); err == nil {
+			if n < 0 {
+				return LayDim{}, false
+			}
+			numProd *= n
+		} else {
+			if symCount[a] == 0 {
+				symOrder = append(symOrder, a)
+			}
+			symCount[a]++
+		}
+	}
+	numRoot, ok := intExactSqrt(numProd)
+	if !ok {
+		return LayDim{}, false
+	}
+	var atoms []string
+	if numRoot > 1 || len(symOrder) == 0 {
+		atoms = append(atoms, strconv.Itoa(numRoot))
+	}
+	for _, sym := range symOrder {
+		c := symCount[sym]
+		if c%2 != 0 {
+			return LayDim{}, false
+		}
+		for k := 0; k < c/2; k++ {
+			atoms = append(atoms, sym)
+		}
+	}
+	if len(symOrder) == 0 {
+		return LayDim{Concrete: numRoot, Atoms: atoms}, true
+	}
+	return LayDim{Atoms: atoms}, true
+}
+
+func laySquareDimOfMat(matView *LayBufView, rhsDim *LayDim) (LayDim, error) {
+	if matView == nil {
+		return LayDim{}, fmt.Errorf("expected square Buf2D[F64, N, N]")
+	}
+	if matView.Is2D {
+		if !matView.RowsDim.Equal(matView.ColsDim) {
+			return LayDim{}, fmt.Errorf("matrix must be square, got %s x %s", matView.RowsDim.Display(), matView.ColsDim.Display())
+		}
+		if rhsDim != nil && !matView.RowsDim.Equal(*rhsDim) {
+			return LayDim{}, fmt.Errorf("matrix dimension %s does not match rhs dimension %s", matView.RowsDim.Display(), rhsDim.Display())
+		}
+		return matView.RowsDim, nil
+	}
+	if rhsDim != nil {
+		var prod LayDim
+		if rhsDim.Concrete > 0 && rhsDim.Concrete <= MaxArrayLen/rhsDim.Concrete {
+			p := rhsDim.Concrete * rhsDim.Concrete
+			prod = LayDim{Concrete: p, Atoms: []string{strconv.Itoa(p)}}
+		} else {
+			atoms := append([]string(nil), rhsDim.Atoms...)
+			atoms = append(atoms, rhsDim.Atoms...)
+			prod = LayDim{Atoms: atoms}
+		}
+		if matView.Dim.Equal(prod) {
+			return *rhsDim, nil
+		}
+	} else if rootDim, ok := laySquareRootDim(matView.Dim); ok {
+		return rootDim, nil
+	}
+	return LayDim{}, fmt.Errorf("matrix must be square Buf2D[F64, N, N], got %s[%s]", matView.ElemShape.String(), matView.Dim.Display())
+}
+
+func (l *layLowerer) lowerLayLuSolve(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	opName := ast.OpLuSolve.Format(l.dialect())
+	if len(args) != 1 {
+		return LayVal{}, fmt.Errorf("%s%s expects (aMat, rhs)", formatLayExprPos(e), opName)
+	}
+	aView, err := recv.AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: aMat must be Buf2D[F64, N, N], got %s", formatLayExprPos(e), opName, recv.TypeString())
+	}
+	bView, err := args[0].AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: rhs must be Buf[F64, N], got %s", formatLayExprPos(e), opName, args[0].TypeString())
+	}
+	if DefaultConcreteShape(aView.ElemShape).Kind != KindFloat64 {
+		return LayVal{}, fmt.Errorf("%s%s: aMat elements must be F64, got %s", formatLayExprPos(e), opName, aView.ElemShape.String())
+	}
+	if DefaultConcreteShape(bView.ElemShape).Kind != KindFloat64 {
+		return LayVal{}, fmt.Errorf("%s%s: rhs elements must be F64, got %s", formatLayExprPos(e), opName, bView.ElemShape.String())
+	}
+	nDim, err := laySquareDimOfMat(aView, &bView.Dim)
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: %w", formatLayExprPos(e), opName, err)
+	}
+	aPhys := l.materializeViewToPhysical(aView)
+	bPhys := l.materializeViewToPhysical(bView)
+	f64Sh := ScalarShape(KindFloat64)
+	outID := l.freshBuf(f64Sh, nDim, false, false)
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:         LayStmtLuSolve,
+		LuMatBufID:   aPhys,
+		LuRhsBufID:   bPhys,
+		LuDim:        nDim,
+		OutBufID:     outID,
+		OutElemShape: f64Sh,
+		OutDim:       nDim,
+	})
+	return LayVal{
+		Kind: LayValBuf,
+		View: &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: f64Sh,
+			Dim:       nDim,
+			BufID:     outID,
+		},
+	}, nil
+}
+
+func (l *layLowerer) lowerLayLuFactor(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	opName := ast.OpLuFactor.Format(l.dialect())
+	if len(args) != 0 {
+		return LayVal{}, fmt.Errorf("%s%s takes 1 argument (aMat)", formatLayExprPos(e), opName)
+	}
+	aView, err := recv.AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: aMat must be Buf2D[F64, N, N], got %s", formatLayExprPos(e), opName, recv.TypeString())
+	}
+	if DefaultConcreteShape(aView.ElemShape).Kind != KindFloat64 {
+		return LayVal{}, fmt.Errorf("%s%s: aMat elements must be F64, got %s", formatLayExprPos(e), opName, aView.ElemShape.String())
+	}
+	nDim, err := laySquareDimOfMat(aView, nil)
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: %w", formatLayExprPos(e), opName, err)
+	}
+	aPhys := l.materializeViewToPhysical(aView)
+	f64Sh := ScalarShape(KindFloat64)
+	i32Sh := ScalarShape(KindInt)
+	luID := l.freshBuf(f64Sh, aView.Dim, false, false)
+	lm := l.bufs[luID]
+	lm.Is2D = true
+	lm.RowsDim = nDim
+	lm.ColsDim = nDim
+	l.bufs[luID] = lm
+	pivID := l.freshBuf(i32Sh, nDim, false, false)
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:          LayStmtLuFactor,
+		LuMatBufID:    aPhys,
+		LuDim:         nDim,
+		OutBufID:      luID,
+		OutElemShape:  f64Sh,
+		OutDim:        aView.Dim,
+		LuOutPivBufID: pivID,
+	})
+	luVal := LayVal{
+		Kind: LayValBuf,
+		View: &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: f64Sh,
+			Dim:       aView.Dim,
+			Is2D:      true,
+			RowsDim:   nDim,
+			ColsDim:   nDim,
+			BufID:     luID,
+		},
+	}
+	pivVal := LayVal{
+		Kind: LayValBuf,
+		View: &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: i32Sh,
+			Dim:       nDim,
+			BufID:     pivID,
+		},
+	}
+	return LayVal{Kind: LayValPair, Left: &luVal, Right: &pivVal, TupleArity: 2}, nil
+}
+
+func (l *layLowerer) lowerLayLuSolveFactored(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	opName := ast.OpLuSolveFactored.Format(l.dialect())
+	if len(args) != 3 {
+		return LayVal{}, fmt.Errorf("%s%s expects (lu, piv, rhs, transpose)", formatLayExprPos(e), opName)
+	}
+	luView, err := recv.AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: lu must be Buf2D[F64, N, N], got %s", formatLayExprPos(e), opName, recv.TypeString())
+	}
+	pivView, err := args[0].AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: piv must be Buf[I32, N], got %s", formatLayExprPos(e), opName, args[0].TypeString())
+	}
+	rhsView, err := args[1].AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: rhs must be Buf[F64, N], got %s", formatLayExprPos(e), opName, args[1].TypeString())
+	}
+	if DefaultConcreteShape(luView.ElemShape).Kind != KindFloat64 {
+		return LayVal{}, fmt.Errorf("%s%s: lu elements must be F64, got %s", formatLayExprPos(e), opName, luView.ElemShape.String())
+	}
+	if DefaultConcreteShape(pivView.ElemShape).Kind != KindInt {
+		return LayVal{}, fmt.Errorf("%s%s: piv elements must be I32, got %s", formatLayExprPos(e), opName, pivView.ElemShape.String())
+	}
+	if DefaultConcreteShape(rhsView.ElemShape).Kind != KindFloat64 {
+		return LayVal{}, fmt.Errorf("%s%s: rhs elements must be F64, got %s", formatLayExprPos(e), opName, rhsView.ElemShape.String())
+	}
+	nDim, err := laySquareDimOfMat(luView, &rhsView.Dim)
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: %w", formatLayExprPos(e), opName, err)
+	}
+	if !pivView.Dim.Equal(nDim) {
+		return LayVal{}, fmt.Errorf("%s%s: piv dimension %s does not match system dimension %s", formatLayExprPos(e), opName, pivView.Dim.Display(), nDim.Display())
+	}
+	transpose := false
+	if args[2].ConstExpr != nil && args[2].ConstExpr.Kind == ast.ExprBool {
+		transpose = args[2].ConstExpr.BoolVal
+	} else {
+		return LayVal{}, fmt.Errorf("%s%s: transpose argument must be a compile-time Bool literal", formatLayExprPos(e), opName)
+	}
+	luPhys := l.materializeViewToPhysical(luView)
+	pivPhys := l.materializeViewToPhysical(pivView)
+	rhsPhys := l.materializeViewToPhysical(rhsView)
+	f64Sh := ScalarShape(KindFloat64)
+	outID := l.freshBuf(f64Sh, nDim, false, false)
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:         LayStmtLuSolveFactored,
+		LuMatBufID:   luPhys,
+		LuPivBufID:   pivPhys,
+		LuRhsBufID:   rhsPhys,
+		LuTranspose:  transpose,
+		LuDim:        nDim,
+		OutBufID:     outID,
+		OutElemShape: f64Sh,
+		OutDim:       nDim,
+	})
+	return LayVal{
+		Kind: LayValBuf,
+		View: &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: f64Sh,
+			Dim:       nDim,
+			BufID:     outID,
+		},
+	}, nil
+}
+
+func (l *layLowerer) lowerLayKrylov(recv LayVal, args []LayVal, e ast.Expr, isBiCGSTAB bool) (LayVal, error) {
+	op := ast.OpPcg
+	if isBiCGSTAB {
+		op = ast.OpBicgstab
+	}
+	opName := op.Format(l.dialect())
+	if len(args) != 5 {
+		return LayVal{}, fmt.Errorf("%s%s expects (rhs, x0, tol, maxIters)(operator, precond)", formatLayExprPos(e), opName)
+	}
+	rhsView, err := recv.AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: rhs must be Buf[F32|F64, N], got %s", formatLayExprPos(e), opName, recv.TypeString())
+	}
+	x0View, err := args[0].AsBufView()
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: x0 must be Buf[F32|F64, N], got %s", formatLayExprPos(e), opName, args[0].TypeString())
+	}
+	if !rhsView.Dim.Equal(x0View.Dim) {
+		return LayVal{}, fmt.Errorf("%s%s: rhs dimension %s does not match x0 dimension %s",
+			formatLayExprPos(e), opName, rhsView.Dim.Display(), x0View.Dim.Display())
+	}
+	uElem, ok := UnifyShapes(rhsView.ElemShape, x0View.ElemShape)
+	if !ok {
+		return LayVal{}, fmt.Errorf("%s%s: rhs element type %s does not match x0 element type %s",
+			formatLayExprPos(e), opName, rhsView.ElemShape.String(), x0View.ElemShape.String())
+	}
+	elemSh := DefaultConcreteShape(uElem)
+	if elemSh.Kind != KindFloat && elemSh.Kind != KindFloat64 {
+		return LayVal{}, fmt.Errorf("%s%s: buffer elements must be F32 or F64, got %s", formatLayExprPos(e), opName, elemSh.String())
+	}
+	tolH, err := l.packHostVal(args[1])
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: tol must be F64, got %s", formatLayExprPos(e), opName, args[1].TypeString())
+	}
+	tolC, err := l.coerceHostToConcrete(tolH, ScalarShape(KindFloat64))
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: tol must be F64: %w", formatLayExprPos(e), opName, err)
+	}
+	maxH, err := l.packHostVal(args[2])
+	if err != nil || DefaultConcreteShape(maxH.HostShape).Kind != KindInt {
+		return LayVal{}, fmt.Errorf("%s%s: maxIters must be I32, got %s", formatLayExprPos(e), opName, args[2].TypeString())
+	}
+	maxC, err := l.coerceHostToConcrete(maxH, ScalarShape(KindInt))
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: maxIters must be I32: %w", formatLayExprPos(e), opName, err)
+	}
+	opQ := args[3]
+	preQ := args[4]
+	if opQ.Kind != LayValQuot || len(opQ.BlockPars) != 1 {
+		return LayVal{}, fmt.Errorf("%s%s: operator must be a 1-parameter closure", formatLayExprPos(e), opName)
+	}
+	if preQ.Kind != LayValQuot || len(preQ.BlockPars) != 1 {
+		return LayVal{}, fmt.Errorf("%s%s: precond must be a 1-parameter closure", formatLayExprPos(e), opName)
+	}
+
+	nDim := rhsView.Dim
+	rhsPhys := l.materializeViewToPhysical(rhsView)
+	x0Phys := l.materializeViewToPhysical(x0View)
+
+	lowerVecClosure := func(label string, q LayVal) (inID string, stmts []LayStmt, outID string, err error) {
+		parentStmts := l.stmts
+		l.stmts = nil
+		inID = l.freshBuf(elemSh, nDim, false, false)
+		cEnv := q.BlockEnv.clone()
+		cEnv.vars[q.BlockPars[0]] = LayVal{
+			Kind: LayValBuf,
+			View: &LayBufView{
+				Kind:      LayViewPhysical,
+				ElemShape: elemSh,
+				Dim:       nDim,
+				BufID:     inID,
+			},
+		}
+		resVal, evalErr := l.evalBody(*q.BlockBody, cEnv)
+		if evalErr != nil {
+			l.stmts = parentStmts
+			return "", nil, "", fmt.Errorf("%s%s %s: %w", formatLayExprPos(e), opName, label, evalErr)
+		}
+		resView, vErr := resVal.AsBufView()
+		if vErr != nil {
+			l.stmts = parentStmts
+			return "", nil, "", fmt.Errorf("%s%s %s must return Buf[%s, %s], got %s",
+				formatLayExprPos(e), opName, label, elemSh.String(), nDim.Display(), resVal.TypeString())
+		}
+		if !resView.Dim.Equal(nDim) {
+			l.stmts = parentStmts
+			return "", nil, "", fmt.Errorf("%s%s %s output dimension %s does not match %s",
+				formatLayExprPos(e), opName, label, resView.Dim.Display(), nDim.Display())
+		}
+		if uOut, okOut := UnifyShapes(resView.ElemShape, elemSh); !okOut || !DefaultConcreteShape(uOut).Equal(elemSh) {
+			l.stmts = parentStmts
+			return "", nil, "", fmt.Errorf("%s%s %s output element type %s does not match %s",
+				formatLayExprPos(e), opName, label, resView.ElemShape.String(), elemSh.String())
+		}
+		outID = l.materializeViewToPhysical(resView)
+		stmts = l.stmts
+		l.stmts = parentStmts
+		return inID, stmts, outID, nil
+	}
+
+	opInID, opStmts, opOutID, err := lowerVecClosure("operator", opQ)
+	if err != nil {
+		return LayVal{}, err
+	}
+	preInID, preStmts, preOutID, err := lowerVecClosure("precond", preQ)
+	if err != nil {
+		return LayVal{}, err
+	}
+
+	outID := l.freshBuf(elemSh, nDim, false, false)
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:                  LayStmtKrylov,
+		KrylovIsBiCGSTAB:      isBiCGSTAB,
+		KrylovRhsBufID:        rhsPhys,
+		KrylovX0BufID:         x0Phys,
+		KrylovTolHostVar:      tolC.HostVar,
+		KrylovMaxItersHostVar: maxC.HostVar,
+		KrylovElemShape:       elemSh,
+		KrylovDim:             nDim,
+		KrylovOpInBufID:       opInID,
+		KrylovOpStmts:         opStmts,
+		KrylovOpOutBufID:      opOutID,
+		KrylovPreInBufID:      preInID,
+		KrylovPreStmts:        preStmts,
+		KrylovPreOutBufID:     preOutID,
+		OutBufID:              outID,
+		OutElemShape:          elemSh,
+		OutDim:                nDim,
+	})
+	return LayVal{
+		Kind: LayValBuf,
+		View: &LayBufView{
+			Kind:      LayViewPhysical,
+			ElemShape: elemSh,
+			Dim:       nDim,
+			BufID:     outID,
+		},
+	}, nil
+}
+
+func (l *layLowerer) lowerLayConverge(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	opName := ast.OpConverge.Format(l.dialect())
+	if len(args) != 3 {
+		return LayVal{}, fmt.Errorf("%s%s expects (x0, tol, maxIters) { x => (xNext, relRes) }", formatLayExprPos(e), opName)
+	}
+	tolH, err := l.packHostVal(args[0])
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: tol must be F64, got %s", formatLayExprPos(e), opName, args[0].TypeString())
+	}
+	tolC, err := l.coerceHostToConcrete(tolH, ScalarShape(KindFloat64))
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: tol must be F64: %w", formatLayExprPos(e), opName, err)
+	}
+	maxH, err := l.packHostVal(args[1])
+	if err != nil || DefaultConcreteShape(maxH.HostShape).Kind != KindInt {
+		return LayVal{}, fmt.Errorf("%s%s: maxIters must be I32, got %s", formatLayExprPos(e), opName, args[1].TypeString())
+	}
+	maxC, err := l.coerceHostToConcrete(maxH, ScalarShape(KindInt))
+	if err != nil {
+		return LayVal{}, fmt.Errorf("%s%s: maxIters must be I32: %w", formatLayExprPos(e), opName, err)
+	}
+	stepQ := args[2]
+	if stepQ.Kind != LayValQuot || len(stepQ.BlockPars) != 1 {
+		return LayVal{}, fmt.Errorf("%s%s: step must be a 1-parameter closure", formatLayExprPos(e), opName)
+	}
+
+	var slots []LayConvergeSlot
+	var buildStateSkeleton func(v LayVal) (initV, inV, outV LayVal, err error)
+	buildStateSkeleton = func(v LayVal) (LayVal, LayVal, LayVal, error) {
+		if l.dialect() == ast.DialectScala && v.Kind == LayValPair && !l.canPackAsHostVal(v) {
+			il, nl, ol, err := buildStateSkeleton(*v.Left)
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			ir, nr, or, err := buildStateSkeleton(*v.Right)
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			return LayVal{Kind: LayValPair, Left: &il, Right: &ir, TupleArity: v.TupleArity},
+				LayVal{Kind: LayValPair, Left: &nl, Right: &nr, TupleArity: v.TupleArity},
+				LayVal{Kind: LayValPair, Left: &ol, Right: &or, TupleArity: v.TupleArity},
+				nil
+		}
+		if v.Kind == LayValContainer {
+			initF := make([]LayVal, len(v.Fields))
+			inF := make([]LayVal, len(v.Fields))
+			outF := make([]LayVal, len(v.Fields))
+			for i, f := range v.Fields {
+				iv, nv, ov, err := buildStateSkeleton(f)
+				if err != nil {
+					return LayVal{}, LayVal{}, LayVal{}, err
+				}
+				initF[i] = iv
+				inF[i] = nv
+				outF[i] = ov
+			}
+			mk := func(flds []LayVal) LayVal {
+				return LayVal{
+					Kind:      LayValContainer,
+					ShapeName: v.ShapeName,
+					TypeArgs:  append([]LayDim(nil), v.TypeArgs...),
+					SlotNames: append([]string(nil), v.SlotNames...),
+					Fields:    flds,
+				}
+			}
+			return mk(initF), mk(inF), mk(outF), nil
+		}
+		if l.isBufferVal(v) {
+			if v.IsLazyView {
+				return LayVal{}, LayVal{}, LayVal{}, fmt.Errorf("%s%s: state cannot contain an unmaterialized View (%s)", formatLayExprPos(e), opName, v.TypeString())
+			}
+			bv, err := v.AsBufView()
+			if err != nil {
+				return LayVal{}, LayVal{}, LayVal{}, err
+			}
+			elemSh := DefaultConcreteShape(bv.ElemShape)
+			initPhys := l.materializeViewToPhysical(bv)
+			inID := l.freshBuf(elemSh, bv.Dim, false, false)
+			outID := l.freshBuf(elemSh, bv.Dim, false, false)
+			if bv.Is2D {
+				mIn := l.bufs[inID]
+				mIn.Is2D, mIn.RowsDim, mIn.ColsDim = true, bv.RowsDim, bv.ColsDim
+				l.bufs[inID] = mIn
+				mOut := l.bufs[outID]
+				mOut.Is2D, mOut.RowsDim, mOut.ColsDim = true, bv.RowsDim, bv.ColsDim
+				l.bufs[outID] = mOut
+			}
+			slots = append(slots, LayConvergeSlot{
+				IsBuf:     true,
+				ElemShape: elemSh,
+				Dim:       bv.Dim,
+				Is2D:      bv.Is2D,
+				RowsDim:   bv.RowsDim,
+				ColsDim:   bv.ColsDim,
+				InitID:    initPhys,
+				InID:      inID,
+				OutID:     outID,
+			})
+			mkBuf := func(id string) LayVal {
+				return LayVal{
+					Kind: LayValBuf,
+					View: &LayBufView{
+						Kind:      LayViewPhysical,
+						ElemShape: elemSh,
+						Dim:       bv.Dim,
+						Is2D:      bv.Is2D,
+						RowsDim:   bv.RowsDim,
+						ColsDim:   bv.ColsDim,
+						BufID:     id,
+					},
+				}
+			}
+			return mkBuf(initPhys), mkBuf(inID), mkBuf(outID), nil
+		}
+		hv, err := l.packHostVal(v)
+		if err != nil {
+			return LayVal{}, LayVal{}, LayVal{}, fmt.Errorf("%s%s: unsupported state %s", formatLayExprPos(e), opName, v.TypeString())
+		}
+		hSh := DefaultConcreteShape(hv.HostShape)
+		hvC, err := l.coerceHostToConcrete(hv, hSh)
+		if err != nil {
+			return LayVal{}, LayVal{}, LayVal{}, err
+		}
+		inHV := l.freshHostVar(hSh)
+		outHV := l.freshHostVar(hSh)
+		slots = append(slots, LayConvergeSlot{
+			IsBuf:     false,
+			HostShape: hSh,
+			InitID:    hvC.HostVar,
+			InID:      inHV,
+			OutID:     outHV,
+		})
+		return hvC, LayVal{Kind: LayValHost, HostVar: inHV, HostShape: hSh}, LayVal{Kind: LayValHost, HostVar: outHV, HostShape: hSh}, nil
+	}
+
+	initVal, inVal, outVal, err := buildStateSkeleton(recv)
+	if err != nil {
+		return LayVal{}, err
+	}
+
+	// Lower `step` closure `{ x => (xNext, relRes) }` into sub-statement list:
+	parentStmts := l.stmts
+	l.stmts = nil
+	stepEnv := stepQ.BlockEnv.clone()
+	stepEnv.vars[stepQ.BlockPars[0]] = inVal
+	stepRaw, err := l.evalBody(*stepQ.BlockBody, stepEnv)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s step: %w", formatLayExprPos(e), opName, err)
+	}
+	nextRaw, err := l.projectLayTuple(stepRaw, 1)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s step must return (xNext, relRes): %w", formatLayExprPos(e), opName, err)
+	}
+	resRaw, err := l.projectLayTuple(stepRaw, 2)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s step must return (xNext, relRes): %w", formatLayExprPos(e), opName, err)
+	}
+	resH, err := l.packHostVal(resRaw)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s step relRes must be F64, got %s", formatLayExprPos(e), opName, resRaw.TypeString())
+	}
+	resC, err := l.coerceHostToConcrete(resH, ScalarShape(KindFloat64))
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s step relRes must be F64: %w", formatLayExprPos(e), opName, err)
+	}
+
+	slotIdx := 0
+	var bindNextVal func(skel, nv LayVal) (LayVal, error)
+	bindNextVal = func(skel, nv LayVal) (LayVal, error) {
+		switch skel.Kind {
+		case LayValPair:
+			if nv.Kind != LayValPair {
+				return LayVal{}, fmt.Errorf("step xNext %s does not match state tuple %s", nv.TypeString(), skel.TypeString())
+			}
+			nl, err := bindNextVal(*skel.Left, *nv.Left)
+			if err != nil {
+				return LayVal{}, err
+			}
+			nr, err := bindNextVal(*skel.Right, *nv.Right)
+			if err != nil {
+				return LayVal{}, err
+			}
+			return LayVal{Kind: LayValPair, Left: &nl, Right: &nr, TupleArity: skel.TupleArity}, nil
+		case LayValContainer:
+			if nv.Kind != LayValContainer || nv.ShapeName != skel.ShapeName || len(nv.Fields) != len(skel.Fields) {
+				return LayVal{}, fmt.Errorf("step xNext %s does not match container state %s", nv.TypeString(), skel.TypeString())
+			}
+			nf := make([]LayVal, len(skel.Fields))
+			for i := range skel.Fields {
+				f, err := bindNextVal(skel.Fields[i], nv.Fields[i])
+				if err != nil {
+					return LayVal{}, err
+				}
+				nf[i] = f
+			}
+			return LayVal{
+				Kind:      LayValContainer,
+				ShapeName: skel.ShapeName,
+				TypeArgs:  append([]LayDim(nil), skel.TypeArgs...),
+				SlotNames: append([]string(nil), skel.SlotNames...),
+				Fields:    nf,
+			}, nil
+		case LayValBuf:
+			sl := &slots[slotIdx]
+			slotIdx++
+			bv, err := nv.AsBufView()
+			if err != nil {
+				return LayVal{}, fmt.Errorf("step xNext slot expects Buf, got %s", nv.TypeString())
+			}
+			if !bv.Dim.Equal(sl.Dim) {
+				return LayVal{}, fmt.Errorf("step xNext buffer dimension %s does not match %s", bv.Dim.Display(), sl.Dim.Display())
+			}
+			if u, ok := UnifyShapes(bv.ElemShape, sl.ElemShape); !ok || !DefaultConcreteShape(u).Equal(sl.ElemShape) {
+				return LayVal{}, fmt.Errorf("step xNext buffer element %s does not match %s", bv.ElemShape.String(), sl.ElemShape.String())
+			}
+			physID := l.materializeViewToPhysical(bv)
+			sl.NextID = physID
+			return LayVal{
+				Kind: LayValBuf,
+				View: &LayBufView{
+					Kind:      LayViewPhysical,
+					ElemShape: sl.ElemShape,
+					Dim:       sl.Dim,
+					Is2D:      sl.Is2D,
+					RowsDim:   sl.RowsDim,
+					ColsDim:   sl.ColsDim,
+					BufID:     physID,
+				},
+			}, nil
+		case LayValHost:
+			sl := &slots[slotIdx]
+			slotIdx++
+			nh, err := l.packHostVal(nv)
+			if err != nil {
+				return LayVal{}, fmt.Errorf("step xNext expects host %s, got %s", sl.HostShape.String(), nv.TypeString())
+			}
+			nhC, err := l.coerceHostToConcrete(nh, sl.HostShape)
+			if err != nil {
+				return LayVal{}, err
+			}
+			sl.NextID = nhC.HostVar
+			return nhC, nil
+		}
+		return LayVal{}, fmt.Errorf("unsupported converge state kind %v", skel.Kind)
+	}
+
+	nextVal, err := bindNextVal(inVal, nextRaw)
+	if err != nil {
+		l.stmts = parentStmts
+		return LayVal{}, fmt.Errorf("%s%s: %w", formatLayExprPos(e), opName, err)
+	}
+	stepStmts := l.stmts
+	l.stmts = parentStmts
+
+	l.stmts = append(l.stmts, LayStmt{
+		Kind:                LayStmtConverge,
+		ConvTolHostVar:      tolC.HostVar,
+		ConvMaxItersHostVar: maxC.HostVar,
+		ConvResHostVar:      resC.HostVar,
+		ConvStepStmts:       stepStmts,
+		ConvSlots:           slots,
+		ConvInitVal:         initVal,
+		ConvInVal:           inVal,
+		ConvNextVal:         nextVal,
+		ConvOutVal:          outVal,
+	})
+	return outVal, nil
 }
