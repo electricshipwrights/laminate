@@ -733,7 +733,6 @@ func AnalyzeLayAssociativeFold(
 
 	constCache := map[string]layAssocVal{}
 	modMethods := c.ModuleMethodMap()
-	bodyDepth := 0
 
 	var evalBody func(b ast.Body, e *layAssocEnv) (layAssocVal, error)
 	var evalBodyScoped func(b ast.Body, e *layAssocEnv, lift bool) (layAssocVal, error)
@@ -768,9 +767,6 @@ func AnalyzeLayAssociativeFold(
 	}
 
 	evalBodyScoped = func(b ast.Body, e *layAssocEnv, lift bool) (layAssocVal, error) {
-		curDepth := bodyDepth
-		bodyDepth++
-		defer func() { bodyDepth = curDepth }()
 		sink := &assocBodySink{bound: map[string]bool{}}
 		sinks = append(sinks, sink)
 		defer func() { sinks = sinks[:len(sinks)-1] }()
