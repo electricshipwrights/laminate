@@ -1,6 +1,8 @@
 package lam
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -731,29 +733,54 @@ func AnalyzeLayAssociativeFold(
 
 	constCache := map[string]layAssocVal{}
 	modMethods := c.ModuleMethodMap()
-	bodyDepth := 0
 
 	var evalBody func(b ast.Body, e *layAssocEnv) (layAssocVal, error)
+	var evalBodyScoped func(b ast.Body, e *layAssocEnv, lift bool) (layAssocVal, error)
 	var evalExpr func(ex ast.Expr, e *layAssocEnv) (layAssocVal, error)
 
+	// Each body hoists its pure element-only values into `_ae_` temps. An eagerly evaluated body (inlined method,
+	// applied block, unrolled array primitive) appends its temps to the enclosing body's list, so callers refer to
+	// them by name. Wrapping each result leaf in its own copy of the temps instead grows exponentially with call
+	// depth: a method returning k leaves copies its body k times, at every level of nesting. Lazy `if` arms and
+	// `solves` residuals keep their temps local: lifting would evaluate guarded faults unconditionally, and a
+	// residual's temps refer to its own parameter.
+	//
+	// Temps are named by a hash of their value, so the same computation reached twice (a selection key and its
+	// payload, say) formats identically, which the selection checks below rely on, and a scope binds it only once.
+	type assocBodySink struct {
+		temps   []string
+		assigns []ast.AssignStmt
+		bound   map[string]bool
+	}
+	var sinks []*assocBodySink
+	bindTemp := func(sk *assocBodySink, name string, value ast.Expr) {
+		if sk.bound[name] {
+			return
+		}
+		sk.bound[name] = true
+		sk.temps = append(sk.temps, name)
+		sk.assigns = append(sk.assigns, ast.AssignStmt{Var: name, Value: value})
+	}
+
 	evalBody = func(b ast.Body, e *layAssocEnv) (layAssocVal, error) {
-		curDepth := bodyDepth
-		bodyDepth++
-		defer func() { bodyDepth = curDepth }()
-		localSeq := 0
+		return evalBodyScoped(b, e, true)
+	}
+
+	evalBodyScoped = func(b ast.Body, e *layAssocEnv, lift bool) (layAssocVal, error) {
+		sink := &assocBodySink{bound: map[string]bool{}}
+		sinks = append(sinks, sink)
+		defer func() { sinks = sinks[:len(sinks)-1] }()
 		scope := e.clone()
-		var localTemps []string
-		var localAssigns []ast.AssignStmt
 		for _, a := range b.Assigns {
 			v, err := evalExpr(a.Value, scope)
 			if err != nil {
 				return layAssocVal{}, err
 			}
 			if a.Value.Kind != ast.ExprIdent && isPureAssocElemOnly(v) && !isRuntimeBufAssocVal(v) && !isTrivialAssocElemAtom(v) {
-				localSeq++
-				tmp := fmt.Sprintf("_ae_%d_%d", curDepth, localSeq)
-				localTemps = append(localTemps, tmp)
-				localAssigns = append(localAssigns, ast.AssignStmt{Var: tmp, Value: assocElemValToExpr(dialect, v)})
+				value := assocElemValToExpr(dialect, v)
+				sum := sha256.Sum256([]byte(ast.FormatExpr(value)))
+				tmp := "_ae_" + hex.EncodeToString(sum[:8])
+				bindTemp(sink, tmp, value)
 				v = makeAssocElemVal(dialect, DefaultConcreteShape(v.shape), astIdent(tmp))
 			}
 			if a.Var != "" {
@@ -782,8 +809,15 @@ func AnalyzeLayAssociativeFold(
 		if err != nil {
 			return layAssocVal{}, err
 		}
-		if len(localAssigns) > 0 {
-			res = wrapAssocValWithLocalAssigns(dialect, res, localTemps, localAssigns)
+		if len(sink.assigns) > 0 {
+			if lift && len(sinks) >= 2 {
+				parent := sinks[len(sinks)-2]
+				for i, name := range sink.temps {
+					bindTemp(parent, name, sink.assigns[i].Value)
+				}
+			} else {
+				res = wrapAssocValWithLocalAssigns(dialect, res, sink.temps, sink.assigns)
+			}
 		}
 		return res, nil
 	}
@@ -1026,11 +1060,11 @@ func AnalyzeLayAssociativeFold(
 				if tb.shape.Kind != KindQuot || fb.shape.Kind != KindQuot || len(tb.quotPars) != 0 || len(fb.quotPars) != 0 {
 					return layAssocVal{}, fmt.Errorf("%s expects 0-arg blocks", op.Format(dialect))
 				}
-				tv, err := evalBody(*tb.quotBody, tb.quotEnv)
+				tv, err := evalBodyScoped(*tb.quotBody, tb.quotEnv, false)
 				if err != nil {
 					return layAssocVal{}, err
 				}
-				fv, err := evalBody(*fb.quotBody, fb.quotEnv)
+				fv, err := evalBodyScoped(*fb.quotBody, fb.quotEnv, false)
 				if err != nil {
 					return layAssocVal{}, err
 				}
@@ -1158,7 +1192,7 @@ func AnalyzeLayAssociativeFold(
 				qe := args[1].quotEnv.clone()
 				sPar := args[1].quotPars[0]
 				qe.vars[sPar] = makeAssocElemVal(dialect, DefaultConcreteShape(recv.shape), astIdent(sPar))
-				resVal, rErr := evalBody(*args[1].quotBody, qe)
+				resVal, rErr := evalBodyScoped(*args[1].quotBody, qe, false)
 				if rErr != nil {
 					return layAssocVal{}, rErr
 				}
