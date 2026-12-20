@@ -184,6 +184,11 @@ func BlockVal(params []string, body ast.Body, capt map[string]Value, hasSelf boo
 	for k, v := range capt {
 		cp[k] = v
 	}
+	return blockValOwned(params, body, cp, hasSelf, selfVal)
+}
+
+// blockValOwned is BlockVal for a capture map the caller has just built and hands over.
+func blockValOwned(params []string, body ast.Body, cp map[string]Value, hasSelf bool, selfVal Value) Value {
 	out := Value{
 		Kind:        KindQuot,
 		Shape:       Shape{Kind: KindQuot},
@@ -580,6 +585,9 @@ type VM struct {
 	// hot loop pays for it once, not once per evaluation.
 	branchSC         *compiler
 	branchShapeCache map[branchShapeKey]branchShapeEntry
+	// blockFreeVars caches each block body's free variables, so a closure captures only what its body reads
+	// (as the compiler does) rather than copying the whole environment every time it is created.
+	blockFreeVars map[*ast.Body][]string
 }
 
 // branchShapeKey identifies a block closure by its AST body and the shapes of
@@ -1172,7 +1180,14 @@ func (vm *VM) evalExpr(e ast.Expr, env *vmEnv) (Value, error) {
 		}
 		return TupleVal(vals)
 	case ast.ExprBlock:
-		return BlockVal(e.BlockPars, *e.BlockBody, env.vars, env.hasSelf, env.self), nil
+		free := vm.blockFreeVarsOf(e.BlockBody, e.BlockPars)
+		capt := make(map[string]Value, len(free))
+		for _, k := range free {
+			if v, ok := env.vars[k]; ok {
+				capt[k] = v
+			}
+		}
+		return blockValOwned(e.BlockPars, *e.BlockBody, capt, env.hasSelf, env.self), nil
 	case ast.ExprSend:
 		return vm.evalSend(e, env)
 	}
@@ -1207,6 +1222,23 @@ func (vm *VM) constructShapeValue(shapeName string, args []Value) (Value, error)
 		coerced[i] = cv
 	}
 	return ShapeVal(sh, coerced)
+}
+
+func (vm *VM) blockFreeVarsOf(body *ast.Body, params []string) []string {
+	if vm.blockFreeVars == nil {
+		vm.blockFreeVars = map[*ast.Body][]string{}
+	}
+	if fv, ok := vm.blockFreeVars[body]; ok {
+		return fv
+	}
+	set := map[string]bool{}
+	collectFreeVarsInBody(*body, params, set)
+	fv := make([]string, 0, len(set))
+	for k := range set {
+		fv = append(fv, k)
+	}
+	vm.blockFreeVars[body] = fv
+	return fv
 }
 
 func (vm *VM) evalBlock(q Value, args []Value, caller string) (Value, error) {
