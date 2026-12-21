@@ -1,6 +1,6 @@
 # Laminate v2 Roadmap: Scala-Lite `.lam`, Typed `.lay`, Split Precision, and Solver AD
 
-Status: Phase 1 compiler landed on `main` 2026-12-16 (§8); Phases 2 and 3 are proposals. Language and compiler roadmap paired with [`electricshipwrights/Chine#178`](https://github.com/electricshipwrights/Chine/pull/178) (`docs/laminate-roadmap.md`). **Where this document differs from `Chine#178`, this roadmap takes precedence** (see §9 for the companion edits to `Chine#178`). Complete surface-language grammar, type rules, and AD contract: **[`docs/language.md`](language.md)**.
+Status: The Phase 1–3 compiler implementations have landed on `main` (§8). Backend optimizations and downstream Chine adoption remain open. Language and compiler roadmap paired with [`electricshipwrights/Chine#178`](https://github.com/electricshipwrights/Chine/pull/178) (`docs/laminate-roadmap.md`). **Where this document differs from `Chine#178`, this roadmap takes precedence** (see §9 for the companion edits to `Chine#178`). Complete surface-language grammar, type rules, and AD contract: **[`docs/language.md`](language.md)**.
 
 `Chine#178` motivates the numerical gates (**G1–G7**), language capabilities (**C1–C9**), and physics benchmarks (**M1, M2, V1, S1, U1**) required before Chine relies on Laminate beyond Stage 1 `froude_blended` kernels. This document maps those requirements onto a concrete v2 design for Laminate that preserves its two core invariants:
 
@@ -346,6 +346,23 @@ The Phase 1 compiler landed on `main` as one stack on 2026-12-16:
 | Swift bindings (`lam compile -target swift`) | #15 |
 
 **Still open in Phase 1:** the `laminate-physics` migration, profiling Chine Stage 1, and regenerating `LaminateFroude*.swift` (item 4 below).
+
+### Phase 2 Compiler Landing
+
+| Landed capability | PRs |
+|---|---|
+| `Buf2D` and `tabulate2d`; dense `Solver.luSolve` and cached transpose solve for reverse-mode AD | [#29](https://github.com/electricshipwrights/laminate/pull/29) |
+| `Solver.pcg`, `Solver.bicgstab`, and implicit-adjoint `Solver.converge` | [#29](https://github.com/electricshipwrights/laminate/pull/29) |
+| Swift LU acceleration via Apple Accelerate LAPACK, with the pure-Swift fallback retained | [#32](https://github.com/electricshipwrights/laminate/pull/32) |
+
+### Phase 3 Compiler Landing
+
+| Landed capability | PRs |
+|---|---|
+| Deterministic `scatterAdd` and active gather/scatter differentiation | [#30](https://github.com/electricshipwrights/laminate/pull/30) |
+| Checkpointed `Solver.evolve` with offline Revolve differentiation | [#30](https://github.com/electricshipwrights/laminate/pull/30) |
+
+**Still open after the compiler landings:** GPU-resident scatter and CSR hoisting, GPU-resident Krylov solvers, composite-state implicit differentiation in `Solver.converge`, the [CUDA backend](https://github.com/electricshipwrights/laminate/issues/36), and the downstream Chine adoption milestones below. The phased lists describe the intended end state; a compiler landing does not mark all of those milestones complete.
 
 ### Adoption Tiers
 
