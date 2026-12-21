@@ -766,6 +766,60 @@ func AnalyzeLayAssociativeFold(
 		return evalBodyScoped(b, e, true)
 	}
 
+	// residualElemOnlyFold keeps a `foldLeft` whose receiver, initial value and step are all element-only as one
+	// runtime loop: the step block is evaluated once on symbolic parameters and the fold is bound to an `_ae_`
+	// temp. Unrolling it instead (as `evalAssocArrayPrim` does) copies the step body once per iteration into the
+	// map body, which the compiler then inlines in full: a few fixed-count Newton loops overflow the SSA budget.
+	// Returns ok == false, and the caller unrolls, when any part depends on the accumulator.
+	residualElemOnlyFold := func(ex ast.Expr, recv, init, q layAssocVal) (layAssocVal, bool, error) {
+		if len(sinks) == 0 || len(recv.elems) == 0 || isRuntimeBufAssocVal(recv) || !isPureAssocElemOnly(recv) ||
+			!isPureAssocElemOnly(init) || len(q.quotPars) != 2 || q.quotBody == nil || q.quotEnv == nil {
+			return layAssocVal{}, false, nil
+		}
+		accSh := DefaultConcreteShape(init.shape)
+		elSh := DefaultConcreteShape(*recv.shape.Elem)
+		// Deterministic parameter names (selection checks compare formatted expressions), unique to this fold.
+		h := sha256.Sum256([]byte(ast.FormatExpr(ex)))
+		tag := hex.EncodeToString(h[:6])
+		accP, elP := "_af_acc_"+tag, "_af_el_"+tag
+		qe := q.quotEnv.clone()
+		qe.vars[q.quotPars[0]] = makeAssocElemVal(dialect, accSh, astIdent(accP))
+		qe.vars[q.quotPars[1]] = makeAssocElemVal(dialect, elSh, astIdent(elP))
+		// The step's temps lift into this sink and become the loop body's own statements.
+		stepSink := &assocBodySink{bound: map[string]bool{}}
+		sinks = append(sinks, stepSink)
+		stepVal, err := evalBody(*q.quotBody, qe)
+		sinks = sinks[:len(sinks)-1]
+		if err != nil {
+			return layAssocVal{}, false, err
+		}
+		if !isPureAssocElemOnly(stepVal) || isRuntimeBufAssocVal(stepVal) {
+			return layAssocVal{}, false, nil
+		}
+		if u, ok := UnifyShapes(accSh, stepVal.shape); !ok || !DefaultConcreteShape(u).Equal(accSh) {
+			return layAssocVal{}, false, nil
+		}
+		stepVal = coerceAssocValToShape(dialect, stepVal, accSh)
+		init = coerceAssocValToShape(dialect, init, accSh)
+		recvExpr := astPrimD(dialect, ast.OpIota, astInt(len(recv.elems)))
+		for i, el := range recv.elems {
+			if el.expr.Kind != ast.ExprInt || int(el.expr.IntVal) != i {
+				recvExpr = assocElemValToExpr(dialect, recv)
+				break
+			}
+		}
+		foldExpr := astPrimD(dialect, ast.OpFoldLeft, recvExpr, assocElemValToExpr(dialect, init),
+			astBlock([]string{accP, elP}, ast.Body{
+				Temps:   stepSink.temps,
+				Assigns: stepSink.assigns,
+				Result:  assocElemValToExpr(dialect, stepVal),
+			}))
+		sum := sha256.Sum256([]byte(ast.FormatExpr(foldExpr)))
+		tmp := "_ae_" + hex.EncodeToString(sum[:8])
+		bindTemp(sinks[len(sinks)-1], tmp, foldExpr)
+		return makeAssocElemVal(dialect, accSh, astIdent(tmp)), true, nil
+	}
+
 	evalBodyScoped = func(b ast.Body, e *layAssocEnv, lift bool) (layAssocVal, error) {
 		sink := &assocBodySink{bound: map[string]bool{}}
 		sinks = append(sinks, sink)
@@ -1173,6 +1227,15 @@ func AnalyzeLayAssociativeFold(
 
 			// Array primitives inside per-thread block:
 			if recv.shape.Kind == KindArray {
+				if op == ast.OpFoldLeft && len(args) == 2 && args[1].shape.Kind == KindQuot {
+					v, ok, err := residualElemOnlyFold(ex, recv, args[0], args[1])
+					if err != nil {
+						return layAssocVal{}, err
+					}
+					if ok {
+						return v, nil
+					}
+				}
 				return evalAssocArrayPrim(dialect, recv, ex, op, args, evalBody)
 			}
 			if recv.shape.Kind == KindInt && op == ast.OpIota && len(args) == 0 {
