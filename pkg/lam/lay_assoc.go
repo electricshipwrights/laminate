@@ -770,40 +770,69 @@ func AnalyzeLayAssociativeFold(
 	// runtime loop: the step block is evaluated once on symbolic parameters and the fold is bound to an `_ae_`
 	// temp. Unrolling it instead (as `evalAssocArrayPrim` does) copies the step body once per iteration into the
 	// map body, which the compiler then inlines in full: a few fixed-count Newton loops overflow the SSA budget.
-	// Returns ok == false, and the caller unrolls, when any part depends on the accumulator.
-	residualElemOnlyFold := func(ex ast.Expr, recv, init, q layAssocVal) (layAssocVal, bool, error) {
-		if len(sinks) == 0 || len(recv.elems) == 0 || isRuntimeBufAssocVal(recv) || !isPureAssocElemOnly(recv) ||
-			!isPureAssocElemOnly(init) || len(q.quotPars) != 2 || q.quotBody == nil || q.quotEnv == nil {
-			return layAssocVal{}, false, nil
+	// Returns ok == false, and the caller unrolls, when any part depends on the accumulator or the residual form
+	// cannot be built; it never fails where unrolling would succeed.
+	residualFoldDepth := 0
+	residualElemOnlyFold := func(ex ast.Expr, recv, init, q layAssocVal) (layAssocVal, bool) {
+		if len(sinks) == 0 || len(recv.elems) == 0 || recv.shape.Elem == nil || isRuntimeBufAssocVal(recv) ||
+			!isPureAssocElemOnly(recv) || isRuntimeBufAssocVal(init) || !isPureAssocElemOnly(init) ||
+			len(q.quotPars) != 2 || q.quotBody == nil || q.quotEnv == nil || shapeHasFloatLit(*recv.shape.Elem) {
+			return layAssocVal{}, false
 		}
-		accSh := DefaultConcreteShape(init.shape)
-		elSh := DefaultConcreteShape(*recv.shape.Elem)
-		// Deterministic parameter names (selection checks compare formatted expressions), unique to this fold.
+		elSh := *recv.shape.Elem
+		// Parameter names are deterministic (selection checks compare formatted expressions) and include the
+		// nesting depth, so a fold nested in the same fold syntax (a helper called from its own step) does not
+		// shadow the outer loop's parameters.
 		h := sha256.Sum256([]byte(ast.FormatExpr(ex)))
-		tag := hex.EncodeToString(h[:6])
+		tag := fmt.Sprintf("%s_%d", hex.EncodeToString(h[:6]), residualFoldDepth)
 		accP, elP := "_af_acc_"+tag, "_af_el_"+tag
-		qe := q.quotEnv.clone()
-		qe.vars[q.quotPars[0]] = makeAssocElemVal(dialect, accSh, astIdent(accP))
-		qe.vars[q.quotPars[1]] = makeAssocElemVal(dialect, elSh, astIdent(elP))
-		// The step's temps lift into this sink and become the loop body's own statements.
-		stepSink := &assocBodySink{bound: map[string]bool{}}
-		sinks = append(sinks, stepSink)
-		stepVal, err := evalBody(*q.quotBody, qe)
-		sinks = sinks[:len(sinks)-1]
-		if err != nil {
-			return layAssocVal{}, false, err
+		// evalStep evaluates the step once with symbolic parameters. Its temps lift into a fresh sink that becomes
+		// the loop body's own statements; temps already bound in an enclosing scope are visible inside the loop,
+		// so they are marked bound rather than recomputed (and re-declared) in the body.
+		evalStep := func(accSh Shape) (layAssocVal, *assocBodySink, error) {
+			qe := q.quotEnv.clone()
+			qe.vars[q.quotPars[0]] = makeAssocElemVal(dialect, accSh, astIdent(accP))
+			qe.vars[q.quotPars[1]] = makeAssocElemVal(dialect, elSh, astIdent(elP))
+			stepSink := &assocBodySink{bound: map[string]bool{}}
+			for _, sk := range sinks {
+				for name := range sk.bound {
+					stepSink.bound[name] = true
+				}
+			}
+			sinks = append(sinks, stepSink)
+			residualFoldDepth++
+			v, err := evalBody(*q.quotBody, qe)
+			residualFoldDepth--
+			sinks = sinks[:len(sinks)-1]
+			return v, stepSink, err
 		}
-		if !isPureAssocElemOnly(stepVal) || isRuntimeBufAssocVal(stepVal) {
-			return layAssocVal{}, false, nil
+		// Float-literal accumulator leaves take their precision from the step (an f64 loop started at `0.0`):
+		// probe with the literal shape first, as `emitResidualInject` does in the partial evaluator.
+		accSh := init.shape
+		if shapeHasFloatLit(accSh) {
+			probe, _, err := evalStep(accSh)
+			if err != nil {
+				return layAssocVal{}, false
+			}
+			u, ok := UnifyShapes(accSh, probe.shape)
+			if !ok {
+				return layAssocVal{}, false
+			}
+			accSh = u
+		}
+		accSh = DefaultConcreteShape(accSh)
+		stepVal, stepSink, err := evalStep(accSh)
+		if err != nil || !isPureAssocElemOnly(stepVal) || isRuntimeBufAssocVal(stepVal) {
+			return layAssocVal{}, false
 		}
 		if u, ok := UnifyShapes(accSh, stepVal.shape); !ok || !DefaultConcreteShape(u).Equal(accSh) {
-			return layAssocVal{}, false, nil
+			return layAssocVal{}, false
 		}
 		stepVal = coerceAssocValToShape(dialect, stepVal, accSh)
 		init = coerceAssocValToShape(dialect, init, accSh)
 		recvExpr := astPrimD(dialect, ast.OpIota, astInt(len(recv.elems)))
 		for i, el := range recv.elems {
-			if el.expr.Kind != ast.ExprInt || int(el.expr.IntVal) != i {
+			if el.shape.Kind != KindInt || el.expr.Kind != ast.ExprInt || el.expr.IntVal != int64(i) {
 				recvExpr = assocElemValToExpr(dialect, recv)
 				break
 			}
@@ -817,7 +846,7 @@ func AnalyzeLayAssociativeFold(
 		sum := sha256.Sum256([]byte(ast.FormatExpr(foldExpr)))
 		tmp := "_ae_" + hex.EncodeToString(sum[:8])
 		bindTemp(sinks[len(sinks)-1], tmp, foldExpr)
-		return makeAssocElemVal(dialect, accSh, astIdent(tmp)), true, nil
+		return makeAssocElemVal(dialect, accSh, astIdent(tmp)), true
 	}
 
 	evalBodyScoped = func(b ast.Body, e *layAssocEnv, lift bool) (layAssocVal, error) {
@@ -1228,11 +1257,7 @@ func AnalyzeLayAssociativeFold(
 			// Array primitives inside per-thread block:
 			if recv.shape.Kind == KindArray {
 				if op == ast.OpFoldLeft && len(args) == 2 && args[1].shape.Kind == KindQuot {
-					v, ok, err := residualElemOnlyFold(ex, recv, args[0], args[1])
-					if err != nil {
-						return layAssocVal{}, err
-					}
-					if ok {
+					if v, ok := residualElemOnlyFold(ex, recv, args[0], args[1]); ok {
 						return v, nil
 					}
 				}
