@@ -1,7 +1,11 @@
 package lam
 
 import (
+	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -284,6 +288,138 @@ kernel def evolveRepeatedStages[N](
 		}
 		if !layValuesClose(vmRes, vOut[0].Val, 1e-11) {
 			t.Fatalf("%v VJP mismatch vs VM:\n  vm=%s\n  c =%s", tgt, vmRes.String(), vOut[0].Val.String())
+		}
+	}
+
+	// Verify Swift 6 Metal codegen determinism, cross-stage/cross-kernel shader+PSO dedup,
+	// single merged Revolve advance loop, and live Swift 6 + Metal GPU parity vs VM!
+	var firstSwSwift, firstSwMSL string
+	var swStageCount int
+	for run := 0; run < 4; run++ {
+		cs, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile(swift) run %d: %v", run, err)
+		}
+		mod, err := CompileSwiftModule(cs, CompileSwiftOptions{ModuleStructName: "DedupSwiftKernels"})
+		if err != nil {
+			t.Fatalf("CompileSwiftModule run %d: %v", run, err)
+		}
+		if run == 0 {
+			firstSwSwift = mod.SwiftSource
+			firstSwMSL = mod.MetalSource
+			swStageCount = len(mod.StageNames)
+		} else {
+			if mod.SwiftSource != firstSwSwift {
+				t.Fatalf("non-deterministic SwiftSource on run %d", run)
+			}
+			if mod.MetalSource != firstSwMSL {
+				t.Fatalf("non-deterministic Swift MetalSource on run %d", run)
+			}
+		}
+	}
+	if strings.Contains(firstSwSwift, "_ebafSF") {
+		t.Fatalf("expected single merged Revolve advance loop in Swift codegen, found duplicate `_ebafSF`")
+	}
+	nSwDispatches := strings.Count(firstSwSwift, ".setComputePipelineState(self.pipelines[")
+	if swStageCount == 0 || nSwDispatches <= swStageCount {
+		t.Fatalf("expected Swift Metal shader/PSO deduplication (dispatches=%d > unique PSOs=%d)", nSwDispatches, swStageCount)
+	}
+	if nSwDispatches-swStageCount < 20 {
+		t.Fatalf("expected >=20 deduplicated Swift Metal dispatches across primal+fwd+bwd, got dispatches=%d, unique PSOs=%d", nSwDispatches, swStageCount)
+	}
+	if HasMetalGPU() {
+		swDir := filepath.Join(tmpDir, "swift_dedup_live")
+		if err := os.MkdirAll(swDir, 0o755); err != nil {
+			t.Fatalf("mkdir swift_dedup_live: %v", err)
+		}
+		cs, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile(swift live): %v", err)
+		}
+		swMod, err := WriteSwiftModule(cs, CompileSwiftOptions{ModuleStructName: "DedupSwiftKernels"}, swDir)
+		if err != nil {
+			t.Fatalf("WriteSwiftModule: %v", err)
+		}
+		// Extract VM reference scalar output + dPts[0], dY0[0], dF0.a, dF2.a (inactive foil -> 0), dF3.b:
+		var vmParts []Value
+		if vmRes.Kind == KindShape {
+			vmParts = vmRes.Fields
+		} else {
+			cur := vmRes
+			for cur.Kind == KindPair {
+				vmParts = append(vmParts, *cur.Left)
+				cur = *cur.Right
+			}
+			vmParts = append(vmParts, cur)
+		}
+		if len(vmParts) < 6 {
+			t.Fatalf("unexpected VJP result shape %v (parts=%d)", vmRes.Kind, len(vmParts))
+		}
+		dPts0 := vmParts[0].Elems[0].AsF64()
+		dY0_0 := vmParts[1].Elems[0].AsF64()
+		dF0a := vmParts[2].Fields[0].AsF64()
+		dF2a := vmParts[4].Fields[0].AsF64()
+		dF3b := vmParts[5].Fields[1].AsF64()
+
+		driverSrc := fmt.Sprintf(`import Foundation
+import Metal
+
+func checkClose(_ name: String, _ got: Double, _ want: Double, _ tol: Double) {
+    if !got.isFinite || abs(got - want) > tol * (1.0 + abs(want)) {
+        fputs("MISMATCH \(name): got=\(got) want=\(want) tol=\(tol)\n", stderr)
+        exit(1)
+    }
+}
+
+@main
+struct DedupMain {
+    static func main() {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            print("NO_METAL_DEVICE")
+            exit(0)
+        }
+        do {
+            let k = try DedupSwiftKernels(device: device)
+            let pts: [Double] = [-0.5, 0.2, 1.1, 15.0]
+            let y0: [Double] = [0.1, -0.2, 0.3, 0.4]
+            let f0 = FoilCfg(a: 0.6, b: 0.4, c: -0.2, d: 0.5, active: true)
+            let f1 = FoilCfg(a: 0.8, b: -0.3, c: 0.5, d: 0.2, active: true)
+            let f2 = FoilCfg(a: 0.5, b: 0.2, c: 0.1, d: -0.4, active: false)
+            let f3 = FoilCfg(a: 0.7, b: 0.3, c: -0.1, d: 0.6, active: true)
+            let pOut = try k.evolveRepeatedStages(pts: pts, y0: y0, f0: f0, f1: f1, f2: f2, f3: f3, steps: 4)
+            checkClose("primal", pOut, %.17g, 1e-11)
+            let g = try k.evolveRepeatedStages.vjp(pts: pts, y0: y0, f0: f0, f1: f1, f2: f2, f3: f3, steps: 4, dOut: 1.0)
+            checkClose("dPts[0]", g.pts[0], %.17g, 1e-11)
+            checkClose("dY0[0]", g.y0[0], %.17g, 1e-11)
+            checkClose("dF0.a", g.f0.a, %.17g, 1e-11)
+            checkClose("dF2.a", g.f2.a, %.17g, 1e-11)
+            checkClose("dF3.b", g.f3.b, %.17g, 1e-11)
+            print("SWIFT_DEDUP_OK")
+        } catch {
+            fputs("ERROR: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+}
+`, pVM.AsF64(), dPts0, dY0_0, dF0a, dF2a, dF3b)
+		driverPath := filepath.Join(swDir, "Main.swift")
+		if err := os.WriteFile(driverPath, []byte(driverSrc), 0o644); err != nil {
+			t.Fatalf("write Main.swift: %v", err)
+		}
+		binPath := filepath.Join(swDir, "swift_dedup_test")
+		cmd, err := BuildSwiftCommand(binPath, false, filepath.Join(swDir, swMod.RuntimeFileName), filepath.Join(swDir, swMod.SwiftFileName), driverPath)
+		if err != nil {
+			t.Fatalf("BuildSwiftCommand: %v", err)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("swiftc failed: %v\n%s", err, string(out))
+		}
+		runOut, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("Swift dedup binary failed: %v\n%s", err, string(runOut))
+		}
+		if !strings.Contains(string(runOut), "SWIFT_DEDUP_OK") && !strings.Contains(string(runOut), "NO_METAL_DEVICE") {
+			t.Fatalf("unexpected Swift dedup output: %s", string(runOut))
 		}
 	}
 }
