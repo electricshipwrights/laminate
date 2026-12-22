@@ -460,9 +460,12 @@ kernel def offTableBuf[N](b: Buf[F32, N]): F32 = b.sum
 
 	// 3. Large non-escaping host temporaries (`Arr[F32, 12000]`) must stay in `_hostBuf` rather than
 	// overflowing the Metal compute thread stack during module initialization.
+	// Keep the 12,000-element kernel for the codegen check (so even huge arrays never become `_hl*`
+	// stack locals), and run a 512-element over-budget kernel (> 1 KB per-var cap, ~4 KB total with
+	// `_eflt`) live on the GPU so macOS CI's virtual GPU isn't hit by 94 KB `.scan` stack arrays.
 	{
 		tmpDir := t.TempDir()
-		laySrc := `package big_host_stack_test
+		bigSrc := `package big_host_stack_test
 
 kernel def big_host[N](b: Buf[F32, N], s: F32): F32 = {
   val a: Arr[F32, 12000] = (0 until 12000).scan(s) { (acc, i) => acc * 0.999f + 1.0f }
@@ -471,38 +474,60 @@ kernel def big_host[N](b: Buf[F32, N], s: F32): F32 = {
   b.map { x => x * t }.sum
 }
 `
-		layPath := writeScalaPackageFiles(t, tmpDir, "big_host_stack_test", "", laySrc)
-		c, err := ast.LoadCorpusFile(layPath)
+		bigPath := writeScalaPackageFiles(t, tmpDir, "big_host_stack_test", "", bigSrc)
+		cBig, err := ast.LoadCorpusFile(bigPath)
 		if err != nil {
 			t.Fatalf("LoadCorpusFile(big_host): %v", err)
 		}
-		plan, err := LowerLayKernel(c, findKernelBySel(t, c, "big_host"))
+		bigMod, err := CompileSwiftModule(cBig, CompileSwiftOptions{ModuleStructName: "BigHostKernels"})
 		if err != nil {
-			t.Fatalf("LowerLayKernel(big_host): %v", err)
+			t.Fatalf("CompileSwiftModule(big_host): %v", err)
+		}
+		for _, ln := range strings.Split(bigMod.MetalSource, "\n") {
+			if strings.Contains(ln, "_hl") && strings.Contains(ln, "lam_arr_") {
+				t.Fatalf("large 12000-element array temporary unexpectedly placed on Metal thread stack: %s", ln)
+			}
+		}
+
+		liveTmpDir := t.TempDir()
+		liveSrc := `package over_budget_host_test
+
+kernel def over_budget_host[N](b: Buf[F32, N], s: F32): F32 = {
+  val a: Arr[F32, 512] = (0 until 512).scan(s) { (acc, i) => acc * 0.999f + 1.0f }
+  val c: Arr[F32, 512] = a.scan(s) { (acc, x) => acc * 0.5f + x }
+  val t = c.foldLeft(0.0f) { (acc, x) => acc + x } + a(3)
+  b.map { x => x * t }.sum
+}
+`
+		livePath := writeScalaPackageFiles(t, liveTmpDir, "over_budget_host_test", "", liveSrc)
+		c, err := ast.LoadCorpusFile(livePath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile(over_budget_host): %v", err)
+		}
+		plan, err := LowerLayKernel(c, findKernelBySel(t, c, "over_budget_host"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(over_budget_host): %v", err)
 		}
 		inVals, err := buildLayTestInputs(plan, []any{[]any{1.0, -0.5, 0.25, 2.0}, 0.5})
 		if err != nil {
-			t.Fatalf("buildLayTestInputs(big_host): %v", err)
+			t.Fatalf("buildLayTestInputs(over_budget_host): %v", err)
 		}
 		vmVal, err := EvalLayKernel(plan, inVals)
 		if err != nil {
-			t.Fatalf("EvalLayKernel(big_host): %v", err)
+			t.Fatalf("EvalLayKernel(over_budget_host): %v", err)
 		}
 
-		swDir := filepath.Join(tmpDir, "swift_big_host")
+		swDir := filepath.Join(liveTmpDir, "swift_over_budget_host")
 		if err := os.MkdirAll(swDir, 0o755); err != nil {
-			t.Fatalf("mkdir swift_big_host: %v", err)
+			t.Fatalf("mkdir swift_over_budget_host: %v", err)
 		}
-		swMod, err := WriteSwiftModule(c, CompileSwiftOptions{ModuleStructName: "BigHostKernels"}, swDir)
+		swMod, err := WriteSwiftModule(c, CompileSwiftOptions{ModuleStructName: "OverBudgetHostKernels"}, swDir)
 		if err != nil {
-			t.Fatalf("WriteSwiftModule(big_host): %v", err)
+			t.Fatalf("WriteSwiftModule(over_budget_host): %v", err)
 		}
-		// Ensure neither 12000-element array was placed on the Metal thread stack as a `_hl*` local.
-		if strings.Contains(swMod.MetalSource, " _hl") && strings.Contains(swMod.MetalSource, "[12000]") {
-			for _, ln := range strings.Split(swMod.MetalSource, "\n") {
-				if strings.Contains(ln, "_hl") && strings.Contains(ln, "lam_arr_") {
-					t.Fatalf("large array temporary unexpectedly placed on Metal thread stack: %s", ln)
-				}
+		for _, ln := range strings.Split(swMod.MetalSource, "\n") {
+			if strings.Contains(ln, "_hl") && strings.Contains(ln, "lam_arr_") {
+				t.Fatalf("over-budget 512-element array temporary unexpectedly placed on Metal thread stack: %s", ln)
 			}
 		}
 
@@ -511,21 +536,21 @@ kernel def big_host[N](b: Buf[F32, N], s: F32): F32 = {
 import Metal
 
 @main
-struct BigHostMain {
+struct OverBudgetHostMain {
     static func main() {
         guard let device = MTLCreateSystemDefaultDevice() else {
             print("NO_METAL_DEVICE")
             exit(0)
         }
         do {
-            let k = try BigHostKernels(device: device)
-            let got = try k.big_host(b: [1.0, -0.5, 0.25, 2.0], s: 0.5)
+            let k = try OverBudgetHostKernels(device: device)
+            let got = try k.over_budget_host(b: [1.0, -0.5, 0.25, 2.0], s: 0.5)
             let want: Float = %.9g
             if !got.isFinite || abs(got - want) > 1e-4 * (1.0 + abs(want)) {
-                fputs("MISMATCH big_host: got=\(got) want=\(want)\n", stderr)
+                fputs("MISMATCH over_budget_host: got=\(got) want=\(want)\n", stderr)
                 exit(1)
             }
-            print("BIG_HOST_SWIFT_OK")
+            print("OVER_BUDGET_HOST_SWIFT_OK")
         } catch {
             fputs("ERROR: \(error)\n", stderr)
             exit(1)
@@ -537,20 +562,20 @@ struct BigHostMain {
 			if err := os.WriteFile(driverPath, []byte(driverSrc), 0o644); err != nil {
 				t.Fatalf("write Main.swift: %v", err)
 			}
-			binPath := filepath.Join(swDir, "big_host_test")
+			binPath := filepath.Join(swDir, "over_budget_host_test")
 			cmd, err := BuildSwiftCommand(binPath, false, filepath.Join(swDir, swMod.RuntimeFileName), filepath.Join(swDir, swMod.SwiftFileName), driverPath)
 			if err != nil {
 				t.Fatalf("BuildSwiftCommand: %v", err)
 			}
 			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("swiftc(big_host) failed: %v\n%s", err, string(out))
+				t.Fatalf("swiftc(over_budget_host) failed: %v\n%s", err, string(out))
 			}
 			runOut, err := exec.Command(binPath).CombinedOutput()
 			if err != nil {
-				t.Fatalf("Swift big_host binary failed: %v\n%s", err, string(runOut))
+				t.Fatalf("Swift over_budget_host binary failed: %v\n%s", err, string(runOut))
 			}
-			if !strings.Contains(string(runOut), "BIG_HOST_SWIFT_OK") && !strings.Contains(string(runOut), "NO_METAL_DEVICE") {
-				t.Fatalf("unexpected big_host output: %s", string(runOut))
+			if !strings.Contains(string(runOut), "OVER_BUDGET_HOST_SWIFT_OK") && !strings.Contains(string(runOut), "NO_METAL_DEVICE") {
+				t.Fatalf("unexpected over_budget_host output: %s", string(runOut))
 			}
 		}
 	}
