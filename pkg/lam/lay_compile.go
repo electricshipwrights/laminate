@@ -2760,7 +2760,8 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	var src strings.Builder
 	src.WriteString(provHdr)
 	src.WriteString("#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
-	src.WriteString("#if defined(__GNUC__) || defined(__clang__)\n#define LAM_NOINLINE __attribute__((noinline))\n#else\n#define LAM_NOINLINE\n#endif\n")
+	src.WriteString("#if defined(__GNUC__) || defined(__clang__)\n#define LAM_NOINLINE __attribute__((noinline))\n#define LAM_ALWAYS_INLINE static inline __attribute__((always_inline))\n#else\n#define LAM_NOINLINE\n#define LAM_ALWAYS_INLINE static inline\n#endif\n")
+	stageHelpers = applyC99HelperInlinePolicy(stageHelpers, bodyLines)
 	for _, sh := range stageHelpers {
 		if strings.Contains(sh, "lam_sin64_safe") || strings.Contains(sh, "lam_cos64_safe") || strings.Contains(sh, "lam_exp64") || strings.Contains(sh, "lam_trig64_fault") {
 			usesDD64 = true
@@ -2897,6 +2898,65 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 		Outputs:   plan.Outputs,
 		UsesDF64:  usesDF64,
 	}, nil
+}
+
+// applyC99HelperInlinePolicy switches C99 outlined stage/host helpers from `LAM_NOINLINE static`
+// to `LAM_ALWAYS_INLINE` on normal-sized kernels so clang can constant-propagate loop-invariant
+// arguments (such as `shift3d` offsets) without sacrificing compile time on huge VJP kernels.
+func applyC99HelperInlinePolicy(stageHelpers []string, bodyLines []string) []string {
+	if len(stageHelpers) == 0 {
+		return stageHelpers
+	}
+	const noinlinePrefix = "LAM_NOINLINE static void "
+	const inlinePrefix = "LAM_ALWAYS_INLINE void "
+	const maxAlwaysInlineKernelLines = 80000
+	const maxAlwaysInlineExpandedLines = 40000
+	const maxMidKernelSmallHelperLines = 500
+	const maxMidKernelSingleHelperLines = 1200
+	const maxMidKernelHelperExpandedLines = 3000
+
+	bodyText := strings.Join(bodyLines, "\n")
+	helperLines := make([]int, len(stageHelpers))
+	helperCalls := make([]int, len(stageHelpers))
+	totalLines := len(bodyLines)
+	expandedLines := len(bodyLines)
+
+	for i, sh := range stageHelpers {
+		n := strings.Count(sh, "\n") + 1
+		helperLines[i] = n
+		totalLines += n
+		calls := 1
+		if pos := strings.Index(sh, noinlinePrefix); pos >= 0 {
+			rest := sh[pos+len(noinlinePrefix):]
+			if lp := strings.IndexByte(rest, '('); lp > 0 {
+				name := rest[:lp]
+				if c := strings.Count(bodyText, name+"("); c > 0 {
+					calls = c
+				}
+			}
+		}
+		helperCalls[i] = calls
+		expandedLines += n * calls
+	}
+
+	if totalLines > maxAlwaysInlineKernelLines {
+		return stageHelpers
+	}
+
+	out := make([]string, len(stageHelpers))
+	for i, sh := range stageHelpers {
+		n := helperLines[i]
+		calls := helperCalls[i]
+		forceInline := expandedLines <= maxAlwaysInlineExpandedLines ||
+			n <= maxMidKernelSmallHelperLines ||
+			(n <= maxMidKernelSingleHelperLines && n*calls <= maxMidKernelHelperExpandedLines)
+		if forceInline {
+			out[i] = strings.Replace(sh, noinlinePrefix, inlinePrefix, 1)
+		} else {
+			out[i] = sh
+		}
+	}
+	return out
 }
 
 // cLayLUHelpers implements deterministic partial-pivoted Doolittle LU factorization (`P * A = L * U`)

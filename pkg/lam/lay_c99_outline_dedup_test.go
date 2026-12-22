@@ -118,9 +118,14 @@ kernel def evolveRepeatedStages[N](
 
 	// Count distinct outlined `mv`/`col` helpers: the 4 forward stages across forward+Revolve+replay
 	// and the 4 reverse stages must collapse instead of emitting 12+ copies.
-	nMV := strings.Count(firstSrc, "LAM_NOINLINE static void ")
-	if nMV == 0 {
-		t.Fatalf("expected LAM_NOINLINE static stage helpers in generated C99")
+	// Because this synthetic kernel is well under the large-kernel threshold, its helpers should
+	// use `LAM_ALWAYS_INLINE` so clang can constant-propagate loop-invariant params.
+	nHelper := strings.Count(firstSrc, "LAM_ALWAYS_INLINE void ") + strings.Count(firstSrc, "LAM_NOINLINE static void ")
+	if nHelper == 0 {
+		t.Fatalf("expected outlined stage helpers in generated C99")
+	}
+	if strings.Count(firstSrc, "LAM_ALWAYS_INLINE void ") == 0 {
+		t.Fatalf("expected small/normal kernel helpers to use LAM_ALWAYS_INLINE for full runtime speed")
 	}
 	if !strings.Contains(firstSrc, "_hrun_") {
 		t.Fatalf("expected outlined consecutive host-op helper (`_hrun_`) in generated C99")
@@ -132,8 +137,16 @@ kernel def evolveRepeatedStages[N](
 	// and all 4 reverse `applyStage` invocations deduplicated into shared `_mv_` helpers:
 	var mvNames []string
 	for _, ln := range strings.Split(firstSrc, "\n") {
-		if strings.HasPrefix(ln, "LAM_NOINLINE static void ") && strings.Contains(ln, "_mv_") {
-			rest := strings.TrimPrefix(ln, "LAM_NOINLINE static void ")
+		var rest string
+		switch {
+		case strings.HasPrefix(ln, "LAM_ALWAYS_INLINE void "):
+			rest = strings.TrimPrefix(ln, "LAM_ALWAYS_INLINE void ")
+		case strings.HasPrefix(ln, "LAM_NOINLINE static void "):
+			rest = strings.TrimPrefix(ln, "LAM_NOINLINE static void ")
+		default:
+			continue
+		}
+		if strings.Contains(rest, "_mv_") {
 			if idx := strings.IndexByte(rest, '('); idx > 0 {
 				mvNames = append(mvNames, rest[:idx])
 			}
@@ -148,6 +161,24 @@ kernel def evolveRepeatedStages[N](
 	}
 	if mvCalls < 12 {
 		t.Fatalf("expected >=12 deduplicated calls across %d `_mv_` helpers, got %d", len(mvNames), mvCalls)
+	}
+	// Verify the large-kernel policy keeps helpers `LAM_NOINLINE static` once total lines exceed 80k,
+	// and keeps large multi-call helpers `LAM_NOINLINE static` while inlining small ones in mid-sized kernels.
+	bigHelper := "LAM_NOINLINE static void big_mv_1(int x) {\n" + strings.Repeat("    x += 1;\n", 10000) + "}"
+	smallHelper := "LAM_NOINLINE static void small_mv_2(int x) {\n" + strings.Repeat("    x += 1;\n", 50) + "}"
+	midBody := []string{"    big_mv_1(0);", "    big_mv_1(1);", "    big_mv_1(2);", "    big_mv_1(3);", "    small_mv_2(0);"}
+	midOut := applyC99HelperInlinePolicy([]string{bigHelper, smallHelper}, midBody)
+	if !strings.HasPrefix(midOut[0], "LAM_NOINLINE static void ") {
+		t.Fatalf("expected large 10k-line multi-call helper to stay LAM_NOINLINE in mid-sized kernel")
+	}
+	if !strings.HasPrefix(midOut[1], "LAM_ALWAYS_INLINE void ") {
+		t.Fatalf("expected small 50-line helper to use LAM_ALWAYS_INLINE in mid-sized kernel")
+	}
+	hugeBody := make([]string, 85000)
+	hugeBody[0] = "    small_mv_2(0);"
+	hugeOut := applyC99HelperInlinePolicy([]string{smallHelper}, hugeBody)
+	if !strings.HasPrefix(hugeOut[0], "LAM_NOINLINE static void ") {
+		t.Fatalf("expected huge >80k-line kernel to keep helpers LAM_NOINLINE")
 	}
 
 	// Also verify TargetMetal determinism, shader/PSO deduplication, and host-run outlining:
