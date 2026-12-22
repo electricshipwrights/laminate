@@ -1748,6 +1748,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	usesDD64 := false
 	usesLU := false
 	usesScatter := false
+	usesParFor := false
 	stageCounter := 0
 	var stageHelpers []string
 	stageDedup := map[string]string{}
@@ -2015,16 +2016,106 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 			comp.fileConstDecls[i] = strings.ReplaceAll(d, placeholder, helperName)
 		}
 		addConstDecls(comp)
+		usesParFor = true
+
+		type parCtxParam struct {
+			name   string
+			decl   string
+			unpack string
+		}
+		var ctxParams []parCtxParam
+		for newIdx, oldIdx := range dOrder {
+			ds := sp.dSpecs[oldIdx]
+			nm := fmt.Sprintf("_d%d", newIdx)
+			ctxParams = append(ctxParams, parCtxParam{
+				name:   nm,
+				decl:   fmt.Sprintf("%s %s;", ds.cType, nm),
+				unpack: fmt.Sprintf("const %s %s = _c->%s; (void)%s;", ds.cType, nm, nm, nm),
+			})
+		}
+		for newIdx, oldIdx := range ibOrder {
+			ibs := sp.ibSpecs[oldIdx]
+			nm := fmt.Sprintf("_ib%d", newIdx)
+			ctxParams = append(ctxParams, parCtxParam{
+				name:   nm,
+				decl:   fmt.Sprintf("%s %s;", ibs.cType, nm),
+				unpack: fmt.Sprintf("%s %s = _c->%s; (void)%s;", ibs.cType, nm, nm, nm),
+			})
+		}
+		for newIdx, oldIdx := range hOrder {
+			hs := sp.hSpecs[oldIdx]
+			if hs.hasVal {
+				nm := fmt.Sprintf("_h%d", newIdx)
+				ctxParams = append(ctxParams, parCtxParam{
+					name:   nm,
+					decl:   fmt.Sprintf("%s %s;", hs.valType, nm),
+					unpack: fmt.Sprintf("const %s %s = _c->%s; (void)%s;", hs.valType, nm, nm, nm),
+				})
+			}
+			fnm := fmt.Sprintf("_h%d_flt", newIdx)
+			ctxParams = append(ctxParams, parCtxParam{
+				name:   fnm,
+				decl:   fmt.Sprintf("uint32_t %s;", fnm),
+				unpack: fmt.Sprintf("const uint32_t %s = _c->%s; (void)%s;", fnm, fnm, fnm),
+			})
+			if hs.hasEflt {
+				enm := fmt.Sprintf("_h%d_eflt", newIdx)
+				ctxParams = append(ctxParams, parCtxParam{
+					name:   enm,
+					decl:   fmt.Sprintf("%s %s;", hs.efltType, enm),
+					unpack: fmt.Sprintf("const %s %s = _c->%s; (void)%s;", hs.efltType, enm, enm, enm),
+				})
+			}
+		}
+		for j, os := range sp.obSpecs {
+			nm := fmt.Sprintf("_ob%d", j)
+			ctxParams = append(ctxParams, parCtxParam{
+				name:   nm,
+				decl:   fmt.Sprintf("%s* %s;", os.cType, nm),
+				unpack: fmt.Sprintf("%s* restrict %s = _c->%s; (void)%s;", os.cType, nm, nm, nm),
+			})
+		}
+		ctxParams = append(ctxParams,
+			parCtxParam{
+				name:   "_n",
+				decl:   "int32_t _n;",
+				unpack: "const int32_t _n = _c->_n; (void)_n;",
+			},
+			parCtxParam{
+				name:   "fault_bits",
+				decl:   "uint32_t* fault_bits;",
+				unpack: "uint32_t* fault_bits = _c->fault_bits; (void)fault_bits;",
+			},
+		)
+
+		ctxType := helperName + "_pctx_t"
+		workFn := helperName + "_work"
 		var fnBuf strings.Builder
-		fmt.Fprintf(&fnBuf, "LAM_NOINLINE static void %s(%s) {\n", helperName, strings.Join(params, ", "))
+		fmt.Fprintf(&fnBuf, "typedef struct {\n")
+		for _, cp := range ctxParams {
+			fmt.Fprintf(&fnBuf, "    %s\n", cp.decl)
+		}
+		fmt.Fprintf(&fnBuf, "} %s;\n\n", ctxType)
+		fmt.Fprintf(&fnBuf, "static void %s(void* _vctx, int32_t _start, int32_t _end) {\n", workFn)
+		fmt.Fprintf(&fnBuf, "    const %s* _c = (const %s*)_vctx;\n", ctxType, ctxType)
+		for _, cp := range ctxParams {
+			fmt.Fprintf(&fnBuf, "    %s\n", cp.unpack)
+		}
 		for _, cl := range comp.constLines {
 			fnBuf.WriteString("    " + strings.ReplaceAll(strings.TrimSpace(cl), placeholder, helperName) + "\n")
 		}
-		fnBuf.WriteString("    for (int _gid = 0; _gid < _n; _gid++) {\n")
+		fnBuf.WriteString("    for (int _gid = _start; _gid < _end; _gid++) {\n")
 		for _, ln := range comp.lines {
 			fnBuf.WriteString("        " + strings.ReplaceAll(strings.TrimLeft(ln, " "), placeholder, helperName) + "\n")
 		}
-		fnBuf.WriteString("    }\n}")
+		fnBuf.WriteString("    }\n}\n\n")
+		var ctxInits []string
+		for _, cp := range ctxParams {
+			ctxInits = append(ctxInits, cp.name)
+		}
+		fmt.Fprintf(&fnBuf, "LAM_NOINLINE static void %s(%s) {\n", helperName, strings.Join(params, ", "))
+		fmt.Fprintf(&fnBuf, "    %s _pctx = { %s };\n", ctxType, strings.Join(ctxInits, ", "))
+		fmt.Fprintf(&fnBuf, "    lam_par_for(_n, 4096, 2048, %s, &_pctx);\n}", workFn)
 		stageHelpers = append(stageHelpers, fnBuf.String())
 		stageDedup[key] = helperName
 		return helperName, callArgs
@@ -2383,6 +2474,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				emitBody(indent, "}")
 
 			case LayStmtInject:
+				usesParFor = true
 				stageCounter++
 				helperCode, callLine, df64Used, cDecls, err := emitLayInjectHelperC(plan, st, target, reg, fmt.Sprintf("%s_inj_%d", fnName, stageCounter), hostExprC)
 				if err != nil {
@@ -2404,6 +2496,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				}
 
 			case LayStmtReduce2D:
+				usesParFor = true
 				ensureBufAllocatedC(indent, st.OutBufID, st.AccShape, st.OuterView.Dim)
 				stageCounter++
 				helperCode, callLine, df64Used, cDecls, err := emitLayReduce2DHelperC(plan, st, target, reg, fmt.Sprintf("%s_r2d_%d", fnName, stageCounter), hostExprC)
@@ -2761,6 +2854,12 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	src.WriteString(provHdr)
 	src.WriteString("#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
 	src.WriteString("#if defined(__GNUC__) || defined(__clang__)\n#define LAM_NOINLINE __attribute__((noinline))\n#define LAM_ALWAYS_INLINE static inline __attribute__((always_inline))\n#else\n#define LAM_NOINLINE\n#define LAM_ALWAYS_INLINE static inline\n#endif\n")
+	if usesScatter {
+		usesParFor = true
+	}
+	if usesParFor {
+		src.WriteString(cLayParHeaders)
+	}
 	stageHelpers = applyC99HelperInlinePolicy(stageHelpers, bodyLines)
 	for _, sh := range stageHelpers {
 		if strings.Contains(sh, "lam_sin64_safe") || strings.Contains(sh, "lam_cos64_safe") || strings.Contains(sh, "lam_exp64") || strings.Contains(sh, "lam_trig64_fault") {
@@ -2787,6 +2886,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 	}
 	for _, cd := range fileConstDecls {
 		src.WriteString(cd + "\n")
+	}
+	if usesParFor {
+		src.WriteString("\n" + cLayParRuntime + "\n")
 	}
 	if usesLU {
 		src.WriteString("\n" + cLayLUHelpers + "\n")
@@ -3621,6 +3723,87 @@ func emitScatterAddWritePairs(
 // segmented reduction for `dest.scatterAdd(src) { x => ... }` with zero float atomics (G5).
 const cLayScatterHelpers = `typedef struct { int32_t byte_off; int32_t is_f64; } lam_float_leaf_t;
 
+typedef struct {
+    uint8_t* out_b;
+    const uint8_t* deltas_b;
+    const int32_t* offsets;
+    const int32_t* order;
+    size_t elem_size;
+    const lam_float_leaf_t* leaves;
+    int32_t n_leaves;
+    int is_target_c;
+    int32_t max_deg;
+    uint32_t* fault_bits;
+} lam_scatter_par_ctx_t;
+
+static void lam_scatter_reduce_chunk(void* vctx, int32_t t_start, int32_t t_end) {
+    const lam_scatter_par_ctx_t* c = (const lam_scatter_par_ctx_t*)vctx;
+    double stack_d[64];
+    float stack_f[64];
+    double* tmp_d = (c->max_deg <= 64) ? stack_d : (double*)malloc((size_t)c->max_deg * sizeof(double));
+    float* tmp_f = (c->max_deg <= 64) ? stack_f : (float*)malloc((size_t)c->max_deg * sizeof(float));
+    uint32_t local_flt = 0u;
+    for (int32_t t = t_start; t < t_end; t++) {
+        int32_t start = c->offsets[t];
+        int32_t deg = c->offsets[t + 1] - start;
+        if (deg == 0) continue;
+        uint8_t* op = c->out_b + (size_t)t * c->elem_size;
+        for (int32_t l = 0; l < c->n_leaves; l++) {
+            int32_t boff = c->leaves[l].byte_off;
+            if (c->is_target_c || c->leaves[l].is_f64) {
+                for (int32_t j = 0; j < deg; j++) {
+                    int32_t e = c->order[start + j];
+                    memcpy(&tmp_d[j], c->deltas_b + (size_t)e * c->elem_size + boff, sizeof(double));
+                }
+                int32_t cur = deg;
+                while (cur > 1) {
+                    int32_t half = cur / 2;
+                    for (int32_t k = 0; k < half; k++) {
+                        tmp_d[k] = tmp_d[2 * k] + tmp_d[2 * k + 1];
+                    }
+                    if (cur & 1) {
+                        tmp_d[half] = tmp_d[cur - 1];
+                    }
+                    cur = (cur + 1) / 2;
+                }
+                double base_v;
+                memcpy(&base_v, op + boff, sizeof(double));
+                double sum_v = base_v + tmp_d[0];
+                if (!isfinite(sum_v)) { local_flt |= LAM_FAULT_NONFINITE; }
+                memcpy(op + boff, &sum_v, sizeof(double));
+            } else {
+                for (int32_t j = 0; j < deg; j++) {
+                    int32_t e = c->order[start + j];
+                    memcpy(&tmp_f[j], c->deltas_b + (size_t)e * c->elem_size + boff, sizeof(float));
+                }
+                int32_t cur = deg;
+                while (cur > 1) {
+                    int32_t half = cur / 2;
+                    for (int32_t k = 0; k < half; k++) {
+                        tmp_f[k] = tmp_f[2 * k] + tmp_f[2 * k + 1];
+                    }
+                    if (cur & 1) {
+                        tmp_f[half] = tmp_f[cur - 1];
+                    }
+                    cur = (cur + 1) / 2;
+                }
+                float base_v;
+                memcpy(&base_v, op + boff, sizeof(float));
+                float sum_v = base_v + tmp_f[0];
+                if (!isfinite(sum_v)) { local_flt |= LAM_FAULT_NONFINITE; }
+                memcpy(op + boff, &sum_v, sizeof(float));
+            }
+        }
+    }
+    if (local_flt != 0u && c->fault_bits != NULL) {
+        __atomic_fetch_or(c->fault_bits, local_flt, __ATOMIC_RELAXED);
+    }
+    if (c->max_deg > 64) {
+        free(tmp_d);
+        free(tmp_f);
+    }
+}
+
 static void lam_scatter_add_reduce(
     const void* dest_raw,
     void* out_raw,
@@ -3696,62 +3879,10 @@ static void lam_scatter_add_reduce(
         }
     }
     if (max_deg > 0 && elem_size > 0) {
-        double* tmp_d = (double*)malloc((size_t)max_deg * sizeof(double));
-        float* tmp_f = (float*)malloc((size_t)max_deg * sizeof(float));
-        for (int32_t t = 0; t < n; t++) {
-            int32_t start = offsets[t];
-            int32_t deg = offsets[t + 1] - start;
-            if (deg == 0) continue;
-            uint8_t* op = out_b + (size_t)t * elem_size;
-            for (int32_t l = 0; l < n_leaves; l++) {
-                int32_t boff = leaves[l].byte_off;
-                if (is_target_c || leaves[l].is_f64) {
-                    for (int32_t j = 0; j < deg; j++) {
-                        int32_t e = order[start + j];
-                        memcpy(&tmp_d[j], deltas_b + (size_t)e * elem_size + boff, sizeof(double));
-                    }
-                    int32_t cur = deg;
-                    while (cur > 1) {
-                        int32_t half = cur / 2;
-                        for (int32_t k = 0; k < half; k++) {
-                            tmp_d[k] = tmp_d[2 * k] + tmp_d[2 * k + 1];
-                        }
-                        if (cur & 1) {
-                            tmp_d[half] = tmp_d[cur - 1];
-                        }
-                        cur = (cur + 1) / 2;
-                    }
-                    double base_v;
-                    memcpy(&base_v, op + boff, sizeof(double));
-                    double sum_v = base_v + tmp_d[0];
-                    if (!isfinite(sum_v)) { *fault_bits |= LAM_FAULT_NONFINITE; }
-                    memcpy(op + boff, &sum_v, sizeof(double));
-                } else {
-                    for (int32_t j = 0; j < deg; j++) {
-                        int32_t e = order[start + j];
-                        memcpy(&tmp_f[j], deltas_b + (size_t)e * elem_size + boff, sizeof(float));
-                    }
-                    int32_t cur = deg;
-                    while (cur > 1) {
-                        int32_t half = cur / 2;
-                        for (int32_t k = 0; k < half; k++) {
-                            tmp_f[k] = tmp_f[2 * k] + tmp_f[2 * k + 1];
-                        }
-                        if (cur & 1) {
-                            tmp_f[half] = tmp_f[cur - 1];
-                        }
-                        cur = (cur + 1) / 2;
-                    }
-                    float base_v;
-                    memcpy(&base_v, op + boff, sizeof(float));
-                    float sum_v = base_v + tmp_f[0];
-                    if (!isfinite(sum_v)) { *fault_bits |= LAM_FAULT_NONFINITE; }
-                    memcpy(op + boff, &sum_v, sizeof(float));
-                }
-            }
-        }
-        free(tmp_d);
-        free(tmp_f);
+        lam_scatter_par_ctx_t sctx = {
+            out_b, deltas_b, offsets, order, elem_size, leaves, n_leaves, is_target_c, max_deg, fault_bits
+        };
+        lam_par_for(n, 4096, 2048, lam_scatter_reduce_chunk, &sctx);
     }
     free(counts);
     free(offsets);

@@ -165,7 +165,11 @@ func cCompileCommand(binPath, srcPath string, fastMath bool) (*exec.Cmd, error) 
 		args = append(args, "-isysroot", sdk)
 	}
 	// Step 2 (§6.1): Strict IEEE & non-contraction on both C99 oracle and c-emu (never -ffast-math).
-	args = append(args, "-O3", "-ffp-contract=off", "-o", binPath, srcPath, "-lm")
+	args = append(args, "-O3", "-ffp-contract=off")
+	if runtime.GOOS == "linux" {
+		args = append(args, "-pthread", "-DLAM_USE_PTHREADS")
+	}
+	args = append(args, "-o", binPath, srcPath, "-lm")
 	return exec.Command(cc, args...), nil
 }
 
