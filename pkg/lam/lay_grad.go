@@ -2583,6 +2583,7 @@ func (s *layADScope) lowerPlyBlockAD(
 	}
 	allAct = append(allAct, parAct...)
 
+	capSubst := make(map[string]ast.Expr, len(hostCaps)+len(bufCaps))
 	var activeCapIndices []int
 	var activeCapCotShapes []Shape
 	for i, hc := range hostCaps {
@@ -2592,19 +2593,26 @@ func (s *layADScope) lowerPlyBlockAD(
 			activeCapIndices = append(activeCapIndices, i)
 			activeCapCotShapes = append(activeCapCotShapes, CotShape(sh))
 		}
-		allNames = append(allNames, layHostCapParam(hc))
+		canonName := fmt.Sprintf("_hcap_%04d", i)
+		capSubst[layHostCapParam(hc)] = astIdent(canonName)
+		allNames = append(allNames, canonName)
 		allShapes = append(allShapes, sh)
 		allAct = append(allAct, isAct)
 	}
 	bufStart := len(allNames)
 	var scatterFlags []bool
-	for _, bc := range bufCaps {
+	for i, bc := range bufCaps {
 		sh := DefaultConcreteShape(bc.ElemShape)
 		isSc := isScala && s.actBuf[bc.BufID] && CotShape(sh).Kind != KindZeroCot
-		allNames = append(allNames, bc.VarName)
+		canonName := fmt.Sprintf("_capbuf_%04d", i)
+		capSubst[bc.VarName] = astIdent(canonName)
+		allNames = append(allNames, canonName)
 		allShapes = append(allShapes, SymbolicArrayShape("N_cap", sh))
 		allAct = append(allAct, isSc)
 		scatterFlags = append(scatterFlags, isSc)
+	}
+	if len(capSubst) > 0 {
+		body = substIdentsInBody(body, capSubst, parNames)
 	}
 
 	retConcrete := DefaultConcreteShape(outShape)

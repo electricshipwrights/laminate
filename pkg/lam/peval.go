@@ -2130,10 +2130,9 @@ func (pe *partialEvaluator) evalExpr(b *peBuilder, e ast.Expr, env *peEnv) (peVa
 		}
 		return peMakeTuple(elems), nil
 	case ast.ExprBlock:
-		free := map[string]bool{}
-		collectFreeVarsInBody(*e.BlockBody, e.BlockPars, free)
-		capt := make(map[string]peVal, len(free))
-		for k := range free {
+		freeKeys := collectFreeVarsOrdered(*e.BlockBody, e.BlockPars)
+		capt := make(map[string]peVal, len(freeKeys))
+		for _, k := range freeKeys {
 			if cv, ok := env.vars[k]; ok {
 				mv, err := pe.materializePullTreeIfNeeded(b, cv)
 				if err != nil {

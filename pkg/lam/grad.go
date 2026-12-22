@@ -832,11 +832,12 @@ type anfEnvVal struct {
 	shape       Shape
 	constInt    *int
 	constFloat  *float64
-	quotParams  []string
-	quotBody    ast.Body
-	quotCapt    map[string]anfEnvVal
-	quotHasSelf bool
-	quotSelf    *anfEnvVal
+	quotParams    []string
+	quotBody      ast.Body
+	quotCapt      map[string]anfEnvVal
+	quotCaptOrder []string
+	quotHasSelf   bool
+	quotSelf      *anfEnvVal
 }
 
 type anfLowerer struct {
@@ -1272,21 +1273,23 @@ func (l *anfLowerer) lowerExpr(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		}
 		return cur, nil
 	case ast.ExprBlock:
-		free := map[string]bool{}
-		collectFreeVarsInBody(*e.BlockBody, e.BlockPars, free)
-		capt := make(map[string]anfEnvVal, len(free))
-		for k := range free {
+		freeKeys := collectFreeVarsOrdered(*e.BlockBody, e.BlockPars)
+		capt := make(map[string]anfEnvVal, len(freeKeys))
+		var captOrder []string
+		for _, k := range freeKeys {
 			if v, ok := env[k]; ok {
 				capt[k] = v
+				captOrder = append(captOrder, k)
 			}
 		}
 		ev := anfEnvVal{
-			isQuot:      true,
-			shape:       Shape{Kind: KindQuot},
-			quotParams:  append([]string(nil), e.BlockPars...),
-			quotBody:    *e.BlockBody,
-			quotCapt:    capt,
-			quotHasSelf: hasSelf,
+			isQuot:        true,
+			shape:         Shape{Kind: KindQuot},
+			quotParams:    append([]string(nil), e.BlockPars...),
+			quotBody:      *e.BlockBody,
+			quotCapt:      capt,
+			quotCaptOrder: captOrder,
+			quotHasSelf:   hasSelf,
 		}
 		if hasSelf {
 			sv := selfEv
@@ -1387,13 +1390,17 @@ func collectQuotParentDataVars(q anfEnvVal, addFn func(vn string, sh Shape)) {
 		}
 	}
 	var keys []string
-	for k := range q.quotCapt {
-		keys = append(keys, k)
-	}
-	for i := 0; i < len(keys); i++ {
-		for j := i + 1; j < len(keys); j++ {
-			if keys[j] < keys[i] {
-				keys[i], keys[j] = keys[j], keys[i]
+	if len(q.quotCaptOrder) == len(q.quotCapt) {
+		keys = q.quotCaptOrder
+	} else {
+		for k := range q.quotCapt {
+			keys = append(keys, k)
+		}
+		for i := 0; i < len(keys); i++ {
+			for j := i + 1; j < len(keys); j++ {
+				if keys[j] < keys[i] {
+					keys[i], keys[j] = keys[j], keys[i]
+				}
 			}
 		}
 	}
