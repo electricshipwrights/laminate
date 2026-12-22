@@ -1875,6 +1875,117 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 		return sp
 	}
 
+	// Track SSA host variables whose values are compile-time constants (e.g. shift3d deltas
+	// `(1, 0, 0)`, scalar literals) so outlined parallel stage workers embed them as `const`
+	// locals instead of ctx-struct fields, preserving clang constant folding in every thread.
+	hostDefCount := map[string]int{}
+	mutatedHostVars := map[string]bool{}
+	for _, in := range plan.Inputs {
+		if !in.IsBuf {
+			mutatedHostVars[in.Name] = true
+		}
+	}
+	for _, hv := range plan.DimHostVars {
+		mutatedHostVars[hv] = true
+	}
+	var scanHostDefs func(stmts []LayStmt)
+	scanHostDefs = func(stmts []LayStmt) {
+		for _, st := range stmts {
+			switch st.Kind {
+			case LayStmtHost:
+				hostDefCount[st.OutHostVar]++
+			case LayStmtInject:
+				mutatedHostVars[st.OutHostVar] = true
+			case LayStmtIf:
+				for _, bs := range st.BranchSlots {
+					if !bs.IsBuf {
+						mutatedHostVars[bs.OutID] = true
+					}
+				}
+				scanHostDefs(st.ThenStmts)
+				scanHostDefs(st.ElseStmts)
+			case LayStmtKrylov:
+				scanHostDefs(st.KrylovOpStmts)
+				scanHostDefs(st.KrylovPreStmts)
+			case LayStmtConverge:
+				for _, sl := range st.ConvSlots {
+					if !sl.IsBuf {
+						mutatedHostVars[sl.InID] = true
+						mutatedHostVars[sl.OutID] = true
+					}
+				}
+				scanHostDefs(st.ConvStepStmts)
+			case LayStmtEvolve:
+				for _, sl := range st.EvolveSlots {
+					if !sl.IsBuf {
+						mutatedHostVars[sl.InID] = true
+						mutatedHostVars[sl.OutID] = true
+					}
+				}
+				scanHostDefs(st.EvolveStepStmts)
+			case LayStmtEvolveBwd:
+				for _, sl := range st.EvolveSlots {
+					if !sl.IsBuf {
+						mutatedHostVars[sl.InID] = true
+						mutatedHostVars[sl.OutID] = true
+					}
+				}
+				for _, sl := range st.EvolveBwdCotSlots {
+					if !sl.IsBuf {
+						mutatedHostVars[sl.InID] = true
+						mutatedHostVars[sl.OutID] = true
+					}
+				}
+				for _, sl := range st.EvolveBwdOuterSlots {
+					if !sl.IsBuf {
+						mutatedHostVars[sl.OutID] = true
+					}
+				}
+				scanHostDefs(st.EvolveStepStmts)
+				scanHostDefs(st.EvolveBwdStepStmts)
+			}
+		}
+	}
+	scanHostDefs(plan.Stmts)
+	constHostVals := map[string]Value{}
+	tryRecordConstHost := func(st LayStmt) {
+		outConcrete := DefaultConcreteShape(st.OutHostShape)
+		if len(st.HostBufCaps) != 0 || hostDefCount[st.OutHostVar] != 1 || mutatedHostVars[st.OutHostVar] || !isFoldableConstHostShape(outConcrete, target) {
+			return
+		}
+		for _, hv := range st.HostInVars {
+			if _, ok := constHostVals[hv]; !ok {
+				return
+			}
+		}
+		peShapes := make([]Shape, len(st.HostInShapes))
+		for i, s := range st.HostInShapes {
+			peShapes[i] = DefaultConcreteShape(s)
+		}
+		peRes, peErr := PartialEvalBody(plan.Corpus, ast.Body{Result: st.HostExpr}, false, Shape{}, append([]string(nil), st.HostInVars...), peShapes, PEOptions{
+			HoistInlineConstArrays:   true,
+			ReturnShape:              &outConcrete,
+			ForbidRuntimeBufferLoops: true,
+		})
+		if peErr != nil {
+			return
+		}
+		subVM := NewVM(peRes.Corpus)
+		subVM.peKnownConsts = peRes.KnownConsts
+		for k, kv := range peRes.KnownConsts {
+			subVM.ConstCache[k] = kv
+		}
+		vEnv := &vmEnv{vars: make(map[string]Value, len(st.HostInVars))}
+		for _, hv := range st.HostInVars {
+			vEnv.vars[hv] = constHostVals[hv]
+		}
+		if cv, cErr := subVM.EvalBody(peRes.Body, vEnv); cErr == nil {
+			if _, okFmt := formatConstHostValC(cv, outConcrete, target); okFmt {
+				constHostVals[st.OutHostVar] = cv
+			}
+		}
+	}
+
 	registerOutlinedStage := func(kindTag string, sp *stageParamPlan, comp *compiler) (string, []string) {
 		if comp.usesDF64 || comp.hasHoistedDF64 {
 			usesDF64 = true
@@ -1957,6 +2068,8 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 
 		params := []string{"int32_t _n"}
 		callArgs := []string{sp.nArg}
+		var constLocalDecls []string
+		isConstH := make([]bool, len(hOrder))
 		for newIdx, oldIdx := range dOrder {
 			ds := sp.dSpecs[oldIdx]
 			params = append(params, fmt.Sprintf("%s _d%d", ds.cType, newIdx))
@@ -1969,6 +2082,21 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 		}
 		for newIdx, oldIdx := range hOrder {
 			hs := sp.hSpecs[oldIdx]
+			if cv, hasConst := constHostVals[hs.hvArg]; hasConst {
+				if sh, okSh := plan.HostShapes[hs.hvArg]; okSh {
+					if cInit, okInit := formatConstHostValC(cv, DefaultConcreteShape(sh), target); okInit {
+						isConstH[newIdx] = true
+						if hs.hasVal {
+							constLocalDecls = append(constLocalDecls, fmt.Sprintf("const %s _h%d = %s; (void)_h%d;", hs.valType, newIdx, cInit, newIdx))
+						}
+						constLocalDecls = append(constLocalDecls, fmt.Sprintf("const uint32_t _h%d_flt = 0u; (void)_h%d_flt;", newIdx, newIdx))
+						if hs.hasEflt {
+							constLocalDecls = append(constLocalDecls, fmt.Sprintf("const %s _h%d_eflt = {0}; (void)_h%d_eflt;", hs.efltType, newIdx, newIdx))
+						}
+						continue
+					}
+				}
+			}
 			if hs.hasVal {
 				params = append(params, fmt.Sprintf("%s _h%d", hs.valType, newIdx))
 				callArgs = append(callArgs, hs.hvArg)
@@ -1990,7 +2118,12 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 		const placeholder = "__LAM_STAGE__"
 		var keyBuf strings.Builder
 		keyBuf.WriteString(strings.Join(params, ","))
-		keyBuf.WriteString("\n--CONSTS--\n")
+		keyBuf.WriteString("\n--CONST_LOCALS--\n")
+		for _, cd := range constLocalDecls {
+			keyBuf.WriteString(cd)
+			keyBuf.WriteByte('\n')
+		}
+		keyBuf.WriteString("--CONSTS--\n")
 		for _, d := range comp.fileConstDecls {
 			keyBuf.WriteString(d)
 			keyBuf.WriteByte('\n')
@@ -2043,6 +2176,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 			})
 		}
 		for newIdx, oldIdx := range hOrder {
+			if isConstH[newIdx] {
+				continue
+			}
 			hs := sp.hSpecs[oldIdx]
 			if hs.hasVal {
 				nm := fmt.Sprintf("_h%d", newIdx)
@@ -2101,13 +2237,20 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 		for _, cp := range ctxParams {
 			fmt.Fprintf(&fnBuf, "    %s\n", cp.unpack)
 		}
+		for _, cd := range constLocalDecls {
+			fmt.Fprintf(&fnBuf, "    %s\n", cd)
+		}
 		for _, cl := range comp.constLines {
 			fnBuf.WriteString("    " + strings.ReplaceAll(strings.TrimSpace(cl), placeholder, helperName) + "\n")
 		}
+		fnBuf.WriteString("    uint32_t _chunk_flt = 0u;\n")
 		fnBuf.WriteString("    for (int _gid = _start; _gid < _end; _gid++) {\n")
 		for _, ln := range comp.lines {
 			fnBuf.WriteString("        " + strings.ReplaceAll(strings.TrimLeft(ln, " "), placeholder, helperName) + "\n")
 		}
+		fnBuf.WriteString("    }\n")
+		fnBuf.WriteString("    if (__builtin_expect(_chunk_flt != 0u, 0) && fault_bits != NULL) {\n")
+		fnBuf.WriteString("        __atomic_fetch_or(fault_bits, _chunk_flt, __ATOMIC_RELAXED);\n")
 		fnBuf.WriteString("    }\n}\n\n")
 		var ctxInits []string
 		for _, cp := range ctxParams {
@@ -2214,6 +2357,9 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 					runEnd++
 				}
 				if runEnd-stmtIdx >= layMinOutlinedHostRun {
+					for _, hst := range stmts[stmtIdx:runEnd] {
+						tryRecordConstHost(hst)
+					}
 					if err := hostRunOutliner.emitRun(stmts[stmtIdx:runEnd], indent, emitBody); err != nil {
 						return err
 					}
@@ -2281,6 +2427,31 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				if err := writeHostVarSym(comp, st.OutHostVar, st.OutHostVar+"_flt", st.OutHostVar+"_eflt", resSym, outConcrete); err != nil {
 					return err
 				}
+				if len(st.HostBufCaps) == 0 && hostDefCount[st.OutHostVar] == 1 && !mutatedHostVars[st.OutHostVar] && isFoldableConstHostShape(outConcrete, target) {
+					allConst := true
+					for _, hv := range st.HostInVars {
+						if _, ok := constHostVals[hv]; !ok {
+							allConst = false
+							break
+						}
+					}
+					if allConst {
+						subVM := NewVM(peRes.Corpus)
+						subVM.peKnownConsts = peRes.KnownConsts
+						for k, kv := range peRes.KnownConsts {
+							subVM.ConstCache[k] = kv
+						}
+						vEnv := &vmEnv{vars: make(map[string]Value, len(st.HostInVars))}
+						for _, hv := range st.HostInVars {
+							vEnv.vars[hv] = constHostVals[hv]
+						}
+						if cv, cErr := subVM.EvalBody(peRes.Body, vEnv); cErr == nil {
+							if _, okFmt := formatConstHostValC(cv, outConcrete, target); okFmt {
+								constHostVals[st.OutHostVar] = cv
+							}
+						}
+					}
+				}
 				addConstDecls(comp)
 
 				emitBody(indent, "{")
@@ -2329,7 +2500,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				} else if elSym.FaultExpr != "" {
 					faults = append(faults, elSym.FaultExpr)
 				}
-				comp.emitThreadFaultCommit(faults)
+				comp.emitLocalFaultCommit("_chunk_flt", faults)
 				comp.popAndEmitHeapScope()
 				helperName, callArgs := registerOutlinedStage("mv", sp, comp)
 				emitBody(indent+1, "%s(%s);", helperName, strings.Join(callArgs, ", "))
@@ -2381,7 +2552,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 						faults = append(faults, parts[j].FaultExpr)
 					}
 				}
-				comp.emitThreadFaultCommit(faults)
+				comp.emitLocalFaultCommit("_chunk_flt", faults)
 				comp.popAndEmitHeapScope()
 				helperName, callArgs := registerOutlinedStage("unz", sp, comp)
 				emitBody(indent+1, "%s(%s);", helperName, strings.Join(callArgs, ", "))
@@ -2457,7 +2628,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				} else if resSym.FaultExpr != "" {
 					faults = append(faults, resSym.FaultExpr)
 				}
-				comp.emitThreadFaultCommit(faults)
+				comp.emitLocalFaultCommit("_chunk_flt", faults)
 				comp.popAndEmitHeapScope()
 				helperName, callArgs := registerOutlinedStage("col", sp, comp)
 
@@ -2683,7 +2854,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 				if err := emitScatterAddWritePairs(comp, resSym, st, "_ob0", "_ob1", "_gid", &faults); err != nil {
 					return err
 				}
-				comp.emitThreadFaultCommit(faults)
+				comp.emitLocalFaultCommit("_chunk_flt", faults)
 				comp.popAndEmitHeapScope()
 				helperName, callArgs := registerOutlinedStage("sca", sp, comp)
 

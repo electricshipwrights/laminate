@@ -2,6 +2,8 @@ package lam
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -105,6 +107,29 @@ typedef struct {
 
 static lam_pool_t lam_g_pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 };
 static lam_worker_arg_t lam_g_wargs[64];
+static int lam_g_atfork_reg = 0;
+
+static void lam_pool_atfork_prepare(void) {
+    pthread_mutex_lock(&lam_g_pool.mu);
+}
+
+static void lam_pool_atfork_parent(void) {
+    pthread_mutex_unlock(&lam_g_pool.mu);
+}
+
+static void lam_pool_atfork_child(void) {
+    lam_pool_t* p = &lam_g_pool;
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv_work, NULL);
+    p->inited = 0;
+    p->busy = 0;
+    p->nworkers = 0;
+    p->fn = NULL;
+    p->ctx = NULL;
+    p->n = 0;
+    p->chunk = 0;
+    memset(p->slots, 0, sizeof(p->slots));
+}
 
 static void* lam_pool_worker(void* varg) {
     const lam_worker_arg_t* a = (const lam_worker_arg_t*)varg;
@@ -147,6 +172,20 @@ static void lam_pool_ensure_init(lam_pool_t* p, int32_t nth) {
     if (__builtin_expect(__atomic_load_n(&p->inited, __ATOMIC_ACQUIRE) != 0, 1)) return;
     pthread_mutex_lock(&p->mu);
     if (!p->inited) {
+        if (!lam_g_atfork_reg) {
+            (void)pthread_atfork(lam_pool_atfork_prepare, lam_pool_atfork_parent, lam_pool_atfork_child);
+            lam_g_atfork_reg = 1;
+        }
+        pthread_attr_t attr;
+        int has_attr = (pthread_attr_init(&attr) == 0);
+        if (has_attr) {
+            size_t cur_stack = 0;
+            const size_t min_stack = (size_t)8u * 1024u * 1024u;
+            if (pthread_attr_getstacksize(&attr, &cur_stack) != 0 || cur_stack < min_stack) {
+                (void)pthread_attr_setstacksize(&attr, min_stack);
+            }
+            (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        }
         int32_t nw = nth - 1;
         if (nw > 63) nw = 63;
         int32_t created = 0;
@@ -154,11 +193,14 @@ static void lam_pool_ensure_init(lam_pool_t* p, int32_t nth) {
             lam_g_wargs[w].pool = p;
             lam_g_wargs[w].wid = w;
             pthread_t tid;
-            if (pthread_create(&tid, NULL, lam_pool_worker, &lam_g_wargs[w]) == 0) {
-                pthread_detach(tid);
+            if (pthread_create(&tid, has_attr ? &attr : NULL, lam_pool_worker, &lam_g_wargs[w]) == 0) {
+                if (!has_attr) pthread_detach(tid);
                 created++;
+            } else {
+                break;
             }
         }
+        if (has_attr) pthread_attr_destroy(&attr);
         p->nworkers = created;
         __atomic_store_n(&p->inited, 1, __ATOMIC_RELEASE);
     }
@@ -243,6 +285,79 @@ type layParOutBuf struct {
 	CType string
 }
 
+func isFoldableConstHostShape(s Shape, target Target) bool {
+	s = DefaultConcreteShape(s)
+	switch s.Kind {
+	case KindInt, KindBool:
+		return true
+	case KindFloat64, KindFloat:
+		return target == TargetC
+	case KindPair:
+		return isFoldableConstHostShape(*s.Left, target) && isFoldableConstHostShape(*s.Right, target)
+	default:
+		return false
+	}
+}
+
+func formatConstHostValC(v Value, s Shape, target Target) (string, bool) {
+	if v.Fault != 0 {
+		return "", false
+	}
+	s = DefaultConcreteShape(s)
+	switch s.Kind {
+	case KindInt:
+		if v.Kind != KindInt {
+			return "", false
+		}
+		if v.I32 == math.MinInt32 {
+			return "(-2147483647 - 1)", true
+		}
+		return strconv.FormatInt(int64(v.I32), 10), true
+	case KindBool:
+		if v.Kind != KindBool {
+			return "", false
+		}
+		if v.Bool {
+			return "1u", true
+		}
+		return "0u", true
+	case KindFloat64, KindFloat:
+		if target != TargetC {
+			return "", false
+		}
+		x := v.AsF64()
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return "", false
+		}
+		if x == 0.0 {
+			if math.Signbit(x) {
+				return "-0.0", true
+			}
+			return "0.0", true
+		}
+		lit := strconv.FormatFloat(x, 'g', 17, 64)
+		if !strings.ContainsAny(lit, ".eE") {
+			lit += ".0"
+		}
+		return lit, true
+	case KindPair:
+		if v.Kind != KindPair || v.Left == nil || v.Right == nil {
+			return "", false
+		}
+		l, ok := formatConstHostValC(*v.Left, *s.Left, target)
+		if !ok {
+			return "", false
+		}
+		r, ok := formatConstHostValC(*v.Right, *s.Right, target)
+		if !ok {
+			return "", false
+		}
+		return "{ " + l + ", " + r + " }", true
+	default:
+		return "", false
+	}
+}
+
 // buildLayParStageHelperC outlines an embarrassingly-parallel `_gid in [0, n)` C99 `.lay` stage
 // (`LayStmtMatView`, `LayStmtUnzip`, `LayStmtCollect`, `LayStmtScatterAdd`) into a file-scope
 // `static void <workerName>_work(void*, int32_t, int32_t)` helper plus ctx struct, and returns
@@ -258,6 +373,7 @@ func buildLayParStageHelperC(
 	hostCaps []string,
 	extraHostVars []string,
 	outBufs []layParOutBuf,
+	constHostVals map[string]Value,
 	constLines []string,
 	loopLines []string,
 	minTotal int,
@@ -272,6 +388,7 @@ func buildLayParStageHelperC(
 		init   string
 	}
 	var fields []ctxField
+	var constLocalDecls []string
 	seenName := map[string]bool{}
 	addField := func(name, decl, unpack, init string) {
 		if name == "" || seenName[name] {
@@ -326,6 +443,23 @@ func buildLayParStageHelperC(
 			continue
 		}
 		shC := DefaultConcreteShape(sh)
+		if cv, hasConst := constHostVals[hv]; hasConst {
+			if cInit, okInit := formatConstHostValC(cv, shC, target); okInit {
+				seenName[hv] = true
+				seenName[hv+"_flt"] = true
+				seenName[hv+"_eflt"] = true
+				if sz, _ := LayElemLayout(shC, target); sz > 0 {
+					cTy := reg.cType(shC)
+					constLocalDecls = append(constLocalDecls, fmt.Sprintf("const %s %s = %s; (void)%s;", cTy, hv, cInit, hv))
+				}
+				constLocalDecls = append(constLocalDecls, fmt.Sprintf("const uint32_t %s_flt = 0u; (void)%s_flt;", hv, hv))
+				if isCompositeHostFaultShape(shC) {
+					fTy := reg.faultType(shC)
+					constLocalDecls = append(constLocalDecls, fmt.Sprintf("const %s %s_eflt = {0}; (void)%s_eflt;", fTy, hv, hv))
+				}
+				continue
+			}
+		}
 		if sz, _ := LayElemLayout(shC, target); sz > 0 {
 			cTy := reg.cType(shC)
 			addField(hv,
@@ -371,13 +505,20 @@ func buildLayParStageHelperC(
 	for _, f := range fields {
 		fmt.Fprintf(&sb, "    %s\n", f.unpack)
 	}
+	for _, cd := range constLocalDecls {
+		fmt.Fprintf(&sb, "    %s\n", cd)
+	}
 	for _, cl := range constLines {
 		fmt.Fprintf(&sb, "    %s\n", strings.TrimSpace(cl))
 	}
+	sb.WriteString("    uint32_t _chunk_flt = 0u;\n")
 	sb.WriteString("    for (int _gid = _start; _gid < _end; _gid++) {\n")
 	for _, ln := range loopLines {
 		fmt.Fprintf(&sb, "        %s\n", strings.TrimLeft(ln, " "))
 	}
+	sb.WriteString("    }\n")
+	sb.WriteString("    if (__builtin_expect(_chunk_flt != 0u, 0) && fault_bits != NULL) {\n")
+	sb.WriteString("        __atomic_fetch_or(fault_bits, _chunk_flt, __ATOMIC_RELAXED);\n")
 	sb.WriteString("    }\n")
 	sb.WriteString("}")
 
