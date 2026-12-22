@@ -646,6 +646,60 @@ func emitActiveLenShift3DFaultLinesMetal(views []*LayBufView, lenExpr string, hv
 	return lines
 }
 
+// Conservative Metal thread-stack budget for run-local `_hl*` temporaries inside a fused
+// 1-thread `LayStmtHost` kernel. Any single temp exceeding `swiftMaxHostLocalVarBytes` or
+// pushing a fused kernel past `swiftMaxHostRunStackBytes` stays in `_hostBuf`.
+const (
+	swiftMaxHostLocalVarBytes = 1024
+	swiftMaxHostRunStackBytes = 4096
+)
+
+func applySwiftHostStackBudget(plan *LayKernelPlan, escaping map[string]bool) {
+	var walk func(stmts []LayStmt)
+	walk = func(stmts []LayStmt) {
+		for i := 0; i < len(stmts); {
+			if stmts[i].Kind == LayStmtHost {
+				j := i + 1
+				for j < len(stmts) && stmts[j].Kind == LayStmtHost {
+					j++
+				}
+				usedStack := 0
+				seenLocal := map[string]bool{}
+				for k := i; k < j; k++ {
+					ohv := stmts[k].OutHostVar
+					if ohv == "" || escaping[ohv] || seenLocal[ohv] {
+						continue
+					}
+					shC := DefaultConcreteShape(plan.HostShapes[ohv])
+					sz, _ := LayElemLayout(shC, TargetMetal)
+					varBytes := sz + 4
+					if isCompositeHostFaultShape(shC) {
+						varBytes += 4 * hostFaultWordCount(shC)
+					}
+					if varBytes > swiftMaxHostLocalVarBytes || usedStack+varBytes > swiftMaxHostRunStackBytes {
+						escaping[ohv] = true
+						continue
+					}
+					seenLocal[ohv] = true
+					usedStack += varBytes
+				}
+				i = j
+				continue
+			}
+			st := stmts[i]
+			i++
+			walk(st.ThenStmts)
+			walk(st.ElseStmts)
+			walk(st.KrylovOpStmts)
+			walk(st.KrylovPreStmts)
+			walk(st.ConvStepStmts)
+			walk(st.EvolveStepStmts)
+			walk(st.EvolveBwdStepStmts)
+		}
+	}
+	walk(plan.Stmts)
+}
+
 func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName string) (*swiftKernelMetalPlan, error) {
 	// 1. Register all value types referenced by `plan` in `b.mslReg`:
 	for _, in := range plan.Inputs {
@@ -681,8 +735,10 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 	}
 
 	// 2. Compute deterministic GPU-resident host-state byte offsets for escaping host vars only
-	// (run-local `LayStmtHost` temps live on the Metal thread stack, shrinking `_hostBuf` and enabling shader dedup):
+	// (run-local `LayStmtHost` temps within Metal's thread-stack budget live on the thread stack,
+	// while large or over-budget temps stay in `_hostBuf` so module init never overflows stack space):
 	escapingHostVar := computeLayEscapingHostVarsWithMinRun(plan, 1)
+	applySwiftHostStackBudget(plan, escapingHostVar)
 	hsName := fnName + "_hs_t"
 	dimOffsets := map[string]int{}
 	valOffsets := map[string]int{}
