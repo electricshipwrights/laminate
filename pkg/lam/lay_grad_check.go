@@ -279,7 +279,9 @@ func verifyLayProblemGrad(
 	if sdk != "" {
 		cArgs = append(cArgs, "-isysroot", sdk)
 	}
-	cArgs = append(cArgs, "-O3", "-ffp-contract=off", "-o", fdBin, primalCFile, vjpCFile, mainCFile, "-lm")
+	// Use `-O1` (still strict IEEE-754 with `-ffp-contract=off`) for the FD harness: test fixtures
+	// are small grids where `-O3` spends far more time in LLVM optimization passes than FD execution.
+	cArgs = append(cArgs, "-O1", "-ffp-contract=off", "-o", fdBin, primalCFile, vjpCFile, mainCFile, "-lm")
 	if out, err := exec.Command(cc, cArgs...).CombinedOutput(); err != nil {
 		res.Error = fmt.Sprintf("clang .lay C99 FD harness compile failed: %v\n%s", err, string(out))
 		return nil

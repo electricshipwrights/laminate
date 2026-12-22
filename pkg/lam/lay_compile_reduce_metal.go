@@ -2,7 +2,9 @@ package lam
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -562,7 +564,7 @@ func emitLayInjectHelperC(
 
 	var sb strings.Builder
 	sb.WriteString(stateDecl + "\n\n")
-	fmt.Fprintf(&sb, "static void %s(%s) {\n", helperName, strings.Join(params, ", "))
+	fmt.Fprintf(&sb, "LAM_NOINLINE static void %s(%s) {\n", helperName, strings.Join(params, ", "))
 	fmt.Fprintf(&sb, "    const int _n = (%s);\n", nExpr)
 	if allowZero {
 		sb.WriteString("    if (_n < 0) { *out_flt = LAM_FAULT_OOB; *fault_bits |= LAM_FAULT_OOB; return; }\n")
@@ -889,7 +891,7 @@ func emitLayReduce2DHelperC(
 
 	var sb strings.Builder
 	sb.WriteString(stateDecl + "\n\n")
-	fmt.Fprintf(&sb, "static void %s(%s) {\n", helperName, strings.Join(params, ", "))
+	fmt.Fprintf(&sb, "LAM_NOINLINE static void %s(%s) {\n", helperName, strings.Join(params, ", "))
 	fmt.Fprintf(&sb, "    const int _mLen = (%s);\n    const int _pLen = (%s);\n", mExpr, pExpr)
 	if allowZero {
 		sb.WriteString("    if (_mLen < 0 || _pLen < 0) { *fault_bits |= LAM_FAULT_OOB; return; }\n")
@@ -1048,6 +1050,72 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 		mslKernels = append(mslKernels, code)
 		return idx
 	}
+	mslStageDedup := map[string]int{}
+	registerDedupMetalShader := func(kName, ksWithPlaceholder string, comp *compiler) int {
+		const placeholder = "__LAM_MTL_STAGE__"
+		var keyBuf strings.Builder
+		keyBuf.WriteString(ksWithPlaceholder)
+		keyBuf.WriteString("\n--CONSTS--\n")
+		for _, d := range comp.fileConstDecls {
+			keyBuf.WriteString(d)
+			keyBuf.WriteByte('\n')
+		}
+		sum := sha256.Sum256([]byte(keyBuf.String()))
+		key := hex.EncodeToString(sum[:])
+		if existingIdx, ok := mslStageDedup[key]; ok {
+			return existingIdx
+		}
+		finalKS := strings.ReplaceAll(ksWithPlaceholder, placeholder, kName)
+		for _, d := range comp.fileConstDecls {
+			rd := strings.ReplaceAll(d, placeholder, kName)
+			if !seenMSLConst[rd] {
+				seenMSLConst[rd] = true
+				mslConstDecls = append(mslConstDecls, rd)
+			}
+		}
+		idx := addStageShader(kName, finalKS)
+		mslStageDedup[key] = idx
+		return idx
+	}
+	mslStagePairDedup := map[string][2]int{}
+	registerDedupMetalStagePair := func(kBase, combinedWithPlaceholder string, constDecls []string) (int, int) {
+		const placeholder = "__LAM_MTL_STAGE__"
+		var keyBuf strings.Builder
+		keyBuf.WriteString(combinedWithPlaceholder)
+		keyBuf.WriteString("\n--CONSTS--\n")
+		for _, d := range constDecls {
+			keyBuf.WriteString(d)
+			keyBuf.WriteByte('\n')
+		}
+		sum := sha256.Sum256([]byte(keyBuf.String()))
+		key := hex.EncodeToString(sum[:])
+		if pair, ok := mslStagePairDedup[key]; ok {
+			return pair[0], pair[1]
+		}
+		finalKS := strings.ReplaceAll(combinedWithPlaceholder, placeholder, kBase)
+		for _, d := range constDecls {
+			rd := strings.ReplaceAll(d, placeholder, kBase)
+			if !seenMSLConst[rd] {
+				seenMSLConst[rd] = true
+				mslConstDecls = append(mslConstDecls, rd)
+			}
+		}
+		p1Name := kBase + "_p1"
+		p2Name := kBase + "_p2"
+		pso1 := len(stageNames)
+		stageNames = append(stageNames, p1Name)
+		psoIdxByName[p1Name] = pso1
+		pso2 := len(stageNames)
+		stageNames = append(stageNames, p2Name)
+		psoIdxByName[p2Name] = pso2
+		mslKernels = append(mslKernels, finalKS)
+		mslStagePairDedup[key] = [2]int{pso1, pso2}
+		return pso1, pso2
+	}
+
+	var hostHelpers []string
+	hostHelperDedup := map[string]string{}
+	escapingHostVar := computeLayEscapingHostVars(plan)
 
 	outPtrByBufID := map[string]string{}
 	outPtrByHostVar := map[string][]string{}
@@ -1114,9 +1182,50 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	}
 
 	stageCounter := 0
+	hostRunOutliner := &layHostRunOutliner{
+		plan:            plan,
+		target:          TargetCEmu,
+		reg:             hostReg,
+		fnName:          fnName,
+		escapingHostVar: escapingHostVar,
+		bufArgExpr: func(bid, cTy string) string {
+			return fmt.Sprintf("(const %s*)[%s contents]", cTy, bid)
+		},
+		stageCounter:   &stageCounter,
+		stageDedup:     hostHelperDedup,
+		helpers:        &hostHelpers,
+		seenConstDecl:  seenHostConst,
+		fileConstDecls: &hostConstDecls,
+		usesDF64:       &hostUsesDF64,
+	}
+
 	var emitStmtsMetal func(stmts []LayStmt, indent int) error
 	emitStmtsMetal = func(stmts []LayStmt, indent int) error {
-		for _, st := range stmts {
+		for stmtIdx := 0; stmtIdx < len(stmts); stmtIdx++ {
+			if stmts[stmtIdx].Kind == LayStmtHost {
+				runEnd := stmtIdx + 1
+				for runEnd < len(stmts) && stmts[runEnd].Kind == LayStmtHost {
+					runEnd++
+				}
+				if runEnd-stmtIdx >= layMinOutlinedHostRun {
+					needFlush := false
+					for k := stmtIdx; k < runEnd; k++ {
+						if len(stmts[k].HostBufCaps) > 0 {
+							needFlush = true
+							break
+						}
+					}
+					if needFlush {
+						emitHost(indent, "lam_flush_gpu(&cb, &enc);")
+					}
+					if err := hostRunOutliner.emitRun(stmts[stmtIdx:runEnd], indent, emitHost); err != nil {
+						return err
+					}
+					stmtIdx = runEnd - 1
+					continue
+				}
+			}
+			st := stmts[stmtIdx]
 			switch st.Kind {
 			case LayStmtHost:
 				if len(st.HostBufCaps) > 0 {
@@ -1206,19 +1315,12 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				if st.Kind == LayStmtMatView {
 					views = []*LayBufView{st.SrcView}
 				}
-				shaderSrc, hostDisp, df64Used, cDecls, err := buildMetal1DStage(plan, st, mslReg, hostReg, kName, views, addStageShader)
+				hostDisp, df64Used, err := buildMetal1DStage(plan, st, mslReg, hostReg, kName, views, registerDedupMetalShader)
 				if err != nil {
 					return err
 				}
-				_ = shaderSrc
 				if df64Used {
 					mslUsesDF64 = true
-				}
-				for _, cd := range cDecls {
-					if !seenMSLConst[cd] {
-						seenMSLConst[cd] = true
-						mslConstDecls = append(mslConstDecls, cd)
-					}
 				}
 				for _, ln := range hostDisp {
 					emitHost(indent, "%s", ln)
@@ -1230,18 +1332,12 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				}
 				stageCounter++
 				kName := fmt.Sprintf("%s_unz%d", fnName, stageCounter)
-				hostDisp, df64Used, cDecls, err := buildMetalUnzip1DStage(plan, st, mslReg, hostReg, kName, addStageShader)
+				hostDisp, df64Used, err := buildMetalUnzip1DStage(plan, st, mslReg, hostReg, kName, registerDedupMetalShader)
 				if err != nil {
 					return err
 				}
 				if df64Used {
 					mslUsesDF64 = true
-				}
-				for _, cd := range cDecls {
-					if !seenMSLConst[cd] {
-						seenMSLConst[cd] = true
-						mslConstDecls = append(mslConstDecls, cd)
-					}
 				}
 				for _, ln := range hostDisp {
 					emitHost(indent, "%s", ln)
@@ -1250,7 +1346,7 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 			case LayStmtInject:
 				stageCounter++
 				kBase := fmt.Sprintf("%s_inj%d", fnName, stageCounter)
-				hostDisp, df64MSL, df64Host, cDecls, err := buildMetalInjectStage(plan, st, mslReg, hostReg, kBase, addStageShader)
+				hostDisp, df64MSL, df64Host, err := buildMetalInjectStage(plan, st, mslReg, hostReg, kBase, registerDedupMetalStagePair)
 				if err != nil {
 					return err
 				}
@@ -1259,12 +1355,6 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				}
 				if df64Host {
 					hostUsesDF64 = true
-				}
-				for _, cd := range cDecls {
-					if !seenMSLConst[cd] {
-						seenMSLConst[cd] = true
-						mslConstDecls = append(mslConstDecls, cd)
-					}
 				}
 				for _, ln := range hostDisp {
 					emitHost(indent, "%s", ln)
@@ -1277,18 +1367,12 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				ensureMTLBufAllocated(indent, st.OutBufID, st.AccShape, st.OuterView.Dim)
 				stageCounter++
 				kBase := fmt.Sprintf("%s_r2d%d", fnName, stageCounter)
-				hostDisp, df64MSL, cDecls, err := buildMetalReduce2DStage(plan, st, mslReg, hostReg, kBase, addStageShader)
+				hostDisp, df64MSL, err := buildMetalReduce2DStage(plan, st, mslReg, hostReg, kBase, registerDedupMetalStagePair)
 				if err != nil {
 					return err
 				}
 				if df64MSL {
 					mslUsesDF64 = true
-				}
-				for _, cd := range cDecls {
-					if !seenMSLConst[cd] {
-						seenMSLConst[cd] = true
-						mslConstDecls = append(mslConstDecls, cd)
-					}
 				}
 				for _, ln := range hostDisp {
 					emitHost(indent, "%s", ln)
@@ -1412,18 +1496,12 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				ensureMTLBufAllocated(indent, st.OutBufID, st.OutElemShape, st.OutDim)
 				stageCounter++
 				kName := fmt.Sprintf("%s_sca%d", fnName, stageCounter)
-				hostDisp, df64MSL, cDecls, err := buildMetalScatterAddStage(plan, st, mslReg, hostReg, kName, addStageShader)
+				hostDisp, df64MSL, err := buildMetalScatterAddStage(plan, st, mslReg, hostReg, kName, registerDedupMetalShader)
 				if err != nil {
 					return err
 				}
 				if df64MSL {
 					mslUsesDF64 = true
-				}
-				for _, cd := range cDecls {
-					if !seenMSLConst[cd] {
-						seenMSLConst[cd] = true
-						mslConstDecls = append(mslConstDecls, cd)
-					}
 				}
 				for _, ln := range hostDisp {
 					emitHost(indent, "%s", ln)
@@ -1564,6 +1642,7 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 
 	var drv strings.Builder
 	drv.WriteString("#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\n#include <math.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
+	drv.WriteString("#if defined(__GNUC__) || defined(__clang__)\n#define LAM_NOINLINE __attribute__((noinline))\n#else\n#define LAM_NOINLINE\n#endif\n")
 	drv.WriteString(cEmuRuntimeHelpers)
 	if hostUsesDF64 {
 		drv.WriteString(cEmuDF64Runtime)
@@ -1583,6 +1662,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	}
 	for _, cd := range hostConstDecls {
 		drv.WriteString(cd + "\n")
+	}
+	for _, hh := range hostHelpers {
+		drv.WriteString("\n" + hh + "\n")
 	}
 	drv.WriteString(`
 static inline void lam_ensure_gpu(id<MTLCommandQueue> queue, id<MTLCommandBuffer>* cb, id<MTLComputeCommandEncoder>* enc) {
@@ -1641,6 +1723,9 @@ static inline void lam_bind_args(id<MTLComputeCommandEncoder> enc, id<MTLDevice>
 	}
 	sort.Strings(hostVarKeys)
 	for _, hv := range hostVarKeys {
+		if !escapingHostVar[hv] {
+			continue
+		}
 		shC := DefaultConcreteShape(plan.HostShapes[hv])
 		isABIIn := false
 		for _, in := range plan.Inputs {
@@ -1649,15 +1734,20 @@ static inline void lam_bind_args(id<MTLComputeCommandEncoder> enc, id<MTLDevice>
 				break
 			}
 		}
+		var dl strings.Builder
+		dl.WriteString("    ")
 		if !isABIIn {
 			if sz, _ := LayElemLayout(shC, TargetCEmu); sz > 0 {
-				fmt.Fprintf(&drv, "    %s %s;\n    memset(&%s, 0, sizeof(%s));\n", hostReg.cType(shC), hv, hv, hv)
+				cTy := hostReg.cType(shC)
+				fmt.Fprintf(&dl, "%s %s = %s; ", cTy, hv, layCZeroInit(cTy))
 			}
 		}
-		fmt.Fprintf(&drv, "    uint32_t %s_flt = 0u;\n", hv)
+		fmt.Fprintf(&dl, "uint32_t %s_flt = 0u;", hv)
 		if isCompositeHostFaultShape(shC) {
-			fmt.Fprintf(&drv, "    %s %s_eflt;\n    memset(&%s_eflt, 0, sizeof(%s_eflt));\n", hostReg.faultType(shC), hv, hv, hv)
+			fmt.Fprintf(&dl, " %s %s_eflt = {0};", hostReg.faultType(shC), hv)
 		}
+		dl.WriteByte('\n')
+		drv.WriteString(dl.String())
 	}
 	for _, dp := range plan.DimParams {
 		if hv, ok := plan.DimHostVars[dp]; ok {
@@ -1695,14 +1785,270 @@ static inline void lam_bind_args(id<MTLComputeCommandEncoder> enc, id<MTLDevice>
 	}, nil
 }
 
+type metalStageIBSpec struct {
+	mslType string
+	bufID   string
+}
+
+type metalStageHVSpec struct {
+	hasVal       bool
+	mslValType   string
+	hostValType  string
+	hasEflt      bool
+	mslEfltType  string
+	hostEfltType string
+	hv           string
+}
+
+type metalStageCanon struct {
+	dAtoms        []string
+	ibSpecs       []metalStageIBSpec
+	hSpecs        []metalStageHVSpec
+	canonPhysBufs []string
+	hvExpr        func(string) string
+	bufExpr       func(string) string
+	dimExpr       func(string) string
+}
+
+func newMetalStageCanon(
+	plan *LayKernelPlan,
+	mslReg, hostReg *layCTypeReg,
+	views []*LayBufView,
+	hostCaps []string,
+	bufCaps []LayCapturedBuf,
+	extraHostVars ...string,
+) *metalStageCanon {
+	mc := &metalStageCanon{}
+	dimAtoms := collectViewDimAtoms(views, bufCaps)
+	dimMap := make(map[string]string, len(dimAtoms))
+	for i, a := range dimAtoms {
+		dimMap[a] = fmt.Sprintf("_args._d%d", i)
+		mc.dAtoms = append(mc.dAtoms, a)
+	}
+
+	physBufs := collectViewPhysBufs(views, bufCaps)
+	bufMap := make(map[string]string, len(physBufs))
+	for _, bid := range physBufs {
+		meta := plan.Bufs[bid]
+		if sz, _ := LayElemLayout(meta.ElemShape, TargetMetal); sz > 0 {
+			cn := fmt.Sprintf("_ib%d", len(mc.ibSpecs))
+			bufMap[bid] = cn
+			mc.canonPhysBufs = append(mc.canonPhysBufs, cn)
+			mc.ibSpecs = append(mc.ibSpecs, metalStageIBSpec{
+				mslType: mslReg.cType(meta.ElemShape),
+				bufID:   bid,
+			})
+		}
+	}
+
+	hostVars := collectViewHostVars(views, hostCaps)
+	seenHV := make(map[string]bool, len(hostVars)+len(extraHostVars))
+	for _, hv := range hostVars {
+		seenHV[hv] = true
+	}
+	for _, hv := range extraHostVars {
+		if hv != "" && !seenHV[hv] {
+			seenHV[hv] = true
+			hostVars = append(hostVars, hv)
+		}
+	}
+	for _, bc := range bufCaps {
+		if bc.Dim.HostVar != "" && !seenHV[bc.Dim.HostVar] {
+			seenHV[bc.Dim.HostVar] = true
+			hostVars = append(hostVars, bc.Dim.HostVar)
+		}
+	}
+	hvMap := make(map[string]string, len(hostVars))
+	for i, hv := range hostVars {
+		hvMap[hv] = fmt.Sprintf("_args._h%d", i)
+		shC := DefaultConcreteShape(plan.HostShapes[hv])
+		sz, _ := LayElemLayout(shC, TargetMetal)
+		hsp := metalStageHVSpec{hv: hv}
+		if sz > 0 {
+			hsp.hasVal = true
+			hsp.mslValType = mslReg.cType(shC)
+			hsp.hostValType = hostReg.cType(shC)
+		}
+		if isCompositeHostFaultShape(shC) {
+			hsp.hasEflt = true
+			hsp.mslEfltType = mslReg.faultType(shC)
+			hsp.hostEfltType = hostReg.faultType(shC)
+		}
+		mc.hSpecs = append(mc.hSpecs, hsp)
+	}
+
+	mc.hvExpr = func(hv string) string {
+		if cn, ok := hvMap[hv]; ok {
+			return cn
+		}
+		return "_args." + hv
+	}
+	mc.bufExpr = func(bid string) string {
+		if cn, ok := bufMap[bid]; ok {
+			return cn
+		}
+		return bid
+	}
+	mc.dimExpr = func(a string) string {
+		if cn, ok := dimMap[a]; ok {
+			return cn
+		}
+		return "_args.dim_" + sanitizeABIIdent(a)
+	}
+	return mc
+}
+
+func (mc *metalStageCanon) finalize(
+	comp *compiler,
+	stageNHostExpr string,
+) (
+	mslArgFields []string,
+	hostArgFields []string,
+	hostAssigns []string,
+	mslBufParams []string,
+	hostBindLines []string,
+	nextBufSlot int,
+) {
+	return mc.finalizeMulti(
+		[]*compiler{comp},
+		[]string{"    int _stage_n;"},
+		[]string{"    int32_t _stage_n;"},
+		[]string{fmt.Sprintf("_a._stage_n = (%s);", stageNHostExpr)},
+	)
+}
+
+func (mc *metalStageCanon) finalizeMulti(
+	comps []*compiler,
+	leadingMSL []string,
+	leadingHost []string,
+	leadingAssigns []string,
+) (
+	mslArgFields []string,
+	hostArgFields []string,
+	hostAssigns []string,
+	mslBufParams []string,
+	hostBindLines []string,
+	nextBufSlot int,
+) {
+	dOldToNew := map[int]int{}
+	ibOldToNew := map[int]int{}
+	hOldToNew := map[int]int{}
+	var dOrder, ibOrder, hOrder []int
+
+	scanLine := func(ln string) {
+		for _, m := range reStageParamTok.FindAllStringSubmatch(ln, -1) {
+			idx, _ := strconv.Atoi(m[2])
+			switch m[1] {
+			case "_d":
+				if idx < len(mc.dAtoms) {
+					if _, ok := dOldToNew[idx]; !ok {
+						dOldToNew[idx] = len(dOrder)
+						dOrder = append(dOrder, idx)
+					}
+				}
+			case "_ib":
+				if idx < len(mc.ibSpecs) {
+					if _, ok := ibOldToNew[idx]; !ok {
+						ibOldToNew[idx] = len(ibOrder)
+						ibOrder = append(ibOrder, idx)
+					}
+				}
+			case "_h":
+				if idx < len(mc.hSpecs) {
+					if _, ok := hOldToNew[idx]; !ok {
+						hOldToNew[idx] = len(hOrder)
+						hOrder = append(hOrder, idx)
+					}
+				}
+			}
+		}
+	}
+	for _, comp := range comps {
+		for _, cl := range comp.constLines {
+			scanLine(cl)
+		}
+		for _, ln := range comp.lines {
+			scanLine(ln)
+		}
+	}
+	rewriteLine := func(ln string) string {
+		return reStageParamTok.ReplaceAllStringFunc(ln, func(tok string) string {
+			m := reStageParamTok.FindStringSubmatch(tok)
+			if m == nil {
+				return tok
+			}
+			idx, _ := strconv.Atoi(m[2])
+			switch m[1] {
+			case "_d":
+				if nIdx, ok := dOldToNew[idx]; ok {
+					return fmt.Sprintf("_d%d%s", nIdx, m[3])
+				}
+			case "_ib":
+				if nIdx, ok := ibOldToNew[idx]; ok {
+					return fmt.Sprintf("_ib%d%s", nIdx, m[3])
+				}
+			case "_h":
+				if nIdx, ok := hOldToNew[idx]; ok {
+					return fmt.Sprintf("_h%d%s", nIdx, m[3])
+				}
+			}
+			return tok
+		})
+	}
+	for _, comp := range comps {
+		for i, cl := range comp.constLines {
+			comp.constLines[i] = rewriteLine(cl)
+		}
+		for i, ln := range comp.lines {
+			comp.lines[i] = rewriteLine(ln)
+		}
+	}
+
+	mslArgFields = append(mslArgFields, leadingMSL...)
+	hostArgFields = append(hostArgFields, leadingHost...)
+	hostAssigns = append(hostAssigns, leadingAssigns...)
+
+	for newIdx, oldIdx := range dOrder {
+		dn := "dim_" + sanitizeABIIdent(mc.dAtoms[oldIdx])
+		mslArgFields = append(mslArgFields, fmt.Sprintf("    int _d%d;", newIdx))
+		hostArgFields = append(hostArgFields, fmt.Sprintf("    int32_t _d%d;", newIdx))
+		hostAssigns = append(hostAssigns, fmt.Sprintf("_a._d%d = %s;", newIdx, dn))
+	}
+	for newIdx, oldIdx := range hOrder {
+		hs := mc.hSpecs[oldIdx]
+		if hs.hasVal {
+			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s _h%d;", hs.mslValType, newIdx))
+			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s _h%d;", hs.hostValType, newIdx))
+			hostAssigns = append(hostAssigns, fmt.Sprintf("_a._h%d = %s;", newIdx, hs.hv))
+		}
+		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint _h%d_flt;", newIdx))
+		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t _h%d_flt;", newIdx))
+		hostAssigns = append(hostAssigns, fmt.Sprintf("_a._h%d_flt = %s_flt;", newIdx, hs.hv))
+		if hs.hasEflt {
+			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s _h%d_eflt;", hs.mslEfltType, newIdx))
+			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s _h%d_eflt;", hs.hostEfltType, newIdx))
+			hostAssigns = append(hostAssigns, fmt.Sprintf("_a._h%d_eflt = %s_eflt;", newIdx, hs.hv))
+		}
+	}
+
+	bufIdx := 0
+	for newIdx, oldIdx := range ibOrder {
+		ibs := mc.ibSpecs[oldIdx]
+		mslBufParams = append(mslBufParams, fmt.Sprintf("    device const %s* _ib%d [[buffer(%d)]],", ibs.mslType, newIdx, bufIdx))
+		hostBindLines = append(hostBindLines, fmt.Sprintf("[enc setBuffer:%s offset:0 atIndex:%d];", ibs.bufID, bufIdx))
+		bufIdx++
+	}
+	return mslArgFields, hostArgFields, hostAssigns, mslBufParams, hostBindLines, bufIdx
+}
+
 func buildMetal1DStage(
 	plan *LayKernelPlan,
 	st LayStmt,
 	mslReg, hostReg *layCTypeReg,
 	kName string,
 	views []*LayBufView,
-	registerStage func(name, code string) int,
-) (shaderSrc string, hostLines []string, usesDF64 bool, constDecls []string, err error) {
+	registerStage func(name, ksWithPlaceholder string, comp *compiler) int,
+) (hostLines []string, usesDF64 bool, err error) {
 	allowZero := plan.Corpus != nil && plan.Corpus.Dialect == ast.DialectScala
 	comp := newCompiler(plan.Corpus, TargetMetal)
 	var peRes *PEResult
@@ -1719,91 +2065,40 @@ func buildMetal1DStage(
 			ForbidRuntimeBufferLoops: true,
 		})
 		if err != nil {
-			return "", nil, false, nil, err
+			return nil, false, err
 		}
 		comp = newCompiler(peRes.Corpus, TargetMetal)
 		comp.knownConsts = peRes.KnownConsts
 	}
-	comp.fnName = kName
+	const placeholder = "__LAM_MTL_STAGE__"
+	comp.fnName = placeholder
 
-	physBufs := collectViewPhysBufs(views, st.BufCaps)
-	hostVars := collectViewHostVars(views, st.HostCaps)
-
-	// Pack all scalar arguments (dims, stage_n, hostVars + hostVar_flts) into ONE `constant` parameter struct `[[buffer(k)]]`
-	// so we never exceed Metal's 31-buffer argument table limit even with dozens of captured scalars!
-	argsStruct := kName + "_args_t"
-	var mslArgFields []string
-	var hostArgFields []string
-	var hostAssigns []string
-	for _, dp := range plan.DimParams {
-		dn := "dim_" + sanitizeABIIdent(dp)
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    int %s;", dn))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    int32_t %s;", dn))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", dn, dn))
-	}
-	mslArgFields = append(mslArgFields, "    int _stage_n;")
-	hostArgFields = append(hostArgFields, "    int32_t _stage_n;")
+	mc := newMetalStageCanon(plan, mslReg, hostReg, views, st.HostCaps, st.BufCaps)
 	nExprHost := layDimCExpr(st.OutDim, func(hv string) string { return hv })
-	hostAssigns = append(hostAssigns, fmt.Sprintf("_a._stage_n = (%s);", nExprHost))
-
-	for _, hv := range hostVars {
-		shC := DefaultConcreteShape(plan.HostShapes[hv])
-		if sz, _ := LayElemLayout(shC, TargetMetal); sz > 0 {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s;", mslReg.cType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s;", hostReg.cType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", hv, hv))
-		}
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
-		if isCompositeHostFaultShape(shC) {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
-		}
-	}
-
-	mslHostExpr := func(hv string) string { return "_args." + hv }
-	mslDimExpr := func(d LayDim) string {
-		if d.HostVar != "" {
-			return "_args." + d.HostVar
-		}
-		if d.Concrete > 0 {
-			return strconv.Itoa(d.Concrete)
-		}
-		parts := make([]string, len(d.Atoms))
-		for i, a := range d.Atoms {
-			if _, err := strconv.Atoi(a); err == nil {
-				parts[i] = a
-			} else {
-				parts[i] = "_args.dim_" + sanitizeABIIdent(a)
-			}
-		}
-		return "(" + strings.Join(parts, " * ") + ")"
-	}
 
 	var resSym SymVal
 	if st.Kind == LayStmtMatView {
-		resSym, err = readLayViewElemSym(comp, mslReg, st.SrcView, "((int)gid)", "_args._stage_n", mslHostExpr)
+		resSym, err = readLayViewElemSymWithMap(comp, mslReg, st.SrcView, "((int)gid)", "_args._stage_n", mc.hvExpr, mc.bufExpr, mc.dimExpr)
 		if err != nil {
-			return "", nil, false, nil, err
+			return nil, false, err
 		}
 	} else {
 		env := &symEnv{vars: make(map[string]SymVal)}
 		for i, bp := range st.BlockPars {
-			vs, vErr := readLayViewElemSym(comp, mslReg, views[i], "((int)gid)", "_args._stage_n", mslHostExpr)
+			vs, vErr := readLayViewElemSymWithMap(comp, mslReg, views[i], "((int)gid)", "_args._stage_n", mc.hvExpr, mc.bufExpr, mc.dimExpr)
 			if vErr != nil {
-				return "", nil, false, nil, vErr
+				return nil, false, vErr
 			}
 			env.vars[bp] = vs
 		}
 		for i, hc := range st.HostCaps {
-			env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
+			ch := mc.hvExpr(hc)
+			env.vars[layHostCapParam(hc)] = readHostVarSym(comp, ch, ch+"_flt", ch+"_eflt", st.HostCapShapes[i])
 		}
 		for _, bc := range st.BufCaps {
-			bLen := mslDimExpr(bc.Dim)
+			bLen := layDimShaderExprWithMap(comp, bc.Dim, mc.hvExpr, mc.dimExpr)
 			elSh := bc.ElemShape
-			bID := bc.BufID
+			bName := mc.bufExpr(bc.BufID)
 			env.vars[bc.VarName] = SymVal{
 				Kind:  KindArray,
 				Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
@@ -1812,14 +2107,14 @@ func buildMetal1DStage(
 					LenExpr:   bLen,
 					ElemShape: elSh,
 					ElemAt: func(cc *compiler, idx string) (SymVal, error) {
-						return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bID, idx), bLen, elSh), nil
+						return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
 					},
 				},
 			}
 		}
 		resSym, err = comp.evalBody(peRes.Body, env)
 		if err != nil {
-			return "", nil, false, nil, err
+			return nil, false, err
 		}
 	}
 
@@ -1828,30 +2123,24 @@ func buildMetal1DStage(
 	outSz, _ := LayElemLayout(st.OutElemShape, TargetMetal)
 	if outSz > 0 {
 		if err := writeSymToTypedLVal(comp, "out_buf[gid]", resSym, st.OutElemShape, &faults); err != nil {
-			return "", nil, false, nil, err
+			return nil, false, err
 		}
 	} else if resSym.FaultExpr != "" {
 		faults = append(faults, resSym.FaultExpr)
 	}
-	comp.emitThreadFaultCommit(faults, physBufs...)
+	comp.emitThreadFaultCommit(faults, mc.canonPhysBufs...)
 	if comp.usesDF64 || comp.hasHoistedDF64 {
 		usesDF64 = true
 	}
-	constDecls = append(constDecls, comp.fileConstDecls...)
 
-	// Build Metal kernel definition:
+	mslArgFields, hostArgFields, hostAssigns, mslBufParams, bindLines, bufIdx := mc.finalize(comp, nExprHost)
+
+	argsStruct := placeholder + "_args_t"
 	var ks strings.Builder
 	ks.WriteString("typedef struct {\n" + strings.Join(mslArgFields, "\n") + "\n} " + argsStruct + ";\n\n")
-	fmt.Fprintf(&ks, "kernel void %s(\n", kName)
-	bufIdx := 0
-	var bindLines []string
-	for _, bid := range physBufs {
-		meta := plan.Bufs[bid]
-		if sz, _ := LayElemLayout(meta.ElemShape, TargetMetal); sz > 0 {
-			fmt.Fprintf(&ks, "    device const %s* %s [[buffer(%d)]],\n", mslReg.cType(meta.ElemShape), bid, bufIdx)
-			bindLines = append(bindLines, fmt.Sprintf("[enc setBuffer:%s offset:0 atIndex:%d];", bid, bufIdx))
-			bufIdx++
-		}
+	fmt.Fprintf(&ks, "kernel void %s(\n", placeholder)
+	for _, bp := range mslBufParams {
+		ks.WriteString(bp + "\n")
 	}
 	if outSz > 0 {
 		fmt.Fprintf(&ks, "    device %s* out_buf [[buffer(%d)]],\n", mslReg.cType(st.OutElemShape), bufIdx)
@@ -1873,7 +2162,7 @@ func buildMetal1DStage(
 	}
 	ks.WriteString("}")
 
-	psoIdx := registerStage(kName, ks.String())
+	psoIdx := registerStage(kName, ks.String(), comp)
 
 	if allowZero {
 		hostLines = append(hostLines, fmt.Sprintf("if ((%s) < 0) { *(uint32_t*)[fault_buf contents] |= LAM_FAULT_OOB; } else if ((%s) == 0) {", nExprHost, nExprHost))
@@ -1884,8 +2173,8 @@ func buildMetal1DStage(
 	} else {
 		hostLines = append(hostLines, fmt.Sprintf("if ((%s) <= 0) { *(uint32_t*)[fault_buf contents] |= LAM_FAULT_OOB; } else {", nExprHost))
 	}
-	hostLines = append(hostLines, "    typedef struct {\n    "+strings.Join(hostArgFields, "\n    ")+"\n    } "+argsStruct+";")
-	hostLines = append(hostLines, fmt.Sprintf("    %s _a; memset(&_a, 0, sizeof(_a));", argsStruct))
+	hostLines = append(hostLines, "    typedef struct {\n    "+strings.Join(hostArgFields, "\n    ")+"\n    } _lam_args_t;")
+	hostLines = append(hostLines, "    _lam_args_t _a = {0};")
 	for _, ha := range hostAssigns {
 		hostLines = append(hostLines, "    "+ha)
 	}
@@ -1900,7 +2189,7 @@ func buildMetal1DStage(
 	hostLines = append(hostLines, "    [enc dispatchThreads:MTLSizeMake((NSUInteger)_a._stage_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(_tg, 1, 1)];")
 	hostLines = append(hostLines, "}")
 
-	return ks.String(), hostLines, usesDF64, constDecls, nil
+	return hostLines, usesDF64, nil
 }
 
 func buildMetalScatterAddStage(
@@ -1908,8 +2197,8 @@ func buildMetalScatterAddStage(
 	st LayStmt,
 	mslReg, hostReg *layCTypeReg,
 	kName string,
-	registerStage func(name, code string) int,
-) (hostLines []string, usesDF64 bool, constDecls []string, err error) {
+	registerStage func(name, ksWithPlaceholder string, comp *compiler) int,
+) (hostLines []string, usesDF64 bool, err error) {
 	views := st.Views
 	srcSh := DefaultConcreteShape(views[0].ElemShape)
 	peNames, peShapes := buildPlyParamList(st.BlockPars, []Shape{srcSh}, st.HostCaps, st.HostCapShapes, st.BufCaps)
@@ -1920,78 +2209,31 @@ func buildMetalScatterAddStage(
 		ForbidRuntimeBufferLoops: true,
 	})
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
+	const placeholder = "__LAM_MTL_STAGE__"
 	comp := newCompiler(peRes.Corpus, TargetMetal)
 	comp.knownConsts = peRes.KnownConsts
-	comp.fnName = kName
+	comp.fnName = placeholder
 
-	physBufs := collectViewPhysBufs(views, st.BufCaps)
-	hostVars := collectViewHostVars(views, st.HostCaps)
-
-	argsStruct := kName + "_args_t"
-	var mslArgFields, hostArgFields, hostAssigns []string
-	for _, dp := range plan.DimParams {
-		dn := "dim_" + sanitizeABIIdent(dp)
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    int %s;", dn))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    int32_t %s;", dn))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", dn, dn))
-	}
-	mslArgFields = append(mslArgFields, "    int _stage_n;")
-	hostArgFields = append(hostArgFields, "    int32_t _stage_n;")
+	mc := newMetalStageCanon(plan, mslReg, hostReg, views, st.HostCaps, st.BufCaps)
 	mExprHost := layDimCExpr(views[0].Dim, func(hv string) string { return hv })
 	nExprHost := layDimCExpr(st.OutDim, func(hv string) string { return hv })
-	hostAssigns = append(hostAssigns, fmt.Sprintf("_a._stage_n = (%s);", mExprHost))
-
-	for _, hv := range hostVars {
-		shC := DefaultConcreteShape(plan.HostShapes[hv])
-		if sz, _ := LayElemLayout(shC, TargetMetal); sz > 0 {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s;", mslReg.cType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s;", hostReg.cType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", hv, hv))
-		}
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
-		if isCompositeHostFaultShape(shC) {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
-		}
-	}
-
-	mslHostExpr := func(hv string) string { return "_args." + hv }
-	mslDimExpr := func(d LayDim) string {
-		if d.HostVar != "" {
-			return "_args." + d.HostVar
-		}
-		if d.Concrete > 0 {
-			return strconv.Itoa(d.Concrete)
-		}
-		parts := make([]string, len(d.Atoms))
-		for i, a := range d.Atoms {
-			if _, err := strconv.Atoi(a); err == nil {
-				parts[i] = a
-			} else {
-				parts[i] = "_args.dim_" + sanitizeABIIdent(a)
-			}
-		}
-		return "(" + strings.Join(parts, " * ") + ")"
-	}
 
 	env := &symEnv{vars: make(map[string]SymVal)}
-	vs, vErr := readLayViewElemSym(comp, mslReg, views[0], "((int)gid)", "_args._stage_n", mslHostExpr)
+	vs, vErr := readLayViewElemSymWithMap(comp, mslReg, views[0], "((int)gid)", "_args._stage_n", mc.hvExpr, mc.bufExpr, mc.dimExpr)
 	if vErr != nil {
-		return nil, false, nil, vErr
+		return nil, false, vErr
 	}
 	env.vars[st.BlockPars[0]] = vs
 	for i, hc := range st.HostCaps {
-		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
+		ch := mc.hvExpr(hc)
+		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, ch, ch+"_flt", ch+"_eflt", st.HostCapShapes[i])
 	}
 	for _, bc := range st.BufCaps {
-		bLen := mslDimExpr(bc.Dim)
+		bLen := layDimShaderExprWithMap(comp, bc.Dim, mc.hvExpr, mc.dimExpr)
 		elSh := bc.ElemShape
-		bID := bc.BufID
+		bName := mc.bufExpr(bc.BufID)
 		env.vars[bc.VarName] = SymVal{
 			Kind:  KindArray,
 			Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
@@ -2000,39 +2242,34 @@ func buildMetalScatterAddStage(
 				LenExpr:   bLen,
 				ElemShape: elSh,
 				ElemAt: func(cc *compiler, idx string) (SymVal, error) {
-					return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bID, idx), bLen, elSh), nil
+					return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
 				},
 			},
 		}
 	}
 	resSym, err := comp.evalBody(peRes.Body, env)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
 
 	var faults []string
 	faults = append(faults, comp.viewFaults...)
 	if err := emitScatterAddWritePairs(comp, resSym, st, "out_idxs", "out_deltas", "((int)gid)", &faults); err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
-	comp.emitThreadFaultCommit(faults, physBufs...)
+	comp.emitThreadFaultCommit(faults, mc.canonPhysBufs...)
 	if comp.usesDF64 || comp.hasHoistedDF64 {
 		usesDF64 = true
 	}
-	constDecls = append(constDecls, comp.fileConstDecls...)
 
+	mslArgFields, hostArgFields, hostAssigns, mslBufParams, bindLines, bufIdx := mc.finalize(comp, mExprHost)
+
+	argsStruct := placeholder + "_args_t"
 	var ks strings.Builder
 	ks.WriteString("typedef struct {\n" + strings.Join(mslArgFields, "\n") + "\n} " + argsStruct + ";\n\n")
-	fmt.Fprintf(&ks, "kernel void %s(\n", kName)
-	bufIdx := 0
-	var bindLines []string
-	for _, bid := range physBufs {
-		meta := plan.Bufs[bid]
-		if sz, _ := LayElemLayout(meta.ElemShape, TargetMetal); sz > 0 {
-			fmt.Fprintf(&ks, "    device const %s* %s [[buffer(%d)]],\n", mslReg.cType(meta.ElemShape), bid, bufIdx)
-			bindLines = append(bindLines, fmt.Sprintf("[enc setBuffer:%s offset:0 atIndex:%d];", bid, bufIdx))
-			bufIdx++
-		}
+	fmt.Fprintf(&ks, "kernel void %s(\n", placeholder)
+	for _, bp := range mslBufParams {
+		ks.WriteString(bp + "\n")
 	}
 	idxSlot := bufIdx
 	fmt.Fprintf(&ks, "    device int* out_idxs [[buffer(%d)]],\n", idxSlot)
@@ -2055,7 +2292,7 @@ func buildMetalScatterAddStage(
 	}
 	ks.WriteString("}")
 
-	psoIdx := registerStage(kName, ks.String())
+	psoIdx := registerStage(kName, ks.String(), comp)
 
 	leaves := layFloatLeafLayouts(st.OutElemShape, TargetMetal)
 	elemSz, _ := LayElemLayout(st.OutElemShape, TargetMetal)
@@ -2088,8 +2325,8 @@ func buildMetalScatterAddStage(
 	hostLines = append(hostLines, "            int32_t _se = (int32_t)_se64;")
 	hostLines = append(hostLines, "            id<MTLBuffer> _scIdxBuf = [dev newBufferWithLength:(NSUInteger)_se * sizeof(int32_t) options:MTLResourceStorageModeShared];")
 	hostLines = append(hostLines, fmt.Sprintf("            id<MTLBuffer> _scDelBuf = [dev newBufferWithLength:(NSUInteger)_se * (NSUInteger)%d options:MTLResourceStorageModeShared];", elemSz))
-	hostLines = append(hostLines, "            typedef struct {\n            "+strings.Join(hostArgFields, "\n            ")+"\n            } "+argsStruct+";")
-	hostLines = append(hostLines, fmt.Sprintf("            %s _a; memset(&_a, 0, sizeof(_a));", argsStruct))
+	hostLines = append(hostLines, "            typedef struct {\n            "+strings.Join(hostArgFields, "\n            ")+"\n            } _lam_args_t;")
+	hostLines = append(hostLines, "            _lam_args_t _a = {0};")
 	for _, ha := range hostAssigns {
 		hostLines = append(hostLines, "            "+ha)
 	}
@@ -2111,7 +2348,7 @@ func buildMetalScatterAddStage(
 	hostLines = append(hostLines, "    }")
 	hostLines = append(hostLines, "}")
 
-	return hostLines, usesDF64, constDecls, nil
+	return hostLines, usesDF64, nil
 }
 
 func buildMetalUnzip1DStage(
@@ -2119,53 +2356,24 @@ func buildMetalUnzip1DStage(
 	st LayStmt,
 	mslReg, hostReg *layCTypeReg,
 	kName string,
-	registerStage func(name, code string) int,
-) (hostLines []string, usesDF64 bool, constDecls []string, err error) {
+	registerStage func(name, ksWithPlaceholder string, comp *compiler) int,
+) (hostLines []string, usesDF64 bool, err error) {
 	allowZero := plan.Corpus != nil && plan.Corpus.Dialect == ast.DialectScala
+	const placeholder = "__LAM_MTL_STAGE__"
 	comp := newCompiler(plan.Corpus, TargetMetal)
-	comp.fnName = kName
+	comp.fnName = placeholder
 	views := []*LayBufView{st.SrcView}
-	physBufs := collectViewPhysBufs(views, nil)
-	hostVars := collectViewHostVars(views, nil)
-
-	argsStruct := kName + "_args_t"
-	var mslArgFields, hostArgFields, hostAssigns []string
-	for _, dp := range plan.DimParams {
-		dn := "dim_" + sanitizeABIIdent(dp)
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    int %s;", dn))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    int32_t %s;", dn))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", dn, dn))
-	}
-	mslArgFields = append(mslArgFields, "    int _stage_n;")
-	hostArgFields = append(hostArgFields, "    int32_t _stage_n;")
+	mc := newMetalStageCanon(plan, mslReg, hostReg, views, nil, nil)
 	nExprHost := layDimCExpr(st.OutDim, func(hv string) string { return hv })
-	hostAssigns = append(hostAssigns, fmt.Sprintf("_a._stage_n = (%s);", nExprHost))
 
-	for _, hv := range hostVars {
-		shC := DefaultConcreteShape(plan.HostShapes[hv])
-		if sz, _ := LayElemLayout(shC, TargetMetal); sz > 0 {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s;", mslReg.cType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s;", hostReg.cType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", hv, hv))
-		}
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
-		if isCompositeHostFaultShape(shC) {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
-		}
-	}
-
-	mslHostExpr := func(hv string) string { return "_args." + hv }
-	elSym, err := readLayViewElemSym(comp, mslReg, st.SrcView, "((int)gid)", "_args._stage_n", mslHostExpr)
+	elSym, err := readLayViewElemSymWithMap(comp, mslReg, st.SrcView, "((int)gid)", "_args._stage_n", mc.hvExpr, mc.bufExpr, mc.dimExpr)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
 	k := len(st.UnzipBufIDs)
 	parts := unpackSymTupleSlots(elSym, k)
 	var faults []string
+	faults = append(faults, comp.viewFaults...)
 	if elSym.FaultExpr != "" {
 		faults = append(faults, elSym.FaultExpr)
 	}
@@ -2173,30 +2381,25 @@ func buildMetalUnzip1DStage(
 		outSz, _ := LayElemLayout(st.UnzipElemShapes[j], TargetMetal)
 		if outSz > 0 {
 			if err := writeSymToTypedLVal(comp, fmt.Sprintf("out_buf_%d[gid]", j), parts[j], st.UnzipElemShapes[j], &faults); err != nil {
-				return nil, false, nil, err
+				return nil, false, err
 			}
 		} else if parts[j].FaultExpr != "" {
 			faults = append(faults, parts[j].FaultExpr)
 		}
 	}
-	comp.emitThreadFaultCommit(faults, physBufs...)
+	comp.emitThreadFaultCommit(faults, mc.canonPhysBufs...)
 	if comp.usesDF64 || comp.hasHoistedDF64 {
 		usesDF64 = true
 	}
-	constDecls = append(constDecls, comp.fileConstDecls...)
 
+	mslArgFields, hostArgFields, hostAssigns, mslBufParams, bindLines, bufIdx := mc.finalize(comp, nExprHost)
+
+	argsStruct := placeholder + "_args_t"
 	var ks strings.Builder
 	ks.WriteString("typedef struct {\n" + strings.Join(mslArgFields, "\n") + "\n} " + argsStruct + ";\n\n")
-	fmt.Fprintf(&ks, "kernel void %s(\n", kName)
-	bufIdx := 0
-	var bindLines []string
-	for _, bid := range physBufs {
-		meta := plan.Bufs[bid]
-		if sz, _ := LayElemLayout(meta.ElemShape, TargetMetal); sz > 0 {
-			fmt.Fprintf(&ks, "    device const %s* %s [[buffer(%d)]],\n", mslReg.cType(meta.ElemShape), bid, bufIdx)
-			bindLines = append(bindLines, fmt.Sprintf("[enc setBuffer:%s offset:0 atIndex:%d];", bid, bufIdx))
-			bufIdx++
-		}
+	fmt.Fprintf(&ks, "kernel void %s(\n", placeholder)
+	for _, bp := range mslBufParams {
+		ks.WriteString(bp + "\n")
 	}
 	for j := 0; j < k; j++ {
 		outSz, _ := LayElemLayout(st.UnzipElemShapes[j], TargetMetal)
@@ -2221,7 +2424,7 @@ func buildMetalUnzip1DStage(
 	}
 	ks.WriteString("}")
 
-	psoIdx := registerStage(kName, ks.String())
+	psoIdx := registerStage(kName, ks.String(), comp)
 
 	if allowZero {
 		hostLines = append(hostLines, fmt.Sprintf("if ((%s) < 0) { *(uint32_t*)[fault_buf contents] |= LAM_FAULT_OOB; } else if ((%s) == 0) {", nExprHost, nExprHost))
@@ -2232,8 +2435,8 @@ func buildMetalUnzip1DStage(
 	} else {
 		hostLines = append(hostLines, fmt.Sprintf("if ((%s) <= 0) { *(uint32_t*)[fault_buf contents] |= LAM_FAULT_OOB; } else {", nExprHost))
 	}
-	hostLines = append(hostLines, "    typedef struct {\n    "+strings.Join(hostArgFields, "\n    ")+"\n    } "+argsStruct+";")
-	hostLines = append(hostLines, fmt.Sprintf("    %s _a; memset(&_a, 0, sizeof(_a));", argsStruct))
+	hostLines = append(hostLines, "    typedef struct {\n    "+strings.Join(hostArgFields, "\n    ")+"\n    } _lam_args_t;")
+	hostLines = append(hostLines, "    _lam_args_t _a = {0};")
 	for _, ha := range hostAssigns {
 		hostLines = append(hostLines, "    "+ha)
 	}
@@ -2248,7 +2451,7 @@ func buildMetalUnzip1DStage(
 	hostLines = append(hostLines, "    [enc dispatchThreads:MTLSizeMake((NSUInteger)_a._stage_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(_tg, 1, 1)];")
 	hostLines = append(hostLines, "}")
 
-	return hostLines, usesDF64, constDecls, nil
+	return hostLines, usesDF64, nil
 }
 
 func buildMetalInjectStage(
@@ -2256,8 +2459,8 @@ func buildMetalInjectStage(
 	st LayStmt,
 	mslReg, hostReg *layCTypeReg,
 	kBase string,
-	registerStage func(name, code string) int,
-) (hostLines []string, mslUsesDF64, hostUsesDF64 bool, constDecls []string, err error) {
+	registerStagePair func(kBase, combinedWithPlaceholder string, constDecls []string) (int, int),
+) (hostLines []string, mslUsesDF64, hostUsesDF64 bool, err error) {
 	allowZero := plan.Corpus != nil && plan.Corpus.Dialect == ast.DialectScala
 	fp := st.FoldPlan
 	view := st.Views[0]
@@ -2269,95 +2472,35 @@ func buildMetalInjectStage(
 		ForbidRuntimeBufferLoops: true,
 	})
 	if err != nil {
-		return nil, false, false, nil, err
+		return nil, false, false, err
 	}
 
-	stateTy, combineFn, stateDecl, stateDF64 := emitFoldStateStructAndCombiner(fp, TargetMetal, kBase)
+	const placeholder = "__LAM_MTL_STAGE__"
+	stateTy, combineFn, stateDecl, stateDF64 := emitFoldStateStructAndCombiner(fp, TargetMetal, placeholder)
 	if stateDF64 {
 		mslUsesDF64 = true
 	}
 
-	physBufs := collectViewPhysBufs(st.Views, st.BufCaps)
-	hostVars := collectViewHostVars(st.Views, st.HostCaps)
-
-	argsStruct := kBase + "_args_t"
-	var mslArgFields, hostArgFields, hostAssigns []string
-	for _, dp := range plan.DimParams {
-		dn := "dim_" + sanitizeABIIdent(dp)
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    int %s;", dn))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    int32_t %s;", dn))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", dn, dn))
-	}
-	mslArgFields = append(mslArgFields, "    int _n;", "    int _ng;")
-	hostArgFields = append(hostArgFields, "    int32_t _n;", "    int32_t _ng;")
+	mc := newMetalStageCanon(plan, mslReg, hostReg, st.Views, st.HostCaps, st.BufCaps, st.InitHostVar)
 	nExprHost := layDimCExpr(view.Dim, func(hv string) string { return hv })
 	tgSize, maxGroups := LayFoldTreeDims(fp)
-	hostAssigns = append(hostAssigns,
-		fmt.Sprintf("_a._n = (%s);", nExprHost),
-		fmt.Sprintf("_a._ng = (int32_t)(((uint32_t)_a._n + %du - 1u) / %du); if (_a._ng > %d) _a._ng = %d;",
-			tgSize, tgSize, maxGroups, maxGroups),
-	)
-
-	seenHV := map[string]bool{}
-	addHV := func(hv string) {
-		if hv == "" || seenHV[hv] {
-			return
-		}
-		seenHV[hv] = true
-		shC := DefaultConcreteShape(plan.HostShapes[hv])
-		if sz, _ := LayElemLayout(shC, TargetMetal); sz > 0 {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s;", mslReg.cType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s;", hostReg.cType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", hv, hv))
-		}
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
-		if isCompositeHostFaultShape(shC) {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
-		}
-	}
-	addHV(st.InitHostVar)
-	for _, hv := range hostVars {
-		addHV(hv)
-	}
-
-	mslHostExpr := func(hv string) string { return "_args." + hv }
-	mslDimExpr := func(d LayDim) string {
-		if d.HostVar != "" {
-			return "_args." + d.HostVar
-		}
-		if d.Concrete > 0 {
-			return strconv.Itoa(d.Concrete)
-		}
-		parts := make([]string, len(d.Atoms))
-		for i, a := range d.Atoms {
-			if _, err := strconv.Atoi(a); err == nil {
-				parts[i] = a
-			} else {
-				parts[i] = "_args.dim_" + sanitizeABIIdent(a)
-			}
-		}
-		return "(" + strings.Join(parts, " * ") + ")"
-	}
 
 	comp := newCompiler(peRes.Corpus, TargetMetal)
-	comp.fnName = kBase + "_p1"
+	comp.fnName = placeholder + "_p1"
 	comp.knownConsts = peRes.KnownConsts
-	elSym, err := readLayViewElemSym(comp, mslReg, view, "_i", "_args._n", mslHostExpr)
+	elSym, err := readLayViewElemSymWithMap(comp, mslReg, view, "_i", "_args._n", mc.hvExpr, mc.bufExpr, mc.dimExpr)
 	if err != nil {
-		return nil, false, false, nil, err
+		return nil, false, false, err
 	}
 	env := &symEnv{vars: map[string]SymVal{fp.ElemParam: elSym}}
 	for i, hc := range st.HostCaps {
-		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
+		hExpr := mc.hvExpr(hc)
+		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hExpr, hExpr+"_flt", hExpr+"_eflt", st.HostCapShapes[i])
 	}
 	for _, bc := range st.BufCaps {
-		bLen := mslDimExpr(bc.Dim)
+		bLen := layDimShaderExprWithMap(comp, bc.Dim, mc.hvExpr, mc.dimExpr)
 		elSh := bc.ElemShape
-		bID := bc.BufID
+		bName := mc.bufExpr(bc.BufID)
 		env.vars[bc.VarName] = SymVal{
 			Kind:  KindArray,
 			Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
@@ -2366,18 +2509,18 @@ func buildMetalInjectStage(
 				LenExpr:   bLen,
 				ElemShape: elSh,
 				ElemAt: func(cc *compiler, idx string) (SymVal, error) {
-					return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bID, idx), bLen, elSh), nil
+					return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
 				},
 			},
 		}
 	}
 	mapRes, err := comp.evalBody(peRes.Body, env)
 	if err != nil {
-		return nil, false, false, nil, err
+		return nil, false, false, err
 	}
 	mapRes, err = comp.coerceSymToShape(mapRes, fp.MapOutShape)
 	if err != nil {
-		return nil, false, false, nil, err
+		return nil, false, false, err
 	}
 	slots := unpackSymTupleSlots(mapRes, len(fp.MapSlotShapes))
 	var elemFaults []string
@@ -2441,16 +2584,16 @@ func buildMetalInjectStage(
 	if comp.usesDF64 || comp.hasHoistedDF64 {
 		mslUsesDF64 = true
 	}
-	constDecls = append(constDecls, comp.fileConstDecls...)
 
 	// Pass 2 root combine + store into `out_buf[0]` and `out_flt_buf[0]`:
 	outSz, _ := LayElemLayout(st.AccShape, TargetMetal)
 	compP2 := newCompiler(plan.Corpus, TargetMetal)
+	initExpr := mc.hvExpr(st.InitHostVar)
 	var initScalars []SymVal
 	if outSz > 0 {
-		initSym := readTypedLValToSym(compP2, "_args."+st.InitHostVar, st.AccShape)
+		initSym := readTypedLValToSym(compP2, initExpr, st.AccShape)
 		if err := flattenSymScalars(compP2, initSym, st.AccShape, &initScalars); err != nil {
-			return nil, false, false, nil, err
+			return nil, false, false, err
 		}
 	} else {
 		initScalars = []SymVal{{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}}
@@ -2489,7 +2632,7 @@ func buildMetalInjectStage(
 	rIdx := 0
 	finalSym := rebuildSymFromFlatScalars(finalLeaves, &rIdx, st.AccShape)
 	var p2Faults []string
-	p2Faults = append(p2Faults, fmt.Sprintf("_args.%s_flt", st.InitHostVar))
+	p2Faults = append(p2Faults, initExpr+"_flt")
 	for k, r := range fp.Rules {
 		if r.CarriesCandidateFault(k) {
 			p2Faults = append(p2Faults, fmt.Sprintf("_final_st.flt%d", k))
@@ -2497,7 +2640,7 @@ func buildMetalInjectStage(
 	}
 	if outSz > 0 {
 		if err := writeSymToTypedLVal(compP2, "out_buf[0]", finalSym, st.AccShape, &p2Faults); err != nil {
-			return nil, false, false, nil, err
+			return nil, false, false, err
 		}
 	}
 	p2Flt := compP2.orFaultExprs(p2Faults...)
@@ -2508,22 +2651,27 @@ func buildMetalInjectStage(
 		mslUsesDF64 = true
 	}
 
-	// Emit Pass 1 & Pass 2 Metal kernels:
-	var p1 strings.Builder
-	p1.WriteString(stateDecl + "\n\n")
-	p1.WriteString("typedef struct {\n" + strings.Join(mslArgFields, "\n") + "\n} " + argsStruct + ";\n\n")
-	p1Name := kBase + "_p1"
-	p2Name := kBase + "_p2"
-	fmt.Fprintf(&p1, "kernel void %s(\n", p1Name)
-	bufIdx := 0
-	var p1Binds []string
-	for _, bid := range physBufs {
-		meta := plan.Bufs[bid]
-		if sz, _ := LayElemLayout(meta.ElemShape, TargetMetal); sz > 0 {
-			fmt.Fprintf(&p1, "    device const %s* %s [[buffer(%d)]],\n", mslReg.cType(meta.ElemShape), bid, bufIdx)
-			p1Binds = append(p1Binds, fmt.Sprintf("[enc setBuffer:%s offset:0 atIndex:%d];", bid, bufIdx))
-			bufIdx++
-		}
+	mslArgFields, hostArgFields, hostAssigns, mslBufParams, p1Binds, bufIdx := mc.finalizeMulti(
+		[]*compiler{comp, compP2},
+		[]string{"    int _n;", "    int _ng;"},
+		[]string{"    int32_t _n;", "    int32_t _ng;"},
+		[]string{
+			fmt.Sprintf("_a._n = (%s);", nExprHost),
+			fmt.Sprintf("_a._ng = (int32_t)(((uint32_t)_a._n + %du - 1u) / %du); if (_a._ng > %d) _a._ng = %d;",
+				tgSize, tgSize, maxGroups, maxGroups),
+		},
+	)
+
+	// Emit Pass 1 & Pass 2 Metal kernels using placeholder prefix for content-hash dedup:
+	argsStruct := placeholder + "_args_t"
+	p1Name := placeholder + "_p1"
+	p2Name := placeholder + "_p2"
+	var combined strings.Builder
+	combined.WriteString(stateDecl + "\n\n")
+	combined.WriteString("typedef struct {\n" + strings.Join(mslArgFields, "\n") + "\n} " + argsStruct + ";\n\n")
+	fmt.Fprintf(&combined, "kernel void %s(\n", p1Name)
+	for _, bp := range mslBufParams {
+		combined.WriteString(bp + "\n")
 	}
 	partAccSlot := bufIdx
 	bufIdx++
@@ -2532,94 +2680,92 @@ func buildMetalInjectStage(
 	argsSlot := bufIdx
 	bufIdx++
 	fltSlot := bufIdx
-	fmt.Fprintf(&p1, "    device %s* part_acc [[buffer(%d)]],\n", stateTy, partAccSlot)
-	fmt.Fprintf(&p1, "    device uchar* part_act [[buffer(%d)]],\n", partActSlot)
-	fmt.Fprintf(&p1, "    constant %s& _args [[buffer(%d)]],\n", argsStruct, argsSlot)
-	fmt.Fprintf(&p1, "    device atomic_uint* fault_bits [[buffer(%d)]],\n", fltSlot)
-	p1.WriteString("    uint tid [[thread_position_in_threadgroup]],\n    uint gid_g [[threadgroup_position_in_grid]]\n) {\n")
+	fmt.Fprintf(&combined, "    device %s* part_acc [[buffer(%d)]],\n", stateTy, partAccSlot)
+	fmt.Fprintf(&combined, "    device uchar* part_act [[buffer(%d)]],\n", partActSlot)
+	fmt.Fprintf(&combined, "    constant %s& _args [[buffer(%d)]],\n", argsStruct, argsSlot)
+	fmt.Fprintf(&combined, "    device atomic_uint* fault_bits [[buffer(%d)]],\n", fltSlot)
+	combined.WriteString("    uint tid [[thread_position_in_threadgroup]],\n    uint gid_g [[threadgroup_position_in_grid]]\n) {\n")
 	if tgSize > 1 {
-		fmt.Fprintf(&p1, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, tgSize, tgSize)
+		fmt.Fprintf(&combined, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, tgSize, tgSize)
 	}
 	for _, cl := range comp.constLines {
-		p1.WriteString(cl + "\n")
+		combined.WriteString(cl + "\n")
 	}
-	fmt.Fprintf(&p1, "    uint _gIdx = gid_g * %du + tid;\n", tgSize)
-	fmt.Fprintf(&p1, "    uint _stride = (uint)_args._ng * %du;\n", tgSize)
-	fmt.Fprintf(&p1, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
+	fmt.Fprintf(&combined, "    uint _gIdx = gid_g * %du + tid;\n", tgSize)
+	fmt.Fprintf(&combined, "    uint _stride = (uint)_args._ng * %du;\n", tgSize)
+	fmt.Fprintf(&combined, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
 	if fp.HasShortCircuitBool() {
-		p1.WriteString("    uint _chunk = ((uint)_args._n + _stride - 1u) / _stride;\n")
-		p1.WriteString("    uint _uStart = _gIdx * _chunk;\n    uint _uEnd = _uStart + _chunk; if (_uEnd > (uint)_args._n) _uEnd = (uint)_args._n;\n")
-		p1.WriteString("    for (uint _ui = _uStart; _ui < _uEnd; _ui++) {\n        int _i = (int)_ui;\n")
+		combined.WriteString("    uint _chunk = ((uint)_args._n + _stride - 1u) / _stride;\n")
+		combined.WriteString("    uint _uStart = _gIdx * _chunk;\n    uint _uEnd = _uStart + _chunk; if (_uEnd > (uint)_args._n) _uEnd = (uint)_args._n;\n")
+		combined.WriteString("    for (uint _ui = _uStart; _ui < _uEnd; _ui++) {\n        int _i = (int)_ui;\n")
 	} else {
-		p1.WriteString("    for (uint _ui = _gIdx; _ui < (uint)_args._n; _ui += _stride) {\n        int _i = (int)_ui;\n")
+		combined.WriteString("    for (uint _ui = _gIdx; _ui < (uint)_args._n; _ui += _stride) {\n        int _i = (int)_ui;\n")
 	}
 	for _, ln := range comp.lines {
-		p1.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+		combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
 	}
-	fmt.Fprintf(&p1, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", combineFn)
-	p1.WriteString("    }\n")
-	p1.WriteString("    if (_tf != 0u) { atomic_fetch_or_explicit(fault_bits, _tf, memory_order_relaxed); }\n")
+	fmt.Fprintf(&combined, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", combineFn)
+	combined.WriteString("    }\n")
+	combined.WriteString("    if (_tf != 0u) { atomic_fetch_or_explicit(fault_bits, _tf, memory_order_relaxed); }\n")
 	if tgSize == 1 {
-		p1.WriteString("    if (tid == 0u) { part_acc[gid_g] = _cur; part_act[gid_g] = _has; }\n}")
+		combined.WriteString("    if (tid == 0u) { part_acc[gid_g] = _cur; part_act[gid_g] = _has; }\n}\n\n")
 	} else {
-		p1.WriteString("    _tg_acc[tid] = _cur;\n    _tg_act[tid] = _has;\n")
-		p1.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+		combined.WriteString("    _tg_acc[tid] = _cur;\n    _tg_act[tid] = _has;\n")
+		combined.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
 		if fp.HasShortCircuitBool() {
-			fmt.Fprintf(&p1, "    for (uint _step = 1u; _step < %du; _step <<= 1u) {\n", tgSize)
-			fmt.Fprintf(&p1, "        if ((tid & ((_step << 1u) - 1u)) == 0u && (tid + _step) < %du) {\n", tgSize)
-			fmt.Fprintf(&p1, "            if (_tg_act[tid] != 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _step]); }\n", combineFn)
-			p1.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = _tg_acc[tid + _step]; _tg_act[tid] = 1u; }\n")
-			p1.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+			fmt.Fprintf(&combined, "    for (uint _step = 1u; _step < %du; _step <<= 1u) {\n", tgSize)
+			fmt.Fprintf(&combined, "        if ((tid & ((_step << 1u) - 1u)) == 0u && (tid + _step) < %du) {\n", tgSize)
+			fmt.Fprintf(&combined, "            if (_tg_act[tid] != 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _step]); }\n", combineFn)
+			combined.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = _tg_acc[tid + _step]; _tg_act[tid] = 1u; }\n")
+			combined.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
 		} else {
-			fmt.Fprintf(&p1, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", tgSize/2)
-			p1.WriteString("        if (tid < _half) {\n")
-			fmt.Fprintf(&p1, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", combineFn)
-			p1.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
-			p1.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+			fmt.Fprintf(&combined, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", tgSize/2)
+			combined.WriteString("        if (tid < _half) {\n")
+			fmt.Fprintf(&combined, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", combineFn)
+			combined.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
+			combined.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
 		}
-		p1.WriteString("    if (tid == 0u) { part_acc[gid_g] = _tg_acc[0]; part_act[gid_g] = _tg_act[0]; }\n}")
+		combined.WriteString("    if (tid == 0u) { part_acc[gid_g] = _tg_acc[0]; part_act[gid_g] = _tg_act[0]; }\n}\n\n")
 	}
 
-	var p2 strings.Builder
-	fmt.Fprintf(&p2, "kernel void %s(\n", p2Name)
-	fmt.Fprintf(&p2, "    device const %s* part_acc [[buffer(0)]],\n", stateTy)
-	p2.WriteString("    device const uchar* part_act [[buffer(1)]],\n")
+	fmt.Fprintf(&combined, "kernel void %s(\n", p2Name)
+	fmt.Fprintf(&combined, "    device const %s* part_acc [[buffer(0)]],\n", stateTy)
+	combined.WriteString("    device const uchar* part_act [[buffer(1)]],\n")
 	if outSz > 0 {
-		fmt.Fprintf(&p2, "    device %s* out_buf [[buffer(2)]],\n", mslReg.cType(st.AccShape))
+		fmt.Fprintf(&combined, "    device %s* out_buf [[buffer(2)]],\n", mslReg.cType(st.AccShape))
 	} else {
-		p2.WriteString("    device uchar* out_buf [[buffer(2)]],\n")
+		combined.WriteString("    device uchar* out_buf [[buffer(2)]],\n")
 	}
-	fmt.Fprintf(&p2, "    constant %s& _args [[buffer(3)]],\n", argsStruct)
-	p2.WriteString("    device atomic_uint* fault_bits [[buffer(4)]],\n    uint tid [[thread_position_in_threadgroup]]\n) {\n")
+	fmt.Fprintf(&combined, "    constant %s& _args [[buffer(3)]],\n", argsStruct)
+	combined.WriteString("    device atomic_uint* fault_bits [[buffer(4)]],\n    uint tid [[thread_position_in_threadgroup]]\n) {\n")
 	if maxGroups > 1 {
-		fmt.Fprintf(&p2, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, maxGroups, maxGroups)
-		p2.WriteString("    if ((int)tid < _args._ng) { _tg_acc[tid] = part_acc[tid]; _tg_act[tid] = part_act[tid]; } else { _tg_act[tid] = 0u; }\n")
-		p2.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+		fmt.Fprintf(&combined, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, maxGroups, maxGroups)
+		combined.WriteString("    if ((int)tid < _args._ng) { _tg_acc[tid] = part_acc[tid]; _tg_act[tid] = part_act[tid]; } else { _tg_act[tid] = 0u; }\n")
+		combined.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
 		if fp.HasShortCircuitBool() {
-			fmt.Fprintf(&p2, "    for (uint _step = 1u; _step < %du; _step <<= 1u) {\n", maxGroups)
-			fmt.Fprintf(&p2, "        if ((tid & ((_step << 1u) - 1u)) == 0u && (tid + _step) < %du) {\n", maxGroups)
-			fmt.Fprintf(&p2, "            if (_tg_act[tid] != 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _step]); }\n", combineFn)
-			p2.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = _tg_acc[tid + _step]; _tg_act[tid] = 1u; }\n")
-			p2.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+			fmt.Fprintf(&combined, "    for (uint _step = 1u; _step < %du; _step <<= 1u) {\n", maxGroups)
+			fmt.Fprintf(&combined, "        if ((tid & ((_step << 1u) - 1u)) == 0u && (tid + _step) < %du) {\n", maxGroups)
+			fmt.Fprintf(&combined, "            if (_tg_act[tid] != 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _step]); }\n", combineFn)
+			combined.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _step] != 0u) { _tg_acc[tid] = _tg_acc[tid + _step]; _tg_act[tid] = 1u; }\n")
+			combined.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
 		} else {
-			fmt.Fprintf(&p2, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", maxGroups/2)
-			p2.WriteString("        if (tid < _half) {\n")
-			fmt.Fprintf(&p2, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", combineFn)
-			p2.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
-			p2.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+			fmt.Fprintf(&combined, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", maxGroups/2)
+			combined.WriteString("        if (tid < _half) {\n")
+			fmt.Fprintf(&combined, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", combineFn)
+			combined.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
+			combined.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
 		}
 	}
-	p2.WriteString("    if (tid == 0u) {\n")
+	combined.WriteString("    if (tid == 0u) {\n")
 	for _, cl := range compP2.constLines {
-		p2.WriteString("        " + strings.TrimSpace(cl) + "\n")
+		combined.WriteString("        " + strings.TrimSpace(cl) + "\n")
 	}
 	for _, ln := range compP2.lines {
-		p2.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+		combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
 	}
-	p2.WriteString("    }\n}")
+	combined.WriteString("    }\n}")
 
-	pso1 := registerStage(p1Name, p1.String())
-	pso2 := registerStage(p2Name, p2.String())
+	pso1, pso2 := registerStagePair(kBase, combined.String(), comp.fileConstDecls)
 
 	// Estimate generous byte size of `stateTy` on host (<= 32 bytes * max(1, len(fp.Rules))):
 	estStateBytes := 32 * (len(fp.Rules) + 1)
@@ -2634,7 +2780,7 @@ func buildMetalInjectStage(
 		if outSz > 0 {
 			initSymH := readTypedLValToSym(compZ, st.InitHostVar, st.AccShape)
 			if err := writeSymToTypedLVal(compZ, st.OutHostVar, initSymH, st.AccShape, &zFaults); err != nil {
-				return nil, false, false, nil, err
+				return nil, false, false, err
 			}
 		}
 		if compZ.usesDF64 {
@@ -2659,8 +2805,8 @@ func buildMetalInjectStage(
 		hostLines = append(hostLines, fmt.Sprintf("if ((%s) <= 0) { %s_flt = LAM_FAULT_OOB; *(uint32_t*)[fault_buf contents] |= LAM_FAULT_OOB; } else {",
 			nExprHost, st.OutHostVar))
 	}
-	hostLines = append(hostLines, "    typedef struct {\n    "+strings.Join(hostArgFields, "\n    ")+"\n    } "+argsStruct+";")
-	hostLines = append(hostLines, fmt.Sprintf("    %s _a; memset(&_a, 0, sizeof(_a));", argsStruct))
+	hostLines = append(hostLines, "    typedef struct {\n    "+strings.Join(hostArgFields, "\n    ")+"\n    } _lam_args_t;")
+	hostLines = append(hostLines, "    _lam_args_t _a = {0};")
 	for _, ha := range hostAssigns {
 		hostLines = append(hostLines, "    "+ha)
 	}
@@ -2691,8 +2837,7 @@ func buildMetalInjectStage(
 	hostLines = append(hostLines, fmt.Sprintf("    %s_flt = *(const uint32_t*)[fault_buf contents];", st.OutHostVar))
 	hostLines = append(hostLines, "}")
 
-	_ = hostUsesDF64
-	return hostLines, mslUsesDF64, hostUsesDF64, constDecls, nil
+	return hostLines, mslUsesDF64, hostUsesDF64, nil
 }
 
 func buildMetalReduce2DStage(
@@ -2700,8 +2845,8 @@ func buildMetalReduce2DStage(
 	st LayStmt,
 	mslReg, hostReg *layCTypeReg,
 	kBase string,
-	registerStage func(name, code string) int,
-) (hostLines []string, mslUsesDF64 bool, constDecls []string, err error) {
+	registerStagePair func(kBase, combinedWithPlaceholder string, constDecls []string) (int, int),
+) (hostLines []string, mslUsesDF64 bool, err error) {
 	allowZero := plan.Corpus != nil && plan.Corpus.Dialect == ast.DialectScala
 	outerElem := DefaultConcreteShape(st.OuterView.ElemShape)
 	innerElem := DefaultConcreteShape(st.InnerView.ElemShape)
@@ -2713,105 +2858,44 @@ func buildMetalReduce2DStage(
 		ForbidRuntimeBufferLoops: true,
 	})
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
 
-	stateTy, addFn, stateDecl, leafKinds, stateDF64 := emitAdditiveStateStruct(st.AccShape, TargetMetal, kBase)
+	const placeholder = "__LAM_MTL_STAGE__"
+	stateTy, addFn, stateDecl, leafKinds, stateDF64 := emitAdditiveStateStruct(st.AccShape, TargetMetal, placeholder)
 	if stateDF64 {
 		mslUsesDF64 = true
 	}
 
 	views := []*LayBufView{st.OuterView, st.InnerView}
-	physBufs := collectViewPhysBufs(views, st.BufCaps)
-	hostVars := collectViewHostVars(views, st.HostCaps)
-
-	argsStruct := kBase + "_args_t"
-	var mslArgFields, hostArgFields, hostAssigns []string
-	for _, dp := range plan.DimParams {
-		dn := "dim_" + sanitizeABIIdent(dp)
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    int %s;", dn))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    int32_t %s;", dn))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", dn, dn))
-	}
-	mslArgFields = append(mslArgFields, "    int _mLen;", "    int _pLen;", "    int _splitK;")
-	hostArgFields = append(hostArgFields, "    int32_t _mLen;", "    int32_t _pLen;", "    int32_t _splitK;")
+	mc := newMetalStageCanon(plan, mslReg, hostReg, views, st.HostCaps, st.BufCaps, st.InitHostVar)
 	mExprHost := layDimCExpr(st.OuterView.Dim, func(hv string) string { return hv })
 	pExprHost := layDimCExpr(st.InnerView.Dim, func(hv string) string { return hv })
 	tgSize, maxSplitK := LayReduce2DTreeDims(st.AccShape)
-	hostAssigns = append(hostAssigns,
-		fmt.Sprintf("_a._mLen = (%s);", mExprHost),
-		fmt.Sprintf("_a._pLen = (%s);", pExprHost),
-		fmt.Sprintf("_a._splitK = (_a._pLen + %d - 1) / %d; if (_a._splitK > %d) _a._splitK = %d;",
-			tgSize, tgSize, maxSplitK, maxSplitK),
-	)
-
-	seenHV := map[string]bool{}
-	addHV := func(hv string) {
-		if hv == "" || seenHV[hv] {
-			return
-		}
-		seenHV[hv] = true
-		shC := DefaultConcreteShape(plan.HostShapes[hv])
-		if sz, _ := LayElemLayout(shC, TargetMetal); sz > 0 {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s;", mslReg.cType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s;", hostReg.cType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s = %s;", hv, hv))
-		}
-		mslArgFields = append(mslArgFields, fmt.Sprintf("    uint %s_flt;", hv))
-		hostArgFields = append(hostArgFields, fmt.Sprintf("    uint32_t %s_flt;", hv))
-		hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_flt = %s_flt;", hv, hv))
-		if isCompositeHostFaultShape(shC) {
-			mslArgFields = append(mslArgFields, fmt.Sprintf("    %s %s_eflt;", mslReg.faultType(shC), hv))
-			hostArgFields = append(hostArgFields, fmt.Sprintf("    %s %s_eflt;", hostReg.faultType(shC), hv))
-			hostAssigns = append(hostAssigns, fmt.Sprintf("_a.%s_eflt = %s_eflt;", hv, hv))
-		}
-	}
-	addHV(st.InitHostVar)
-	for _, hv := range hostVars {
-		addHV(hv)
-	}
-
-	mslHostExpr := func(hv string) string { return "_args." + hv }
-	mslDimExpr := func(d LayDim) string {
-		if d.HostVar != "" {
-			return "_args." + d.HostVar
-		}
-		if d.Concrete > 0 {
-			return strconv.Itoa(d.Concrete)
-		}
-		parts := make([]string, len(d.Atoms))
-		for i, a := range d.Atoms {
-			if _, err := strconv.Atoi(a); err == nil {
-				parts[i] = a
-			} else {
-				parts[i] = "_args.dim_" + sanitizeABIIdent(a)
-			}
-		}
-		return "(" + strings.Join(parts, " * ") + ")"
-	}
 
 	comp := newCompiler(peRes.Corpus, TargetMetal)
-	comp.fnName = kBase + "_p1"
+	comp.fnName = placeholder + "_p1"
 	comp.knownConsts = peRes.KnownConsts
-	mSym, err := readLayViewElemSym(comp, mslReg, st.OuterView, "_m", "_args._mLen", mslHostExpr)
+	mSym, err := readLayViewElemSymWithMap(comp, mslReg, st.OuterView, "_m", "_args._mLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
-	pSym, err := readLayViewElemSym(comp, mslReg, st.InnerView, "_p", "_args._pLen", mslHostExpr)
+	pSym, err := readLayViewElemSymWithMap(comp, mslReg, st.InnerView, "_p", "_args._pLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
 	env := &symEnv{vars: map[string]SymVal{
 		st.BlockPars[0]: mSym,
 		st.BlockPars[1]: pSym,
 	}}
 	for i, hc := range st.HostCaps {
-		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, "_args."+hc, "_args."+hc+"_flt", "_args."+hc+"_eflt", st.HostCapShapes[i])
+		hExpr := mc.hvExpr(hc)
+		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hExpr, hExpr+"_flt", hExpr+"_eflt", st.HostCapShapes[i])
 	}
 	for _, bc := range st.BufCaps {
-		bLen := mslDimExpr(bc.Dim)
+		bLen := layDimShaderExprWithMap(comp, bc.Dim, mc.hvExpr, mc.dimExpr)
 		elSh := bc.ElemShape
-		bID := bc.BufID
+		bName := mc.bufExpr(bc.BufID)
 		env.vars[bc.VarName] = SymVal{
 			Kind:  KindArray,
 			Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
@@ -2820,18 +2904,18 @@ func buildMetalReduce2DStage(
 				LenExpr:   bLen,
 				ElemShape: elSh,
 				ElemAt: func(cc *compiler, idx string) (SymVal, error) {
-					return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bID, idx), bLen, elSh), nil
+					return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
 				},
 			},
 		}
 	}
 	pairRes, err := comp.evalBody(peRes.Body, env)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
 	var pairLeaves []SymVal
 	if err := flattenSymScalars(comp, pairRes, st.AccShape, &pairLeaves); err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
 	var pairFaults []string
 	pairFaults = append(pairFaults, comp.viewFaults...)
@@ -2865,14 +2949,14 @@ func buildMetalReduce2DStage(
 	if comp.usesDF64 || comp.hasHoistedDF64 {
 		mslUsesDF64 = true
 	}
-	constDecls = append(constDecls, comp.fileConstDecls...)
 
 	// Pass 2 root unpack `init` + store `out_buf[m]`:
 	compP2 := newCompiler(plan.Corpus, TargetMetal)
-	initSym := readTypedLValToSym(compP2, "_args."+st.InitHostVar, st.AccShape)
+	initExpr := mc.hvExpr(st.InitHostVar)
+	initSym := readTypedLValToSym(compP2, initExpr, st.AccShape)
 	var initLeaves []SymVal
 	if err := flattenSymScalars(compP2, initSym, st.AccShape, &initLeaves); err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
 	compP2.emit("%s _init_st = {};", stateTy)
 	for k := range leafKinds {
@@ -2890,9 +2974,9 @@ func buildMetalReduce2DStage(
 	rIdx := 0
 	rowVal := rebuildSymFromFlatScalars(rowSyms, &rIdx, st.AccShape)
 	var p2Faults []string
-	p2Faults = append(p2Faults, fmt.Sprintf("_args.%s_flt", st.InitHostVar))
+	p2Faults = append(p2Faults, initExpr+"_flt")
 	if err := writeSymToTypedLVal(compP2, "out_buf[gid_g]", rowVal, st.AccShape, &p2Faults); err != nil {
-		return nil, false, nil, err
+		return nil, false, err
 	}
 	p2Flt := compP2.orFaultExprs(p2Faults...)
 	if p2Flt != "" {
@@ -2902,21 +2986,27 @@ func buildMetalReduce2DStage(
 		mslUsesDF64 = true
 	}
 
-	p1Name := kBase + "_p1"
-	p2Name := kBase + "_p2"
-	var p1 strings.Builder
-	p1.WriteString(stateDecl + "\n\n")
-	p1.WriteString("typedef struct {\n" + strings.Join(mslArgFields, "\n") + "\n} " + argsStruct + ";\n\n")
-	fmt.Fprintf(&p1, "kernel void %s(\n", p1Name)
-	bufIdx := 0
-	var p1Binds []string
-	for _, bid := range physBufs {
-		meta := plan.Bufs[bid]
-		if sz, _ := LayElemLayout(meta.ElemShape, TargetMetal); sz > 0 {
-			fmt.Fprintf(&p1, "    device const %s* %s [[buffer(%d)]],\n", mslReg.cType(meta.ElemShape), bid, bufIdx)
-			p1Binds = append(p1Binds, fmt.Sprintf("[enc setBuffer:%s offset:0 atIndex:%d];", bid, bufIdx))
-			bufIdx++
-		}
+	mslArgFields, hostArgFields, hostAssigns, mslBufParams, p1Binds, bufIdx := mc.finalizeMulti(
+		[]*compiler{comp, compP2},
+		[]string{"    int _mLen;", "    int _pLen;", "    int _splitK;"},
+		[]string{"    int32_t _mLen;", "    int32_t _pLen;", "    int32_t _splitK;"},
+		[]string{
+			fmt.Sprintf("_a._mLen = (%s);", mExprHost),
+			fmt.Sprintf("_a._pLen = (%s);", pExprHost),
+			fmt.Sprintf("_a._splitK = (_a._pLen + %d - 1) / %d; if (_a._splitK > %d) _a._splitK = %d;",
+				tgSize, tgSize, maxSplitK, maxSplitK),
+		},
+	)
+
+	argsStruct := placeholder + "_args_t"
+	p1Name := placeholder + "_p1"
+	p2Name := placeholder + "_p2"
+	var combined strings.Builder
+	combined.WriteString(stateDecl + "\n\n")
+	combined.WriteString("typedef struct {\n" + strings.Join(mslArgFields, "\n") + "\n} " + argsStruct + ";\n\n")
+	fmt.Fprintf(&combined, "kernel void %s(\n", p1Name)
+	for _, bp := range mslBufParams {
+		combined.WriteString(bp + "\n")
 	}
 	partAccSlot := bufIdx
 	bufIdx++
@@ -2925,69 +3015,67 @@ func buildMetalReduce2DStage(
 	argsSlot := bufIdx
 	bufIdx++
 	fltSlot := bufIdx
-	fmt.Fprintf(&p1, "    device %s* part_acc [[buffer(%d)]],\n", stateTy, partAccSlot)
-	fmt.Fprintf(&p1, "    device uchar* part_act [[buffer(%d)]],\n", partActSlot)
-	fmt.Fprintf(&p1, "    constant %s& _args [[buffer(%d)]],\n", argsStruct, argsSlot)
-	fmt.Fprintf(&p1, "    device atomic_uint* fault_bits [[buffer(%d)]],\n", fltSlot)
-	p1.WriteString("    uint tid [[thread_position_in_threadgroup]],\n    uint gid_g [[threadgroup_position_in_grid]]\n) {\n")
+	fmt.Fprintf(&combined, "    device %s* part_acc [[buffer(%d)]],\n", stateTy, partAccSlot)
+	fmt.Fprintf(&combined, "    device uchar* part_act [[buffer(%d)]],\n", partActSlot)
+	fmt.Fprintf(&combined, "    constant %s& _args [[buffer(%d)]],\n", argsStruct, argsSlot)
+	fmt.Fprintf(&combined, "    device atomic_uint* fault_bits [[buffer(%d)]],\n", fltSlot)
+	combined.WriteString("    uint tid [[thread_position_in_threadgroup]],\n    uint gid_g [[threadgroup_position_in_grid]]\n) {\n")
 	if tgSize > 1 {
-		fmt.Fprintf(&p1, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, tgSize, tgSize)
+		fmt.Fprintf(&combined, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, tgSize, tgSize)
 	}
 	for _, cl := range comp.constLines {
-		p1.WriteString(cl + "\n")
+		combined.WriteString(cl + "\n")
 	}
-	p1.WriteString("    int _m = (int)(gid_g / (uint)_args._splitK);\n    int _tile = (int)(gid_g % (uint)_args._splitK);\n")
-	fmt.Fprintf(&p1, "    uint _pStart = (uint)_tile * %du + tid;\n    uint _pStride = (uint)_args._splitK * %du;\n", tgSize, tgSize)
-	fmt.Fprintf(&p1, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
-	p1.WriteString("    for (uint _up = _pStart; _up < (uint)_args._pLen; _up += _pStride) {\n        int _p = (int)_up;\n")
+	combined.WriteString("    int _m = (int)(gid_g / (uint)_args._splitK);\n    int _tile = (int)(gid_g % (uint)_args._splitK);\n")
+	fmt.Fprintf(&combined, "    uint _pStart = (uint)_tile * %du + tid;\n    uint _pStride = (uint)_args._splitK * %du;\n", tgSize, tgSize)
+	fmt.Fprintf(&combined, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
+	combined.WriteString("    for (uint _up = _pStart; _up < (uint)_args._pLen; _up += _pStride) {\n        int _p = (int)_up;\n")
 	for _, ln := range comp.lines {
-		p1.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+		combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
 	}
-	fmt.Fprintf(&p1, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
-	p1.WriteString("    }\n")
-	p1.WriteString("    if (_tf != 0u) { atomic_fetch_or_explicit(fault_bits, _tf, memory_order_relaxed); }\n")
+	fmt.Fprintf(&combined, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
+	combined.WriteString("    }\n")
+	combined.WriteString("    if (_tf != 0u) { atomic_fetch_or_explicit(fault_bits, _tf, memory_order_relaxed); }\n")
 	if tgSize == 1 {
-		p1.WriteString("    if (tid == 0u) { part_acc[gid_g] = _cur; part_act[gid_g] = _has; }\n}")
+		combined.WriteString("    if (tid == 0u) { part_acc[gid_g] = _cur; part_act[gid_g] = _has; }\n}\n\n")
 	} else {
-		p1.WriteString("    _tg_acc[tid] = _cur;\n    _tg_act[tid] = _has;\n")
-		p1.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
-		fmt.Fprintf(&p1, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", tgSize/2)
-		p1.WriteString("        if (tid < _half) {\n")
-		fmt.Fprintf(&p1, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", addFn)
-		p1.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
-		p1.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
-		p1.WriteString("    if (tid == 0u) { part_acc[gid_g] = _tg_acc[0]; part_act[gid_g] = _tg_act[0]; }\n}")
+		combined.WriteString("    _tg_acc[tid] = _cur;\n    _tg_act[tid] = _has;\n")
+		combined.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+		fmt.Fprintf(&combined, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", tgSize/2)
+		combined.WriteString("        if (tid < _half) {\n")
+		fmt.Fprintf(&combined, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", addFn)
+		combined.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
+		combined.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+		combined.WriteString("    if (tid == 0u) { part_acc[gid_g] = _tg_acc[0]; part_act[gid_g] = _tg_act[0]; }\n}\n\n")
 	}
 
-	var p2 strings.Builder
-	fmt.Fprintf(&p2, "kernel void %s(\n", p2Name)
-	fmt.Fprintf(&p2, "    device const %s* part_acc [[buffer(0)]],\n", stateTy)
-	p2.WriteString("    device const uchar* part_act [[buffer(1)]],\n")
-	fmt.Fprintf(&p2, "    device %s* out_buf [[buffer(2)]],\n", mslReg.cType(st.AccShape))
-	fmt.Fprintf(&p2, "    constant %s& _args [[buffer(3)]],\n", argsStruct)
-	p2.WriteString("    device atomic_uint* fault_bits [[buffer(4)]],\n    uint tid [[thread_position_in_threadgroup]],\n    uint gid_g [[threadgroup_position_in_grid]]\n) {\n")
+	fmt.Fprintf(&combined, "kernel void %s(\n", p2Name)
+	fmt.Fprintf(&combined, "    device const %s* part_acc [[buffer(0)]],\n", stateTy)
+	combined.WriteString("    device const uchar* part_act [[buffer(1)]],\n")
+	fmt.Fprintf(&combined, "    device %s* out_buf [[buffer(2)]],\n", mslReg.cType(st.AccShape))
+	fmt.Fprintf(&combined, "    constant %s& _args [[buffer(3)]],\n", argsStruct)
+	combined.WriteString("    device atomic_uint* fault_bits [[buffer(4)]],\n    uint tid [[thread_position_in_threadgroup]],\n    uint gid_g [[threadgroup_position_in_grid]]\n) {\n")
 	if maxSplitK > 1 {
-		fmt.Fprintf(&p2, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, maxSplitK, maxSplitK)
-		p2.WriteString("    uint _base = gid_g * (uint)_args._splitK;\n")
-		p2.WriteString("    if ((int)tid < _args._splitK) { _tg_acc[tid] = part_acc[_base + tid]; _tg_act[tid] = part_act[_base + tid]; } else { _tg_act[tid] = 0u; }\n")
-		p2.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
-		fmt.Fprintf(&p2, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", maxSplitK/2)
-		p2.WriteString("        if (tid < _half) {\n")
-		fmt.Fprintf(&p2, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", addFn)
-		p2.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
-		p2.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
+		fmt.Fprintf(&combined, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, maxSplitK, maxSplitK)
+		combined.WriteString("    uint _base = gid_g * (uint)_args._splitK;\n")
+		combined.WriteString("    if ((int)tid < _args._splitK) { _tg_acc[tid] = part_acc[_base + tid]; _tg_act[tid] = part_act[_base + tid]; } else { _tg_act[tid] = 0u; }\n")
+		combined.WriteString("    threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+		fmt.Fprintf(&combined, "    for (uint _half = %du; _half >= 1u; _half >>= 1u) {\n", maxSplitK/2)
+		combined.WriteString("        if (tid < _half) {\n")
+		fmt.Fprintf(&combined, "            if (_tg_act[tid] != 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = %s(_tg_acc[tid], _tg_acc[tid + _half]); }\n", addFn)
+		combined.WriteString("            else if (_tg_act[tid] == 0u && _tg_act[tid + _half] != 0u) { _tg_acc[tid] = _tg_acc[tid + _half]; _tg_act[tid] = 1u; }\n")
+		combined.WriteString("        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n")
 	}
-	p2.WriteString("    if (tid == 0u) {\n")
+	combined.WriteString("    if (tid == 0u) {\n")
 	for _, cl := range compP2.constLines {
-		p2.WriteString("        " + strings.TrimSpace(cl) + "\n")
+		combined.WriteString("        " + strings.TrimSpace(cl) + "\n")
 	}
 	for _, ln := range compP2.lines {
-		p2.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+		combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
 	}
-	p2.WriteString("    }\n}")
+	combined.WriteString("    }\n}")
 
-	pso1 := registerStage(p1Name, p1.String())
-	pso2 := registerStage(p2Name, p2.String())
+	pso1, pso2 := registerStagePair(kBase, combined.String(), comp.fileConstDecls)
 
 	estStateBytes := 8 * (len(leafKinds) + 1)
 	if allowZero {
@@ -3021,8 +3109,8 @@ func buildMetalReduce2DStage(
 		hostLines = append(hostLines, fmt.Sprintf("if ((%s) <= 0 || (%s) <= 0) { *(uint32_t*)[fault_buf contents] |= LAM_FAULT_OOB; } else {",
 			mExprHost, pExprHost))
 	}
-	hostLines = append(hostLines, "    typedef struct {\n    "+strings.Join(hostArgFields, "\n    ")+"\n    } "+argsStruct+";")
-	hostLines = append(hostLines, fmt.Sprintf("    %s _a; memset(&_a, 0, sizeof(_a));", argsStruct))
+	hostLines = append(hostLines, "    typedef struct {\n    "+strings.Join(hostArgFields, "\n    ")+"\n    } _lam_args_t;")
+	hostLines = append(hostLines, "    _lam_args_t _a = {0};")
 	for _, ha := range hostAssigns {
 		hostLines = append(hostLines, "    "+ha)
 	}
@@ -3048,7 +3136,7 @@ func buildMetalReduce2DStage(
 	hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_a._mLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", maxSplitK))
 	hostLines = append(hostLines, "}")
 
-	return hostLines, mslUsesDF64, constDecls, nil
+	return hostLines, mslUsesDF64, nil
 }
 
 // =============================================================================

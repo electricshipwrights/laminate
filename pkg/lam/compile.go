@@ -2700,6 +2700,55 @@ func collectFreeVarsInBody(b ast.Body, params []string, out map[string]bool) {
 	walk(b.Result)
 }
 
+// collectFreeVarsOrdered returns free variable names referenced in `b` (excluding `params` and
+// body temps) in deterministic AST first-use order, independent of Go map iteration or alpha-renaming.
+func collectFreeVarsOrdered(b ast.Body, params []string) []string {
+	bound := map[string]bool{}
+	for _, p := range params {
+		bound[p] = true
+	}
+	for _, t := range b.Temps {
+		bound[t] = true
+	}
+	seen := map[string]bool{}
+	var ordered []string
+	var walk func(e ast.Expr)
+	walk = func(e ast.Expr) {
+		switch e.Kind {
+		case ast.ExprIdent:
+			if !e.IsConst && !bound[e.Sym] && !seen[e.Sym] {
+				seen[e.Sym] = true
+				ordered = append(ordered, e.Sym)
+			}
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				walk(el)
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil {
+				for _, k := range collectFreeVarsOrdered(*e.BlockBody, e.BlockPars) {
+					if !bound[k] && !seen[k] {
+						seen[k] = true
+						ordered = append(ordered, k)
+					}
+				}
+			}
+		case ast.ExprSend:
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				walk(*e.Receiver)
+			}
+			for _, arg := range e.Args {
+				walk(arg)
+			}
+		}
+	}
+	for _, a := range b.Assigns {
+		walk(a.Value)
+	}
+	walk(b.Result)
+	return ordered
+}
+
 func (c *compiler) evalBody(body ast.Body, env *symEnv) (SymVal, error) {
 	if c.depth > 256 {
 		return SymVal{}, fmt.Errorf("compile depth exceeded (possible cycle)")
@@ -3076,10 +3125,9 @@ func (c *compiler) evalExpr(e ast.Expr, env *symEnv) (SymVal, error) {
 		}
 		return symTuple(elems)
 	case ast.ExprBlock:
-		free := map[string]bool{}
-		collectFreeVarsInBody(*e.BlockBody, e.BlockPars, free)
-		capt := make(map[string]SymVal, len(free))
-		for k := range free {
+		freeKeys := collectFreeVarsOrdered(*e.BlockBody, e.BlockPars)
+		capt := make(map[string]SymVal, len(freeKeys))
+		for _, k := range freeKeys {
 			if v, ok := env.vars[k]; ok {
 				if v.Kind != KindQuot {
 					mv, err := c.materializeData(v)
