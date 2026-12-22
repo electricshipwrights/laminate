@@ -1233,6 +1233,10 @@ func layCZeroInit(cTy string) string {
 // function frame (ABI inputs/outputs, dims, non-host stage captures/slots, short `<4` host runs,
 // or variables read in an outlined host run before being defined in that run).
 func computeLayEscapingHostVars(plan *LayKernelPlan) map[string]bool {
+	return computeLayEscapingHostVarsWithMinRun(plan, layMinOutlinedHostRun)
+}
+
+func computeLayEscapingHostVarsWithMinRun(plan *LayKernelPlan, minRun int) map[string]bool {
 	escapingHostVar := map[string]bool{}
 	markEsc := func(hv string) {
 		if hv != "" {
@@ -1273,7 +1277,7 @@ func computeLayEscapingHostVars(plan *LayKernelPlan) map[string]bool {
 				for j < len(stmts) && stmts[j].Kind == LayStmtHost {
 					j++
 				}
-				if j-i >= layMinOutlinedHostRun {
+				if j-i >= minRun {
 					definedInRun := make(map[string]bool, j-i)
 					for k := i; k < j; k++ {
 						st := stmts[k]

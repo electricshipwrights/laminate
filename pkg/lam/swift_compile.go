@@ -1053,6 +1053,19 @@ internal func _lamAllocBuffer(device: MTLDevice, byteCount: Int) throws -> MTLBu
 }
 
 @inline(__always)
+internal func _lamMakeBase64Buffer(device: MTLDevice, base64: String) throws -> MTLBuffer {
+    if base64.isEmpty {
+        return try _lamAllocBuffer(device: device, byteCount: 4)
+    }
+    guard let data = Data(base64Encoded: base64), !data.isEmpty else {
+        throw LaminateRuntimeError.metalAllocationFailed("offTableBase64")
+    }
+    let buf = try _lamAllocBuffer(device: device, byteCount: data.count)
+    _ = data.withUnsafeBytes { memcpy(buf.contents(), $0.baseAddress!, data.count) }
+    return buf
+}
+
+@inline(__always)
 internal func _lamMakeBuffer<T>(device: MTLDevice, array: [T]) throws -> MTLBuffer {
     let stride = MemoryLayout<T>.stride
     let (byteCount, overflow) = array.count.multipliedReportingOverflow(by: stride)
@@ -2389,6 +2402,79 @@ func swiftDimExprWithHost(d LayDim, dimVar func(dp string) string, km *swiftKern
 	return swiftDimExpr(d, dimVar)
 }
 
+func (g *swiftGenCtx) emitSharedStageEncodeHelper(
+	sb *strings.Builder,
+	km *swiftKernelMetalPlan,
+	psoIdxByName map[string]int,
+	indent string,
+) {
+	plan := km.Plan
+	var params []string
+	params = append(params, "into _commandBuffer: MTLCommandBuffer", "hostBuf _hostBuf: MTLBuffer", "faultBuf _faultBuf: MTLBuffer")
+	for _, dp := range plan.DimParams {
+		params = append(params, fmt.Sprintf("_ _dim_%s_i32: Int32", sanitizeABIIdent(dp)))
+	}
+	inParamByID := map[string]string{}
+	for ii, in := range plan.Inputs {
+		if in.IsBuf {
+			pn := fmt.Sprintf("_inBuf_%d", ii)
+			params = append(params, fmt.Sprintf("_ %s: MTLBuffer", pn))
+			inParamByID[in.Name] = pn
+		}
+	}
+	outParamByIdx := map[int]string{}
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			pn := fmt.Sprintf("_outBuf_%d", oi)
+			params = append(params, fmt.Sprintf("_ %s: MTLBuffer", pn))
+			outParamByIdx[oi] = pn
+		}
+	}
+	fmt.Fprintf(sb, "\n%s@inline(never)\n%sprivate func _encodeStages(%s) throws {\n", indent, indent, strings.Join(params, ", "))
+	g.emitStageEncodeLines(sb, km, psoIdxByName, func(bid string) string {
+		if v, ok := inParamByID[bid]; ok {
+			return v
+		}
+		if oi, ok := km.OutBufByID[bid]; ok {
+			return outParamByIdx[oi]
+		}
+		return "_hostBuf"
+	}, func(dp string) string {
+		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
+	}, "_commandBuffer", indent+"    ")
+	fmt.Fprintf(sb, "%s}\n", indent)
+}
+
+func emitSharedStageEncodeCall(
+	sb *strings.Builder,
+	km *swiftKernelMetalPlan,
+	inBufExpr func(bid string) string,
+	dimI32Expr func(dp string) string,
+	cmdBufVar string,
+	indent string,
+) {
+	plan := km.Plan
+	args := []string{
+		"into: " + cmdBufVar,
+		"hostBuf: _hostBuf",
+		"faultBuf: _faultBuf",
+	}
+	for _, dp := range plan.DimParams {
+		args = append(args, dimI32Expr(dp))
+	}
+	for _, in := range plan.Inputs {
+		if in.IsBuf {
+			args = append(args, inBufExpr(in.Name))
+		}
+	}
+	for oi, out := range plan.Outputs {
+		if out.IsBuf {
+			args = append(args, fmt.Sprintf("_outBuf_%d", oi))
+		}
+	}
+	fmt.Fprintf(sb, "%stry _encodeStages(%s)\n", indent, strings.Join(args, ", "))
+}
+
 func (g *swiftGenCtx) emitStageEncodeLines(
 	sb *strings.Builder,
 	km *swiftKernelMetalPlan,
@@ -2474,12 +2560,32 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 	useSyncEnc bool,
 	dispSeq *int,
 ) {
+	const swiftDispatchChunkSize = 24
+	if len(dispatches) > swiftDispatchChunkSize {
+		for start := 0; start < len(dispatches); start += swiftDispatchChunkSize {
+			end := start + swiftDispatchChunkSize
+			if end > len(dispatches) {
+				end = len(dispatches)
+			}
+			chunkID := *dispSeq
+			fmt.Fprintf(sb, "%s@inline(never) func _swChunk_%d() throws {\n", indent, chunkID)
+			g.emitSwiftDispatchList(sb, km, dispatches[start:end], psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, indent+"    ", useSyncEnc, dispSeq)
+			fmt.Fprintf(sb, "%s}\n%stry _swChunk_%d()\n", indent, indent, chunkID)
+		}
+		return
+	}
 	encVar := func(ind string) string {
 		if !useSyncEnc {
 			return "_enc"
 		}
 		fmt.Fprintf(sb, "%slet _enc = try _ensureEnc()\n", ind)
 		return "_enc"
+	}
+	emitBindHostOffs := func(ind, enc string, byteOff int, slot int) {
+		if byteOff < 0 {
+			return
+		}
+		fmt.Fprintf(sb, "%s%s.setBuffer(self.offTableBuf, offset: %d, index: %d)\n", ind, enc, byteOff, slot)
 	}
 	for _, st := range dispatches {
 		di := *dispSeq
@@ -2501,6 +2607,8 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 				bIdx++
 			}
 			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub, e, bIdx)
+			bIdx++
+			emitBindHostOffs(sub, e, st.HostOffsByteOff, bIdx)
 			fmt.Fprintf(sb, "%s%s.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))\n", sub, e)
 			fmt.Fprintf(sb, "%s}\n", indent)
 
@@ -2539,6 +2647,8 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 				fmt.Fprintf(sb, "%s%s.setBytes(&%s, length: MemoryLayout<Int32>.size, index: %d)\n", subInd, e, nVar, bIdx)
 				bIdx++
 				fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", subInd, e, bIdx)
+				bIdx++
+				emitBindHostOffs(subInd, e, st.HostOffsByteOff, bIdx)
 				fmt.Fprintf(sb, "%slet _tg_%d = Swift.max(1, Swift.min(256, self.pipelines[%d].maxTotalThreadsPerThreadgroup))\n", subInd, di, psoIdx)
 				fmt.Fprintf(sb, "%s%s.dispatchThreads(MTLSize(width: Int(%s), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: _tg_%d, height: 1, depth: 1))\n", subInd, e, nVar, di)
 				fmt.Fprintf(sb, "%s}\n", sub)
@@ -2559,6 +2669,8 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 				fmt.Fprintf(sb, "%s%s.setBytes(&%s, length: MemoryLayout<Int32>.size, index: %d)\n", sub, e, nVar, bIdx)
 				bIdx++
 				fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub, e, bIdx)
+				bIdx++
+				emitBindHostOffs(sub, e, st.HostOffsByteOff, bIdx)
 				fmt.Fprintf(sb, "%slet _tg_%d = Swift.max(1, Swift.min(256, self.pipelines[%d].maxTotalThreadsPerThreadgroup))\n", sub, di, psoIdx)
 				fmt.Fprintf(sb, "%s%s.dispatchThreads(MTLSize(width: Swift.max(1, Int(%s)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: _tg_%d, height: 1, depth: 1))\n", sub, e, nVar, di)
 			}
@@ -2597,6 +2709,8 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD2<Int32>>.size, index: %d)\n", sub, e, bIdx)
 			bIdx++
 			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub, e, bIdx)
+			bIdx++
+			emitBindHostOffs(sub, e, st.HostOffsByteOff, bIdx)
 			fmt.Fprintf(sb, "%s%s.dispatchThreadgroups(MTLSize(width: Int(_ng), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, e, st.TGSize)
 			fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub, e, pso2Idx)
 			fmt.Fprintf(sb, "%s%s.setBuffer(_pAcc, offset: 0, index: 0)\n", sub, e)
@@ -2604,6 +2718,7 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: 2)\n", sub, e)
 			fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD2<Int32>>.size, index: 3)\n", sub, e)
 			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: 4)\n", sub, e)
+			emitBindHostOffs(sub, e, st.HostOffsByteOff, 5)
 			fmt.Fprintf(sb, "%s%s.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, e, st.MaxGroups)
 			fmt.Fprintf(sb, "%s}\n", indent)
 
@@ -2646,6 +2761,8 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: %d)\n", sub, e, bIdx)
 			bIdx++
 			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub, e, bIdx)
+			bIdx++
+			emitBindHostOffs(sub, e, st.HostOffsByteOff, bIdx)
 			fmt.Fprintf(sb, "%sif _mLen > 0 && _pLen > 0 {\n", sub)
 			fmt.Fprintf(sb, "%s    %s.dispatchThreadgroups(MTLSize(width: _nGroups, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, e, st.TGSize)
 			fmt.Fprintf(sb, "%s}\n", sub)
@@ -2656,6 +2773,7 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: 3)\n", sub, e)
 			fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: 4)\n", sub, e)
 			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: 5)\n", sub, e)
+			emitBindHostOffs(sub, e, st.HostOffsByteOff, 6)
 			fmt.Fprintf(sb, "%s%s.dispatchThreadgroups(MTLSize(width: Swift.max(1, Int(_mLen)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, e, st.MaxGroups)
 			fmt.Fprintf(sb, "%s}\n", indent)
 
@@ -2972,6 +3090,8 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%s%s.setBytes(&_scM, length: MemoryLayout<Int32>.size, index: %d)\n", sub3, e, bIdx)
 			bIdx++
 			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub3, e, bIdx)
+			bIdx++
+			emitBindHostOffs(sub3, e, st.HostOffsByteOff, bIdx)
 			fmt.Fprintf(sb, "%slet _scTG = Swift.max(1, Swift.min(256, self.pipelines[%d].maxTotalThreadsPerThreadgroup))\n", sub3, psoIdx)
 			fmt.Fprintf(sb, "%s%s.dispatchThreads(MTLSize(width: Swift.max(1, Int(_scM)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: _scTG, height: 1, depth: 1))\n", sub3, e)
 			fmt.Fprintf(sb, "%stry _flushGPU()\n", sub3)
@@ -3469,13 +3589,11 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%slet _ebCur = _ebSnapStep[_ebTop]\n", sub5)
 			fmt.Fprintf(sb, "%slet _ebRem = _ebT - _ebCur\n", sub5)
 			fmt.Fprintf(sb, "%slet _ebFree = (%d - 1) - _ebTop\n", sub5, C)
-			fmt.Fprintf(sb, "%sif _ebFree <= 0 || _ebRem <= 1 {\n", sub5)
-			emitSwInstall(sub5+"    ", "_ebTop")
-			emitSwAdvance(sub5+"    ", "_ebRem", "ebaf")
-			fmt.Fprintf(sb, "%s    _ebLoaded = true; break\n%s}\n", sub5, sub5)
-			fmt.Fprintf(sb, "%slet _ebAdv = _lamRevolveOptAdvance(_ebRem, _ebFree)\n", sub5)
+			fmt.Fprintf(sb, "%slet _ebIsFinal = (_ebFree <= 0 || _ebRem <= 1)\n", sub5)
+			fmt.Fprintf(sb, "%slet _ebAdv = _ebIsFinal ? _ebRem : _lamRevolveOptAdvance(_ebRem, _ebFree)\n", sub5)
 			emitSwInstall(sub5, "_ebTop")
 			emitSwAdvance(sub5, "_ebAdv", "ebac")
+			fmt.Fprintf(sb, "%sif _ebIsFinal { _ebLoaded = true; break }\n", sub5)
 			fmt.Fprintf(sb, "%sif _ebFailed { break }\n", sub5)
 			fmt.Fprintf(sb, "%s_ebTop += 1\n", sub5)
 			emitSwCapture(sub5, "_ebTop")
@@ -3698,7 +3816,7 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 	seenRunnerTypes := map[string]string{}
 	for _, kd := range userKernels {
 		switch kd.Selector {
-		case "device", "commandQueue", "pipelines", "compilerVersion", "packageName", "sourceSHA256", "metalShaderSource":
+		case "device", "commandQueue", "pipelines", "offTableBuf", "compilerVersion", "packageName", "sourceSHA256", "metalShaderSource":
 			return nil, fmt.Errorf("kernel %q collides with reserved %s property %q under -target swift", kd.Selector, modStruct, kd.Selector)
 		}
 		runnerName := kernelRunnerStructName(kd.Selector)
@@ -3962,7 +4080,8 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 	fmt.Fprintf(&sw, "    public static let metalShaderSource: String = %s\n\n", swiftMultilineStringLiteral(metalSrc))
 	sw.WriteString("    public let device: MTLDevice\n")
 	sw.WriteString("    public let commandQueue: MTLCommandQueue\n")
-	sw.WriteString("    internal let pipelines: [MTLComputePipelineState]\n\n")
+	sw.WriteString("    internal let pipelines: [MTLComputePipelineState]\n")
+	sw.WriteString("    internal let offTableBuf: MTLBuffer\n\n")
 
 	for _, ce := range entries {
 		kProp := swiftIdent(ce.kd.Selector)
@@ -4014,13 +4133,15 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 		sw.WriteString("            psos.append(try dev.makeComputePipelineState(function: fn))\n")
 		sw.WriteString("        }\n")
 	}
+	fmt.Fprintf(&sw, "        let offBuf = try _lamMakeBase64Buffer(device: dev, base64: %q)\n", mb.offTableBase64())
 	sw.WriteString("        self.device = dev\n")
 	sw.WriteString("        self.commandQueue = queue\n")
 	sw.WriteString("        self.pipelines = psos\n")
+	sw.WriteString("        self.offTableBuf = offBuf\n")
 	for _, ce := range entries {
 		kProp := swiftIdent(ce.kd.Selector)
 		kTy := kernelRunnerStructName(ce.kd.Selector)
-		fmt.Fprintf(&sw, "        self.%s = %s(device: dev, commandQueue: queue, pipelines: psos)\n", kProp, kTy)
+		fmt.Fprintf(&sw, "        self.%s = %s(device: dev, commandQueue: queue, pipelines: psos, offTableBuf: offBuf)\n", kProp, kTy)
 	}
 	sw.WriteString("    }\n")
 
@@ -4112,22 +4233,24 @@ func (g *swiftGenCtx) emitOneKernelRunnerStruct(
 	sb.WriteString("        internal let device: MTLDevice\n")
 	sb.WriteString("        internal let commandQueue: MTLCommandQueue\n")
 	sb.WriteString("        internal let pipelines: [MTLComputePipelineState]\n")
+	sb.WriteString("        internal let offTableBuf: MTLBuffer\n")
 	if hasGrad {
 		sb.WriteString("        public let fwd: Fwd\n")
 		sb.WriteString("        public let bwd: Bwd\n")
 		sb.WriteString("        public let vjp: Vjp\n")
 	}
-	sb.WriteString("\n        internal init(device: MTLDevice, commandQueue: MTLCommandQueue, pipelines: [MTLComputePipelineState]) {\n")
+	sb.WriteString("\n        internal init(device: MTLDevice, commandQueue: MTLCommandQueue, pipelines: [MTLComputePipelineState], offTableBuf: MTLBuffer) {\n")
 	sb.WriteString("            self.device = device\n")
 	sb.WriteString("            self.commandQueue = commandQueue\n")
 	sb.WriteString("            self.pipelines = pipelines\n")
+	sb.WriteString("            self.offTableBuf = offTableBuf\n")
 	if hasGrad {
-		sb.WriteString("            let _f = Fwd(device: device, commandQueue: commandQueue, pipelines: pipelines)\n")
-		sb.WriteString("            let _b = Bwd(device: device, commandQueue: commandQueue, pipelines: pipelines)\n")
+		sb.WriteString("            let _f = Fwd(device: device, commandQueue: commandQueue, pipelines: pipelines, offTableBuf: offTableBuf)\n")
+		sb.WriteString("            let _b = Bwd(device: device, commandQueue: commandQueue, pipelines: pipelines, offTableBuf: offTableBuf)\n")
 		sb.WriteString("            self.fwd = _f\n")
 		sb.WriteString("            self.bwd = _b\n")
 		if customVJP != nil {
-			sb.WriteString("            self.vjp = Vjp(device: device, commandQueue: commandQueue, pipelines: pipelines)\n")
+			sb.WriteString("            self.vjp = Vjp(device: device, commandQueue: commandQueue, pipelines: pipelines, offTableBuf: offTableBuf)\n")
 		} else {
 			sb.WriteString("            self.vjp = Vjp(device: device, commandQueue: commandQueue, fwd: _f, bwd: _b)\n")
 		}
@@ -4166,7 +4289,7 @@ func (g *swiftGenCtx) emitOneKernelRunnerStruct(
 		}
 		if customVJP != nil {
 			sb.WriteString("\n        public struct Vjp: @unchecked Sendable {\n")
-			sb.WriteString("            internal let device: MTLDevice\n            internal let commandQueue: MTLCommandQueue\n            internal let pipelines: [MTLComputePipelineState]\n")
+			sb.WriteString("            internal let device: MTLDevice\n            internal let commandQueue: MTLCommandQueue\n            internal let pipelines: [MTLComputePipelineState]\n            internal let offTableBuf: MTLBuffer\n")
 			if err := g.emitStandardPlanMethods(sb, customVJP.kd.Selector, customVJP.kd.Params, customVJP.kd.ReturnType, customVJP.km, psoIdxByName, "            "); err != nil {
 				return err
 			}
@@ -4248,6 +4371,8 @@ func (g *swiftGenCtx) emitStandardPlanMethods(
 	fmt.Fprintf(sb, "%s    public func resolve() throws -> %s { try resolveBlock() }\n", indent, retAPI)
 	fmt.Fprintf(sb, "%s}\n", indent)
 
+	g.emitSharedStageEncodeHelper(sb, km, psoIdxByName, indent)
+
 	// `encode(into _commandBuffer: MTLCommandBuffer, ...)`:
 	encSig := append([]string{"into _commandBuffer: MTLCommandBuffer"}, sigParams...)
 	if km.HasHostSync {
@@ -4277,16 +4402,9 @@ func (g *swiftGenCtx) emitStandardPlanMethods(
 				bodyInd, bv, cntE, eSz)
 		}
 	}
-	bufLookup := func(bid string) string {
-		if v, ok := inBufVars[bid]; ok {
-			return v
-		}
-		if oi, ok := km.OutBufByID[bid]; ok {
-			return fmt.Sprintf("_outBuf_%d", oi)
-		}
-		return outBufVars[bid]
-	}
-	g.emitStageEncodeLines(sb, km, psoIdxByName, bufLookup, func(dp string) string {
+	emitSharedStageEncodeCall(sb, km, func(bid string) string {
+		return inBufVars[bid]
+	}, func(dp string) string {
 		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
 	}, "_commandBuffer", bodyInd)
 
@@ -4363,12 +4481,7 @@ func (g *swiftGenCtx) emitStandardPlanMethods(
 			fmt.Fprintf(sb, "%slet _outBuf_%d = _rawOut_%d\n", bodyInd, oi, oi)
 		}
 	}
-	for _, bid := range plan.BufOrder {
-		if oi, ok := km.OutBufByID[bid]; ok {
-			rawBufLookup[bid] = fmt.Sprintf("_outBuf_%d", oi)
-		}
-	}
-	g.emitStageEncodeLines(sb, km, psoIdxByName, func(bid string) string {
+	emitSharedStageEncodeCall(sb, km, func(bid string) string {
 		return rawBufLookup[bid]
 	}, func(dp string) string {
 		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
@@ -4480,7 +4593,7 @@ func (g *swiftGenCtx) emitGradFwdStruct(
 
 	fmt.Fprintf(sb, "\n%spublic struct Fwd: @unchecked Sendable {\n", indent)
 	sub := indent + "    "
-	fmt.Fprintf(sb, "%sinternal let device: MTLDevice\n%sinternal let commandQueue: MTLCommandQueue\n%sinternal let pipelines: [MTLComputePipelineState]\n", sub, sub, sub)
+	fmt.Fprintf(sb, "%sinternal let device: MTLDevice\n%sinternal let commandQueue: MTLCommandQueue\n%sinternal let pipelines: [MTLComputePipelineState]\n%sinternal let offTableBuf: MTLBuffer\n", sub, sub, sub, sub)
 
 	fmt.Fprintf(sb, "\n%spublic struct PendingResult: @unchecked Sendable {\n", sub)
 	fmt.Fprintf(sb, "%s    public let tape: Tape\n", sub)
@@ -4489,6 +4602,8 @@ func (g *swiftGenCtx) emitGradFwdStruct(
 	fmt.Fprintf(sb, "%s    internal let resolveBlock: () throws -> (%s, Tape)\n", sub, primalRetAPI)
 	fmt.Fprintf(sb, "%s    public func resolve() throws -> (%s, Tape) { try resolveBlock() }\n", sub, primalRetAPI)
 	fmt.Fprintf(sb, "%s}\n", sub)
+
+	g.emitSharedStageEncodeHelper(sb, fwdKM, psoIdxByName, sub)
 
 	encSig := append([]string{"into _commandBuffer: MTLCommandBuffer"}, sigParams...)
 	if fwdKM.HasHostSync {
@@ -4518,16 +4633,9 @@ func (g *swiftGenCtx) emitGradFwdStruct(
 				bInd, bv, cntE, eSz)
 		}
 	}
-	bufLookup := func(bid string) string {
-		if v, ok := inBufVars[bid]; ok {
-			return v
-		}
-		if oi, ok := fwdKM.OutBufByID[bid]; ok {
-			return fmt.Sprintf("_outBuf_%d", oi)
-		}
-		return "_hostBuf"
-	}
-	g.emitStageEncodeLines(sb, fwdKM, psoIdxByName, bufLookup, func(dp string) string {
+	emitSharedStageEncodeCall(sb, fwdKM, func(bid string) string {
+		return inBufVars[bid]
+	}, func(dp string) string {
 		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
 	}, "_commandBuffer", bInd)
 
@@ -4603,12 +4711,7 @@ func (g *swiftGenCtx) emitGradFwdStruct(
 			}
 		}
 	}
-	for _, bid := range plan.BufOrder {
-		if oi, ok := fwdKM.OutBufByID[bid]; ok {
-			rawBufLookup[bid] = fmt.Sprintf("_outBuf_%d", oi)
-		}
-	}
-	g.emitStageEncodeLines(sb, fwdKM, psoIdxByName, func(bid string) string {
+	emitSharedStageEncodeCall(sb, fwdKM, func(bid string) string {
 		return rawBufLookup[bid]
 	}, func(dp string) string {
 		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
@@ -4703,7 +4806,7 @@ func (g *swiftGenCtx) emitGradBwdStruct(
 
 	fmt.Fprintf(sb, "\n%spublic struct Bwd: @unchecked Sendable {\n", indent)
 	sub := indent + "    "
-	fmt.Fprintf(sb, "%sinternal let device: MTLDevice\n%sinternal let commandQueue: MTLCommandQueue\n%sinternal let pipelines: [MTLComputePipelineState]\n", sub, sub, sub)
+	fmt.Fprintf(sb, "%sinternal let device: MTLDevice\n%sinternal let commandQueue: MTLCommandQueue\n%sinternal let pipelines: [MTLComputePipelineState]\n%sinternal let offTableBuf: MTLBuffer\n", sub, sub, sub, sub)
 
 	fmt.Fprintf(sb, "\n%spublic struct PendingResult: @unchecked Sendable {\n", sub)
 	fmt.Fprintf(sb, "%s    public let faultBuffer: MTLBuffer\n", sub)
@@ -4711,6 +4814,8 @@ func (g *swiftGenCtx) emitGradBwdStruct(
 	fmt.Fprintf(sb, "%s    internal let resolveBlock: () throws -> Grad\n", sub)
 	fmt.Fprintf(sb, "%s    public func resolve() throws -> Grad { try resolveBlock() }\n", sub)
 	fmt.Fprintf(sb, "%s}\n", sub)
+
+	g.emitSharedStageEncodeHelper(sb, bwdKM, psoIdxByName, sub)
 
 	if bwdKM.HasHostSync {
 		fmt.Fprintf(sb, "\n%s/// - Important: Contains host-synchronized solver stages that execute synchronously on `self.commandQueue` during `encode(...)`; the forward `tape` and `dOut` buffers must already be committed and completed.\n", sub)
@@ -4793,16 +4898,9 @@ func (g *swiftGenCtx) emitGradBwdStruct(
 				bInd, bv, cntE, eSz)
 		}
 	}
-	bufLookup := func(bid string) string {
-		if v, ok := inBufVars[bid]; ok {
-			return v
-		}
-		if oi, ok := bwdKM.OutBufByID[bid]; ok {
-			return fmt.Sprintf("_outBuf_%d", oi)
-		}
-		return "_hostBuf"
-	}
-	g.emitStageEncodeLines(sb, bwdKM, psoIdxByName, bufLookup, func(dp string) string {
+	emitSharedStageEncodeCall(sb, bwdKM, func(bid string) string {
+		return inBufVars[bid]
+	}, func(dp string) string {
 		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
 	}, "_commandBuffer", bInd)
 
@@ -4909,12 +5007,7 @@ func (g *swiftGenCtx) emitGradBwdStruct(
 			fmt.Fprintf(sb, "%slet _outBuf_%d = _rawOut_%d\n", bInd, oi, oi)
 		}
 	}
-	for _, bid := range plan.BufOrder {
-		if oi, ok := bwdKM.OutBufByID[bid]; ok {
-			rawBufLookup[bid] = fmt.Sprintf("_outBuf_%d", oi)
-		}
-	}
-	g.emitStageEncodeLines(sb, bwdKM, psoIdxByName, func(bid string) string {
+	emitSharedStageEncodeCall(sb, bwdKM, func(bid string) string {
 		return rawBufLookup[bid]
 	}, func(dp string) string {
 		return "_dim_" + sanitizeABIIdent(dp) + "_i32"
