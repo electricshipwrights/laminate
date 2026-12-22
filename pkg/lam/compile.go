@@ -5760,6 +5760,16 @@ func (c *compiler) emitThreadFaultCommit(faults []string, readOnly ...string) {
 	c.emit("}")
 }
 
+// emitLocalFaultCommit accumulates the OR of `faults` into a loop-local `uint32_t` variable
+// so parallel C99 chunk loops stay free of per-iteration atomics and flush once per chunk.
+func (c *compiler) emitLocalFaultCommit(dstVar string, faults []string) {
+	tf := c.orFaultExprs(faults...)
+	if tf == "" {
+		return
+	}
+	c.emit("%s |= %s;", dstVar, tf)
+}
+
 // CompiledKernel holds generated C99, c-emu, or Metal MSL source and ABI metadata for an entrypoint.
 type CompiledKernel struct {
 	Target      Target

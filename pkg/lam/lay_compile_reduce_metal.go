@@ -338,22 +338,32 @@ func emitLayInjectHelperC(
 		usesDF64 = true
 	}
 
-	// Build argument list for `helperName`:
+	// Build argument list for `helperName` and ctx fields for parallel chunk worker:
 	physBufs := collectViewPhysBufs(st.Views, st.BufCaps)
 	hostVars := collectViewHostVars(st.Views, st.HostCaps)
 	// Also pass `st.InitHostVar` and any `DimParams` needed:
 	var params []string
 	var callArgs []string
+	var ctxDecls []string
+	var ctxUnpacks []string
+	var ctxInits []string
 	for _, dp := range plan.DimParams {
 		dn := "dim_" + sanitizeABIIdent(dp)
 		params = append(params, "int32_t "+dn)
 		callArgs = append(callArgs, dn)
+		ctxDecls = append(ctxDecls, "int32_t "+dn+";")
+		ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const int32_t %s = _c->%s; (void)%s;", dn, dn, dn))
+		ctxInits = append(ctxInits, dn)
 	}
 	for _, bid := range physBufs {
 		meta := plan.Bufs[bid]
 		if sz, _ := LayElemLayout(meta.ElemShape, target); sz > 0 {
-			params = append(params, fmt.Sprintf("const %s* %s", reg.cType(meta.ElemShape), bid))
+			cTy := reg.cType(meta.ElemShape)
+			params = append(params, fmt.Sprintf("const %s* %s", cTy, bid))
 			callArgs = append(callArgs, bid)
+			ctxDecls = append(ctxDecls, fmt.Sprintf("const %s* %s;", cTy, bid))
+			ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const %s* restrict %s = _c->%s; (void)%s;", cTy, bid, bid, bid))
+			ctxInits = append(ctxInits, bid)
 		}
 	}
 	seenHV := map[string]bool{}
@@ -364,14 +374,25 @@ func emitLayInjectHelperC(
 		seenHV[hv] = true
 		shC := DefaultConcreteShape(plan.HostShapes[hv])
 		if sz, _ := LayElemLayout(shC, target); sz > 0 {
-			params = append(params, fmt.Sprintf("%s %s", reg.cType(shC), hv))
+			cTy := reg.cType(shC)
+			params = append(params, fmt.Sprintf("%s %s", cTy, hv))
 			callArgs = append(callArgs, hv)
+			ctxDecls = append(ctxDecls, fmt.Sprintf("%s %s;", cTy, hv))
+			ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const %s %s = _c->%s; (void)%s;", cTy, hv, hv, hv))
+			ctxInits = append(ctxInits, hv)
 		}
 		params = append(params, fmt.Sprintf("uint32_t %s_flt", hv))
 		callArgs = append(callArgs, hv+"_flt")
+		ctxDecls = append(ctxDecls, fmt.Sprintf("uint32_t %s_flt;", hv))
+		ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const uint32_t %s_flt = _c->%s_flt; (void)%s_flt;", hv, hv, hv))
+		ctxInits = append(ctxInits, hv+"_flt")
 		if isCompositeHostFaultShape(shC) {
-			params = append(params, fmt.Sprintf("%s %s_eflt", reg.faultType(shC), hv))
+			fTy := reg.faultType(shC)
+			params = append(params, fmt.Sprintf("%s %s_eflt", fTy, hv))
 			callArgs = append(callArgs, hv+"_eflt")
+			ctxDecls = append(ctxDecls, fmt.Sprintf("%s %s_eflt;", fTy, hv))
+			ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const %s %s_eflt = _c->%s_eflt; (void)%s_eflt;", fTy, hv, hv, hv))
+			ctxInits = append(ctxInits, hv+"_eflt")
 		}
 	}
 	addHV(st.InitHostVar)
@@ -564,37 +585,33 @@ func emitLayInjectHelperC(
 
 	var sb strings.Builder
 	sb.WriteString(stateDecl + "\n\n")
-	fmt.Fprintf(&sb, "LAM_NOINLINE static void %s(%s) {\n", helperName, strings.Join(params, ", "))
-	fmt.Fprintf(&sb, "    const int _n = (%s);\n", nExpr)
-	if allowZero {
-		sb.WriteString("    if (_n < 0) { *out_flt = LAM_FAULT_OOB; *fault_bits |= LAM_FAULT_OOB; return; }\n")
-	} else {
-		sb.WriteString("    if (_n <= 0) { *out_flt = LAM_FAULT_OOB; *fault_bits |= LAM_FAULT_OOB; return; }\n")
+	tgSize, maxGroups := LayFoldTreeDims(fp)
+	ctxType := helperName + "_pctx_t"
+	workFn := helperName + "_pwork"
+	fmt.Fprintf(&sb, "typedef struct {\n")
+	for _, d := range ctxDecls {
+		fmt.Fprintf(&sb, "    %s\n", d)
 	}
+	sb.WriteString("    int _n;\n    uint32_t _stride;\n")
+	if fp.HasShortCircuitBool() {
+		sb.WriteString("    uint32_t _chunk;\n")
+	}
+	fmt.Fprintf(&sb, "    %s* _p2_acc;\n    uint8_t* _p2_act;\n    uint32_t* _tf_ptr;\n", stateTy)
+	fmt.Fprintf(&sb, "} %s;\n\n", ctxType)
+	fmt.Fprintf(&sb, "static void %s(void* _vctx, int32_t _g_start, int32_t _g_end) {\n", workFn)
+	fmt.Fprintf(&sb, "    const %s* _c = (const %s*)_vctx;\n", ctxType, ctxType)
+	for _, u := range ctxUnpacks {
+		fmt.Fprintf(&sb, "    %s\n", u)
+	}
+	sb.WriteString("    const int _n = _c->_n;\n    const uint32_t _stride = _c->_stride;\n")
+	if fp.HasShortCircuitBool() {
+		sb.WriteString("    const uint32_t _chunk = _c->_chunk;\n")
+	}
+	fmt.Fprintf(&sb, "    %s* _p2_acc = _c->_p2_acc;\n    uint8_t* _p2_act = _c->_p2_act;\n    uint32_t _tf = 0u;\n", stateTy)
 	for _, cl := range comp.constLines {
 		sb.WriteString("    " + strings.TrimSpace(cl) + "\n")
 	}
-	tgSize, maxGroups := LayFoldTreeDims(fp)
-	fmt.Fprintf(&sb, "    int _ng = (int)(((uint32_t)_n + %du - 1u) / %du);\n", tgSize, tgSize)
-	fmt.Fprintf(&sb, "    if (_ng > %d) _ng = %d;\n", maxGroups, maxGroups)
-	fmt.Fprintf(&sb, "    const uint32_t _stride = (uint32_t)_ng * %du;\n", tgSize)
-	fmt.Fprintf(&sb, "    %s _p2_acc[%d];\n    uint8_t _p2_act[%d];\n", stateTy, maxGroups, maxGroups)
-	sb.WriteString("    memset(_p2_acc, 0, sizeof(_p2_acc));\n    memset(_p2_act, 0, sizeof(_p2_act));\n")
-	if fp.HasShortCircuitBool() {
-		sb.WriteString("    const uint32_t _chunk = ((uint32_t)_n + _stride - 1u) / _stride;\n")
-	}
-	sb.WriteString("    uint32_t _tf = 0u;\n")
-	if allowZero {
-		zLines := emitZeroLenShift3DFaultLinesC([]*LayBufView{view}, "_tf")
-		if len(zLines) > 0 {
-			sb.WriteString("    if (_n == 0) {\n")
-			for _, zl := range zLines {
-				sb.WriteString("        " + zl + "\n")
-			}
-			sb.WriteString("    }\n")
-		}
-	}
-	sb.WriteString("    for (int _g = 0; _g < _ng; _g++) {\n")
+	sb.WriteString("    for (int _g = _g_start; _g < _g_end; _g++) {\n")
 	fmt.Fprintf(&sb, "        %s _tg_acc[%d];\n        uint8_t _tg_act[%d];\n", stateTy, tgSize, tgSize)
 	sb.WriteString("        memset(_tg_act, 0, sizeof(_tg_act));\n")
 	fmt.Fprintf(&sb, "        for (int _tid = 0; _tid < %d; _tid++) {\n", tgSize)
@@ -631,6 +648,43 @@ func emitLayInjectHelperC(
 	}
 	sb.WriteString("        if (_tg_act[0]) { _p2_acc[_g] = _tg_acc[0]; _p2_act[_g] = 1u; }\n")
 	sb.WriteString("    }\n")
+	sb.WriteString("    if (_tf != 0u) { __atomic_fetch_or(_c->_tf_ptr, _tf, __ATOMIC_RELAXED); }\n")
+	sb.WriteString("}\n\n")
+
+	fmt.Fprintf(&sb, "LAM_NOINLINE static void %s(%s) {\n", helperName, strings.Join(params, ", "))
+	fmt.Fprintf(&sb, "    const int _n = (%s);\n", nExpr)
+	if allowZero {
+		sb.WriteString("    if (_n < 0) { *out_flt = LAM_FAULT_OOB; *fault_bits |= LAM_FAULT_OOB; return; }\n")
+	} else {
+		sb.WriteString("    if (_n <= 0) { *out_flt = LAM_FAULT_OOB; *fault_bits |= LAM_FAULT_OOB; return; }\n")
+	}
+	fmt.Fprintf(&sb, "    int _ng = (int)(((uint32_t)_n + %du - 1u) / %du);\n", tgSize, tgSize)
+	fmt.Fprintf(&sb, "    if (_ng > %d) _ng = %d;\n", maxGroups, maxGroups)
+	fmt.Fprintf(&sb, "    const uint32_t _stride = (uint32_t)_ng * %du;\n", tgSize)
+	fmt.Fprintf(&sb, "    %s _p2_acc[%d];\n    uint8_t _p2_act[%d];\n", stateTy, maxGroups, maxGroups)
+	sb.WriteString("    memset(_p2_acc, 0, sizeof(_p2_acc));\n    memset(_p2_act, 0, sizeof(_p2_act));\n")
+	if fp.HasShortCircuitBool() {
+		sb.WriteString("    const uint32_t _chunk = ((uint32_t)_n + _stride - 1u) / _stride;\n")
+	}
+	sb.WriteString("    uint32_t _tf = 0u;\n")
+	if allowZero {
+		zLines := emitZeroLenShift3DFaultLinesC([]*LayBufView{view}, "_tf")
+		if len(zLines) > 0 {
+			sb.WriteString("    if (_n == 0) {\n")
+			for _, zl := range zLines {
+				sb.WriteString("        " + zl + "\n")
+			}
+			sb.WriteString("    }\n")
+		}
+	}
+	pInits := append([]string(nil), ctxInits...)
+	pInits = append(pInits, "_n", "_stride")
+	if fp.HasShortCircuitBool() {
+		pInits = append(pInits, "_chunk")
+	}
+	pInits = append(pInits, "_p2_acc", "_p2_act", "&_tf")
+	fmt.Fprintf(&sb, "    %s _pctx = { %s };\n", ctxType, strings.Join(pInits, ", "))
+	fmt.Fprintf(&sb, "    if (_n >= 2048 && _ng >= 4) { lam_par_for(_ng, 4, 1, %s, &_pctx); } else { %s(&_pctx, 0, _ng); }\n", workFn, workFn)
 	if fp.HasShortCircuitBool() {
 		fmt.Fprintf(&sb, "    for (int _step = 1; _step < %d; _step <<= 1) {\n", maxGroups)
 		fmt.Fprintf(&sb, "        for (int _tid = 0; _tid + _step < %d; _tid += (_step << 1)) {\n", maxGroups)
@@ -733,16 +787,26 @@ func emitLayReduce2DHelperC(
 
 	var params []string
 	var callArgs []string
+	var ctxDecls []string
+	var ctxUnpacks []string
+	var ctxInits []string
 	for _, dp := range plan.DimParams {
 		dn := "dim_" + sanitizeABIIdent(dp)
 		params = append(params, "int32_t "+dn)
 		callArgs = append(callArgs, dn)
+		ctxDecls = append(ctxDecls, "int32_t "+dn+";")
+		ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const int32_t %s = _c->%s; (void)%s;", dn, dn, dn))
+		ctxInits = append(ctxInits, dn)
 	}
 	for _, bid := range physBufs {
 		meta := plan.Bufs[bid]
 		if sz, _ := LayElemLayout(meta.ElemShape, target); sz > 0 {
-			params = append(params, fmt.Sprintf("const %s* %s", reg.cType(meta.ElemShape), bid))
+			cTy := reg.cType(meta.ElemShape)
+			params = append(params, fmt.Sprintf("const %s* %s", cTy, bid))
 			callArgs = append(callArgs, bid)
+			ctxDecls = append(ctxDecls, fmt.Sprintf("const %s* %s;", cTy, bid))
+			ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const %s* restrict %s = _c->%s; (void)%s;", cTy, bid, bid, bid))
+			ctxInits = append(ctxInits, bid)
 		}
 	}
 	seenHV := map[string]bool{}
@@ -753,14 +817,25 @@ func emitLayReduce2DHelperC(
 		seenHV[hv] = true
 		shC := DefaultConcreteShape(plan.HostShapes[hv])
 		if sz, _ := LayElemLayout(shC, target); sz > 0 {
-			params = append(params, fmt.Sprintf("%s %s", reg.cType(shC), hv))
+			cTy := reg.cType(shC)
+			params = append(params, fmt.Sprintf("%s %s", cTy, hv))
 			callArgs = append(callArgs, hv)
+			ctxDecls = append(ctxDecls, fmt.Sprintf("%s %s;", cTy, hv))
+			ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const %s %s = _c->%s; (void)%s;", cTy, hv, hv, hv))
+			ctxInits = append(ctxInits, hv)
 		}
 		params = append(params, fmt.Sprintf("uint32_t %s_flt", hv))
 		callArgs = append(callArgs, hv+"_flt")
+		ctxDecls = append(ctxDecls, fmt.Sprintf("uint32_t %s_flt;", hv))
+		ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const uint32_t %s_flt = _c->%s_flt; (void)%s_flt;", hv, hv, hv))
+		ctxInits = append(ctxInits, hv+"_flt")
 		if isCompositeHostFaultShape(shC) {
-			params = append(params, fmt.Sprintf("%s %s_eflt", reg.faultType(shC), hv))
+			fTy := reg.faultType(shC)
+			params = append(params, fmt.Sprintf("%s %s_eflt", fTy, hv))
 			callArgs = append(callArgs, hv+"_eflt")
+			ctxDecls = append(ctxDecls, fmt.Sprintf("%s %s_eflt;", fTy, hv))
+			ctxUnpacks = append(ctxUnpacks, fmt.Sprintf("const %s %s_eflt = _c->%s_eflt; (void)%s_eflt;", fTy, hv, hv, hv))
+			ctxInits = append(ctxInits, hv+"_eflt")
 		}
 	}
 	addHV(st.InitHostVar)
@@ -891,54 +966,26 @@ func emitLayReduce2DHelperC(
 
 	var sb strings.Builder
 	sb.WriteString(stateDecl + "\n\n")
-	fmt.Fprintf(&sb, "LAM_NOINLINE static void %s(%s) {\n", helperName, strings.Join(params, ", "))
-	fmt.Fprintf(&sb, "    const int _mLen = (%s);\n    const int _pLen = (%s);\n", mExpr, pExpr)
-	if allowZero {
-		sb.WriteString("    if (_mLen < 0 || _pLen < 0) { *fault_bits |= LAM_FAULT_OOB; return; }\n")
-		sb.WriteString("    if (_mLen == 0) {\n")
-		for _, zl := range emitZeroLenShift3DFaultLinesC([]*LayBufView{st.OuterView}, "*fault_bits") {
-			sb.WriteString("        " + zl + "\n")
-		}
-		iz := emitZeroLenShift3DFaultLinesC([]*LayBufView{st.InnerView}, "*fault_bits")
-		if len(iz) > 0 {
-			sb.WriteString("        if (_pLen == 0) {\n")
-			for _, zl := range iz {
-				sb.WriteString("            " + zl + "\n")
-			}
-			sb.WriteString("        }\n")
-		}
-		sb.WriteString("        return;\n    }\n")
-	} else {
-		sb.WriteString("    if (_mLen <= 0 || _pLen <= 0) { *fault_bits |= LAM_FAULT_OOB; return; }\n")
+	tgSize, maxSplitK := LayReduce2DTreeDims(st.AccShape)
+	r2dCtxType := helperName + "_pctx_t"
+	r2dWorkFn := helperName + "_pwork"
+	outCType := reg.cType(st.AccShape)
+	fmt.Fprintf(&sb, "typedef struct {\n")
+	for _, d := range ctxDecls {
+		fmt.Fprintf(&sb, "    %s\n", d)
 	}
+	fmt.Fprintf(&sb, "    %s* out_buf;\n    int _mLen;\n    int _pLen;\n    int _splitK;\n    int _pStride;\n    %s _init_st;\n    uint32_t* _tf_ptr;\n", outCType, stateTy)
+	fmt.Fprintf(&sb, "} %s;\n\n", r2dCtxType)
+	fmt.Fprintf(&sb, "static void %s(void* _vctx, int32_t _m_start, int32_t _m_end) {\n", r2dWorkFn)
+	fmt.Fprintf(&sb, "    const %s* _c = (const %s*)_vctx;\n", r2dCtxType, r2dCtxType)
+	for _, u := range ctxUnpacks {
+		fmt.Fprintf(&sb, "    %s\n", u)
+	}
+	fmt.Fprintf(&sb, "    %s* restrict out_buf = _c->out_buf;\n    const int _mLen = _c->_mLen; (void)_mLen;\n    const int _pLen = _c->_pLen;\n    const int _splitK = _c->_splitK;\n    const int _pStride = _c->_pStride;\n    const %s _init_st = _c->_init_st;\n    uint32_t _tf = 0u;\n", outCType, stateTy)
 	for _, cl := range comp.constLines {
 		sb.WriteString("    " + strings.TrimSpace(cl) + "\n")
 	}
-	for _, cl := range compInit.constLines {
-		sb.WriteString("    " + strings.TrimSpace(cl) + "\n")
-	}
-	for _, ln := range compInit.lines {
-		sb.WriteString("    " + strings.TrimLeft(ln, " ") + "\n")
-	}
-	tgSize, maxSplitK := LayReduce2DTreeDims(st.AccShape)
-	fmt.Fprintf(&sb, "    int _splitK = (_pLen + %d - 1) / %d;\n", tgSize, tgSize)
-	fmt.Fprintf(&sb, "    if (_splitK > %d) _splitK = %d;\n", maxSplitK, maxSplitK)
-	fmt.Fprintf(&sb, "    const int _pStride = _splitK * %d;\n", tgSize)
-	fmt.Fprintf(&sb, "    uint32_t _tf = %s_flt;\n", st.InitHostVar)
-	if allowZero {
-		pZeroLines := append(
-			emitActiveLenShift3DFaultLinesC([]*LayBufView{st.OuterView}, "_mLen", "_tf"),
-			emitZeroLenShift3DFaultLinesC([]*LayBufView{st.InnerView}, "_tf")...,
-		)
-		if len(pZeroLines) > 0 {
-			sb.WriteString("    if (_pLen == 0) {\n")
-			for _, pl := range pZeroLines {
-				sb.WriteString("        " + pl + "\n")
-			}
-			sb.WriteString("    }\n")
-		}
-	}
-	sb.WriteString("    for (int _m = 0; _m < _mLen; _m++) {\n")
+	sb.WriteString("    for (int _m = _m_start; _m < _m_end; _m++) {\n")
 	fmt.Fprintf(&sb, "        %s _tiles[%d];\n        uint8_t _tAct[%d];\n", stateTy, maxSplitK, maxSplitK)
 	sb.WriteString("        memset(_tAct, 0, sizeof(_tAct));\n")
 	sb.WriteString("        for (int _tile = 0; _tile < _splitK; _tile++) {\n")
@@ -977,6 +1024,56 @@ func emitLayReduce2DHelperC(
 		sb.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
 	}
 	sb.WriteString("    }\n")
+	sb.WriteString("    if (_tf != 0u) { __atomic_fetch_or(_c->_tf_ptr, _tf, __ATOMIC_RELAXED); }\n")
+	sb.WriteString("}\n\n")
+
+	fmt.Fprintf(&sb, "LAM_NOINLINE static void %s(%s) {\n", helperName, strings.Join(params, ", "))
+	fmt.Fprintf(&sb, "    const int _mLen = (%s);\n    const int _pLen = (%s);\n", mExpr, pExpr)
+	if allowZero {
+		sb.WriteString("    if (_mLen < 0 || _pLen < 0) { *fault_bits |= LAM_FAULT_OOB; return; }\n")
+		sb.WriteString("    if (_mLen == 0) {\n")
+		for _, zl := range emitZeroLenShift3DFaultLinesC([]*LayBufView{st.OuterView}, "*fault_bits") {
+			sb.WriteString("        " + zl + "\n")
+		}
+		iz := emitZeroLenShift3DFaultLinesC([]*LayBufView{st.InnerView}, "*fault_bits")
+		if len(iz) > 0 {
+			sb.WriteString("        if (_pLen == 0) {\n")
+			for _, zl := range iz {
+				sb.WriteString("            " + zl + "\n")
+			}
+			sb.WriteString("        }\n")
+		}
+		sb.WriteString("        return;\n    }\n")
+	} else {
+		sb.WriteString("    if (_mLen <= 0 || _pLen <= 0) { *fault_bits |= LAM_FAULT_OOB; return; }\n")
+	}
+	for _, cl := range compInit.constLines {
+		sb.WriteString("    " + strings.TrimSpace(cl) + "\n")
+	}
+	for _, ln := range compInit.lines {
+		sb.WriteString("    " + strings.TrimLeft(ln, " ") + "\n")
+	}
+	fmt.Fprintf(&sb, "    int _splitK = (_pLen + %d - 1) / %d;\n", tgSize, tgSize)
+	fmt.Fprintf(&sb, "    if (_splitK > %d) _splitK = %d;\n", maxSplitK, maxSplitK)
+	fmt.Fprintf(&sb, "    const int _pStride = _splitK * %d;\n", tgSize)
+	fmt.Fprintf(&sb, "    uint32_t _tf = %s_flt;\n", st.InitHostVar)
+	if allowZero {
+		pZeroLines := append(
+			emitActiveLenShift3DFaultLinesC([]*LayBufView{st.OuterView}, "_mLen", "_tf"),
+			emitZeroLenShift3DFaultLinesC([]*LayBufView{st.InnerView}, "_tf")...,
+		)
+		if len(pZeroLines) > 0 {
+			sb.WriteString("    if (_pLen == 0) {\n")
+			for _, pl := range pZeroLines {
+				sb.WriteString("        " + pl + "\n")
+			}
+			sb.WriteString("    }\n")
+		}
+	}
+	r2dInits := append([]string(nil), ctxInits...)
+	r2dInits = append(r2dInits, "out_buf", "_mLen", "_pLen", "_splitK", "_pStride", "_init_st", "&_tf")
+	fmt.Fprintf(&sb, "    %s _pctx = { %s };\n", r2dCtxType, strings.Join(r2dInits, ", "))
+	fmt.Fprintf(&sb, "    if ((int64_t)_mLen * (int64_t)_pLen >= 2048 && _mLen >= 16) { lam_par_for(_mLen, 16, 8, %s, &_pctx); } else { %s(&_pctx, 0, _mLen); }\n", r2dWorkFn, r2dWorkFn)
 	sb.WriteString("    *fault_bits |= _tf;\n}")
 
 	call := fmt.Sprintf("%s(%s);", helperName, strings.Join(callArgs, ", "))
@@ -1651,6 +1748,8 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 		drv.WriteString("\n" + cLayLUHelpers + "\n")
 	}
 	if hostUsesScatter {
+		drv.WriteString(cLayParHeaders)
+		drv.WriteString("\n" + cLayParRuntime + "\n")
 		drv.WriteString("\n" + cLayScatterHelpers + "\n")
 	}
 	drv.WriteString("\n")
