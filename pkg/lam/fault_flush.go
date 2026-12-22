@@ -21,7 +21,8 @@ const metalFaultBatch = 32
 var (
 	cLocalDefRe = regexp.MustCompile(`^const (int|bool|float|uint|df64) (\w+) = (.*);$`)
 	// Numbers are matched first so that suffixes and exponents are not taken for identifiers.
-	cTokenRe = regexp.MustCompile(`\.?\d[\w.]*(?:[eE][-+]\d+\w*)?|\.?[A-Za-z_]\w*`)
+	cTokenRe            = regexp.MustCompile(`\.?\d[\w.]*(?:[eE][-+]\d+\w*)?|\.?[A-Za-z_]\w*`)
+	swiftStagePureTokRe = regexp.MustCompile(`^(_sh|_sd)\d+(_flt|_eflt)?$`)
 )
 
 // emitMetalFaultCommit finishes a Metal kernel body whose fault is the OR of `faults`. The reported bits are those of a
@@ -46,7 +47,7 @@ func (c *compiler) emitMetalFaultCommit(faults []string, readOnly []string) {
 			switch {
 			case tok[0] == '.' || tok[0] >= '0' && tok[0] <= '9':
 			case isCall && !strings.HasPrefix(tok, "atomic_"):
-			case pure[tok] || strings.HasPrefix(tok, "LAM_FAULT_"):
+			case pure[tok] || strings.HasPrefix(tok, "LAM_FAULT_") || swiftStagePureTokRe.MatchString(tok):
 			case tok == "int" || tok == "uint" || tok == "float" || tok == "long" || tok == "bool" || tok == "true" || tok == "false":
 			default:
 				return false

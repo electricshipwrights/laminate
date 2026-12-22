@@ -3816,7 +3816,7 @@ func CompileSwiftModule(c *ast.Corpus, opts CompileSwiftOptions) (*CompiledSwift
 	seenRunnerTypes := map[string]string{}
 	for _, kd := range userKernels {
 		switch kd.Selector {
-		case "device", "commandQueue", "pipelines", "compilerVersion", "packageName", "sourceSHA256", "metalShaderSource":
+		case "device", "commandQueue", "pipelines", "offTableBuf", "compilerVersion", "packageName", "sourceSHA256", "metalShaderSource":
 			return nil, fmt.Errorf("kernel %q collides with reserved %s property %q under -target swift", kd.Selector, modStruct, kd.Selector)
 		}
 		runnerName := kernelRunnerStructName(kd.Selector)

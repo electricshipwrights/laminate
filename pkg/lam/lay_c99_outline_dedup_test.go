@@ -423,3 +423,135 @@ struct DedupMain {
 		}
 	}
 }
+
+func TestLaySwiftMetalPR44ReviewRegressions(t *testing.T) {
+	// 1. Reserved kernel name `offTableBuf` must fail with a clear compile error instead of invalid Swift.
+	{
+		tmpDir := t.TempDir()
+		laySrc := `package reserved_off_test
+
+kernel def offTableBuf[N](b: Buf[F32, N]): F32 = b.sum
+`
+		layPath := writeScalaPackageFiles(t, tmpDir, "reserved_off_test", "", laySrc)
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile(offTableBuf): %v", err)
+		}
+		_, err = CompileSwiftModule(c, CompileSwiftOptions{})
+		if err == nil || !strings.Contains(err.Error(), "offTableBuf") {
+			t.Fatalf("expected CompileSwiftModule to reject kernel named `offTableBuf`, got err=%v", err)
+		}
+	}
+
+	// 2. `emitMetalFaultCommit` must treat read-only Swift `_sh*` / `_sd*` tokens as pure and CSE duplicates.
+	{
+		comp := newCompiler(nil, TargetMetal)
+		comp.indent = 1
+		comp.lines = []string{
+			"    const uint flt_1 = (_sh0_flt) | ((_sd0 < 0) ? LAM_FAULT_OOB : 0u);",
+			"    const uint flt_2 = (_sh0_flt) | ((_sd0 < 0) ? LAM_FAULT_OOB : 0u);",
+		}
+		comp.emitMetalFaultCommit([]string{"flt_1", "flt_2"}, []string{"_ib0"})
+		joined := strings.Join(comp.lines, "\n")
+		if strings.Contains(joined, "const uint flt_2 =") {
+			t.Fatalf("expected repeated pure `_sh0_flt`/`_sd0` fault check to be deduplicated, got:\n%s", joined)
+		}
+	}
+
+	// 3. Large non-escaping host temporaries (`Arr[F32, 12000]`) must stay in `_hostBuf` rather than
+	// overflowing the Metal compute thread stack during module initialization.
+	{
+		tmpDir := t.TempDir()
+		laySrc := `package big_host_stack_test
+
+kernel def big_host[N](b: Buf[F32, N], s: F32): F32 = {
+  val a: Arr[F32, 12000] = (0 until 12000).scan(s) { (acc, i) => acc * 0.999f + 1.0f }
+  val c: Arr[F32, 12000] = a.scan(s) { (acc, x) => acc * 0.5f + x }
+  val t = c.foldLeft(0.0f) { (acc, x) => acc + x } + a(3)
+  b.map { x => x * t }.sum
+}
+`
+		layPath := writeScalaPackageFiles(t, tmpDir, "big_host_stack_test", "", laySrc)
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile(big_host): %v", err)
+		}
+		plan, err := LowerLayKernel(c, findKernelBySel(t, c, "big_host"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(big_host): %v", err)
+		}
+		inVals, err := buildLayTestInputs(plan, []any{[]any{1.0, -0.5, 0.25, 2.0}, 0.5})
+		if err != nil {
+			t.Fatalf("buildLayTestInputs(big_host): %v", err)
+		}
+		vmVal, err := EvalLayKernel(plan, inVals)
+		if err != nil {
+			t.Fatalf("EvalLayKernel(big_host): %v", err)
+		}
+
+		swDir := filepath.Join(tmpDir, "swift_big_host")
+		if err := os.MkdirAll(swDir, 0o755); err != nil {
+			t.Fatalf("mkdir swift_big_host: %v", err)
+		}
+		swMod, err := WriteSwiftModule(c, CompileSwiftOptions{ModuleStructName: "BigHostKernels"}, swDir)
+		if err != nil {
+			t.Fatalf("WriteSwiftModule(big_host): %v", err)
+		}
+		// Ensure neither 12000-element array was placed on the Metal thread stack as a `_hl*` local.
+		if strings.Contains(swMod.MetalSource, " _hl") && strings.Contains(swMod.MetalSource, "[12000]") {
+			for _, ln := range strings.Split(swMod.MetalSource, "\n") {
+				if strings.Contains(ln, "_hl") && strings.Contains(ln, "lam_arr_") {
+					t.Fatalf("large array temporary unexpectedly placed on Metal thread stack: %s", ln)
+				}
+			}
+		}
+
+		if HasMetalGPU() {
+			driverSrc := fmt.Sprintf(`import Foundation
+import Metal
+
+@main
+struct BigHostMain {
+    static func main() {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            print("NO_METAL_DEVICE")
+            exit(0)
+        }
+        do {
+            let k = try BigHostKernels(device: device)
+            let got = try k.big_host(b: [1.0, -0.5, 0.25, 2.0], s: 0.5)
+            let want: Float = %.9g
+            if !got.isFinite || abs(got - want) > 1e-4 * (1.0 + abs(want)) {
+                fputs("MISMATCH big_host: got=\(got) want=\(want)\n", stderr)
+                exit(1)
+            }
+            print("BIG_HOST_SWIFT_OK")
+        } catch {
+            fputs("ERROR: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+}
+`, vmVal.AsF64())
+			driverPath := filepath.Join(swDir, "Main.swift")
+			if err := os.WriteFile(driverPath, []byte(driverSrc), 0o644); err != nil {
+				t.Fatalf("write Main.swift: %v", err)
+			}
+			binPath := filepath.Join(swDir, "big_host_test")
+			cmd, err := BuildSwiftCommand(binPath, false, filepath.Join(swDir, swMod.RuntimeFileName), filepath.Join(swDir, swMod.SwiftFileName), driverPath)
+			if err != nil {
+				t.Fatalf("BuildSwiftCommand: %v", err)
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("swiftc(big_host) failed: %v\n%s", err, string(out))
+			}
+			runOut, err := exec.Command(binPath).CombinedOutput()
+			if err != nil {
+				t.Fatalf("Swift big_host binary failed: %v\n%s", err, string(runOut))
+			}
+			if !strings.Contains(string(runOut), "BIG_HOST_SWIFT_OK") && !strings.Contains(string(runOut), "NO_METAL_DEVICE") {
+				t.Fatalf("unexpected big_host output: %s", string(runOut))
+			}
+		}
+	}
+}
