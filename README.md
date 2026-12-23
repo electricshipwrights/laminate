@@ -163,3 +163,7 @@ Tests that need Metal or Swift are skipped where those aren't available.
 | [`pkg/lam`](pkg/lam/) | Interpreter, automatic differentiation, code generation, and verification |
 | [`stdlib`](stdlib/) | Standard library for math, complex numbers, 3D vectors, and root-finding, bundled into `lam` |
 | [`examples`](examples/) | Example packages with test cases |
+
+## License
+
+Laminate is available under the [MIT License](LICENSE).
