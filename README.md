@@ -50,14 +50,20 @@ You'll need Go 1.23.3 or newer to install `lam`:
 go install github.com/electricshipwrights/laminate/cmd/lam@latest
 ```
 
-Save the two files above, and add a test case in `problems.json`. Each `pair` holds the two fields of a `Spring`:
+Save the two files above, and add a test case in `problems.json`. Each spring lists its fields by name:
 
 ```json
 [
   {
     "id": "totalEnergy",
     "tests": [
-      { "in": [[{ "pair": [1.0, 2.0] }, { "pair": [2.0, 3.0] }]], "out": 7.0 }
+      {
+        "in": [[
+          { "stretch": 1.0, "stiffness": 2.0 },
+          { "stretch": 2.0, "stiffness": 3.0 }
+        ]],
+        "out": 7.0
+      }
     ]
   }
 ]

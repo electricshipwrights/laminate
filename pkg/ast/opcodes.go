@@ -816,11 +816,13 @@ var DefaultScalaLayPrimitives = []PrimitiveInfo{
 	{Name: "fold", Category: "stage", Effect: "xs.fold(zero) { (a, b) => ... } -> Acc", Desc: "Deterministic 2-pass GPU tree reduction over recognized associative forms"},
 	{Name: "sum", Category: "stage", Effect: "xs.sum -> Acc", Desc: "Deterministic 2-pass additive GPU tree reduction (sugar for fold(0)(+))"},
 	{Name: "reduce2d", Category: "stage", Effect: "rows.reduce2d(cols, zero) { (r, c) => ... } -> Buf[Acc, M]", Desc: "2D tiled/split-K GPU additive contraction across M*P threads (0 M*P spill)"},
+	{Name: "scatterAdd", Category: "stage", Effect: "dest.scatterAdd(src) { x => (idx, delta) } -> Buf[C, N]", Desc: "Deterministic indexed sum into dest (sort + segmented tree reduction, 0 atomics)"},
 	{Name: "if", Category: "ctrl", Effect: "if (cond) branchA else branchB -> R", Desc: "Host-dispatched stage conditional over non-View result"},
 	{Name: "Solver.luSolve", Category: "solver", Effect: "Solver.luSolve(aMat, rhs) -> Buf[F64, N]", Desc: "Deterministic 64-bit Doolittle LU solve with partial pivoting and matrix-free cached-LU^T @grad"},
 	{Name: "Solver.pcg", Category: "solver", Effect: "Solver.pcg(rhs, x0, tol, maxIters)(operator=..., precond=...) -> Buf[T, N]", Desc: "Matrix-free Preconditioned Conjugate Gradient (SPD) with zero-tape @grad"},
 	{Name: "Solver.bicgstab", Category: "solver", Effect: "Solver.bicgstab(rhs, x0, tol, maxIters)(operator=..., precond=...) -> Buf[T, N]", Desc: "Matrix-free preconditioned BiCGSTAB (nonsymmetric) with linear-transpose @grad"},
 	{Name: "Solver.converge", Category: "solver", Effect: "Solver.converge(x0, tol, maxIters) { x => (xNext, relRes) } -> S", Desc: "Implicit fixed-point convergence loop with Implicit-Function-Theorem (IFT) @grad"},
+	{Name: "Solver.evolve", Category: "solver", Effect: "Solver.evolve(state0, steps, checkpoints) { s => sNext } -> S", Desc: "Fixed-step time loop with checkpointed (Revolve) @grad"},
 }
 
 // PrimOpCostUnits returns `(computeUnits, plumbingUnits, true)` for a built-in PrimOp (20 units = 1.00).
