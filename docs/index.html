@@ -510,7 +510,6 @@
     <div class="site-switch" role="navigation" aria-label="Documentation sections">
       <a href="index.html" class="active">Overview</a>
       <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">Language spec</a>
-      <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/roadmap.md">Roadmap</a>
       <a href="https://github.com/electricshipwrights/laminate-physics">Physics corpus &nearr;</a>
     </div>
   </div>
@@ -518,7 +517,7 @@
 
 <header class="hero">
   <div class="container">
-    <div class="eyebrow">Overview &middot; Phase 1 compiler</div>
+    <div class="eyebrow">Overview</div>
     <h1>Laminate: numerical kernels for C and Apple Metal, with reverse-mode gradients</h1>
     <p class="lead">
       Laminate is a small Scala-like language for writing GPU and CPU numerical code. Per-thread math goes in
@@ -842,17 +841,16 @@ grad polyArea[N] {
   <section id="status">
     <h2>5. What works today</h2>
     <p>
-      Phase 1 of the <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/roadmap.md">roadmap</a> is in: both
-      file kinds, packages and imports, everything in the table in section 2, <code class="inline">@grad</code> with
+      Both file kinds, packages and imports, everything in the table in section 2, <code class="inline">@grad</code> with
       <code class="inline">fwd</code>/<code class="inline">bwd</code>/<code class="inline">vjp</code> and custom
       <code class="inline">grad</code> blocks, <code class="inline">x.solves</code>, the four backends, and typed Swift bindings for
       Metal kernels (<code class="inline">lam compile -target swift</code>).
     </p>
     <p>
-      The <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">language spec</a> also describes
-      parts that are not built yet: <code class="inline">Solver.luSolve</code>, <code class="inline">Solver.pcg</code>,
-      <code class="inline">Solver.bicgstab</code> and <code class="inline">Solver.converge</code> (Phase 2), and
-      <code class="inline">scatterAdd</code> and the checkpointed time loop <code class="inline">Solver.evolve</code> (Phase 3).
+      The differentiable solvers <code class="inline">Solver.luSolve</code>, <code class="inline">Solver.pcg</code>,
+      <code class="inline">Solver.bicgstab</code> and <code class="inline">Solver.converge</code>, along with
+      <code class="inline">scatterAdd</code> and the checkpointed time loop <code class="inline">Solver.evolve</code>. The
+      <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">language spec</a> covers them in detail.
     </p>
     <p>
       Larger programs, including 3D free-surface flow, turbulence and volume-of-fluid simulations and wave-drag shape optimisation,

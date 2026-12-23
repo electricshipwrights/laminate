@@ -543,7 +543,7 @@ kernel def pcgF32[N](diag: Buf[F32, N], rhs: Buf[F32, N]): Buf[F32, N] = {
 // TestPhase2ConvergeAndRankineEquilibrium verifies `Solver.converge` and its Implicit-Function-Theorem
 // `@grad` across VM, C99, c-emu, and Metal on:
 //   1. Coupled 2-DOF `Attitude(sinkage, trim)` fixed-point loop containing a nested `tabulate2d` + `Solver.luSolve`
-//      (the exact M2 `rankine_fs` equilibrium architecture from `docs/roadmap.md` §7!)
+//      (the `rankine_fs` equilibrium architecture)
 //   2. Nonlinear vector fixed-point `Buf[F64, N]` with `shift3d` coupling
 //   3. Multi-buffer container `PairState[N](u, v)` fixed-point solve
 //   4. Non-convergence (`maxIters=1`) -> `FAULT_NOCONVERGE` parity across all backends (G6)

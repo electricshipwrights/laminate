@@ -1,6 +1,6 @@
 # Laminate Language Specification: Scala-Lite `.lam` & Typed `.lay`
 
-Status: v2 language specification, 2026-12-15. Companion to [`docs/roadmap.md`](roadmap.md) (supersedes [`docs/value-smalltalk.md`](value-smalltalk.md)).
+Status: v2 language specification.
 
 Laminate splits numerical GPU/CPU programs across two stratified file layers that share **one braced Scala-family lexer and expression grammar**, compiled together by `lam`:
 
@@ -39,7 +39,7 @@ Constructs lower at compile time to flat scalar SSA registers, zero-copy pull vi
   - `.lam` nominal `extension` receiver tags (valid *only* after `:` in `.lam` `extension (x: Tag)`): `Float`, `Int`, `Num`, `Bool`, `Arr` (plus any `case class` name in `.lam` scope).
   - `.lay` built-in types, bounds & modules: `F32`, `F64`, `I32`, `Bool`, `Float` / `Val` (valid *only* as `.lay` type-parameter bounds `[T: Float]`, `[T: Val]`), `Arr`, `View`, `Buf`, `Buf2D`, `Halo` (`Halo.Periodic`, `Halo.Zero`), and `Solver`.
   - Built-in eager MUX function (both layers): `select(cond, onTrue, onFalse)`.
-- **Targeted Scala-subset diagnostics:** Because Laminate intentionally omits mutable state, unbounded loops, heap closures, and general pattern matching, the Phase 1 parser and typechecker emit dedicated diagnostics for unsupported Scala constructs: `var`, `while`, `return`, `match` / `case` patterns, `_ + _` placeholder lambdas, `.scanLeft` (directing to `K`-element `.scan`), lowercase top-level `val`s, `: Type` annotations inside `.lam`, and `@synthesized grad` blocks pasted from `lam grad` inspection dumps.
+- **Targeted Scala-subset diagnostics:** Because Laminate intentionally omits mutable state, unbounded loops, heap closures, and general pattern matching, the parser and typechecker emit dedicated diagnostics for unsupported Scala constructs: `var`, `while`, `return`, `match` / `case` patterns, `_ + _` placeholder lambdas, `.scanLeft` (directing to `K`-element `.scan`), lowercase top-level `val`s, `: Type` annotations inside `.lam`, and `@synthesized grad` blocks pasted from `lam grad` inspection dumps.
 
 ### 2.2 Literals & Precision Inference
 
@@ -309,7 +309,19 @@ To prevent both hidden multi-dispatch DRAM blowups on stencils and accidental re
 
 ## 6. Split Precision, Fault Semantics (`G6`), & Partial Evaluation
 
-### 6.1 Target Precision Semantics (`C1`, `G2–G4`)
+### 6.1 Verification Gates & Target Precision Semantics
+
+This document and the compiler's diagnostics refer to these verification gates:
+
+| Gate | Requirement |
+|---|---|
+| **G1** | Generated code records the compiler version and the SHA-256 of its transitive sources (§8.1). |
+| **G2** | Every backend matches the 64-bit C99 reference to within `1e-6` relative error by default. |
+| **G3** | A test that sets `tol` above `1e-6` must justify it with a non-empty `g3_budget` in `problems.json`. |
+| **G4** | `lam check -grad`: gradients match central finite differences of the 64-bit C99 primal, with median relative error `<= 1e-5` and worst case `<= 1e-4`. |
+| **G5** | Repeated runs on the same backend give bit-identical results. |
+| **G6** | Backends report the same faults on the same test inputs (§6.2). |
+
 
 | Target | `F32` Execution & Buffer ABI | `F64` Execution & Buffer ABI |
 |---|---|---|
@@ -451,7 +463,7 @@ grad quad1Img {
 
 ---
 
-## 8. Host ABI, Typed Swift Codegen (`C8`), CLI & Cost Ledgers
+## 8. Host ABI, Typed Swift Codegen, CLI & Cost Ledgers
 
 ### 8.1 C99, Metal, & Swift (`-target swift`) Entrypoint Mapping
 
@@ -461,12 +473,12 @@ grad quad1Img {
     - Primal: `lam_<mangled_pkg>__<fn>`
     - `@grad` kernels: `lam_<mangled_pkg>__<fn>__fwd`, `lam_<mangled_pkg>__<fn>__bwd`, `lam_<mangled_pkg>__<fn>__vjp` (with host C struct `lam_<mangled_pkg>__<fn>__Tape` + `lam_<mangled_pkg>__<fn>__tape_free` and `lam_<mangled_pkg>__<fn>__Grad`).
   - Runtime symbolic dimensions `[M, P]` pass one `int32_t` parameter per symbol (`>= 0`; negative values set `FAULT_OOB` and return immediately) in declaration order alongside typed buffer pointers (`float*` / `double*` / `int32_t*` / `uint8_t*` / `@frozen`-layout `struct*`, with mixed-struct cotangents mangled as `lam_<mangled_pkg>__<Struct>__Cot`) and `uint32_t* fault_bits` (`device atomic_uint*` on Metal).
-- **Provenance headers (`G1`) & Swift bindings (`lam compile -target swift`, capability `C8`):**
+- **Provenance headers (`G1`) & Swift bindings (`lam compile -target swift`):**
   - Generated C99, Metal, and Swift outputs record **both** the `lam` compiler version/commit identifier and the SHA-256 of the transitive `.lam`/`.lay` source closure (**G1**), ensuring compiler upgrades that affect in-memory `@grad` synthesis always surface in generated provenance headers.
   - Emits a shared `LaminateRuntime.swift` support file (`LaminateFault`, `LaminateRuntimeError`, `LaminateBuf2D`, `LaminateArr1..16`, so multiple generated `*Kernels.swift` files can share one Swift target) alongside `<ModuleKernels>.swift` containing `@frozen public struct` definitions for value shapes, nested `StructName.Cot` shapes (`FacePair.Cot`), and `Grad` structs.
   - Structs declared in the compiled package are top-level Swift types. Structs imported from other packages nest inside the module struct (`GeometryKernels.Complex`), so two generated modules that import the same struct can share one Swift target.
   - Exposes each `kernel def` as a callable Swift struct property (`<PascalName>Kernel` with `callAsFunction`, plus a non-shadowing `typealias <PascalName>` when distinct from struct/Swift names) on the module runner so Swift mirrors `.lay` syntax without string-mangled method names:
-    - Primal: `try kernels.kochinRw(weights: w, modes: m, panels: p)` (plus `encode(into: commandBuffer, ...)` and zero-copy `encodeBuffers(into: commandBuffer, ...)` returning `PendingResult` with `outputBuffers` for multi-kernel GPU batching, **G7**).
+    - Primal: `try kernels.kochinRw(weights: w, modes: m, panels: p)` (plus `encode(into: commandBuffer, ...)` and zero-copy `encodeBuffers(into: commandBuffer, ...)` returning `PendingResult` with `outputBuffers` for multi-kernel GPU batching).
     - One-shot VJP: `try kernels.kochinRw.vjp(weights: w, modes: m, panels: p, dOut: 1.0)` $\rightarrow$ `KochinKernels.KochinRw.Grad` (`dOut` is reserved on `@grad kernel def` parameters so flattening `.vjp`'s second parameter clause never collides).
     - Split IPOPT tape caching: `let (rw, tape) = try kernels.kochinRw.fwd(...)` and `let grad = try kernels.kochinRw.bwd(tape, dOut: 1.0)`.
 

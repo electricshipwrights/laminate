@@ -137,7 +137,6 @@ Run `lam <command> -h` for the options.
 
 - **Examples:** [`examples/stencil3d`](examples/stencil3d/) is a short 3D heat diffusion step. [`examples/geometry`](examples/geometry/) covers polygon area, quadrature, wave spectra, and differentiable root-finding.
 - **[Language specification](docs/language.md):** the full syntax, type rules, and gradient semantics.
-- **[Roadmap](docs/roadmap.md):** design background and plans.
 - **[laminate-physics](https://github.com/electricshipwrights/laminate-physics):** larger simulations written in Laminate, including hydrodynamics, turbulence, and two-phase flow.
 
 ## Working on Laminate
