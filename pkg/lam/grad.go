@@ -6178,7 +6178,7 @@ func DifferentiateBody(c *ast.Corpus, body ast.Body, paramNames []string, opts G
 	}, nil
 }
 
-// DifferentiateTarget differentiates a `kernel`, `Type >>` instance ply, or module ply per `docs/value-smalltalk.md` §5.
+// DifferentiateTarget differentiates a `kernel`, `Type >>` instance ply, or module ply (`docs/language.md` §7).
 func DifferentiateTarget(c *ast.Corpus, target string, opts GradOptions) (*GradDeclResult, error) {
 	InitLamPrimitives()
 	if c == nil {

@@ -10,7 +10,7 @@ import (
 )
 
 // =============================================================================
-// Coupled `.lay` + `.lam` Reverse-Mode Automatic Differentiation (`docs/value-smalltalk.md` §5)
+// Coupled `.lay` + `.lam` Reverse-Mode Automatic Differentiation (`docs/language.md` §7)
 // =============================================================================
 
 type layOuterProdCot struct {

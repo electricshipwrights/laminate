@@ -2854,13 +2854,13 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 			l.bufs[res.View.BufID] = m
 			return res, nil
 		}
-		return LayVal{}, fmt.Errorf("%s.lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
+		return LayVal{}, fmt.Errorf("%s.lay primitive %q is not supported on this receiver or with these arguments", formatLayExprPos(e), label)
 
 	case ast.OpLuSolve, ast.OpPcg, ast.OpBicgstab, ast.OpConverge, ast.OpEvolve:
-		return LayVal{}, fmt.Errorf("%s.lay solver primitive %q lands in Phase 2 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
+		return LayVal{}, fmt.Errorf("%s.lay primitive %q is not supported on this receiver or with these arguments", formatLayExprPos(e), label)
 
 	case ast.OpScatterAdd:
-		return LayVal{}, fmt.Errorf("%s.lay irregular scatter primitive %q lands in Phase 3 (see docs/roadmap.md §8)", formatLayExprPos(e), label)
+		return LayVal{}, fmt.Errorf("%s.lay primitive %q is not supported on this receiver or with these arguments", formatLayExprPos(e), label)
 	}
 
 	return LayVal{}, fmt.Errorf("Buffer (%s) does not understand %q", recv.TypeString(), label)
