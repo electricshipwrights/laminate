@@ -2053,6 +2053,12 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 
 			case LayStmtKrylov:
 				hasHostSync = true
+				b.usesDF64 = true
+				ensureMetalKrylovShaders(
+					st.KrylovIsBiCGSTAB,
+					func(name string) bool { _, ok := b.psoIdxByName[name]; return ok },
+					func(name, code string) { b.addKernel(name, code) },
+				)
 				ensureScratch(st.KrylovOpInBufID, st.KrylovElemShape, st.KrylovDim)
 				ensureScratch(st.KrylovPreInBufID, st.KrylovElemShape, st.KrylovDim)
 				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)

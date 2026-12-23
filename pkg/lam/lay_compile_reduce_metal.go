@@ -1136,6 +1136,7 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 	hostUsesDF64 := false
 	hostUsesLU := false
 	hostUsesScatter := false
+	hostUsesMetalKrylov := false
 
 	var mslKernels []string
 	var stageNames []string
@@ -1557,13 +1558,19 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 					st.LuMatBufID, st.LuPivBufID, st.LuRhsBufID, st.OutBufID, nExpr, trInt)
 
 			case LayStmtKrylov:
-				hostUsesLU = true
+				hostUsesMetalKrylov = true
+				mslUsesDF64 = true
+				ensureMetalKrylovShaders(
+					st.KrylovIsBiCGSTAB,
+					func(name string) bool { _, ok := psoIdxByName[name]; return ok },
+					func(name, code string) { addStageShader(name, code) },
+				)
 				ensureMTLBufAllocated(indent, st.KrylovOpInBufID, st.KrylovElemShape, st.KrylovDim)
 				ensureMTLBufAllocated(indent, st.KrylovPreInBufID, st.KrylovElemShape, st.KrylovDim)
 				ensureMTLBufAllocated(indent, st.OutBufID, st.OutElemShape, st.OutDim)
 				stageCounter++
-				err := emitLayKrylovStateMachine(
-					st, stageCounter, TargetMetal, hostExpr, emitHost, indent,
+				err := emitLayKrylovMetalObjC(
+					st, stageCounter, psoIdxByName, hostExpr, emitHost, indent,
 					func(subIndent int) error { return emitStmtsMetal(st.KrylovOpStmts, subIndent) },
 					func(subIndent int) error { return emitStmtsMetal(st.KrylovPreStmts, subIndent) },
 				)
@@ -1751,6 +1758,9 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 		drv.WriteString(cLayParHeaders)
 		drv.WriteString("\n" + cLayParRuntime + "\n")
 		drv.WriteString("\n" + cLayScatterHelpers + "\n")
+	}
+	if hostUsesMetalKrylov {
+		drv.WriteString("\n" + objcMetalKrylovHelpers + "\n")
 	}
 	drv.WriteString("\n")
 	for _, td := range hostReg.decls {

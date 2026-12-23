@@ -1790,7 +1790,70 @@ internal func _lamAccumFloatLeaves(
     }
 }
 
+internal struct _LamKrylovPSOs {
+    let scaleScan: MTLComputePipelineState
+    let scaleP2: MTLComputePipelineState
+    let initK: MTLComputePipelineState
+    let reduceP2: MTLComputePipelineState
+    let finalize: MTLComputePipelineState
+    let pcgR0: MTLComputePipelineState?
+    let pcgZ: MTLComputePipelineState?
+    let pcgPap: MTLComputePipelineState?
+    let pcgXR: MTLComputePipelineState?
+    let pcgP: MTLComputePipelineState?
+    let bicgR0: MTLComputePipelineState?
+    let bicgCopy: MTLComputePipelineState?
+    let bicgRhv: MTLComputePipelineState?
+    let bicgS: MTLComputePipelineState?
+    let bicgXEarly: MTLComputePipelineState?
+    let bicgT: MTLComputePipelineState?
+    let bicgXR: MTLComputePipelineState?
+    let bicgP: MTLComputePipelineState?
+
+    init(
+        scaleScan: MTLComputePipelineState,
+        scaleP2: MTLComputePipelineState,
+        initK: MTLComputePipelineState,
+        reduceP2: MTLComputePipelineState,
+        finalize: MTLComputePipelineState,
+        pcgR0: MTLComputePipelineState? = nil,
+        pcgZ: MTLComputePipelineState? = nil,
+        pcgPap: MTLComputePipelineState? = nil,
+        pcgXR: MTLComputePipelineState? = nil,
+        pcgP: MTLComputePipelineState? = nil,
+        bicgR0: MTLComputePipelineState? = nil,
+        bicgCopy: MTLComputePipelineState? = nil,
+        bicgRhv: MTLComputePipelineState? = nil,
+        bicgS: MTLComputePipelineState? = nil,
+        bicgXEarly: MTLComputePipelineState? = nil,
+        bicgT: MTLComputePipelineState? = nil,
+        bicgXR: MTLComputePipelineState? = nil,
+        bicgP: MTLComputePipelineState? = nil
+    ) {
+        self.scaleScan = scaleScan
+        self.scaleP2 = scaleP2
+        self.initK = initK
+        self.reduceP2 = reduceP2
+        self.finalize = finalize
+        self.pcgR0 = pcgR0
+        self.pcgZ = pcgZ
+        self.pcgPap = pcgPap
+        self.pcgXR = pcgXR
+        self.pcgP = pcgP
+        self.bicgR0 = bicgR0
+        self.bicgCopy = bicgCopy
+        self.bicgRhv = bicgRhv
+        self.bicgS = bicgS
+        self.bicgXEarly = bicgXEarly
+        self.bicgT = bicgT
+        self.bicgXR = bicgXR
+        self.bicgP = bicgP
+    }
+}
+
 internal func _lamKrylovRun(
+    device: MTLDevice,
+    psos: _LamKrylovPSOs,
     isBiCGSTAB: Bool,
     isF32: Bool,
     rhsBuf: MTLBuffer,
@@ -1807,163 +1870,402 @@ internal func _lamKrylovRun(
     maxItOff: Int,
     maxItFltOff: Int,
     faultBuf: MTLBuffer,
+    ensureEnc: () throws -> MTLComputeCommandEncoder,
+    flushGPU: () throws -> Void,
     runOp: () throws -> Void,
     runPre: () throws -> Void
 ) throws {
     let tolFlt = _lamLoadHost(hostBuf, offset: tolFltOff, as: UInt32.self)
     let maxFlt = _lamLoadHost(hostBuf, offset: maxItFltOff, as: UInt32.self)
-    _lamOrFault(faultBuf, tolFlt | maxFlt)
+    let inFlt = tolFlt | maxFlt
+    _lamOrFault(faultBuf, inFlt)
     if n < 0 { _lamOrFault(faultBuf, LaminateFault.oob.rawValue); return }
     if n == 0 { return }
     let tol = Double(bitPattern: _lamLoadHost(hostBuf, offset: tolOff, as: UInt64.self))
     let maxIt = Int(_lamLoadHost(hostBuf, offset: maxItOff, as: Int32.self))
-    let readEl: (MTLBuffer, Int) -> Double = isF32 ? { _lamReadF32Buf($0, $1) } : { _lamReadF64Buf($0, $1) }
-    let writeEl: (MTLBuffer, Int, Double) -> Void = isF32 ? { _lamWriteF32Buf($0, $1, $2) } : { _lamWriteF64Buf($0, $1, $2) }
+    let isF32U: UInt32 = isF32 ? 1 : 0
+    let ng = Swift.min(256, (n + 255) / 256)
+    let nU = UInt32(bitPattern: Int32(n))
+    let ngU = UInt32(bitPattern: Int32(ng))
 
-    var b = [Double](repeating: 0.0, count: n)
-    var x = [Double](repeating: 0.0, count: n)
-    var badIn = (tolFlt | maxFlt) != 0
-    var normB2 = 0.0
-    for i in 0..<n {
-        let bv = readEl(rhsBuf, i)
-        let xv = readEl(x0Buf, i)
-        if !bv.isFinite || !xv.isFinite {
-            _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
-            badIn = true
+    func allocPriv(_ bytes: Int, _ label: String) throws -> MTLBuffer {
+        guard let b = device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+            throw LaminateRuntimeError.metalAllocationFailed(label)
         }
-        b[i] = bv; x[i] = xv; normB2 += bv * bv
+        return b
     }
+    let vecBytes = n * 8
+    let bufB = try allocPriv(vecBytes, "krylov b")
+    let bufX = try allocPriv(vecBytes, "krylov x")
+    let bufR = try allocPriv(vecBytes, "krylov r")
+    let bufP = try allocPriv(vecBytes, "krylov p")
+    let partBuf = try allocPriv(4096, "krylov partial")
+    let ctrlBuf = try _lamAllocBuffer(device: device, byteCount: 80)
+    memset(ctrlBuf.contents(), 0, 80)
+
+    func dispP2(_ enc: MTLComputeCommandEncoder, mode: UInt32) {
+        var pr = SIMD4<UInt32>(nU, ngU, isF32U, mode)
+        enc.setComputePipelineState(psos.reduceP2)
+        enc.setBuffer(partBuf, offset: 0, index: 0)
+        enc.setBuffer(partBuf, offset: 2048, index: 1)
+        enc.setBuffer(ctrlBuf, offset: 0, index: 2)
+        enc.setBuffer(faultBuf, offset: 0, index: 3)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+    func disp1D(_ enc: MTLComputeCommandEncoder, _ pso: MTLComputePipelineState) {
+        let tg = Swift.max(1, Swift.min(256, pso.maxTotalThreadsPerThreadgroup))
+        enc.dispatchThreads(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+    }
+    let tgSize = MTLSize(width: 256, height: 1, depth: 1)
+    let gridGroups = MTLSize(width: ng, height: 1, depth: 1)
+
+    // Step 1: Exponent scale scan + power-of-2 scaled Init + normB2 reduction (ONE command buffer)
+    do {
+        let enc = try ensureEnc()
+        var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+        enc.setComputePipelineState(psos.scaleScan)
+        enc.setBuffer(rhsBuf, offset: 0, index: 0)
+        enc.setBuffer(x0Buf, offset: 0, index: 1)
+        enc.setBuffer(partBuf, offset: 0, index: 2)
+        enc.setBuffer(ctrlBuf, offset: 0, index: 3)
+        enc.setBuffer(faultBuf, offset: 0, index: 4)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
+        enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+
+        enc.setComputePipelineState(psos.scaleP2)
+        enc.setBuffer(partBuf, offset: 0, index: 0)
+        enc.setBuffer(ctrlBuf, offset: 0, index: 1)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 2)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: tgSize)
+
+        enc.setComputePipelineState(psos.initK)
+        enc.setBuffer(rhsBuf, offset: 0, index: 0)
+        enc.setBuffer(x0Buf, offset: 0, index: 1)
+        enc.setBuffer(bufB, offset: 0, index: 2)
+        enc.setBuffer(bufX, offset: 0, index: 3)
+        enc.setBuffer(opInBuf, offset: 0, index: 4)
+        enc.setBuffer(partBuf, offset: 0, index: 5)
+        enc.setBuffer(ctrlBuf, offset: 0, index: 6)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 7)
+        enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+        dispP2(enc, mode: 0)
+        try flushGPU()
+    }
+
+    let initFlags = _lamLoadHost(ctrlBuf, offset: 68, as: UInt32.self)
+    var badIn = (inFlt != 0) || ((initFlags & 1) != 0)
     if !badIn && (!tol.isFinite || tol < 0.0 || maxIt < 0) {
         _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
         badIn = true
     }
-    func dot(_ u: [Double], _ v: [Double]) -> Double {
-        var s = 0.0
-        for i in 0..<n { s += u[i] * v[i] }
-        return s
-    }
-    func applyOp(_ v: [Double]) throws -> [Double] {
-        for i in 0..<n { writeEl(opInBuf, i, v[i]) }
-        try runOp()
-        var out = [Double](repeating: 0.0, count: n)
-        for i in 0..<n { out[i] = readEl(opOutBuf, i) }
-        return out
-    }
-    func applyPre(_ v: [Double]) throws -> [Double] {
-        for i in 0..<n { writeEl(preInBuf, i, v[i]) }
-        try runPre()
-        var out = [Double](repeating: 0.0, count: n)
-        for i in 0..<n { out[i] = readEl(preOutBuf, i) }
-        return out
-    }
+
     if !badIn {
-        let normB = normB2.squareRoot()
-        let tolAbs = tol * (normB > 0.0 ? normB : 1.0)
+        let normBKb = Double(bitPattern: _lamLoadHost(ctrlBuf, offset: 0, as: UInt64.self)).squareRoot()
+        let kSys = Int(_lamLoadHost(ctrlBuf, offset: 72, as: Int32.self))
+        let kB = Int(_lamLoadHost(ctrlBuf, offset: 76, as: Int32.self))
+        let denomScaled = normBKb > 0.0 ? Foundation.scalbn(normBKb, kSys - kB) : Foundation.scalbn(1.0, kSys)
+        let tolAbs = tol * denomScaled
         let savedFlt = _lamLoadHost(faultBuf, offset: 0, as: UInt32.self)
         _lamStoreHost(faultBuf, offset: 0, value: UInt32(0))
-        defer { _lamOrFault(faultBuf, savedFlt) }
         var conv = false
-        let ax0 = try applyOp(x)
-        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 {
-            badIn = true
-            conv = true
-        } else {
-            var r = [Double](repeating: 0.0, count: n)
-            var nr2 = 0.0
-            for i in 0..<n { r[i] = b[i] - ax0[i]; nr2 += r[i] * r[i] }
-            if !nr2.isFinite {
-                _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
-                badIn = true
-            } else if nr2.squareRoot() <= tolAbs {
-                conv = true
-            } else if maxIt == 0 {
-                // maxIt exhausted cleanly without breakdown
-            } else if !isBiCGSTAB {
-                var z = try applyPre(r)
-                var p = z
-                var rz = dot(r, z)
-                if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 {
-                    badIn = true; conv = true
-                } else if !rz.isFinite {
-                    _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
+
+        if !isBiCGSTAB {
+            let bufZ = try allocPriv(vecBytes, "krylov z")
+            let bufAp = try allocPriv(vecBytes, "krylov ap")
+            let pR0 = psos.pcgR0!, pZ = psos.pcgZ!, pPap = psos.pcgPap!, pXR = psos.pcgXR!, pP = psos.pcgP!
+            try runOp()
+            do {
+                let enc = try ensureEnc()
+                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                enc.setComputePipelineState(pR0)
+                enc.setBuffer(bufB, offset: 0, index: 0)
+                enc.setBuffer(opOutBuf, offset: 0, index: 1)
+                enc.setBuffer(bufR, offset: 0, index: 2)
+                enc.setBuffer(preInBuf, offset: 0, index: 3)
+                enc.setBuffer(partBuf, offset: 0, index: 4)
+                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
+                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                dispP2(enc, mode: 0)
+                try flushGPU()
+            }
+            if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 {
+                badIn = true; conv = true
+            } else {
+                let nr2 = Double(bitPattern: _lamLoadHost(ctrlBuf, offset: 0, as: UInt64.self))
+                if !nr2.isFinite {
+                    _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
                     badIn = true
-                } else {
-                    for iter in 0..<maxIt {
-                        let ap = try applyOp(p)
-                        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
-                        let pAp = dot(p, ap)
-                        if !pAp.isFinite || pAp <= 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
-                        let alpha = rz / pAp
-                        nr2 = 0.0
-                        for i in 0..<n { x[i] += alpha * p[i]; r[i] -= alpha * ap[i]; nr2 += r[i] * r[i] }
-                        if !nr2.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue); badIn = true; break }
-                        if nr2.squareRoot() <= tolAbs { conv = true; break }
-                        if iter + 1 >= maxIt { break }
-                        z = try applyPre(r)
-                        if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
-                        let rzNew = dot(r, z)
-                        if !rzNew.isFinite || rz == 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
-                        let beta = rzNew / rz
-                        for i in 0..<n { p[i] = z[i] + beta * p[i] }
-                        rz = rzNew
+                } else if nr2.squareRoot() <= tolAbs {
+                    conv = true
+                } else if maxIt > 0 {
+                    try runPre()
+                    do {
+                        let enc = try ensureEnc()
+                        var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                        enc.setComputePipelineState(pZ)
+                        enc.setBuffer(bufR, offset: 0, index: 0)
+                        enc.setBuffer(preOutBuf, offset: 0, index: 1)
+                        enc.setBuffer(bufZ, offset: 0, index: 2)
+                        enc.setBuffer(bufP, offset: 0, index: 3)
+                        enc.setBuffer(opInBuf, offset: 0, index: 4)
+                        enc.setBuffer(partBuf, offset: 0, index: 5)
+                        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 6)
+                        enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                        dispP2(enc, mode: 2)
+                        try flushGPU()
+                    }
+                    let stZ0 = _lamLoadHost(ctrlBuf, offset: 64, as: UInt32.self)
+                    if stZ0 == 1 {
+                        badIn = true; conv = true
+                    } else if stZ0 == 2 {
+                        _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
+                        badIn = true
+                    } else {
+                        for iter in 0..<maxIt {
+                            try runOp()
+                            do {
+                                let enc = try ensureEnc()
+                                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                                enc.setComputePipelineState(pPap)
+                                enc.setBuffer(bufP, offset: 0, index: 0)
+                                enc.setBuffer(opOutBuf, offset: 0, index: 1)
+                                enc.setBuffer(bufAp, offset: 0, index: 2)
+                                enc.setBuffer(partBuf, offset: 0, index: 3)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
+                                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                                dispP2(enc, mode: 3)
+                                enc.setComputePipelineState(pXR)
+                                enc.setBuffer(bufX, offset: 0, index: 0)
+                                enc.setBuffer(bufR, offset: 0, index: 1)
+                                enc.setBuffer(bufP, offset: 0, index: 2)
+                                enc.setBuffer(bufAp, offset: 0, index: 3)
+                                enc.setBuffer(preInBuf, offset: 0, index: 4)
+                                enc.setBuffer(partBuf, offset: 0, index: 5)
+                                enc.setBuffer(ctrlBuf, offset: 0, index: 6)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 7)
+                                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                                dispP2(enc, mode: 0)
+                                try flushGPU()
+                            }
+                            let stA = _lamLoadHost(ctrlBuf, offset: 64, as: UInt32.self)
+                            if stA == 1 { badIn = true; conv = true; break }
+                            if stA == 2 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
+                            let nr = Double(bitPattern: _lamLoadHost(ctrlBuf, offset: 0, as: UInt64.self))
+                            if !nr.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue); badIn = true; break }
+                            if nr.squareRoot() <= tolAbs { conv = true; break }
+                            if iter + 1 >= maxIt { break }
+
+                            try runPre()
+                            do {
+                                let enc = try ensureEnc()
+                                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 1)
+                                enc.setComputePipelineState(pZ)
+                                enc.setBuffer(bufR, offset: 0, index: 0)
+                                enc.setBuffer(preOutBuf, offset: 0, index: 1)
+                                enc.setBuffer(bufZ, offset: 0, index: 2)
+                                enc.setBuffer(bufP, offset: 0, index: 3)
+                                enc.setBuffer(opInBuf, offset: 0, index: 4)
+                                enc.setBuffer(partBuf, offset: 0, index: 5)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 6)
+                                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                                dispP2(enc, mode: 4)
+                                enc.setComputePipelineState(pP)
+                                enc.setBuffer(bufZ, offset: 0, index: 0)
+                                enc.setBuffer(bufP, offset: 0, index: 1)
+                                enc.setBuffer(opInBuf, offset: 0, index: 2)
+                                enc.setBuffer(ctrlBuf, offset: 0, index: 3)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
+                                disp1D(enc, pP)
+                                try flushGPU()
+                            }
+                            let stB = _lamLoadHost(ctrlBuf, offset: 64, as: UInt32.self)
+                            if stB == 1 { badIn = true; conv = true; break }
+                            if stB == 2 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
+                        }
                     }
                 }
+            }
+        } else {
+            let bufRHat = try allocPriv(vecBytes, "krylov rHat")
+            let bufV = try allocPriv(vecBytes, "krylov v")
+            let bufS = try allocPriv(vecBytes, "krylov s")
+            let bufPHat = try allocPriv(vecBytes, "krylov pHat")
+            let bufSHat = try allocPriv(vecBytes, "krylov sHat")
+            let bufT = try allocPriv(vecBytes, "krylov t")
+            let bR0 = psos.bicgR0!, bCopy = psos.bicgCopy!, bRhv = psos.bicgRhv!, bS = psos.bicgS!
+            let bXEarly = psos.bicgXEarly!, bT = psos.bicgT!, bXR = psos.bicgXR!, bP = psos.bicgP!
+            try runOp()
+            do {
+                let enc = try ensureEnc()
+                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                enc.setComputePipelineState(bR0)
+                enc.setBuffer(bufB, offset: 0, index: 0)
+                enc.setBuffer(opOutBuf, offset: 0, index: 1)
+                enc.setBuffer(bufR, offset: 0, index: 2)
+                enc.setBuffer(bufRHat, offset: 0, index: 3)
+                enc.setBuffer(bufP, offset: 0, index: 4)
+                enc.setBuffer(preInBuf, offset: 0, index: 5)
+                enc.setBuffer(partBuf, offset: 0, index: 6)
+                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 7)
+                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                dispP2(enc, mode: 7)
+                try flushGPU()
+            }
+            if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 {
+                badIn = true; conv = true
             } else {
-                let rHat = r
-                var p = [Double](repeating: 0.0, count: n)
-                var v = [Double](repeating: 0.0, count: n)
-                var s = [Double](repeating: 0.0, count: n)
-                var rho = 1.0, alpha = 1.0, omega = 1.0
-                for iter in 0..<maxIt {
-                    let rhoNew = dot(rHat, r)
-                    if !rhoNew.isFinite || rhoNew == 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
-                    if iter == 0 {
-                        p = r
+                let nr2 = Double(bitPattern: _lamLoadHost(ctrlBuf, offset: 0, as: UInt64.self))
+                if !nr2.isFinite {
+                    _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue)
+                    badIn = true
+                } else if nr2.squareRoot() <= tolAbs {
+                    conv = true
+                } else if maxIt > 0 {
+                    if nr2 == 0.0 {
+                        _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue)
+                        badIn = true
                     } else {
-                        if omega == 0.0 || rho == 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
-                        let beta = (rhoNew / rho) * (alpha / omega)
-                        for i in 0..<n { p[i] = r[i] + beta * (p[i] - omega * v[i]) }
+                        for iter in 0..<maxIt {
+                            if iter > 0 {
+                                let enc = try ensureEnc()
+                                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                                enc.setComputePipelineState(bP)
+                                enc.setBuffer(bufR, offset: 0, index: 0)
+                                enc.setBuffer(bufP, offset: 0, index: 1)
+                                enc.setBuffer(bufV, offset: 0, index: 2)
+                                enc.setBuffer(preInBuf, offset: 0, index: 3)
+                                enc.setBuffer(ctrlBuf, offset: 0, index: 4)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
+                                disp1D(enc, bP)
+                            }
+                            try runPre()
+                            do {
+                                let enc = try ensureEnc()
+                                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                                enc.setComputePipelineState(bCopy)
+                                enc.setBuffer(preOutBuf, offset: 0, index: 0)
+                                enc.setBuffer(bufPHat, offset: 0, index: 1)
+                                enc.setBuffer(opInBuf, offset: 0, index: 2)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
+                                disp1D(enc, bCopy)
+                                try flushGPU()
+                            }
+                            if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
+
+                            try runOp()
+                            do {
+                                let enc = try ensureEnc()
+                                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                                enc.setComputePipelineState(bRhv)
+                                enc.setBuffer(bufRHat, offset: 0, index: 0)
+                                enc.setBuffer(opOutBuf, offset: 0, index: 1)
+                                enc.setBuffer(bufV, offset: 0, index: 2)
+                                enc.setBuffer(partBuf, offset: 0, index: 3)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
+                                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                                dispP2(enc, mode: 5)
+                                enc.setComputePipelineState(bS)
+                                enc.setBuffer(bufR, offset: 0, index: 0)
+                                enc.setBuffer(bufV, offset: 0, index: 1)
+                                enc.setBuffer(bufS, offset: 0, index: 2)
+                                enc.setBuffer(preInBuf, offset: 0, index: 3)
+                                enc.setBuffer(partBuf, offset: 0, index: 4)
+                                enc.setBuffer(ctrlBuf, offset: 0, index: 5)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 6)
+                                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                                dispP2(enc, mode: 0)
+                                try flushGPU()
+                            }
+                            let st1 = _lamLoadHost(ctrlBuf, offset: 64, as: UInt32.self)
+                            if st1 == 1 { badIn = true; conv = true; break }
+                            if st1 == 2 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
+                            let ns2 = Double(bitPattern: _lamLoadHost(ctrlBuf, offset: 0, as: UInt64.self))
+                            if !ns2.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue); badIn = true; break }
+                            if ns2.squareRoot() <= tolAbs {
+                                let enc = try ensureEnc()
+                                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                                enc.setComputePipelineState(bXEarly)
+                                enc.setBuffer(bufX, offset: 0, index: 0)
+                                enc.setBuffer(bufPHat, offset: 0, index: 1)
+                                enc.setBuffer(ctrlBuf, offset: 0, index: 2)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
+                                disp1D(enc, bXEarly)
+                                conv = true; break
+                            }
+
+                            try runPre()
+                            do {
+                                let enc = try ensureEnc()
+                                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                                enc.setComputePipelineState(bCopy)
+                                enc.setBuffer(preOutBuf, offset: 0, index: 0)
+                                enc.setBuffer(bufSHat, offset: 0, index: 1)
+                                enc.setBuffer(opInBuf, offset: 0, index: 2)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
+                                disp1D(enc, bCopy)
+                                try flushGPU()
+                            }
+                            if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
+
+                            try runOp()
+                            do {
+                                let enc = try ensureEnc()
+                                var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+                                enc.setComputePipelineState(bT)
+                                enc.setBuffer(bufS, offset: 0, index: 0)
+                                enc.setBuffer(opOutBuf, offset: 0, index: 1)
+                                enc.setBuffer(bufT, offset: 0, index: 2)
+                                enc.setBuffer(partBuf, offset: 0, index: 3)
+                                enc.setBuffer(partBuf, offset: 2048, index: 4)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
+                                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                                dispP2(enc, mode: 6)
+                                enc.setComputePipelineState(bXR)
+                                enc.setBuffer(bufX, offset: 0, index: 0)
+                                enc.setBuffer(bufR, offset: 0, index: 1)
+                                enc.setBuffer(bufRHat, offset: 0, index: 2)
+                                enc.setBuffer(bufS, offset: 0, index: 3)
+                                enc.setBuffer(bufT, offset: 0, index: 4)
+                                enc.setBuffer(bufPHat, offset: 0, index: 5)
+                                enc.setBuffer(bufSHat, offset: 0, index: 6)
+                                enc.setBuffer(partBuf, offset: 0, index: 7)
+                                enc.setBuffer(partBuf, offset: 2048, index: 8)
+                                enc.setBuffer(ctrlBuf, offset: 0, index: 9)
+                                enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 10)
+                                enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+                                dispP2(enc, mode: 8)
+                                try flushGPU()
+                            }
+                            let st2 = _lamLoadHost(ctrlBuf, offset: 64, as: UInt32.self)
+                            if st2 == 1 { badIn = true; conv = true; break }
+                            if st2 == 2 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
+                            let nr = Double(bitPattern: _lamLoadHost(ctrlBuf, offset: 0, as: UInt64.self))
+                            if !nr.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue); badIn = true; break }
+                            if nr.squareRoot() <= tolAbs { conv = true; break }
+                            if iter + 1 >= maxIt { break }
+                            let fl2 = _lamLoadHost(ctrlBuf, offset: 68, as: UInt32.self)
+                            if fl2 == 2 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
+                        }
                     }
-                    let pHat = try applyPre(p)
-                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
-                    v = try applyOp(pHat)
-                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
-                    let rhv = dot(rHat, v)
-                    if !rhv.isFinite || rhv == 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
-                    alpha = rhoNew / rhv
-                    var ns2 = 0.0
-                    for i in 0..<n { s[i] = r[i] - alpha * v[i]; ns2 += s[i] * s[i] }
-                    if !ns2.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue); badIn = true; break }
-                    if ns2.squareRoot() <= tolAbs {
-                        for i in 0..<n { x[i] += alpha * pHat[i] }
-                        conv = true; break
-                    }
-                    let sHat = try applyPre(s)
-                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
-                    let tVec = try applyOp(sHat)
-                    if _lamLoadHost(faultBuf, offset: 0, as: UInt32.self) != 0 { badIn = true; conv = true; break }
-                    let tt = dot(tVec, tVec)
-                    if !tt.isFinite || tt == 0.0 { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
-                    omega = dot(tVec, s) / tt
-                    if !omega.isFinite { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue); badIn = true; break }
-                    nr2 = 0.0
-                    for i in 0..<n {
-                        x[i] += alpha * pHat[i] + omega * sHat[i]
-                        r[i] = s[i] - omega * tVec[i]
-                        nr2 += r[i] * r[i]
-                    }
-                    rho = rhoNew
-                    if !nr2.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue); badIn = true; break }
-                    if nr2.squareRoot() <= tolAbs { conv = true; break }
                 }
             }
         }
+        try flushGPU()
+        _lamOrFault(faultBuf, savedFlt)
         if !conv { _lamOrFault(faultBuf, LaminateFault.noConverge.rawValue) }
     }
-    for i in 0..<n {
-        var xv = badIn ? 0.0 : x[i]
-        if !xv.isFinite { _lamOrFault(faultBuf, LaminateFault.nonfinite.rawValue); xv = 0.0 }
-        writeEl(outBuf, i, xv)
+
+    do {
+        let enc = try ensureEnc()
+        var pr = SIMD4<UInt32>(nU, ngU, isF32U, badIn ? 1 : 0)
+        enc.setComputePipelineState(psos.finalize)
+        enc.setBuffer(bufX, offset: 0, index: 0)
+        enc.setBuffer(outBuf, offset: 0, index: 1)
+        enc.setBuffer(ctrlBuf, offset: 0, index: 2)
+        enc.setBuffer(faultBuf, offset: 0, index: 3)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
+        disp1D(enc, psos.finalize)
     }
 }
 `)
@@ -2857,6 +3159,8 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			}
 			fmt.Fprintf(sb, "%stry _lamKrylovRun(\n", bodyInd)
 			sub := bodyInd + "    "
+			fmt.Fprintf(sb, "%sdevice: self.device,\n", sub)
+			fmt.Fprintf(sb, "%spsos: %s,\n", sub, swiftKrylovPSOsInitExpr(st.KrylovIsBiCGSTAB, psoIdxByName))
 			fmt.Fprintf(sb, "%sisBiCGSTAB: %v, isF32: %v,\n", sub, st.KrylovIsBiCGSTAB, st.KrylovIsF32)
 			fmt.Fprintf(sb, "%srhsBuf: %s, x0Buf: %s,\n", sub, resolveBuf(st.BufIDs[0]), resolveBuf(st.BufIDs[1]))
 			fmt.Fprintf(sb, "%sopInBuf: %s, opOutBuf: %s,\n", sub, resolveBuf(st.BufIDs[2]), resolveBuf(st.BufIDs[3]))
@@ -2865,12 +3169,13 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			fmt.Fprintf(sb, "%shostBuf: _hostBuf, tolOff: %d, tolFltOff: %d, maxItOff: %d, maxItFltOff: %d,\n",
 				sub, st.TolOff, st.TolFltOff, st.MaxItOff, st.MaxItFltOff)
 			fmt.Fprintf(sb, "%sfaultBuf: _faultBuf,\n", sub)
+			fmt.Fprintf(sb, "%sensureEnc: _ensureEnc, flushGPU: _flushGPU,\n", sub)
 			fmt.Fprintf(sb, "%srunOp: {\n", sub)
 			g.emitSwiftDispatchList(sb, km, st.OpDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub+"    ", true, dispSeq)
-			fmt.Fprintf(sb, "%s    try _flushGPU()\n%s},\n", sub, sub)
+			fmt.Fprintf(sb, "%s},\n", sub)
 			fmt.Fprintf(sb, "%srunPre: {\n", sub)
 			g.emitSwiftDispatchList(sb, km, st.PreDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub+"    ", true, dispSeq)
-			fmt.Fprintf(sb, "%s    try _flushGPU()\n%s}\n%s)\n", sub, sub, bodyInd)
+			fmt.Fprintf(sb, "%s}\n%s)\n", sub, bodyInd)
 			if len(st.HostPreds) > 0 {
 				fmt.Fprintf(sb, "%s}\n", indent)
 			}
