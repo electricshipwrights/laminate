@@ -1778,6 +1778,8 @@ internal func _lamAccumFloatLeaves(
 }
 
 internal struct _LamKrylovPSOs {
+    let scaleScan: MTLComputePipelineState
+    let scaleP2: MTLComputePipelineState
     let initK: MTLComputePipelineState
     let reduceP2: MTLComputePipelineState
     let finalize: MTLComputePipelineState
@@ -1796,6 +1798,8 @@ internal struct _LamKrylovPSOs {
     let bicgP: MTLComputePipelineState?
 
     init(
+        scaleScan: MTLComputePipelineState,
+        scaleP2: MTLComputePipelineState,
         initK: MTLComputePipelineState,
         reduceP2: MTLComputePipelineState,
         finalize: MTLComputePipelineState,
@@ -1813,6 +1817,8 @@ internal struct _LamKrylovPSOs {
         bicgXR: MTLComputePipelineState? = nil,
         bicgP: MTLComputePipelineState? = nil
     ) {
+        self.scaleScan = scaleScan
+        self.scaleP2 = scaleP2
         self.initK = initK
         self.reduceP2 = reduceP2
         self.finalize = finalize
@@ -1869,35 +1875,26 @@ internal func _lamKrylovRun(
     let nU = UInt32(bitPattern: Int32(n))
     let ngU = UInt32(bitPattern: Int32(ng))
 
-    let numVecs = isBiCGSTAB ? 10 : 6
-    let stride = ((n * 8) + 255) & ~255
-    let partSz = 256 * 8
-    let offB = 0
-    let offX = stride
-    let offR = 2 * stride
-    let offP = 3 * stride
-    let offZ = 4 * stride
-    let offAp = 5 * stride
-    let offRHat = 4 * stride
-    let offV = 5 * stride
-    let offS = 6 * stride
-    let offPHat = 7 * stride
-    let offSHat = 8 * stride
-    let offT = 9 * stride
-    let offP0 = numVecs * stride
-    let offP1 = offP0 + partSz
-
-    guard let slab = device.makeBuffer(length: offP1 + partSz, options: .storageModePrivate) else {
-        throw LaminateRuntimeError.metalAllocationFailed("krylov slab")
+    func allocPriv(_ bytes: Int, _ label: String) throws -> MTLBuffer {
+        guard let b = device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+            throw LaminateRuntimeError.metalAllocationFailed(label)
+        }
+        return b
     }
-    let ctrlBuf = try _lamAllocBuffer(device: device, byteCount: 72)
-    memset(ctrlBuf.contents(), 0, 72)
+    let vecBytes = n * 8
+    let bufB = try allocPriv(vecBytes, "krylov b")
+    let bufX = try allocPriv(vecBytes, "krylov x")
+    let bufR = try allocPriv(vecBytes, "krylov r")
+    let bufP = try allocPriv(vecBytes, "krylov p")
+    let partBuf = try allocPriv(4096, "krylov partial")
+    let ctrlBuf = try _lamAllocBuffer(device: device, byteCount: 80)
+    memset(ctrlBuf.contents(), 0, 80)
 
     func dispP2(_ enc: MTLComputeCommandEncoder, mode: UInt32) {
         var pr = SIMD4<UInt32>(nU, ngU, isF32U, mode)
         enc.setComputePipelineState(psos.reduceP2)
-        enc.setBuffer(slab, offset: offP0, index: 0)
-        enc.setBuffer(slab, offset: offP1, index: 1)
+        enc.setBuffer(partBuf, offset: 0, index: 0)
+        enc.setBuffer(partBuf, offset: 2048, index: 1)
         enc.setBuffer(ctrlBuf, offset: 0, index: 2)
         enc.setBuffer(faultBuf, offset: 0, index: 3)
         enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
@@ -1910,20 +1907,34 @@ internal func _lamKrylovRun(
     let tgSize = MTLSize(width: 256, height: 1, depth: 1)
     let gridGroups = MTLSize(width: ng, height: 1, depth: 1)
 
-    // Step 1: Init (load b, x0 -> df64, check finiteness, write opIn = x0, reduce normB2)
+    // Step 1: Exponent scale scan + power-of-2 scaled Init + normB2 reduction (ONE command buffer)
     do {
         let enc = try ensureEnc()
         var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
+        enc.setComputePipelineState(psos.scaleScan)
+        enc.setBuffer(rhsBuf, offset: 0, index: 0)
+        enc.setBuffer(x0Buf, offset: 0, index: 1)
+        enc.setBuffer(partBuf, offset: 0, index: 2)
+        enc.setBuffer(ctrlBuf, offset: 0, index: 3)
+        enc.setBuffer(faultBuf, offset: 0, index: 4)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
+        enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
+
+        enc.setComputePipelineState(psos.scaleP2)
+        enc.setBuffer(partBuf, offset: 0, index: 0)
+        enc.setBuffer(ctrlBuf, offset: 0, index: 1)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 2)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: tgSize)
+
         enc.setComputePipelineState(psos.initK)
         enc.setBuffer(rhsBuf, offset: 0, index: 0)
         enc.setBuffer(x0Buf, offset: 0, index: 1)
-        enc.setBuffer(slab, offset: offB, index: 2)
-        enc.setBuffer(slab, offset: offX, index: 3)
+        enc.setBuffer(bufB, offset: 0, index: 2)
+        enc.setBuffer(bufX, offset: 0, index: 3)
         enc.setBuffer(opInBuf, offset: 0, index: 4)
-        enc.setBuffer(slab, offset: offP0, index: 5)
+        enc.setBuffer(partBuf, offset: 0, index: 5)
         enc.setBuffer(ctrlBuf, offset: 0, index: 6)
-        enc.setBuffer(faultBuf, offset: 0, index: 7)
-        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 8)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 7)
         enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
         dispP2(enc, mode: 0)
         try flushGPU()
@@ -1937,25 +1948,29 @@ internal func _lamKrylovRun(
     }
 
     if !badIn {
-        let normB2 = Double(bitPattern: _lamLoadHost(ctrlBuf, offset: 0, as: UInt64.self))
-        let normB = normB2.squareRoot()
-        let tolAbs = tol * (normB > 0.0 ? normB : 1.0)
+        let normBKb = Double(bitPattern: _lamLoadHost(ctrlBuf, offset: 0, as: UInt64.self)).squareRoot()
+        let kSys = Int(_lamLoadHost(ctrlBuf, offset: 72, as: Int32.self))
+        let kB = Int(_lamLoadHost(ctrlBuf, offset: 76, as: Int32.self))
+        let denomScaled = normBKb > 0.0 ? Foundation.scalbn(normBKb, kSys - kB) : Foundation.scalbn(1.0, kSys)
+        let tolAbs = tol * denomScaled
         let savedFlt = _lamLoadHost(faultBuf, offset: 0, as: UInt32.self)
         _lamStoreHost(faultBuf, offset: 0, value: UInt32(0))
         var conv = false
 
         if !isBiCGSTAB {
+            let bufZ = try allocPriv(vecBytes, "krylov z")
+            let bufAp = try allocPriv(vecBytes, "krylov ap")
             let pR0 = psos.pcgR0!, pZ = psos.pcgZ!, pPap = psos.pcgPap!, pXR = psos.pcgXR!, pP = psos.pcgP!
             try runOp()
             do {
                 let enc = try ensureEnc()
                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                 enc.setComputePipelineState(pR0)
-                enc.setBuffer(slab, offset: offB, index: 0)
+                enc.setBuffer(bufB, offset: 0, index: 0)
                 enc.setBuffer(opOutBuf, offset: 0, index: 1)
-                enc.setBuffer(slab, offset: offR, index: 2)
+                enc.setBuffer(bufR, offset: 0, index: 2)
                 enc.setBuffer(preInBuf, offset: 0, index: 3)
-                enc.setBuffer(slab, offset: offP0, index: 4)
+                enc.setBuffer(partBuf, offset: 0, index: 4)
                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
                 dispP2(enc, mode: 0)
@@ -1976,12 +1991,12 @@ internal func _lamKrylovRun(
                         let enc = try ensureEnc()
                         var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                         enc.setComputePipelineState(pZ)
-                        enc.setBuffer(slab, offset: offR, index: 0)
+                        enc.setBuffer(bufR, offset: 0, index: 0)
                         enc.setBuffer(preOutBuf, offset: 0, index: 1)
-                        enc.setBuffer(slab, offset: offZ, index: 2)
-                        enc.setBuffer(slab, offset: offP, index: 3)
+                        enc.setBuffer(bufZ, offset: 0, index: 2)
+                        enc.setBuffer(bufP, offset: 0, index: 3)
                         enc.setBuffer(opInBuf, offset: 0, index: 4)
-                        enc.setBuffer(slab, offset: offP0, index: 5)
+                        enc.setBuffer(partBuf, offset: 0, index: 5)
                         enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 6)
                         enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
                         dispP2(enc, mode: 2)
@@ -2000,20 +2015,20 @@ internal func _lamKrylovRun(
                                 let enc = try ensureEnc()
                                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                                 enc.setComputePipelineState(pPap)
-                                enc.setBuffer(slab, offset: offP, index: 0)
+                                enc.setBuffer(bufP, offset: 0, index: 0)
                                 enc.setBuffer(opOutBuf, offset: 0, index: 1)
-                                enc.setBuffer(slab, offset: offAp, index: 2)
-                                enc.setBuffer(slab, offset: offP0, index: 3)
+                                enc.setBuffer(bufAp, offset: 0, index: 2)
+                                enc.setBuffer(partBuf, offset: 0, index: 3)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
                                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
                                 dispP2(enc, mode: 3)
                                 enc.setComputePipelineState(pXR)
-                                enc.setBuffer(slab, offset: offX, index: 0)
-                                enc.setBuffer(slab, offset: offR, index: 1)
-                                enc.setBuffer(slab, offset: offP, index: 2)
-                                enc.setBuffer(slab, offset: offAp, index: 3)
+                                enc.setBuffer(bufX, offset: 0, index: 0)
+                                enc.setBuffer(bufR, offset: 0, index: 1)
+                                enc.setBuffer(bufP, offset: 0, index: 2)
+                                enc.setBuffer(bufAp, offset: 0, index: 3)
                                 enc.setBuffer(preInBuf, offset: 0, index: 4)
-                                enc.setBuffer(slab, offset: offP0, index: 5)
+                                enc.setBuffer(partBuf, offset: 0, index: 5)
                                 enc.setBuffer(ctrlBuf, offset: 0, index: 6)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 7)
                                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
@@ -2033,18 +2048,18 @@ internal func _lamKrylovRun(
                                 let enc = try ensureEnc()
                                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 1)
                                 enc.setComputePipelineState(pZ)
-                                enc.setBuffer(slab, offset: offR, index: 0)
+                                enc.setBuffer(bufR, offset: 0, index: 0)
                                 enc.setBuffer(preOutBuf, offset: 0, index: 1)
-                                enc.setBuffer(slab, offset: offZ, index: 2)
-                                enc.setBuffer(slab, offset: offP, index: 3)
+                                enc.setBuffer(bufZ, offset: 0, index: 2)
+                                enc.setBuffer(bufP, offset: 0, index: 3)
                                 enc.setBuffer(opInBuf, offset: 0, index: 4)
-                                enc.setBuffer(slab, offset: offP0, index: 5)
+                                enc.setBuffer(partBuf, offset: 0, index: 5)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 6)
                                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
                                 dispP2(enc, mode: 4)
                                 enc.setComputePipelineState(pP)
-                                enc.setBuffer(slab, offset: offZ, index: 0)
-                                enc.setBuffer(slab, offset: offP, index: 1)
+                                enc.setBuffer(bufZ, offset: 0, index: 0)
+                                enc.setBuffer(bufP, offset: 0, index: 1)
                                 enc.setBuffer(opInBuf, offset: 0, index: 2)
                                 enc.setBuffer(ctrlBuf, offset: 0, index: 3)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
@@ -2059,6 +2074,12 @@ internal func _lamKrylovRun(
                 }
             }
         } else {
+            let bufRHat = try allocPriv(vecBytes, "krylov rHat")
+            let bufV = try allocPriv(vecBytes, "krylov v")
+            let bufS = try allocPriv(vecBytes, "krylov s")
+            let bufPHat = try allocPriv(vecBytes, "krylov pHat")
+            let bufSHat = try allocPriv(vecBytes, "krylov sHat")
+            let bufT = try allocPriv(vecBytes, "krylov t")
             let bR0 = psos.bicgR0!, bCopy = psos.bicgCopy!, bRhv = psos.bicgRhv!, bS = psos.bicgS!
             let bXEarly = psos.bicgXEarly!, bT = psos.bicgT!, bXR = psos.bicgXR!, bP = psos.bicgP!
             try runOp()
@@ -2066,13 +2087,13 @@ internal func _lamKrylovRun(
                 let enc = try ensureEnc()
                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                 enc.setComputePipelineState(bR0)
-                enc.setBuffer(slab, offset: offB, index: 0)
+                enc.setBuffer(bufB, offset: 0, index: 0)
                 enc.setBuffer(opOutBuf, offset: 0, index: 1)
-                enc.setBuffer(slab, offset: offR, index: 2)
-                enc.setBuffer(slab, offset: offRHat, index: 3)
-                enc.setBuffer(slab, offset: offP, index: 4)
+                enc.setBuffer(bufR, offset: 0, index: 2)
+                enc.setBuffer(bufRHat, offset: 0, index: 3)
+                enc.setBuffer(bufP, offset: 0, index: 4)
                 enc.setBuffer(preInBuf, offset: 0, index: 5)
-                enc.setBuffer(slab, offset: offP0, index: 6)
+                enc.setBuffer(partBuf, offset: 0, index: 6)
                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 7)
                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
                 dispP2(enc, mode: 7)
@@ -2097,9 +2118,9 @@ internal func _lamKrylovRun(
                                 let enc = try ensureEnc()
                                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                                 enc.setComputePipelineState(bP)
-                                enc.setBuffer(slab, offset: offR, index: 0)
-                                enc.setBuffer(slab, offset: offP, index: 1)
-                                enc.setBuffer(slab, offset: offV, index: 2)
+                                enc.setBuffer(bufR, offset: 0, index: 0)
+                                enc.setBuffer(bufP, offset: 0, index: 1)
+                                enc.setBuffer(bufV, offset: 0, index: 2)
                                 enc.setBuffer(preInBuf, offset: 0, index: 3)
                                 enc.setBuffer(ctrlBuf, offset: 0, index: 4)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
@@ -2111,7 +2132,7 @@ internal func _lamKrylovRun(
                                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                                 enc.setComputePipelineState(bCopy)
                                 enc.setBuffer(preOutBuf, offset: 0, index: 0)
-                                enc.setBuffer(slab, offset: offPHat, index: 1)
+                                enc.setBuffer(bufPHat, offset: 0, index: 1)
                                 enc.setBuffer(opInBuf, offset: 0, index: 2)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
                                 disp1D(enc, bCopy)
@@ -2124,19 +2145,19 @@ internal func _lamKrylovRun(
                                 let enc = try ensureEnc()
                                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                                 enc.setComputePipelineState(bRhv)
-                                enc.setBuffer(slab, offset: offRHat, index: 0)
+                                enc.setBuffer(bufRHat, offset: 0, index: 0)
                                 enc.setBuffer(opOutBuf, offset: 0, index: 1)
-                                enc.setBuffer(slab, offset: offV, index: 2)
-                                enc.setBuffer(slab, offset: offP0, index: 3)
+                                enc.setBuffer(bufV, offset: 0, index: 2)
+                                enc.setBuffer(partBuf, offset: 0, index: 3)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
                                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
                                 dispP2(enc, mode: 5)
                                 enc.setComputePipelineState(bS)
-                                enc.setBuffer(slab, offset: offR, index: 0)
-                                enc.setBuffer(slab, offset: offV, index: 1)
-                                enc.setBuffer(slab, offset: offS, index: 2)
+                                enc.setBuffer(bufR, offset: 0, index: 0)
+                                enc.setBuffer(bufV, offset: 0, index: 1)
+                                enc.setBuffer(bufS, offset: 0, index: 2)
                                 enc.setBuffer(preInBuf, offset: 0, index: 3)
-                                enc.setBuffer(slab, offset: offP0, index: 4)
+                                enc.setBuffer(partBuf, offset: 0, index: 4)
                                 enc.setBuffer(ctrlBuf, offset: 0, index: 5)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 6)
                                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
@@ -2152,8 +2173,8 @@ internal func _lamKrylovRun(
                                 let enc = try ensureEnc()
                                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                                 enc.setComputePipelineState(bXEarly)
-                                enc.setBuffer(slab, offset: offX, index: 0)
-                                enc.setBuffer(slab, offset: offPHat, index: 1)
+                                enc.setBuffer(bufX, offset: 0, index: 0)
+                                enc.setBuffer(bufPHat, offset: 0, index: 1)
                                 enc.setBuffer(ctrlBuf, offset: 0, index: 2)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
                                 disp1D(enc, bXEarly)
@@ -2166,7 +2187,7 @@ internal func _lamKrylovRun(
                                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                                 enc.setComputePipelineState(bCopy)
                                 enc.setBuffer(preOutBuf, offset: 0, index: 0)
-                                enc.setBuffer(slab, offset: offSHat, index: 1)
+                                enc.setBuffer(bufSHat, offset: 0, index: 1)
                                 enc.setBuffer(opInBuf, offset: 0, index: 2)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
                                 disp1D(enc, bCopy)
@@ -2179,24 +2200,24 @@ internal func _lamKrylovRun(
                                 let enc = try ensureEnc()
                                 var pr = SIMD4<UInt32>(nU, ngU, isF32U, 0)
                                 enc.setComputePipelineState(bT)
-                                enc.setBuffer(slab, offset: offS, index: 0)
+                                enc.setBuffer(bufS, offset: 0, index: 0)
                                 enc.setBuffer(opOutBuf, offset: 0, index: 1)
-                                enc.setBuffer(slab, offset: offT, index: 2)
-                                enc.setBuffer(slab, offset: offP0, index: 3)
-                                enc.setBuffer(slab, offset: offP1, index: 4)
+                                enc.setBuffer(bufT, offset: 0, index: 2)
+                                enc.setBuffer(partBuf, offset: 0, index: 3)
+                                enc.setBuffer(partBuf, offset: 2048, index: 4)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
                                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
                                 dispP2(enc, mode: 6)
                                 enc.setComputePipelineState(bXR)
-                                enc.setBuffer(slab, offset: offX, index: 0)
-                                enc.setBuffer(slab, offset: offR, index: 1)
-                                enc.setBuffer(slab, offset: offRHat, index: 2)
-                                enc.setBuffer(slab, offset: offS, index: 3)
-                                enc.setBuffer(slab, offset: offT, index: 4)
-                                enc.setBuffer(slab, offset: offPHat, index: 5)
-                                enc.setBuffer(slab, offset: offSHat, index: 6)
-                                enc.setBuffer(slab, offset: offP0, index: 7)
-                                enc.setBuffer(slab, offset: offP1, index: 8)
+                                enc.setBuffer(bufX, offset: 0, index: 0)
+                                enc.setBuffer(bufR, offset: 0, index: 1)
+                                enc.setBuffer(bufRHat, offset: 0, index: 2)
+                                enc.setBuffer(bufS, offset: 0, index: 3)
+                                enc.setBuffer(bufT, offset: 0, index: 4)
+                                enc.setBuffer(bufPHat, offset: 0, index: 5)
+                                enc.setBuffer(bufSHat, offset: 0, index: 6)
+                                enc.setBuffer(partBuf, offset: 0, index: 7)
+                                enc.setBuffer(partBuf, offset: 2048, index: 8)
                                 enc.setBuffer(ctrlBuf, offset: 0, index: 9)
                                 enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 10)
                                 enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: tgSize)
@@ -2226,10 +2247,11 @@ internal func _lamKrylovRun(
         let enc = try ensureEnc()
         var pr = SIMD4<UInt32>(nU, ngU, isF32U, badIn ? 1 : 0)
         enc.setComputePipelineState(psos.finalize)
-        enc.setBuffer(slab, offset: offX, index: 0)
+        enc.setBuffer(bufX, offset: 0, index: 0)
         enc.setBuffer(outBuf, offset: 0, index: 1)
-        enc.setBuffer(faultBuf, offset: 0, index: 2)
-        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
+        enc.setBuffer(ctrlBuf, offset: 0, index: 2)
+        enc.setBuffer(faultBuf, offset: 0, index: 3)
+        enc.setBytes(&pr, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
         disp1D(enc, psos.finalize)
     }
 }

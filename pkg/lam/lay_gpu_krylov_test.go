@@ -119,6 +119,21 @@ kernel def pcgPreFault[N](rhs: Buf[F64, N], preDiv: F64): Buf[F64, N] = {
     precond = { r => r.map { x => x / preDiv } },
   )
 }
+
+// Nonzero initial guess x0 PCG test (for verifying power-of-2 scaling with nonzero x0 & homogeneous rhs == 0):
+kernel def pcgWithX0[N](diag: Buf[F64, N], rhs: Buf[F64, N], x0: Buf[F64, N]): Buf[F64, N] = {
+  val dims = (N, 1, 1)
+  Solver.pcg(rhs, x0, 1e-11, 120)(
+    operator = { v =>
+      val vL = v.shift3d(dims, (-1, 0, 0), Halo.Periodic)
+      val vR = v.shift3d(dims, (1, 0, 0), Halo.Periodic)
+      diag.zip(v).zip(vL.zip(vR)).map { (dv, lr) =>
+        dv._1 * dv._2 - 0.45 * (lr._1 + lr._2)
+      }.toBuf
+    },
+    precond = { r => r.zip(diag).map { (ri, di) => ri / di }.toBuf },
+  )
+}
 `
 	layPath := writeScalaPackageFiles(t, tmpDir, "gpu_krylov", "", laySrc)
 	c, err := ast.LoadCorpusFile(layPath)
@@ -174,8 +189,11 @@ kernel def pcgPreFault[N](rhs: Buf[F64, N], preDiv: F64): Buf[F64, N] = {
 			t.Fatalf("C largePcgF64(N=%d): err=%v itemErr=%v", n, err, cRes[0].Err)
 		}
 		mRes, err := EvalCompiledLayBatch(pcg64Plan, [][]Value{ins64, ins64}, TargetMetal)
-		if err != nil || mRes[0].Err != nil || mRes[1].Err != nil {
-			t.Fatalf("Metal largePcgF64(N=%d): err=%v e0=%v e1=%v", n, err, mRes[0].Err, mRes[1].Err)
+		if err != nil {
+			t.Fatalf("Metal largePcgF64(N=%d): %v", n, err)
+		}
+		if mRes[0].Err != nil || mRes[1].Err != nil {
+			t.Fatalf("Metal largePcgF64(N=%d): e0=%v e1=%v", n, mRes[0].Err, mRes[1].Err)
 		}
 		maxDiff := 0.0
 		for i := 0; i < n; i++ {
@@ -352,6 +370,166 @@ kernel def pcgPreFault[N](rhs: Buf[F64, N], preDiv: F64): Buf[F64, N] = {
 		}
 	}
 
+	// 3b-ext. Extreme RHS & x0 scale tests (PR #47 Finding 1: df64 exponent underflow/overflow)
+	// and OOM nil-check verification (PR #47 Finding 2):
+	{
+		pcg64Plan, err := LowerLayKernel(c, findKernelBySel(t, c, "largePcgF64"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(largePcgF64): %v", err)
+		}
+		pcg32Plan, err := LowerLayKernel(c, findKernelBySel(t, c, "largePcgF32"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(largePcgF32): %v", err)
+		}
+		bicgPlan, err := LowerLayKernel(c, findKernelBySel(t, c, "largeBicgF64"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(largeBicgF64): %v", err)
+		}
+		x0Plan, err := LowerLayKernel(c, findKernelBySel(t, c, "pcgWithX0"))
+		if err != nil {
+			t.Fatalf("LowerLayKernel(pcgWithX0): %v", err)
+		}
+		// Verify ObjC driver checks buffer allocations with lam_trap (Finding 2):
+		if mComp, err := CompileLayPlan(pcg64Plan, TargetMetal, "largePcgF64"); err != nil {
+			t.Fatalf("CompileLayPlan(Metal, largePcgF64): %v", err)
+		} else if !strings.Contains(mComp.HostDriver, `lam_trap("out of memory in PCG")`) {
+			t.Fatalf("expected OOM lam_trap check in Metal PCG HostDriver")
+		}
+		if mComp, err := CompileLayPlan(bicgPlan, TargetMetal, "largeBicgF64"); err != nil {
+			t.Fatalf("CompileLayPlan(Metal, largeBicgF64): %v", err)
+		} else if !strings.Contains(mComp.HostDriver, `lam_trap("out of memory in BiCGSTAB")`) {
+			t.Fatalf("expected OOM lam_trap check in Metal BiCGSTAB HostDriver")
+		}
+
+		const n = 300
+		diag64 := make([]float64, n)
+		baseRhs64 := make([]float64, n)
+		diag32 := make([]float32, n)
+		for i := 0; i < n; i++ {
+			d := 4.0 + 0.5*math.Sin(float64(i)*0.07)
+			diag64[i] = d
+			diag32[i] = float32(d)
+			baseRhs64[i] = math.Cos(float64(i)*0.11) + 0.3*math.Sin(float64(i)*0.23)
+		}
+		// F64 PCG & BiCGSTAB across 200 orders of magnitude (1e-100 .. 1e+100):
+		for _, scale := range []float64{1e-100, 1e-30, 1e-20, 1e-18, 1e-16, 1e-12, 1e18, 1e25, 1e100} {
+			rhsS := make([]float64, n)
+			for i := 0; i < n; i++ {
+				rhsS[i] = baseRhs64[i] * scale
+			}
+			insP := []Value{makeF64Arr(diag64), makeF64Arr(rhsS), Float64Val(0.45), IntVal(120)}
+			cP, err := EvalCompiledLayBatch(pcg64Plan, [][]Value{insP}, TargetC)
+			if err != nil || cP[0].Err != nil {
+				t.Fatalf("C largePcgF64(scale=%.0e): err=%v itemErr=%v", scale, err, cP[0].Err)
+			}
+			mP, err := EvalCompiledLayBatch(pcg64Plan, [][]Value{insP}, TargetMetal)
+			if err != nil || mP[0].Err != nil {
+				t.Fatalf("Metal largePcgF64(scale=%.0e): err=%v itemErr=%v", scale, err, mP[0].Err)
+			}
+			maxRel := 0.0
+			for i := 0; i < n; i++ {
+				got := mP[0].Val.Elems[i].AsF64()
+				want := cP[0].Val.Elems[i].AsF64()
+				rel := math.Abs(got-want) / math.Max(math.Abs(want), math.Abs(scale)*1e-15)
+				if rel > maxRel {
+					maxRel = rel
+				}
+			}
+			if maxRel > 1e-9 {
+				t.Fatalf("Metal largePcgF64(scale=%.0e) maxRel=%.3e > 1e-9", scale, maxRel)
+			}
+
+			insB := []Value{makeF64Arr(diag64), makeF64Arr(rhsS), Float64Val(0.6), Float64Val(0.25), IntVal(120)}
+			cB, err := EvalCompiledLayBatch(bicgPlan, [][]Value{insB}, TargetC)
+			if err != nil || cB[0].Err != nil {
+				t.Fatalf("C largeBicgF64(scale=%.0e): err=%v itemErr=%v", scale, err, cB[0].Err)
+			}
+			mB, err := EvalCompiledLayBatch(bicgPlan, [][]Value{insB}, TargetMetal)
+			if err != nil || mB[0].Err != nil {
+				t.Fatalf("Metal largeBicgF64(scale=%.0e): err=%v itemErr=%v", scale, err, mB[0].Err)
+			}
+			maxRelB := 0.0
+			for i := 0; i < n; i++ {
+				got := mB[0].Val.Elems[i].AsF64()
+				want := cB[0].Val.Elems[i].AsF64()
+				rel := math.Abs(got-want) / math.Max(math.Abs(want), math.Abs(scale)*1e-15)
+				if rel > maxRelB {
+					maxRelB = rel
+				}
+			}
+			if maxRelB > 1e-9 {
+				t.Fatalf("Metal largeBicgF64(scale=%.0e) maxRel=%.3e > 1e-9", scale, maxRelB)
+			}
+		}
+
+		// F32 PCG across extreme float32 scales (1e-20, 1e-12, 1e18, 1e25):
+		for _, scale := range []float64{1e-20, 1e-12, 1e18, 1e25} {
+			rhs32S := make([]float32, n)
+			for i := 0; i < n; i++ {
+				rhs32S[i] = float32(baseRhs64[i] * scale)
+			}
+			ins32 := []Value{makeF32Arr(diag32), makeF32Arr(rhs32S), FloatVal(0.45), IntVal(120)}
+			c32, err := EvalCompiledLayBatch(pcg32Plan, [][]Value{ins32}, TargetC)
+			if err != nil || c32[0].Err != nil {
+				t.Fatalf("C largePcgF32(scale=%.0e): err=%v itemErr=%v", scale, err, c32[0].Err)
+			}
+			m32, err := EvalCompiledLayBatch(pcg32Plan, [][]Value{ins32}, TargetMetal)
+			if err != nil || m32[0].Err != nil {
+				t.Fatalf("Metal largePcgF32(scale=%.0e): err=%v itemErr=%v", scale, err, m32[0].Err)
+			}
+			maxRel32 := 0.0
+			for i := 0; i < n; i++ {
+				got := m32[0].Val.Elems[i].AsF64()
+				want := c32[0].Val.Elems[i].AsF64()
+				rel := math.Abs(got-want) / math.Max(math.Abs(want), math.Abs(scale)*1e-7)
+				if rel > maxRel32 {
+					maxRel32 = rel
+				}
+			}
+			if maxRel32 > 1e-4 {
+				t.Fatalf("Metal largePcgF32(scale=%.0e) maxRel=%.3e > 1e-4", scale, maxRel32)
+			}
+		}
+
+		// Nonzero x0 with tiny rhs (1e-20) and homogeneous rhs == 0 with nonzero x0 (1e-20 & 1e20):
+		rhsTiny := make([]float64, n)
+		x0Tiny := make([]float64, n)
+		rhsZero := make([]float64, n)
+		x0Huge := make([]float64, n)
+		for i := 0; i < n; i++ {
+			rhsTiny[i] = baseRhs64[i] * 1e-20
+			x0Tiny[i] = 0.2 * baseRhs64[i] * 1e-20
+			x0Huge[i] = baseRhs64[i] * 1e20
+		}
+		for _, tc := range []struct {
+			name  string
+			rhs   []float64
+			x0    []float64
+			scale float64
+		}{
+			{"tiny_rhs_and_x0", rhsTiny, x0Tiny, 1e-20},
+			{"zero_rhs_tiny_x0", rhsZero, x0Tiny, 1e-20},
+			{"zero_rhs_huge_x0", rhsZero, x0Huge, 1e20},
+		} {
+			insX := []Value{makeF64Arr(diag64), makeF64Arr(tc.rhs), makeF64Arr(tc.x0)}
+			cX, err := EvalCompiledLayBatch(x0Plan, [][]Value{insX}, TargetC)
+			if err != nil || cX[0].Err != nil {
+				t.Fatalf("C pcgWithX0(%s): err=%v itemErr=%v", tc.name, err, cX[0].Err)
+			}
+			mX, err := EvalCompiledLayBatch(x0Plan, [][]Value{insX}, TargetMetal)
+			if err != nil || mX[0].Err != nil {
+				t.Fatalf("Metal pcgWithX0(%s): err=%v itemErr=%v", tc.name, err, mX[0].Err)
+			}
+			for i := 0; i < n; i++ {
+				got := mX[0].Val.Elems[i].AsF64()
+				want := cX[0].Val.Elems[i].AsF64()
+				if math.Abs(got-want) > math.Max(1e-9*math.Abs(want), 1e-9*tc.scale) {
+					t.Fatalf("Metal pcgWithX0(%s)[%d]: got=%.15g want=%.15g", tc.name, i, got, want)
+				}
+			}
+		}
+	}
+
 	// 4. Live Swift 6 + Metal module test covering large-N PCG (F64 & F32), large-N BiCGSTAB,
 	// early BiCGSTAB convergence, mixed PCG+BiCGSTAB, G5 determinism, and exact fault parity:
 	if _, err := exec.LookPath("swiftc"); err == nil {
@@ -471,6 +649,51 @@ struct GpuKrylovSwiftMain {
             check(false, "expected divZero fault")
         } catch let f as LaminateFault {
             check(f == .divZero, "expected exact .divZero, got \(f)")
+        }
+
+        // 4. Extreme RHS scale checks in Swift (1e-100, 1e-20, 1e-12, 1e18, 1e100 for F64; 1e-20, 1e18 for F32):
+        let nS = 300
+        let dS64 = Array(diag64.prefix(nS))
+        let bS64 = Array(rhs64.prefix(nS))
+        let dS32 = dS64.map { Float($0) }
+        for scale in [1e-100, 1e-20, 1e-12, 1e18, 1e100] {
+            let rhsS = bS64.map { $0 * scale }
+            let xp = try mod.largePcgF64(diag: dS64, rhs: rhsS, coup: 0.45, maxIt: 120)
+            var r2 = 0.0, n2 = 0.0
+            for i in 0..<nS {
+                let iL = (i == 0) ? (nS - 1) : (i - 1)
+                let iR = (i == nS - 1) ? 0 : (i + 1)
+                let ax = (dS64[i] * xp[i] - 0.45 * (xp[iL] + xp[iR])) / scale
+                let rr = bS64[i] - ax
+                r2 += rr * rr
+                n2 += bS64[i] * bS64[i]
+            }
+            check(sqrt(r2 / n2) < 1e-9, "swift pcg64 scale=\(scale) relRes=\(sqrt(r2 / n2))")
+
+            let xb = try mod.largeBicgF64(diag: dS64, rhs: rhsS, cL: 0.6, cR: 0.25, maxIt: 120)
+            var br2 = 0.0
+            for i in 0..<nS {
+                let iL = (i == 0) ? (nS - 1) : (i - 1)
+                let iR = (i == nS - 1) ? 0 : (i + 1)
+                let ax = (dS64[i] * xb[i] - 0.6 * xb[iL] - 0.25 * xb[iR]) / scale
+                let rr = bS64[i] - ax
+                br2 += rr * rr
+            }
+            check(sqrt(br2 / n2) < 1e-9, "swift bicg64 scale=\(scale) relRes=\(sqrt(br2 / n2))")
+        }
+        for scale in [1e-20, 1e18] {
+            let rhs32S = bS64.map { Float($0 * scale) }
+            let xp32 = try mod.largePcgF32(diag: dS32, rhs: rhs32S, coup: 0.45, maxIt: 120)
+            var r2 = 0.0, n2 = 0.0
+            for i in 0..<nS {
+                let iL = (i == 0) ? (nS - 1) : (i - 1)
+                let iR = (i == nS - 1) ? 0 : (i + 1)
+                let ax = (Double(dS32[i]) * Double(xp32[i]) - 0.45 * (Double(xp32[iL]) + Double(xp32[iR]))) / scale
+                let rr = Double(rhs32S[i]) / scale - ax
+                r2 += rr * rr
+                n2 += (Double(rhs32S[i]) / scale) * (Double(rhs32S[i]) / scale)
+            }
+            check(sqrt(r2 / n2) < 5e-5, "swift pcg32 scale=\(scale) relRes=\(sqrt(r2 / n2))")
         }
         print("GPU_KRYLOV_SWIFT_OK")
     }

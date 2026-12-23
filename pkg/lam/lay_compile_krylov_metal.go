@@ -10,14 +10,22 @@ import (
 // =============================================================================
 //
 // Keeps all Krylov state vectors (b, x, r, p, z, ap for PCG; plus rHat, v, s, pHat, sHat, t
-// for BiCGSTAB) resident in GPU `MTLResourceStorageModePrivate` buffers in `df64` (8 B/elem)
-// precision, running fused vector updates and deterministic 2-pass tree reductions (TG=256,
-// MaxGroups=256) on Metal GPU for exact G5 bit-identity and G2/G6 parity with C99/VM/c-emu.
+// for BiCGSTAB) resident in per-vector GPU `MTLResourceStorageModePrivate` buffers in `df64`
+// (8 B/elem) precision, running fused vector updates and deterministic 2-pass tree reductions
+// (TG=256, MaxGroups=256) on Metal GPU for exact G5 bit-identity and G2/G6 parity with C99/VM/c-emu.
+//
+// Before iterating, `lam_krylov_scale_scan` + `lam_krylov_scale_p2` compute an exact power-of-2
+// exponent shift `k_sys` from `max(|rhs|, |x0|)` (and `k_b` from `max|rhs|`) so all internal
+// `df64` dot products stay O(1) — preventing `float32`-exponent underflow on tiny right-hand
+// sides (e.g. 1e-20, 1e-100) and overflow on huge ones (e.g. 1e18, 1e100) — and
+// `lam_krylov_finalize` shifts `x` back by `-k_sys` with zero mantissa rounding.
 //
 // Shared by BOTH the Metal Objective-C benchmark/check driver (`compileLayPlanMetal`) and
 // the Swift 6 + Metal runtime (`swift_metal_plan.go` + `swift_compile.go`).
 
 const (
+	metalKrylovScaleScanName  = "lam_krylov_scale_scan"
+	metalKrylovScaleP2Name    = "lam_krylov_scale_p2"
 	metalKrylovInitName       = "lam_krylov_init"
 	metalKrylovReduceP2Name   = "lam_krylov_reduce_p2"
 	metalKrylovFinalizeName   = "lam_krylov_finalize"
@@ -57,7 +65,11 @@ typedef struct {
     df64        rz;
     uint        status;
     atomic_uint flags;
+    int         k_sys;
+    int         k_b;
 } lam_krylov_ctrl_t;
+
+constant int LAM_K_NO_EXP = -2000000000;
 
 inline bool lam_k_df64_is_zero(df64 a) {
     return a.hi == 0.0f && a.lo == 0.0f;
@@ -65,6 +77,95 @@ inline bool lam_k_df64_is_zero(df64 a) {
 
 inline bool lam_k_df64_le_zero(df64 a) {
     return a.hi < 0.0f || (a.hi == 0.0f && a.lo <= 0.0f);
+}
+
+inline uint32_t lam_k_ldexp_f32_bits(uint32_t bits, int shift) {
+    if (shift == 0) return bits;
+    uint32_t sign = bits & 0x80000000u;
+    uint32_t mag = bits & 0x7FFFFFFFu;
+    if (mag == 0u) return bits;
+    int exp = (int)(mag >> 23);
+    if (exp == 0xFF) return bits;
+    uint32_t mant = mag & 0x007FFFFFu;
+    if (exp == 0) {
+        int lz = (int)clz(mant) - 8;
+        mant = (mant << (uint)lz) & 0x007FFFFFu;
+        exp = 1 - lz;
+    }
+    int newExp = exp + shift;
+    if (newExp >= 0xFF) return sign | 0x7F800000u;
+    if (newExp >= 1) return sign | ((uint32_t)newExp << 23) | mant;
+    int rsh = 1 - newExp;
+    if (rsh >= 25) return sign;
+    uint32_t sig = 0x00800000u | mant;
+    uint32_t q = sig >> (uint)rsh;
+    uint32_t rem = sig & ((1u << (uint)rsh) - 1u);
+    uint32_t halfBit = 1u << (uint)(rsh - 1);
+    if (rem > halfBit || (rem == halfBit && (q & 1u) != 0u)) q += 1u;
+    return sign | q;
+}
+
+inline uint64_t lam_k_ldexp_f64_bits(uint64_t bits, int shift) {
+    if (shift == 0) return bits;
+    uint64_t sign = bits & 0x8000000000000000UL;
+    uint64_t mag = bits & 0x7FFFFFFFFFFFFFFFUL;
+    if (mag == 0UL) return bits;
+    int exp = (int)(mag >> 52);
+    if (exp == 0x7FF) return bits;
+    uint64_t mant = mag & 0x000FFFFFFFFFFFFFUL;
+    if (exp == 0) {
+        int lz = (int)clz(mant) - 11;
+        mant = (mant << (uint)lz) & 0x000FFFFFFFFFFFFFUL;
+        exp = 1 - lz;
+    }
+    int newExp = exp + shift;
+    if (newExp >= 0x7FF) return sign | (0x7FFUL << 52);
+    if (newExp >= 1) return sign | ((uint64_t)newExp << 52) | mant;
+    int rsh = 1 - newExp;
+    if (rsh >= 54) return sign;
+    uint64_t sig = (1UL << 52) | mant;
+    uint64_t q = sig >> (uint)rsh;
+    uint64_t rem = sig & ((1UL << (uint)rsh) - 1UL);
+    uint64_t halfBit = 1UL << (uint)(rsh - 1);
+    if (rem > halfBit || (rem == halfBit && (q & 1UL) != 0UL)) q += 1UL;
+    return sign | q;
+}
+
+inline int lam_k_scan_exp(device const uint* buf, int idx, uint is_f32, thread uint& bad) {
+    if (is_f32 != 0u) {
+        uint32_t bits = buf[idx];
+        uint32_t mag = bits & 0x7FFFFFFFu;
+        if (mag == 0u) return LAM_K_NO_EXP;
+        int exp = (int)(mag >> 23);
+        if (exp == 0xFF) { bad = 1u; return LAM_K_NO_EXP; }
+        if (exp == 0) {
+            int lz = (int)clz(mag & 0x007FFFFFu) - 8;
+            return -126 - lz;
+        }
+        return exp - 127;
+    }
+    uint32_t lo = buf[idx * 2];
+    uint32_t hi = buf[idx * 2 + 1];
+    uint64_t mag = (((uint64_t)hi << 32) | (uint64_t)lo) & 0x7FFFFFFFFFFFFFFFUL;
+    if (mag == 0UL) return LAM_K_NO_EXP;
+    int exp = (int)(mag >> 52);
+    if (exp == 0x7FF) { bad = 1u; return LAM_K_NO_EXP; }
+    if (exp == 0) {
+        int lz = (int)clz(mag & 0x000FFFFFFFFFFFFFUL) - 11;
+        return -1022 - lz;
+    }
+    return exp - 1023;
+}
+
+inline df64 lam_k_load_scaled(device const uint* buf, int idx, uint is_f32, int shift) {
+    if (is_f32 != 0u) {
+        uint32_t bits = lam_k_ldexp_f32_bits(buf[idx], shift);
+        return df64_from_f32(as_type<float>(bits));
+    }
+    uint32_t lo = buf[idx * 2];
+    uint32_t hi = buf[idx * 2 + 1];
+    uint64_t bits = lam_k_ldexp_f64_bits(((uint64_t)hi << 32) | (uint64_t)lo, shift);
+    return df64_unpack_ieee64(bits);
 }
 
 inline df64 lam_k_load(device const uint* buf, int idx, uint is_f32) {
@@ -94,39 +195,111 @@ type metalKrylovKernelSpec struct {
 
 var metalKrylovCommonKernels = []metalKrylovKernelSpec{
 	{
-		name: metalKrylovInitName,
+		name: metalKrylovScaleScanName,
 		code: metalKrylovCommonMSLDefs + `
-kernel void lam_krylov_init(
-    device const uint*       rhs        [[buffer(0)]],
-    device const uint*       x0         [[buffer(1)]],
-    device df64*             b_buf      [[buffer(2)]],
-    device df64*             x_buf      [[buffer(3)]],
-    device uint*             op_in      [[buffer(4)]],
-    device df64*             partial0   [[buffer(5)]],
-    device lam_krylov_ctrl_t* ctrl      [[buffer(6)]],
-    device atomic_uint*      fault_bits [[buffer(7)]],
-    constant lam_krylov_params_t& P     [[buffer(8)]],
+kernel void lam_krylov_scale_scan(
+    device const uint*       rhs         [[buffer(0)]],
+    device const uint*       x0          [[buffer(1)]],
+    device int2*             partial_exp [[buffer(2)]],
+    device lam_krylov_ctrl_t* ctrl       [[buffer(3)]],
+    device atomic_uint*      fault_bits  [[buffer(4)]],
+    constant lam_krylov_params_t& P      [[buffer(5)]],
     uint tid  [[thread_position_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]]
 ) {
-    threadgroup df64 tg0[256];
-    df64 acc = df64_make(0.0f, 0.0f);
+    threadgroup int tgB[256];
+    threadgroup int tgX[256];
+    int eB = LAM_K_NO_EXP;
+    int eX = LAM_K_NO_EXP;
     uint bad = 0u;
     int stride = P.ng * 256;
     for (int i = (int)tgid * 256 + (int)tid; i < P.n; i += stride) {
-        df64 bv = lam_k_load(rhs, i, P.is_f32);
-        df64 xv = lam_k_load(x0, i, P.is_f32);
-        if (!df64_isfinite(bv) || !df64_isfinite(xv)) {
-            bad = 1u;
-        }
-        b_buf[i] = bv;
-        x_buf[i] = xv;
-        lam_k_store(op_in, i, xv, P.is_f32);
-        acc = df64_add(acc, df64_mul(bv, bv));
+        int eb = lam_k_scan_exp(rhs, i, P.is_f32, bad);
+        int ex = lam_k_scan_exp(x0, i, P.is_f32, bad);
+        if (eb > eB) eB = eb;
+        if (ex > eX) eX = ex;
     }
     if (bad != 0u) {
         atomic_fetch_or_explicit(fault_bits, LAM_FAULT_NONFINITE, memory_order_relaxed);
         atomic_fetch_or_explicit(&ctrl->flags, 1u, memory_order_relaxed);
+    }
+    tgB[tid] = eB;
+    tgX[tid] = eX;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 128u; h >= 1u; h >>= 1) {
+        if (tid < h) {
+            if (tgB[tid + h] > tgB[tid]) tgB[tid] = tgB[tid + h];
+            if (tgX[tid + h] > tgX[tid]) tgX[tid] = tgX[tid + h];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        partial_exp[tgid] = int2(tgB[0], tgX[0]);
+    }
+}`,
+	},
+	{
+		name: metalKrylovScaleP2Name,
+		code: `kernel void lam_krylov_scale_p2(
+    device const int2*        partial_exp [[buffer(0)]],
+    device lam_krylov_ctrl_t* ctrl        [[buffer(1)]],
+    constant lam_krylov_params_t& P       [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]]
+) {
+    threadgroup int tgB[256];
+    threadgroup int tgX[256];
+    int2 pe = ((int)tid < P.ng) ? partial_exp[tid] : int2(LAM_K_NO_EXP, LAM_K_NO_EXP);
+    tgB[tid] = pe.x;
+    tgX[tid] = pe.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 128u; h >= 1u; h >>= 1) {
+        if (tid < h) {
+            if (tgB[tid + h] > tgB[tid]) tgB[tid] = tgB[tid + h];
+            if (tgX[tid + h] > tgX[tid]) tgX[tid] = tgX[tid + h];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        int eB = tgB[0];
+        int eX = tgX[0];
+        bool hasB = (eB > -1000000000);
+        bool hasX = (eX > -1000000000);
+        int maxShift = (P.is_f32 != 0u) ? 120 : 1000;
+        int kb = hasB ? clamp(-eB, -maxShift, maxShift) : 0;
+        int refE = (hasB && hasX) ? max(eB, eX) : (hasB ? eB : eX);
+        int ksys = (hasB || hasX) ? clamp(-refE, -maxShift, maxShift) : 0;
+        ctrl->k_sys = ksys;
+        ctrl->k_b = kb;
+    }
+}`,
+	},
+	{
+		name: metalKrylovInitName,
+		code: `kernel void lam_krylov_init(
+    device const uint*        rhs      [[buffer(0)]],
+    device const uint*        x0       [[buffer(1)]],
+    device df64*              b_buf    [[buffer(2)]],
+    device df64*              x_buf    [[buffer(3)]],
+    device uint*              op_in    [[buffer(4)]],
+    device df64*              partial0 [[buffer(5)]],
+    device const lam_krylov_ctrl_t* ctrl [[buffer(6)]],
+    constant lam_krylov_params_t& P    [[buffer(7)]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]
+) {
+    threadgroup df64 tg0[256];
+    int ksys = ctrl->k_sys;
+    int kb = ctrl->k_b;
+    df64 acc = df64_make(0.0f, 0.0f);
+    int stride = P.ng * 256;
+    for (int i = (int)tgid * 256 + (int)tid; i < P.n; i += stride) {
+        df64 bv = lam_k_load_scaled(rhs, i, P.is_f32, ksys);
+        df64 xv = lam_k_load_scaled(x0, i, P.is_f32, ksys);
+        b_buf[i] = bv;
+        x_buf[i] = xv;
+        lam_k_store(op_in, i, xv, P.is_f32);
+        df64 bn = (kb == ksys) ? bv : lam_k_load_scaled(rhs, i, P.is_f32, kb);
+        acc = df64_add(acc, df64_mul(bn, bn));
     }
     tg0[tid] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -257,19 +430,41 @@ kernel void lam_krylov_init(
 	{
 		name: metalKrylovFinalizeName,
 		code: `kernel void lam_krylov_finalize(
-    device const df64*   x_buf      [[buffer(0)]],
-    device uint*         out_buf    [[buffer(1)]],
-    device atomic_uint*  fault_bits [[buffer(2)]],
-    constant lam_krylov_params_t& P [[buffer(3)]],
+    device const df64*              x_buf      [[buffer(0)]],
+    device uint*                    out_buf    [[buffer(1)]],
+    device const lam_krylov_ctrl_t* ctrl       [[buffer(2)]],
+    device atomic_uint*             fault_bits [[buffer(3)]],
+    constant lam_krylov_params_t& P            [[buffer(4)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if ((int)gid >= P.n) return;
-    df64 xv = (P.mode != 0u) ? df64_make(0.0f, 0.0f) : x_buf[gid];
+    if (P.mode != 0u) {
+        lam_k_store(out_buf, (int)gid, df64_make(0.0f, 0.0f), P.is_f32);
+        return;
+    }
+    df64 xv = x_buf[gid];
     if (!df64_isfinite(xv)) {
         atomic_fetch_or_explicit(fault_bits, LAM_FAULT_NONFINITE, memory_order_relaxed);
-        xv = df64_make(0.0f, 0.0f);
+        lam_k_store(out_buf, (int)gid, df64_make(0.0f, 0.0f), P.is_f32);
+        return;
     }
-    lam_k_store(out_buf, (int)gid, xv, P.is_f32);
+    int invShift = -ctrl->k_sys;
+    if (P.is_f32 != 0u) {
+        uint32_t fb = lam_k_ldexp_f32_bits(as_type<uint>(df64_to_f32(xv)), invShift);
+        if ((fb & 0x7F800000u) == 0x7F800000u) {
+            atomic_fetch_or_explicit(fault_bits, LAM_FAULT_NONFINITE, memory_order_relaxed);
+            fb = 0u;
+        }
+        out_buf[gid] = fb;
+    } else {
+        uint64_t db = lam_k_ldexp_f64_bits(df64_pack_ieee64(xv), invShift);
+        if (((db >> 52) & 0x7FFUL) == 0x7FFUL) {
+            atomic_fetch_or_explicit(fault_bits, LAM_FAULT_NONFINITE, memory_order_relaxed);
+            db = 0UL;
+        }
+        out_buf[gid * 2] = (uint)(db & 0xFFFFFFFFUL);
+        out_buf[gid * 2 + 1] = (uint)(db >> 32);
+    }
 }`,
 	},
 }
@@ -711,6 +906,8 @@ typedef struct {
     float    rz_hi, rz_lo;
     uint32_t status;
     uint32_t flags;
+    int32_t  k_sys;
+    int32_t  k_b;
 } lam_krylov_ctrl_t;
 
 static inline double lam_k_bits_to_f64(uint64_t bits) {
@@ -722,14 +919,14 @@ static inline double lam_k_bits_to_f64(uint64_t bits) {
 static inline void lam_k_disp_p2(
     id<MTLComputeCommandEncoder> enc,
     id<MTLComputePipelineState> pso,
-    id<MTLBuffer> slab, NSUInteger offP0, NSUInteger offP1,
+    id<MTLBuffer> partBuf,
     id<MTLBuffer> ctrlBuf, id<MTLBuffer> faultBuf,
     int32_t n, int32_t ng, uint32_t isF32, uint32_t mode
 ) {
     lam_krylov_params_t pr = { n, ng, isF32, mode };
     [enc setComputePipelineState:pso];
-    [enc setBuffer:slab offset:offP0 atIndex:0];
-    [enc setBuffer:slab offset:offP1 atIndex:1];
+    [enc setBuffer:partBuf offset:0 atIndex:0];
+    [enc setBuffer:partBuf offset:2048 atIndex:1];
     [enc setBuffer:ctrlBuf offset:0 atIndex:2];
     [enc setBuffer:faultBuf offset:0 atIndex:3];
     [enc setBytes:&pr length:sizeof(pr) atIndex:4];
@@ -784,44 +981,61 @@ func emitLayKrylovMetalObjC(
 	emit(in1, "} else {")
 	in2 := indent + 2
 
-	numVecs := 6
-	if st.KrylovIsBiCGSTAB {
-		numVecs = 10
-	}
 	emit(in2, "int32_t %sng = (%sn + 255) / 256; if (%sng > 256) %sng = 256;", p, p, p, p)
-	emit(in2, "NSUInteger %sstride = (((NSUInteger)%sn * 8u) + 255u) & ~(NSUInteger)255u;", p, p)
-	emit(in2, "NSUInteger %spartSz = 256u * 8u;", p)
-	emit(in2, "NSUInteger %soffB = 0u, %soffX = %sstride, %soffR = 2u * %sstride, %soffP = 3u * %sstride;",
-		p, p, p, p, p, p, p)
-	if !st.KrylovIsBiCGSTAB {
-		emit(in2, "NSUInteger %soffZ = 4u * %sstride, %soffAp = 5u * %sstride;", p, p, p, p)
-	} else {
-		emit(in2, "NSUInteger %soffRHat = 4u * %sstride, %soffV = 5u * %sstride, %soffS = 6u * %sstride;", p, p, p, p, p, p)
-		emit(in2, "NSUInteger %soffPHat = 7u * %sstride, %soffSHat = 8u * %sstride, %soffT = 9u * %sstride;", p, p, p, p, p, p)
-	}
-	emit(in2, "NSUInteger %soffP0 = %du * %sstride, %soffP1 = %soffP0 + %spartSz;", p, numVecs, p, p, p, p)
-	emit(in2, "id<MTLBuffer> %sslab = [dev newBufferWithLength:(%soffP1 + %spartSz) options:MTLResourceStorageModePrivate];", p, p, p)
+	emit(in2, "NSUInteger %svecBytes = (NSUInteger)%sn * 8u;", p, p)
+	emit(in2, "id<MTLBuffer> %sbufB = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+	emit(in2, "id<MTLBuffer> %sbufX = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+	emit(in2, "id<MTLBuffer> %sbufR = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+	emit(in2, "id<MTLBuffer> %sbufP = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+	emit(in2, "id<MTLBuffer> %spartBuf = [dev newBufferWithLength:4096u options:MTLResourceStorageModePrivate];", p)
 	emit(in2, "id<MTLBuffer> %sctrlBuf = [dev newBufferWithLength:sizeof(lam_krylov_ctrl_t) options:MTLResourceStorageModeShared];", p)
+	if !st.KrylovIsBiCGSTAB {
+		emit(in2, "id<MTLBuffer> %sbufZ = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+		emit(in2, "id<MTLBuffer> %sbufAp = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+		emit(in2, "if (!%sbufB || !%sbufX || !%sbufR || !%sbufP || !%sbufZ || !%sbufAp || !%spartBuf || !%sctrlBuf) { lam_trap(\"out of memory in PCG\"); }",
+			p, p, p, p, p, p, p, p)
+	} else {
+		emit(in2, "id<MTLBuffer> %sbufRHat = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+		emit(in2, "id<MTLBuffer> %sbufV = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+		emit(in2, "id<MTLBuffer> %sbufS = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+		emit(in2, "id<MTLBuffer> %sbufPHat = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+		emit(in2, "id<MTLBuffer> %sbufSHat = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+		emit(in2, "id<MTLBuffer> %sbufT = [dev newBufferWithLength:%svecBytes options:MTLResourceStorageModePrivate];", p, p)
+		emit(in2, "if (!%sbufB || !%sbufX || !%sbufR || !%sbufP || !%sbufRHat || !%sbufV || !%sbufS || !%sbufPHat || !%sbufSHat || !%sbufT || !%spartBuf || !%sctrlBuf) { lam_trap(\"out of memory in BiCGSTAB\"); }",
+			p, p, p, p, p, p, p, p, p, p, p, p)
+	}
 	emit(in2, "lam_krylov_ctrl_t* %sctrl = (lam_krylov_ctrl_t*)[%sctrlBuf contents];", p, p)
 	emit(in2, "memset(%sctrl, 0, sizeof(lam_krylov_ctrl_t));", p)
 
-	// Step 1: Init (load b, x0 -> df64, check finiteness, write opIn = x0, reduce normB2)
+	// Step 1: Exponent scale scan + power-of-2 scaled Init + normB2 reduction (all in ONE command buffer)
 	emit(in2, "{")
 	emit(in2+1, "lam_ensure_gpu(queue, &cb, &enc);")
 	emit(in2+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
+	emit(in2+1, "[enc setComputePipelineState:%s];", pso(metalKrylovScaleScanName))
+	emit(in2+1, "[enc setBuffer:%s offset:0 atIndex:0];", st.KrylovRhsBufID)
+	emit(in2+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovX0BufID)
+	emit(in2+1, "[enc setBuffer:%spartBuf offset:0 atIndex:2];", p)
+	emit(in2+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:3];", p)
+	emit(in2+1, "[enc setBuffer:fault_buf offset:0 atIndex:4];")
+	emit(in2+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:5];")
+	emit(in2+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
+	emit(in2+1, "[enc setComputePipelineState:%s];", pso(metalKrylovScaleP2Name))
+	emit(in2+1, "[enc setBuffer:%spartBuf offset:0 atIndex:0];", p)
+	emit(in2+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:1];", p)
+	emit(in2+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:2];")
+	emit(in2+1, "[enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];")
 	emit(in2+1, "[enc setComputePipelineState:%s];", pso(metalKrylovInitName))
 	emit(in2+1, "[enc setBuffer:%s offset:0 atIndex:0];", st.KrylovRhsBufID)
 	emit(in2+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovX0BufID)
-	emit(in2+1, "[enc setBuffer:%sslab offset:%soffB atIndex:2];", p, p)
-	emit(in2+1, "[enc setBuffer:%sslab offset:%soffX atIndex:3];", p, p)
+	emit(in2+1, "[enc setBuffer:%sbufB offset:0 atIndex:2];", p)
+	emit(in2+1, "[enc setBuffer:%sbufX offset:0 atIndex:3];", p)
 	emit(in2+1, "[enc setBuffer:%s offset:0 atIndex:4];", st.KrylovOpInBufID)
-	emit(in2+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:5];", p, p)
+	emit(in2+1, "[enc setBuffer:%spartBuf offset:0 atIndex:5];", p)
 	emit(in2+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:6];", p)
-	emit(in2+1, "[enc setBuffer:fault_buf offset:0 atIndex:7];")
-	emit(in2+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:8];")
+	emit(in2+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:7];")
 	emit(in2+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-	emit(in2+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 0u);",
-		pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+	emit(in2+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 0u);",
+		pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 	emit(in2+1, "lam_flush_gpu(&cb, &enc);")
 	emit(in2, "}")
 
@@ -832,9 +1046,10 @@ func emitLayKrylovMetalObjC(
 
 	emit(in2, "if (!%sbadIn) {", p)
 	in3 := indent + 3
-	emit(in3, "double %snormB = sqrt(lam_k_bits_to_f64(%sctrl->s0));", p, p)
-	emit(in3, "double %sdenom = (%snormB > 0.0) ? %snormB : 1.0;", p, p, p)
-	emit(in3, "double %stolAbs = %stol * %sdenom;", p, p, p)
+	emit(in3, "double %snormBKb = sqrt(lam_k_bits_to_f64(%sctrl->s0));", p, p)
+	emit(in3, "double %sdenomScaled = (%snormBKb > 0.0) ? ldexp(%snormBKb, %sctrl->k_sys - %sctrl->k_b) : ldexp(1.0, %sctrl->k_sys);",
+		p, p, p, p, p, p)
+	emit(in3, "double %stolAbs = %stol * %sdenomScaled;", p, p, p)
 	emit(in3, "int %sconv = 0;", p)
 	emit(in3, "uint32_t %ssavedFlt = *(uint32_t*)[fault_buf contents];", p)
 	emit(in3, "*(uint32_t*)[fault_buf contents] = 0u;")
@@ -848,15 +1063,15 @@ func emitLayKrylovMetalObjC(
 		emit(in3+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in3+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in3+1, "[enc setComputePipelineState:%s];", pso(metalKrylovPcgR0Name))
-		emit(in3+1, "[enc setBuffer:%sslab offset:%soffB atIndex:0];", p, p)
+		emit(in3+1, "[enc setBuffer:%sbufB offset:0 atIndex:0];", p)
 		emit(in3+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovOpOutBufID)
-		emit(in3+1, "[enc setBuffer:%sslab offset:%soffR atIndex:2];", p, p)
+		emit(in3+1, "[enc setBuffer:%sbufR offset:0 atIndex:2];", p)
 		emit(in3+1, "[enc setBuffer:%s offset:0 atIndex:3];", st.KrylovPreInBufID)
-		emit(in3+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:4];", p, p)
+		emit(in3+1, "[enc setBuffer:%spartBuf offset:0 atIndex:4];", p)
 		emit(in3+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:5];")
 		emit(in3+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in3+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 0u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in3+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 0u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in3+1, "lam_flush_gpu(&cb, &enc);")
 		emit(in3, "}")
 		emit(in3, "if (*(uint32_t*)[fault_buf contents] != 0u) { %sbadIn = 1; %sconv = 1; } else {", p, p)
@@ -874,16 +1089,16 @@ func emitLayKrylovMetalObjC(
 		emit(in5+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in5+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in5+1, "[enc setComputePipelineState:%s];", pso(metalKrylovPcgZName))
-		emit(in5+1, "[enc setBuffer:%sslab offset:%soffR atIndex:0];", p, p)
+		emit(in5+1, "[enc setBuffer:%sbufR offset:0 atIndex:0];", p)
 		emit(in5+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovPreOutBufID)
-		emit(in5+1, "[enc setBuffer:%sslab offset:%soffZ atIndex:2];", p, p)
-		emit(in5+1, "[enc setBuffer:%sslab offset:%soffP atIndex:3];", p, p)
+		emit(in5+1, "[enc setBuffer:%sbufZ offset:0 atIndex:2];", p)
+		emit(in5+1, "[enc setBuffer:%sbufP offset:0 atIndex:3];", p)
 		emit(in5+1, "[enc setBuffer:%s offset:0 atIndex:4];", st.KrylovOpInBufID)
-		emit(in5+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:5];", p, p)
+		emit(in5+1, "[enc setBuffer:%spartBuf offset:0 atIndex:5];", p)
 		emit(in5+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:6];")
 		emit(in5+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in5+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 2u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in5+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 2u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in5+1, "lam_flush_gpu(&cb, &enc);")
 		emit(in5, "}")
 		emit(in5, "if (%sctrl->status == 1u) { %sbadIn = 1; %sconv = 1; }", p, p, p)
@@ -900,26 +1115,26 @@ func emitLayKrylovMetalObjC(
 		emit(in7+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in7+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovPcgPapName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP atIndex:0];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufP offset:0 atIndex:0];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovOpOutBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffAp atIndex:2];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:3];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufAp offset:0 atIndex:2];", p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:0 atIndex:3];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:4];")
 		emit(in7+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in7+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 3u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in7+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 3u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovPcgXRName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffX atIndex:0];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffR atIndex:1];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP atIndex:2];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffAp atIndex:3];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufX offset:0 atIndex:0];", p)
+		emit(in7+1, "[enc setBuffer:%sbufR offset:0 atIndex:1];", p)
+		emit(in7+1, "[enc setBuffer:%sbufP offset:0 atIndex:2];", p)
+		emit(in7+1, "[enc setBuffer:%sbufAp offset:0 atIndex:3];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:4];", st.KrylovPreInBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:5];", p, p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:0 atIndex:5];", p)
 		emit(in7+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:6];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:7];")
 		emit(in7+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in7+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 0u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in7+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 0u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in7+1, "lam_flush_gpu(&cb, &enc);")
 		emit(in7, "}")
 		emit(in7, "if (%sctrl->status == 1u) { %sbadIn = 1; %sconv = 1; break; }", p, p, p)
@@ -937,19 +1152,19 @@ func emitLayKrylovMetalObjC(
 		emit(in7+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in7+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 1u };", p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovPcgZName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffR atIndex:0];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufR offset:0 atIndex:0];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovPreOutBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffZ atIndex:2];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP atIndex:3];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufZ offset:0 atIndex:2];", p)
+		emit(in7+1, "[enc setBuffer:%sbufP offset:0 atIndex:3];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:4];", st.KrylovOpInBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:5];", p, p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:0 atIndex:5];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:6];")
 		emit(in7+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in7+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 4u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in7+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 4u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovPcgPName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffZ atIndex:0];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP atIndex:1];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufZ offset:0 atIndex:0];", p)
+		emit(in7+1, "[enc setBuffer:%sbufP offset:0 atIndex:1];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:2];", st.KrylovOpInBufID)
 		emit(in7+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:3];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:4];")
@@ -971,17 +1186,17 @@ func emitLayKrylovMetalObjC(
 		emit(in3+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in3+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in3+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgR0Name))
-		emit(in3+1, "[enc setBuffer:%sslab offset:%soffB atIndex:0];", p, p)
+		emit(in3+1, "[enc setBuffer:%sbufB offset:0 atIndex:0];", p)
 		emit(in3+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovOpOutBufID)
-		emit(in3+1, "[enc setBuffer:%sslab offset:%soffR atIndex:2];", p, p)
-		emit(in3+1, "[enc setBuffer:%sslab offset:%soffRHat atIndex:3];", p, p)
-		emit(in3+1, "[enc setBuffer:%sslab offset:%soffP atIndex:4];", p, p)
+		emit(in3+1, "[enc setBuffer:%sbufR offset:0 atIndex:2];", p)
+		emit(in3+1, "[enc setBuffer:%sbufRHat offset:0 atIndex:3];", p)
+		emit(in3+1, "[enc setBuffer:%sbufP offset:0 atIndex:4];", p)
 		emit(in3+1, "[enc setBuffer:%s offset:0 atIndex:5];", st.KrylovPreInBufID)
-		emit(in3+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:6];", p, p)
+		emit(in3+1, "[enc setBuffer:%spartBuf offset:0 atIndex:6];", p)
 		emit(in3+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:7];")
 		emit(in3+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in3+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 7u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in3+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 7u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in3+1, "lam_flush_gpu(&cb, &enc);")
 		emit(in3, "}")
 		emit(in3, "if (*(uint32_t*)[fault_buf contents] != 0u) { %sbadIn = 1; %sconv = 1; } else {", p, p)
@@ -1000,9 +1215,9 @@ func emitLayKrylovMetalObjC(
 		emit(in7+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in7+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgPName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffR atIndex:0];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP atIndex:1];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffV atIndex:2];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufR offset:0 atIndex:0];", p)
+		emit(in7+1, "[enc setBuffer:%sbufP offset:0 atIndex:1];", p)
+		emit(in7+1, "[enc setBuffer:%sbufV offset:0 atIndex:2];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:3];", st.KrylovPreInBufID)
 		emit(in7+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:4];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:5];")
@@ -1016,7 +1231,7 @@ func emitLayKrylovMetalObjC(
 		emit(in7+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgCopyName))
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:0];", st.KrylovPreOutBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffPHat atIndex:1];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufPHat offset:0 atIndex:1];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:2];", st.KrylovOpInBufID)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:3];")
 		emit(in7+1, "lam_k_disp_1d(enc, %s, %sn);", pso(metalKrylovBicgCopyName), p)
@@ -1032,25 +1247,25 @@ func emitLayKrylovMetalObjC(
 		emit(in7+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in7+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgRhvName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffRHat atIndex:0];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufRHat offset:0 atIndex:0];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovOpOutBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffV atIndex:2];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:3];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufV offset:0 atIndex:2];", p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:0 atIndex:3];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:4];")
 		emit(in7+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in7+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 5u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in7+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 5u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgSName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffR atIndex:0];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffV atIndex:1];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffS atIndex:2];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufR offset:0 atIndex:0];", p)
+		emit(in7+1, "[enc setBuffer:%sbufV offset:0 atIndex:1];", p)
+		emit(in7+1, "[enc setBuffer:%sbufS offset:0 atIndex:2];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:3];", st.KrylovPreInBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:4];", p, p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:0 atIndex:4];", p)
 		emit(in7+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:5];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:6];")
 		emit(in7+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in7+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 0u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in7+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 0u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in7+1, "lam_flush_gpu(&cb, &enc);")
 		emit(in7, "}")
 		emit(in7, "if (%sctrl->status == 1u) { %sbadIn = 1; %sconv = 1; break; }", p, p, p)
@@ -1061,8 +1276,8 @@ func emitLayKrylovMetalObjC(
 		emit(in7+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in7+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgXEarlyName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffX atIndex:0];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffPHat atIndex:1];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufX offset:0 atIndex:0];", p)
+		emit(in7+1, "[enc setBuffer:%sbufPHat offset:0 atIndex:1];", p)
 		emit(in7+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:2];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:3];")
 		emit(in7+1, "lam_k_disp_1d(enc, %s, %sn);", pso(metalKrylovBicgXEarlyName), p)
@@ -1078,7 +1293,7 @@ func emitLayKrylovMetalObjC(
 		emit(in7+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgCopyName))
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:0];", st.KrylovPreOutBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffSHat atIndex:1];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufSHat offset:0 atIndex:1];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:2];", st.KrylovOpInBufID)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:3];")
 		emit(in7+1, "lam_k_disp_1d(enc, %s, %sn);", pso(metalKrylovBicgCopyName), p)
@@ -1094,30 +1309,30 @@ func emitLayKrylovMetalObjC(
 		emit(in7+1, "lam_ensure_gpu(queue, &cb, &enc);")
 		emit(in7+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, 0u };", p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgTName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffS atIndex:0];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufS offset:0 atIndex:0];", p)
 		emit(in7+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.KrylovOpOutBufID)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffT atIndex:2];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:3];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP1 atIndex:4];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufT offset:0 atIndex:2];", p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:0 atIndex:3];", p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:2048 atIndex:4];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:5];")
 		emit(in7+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in7+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 6u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in7+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 6u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in7+1, "[enc setComputePipelineState:%s];", pso(metalKrylovBicgXRName))
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffX atIndex:0];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffR atIndex:1];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffRHat atIndex:2];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffS atIndex:3];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffT atIndex:4];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffPHat atIndex:5];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffSHat atIndex:6];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP0 atIndex:7];", p, p)
-		emit(in7+1, "[enc setBuffer:%sslab offset:%soffP1 atIndex:8];", p, p)
+		emit(in7+1, "[enc setBuffer:%sbufX offset:0 atIndex:0];", p)
+		emit(in7+1, "[enc setBuffer:%sbufR offset:0 atIndex:1];", p)
+		emit(in7+1, "[enc setBuffer:%sbufRHat offset:0 atIndex:2];", p)
+		emit(in7+1, "[enc setBuffer:%sbufS offset:0 atIndex:3];", p)
+		emit(in7+1, "[enc setBuffer:%sbufT offset:0 atIndex:4];", p)
+		emit(in7+1, "[enc setBuffer:%sbufPHat offset:0 atIndex:5];", p)
+		emit(in7+1, "[enc setBuffer:%sbufSHat offset:0 atIndex:6];", p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:0 atIndex:7];", p)
+		emit(in7+1, "[enc setBuffer:%spartBuf offset:2048 atIndex:8];", p)
 		emit(in7+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:9];", p)
 		emit(in7+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:10];")
 		emit(in7+1, "[enc dispatchThreadgroups:MTLSizeMake((NSUInteger)%sng, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];", p)
-		emit(in7+1, "lam_k_disp_p2(enc, %s, %sslab, %soffP0, %soffP1, %sctrlBuf, fault_buf, %sn, %sng, %du, 8u);",
-			pso(metalKrylovReduceP2Name), p, p, p, p, p, p, isF32)
+		emit(in7+1, "lam_k_disp_p2(enc, %s, %spartBuf, %sctrlBuf, fault_buf, %sn, %sng, %du, 8u);",
+			pso(metalKrylovReduceP2Name), p, p, p, p, isF32)
 		emit(in7+1, "lam_flush_gpu(&cb, &enc);")
 		emit(in7, "}")
 		emit(in7, "if (%sctrl->status == 1u) { %sbadIn = 1; %sconv = 1; break; }", p, p, p)
@@ -1138,15 +1353,16 @@ func emitLayKrylovMetalObjC(
 	emit(in3, "if (!%sconv) { *(uint32_t*)[fault_buf contents] |= LAM_FAULT_NOCONVERGE; }", p)
 	emit(in2, "}")
 
-	// Finalize: write x (or 0 if badIn) from GPU df64 to outBuf (stays pipelined in cb/enc!):
+	// Finalize: unscale x by 2^(-k_sys) (or write 0 if badIn) from GPU df64 to outBuf (stays pipelined in cb/enc!):
 	emit(in2, "{")
 	emit(in2+1, "lam_ensure_gpu(queue, &cb, &enc);")
 	emit(in2+1, "lam_krylov_params_t _pr = { %sn, %sng, %du, (uint32_t)(%sbadIn ? 1u : 0u) };", p, p, isF32, p)
 	emit(in2+1, "[enc setComputePipelineState:%s];", pso(metalKrylovFinalizeName))
-	emit(in2+1, "[enc setBuffer:%sslab offset:%soffX atIndex:0];", p, p)
+	emit(in2+1, "[enc setBuffer:%sbufX offset:0 atIndex:0];", p)
 	emit(in2+1, "[enc setBuffer:%s offset:0 atIndex:1];", st.OutBufID)
-	emit(in2+1, "[enc setBuffer:fault_buf offset:0 atIndex:2];")
-	emit(in2+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:3];")
+	emit(in2+1, "[enc setBuffer:%sctrlBuf offset:0 atIndex:2];", p)
+	emit(in2+1, "[enc setBuffer:fault_buf offset:0 atIndex:3];")
+	emit(in2+1, "[enc setBytes:&_pr length:sizeof(_pr) atIndex:4];")
 	emit(in2+1, "lam_k_disp_1d(enc, %s, %sn);", pso(metalKrylovFinalizeName), p)
 	emit(in2, "}")
 	emit(in1, "}")
@@ -1165,6 +1381,8 @@ func swiftKrylovPSOsInitExpr(isBiCGSTAB bool, psoIdxByName map[string]int) strin
 	}
 	var parts []string
 	parts = append(parts,
+		fmt.Sprintf("scaleScan: %s", idx(metalKrylovScaleScanName)),
+		fmt.Sprintf("scaleP2: %s", idx(metalKrylovScaleP2Name)),
 		fmt.Sprintf("initK: %s", idx(metalKrylovInitName)),
 		fmt.Sprintf("reduceP2: %s", idx(metalKrylovReduceP2Name)),
 		fmt.Sprintf("finalize: %s", idx(metalKrylovFinalizeName)),
