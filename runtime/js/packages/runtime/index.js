@@ -54,6 +54,20 @@ export class WKWebViewTransport {
     }
     return await resp.json();
   }
+
+  async readSnapshot(urlOrToken) {
+    const url = (urlOrToken.startsWith("lam-data://") || urlOrToken.startsWith("http://") || urlOrToken.startsWith("https://"))
+      ? urlOrToken
+      : `lam-data://snapshot/${encodeURIComponent(urlOrToken)}`;
+    const resp = await fetch(url, {
+      method: "GET",
+      headers: { "X-Lam-Token": this._token },
+    });
+    if (!resp.ok) {
+      throw new Error(`snapshot fetch failed (${resp.status}): ${await resp.text()}`);
+    }
+    return await resp.arrayBuffer();
+  }
 }
 
 export class LamBuffer {
@@ -150,9 +164,22 @@ function encodeOutBuffers(obj) {
   return out;
 }
 
+function wrapOutputBuffers(transport, dict, bufInfos) {
+  if (!dict || !bufInfos) return dict ?? {};
+  const out = { ...dict };
+  for (const [k, info] of Object.entries(bufInfos)) {
+    if (info && typeof info.id === "string") {
+      out[k] = new LamBuffer(transport, info);
+    }
+  }
+  return out;
+}
+
 export class LamRuntime {
   constructor(transport = new WKWebViewTransport()) {
     this.transport = transport;
+    this._dragging = false;
+    this._dragOverscanCssPx = 0;
     this.io = {
       loadBuffer: async (pathOrToken, dtype, opts = {}) => {
         const info = await this.transport.rpc("buffer.loadFile", {
@@ -198,8 +225,9 @@ export class LamRuntime {
       index: meta.index ?? 0,
       hasGrad: !!meta.hasGrad,
       hostSync: !!meta.hostSync,
+      render: meta.render ?? null,
       async call(inputs = {}, opts = {}) {
-        return await runtime.transport.rpc("kernel.call", {
+        const res = await runtime.transport.rpc("kernel.call", {
           bundle,
           kernel: name,
           backend: opts.backend ?? "metal",
@@ -208,6 +236,11 @@ export class LamRuntime {
           outBuffers: encodeOutBuffers(opts.out),
           ...(opts.jobId ? { jobId: opts.jobId } : {}),
         });
+        return {
+          outputs: wrapOutputBuffers(runtime.transport, res.outputs, res.outputBufs),
+          gpuMs: res.gpuMs,
+          faultBits: res.faultBits,
+        };
       },
       async fwd(inputs = {}, opts = {}) {
         const res = await runtime.transport.rpc("kernel.fwd", {
@@ -218,7 +251,7 @@ export class LamRuntime {
           outBuffers: encodeOutBuffers(opts.out),
         });
         return {
-          outputs: res.outputs,
+          outputs: wrapOutputBuffers(runtime.transport, res.outputs, res.outputBufs),
           tape: new LamTape(runtime.transport, res.tapeId),
           gpuMs: res.gpuMs,
           faultBits: res.faultBits,
@@ -226,14 +259,19 @@ export class LamRuntime {
       },
       async bwd(tape, cotangents = {}, opts = {}) {
         const tapeId = tape instanceof LamTape ? tape.id : tape;
-        return await runtime.transport.rpc("kernel.bwd", {
+        const res = await runtime.transport.rpc("kernel.bwd", {
           tapeId,
           cotangents: encodeInputs(cotangents),
           outBuffers: encodeOutBuffers(opts.out),
         });
+        return {
+          grads: wrapOutputBuffers(runtime.transport, res.grads, res.gradBufs),
+          gpuMs: res.gpuMs,
+          faultBits: res.faultBits,
+        };
       },
       async grad(inputs = {}, cotangents = {}, opts = {}) {
-        const fwdRes = await this.fwd(inputs, {});
+        const fwdRes = await this.fwd(inputs, opts.dims ? { dims: opts.dims } : {});
         try {
           const bwdRes = await this.bwd(fwdRes.tape, cotangents, opts);
           return {
@@ -271,21 +309,35 @@ export class LamRuntime {
       },
     };
     fn(recorder);
-    return await this.transport.rpc("kernel.batch", {
+    const res = await this.transport.rpc("kernel.batch", {
       ops,
       backend: opts.backend ?? "metal",
       ...(invalidateViewports.length ? { invalidateViewports } : {}),
       ...(opts.jobId ? { jobId: opts.jobId } : {}),
     });
+    return {
+      results: (res.results ?? []).map((item) => ({
+        outputs: wrapOutputBuffers(this.transport, item.outputs, item.outputBufs),
+        gpuMs: item.gpuMs,
+        faultBits: item.faultBits,
+      })),
+      gpuMs: res.gpuMs,
+      faultBits: res.faultBits,
+    };
   }
 
   async setClearColor(r, g, b, a = 1.0) {
     await this.transport.rpc("host.setClearColor", { r, g, b, a });
   }
 
-  async flushLayout(opts = {}) {
-    const dragging = !!opts.dragging;
-    const overscan = dragging ? (opts.overscanCssPx ?? 64) : 0;
+  async flushLayout(opts) {
+    if (opts && "dragging" in opts) {
+      this._dragging = !!opts.dragging;
+      this._dragOverscanCssPx = this._dragging ? (opts.overscanCssPx ?? 64) : 0;
+    } else if (opts && opts.overscanCssPx !== undefined && this._dragging) {
+      this._dragOverscanCssPx = opts.overscanCssPx;
+    }
+    const overscan = this._dragging ? this._dragOverscanCssPx : 0;
     const rects = [];
     for (const el of activeViewportElements) {
       rects.push(el._measureLayout(overscan));
@@ -341,16 +393,11 @@ export class LamViewportHandle {
       ...(opts.ssaa !== undefined ? { ssaa: opts.ssaa } : {}),
       ...(opts.format !== undefined ? { format: opts.format } : {}),
     });
-    const token = this._runtime.transport._token ?? "";
+    const transport = this._runtime.transport;
     return {
       ...res,
       async readBytes() {
-        const resp = await fetch(res.url, {
-          method: "GET",
-          headers: { "X-Lam-Token": token },
-        });
-        if (!resp.ok) throw new Error(`snapshot fetch failed (${resp.status})`);
-        return await resp.arrayBuffer();
+        return await transport.readSnapshot(res.url ?? res.token);
       },
     };
   }
@@ -416,12 +463,18 @@ export class LamViewportElement extends BaseHTMLElement {
     let p = this.parentElement;
     while (p && typeof getComputedStyle !== "undefined") {
       const pcs = getComputedStyle(p);
-      if (pcs.overflow !== "visible" || pcs.overflowX !== "visible" || pcs.overflowY !== "visible") {
+      const clipX = pcs.overflowX && pcs.overflowX !== "visible";
+      const clipY = pcs.overflowY && pcs.overflowY !== "visible";
+      if (clipX || clipY) {
         const pr = p.getBoundingClientRect();
-        cx0 = Math.max(cx0, pr.left);
-        cy0 = Math.max(cy0, pr.top);
-        cx1 = Math.min(cx1, pr.right);
-        cy1 = Math.min(cy1, pr.bottom);
+        if (clipX) {
+          cx0 = Math.max(cx0, pr.left);
+          cx1 = Math.min(cx1, pr.right);
+        }
+        if (clipY) {
+          cy0 = Math.max(cy0, pr.top);
+          cy1 = Math.min(cy1, pr.bottom);
+        }
       }
       p = p.parentElement;
     }

@@ -5,24 +5,7 @@ import XCTest
 
 final class LamCompositorTests: XCTestCase {
     private static func findLamBinary() throws -> String {
-        let thisFile = URL(fileURLWithPath: #filePath)
-        let repoRoot = thisFile
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let localLam = repoRoot.appendingPathComponent("lam").path
-        if FileManager.default.isExecutableFile(atPath: localLam) { return localLam }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["go", "build", "-o", localLam, "./cmd/lam"]
-        proc.currentDirectoryURL = repoRoot
-        try proc.run()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else {
-            throw LamHostError.metalFailure("Failed to build lam CLI")
-        }
-        return localLam
+        try LamHostKitTests.findLamBinary()
     }
 
     private static func runtimeJSDir() -> URL {
@@ -225,9 +208,10 @@ final class LamCompositorTests: XCTestCase {
         XCTAssertEqual(bgra[cornerOff + 0], 0)
         XCTAssertEqual(bgra[cornerOff + 1], 0)
         XCTAssertEqual(bgra[cornerOff + 2], 0)
-        // Center of right viewport (192, 64) should be alpha-blended (0.5 over black -> green ~ 0.4 * 255 = 102)
+        // Center of right viewport (192, 64) has linear g=0.8 with outputLinear=true & toneMap=None -> linToSrgb(0.8) blended at alpha=0.5 over black
         let centerOff = (64 * 256 + 192) * 4
-        XCTAssertEqual(Double(bgra[centerOff + 1]), 102.0, accuracy: 2.0)
+        let expectGreen = Self.linToSrgb(0.8) * 0.5 * 255.0
+        XCTAssertEqual(Double(bgra[centerOff + 1]), expectGreen, accuracy: 2.0)
 
         // C. Zero GPU dispatches once converged (0% idle GPU!)
         let dispatchesBefore = comp.totalViewportDispatches
@@ -306,6 +290,7 @@ final class LamCompositorTests: XCTestCase {
         let pluginDir = try Self.buildRenderPlugin(in: tmp)
         let rtSrc = Self.runtimeJSDir().appendingPathComponent("index.js")
         try FileManager.default.copyItem(at: rtSrc, to: webDir.appendingPathComponent("runtime.js"))
+        try FileManager.default.copyItem(at: pluginDir.appendingPathComponent("kernels.js"), to: webDir.appendingPathComponent("kernels.js"))
 
         let html = """
         <!doctype html>
@@ -313,15 +298,21 @@ final class LamCompositorTests: XCTestCase {
         <lam-viewport id="cad" style="width:160px;height:120px;border-radius:8px"></lam-viewport>
         <script type="module">
         import { lam } from "./runtime.js";
+        import { bindM3RenderBundle } from "./kernels.js";
         async function run() {
           const vp = document.getElementById("cad");
-          const diag = lam.kernel("m3_render", "render_diag_edge");
+          const bundle = bindM3RenderBundle(lam);
+          const diag = bundle["test.m3.render_diag_edge"];
+          const renderFormat = diag.render?.format ?? null;
           const handle = await vp.bind(diag, {
             params: { rcfg: { width: 160, height: 120, jitterX: 0.5, jitterY: 0.5, tanHalfFov: 0.2679, outputLinear: true } },
             quality: { interactiveScale: 0.65, idleSamples: 4 }
           });
           await lam.setClearColor(0.05, 0.07, 0.1, 1.0);
           await lam.flushLayout({ dragging: true, overscanCssPx: 64 });
+          // Observer-style flushLayout() with no args must preserve active drag overscan!
+          await lam.flushLayout();
+          const dragOverscanPreserved = lam._dragging === true && lam._dragOverscanCssPx === 64;
           await handle.setParams({ rcfg: { width: 160, height: 120, jitterX: 0.5, jitterY: 0.5, tanHalfFov: 0.30, outputLinear: true } }, { interactive: true });
           await handle.setInteractive(false);
           await lam.flushLayout({ dragging: false });
@@ -331,7 +322,7 @@ final class LamCompositorTests: XCTestCase {
           const bytes = new Uint8Array(await snap.readBytes());
           const isPng = bytes.length > 32 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
           await handle.unbind();
-          await lam.transport.rpc("test.done", { isPng, byteLength: bytes.length, width: snap.width, height: snap.height });
+          await lam.transport.rpc("test.done", { isPng, byteLength: bytes.length, width: snap.width, height: snap.height, renderFormat, dragOverscanPreserved });
         }
         run().catch(e => lam.transport.rpc("test.done", { error: String(e) }));
         </script></body></html>
@@ -360,6 +351,8 @@ final class LamCompositorTests: XCTestCase {
             return
         }
         XCTAssertEqual(jsRes["isPng"] as? Bool, true)
+        XCTAssertEqual(jsRes["renderFormat"] as? String, "rgb32f")
+        XCTAssertEqual(jsRes["dragOverscanPreserved"] as? Bool, true)
         XCTAssertEqual((jsRes["width"] as? NSNumber)?.intValue, 64)
         XCTAssertEqual((jsRes["height"] as? NSNumber)?.intValue, 48)
         XCTAssertGreaterThan((jsRes["byteLength"] as? NSNumber)?.intValue ?? 0, 100)

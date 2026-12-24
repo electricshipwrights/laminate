@@ -4,29 +4,40 @@ import XCTest
 @testable import LamHostKit
 
 final class LamHostKitTests: XCTestCase {
-    private static func findLamBinary() throws -> String {
-        // runtime/Tests/LamHostKitTests/LamHostKitTests.swift -> repo root is 3 levels up from runtime/
+    private static let lamBinLock = NSLock()
+    nonisolated(unsafe) private static var cachedLamBin: String? = nil
+
+    static func findLamBinary() throws -> String {
+        if let envBin = ProcessInfo.processInfo.environment["LAM_BIN"],
+           !envBin.isEmpty,
+           FileManager.default.isExecutableFile(atPath: envBin) {
+            return envBin
+        }
+        lamBinLock.lock()
+        defer { lamBinLock.unlock() }
+        if let cached = cachedLamBin, FileManager.default.isExecutableFile(atPath: cached) {
+            return cached
+        }
+        // Always build current Go sources into a process-scoped temporary binary (never silently reuse stale repoRoot/lam).
         let thisFile = URL(fileURLWithPath: #filePath)
         let repoRoot = thisFile
             .deletingLastPathComponent() // LamHostKitTests
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // runtime
             .deletingLastPathComponent() // laminate root
-        let localLam = repoRoot.appendingPathComponent("lam").path
-        if FileManager.default.isExecutableFile(atPath: localLam) {
-            return localLam
-        }
-        // Build lam on demand
+        let tmpLam = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lam_test_cli_\(ProcessInfo.processInfo.processIdentifier)").path
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["go", "build", "-o", localLam, "./cmd/lam"]
+        proc.arguments = ["go", "build", "-o", tmpLam, "./cmd/lam"]
         proc.currentDirectoryURL = repoRoot
         try proc.run()
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else {
             throw LamHostError.metalFailure("Failed to build lam CLI")
         }
-        return localLam
+        cachedLamBin = tmpLam
+        return tmpLam
     }
 
     private static func runtimeJSDir() -> URL {
@@ -146,6 +157,23 @@ final class LamHostKitTests: XCTestCase {
             XCTAssertEqual(p[3], 4.5)
         }
 
+        // Writer-first then reader isolation + abortWriter does not bump version
+        let (wBufPending, _, wSwapped) = try table.acquireWriter(id: loaded.id, partial: true)
+        XCTAssertTrue(wSwapped)
+        var pendingVal: Float = 777.0
+        memcpy(wBufPending.contents(), &pendingVal, 4)
+        let (rBufDuringWrite, _, vDuringWrite) = try table.acquireReader(id: loaded.id)
+        XCTAssertEqual(vDuringWrite, 2)
+        XCTAssertEqual(rBufDuringWrite.contents().load(fromByteOffset: 0, as: Float.self), 1.5)
+        table.abortWriter(id: loaded.id)
+        XCTAssertEqual(try table.info(id: loaded.id).version, 2)
+        table.releaseReader(id: loaded.id)
+
+        // Integer overflow checks throw invalidRequest instead of trapping
+        XCTAssertThrowsError(try table.alloc(dtype: "f64", length: Int.max))
+        XCTAssertThrowsError(try table.readBytes(id: loaded.id, offset: 8, length: Int.max))
+        XCTAssertThrowsError(try table.writeBytes(id: loaded.id, offset: Int.max, data: Data([1])))
+
         // Deferred disposal: dispose while reader holds buffer -> stays alive until releaseReader
         XCTAssertTrue(table.dispose(id: loaded.id))
         XCTAssertEqual(table.liveCount, 1)
@@ -197,8 +225,9 @@ final class LamHostKitTests: XCTestCase {
         let rgbC = try await exec.call(LamCallRequest(bundle: "m2_suite", kernel: "scale_rgb", backend: .c, inputs: ["src": rgbIn.id, "gain": 2.5]))
         XCTAssertEqual(rgbM.faultBits, 0)
         XCTAssertEqual(rgbC.faultBits, 0)
-        let outMId = try XCTUnwrap(rgbM.outputs["out_0"] as? String)
-        let outCId = try XCTUnwrap(rgbC.outputs["out_0"] as? String)
+        let outMId = try XCTUnwrap(rgbM.outputs["out"] as? String)
+        let outCId = try XCTUnwrap(rgbC.outputs["out"] as? String)
+        XCTAssertNotNil(rgbM.outputBufs["out"])
         let mBytes = try buffers.readBytes(id: outMId, offset: 0, length: nil)
         let cBytes = try buffers.readBytes(id: outCId, offset: 0, length: nil)
         mBytes.withUnsafeBytes { mr in
@@ -209,6 +238,24 @@ final class LamHostKitTests: XCTestCase {
                     XCTAssertEqual(mp[i], cp[i], accuracy: 1e-5)
                     XCTAssertEqual(mp[i], rgbArr[i] * 2.5, accuracy: 1e-5)
                 }
+            }
+        }
+
+        // A2. Intra-batch COW read-after-write chaining while an active reader pins the shared buffer
+        let chainBuf = try buffers.alloc(dtype: "vec3f32", length: nRgb)
+        let (pinnedOld, _, _) = try buffers.acquireReader(id: chainBuf.id)
+        let chainRes = try await exec.batch([
+            LamCallRequest(bundle: "m2_suite", kernel: "scale_rgb", backend: .metal, inputs: ["src": rgbIn.id, "gain": 2.0], outBuffers: ["out": chainBuf.id]),
+            LamCallRequest(bundle: "m2_suite", kernel: "scale_rgb", backend: .metal, inputs: ["src": chainBuf.id, "gain": 3.0]),
+        ])
+        XCTAssertEqual(pinnedOld.contents().load(as: Float.self), 0.0, accuracy: 1e-6)
+        buffers.releaseReader(id: chainBuf.id)
+        let chainOutId = try XCTUnwrap(chainRes[1].outputs["out"] as? String)
+        let chainBytes = try buffers.readBytes(id: chainOutId, offset: 0, length: nil)
+        chainBytes.withUnsafeBytes { cr in
+            let cp = cr.bindMemory(to: Float.self)
+            for i in 0..<(nRgb * 3) {
+                XCTAssertEqual(cp[i], rgbArr[i] * 6.0, accuracy: 1e-4)
             }
         }
 
@@ -226,8 +273,8 @@ final class LamHostKitTests: XCTestCase {
             LamCallRequest(bundle: "m2_suite", kernel: "weighted_f64", backend: .metal, inputs: ["xs": xsBuf.id, "w": 3.0]),
         ])
         XCTAssertEqual(batchRes.count, 3)
-        let sqrtVal = try XCTUnwrap(batchRes[1].outputs["out_0"] as? Double)
-        let sepSqrtVal = try XCTUnwrap(sepSqrt.outputs["out_0"] as? Double)
+        let sqrtVal = try XCTUnwrap(batchRes[1].outputs["out"] as? Double)
+        let sepSqrtVal = try XCTUnwrap(sepSqrt.outputs["out"] as? Double)
         XCTAssertEqual(sqrtVal, 3.0, accuracy: 1e-10)
         XCTAssertEqual(sqrtVal, sepSqrtVal, accuracy: 1e-12)
         let wSum = try XCTUnwrap(batchRes[2].outputs["out_1"] as? Double)
@@ -272,9 +319,9 @@ final class LamHostKitTests: XCTestCase {
 
         let bwd = try await exec.callBwd(LamBwdRequest(tapeId: fwd.tapeId, cotangents: ["dOut": 1.5]))
         XCTAssertEqual(bwd.faultBits, 0)
-        let dScale = try XCTUnwrap(bwd.outputs["out_1"] as? Double)
+        let dScale = try XCTUnwrap(bwd.outputs["out_scale"] as? Double)
         XCTAssertEqual(dScale, 1.5 * expectSumSq, accuracy: 1e-9)
-        let dxId = try XCTUnwrap(bwd.outputs["out_0"] as? String)
+        let dxId = try XCTUnwrap(bwd.outputs["out_xs"] as? String)
         let dxData = try buffers.readBytes(id: dxId, offset: 0, length: nil)
         dxData.withUnsafeBytes { raw in
             let p = raw.bindMemory(to: Double.self)
@@ -330,19 +377,24 @@ final class LamHostKitTests: XCTestCase {
           out.metalSum = rM.outputs.out_1;
           out.cSum = rC.outputs.out_1;
           out.metalFault = rM.faultBits;
+          // Verify buffer output is wrapped as a real LamBuffer instance
+          const scaledVals = await rM.outputs.out_0.readFloat64();
+          out.scaledFirst = scaledVals[0];
 
           // Mixed hostSync + ordinary batch
           const bRes = await lam.batch(b => {
             b.call(sqrtK, { target: 16.0 });
             b.call(weighted, { xs: buf, w: 2.0 });
           });
-          out.batchSqrt = bRes.results[0].outputs.out_0;
+          out.batchSqrt = bRes.results[0].outputs.out;
           out.batchSum = bRes.results[1].outputs.out_1;
 
-          // @grad end-to-end
+          // @grad end-to-end (verify grad buffer output is wrapped as LamBuffer matching kernels.d.ts)
           const gRes = await quadK.grad({ xs: buf, scale: 3.0 }, { dOut: 1.0 });
           out.gradPrimal = gRes.outputs.out_0;
-          out.gradDScale = gRes.grads.out_1;
+          out.gradDScale = gRes.grads.out_scale;
+          const dxVals = await gRes.grads.out_xs.readFloat64();
+          out.gradDx0 = dxVals[0];
 
           // Verify unapproved path rejection
           try {
@@ -355,6 +407,12 @@ final class LamHostKitTests: XCTestCase {
           // Verify missing X-Lam-Token on lam-data:// is rejected with 403
           const badResp = await fetch(`lam-data://buf/${buf.id}?offset=0&len=8`);
           out.missingTokenStatus = badResp.status;
+
+          // Verify malformed ?len=abc returns 400 (never silently reads full buffer)
+          const badLenResp = await fetch(`lam-data://buf/${buf.id}?offset=0&len=abc`, {
+            headers: { "X-Lam-Token": window.__LAM_HOST_TOKEN__ }
+          });
+          out.badLenStatus = badLenResp.status;
 
           // Dispose buffer
           await buf.dispose();
@@ -398,13 +456,16 @@ final class LamHostKitTests: XCTestCase {
         // [1,2,3,4]*2 + 1 = [3,5,7,9] -> sum = 24
         XCTAssertEqual((out["metalSum"] as? NSNumber)?.doubleValue ?? -1, 24.0, accuracy: 1e-10)
         XCTAssertEqual((out["cSum"] as? NSNumber)?.doubleValue ?? -1, 24.0, accuracy: 1e-10)
+        XCTAssertEqual((out["scaledFirst"] as? NSNumber)?.doubleValue ?? -1, 3.0, accuracy: 1e-10)
         XCTAssertEqual((out["batchSqrt"] as? NSNumber)?.doubleValue ?? -1, 4.0, accuracy: 1e-10)
         XCTAssertEqual((out["batchSum"] as? NSNumber)?.doubleValue ?? -1, 24.0, accuracy: 1e-10)
-        // sum(x^2) = 1+4+9+16 = 30 -> primal = 90, dScale = 30
+        // sum(x^2) = 1+4+9+16 = 30 -> primal = 90, dScale = 30, dx[0] = 2 * 3 * 1 = 6
         XCTAssertEqual((out["gradPrimal"] as? NSNumber)?.doubleValue ?? -1, 90.0, accuracy: 1e-9)
         XCTAssertEqual((out["gradDScale"] as? NSNumber)?.doubleValue ?? -1, 30.0, accuracy: 1e-9)
+        XCTAssertEqual((out["gradDx0"] as? NSNumber)?.doubleValue ?? -1, 6.0, accuracy: 1e-9)
         XCTAssertEqual(out["unapprovedRejected"] as? Bool, true)
         XCTAssertEqual((out["missingTokenStatus"] as? NSNumber)?.intValue, 403)
+        XCTAssertEqual((out["badLenStatus"] as? NSNumber)?.intValue, 400)
         XCTAssertEqual(out["disposed"] as? Bool, true)
     }
 }

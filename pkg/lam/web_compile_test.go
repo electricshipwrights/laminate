@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -373,15 +374,13 @@ int main(int argc, char** argv) {
     }
 }
 `
-	formattedHarness := strings.Replace(harnessSrc, "%d, %d", "%d, %d", 1)
-	_ = formattedHarness
 	// Format the 5 manifest offsets into harnessSrc safely via strings.Replace
 	hOut := harnessSrc
-	hOut = strings.Replace(hOut, "(cfgM=%d, cfgC=%d)", "(cfgM="+strconvItoa(cfgMetalSz)+", cfgC="+strconvItoa(cfgCSz)+")", 1)
+	hOut = strings.Replace(hOut, "(cfgM=%d, cfgC=%d)", "(cfgM="+strconv.Itoa(cfgMetalSz)+", cfgC="+strconv.Itoa(cfgCSz)+")", 1)
 	hOut = strings.Replace(hOut, ", %d, %d);", ");", 1)
-	hOut = strings.Replace(hOut, "+ %d, 8);\n\n            double cSum", "+ "+strconvItoa(weightedScalarOff)+", 8);\n\n            double cSum", 1)
-	hOut = strings.Replace(hOut, "+ %d, 8);\n            if (fabs(primalOut", "+ "+strconvItoa(quadPrimalOff)+", 8);\n            if (fabs(primalOut", 1)
-	hOut = strings.Replace(hOut, "+ 8192 + %d, 8);", "+ 8192 + "+strconvItoa(quadDScaleOff)+", 8);", 1)
+	hOut = strings.Replace(hOut, "+ %d, 8);\n\n            double cSum", "+ "+strconv.Itoa(weightedScalarOff)+", 8);\n\n            double cSum", 1)
+	hOut = strings.Replace(hOut, "+ %d, 8);\n            if (fabs(primalOut", "+ "+strconv.Itoa(quadPrimalOff)+", 8);\n            if (fabs(primalOut", 1)
+	hOut = strings.Replace(hOut, "+ 8192 + %d, 8);", "+ 8192 + "+strconv.Itoa(quadDScaleOff)+", 8);", 1)
 
 	if err := os.WriteFile(harnessPath, []byte(hOut), 0o644); err != nil {
 		t.Fatalf("write harness.m: %v", err)
@@ -407,28 +406,83 @@ int main(int argc, char** argv) {
 	t.Logf("Native harness output:\n%s", string(out))
 }
 
-func strconvItoa(v int) string {
-	return string([]byte(json.Number(string(append([]byte{}, []byte(fmtInt(v))...)))))
+func TestWebBundleMultiCorpusProvenanceAndSolverCodegen(t *testing.T) {
+	srcA := `
+package test.prov
+kernel def k_a[N](xs: Buf[F64, N]): Buf[F64, N] = {
+  xs.view.map { x => x + 1.0 }.toBuf
 }
+`
+	srcB1 := `
+package test.prov
+kernel def k_b[N](xs: Buf[F64, N]): Buf[F64, N] = {
+  xs.view.map { x => x * 2.0 }.toBuf
+}
+`
+	srcB2 := `
+package test.prov
+kernel def k_b[N](xs: Buf[F64, N]): Buf[F64, N] = {
+  xs.view.map { x => x * 3.0 }.toBuf
+}
+`
+	cA, err := ast.ParseScalaLay(srcA)
+	if err != nil {
+		t.Fatalf("parse A: %v", err)
+	}
+	cB1, err := ast.ParseScalaLay(srcB1)
+	if err != nil {
+		t.Fatalf("parse B1: %v", err)
+	}
+	cB2, err := ast.ParseScalaLay(srcB2)
+	if err != nil {
+		t.Fatalf("parse B2: %v", err)
+	}
+	wb1, err := CompileWebBundle([]*ast.Corpus{cA, cB1}, CompileWebOptions{BundleName: "multi"})
+	if err != nil {
+		t.Fatalf("CompileWebBundle 1: %v", err)
+	}
+	wb2, err := CompileWebBundle([]*ast.Corpus{cA, cB2}, CompileWebOptions{BundleName: "multi"})
+	if err != nil {
+		t.Fatalf("CompileWebBundle 2: %v", err)
+	}
+	if wb1.Provenance.SourceSHA256 == wb2.Provenance.SourceSHA256 {
+		t.Fatalf("expected multi-corpus provenance hash to change when second corpus changes (both %s)", wb1.Provenance.SourceSHA256)
+	}
 
-func fmtInt(v int) string {
-	if v == 0 {
-		return "0"
+	// Verify Solver.converge (with aliased 2-buffer swap) and Solver.luSolve compile cleanly to Objective-C + Metal
+	solverSrc := `
+package test.solvers
+kernel def swap_conv[N](xs: Buf[F64, N], ys: Buf[F64, N], tol: F64, maxIt: I32): (Buf[F64, N], Buf[F64, N]) = {
+  Solver.converge((xs, ys), tol, maxIt) { st =>
+    val a = st._1
+    val b = st._2
+    ((b, a), 0.0d)
+  }
+}
+kernel def solve_lin[N](a: Buf2D[F64, N, N], b: Buf[F64, N]): Buf[F64, N] = {
+  Solver.luSolve(a, b)
+}
+`
+	cS, err := ast.ParseScalaLay(solverSrc)
+	if err != nil {
+		t.Fatalf("parse solverSrc: %v", err)
 	}
-	neg := v < 0
-	if neg {
-		v = -v
+	outDir := t.TempDir()
+	wbS, err := WriteWebBundle([]*ast.Corpus{cS}, CompileWebOptions{
+		BundleName:  "solvers",
+		BuildPlugin: runtime.GOOS == "darwin",
+	}, outDir)
+	if err != nil {
+		t.Fatalf("WriteWebBundle solvers failed: %v", err)
 	}
-	var buf [32]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
+	// Verify aliased swap staging & canonical fault bits are emitted
+	if !strings.Contains(wbS.RegistryObjCSource, "_cvStgB_") {
+		t.Fatalf("expected aliased converge staging variable _cvStgB_ in registry ObjC source")
 	}
-	if neg {
-		i--
-		buf[i] = '-'
+	if !strings.Contains(wbS.RegistryObjCSource, "_tol < 0.0 || _maxIt < 0") {
+		t.Fatalf("expected canonical converge tol/maxIt check in registry ObjC source")
 	}
-	return string(buf[i:])
+	if !strings.Contains(wbS.RegistryObjCSource, "if (normA == 0.0)") {
+		t.Fatalf("expected canonical normA == 0.0 check in _lam_lu_factor_f64")
+	}
 }

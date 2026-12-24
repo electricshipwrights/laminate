@@ -22,6 +22,7 @@ public final class LamBufferTable: @unchecked Sendable {
         let elemBytes: Int
         let length: Int
         let byteLength: Int
+        let writeLock = NSLock() // serializes partial writeBytes without blocking concurrent readers
         var current: MTLBuffer
         var version: UInt64 = 1
         var activeReaders: Int = 0
@@ -101,7 +102,13 @@ public final class LamBufferTable: @unchecked Sendable {
             throw LamHostError.invalidRequest("Negative buffer length \(length)")
         }
         let eBytes = try overrideBytes ?? Self.elemBytesForDtype(dtype)
-        let byteLen = length * eBytes
+        guard eBytes > 0 else {
+            throw LamHostError.invalidRequest("Invalid element byte size \(eBytes)")
+        }
+        let (byteLen, overflow) = length.multipliedReportingOverflow(by: eBytes)
+        guard !overflow else {
+            throw LamHostError.invalidRequest("Buffer byte size overflow for length \(length) * \(eBytes)")
+        }
         let allocBytes = max(4, byteLen)
         guard let buf = device.makeBuffer(length: allocBytes, options: .storageModeShared) else {
             throw LamHostError.metalFailure("Failed to allocate MTLBuffer of \(allocBytes) bytes")
@@ -127,7 +134,7 @@ public final class LamBufferTable: @unchecked Sendable {
         let maxAvail = data.count - byteOffset
         let lenBytes = byteLength ?? maxAvail
         guard lenBytes >= 0 && lenBytes <= maxAvail else {
-            throw LamHostError.invalidRequest("File slice [\(byteOffset)..<\(byteOffset + lenBytes)] out of bounds (\(data.count) bytes)")
+            throw LamHostError.invalidRequest("File slice offset=\(byteOffset), length=\(lenBytes) out of bounds (\(data.count) bytes)")
         }
         guard lenBytes % eBytes == 0 else {
             throw LamHostError.invalidRequest("File slice length \(lenBytes) is not a multiple of \(eBytes)-byte dtype '\(dtype)'")
@@ -184,38 +191,56 @@ public final class LamBufferTable: @unchecked Sendable {
         }
     }
 
-    /// Acquires a writable `MTLBuffer`. If any reader holds the current version (e.g. an active viewport),
-    /// allocates a fresh backing buffer (copying current contents if `partial == true`) so readers see one consistent version.
-    /// Caller MUST pair with `commitWriter(id:buffer:didSwap:)`.
+    /// Acquires a writable `MTLBuffer`. Published `e.current` snapshots are strictly immutable so any concurrent
+    /// or subsequent `acquireReader` never observes torn in-place writes; each writer receives a fresh COW buffer
+    /// (copying `e.current` when `partial == true`) and atomically swaps it in on `commitWriter`.
+    /// Caller MUST pair with either `commitWriter(id:buffer:didSwap:)` or `abortWriter(id:)`.
     public func acquireWriter(id: String, partial: Bool = false) throws -> (buffer: MTLBuffer, byteLength: Int, didSwap: Bool) {
         lock.lock()
-        defer { lock.unlock() }
         guard let e = entries[id], !e.pendingDispose else {
+            lock.unlock()
             throw LamHostError.notFound("Buffer '\(id)' not found")
         }
+        let byteLen = e.byteLength
+        let snapshotCurrent = e.current
         e.activeWriters += 1
-        if e.activeReaders > 0 {
-            let allocBytes = max(4, e.byteLength)
-            guard let fresh = device.makeBuffer(length: allocBytes, options: .storageModeShared) else {
-                e.activeWriters -= 1
-                throw LamHostError.metalFailure("COW buffer allocation failed")
-            }
-            if partial && e.byteLength > 0 {
-                memcpy(fresh.contents(), e.current.contents(), e.byteLength)
-            }
-            return (fresh, e.byteLength, true)
+        lock.unlock()
+
+        let allocBytes = max(4, byteLen)
+        guard let fresh = device.makeBuffer(length: allocBytes, options: .storageModeShared) else {
+            abortWriter(id: id)
+            throw LamHostError.metalFailure("COW buffer allocation failed")
         }
-        return (e.current, e.byteLength, false)
+        if partial && byteLen > 0 {
+            memcpy(fresh.contents(), snapshotCurrent.contents(), byteLen)
+        }
+        return (fresh, byteLen, true)
     }
 
-    public func commitWriter(id: String, buffer: MTLBuffer, didSwap: Bool) {
+    /// Commits a completed writer, atomically publishing `buffer` and bumping `version`.
+    /// Returns the new buffer version (or `0` if the entry was already disposed).
+    @discardableResult
+    public func commitWriter(id: String, buffer: MTLBuffer, didSwap: Bool) -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
-        guard let e = entries[id] else { return }
+        guard let e = entries[id] else { return 0 }
         if didSwap {
             e.current = buffer
         }
         e.version &+= 1
+        let newVersion = e.version
+        e.activeWriters = max(0, e.activeWriters - 1)
+        if e.pendingDispose && e.activeReaders == 0 && e.activeWriters == 0 {
+            entries.removeValue(forKey: id)
+        }
+        return newVersion
+    }
+
+    /// Aborts an uncommitted writer without mutating `current` or bumping `version`.
+    public func abortWriter(id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let e = entries[id] else { return }
         e.activeWriters = max(0, e.activeWriters - 1)
         if e.pendingDispose && e.activeReaders == 0 && e.activeWriters == 0 {
             entries.removeValue(forKey: id)
@@ -228,20 +253,31 @@ public final class LamBufferTable: @unchecked Sendable {
         guard offset >= 0 && offset <= total else {
             throw LamHostError.invalidRequest("Read offset \(offset) out of bounds (\(total))")
         }
-        let len = length ?? (total - offset)
-        guard len >= 0 && offset + len <= total else {
-            throw LamHostError.invalidRequest("Read slice [\(offset)..<\(offset + len)] out of bounds (\(total))")
+        let avail = total - offset
+        let len = length ?? avail
+        guard len >= 0 && len <= avail else {
+            throw LamHostError.invalidRequest("Read slice offset=\(offset), length=\(len) out of bounds (\(total))")
         }
         if len == 0 { return Data() }
         return Data(bytes: buf.contents().advanced(by: offset), count: len)
     }
 
     public func writeBytes(id: String, offset: Int, data: Data) throws -> UInt64 {
-        let info = try self.info(id: id)
-        guard offset >= 0 && offset + data.count <= info.byteLength else {
-            throw LamHostError.invalidRequest("Write slice [\(offset)..<\(offset + data.count)] out of bounds (\(info.byteLength))")
+        lock.lock()
+        guard let entry = entries[id], !entry.pendingDispose else {
+            lock.unlock()
+            throw LamHostError.notFound("Buffer '\(id)' not found")
         }
-        let isPartial = !(offset == 0 && data.count == info.byteLength)
+        let byteLen = entry.byteLength
+        lock.unlock()
+
+        guard offset >= 0 && offset <= byteLen && data.count <= byteLen - offset else {
+            throw LamHostError.invalidRequest("Write slice offset=\(offset), length=\(data.count) out of bounds (\(byteLen))")
+        }
+        let isPartial = !(offset == 0 && data.count == byteLen)
+        // Serialize partial writes on the entry without blocking concurrent readers.
+        entry.writeLock.lock()
+        defer { entry.writeLock.unlock() }
         let (buf, _, swapped) = try acquireWriter(id: id, partial: isPartial)
         if data.count > 0 {
             data.withUnsafeBytes { raw in
@@ -250,8 +286,7 @@ public final class LamBufferTable: @unchecked Sendable {
                 }
             }
         }
-        commitWriter(id: id, buffer: buf, didSwap: swapped)
-        return (try? self.info(id: id).version) ?? 0
+        return commitWriter(id: id, buffer: buf, didSwap: swapped)
     }
 
     /// Marks buffer for disposal; frees immediately if no work is in flight, otherwise defers until completion.

@@ -45,15 +45,32 @@ public struct LamBwdRequest: @unchecked Sendable {
 
 public struct LamCallResult: @unchecked Sendable {
     public let outputs: [String: Any]
+    public let outputBufs: [String: LamBufferInfo]
     public let gpuMs: Double
     public let faultBits: UInt32
+
+    public init(outputs: [String: Any], outputBufs: [String: LamBufferInfo] = [:], gpuMs: Double, faultBits: UInt32) {
+        self.outputs = outputs
+        self.outputBufs = outputBufs
+        self.gpuMs = gpuMs
+        self.faultBits = faultBits
+    }
 }
 
 public struct LamFwdResult: @unchecked Sendable {
     public let outputs: [String: Any]
+    public let outputBufs: [String: LamBufferInfo]
     public let tapeId: String
     public let gpuMs: Double
     public let faultBits: UInt32
+
+    public init(outputs: [String: Any], outputBufs: [String: LamBufferInfo] = [:], tapeId: String, gpuMs: Double, faultBits: UInt32) {
+        self.outputs = outputs
+        self.outputBufs = outputBufs
+        self.tapeId = tapeId
+        self.gpuMs = gpuMs
+        self.faultBits = faultBits
+    }
 }
 
 public final class LamExecutor: @unchecked Sendable {
@@ -88,6 +105,8 @@ public final class LamExecutor: @unchecked Sendable {
     // Reusable 256KB uniform host slab for batched Metal dispatches (grows if needed)
     private var hostSlab: MTLBuffer
     private var faultBuf: MTLBuffer
+    // Per-bundle scratch contexts owned exclusively by `execQueue` (never shared with LamCompositor)
+    private var scratchByBundle: [ObjectIdentifier: LamScratchContext] = [:]
 
     public var onProgress: (@Sendable (_ jobId: String, _ step: Int, _ gpuMs: Double) -> Void)?
 
@@ -200,6 +219,7 @@ public final class LamExecutor: @unchecked Sendable {
     }
 
     private func lookupInput(_ inputs: [String: Any], param: LamManifestParam) -> Any? {
+        if let v = inputs[param.jsKey] { return v }
         if let v = inputs[param.label] { return v }
         if let v = inputs[param.name] { return v }
         let cleanLabel = param.label.replacingOccurrences(of: ".", with: "_")
@@ -209,6 +229,31 @@ public final class LamExecutor: @unchecked Sendable {
             if let v = inputs[trimmed] { return v }
         }
         return nil
+    }
+
+    private func lookupOutBuffer(_ outBuffers: [String: String], param: LamManifestParam) -> String? {
+        outBuffers[param.jsKey] ?? outBuffers[param.name] ?? outBuffers[param.label]
+    }
+
+    private func scratchFor(_ bundle: LamLoadedBundle) throws -> UnsafeMutableRawPointer {
+        let key = ObjectIdentifier(bundle)
+        if let ctx = scratchByBundle[key] {
+            return ctx.ptr
+        }
+        let ctx = try bundle.makeScratchContext()
+        scratchByBundle[key] = ctx
+        return ctx.ptr
+    }
+
+    private func checkedByteCount(elems: Int, elemSize: Int, label: String) throws -> Int {
+        guard elems >= 0 else {
+            throw LamHostError.invalidRequest("Negative element count \(elems) for '\(label)'")
+        }
+        let (bytes, overflow) = elems.multipliedReportingOverflow(by: elemSize)
+        guard !overflow else {
+            throw LamHostError.invalidRequest("Buffer size overflow for '\(label)'")
+        }
+        return bytes
     }
 
     private func resolveDims(
@@ -256,7 +301,7 @@ public final class LamExecutor: @unchecked Sendable {
         let bundle: LamLoadedBundle
         let meta: LamManifestKernel
         let hostOffset: Int
-        let allocatedOutBufs: [(name: String, id: String, buffer: MTLBuffer, didSwap: Bool)]
+        let allocatedOutBufs: [(key: String, id: String, buffer: MTLBuffer, didSwap: Bool, autoAllocated: Bool)]
         let readerIds: [String]
     }
 
@@ -268,23 +313,58 @@ public final class LamExecutor: @unchecked Sendable {
         var encPtr: UnsafeMutableRawPointer? = nil
         var slabOffset: Int = 0
         var pending: [PendingMetalOp] = []
+        var pendingWritesById: [String: MTLBuffer] = [:]
         var stepCounter = 0
 
-        func flushPending() throws {
-            guard !pending.isEmpty || cbPtr != nil else { return }
-            defer {
-                cbPtr = nil
-                encPtr = nil
-                slabOffset = 0
-                pending.removeAll(keepingCapacity: true)
-            }
+        func cleanupPendingOnError() {
             if let ep = encPtr {
                 let enc = Unmanaged<AnyObject>.fromOpaque(ep).takeRetainedValue() as! MTLComputeCommandEncoder
                 enc.endEncoding()
+                encPtr = nil
+            }
+            if let cp = cbPtr {
+                _ = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue()
+                cbPtr = nil
+            }
+            for op in pending {
+                for w in op.allocatedOutBufs {
+                    buffers.abortWriter(id: w.id)
+                    if w.autoAllocated {
+                        _ = buffers.dispose(id: w.id)
+                    }
+                }
+                for rid in op.readerIds {
+                    buffers.releaseReader(id: rid)
+                }
+            }
+            pending.removeAll(keepingCapacity: true)
+            pendingWritesById.removeAll(keepingCapacity: true)
+            slabOffset = 0
+        }
+
+        defer {
+            // Guarantees no leaked CB/encoder or pinned/leaked buffers if any error throws out of runBatchSync.
+            if !pending.isEmpty || encPtr != nil || cbPtr != nil {
+                cleanupPendingOnError()
+            }
+        }
+
+        func flushPending() throws {
+            guard !pending.isEmpty || cbPtr != nil else { return }
+            let opsToFinish = pending
+            pending.removeAll(keepingCapacity: true)
+            pendingWritesById.removeAll(keepingCapacity: true)
+            slabOffset = 0
+
+            if let ep = encPtr {
+                let enc = Unmanaged<AnyObject>.fromOpaque(ep).takeRetainedValue() as! MTLComputeCommandEncoder
+                enc.endEncoding()
+                encPtr = nil
             }
             var gpuMs: Double = 0
             if let cp = cbPtr {
                 let cb = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue() as! MTLCommandBuffer
+                cbPtr = nil
                 cb.commit()
                 cb.waitUntilCompleted()
                 if cb.gpuEndTime > cb.gpuStartTime {
@@ -293,33 +373,47 @@ public final class LamExecutor: @unchecked Sendable {
             }
             let faultBits = faultBuf.contents().load(as: UInt32.self)
             let slabBase = UnsafeRawPointer(hostSlab.contents())
+            let perOpGpuMs = opsToFinish.isEmpty ? 0.0 : (gpuMs / Double(opsToFinish.count))
 
-            for op in pending {
-                // Commit writers and release readers
+            for (opIdx, op) in opsToFinish.enumerated() {
+                // Always commit writers and release readers for every op in the completed CB
                 var outDict: [String: Any] = [:]
+                var outBufInfos: [String: LamBufferInfo] = [:]
                 for w in op.allocatedOutBufs {
                     buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: w.didSwap)
-                    outDict[w.name] = w.id
+                    outDict[w.key] = w.id
+                    if let info = try? buffers.info(id: w.id) {
+                        outBufInfos[w.key] = info
+                    }
                 }
                 for rid in op.readerIds {
                     buffers.releaseReader(id: rid)
                 }
                 // Unpack scalar/struct outputs directly from hostSlab
-                for p in op.meta.outputs where p.kind == "val" {
-                    let hOff = p.hostOffset ?? 0
-                    let val = try LamValueCodec.unpack(
-                        from: slabBase,
-                        offset: op.hostOffset + hOff,
-                        typeName: p.type,
-                        structs: op.bundle.manifest.structs,
-                        backend: .metal
-                    )
-                    outDict[p.name] = val
+                do {
+                    for p in op.meta.outputs where p.kind == "val" {
+                        let hOff = p.hostOffset ?? 0
+                        let val = try LamValueCodec.unpack(
+                            from: slabBase,
+                            offset: op.hostOffset + hOff,
+                            typeName: p.type,
+                            structs: op.bundle.manifest.structs,
+                            backend: .metal
+                        )
+                        outDict[p.jsKey] = val
+                    }
+                } catch {
+                    // Release remaining ops' readers/writers before rethrowing
+                    for rem in opsToFinish[(opIdx + 1)...] {
+                        for w in rem.allocatedOutBufs { buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: w.didSwap) }
+                        for rid in rem.readerIds { buffers.releaseReader(id: rid) }
+                    }
+                    throw error
                 }
-                results[op.resultIndex] = LamCallResult(outputs: outDict, gpuMs: gpuMs, faultBits: faultBits)
+                results[op.resultIndex] = LamCallResult(outputs: outDict, outputBufs: outBufInfos, gpuMs: perOpGpuMs, faultBits: faultBits)
                 stepCounter += 1
                 if let jid = jobId {
-                    onProgress?(jid, stepCounter, gpuMs)
+                    onProgress?(jid, stepCounter, perOpGpuMs)
                 }
             }
         }
@@ -348,9 +442,16 @@ public final class LamExecutor: @unchecked Sendable {
                 continue
             }
 
-            // Metal path: split before hostSync kernels or when hostSlab needs reset
+            // Metal path: split before hostSync kernels, WAW on a pending output buffer, or hostSlab overflow
             let needHostBytes = max(16, meta.hostBytes)
-            if meta.hostSync && !pending.isEmpty {
+            var hasWAW = false
+            for p in meta.outputs where p.kind == "buf" {
+                if let existingId = lookupOutBuffer(req.outBuffers, param: p), pendingWritesById[existingId] != nil {
+                    hasWAW = true
+                    break
+                }
+            }
+            if (meta.hostSync || hasWAW) && !pending.isEmpty {
                 try flushPending()
                 if isCancelled(jobId ?? req.jobId) {
                     throw LamHostError.cancelled(jobId ?? req.jobId ?? "")
@@ -369,7 +470,7 @@ public final class LamExecutor: @unchecked Sendable {
                 memset(faultBuf.contents(), 0, 4)
             }
 
-            // Acquire input buffers & pack input values
+            // Acquire input buffers & pack input values (forwarding intra-batch COW writes to avoid RAW staleness)
             var readerIds: [String] = []
             var inBufPtrs: [UnsafeRawPointer?] = []
             var inValDatas: [Data] = []
@@ -379,10 +480,11 @@ public final class LamExecutor: @unchecked Sendable {
                         guard let bid = lookupInput(req.inputs, param: p) as? String else {
                             throw LamHostError.invalidRequest("Missing buffer input '\(p.label)' for '\(meta.selector)'")
                         }
-                        let (mtlBuf, byteLen, _) = try buffers.acquireReader(id: bid)
+                        let (acquiredBuf, byteLen, _) = try buffers.acquireReader(id: bid)
                         readerIds.append(bid)
+                        let mtlBuf = pendingWritesById[bid] ?? acquiredBuf
                         let wantElems = try LamValueCodec.evalDimExpr(p.dimExpr, dims: dimMap)
-                        let wantBytes = wantElems * p.metalSize
+                        let wantBytes = try checkedByteCount(elems: wantElems, elemSize: p.metalSize, label: p.label)
                         if byteLen < wantBytes {
                             throw LamHostError.invalidRequest("Input buffer '\(p.label)' has \(byteLen)B, need \(wantBytes)B")
                         }
@@ -400,28 +502,34 @@ public final class LamExecutor: @unchecked Sendable {
 
             // Acquire or allocate output buffers
             var outBufPtrs: [UnsafeMutableRawPointer?] = []
-            var outWrites: [(name: String, id: String, buffer: MTLBuffer, didSwap: Bool)] = []
+            var outWrites: [(key: String, id: String, buffer: MTLBuffer, didSwap: Bool, autoAllocated: Bool)] = []
+            var autoAllocIds: [String] = []
             do {
                 for p in meta.outputs where p.kind == "buf" {
                     let wantElems = try LamValueCodec.evalDimExpr(p.dimExpr, dims: dimMap)
-                    let wantBytes = wantElems * p.metalSize
+                    let wantBytes = try checkedByteCount(elems: wantElems, elemSize: p.metalSize, label: p.jsKey)
                     let outId: String
-                    if let existingId = req.outBuffers[p.name] ?? req.outBuffers[p.label] {
+                    let isAuto: Bool
+                    if let existingId = lookupOutBuffer(req.outBuffers, param: p) {
                         outId = existingId
+                        isAuto = false
                     } else {
                         let info = try buffers.alloc(dtype: p.type, length: wantElems, elemBytes: max(1, p.metalSize))
                         outId = info.id
+                        isAuto = true
+                        autoAllocIds.append(outId)
                     }
                     let (wBuf, wLen, swapped) = try buffers.acquireWriter(id: outId, partial: false)
                     if wLen < wantBytes {
-                        buffers.commitWriter(id: outId, buffer: wBuf, didSwap: false)
-                        throw LamHostError.invalidRequest("Output buffer '\(p.name)' has \(wLen)B, need \(wantBytes)B")
+                        buffers.abortWriter(id: outId)
+                        throw LamHostError.invalidRequest("Output buffer '\(p.jsKey)' has \(wLen)B, need \(wantBytes)B")
                     }
-                    outWrites.append((p.name, outId, wBuf, swapped))
+                    outWrites.append((p.jsKey, outId, wBuf, swapped, isAuto))
                     outBufPtrs.append(Unmanaged.passUnretained(wBuf as AnyObject).toOpaque())
                 }
             } catch {
-                for w in outWrites { buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: false) }
+                for w in outWrites { buffers.abortWriter(id: w.id) }
+                for id in autoAllocIds { _ = buffers.dispose(id: id) }
                 for rid in readerIds { buffers.releaseReader(id: rid) }
                 throw error
             }
@@ -431,9 +539,19 @@ public final class LamExecutor: @unchecked Sendable {
             slabOffset += (needHostBytes + 15) & ~15
 
             guard let encodeMetal = bundle.descriptor.pointee.encode_metal else {
-                for w in outWrites { buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: false) }
+                for w in outWrites { buffers.abortWriter(id: w.id) }
+                for id in autoAllocIds { _ = buffers.dispose(id: id) }
                 for rid in readerIds { buffers.releaseReader(id: rid) }
                 throw LamHostError.abiMismatch("Bundle missing encode_metal")
+            }
+            let scratchPtr: UnsafeMutableRawPointer
+            do {
+                scratchPtr = try scratchFor(bundle)
+            } catch {
+                for w in outWrites { buffers.abortWriter(id: w.id) }
+                for id in autoAllocIds { _ = buffers.dispose(id: id) }
+                for rid in readerIds { buffers.releaseReader(id: rid) }
+                throw error
             }
 
             let status: Int32 = withPackedValPointers(inValDatas) { inValPtrs in
@@ -450,7 +568,7 @@ public final class LamExecutor: @unchecked Sendable {
                                     Unmanaged.passUnretained(hostSlab as AnyObject).toOpaque(),
                                     myOffset,
                                     Unmanaged.passUnretained(faultBuf as AnyObject).toOpaque(),
-                                    bundle.scratch,
+                                    scratchPtr,
                                     psoBP.baseAddress,
                                     dimBP.baseAddress,
                                     inBBP.baseAddress,
@@ -464,11 +582,15 @@ public final class LamExecutor: @unchecked Sendable {
                 }
             }
             if status != 0 {
-                for w in outWrites { buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: false) }
+                for w in outWrites { buffers.abortWriter(id: w.id) }
+                for id in autoAllocIds { _ = buffers.dispose(id: id) }
                 for rid in readerIds { buffers.releaseReader(id: rid) }
                 throw LamHostError.kernelError(status, "encode_metal failed for '\(meta.selector)'")
             }
 
+            for w in outWrites {
+                pendingWritesById[w.id] = w.buffer
+            }
             pending.append(PendingMetalOp(
                 resultIndex: idx,
                 bundle: bundle,
@@ -511,7 +633,7 @@ public final class LamExecutor: @unchecked Sendable {
                 let (mtlBuf, byteLen, _) = try buffers.acquireReader(id: bid)
                 readerIds.append(bid)
                 let wantElems = try LamValueCodec.evalDimExpr(p.dimExpr, dims: dimMap)
-                let wantBytes = wantElems * p.metalSize
+                let wantBytes = try checkedByteCount(elems: wantElems, elemSize: p.metalSize, label: p.label)
                 if byteLen < wantBytes {
                     throw LamHostError.invalidRequest("Input buffer '\(p.label)' has \(byteLen)B, need \(wantBytes)B")
                 }
@@ -524,27 +646,36 @@ public final class LamExecutor: @unchecked Sendable {
         }
 
         var outBufPtrs: [UnsafeMutableRawPointer?] = []
-        var outWrites: [(name: String, id: String, buffer: MTLBuffer, didSwap: Bool)] = []
+        var outWrites: [(key: String, id: String, buffer: MTLBuffer, didSwap: Bool)] = []
+        var autoAllocIds: [String] = []
         var outValParams: [LamManifestParam] = []
         var outValDatas: [Data] = []
+        var committed = false
+        defer {
+            if !committed {
+                for w in outWrites { buffers.abortWriter(id: w.id) }
+                for id in autoAllocIds { _ = buffers.dispose(id: id) }
+            }
+        }
 
         for p in meta.outputs {
             if p.kind == "buf" {
                 let wantElems = try LamValueCodec.evalDimExpr(p.dimExpr, dims: dimMap)
-                let wantBytes = wantElems * p.metalSize
+                let wantBytes = try checkedByteCount(elems: wantElems, elemSize: p.metalSize, label: p.jsKey)
                 let outId: String
-                if let existingId = req.outBuffers[p.name] ?? req.outBuffers[p.label] {
+                if let existingId = lookupOutBuffer(req.outBuffers, param: p) {
                     outId = existingId
                 } else {
                     let info = try buffers.alloc(dtype: p.type, length: wantElems, elemBytes: max(1, p.metalSize))
                     outId = info.id
+                    autoAllocIds.append(outId)
                 }
                 let (wBuf, wLen, swapped) = try buffers.acquireWriter(id: outId, partial: false)
                 if wLen < wantBytes {
-                    buffers.commitWriter(id: outId, buffer: wBuf, didSwap: false)
-                    throw LamHostError.invalidRequest("Output buffer '\(p.name)' has \(wLen)B, need \(wantBytes)B")
+                    buffers.abortWriter(id: outId)
+                    throw LamHostError.invalidRequest("Output buffer '\(p.jsKey)' has \(wLen)B, need \(wantBytes)B")
                 }
-                outWrites.append((p.name, outId, wBuf, swapped))
+                outWrites.append((p.jsKey, outId, wBuf, swapped))
                 outBufPtrs.append(wBuf.contents())
             } else {
                 outValParams.append(p)
@@ -575,14 +706,18 @@ public final class LamExecutor: @unchecked Sendable {
         }
         let elapsedMs = (CACurrentMediaTime() - t0) * 1000.0
         if status != 0 {
-            for w in outWrites { buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: false) }
             throw LamHostError.kernelError(status, "call_c failed for '\(meta.selector)'")
         }
 
         var outDict: [String: Any] = [:]
+        var outBufInfos: [String: LamBufferInfo] = [:]
+        committed = true
         for w in outWrites {
             buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: w.didSwap)
-            outDict[w.name] = w.id
+            outDict[w.key] = w.id
+            if let info = try? buffers.info(id: w.id) {
+                outBufInfos[w.key] = info
+            }
         }
         for (i, p) in outValParams.enumerated() {
             let val = try outValDatas[i].withUnsafeBytes { raw in
@@ -594,9 +729,9 @@ public final class LamExecutor: @unchecked Sendable {
                     backend: .c
                 )
             }
-            outDict[p.name] = val
+            outDict[p.jsKey] = val
         }
-        return LamCallResult(outputs: outDict, gpuMs: elapsedMs, faultBits: flt)
+        return LamCallResult(outputs: outDict, outputBufs: outBufInfos, gpuMs: elapsedMs, faultBits: flt)
     }
 
     // MARK: - Split-Tape @grad Execution
@@ -618,8 +753,13 @@ public final class LamExecutor: @unchecked Sendable {
                 guard let bid = lookupInput(req.inputs, param: p) as? String else {
                     throw LamHostError.invalidRequest("Missing buffer input '\(p.label)'")
                 }
-                let (mtlBuf, _, _) = try buffers.acquireReader(id: bid)
+                let (mtlBuf, byteLen, _) = try buffers.acquireReader(id: bid)
                 readerIds.append(bid)
+                let wantElems = try LamValueCodec.evalDimExpr(p.dimExpr, dims: dimMap)
+                let wantBytes = try checkedByteCount(elems: wantElems, elemSize: p.metalSize, label: p.label)
+                if byteLen < wantBytes {
+                    throw LamHostError.invalidRequest("Input buffer '\(p.label)' has \(byteLen)B, need \(wantBytes)B")
+                }
                 inBufPtrs.append(Unmanaged.passUnretained(mtlBuf as AnyObject).toOpaque())
             } else {
                 inValDatas.append(try LamValueCodec.pack(lookupInput(req.inputs, param: p), typeName: p.type, structs: bundle.manifest.structs, backend: .metal))
@@ -627,30 +767,57 @@ public final class LamExecutor: @unchecked Sendable {
         }
 
         var outBufPtrs: [UnsafeMutableRawPointer?] = []
-        var outWrites: [(name: String, id: String, buffer: MTLBuffer, didSwap: Bool)] = []
+        var outWrites: [(key: String, id: String, buffer: MTLBuffer, didSwap: Bool)] = []
+        var autoAllocIds: [String] = []
+        var committed = false
+        var cbPtr: UnsafeMutableRawPointer? = nil
+        var encPtr: UnsafeMutableRawPointer? = nil
+        var tapePtr: UnsafeMutableRawPointer? = nil
+        var tapeOwned = false
+        defer {
+            if let ep = encPtr {
+                (Unmanaged<AnyObject>.fromOpaque(ep).takeRetainedValue() as! MTLComputeCommandEncoder).endEncoding()
+                encPtr = nil
+            }
+            if let cp = cbPtr {
+                _ = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue()
+                cbPtr = nil
+            }
+            if !tapeOwned, let tp = tapePtr {
+                bundle.descriptor.pointee.destroy_tape?(UInt32(meta.index), tp)
+                tapePtr = nil
+            }
+            if !committed {
+                for w in outWrites { buffers.abortWriter(id: w.id) }
+                for id in autoAllocIds { _ = buffers.dispose(id: id) }
+            }
+        }
+
         for p in gradMeta.primalOutputs where p.kind == "buf" {
             let wantElems = try LamValueCodec.evalDimExpr(p.dimExpr, dims: dimMap)
+            let wantBytes = try checkedByteCount(elems: wantElems, elemSize: p.metalSize, label: p.jsKey)
             let outId: String
-            if let existingId = req.outBuffers[p.name] ?? req.outBuffers[p.label] {
+            if let existingId = lookupOutBuffer(req.outBuffers, param: p) {
                 outId = existingId
             } else {
                 outId = try buffers.alloc(dtype: p.type, length: wantElems, elemBytes: max(1, p.metalSize)).id
+                autoAllocIds.append(outId)
             }
-            let (wBuf, _, swapped) = try buffers.acquireWriter(id: outId, partial: false)
-            outWrites.append((p.name, outId, wBuf, swapped))
+            let (wBuf, wLen, swapped) = try buffers.acquireWriter(id: outId, partial: false)
+            if wLen < wantBytes {
+                buffers.abortWriter(id: outId)
+                throw LamHostError.invalidRequest("Output buffer '\(p.jsKey)' has \(wLen)B, need \(wantBytes)B")
+            }
+            outWrites.append((p.jsKey, outId, wBuf, swapped))
             outBufPtrs.append(Unmanaged.passUnretained(wBuf as AnyObject).toOpaque())
         }
 
         // Dedicated hostBuf for fwd (retained by tape so scalar tape leaves stay valid until destroy_tape)
         guard let fwdHostBuf = device.makeBuffer(length: max(16, gradMeta.fwdHostBytes), options: .storageModeShared) else {
-            for w in outWrites { buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: false) }
             throw LamHostError.metalFailure("Failed to allocate fwdHostBuf")
         }
+        let scratchPtr = try scratchFor(bundle)
         memset(faultBuf.contents(), 0, 4)
-
-        var cbPtr: UnsafeMutableRawPointer? = nil
-        var encPtr: UnsafeMutableRawPointer? = nil
-        var tapePtr: UnsafeMutableRawPointer? = nil
 
         let status: Int32 = withPackedValPointers(inValDatas) { inValPtrs in
             dimArr.withUnsafeBufferPointer { dimBP in
@@ -666,7 +833,7 @@ public final class LamExecutor: @unchecked Sendable {
                                 Unmanaged.passUnretained(fwdHostBuf as AnyObject).toOpaque(),
                                 0,
                                 Unmanaged.passUnretained(faultBuf as AnyObject).toOpaque(),
-                                bundle.scratch,
+                                scratchPtr,
                                 psoBP.baseAddress,
                                 dimBP.baseAddress,
                                 inBBP.baseAddress,
@@ -680,38 +847,45 @@ public final class LamExecutor: @unchecked Sendable {
                 }
             }
         }
+        if status != 0 || tapePtr == nil {
+            throw LamHostError.kernelError(status, "encode_fwd failed for '\(meta.selector)'")
+        }
         if let ep = encPtr {
             (Unmanaged<AnyObject>.fromOpaque(ep).takeRetainedValue() as! MTLComputeCommandEncoder).endEncoding()
+            encPtr = nil
         }
         var gpuMs: Double = 0
         if let cp = cbPtr {
             let cb = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue() as! MTLCommandBuffer
+            cbPtr = nil
             cb.commit()
             cb.waitUntilCompleted()
             if cb.gpuEndTime > cb.gpuStartTime { gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 }
         }
-        if status != 0 || tapePtr == nil {
-            for w in outWrites { buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: false) }
-            throw LamHostError.kernelError(status, "encode_fwd failed for '\(meta.selector)'")
-        }
 
         let faultBits = faultBuf.contents().load(as: UInt32.self)
         var outDict: [String: Any] = [:]
+        var outBufInfos: [String: LamBufferInfo] = [:]
+        committed = true
         for w in outWrites {
             buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: w.didSwap)
-            outDict[w.name] = w.id
+            outDict[w.key] = w.id
+            if let info = try? buffers.info(id: w.id) {
+                outBufInfos[w.key] = info
+            }
         }
         let base = UnsafeRawPointer(fwdHostBuf.contents())
         for p in gradMeta.primalOutputs where p.kind == "val" {
-            outDict[p.name] = try LamValueCodec.unpack(from: base, offset: p.hostOffset ?? 0, typeName: p.type, structs: bundle.manifest.structs, backend: .metal)
+            outDict[p.jsKey] = try LamValueCodec.unpack(from: base, offset: p.hostOffset ?? 0, typeName: p.type, structs: bundle.manifest.structs, backend: .metal)
         }
 
         let tapeId = "tape_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let rec = TapeRecord(bundle: bundle, kernelIndex: UInt32(meta.index), kernelMeta: meta, dims: dimMap, ptr: tapePtr!)
+        tapeOwned = true
         stateLock.lock()
         tapes[tapeId] = rec
         stateLock.unlock()
-        return LamFwdResult(outputs: outDict, tapeId: tapeId, gpuMs: gpuMs, faultBits: faultBits)
+        return LamFwdResult(outputs: outDict, outputBufs: outBufInfos, tapeId: tapeId, gpuMs: gpuMs, faultBits: faultBits)
     }
 
     private func runBwdSync(tapeId: String, cotangents: [String: Any], outBuffers: [String: String]) throws -> LamCallResult {
@@ -722,6 +896,7 @@ public final class LamExecutor: @unchecked Sendable {
             throw LamHostError.notFound("Tape '\(tapeId)' not found")
         }
         let bundle = rec.bundle
+        let allowSingleDOutFallback = (gradMeta.cotInputs.count == 1)
 
         var readerIds: [String] = []
         var cotBufPtrs: [UnsafeRawPointer?] = []
@@ -730,39 +905,68 @@ public final class LamExecutor: @unchecked Sendable {
 
         for p in gradMeta.cotInputs {
             if p.kind == "buf" {
-                guard let bid = (lookupInput(cotangents, param: p) ?? cotangents["dOut"]) as? String else {
+                let raw = lookupInput(cotangents, param: p) ?? (allowSingleDOutFallback ? cotangents["dOut"] : nil)
+                guard let bid = raw as? String else {
                     throw LamHostError.invalidRequest("Missing cotangent buffer '\(p.label)'")
                 }
-                let (mtlBuf, _, _) = try buffers.acquireReader(id: bid)
+                let (mtlBuf, byteLen, _) = try buffers.acquireReader(id: bid)
                 readerIds.append(bid)
+                let wantElems = try LamValueCodec.evalDimExpr(p.dimExpr, dims: rec.dims)
+                let wantBytes = try checkedByteCount(elems: wantElems, elemSize: p.metalSize, label: p.label)
+                if byteLen < wantBytes {
+                    throw LamHostError.invalidRequest("Cotangent buffer '\(p.label)' has \(byteLen)B, need \(wantBytes)B")
+                }
                 cotBufPtrs.append(Unmanaged.passUnretained(mtlBuf as AnyObject).toOpaque())
             } else {
-                let raw = lookupInput(cotangents, param: p) ?? cotangents["dOut"]
+                let raw = lookupInput(cotangents, param: p) ?? (allowSingleDOutFallback ? cotangents["dOut"] : nil)
                 cotValDatas.append(try LamValueCodec.pack(raw, typeName: p.type, structs: bundle.manifest.structs, backend: .metal))
             }
         }
 
-        // Read original dims from tape via caller-provided grad outBuffers or infer from cotangents/outBuffers
         var gradBufPtrs: [UnsafeMutableRawPointer?] = []
-        var outWrites: [(name: String, id: String, buffer: MTLBuffer, didSwap: Bool)] = []
+        var outWrites: [(key: String, id: String, buffer: MTLBuffer, didSwap: Bool)] = []
+        var autoAllocIds: [String] = []
+        var committed = false
+        var cbPtr: UnsafeMutableRawPointer? = nil
+        var encPtr: UnsafeMutableRawPointer? = nil
+        defer {
+            if let ep = encPtr {
+                (Unmanaged<AnyObject>.fromOpaque(ep).takeRetainedValue() as! MTLComputeCommandEncoder).endEncoding()
+                encPtr = nil
+            }
+            if let cp = cbPtr {
+                _ = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue()
+                cbPtr = nil
+            }
+            if !committed {
+                for w in outWrites { buffers.abortWriter(id: w.id) }
+                for id in autoAllocIds { _ = buffers.dispose(id: id) }
+            }
+        }
+
         for p in gradMeta.gradOutputs where p.kind == "buf" {
             let wantElems = try LamValueCodec.evalDimExpr(p.dimExpr, dims: rec.dims)
+            let wantBytes = try checkedByteCount(elems: wantElems, elemSize: p.metalSize, label: p.jsKey)
             let outId: String
-            if let existingId = outBuffers[p.name] ?? outBuffers[p.label] {
+            if let existingId = lookupOutBuffer(outBuffers, param: p) {
                 outId = existingId
             } else {
                 outId = try buffers.alloc(dtype: p.type, length: wantElems, elemBytes: max(1, p.metalSize)).id
+                autoAllocIds.append(outId)
             }
-            let (wBuf, _, swapped) = try buffers.acquireWriter(id: outId, partial: false)
-            outWrites.append((p.name, outId, wBuf, swapped))
+            let (wBuf, wLen, swapped) = try buffers.acquireWriter(id: outId, partial: false)
+            if wLen < wantBytes {
+                buffers.abortWriter(id: outId)
+                throw LamHostError.invalidRequest("Grad output buffer '\(p.jsKey)' has \(wLen)B, need \(wantBytes)B")
+            }
+            outWrites.append((p.jsKey, outId, wBuf, swapped))
             gradBufPtrs.append(Unmanaged.passUnretained(wBuf as AnyObject).toOpaque())
         }
 
         try ensureHostSlab(bytes: max(16, gradMeta.bwdHostBytes))
+        let scratchPtr = try scratchFor(bundle)
         memset(faultBuf.contents(), 0, 4)
 
-        var cbPtr: UnsafeMutableRawPointer? = nil
-        var encPtr: UnsafeMutableRawPointer? = nil
         let status: Int32 = withPackedValPointers(cotValDatas) { cotValPtrs in
             cotBufPtrs.withUnsafeBufferPointer { cotBBP in
                 gradBufPtrs.withUnsafeBufferPointer { gradBBP in
@@ -776,7 +980,7 @@ public final class LamExecutor: @unchecked Sendable {
                             Unmanaged.passUnretained(hostSlab as AnyObject).toOpaque(),
                             0,
                             Unmanaged.passUnretained(faultBuf as AnyObject).toOpaque(),
-                            bundle.scratch,
+                            scratchPtr,
                             psoBP.baseAddress,
                             rec.ptr,
                             cotBBP.baseAddress,
@@ -788,32 +992,38 @@ public final class LamExecutor: @unchecked Sendable {
                 }
             }
         }
+        if status != 0 {
+            throw LamHostError.kernelError(status, "encode_bwd failed for '\(rec.kernelMeta.selector)'")
+        }
         if let ep = encPtr {
             (Unmanaged<AnyObject>.fromOpaque(ep).takeRetainedValue() as! MTLComputeCommandEncoder).endEncoding()
+            encPtr = nil
         }
         var gpuMs: Double = 0
         if let cp = cbPtr {
             let cb = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue() as! MTLCommandBuffer
+            cbPtr = nil
             cb.commit()
             cb.waitUntilCompleted()
             if cb.gpuEndTime > cb.gpuStartTime { gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 }
         }
-        if status != 0 {
-            for w in outWrites { buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: false) }
-            throw LamHostError.kernelError(status, "encode_bwd failed for '\(rec.kernelMeta.selector)'")
-        }
 
         let faultBits = faultBuf.contents().load(as: UInt32.self)
         var outDict: [String: Any] = [:]
+        var outBufInfos: [String: LamBufferInfo] = [:]
+        committed = true
         for w in outWrites {
             buffers.commitWriter(id: w.id, buffer: w.buffer, didSwap: w.didSwap)
-            outDict[w.name] = w.id
+            outDict[w.key] = w.id
+            if let info = try? buffers.info(id: w.id) {
+                outBufInfos[w.key] = info
+            }
         }
         let base = UnsafeRawPointer(hostSlab.contents())
         for p in gradMeta.gradOutputs where p.kind == "val" {
-            outDict[p.name] = try LamValueCodec.unpack(from: base, offset: p.hostOffset ?? 0, typeName: p.type, structs: bundle.manifest.structs, backend: .metal)
+            outDict[p.jsKey] = try LamValueCodec.unpack(from: base, offset: p.hostOffset ?? 0, typeName: p.type, structs: bundle.manifest.structs, backend: .metal)
         }
-        return LamCallResult(outputs: outDict, gpuMs: gpuMs, faultBits: faultBits)
+        return LamCallResult(outputs: outDict, outputBufs: outBufInfos, gpuMs: gpuMs, faultBits: faultBits)
     }
 
     // MARK: - Pointer Array Helpers

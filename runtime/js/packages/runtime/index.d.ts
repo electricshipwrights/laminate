@@ -5,6 +5,7 @@ export interface LamTransport {
   rpc<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   readBuffer(id: string, offset?: number, length?: number): Promise<ArrayBuffer>;
   writeBuffer(id: string, data: ArrayBufferView | ArrayBuffer, offset?: number): Promise<{ version: number }>;
+  readSnapshot(urlOrToken: string): Promise<ArrayBuffer>;
 }
 
 export interface LamBufferInfo {
@@ -68,6 +69,7 @@ export interface LamKernelRef<In = Record<string, any>, Out = Record<string, any
   readonly index: number;
   readonly hasGrad: boolean;
   readonly hostSync: boolean;
+  readonly render?: LamRenderMeta | null;
   call(inputs: In, opts?: LamCallOptions<OutBufs>): Promise<LamKernelResult<Out>>;
   fwd(inputs: In, opts?: LamCallOptions<OutBufs>): Promise<{ outputs: Out; tape: LamTape; gpuMs: number; faultBits: number }>;
   bwd(tape: LamTape, cotangents: Record<string, any>, opts?: LamCallOptions): Promise<{ grads: Record<string, any>; gpuMs: number; faultBits: number }>;
@@ -159,6 +161,7 @@ export class WKWebViewTransport implements LamTransport {
   rpc<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   readBuffer(id: string, offset?: number, length?: number): Promise<ArrayBuffer>;
   writeBuffer(id: string, data: ArrayBufferView | ArrayBuffer, offset?: number): Promise<{ version: number }>;
+  readSnapshot(urlOrToken: string): Promise<ArrayBuffer>;
 }
 
 export class LamRuntime {
@@ -177,7 +180,7 @@ export class LamRuntime {
   kernel<In = any, Out = any, OutBufs = any>(
     bundle: string,
     name: string,
-    meta?: { index?: number; hasGrad?: boolean; hostSync?: boolean }
+    meta?: { index?: number; hasGrad?: boolean; hostSync?: boolean; render?: LamRenderMeta | null }
   ): LamKernelRef<In, Out, OutBufs>;
   batch(fn: (b: LamBatchRecorder) => void, opts?: { backend?: LamBackend; jobId?: string }): Promise<LamBatchResult>;
 }

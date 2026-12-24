@@ -178,7 +178,7 @@ struct PresentAccumCfg {
     uint  width;
     uint  height;
     uint  sampleIndex; // 0 = reset accum, >0 = running mean
-    uint  toneMapMode; // 0 = none (clamp display), 1 = aces-narkowicz + sRGB
+    uint  toneMapMode; // 0 = none (clamp display), 1 = aces-narkowicz + sRGB, 2 = linear -> sRGB
     float exposure;
 };
 
@@ -198,6 +198,13 @@ static inline float3 tonemap_display(float3 lin, uint mode, float exposure) {
             lin_to_srgb(aces_narkowicz(lin.r, exposure)),
             lin_to_srgb(aces_narkowicz(lin.g, exposure)),
             lin_to_srgb(aces_narkowicz(lin.b, exposure))
+        );
+    }
+    if (mode == 2u) {
+        return float3(
+            lin_to_srgb(lin.r),
+            lin_to_srgb(lin.g),
+            lin_to_srgb(lin.b)
         );
     }
     return clamp(lin, 0.0f, 1.0f);
@@ -304,6 +311,7 @@ fragment float4 lam_composite_fs(
 public final class LamSnapshotStore: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: (mime: String, data: Data)] = [:]
+    private var order: [String] = [] // FIFO insertion order for deterministic oldest-first eviction
 
     public init() {}
 
@@ -311,8 +319,10 @@ public final class LamSnapshotStore: @unchecked Sendable {
         let token = "snap_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         lock.lock()
         items[token] = (mime, data)
-        // Bound memory by keeping at most 16 recent snapshots
-        if items.count > 16, let oldest = items.keys.first(where: { $0 != token }) {
+        order.append(token)
+        // Bound memory by keeping at most 16 recent snapshots (FIFO eviction)
+        while order.count > 16 {
+            let oldest = order.removeFirst()
             items.removeValue(forKey: oldest)
         }
         lock.unlock()
@@ -329,6 +339,34 @@ public final class LamSnapshotStore: @unchecked Sendable {
 // MARK: - Single-Layer Metal Underlay Compositor
 
 public final class LamCompositor: @unchecked Sendable {
+    private static let maxInFlightFrames = 2
+    private static let maxSnapshotDim = 8192
+
+    private final class FrameSlot {
+        var hostSlab: MTLBuffer
+        let faultBuf: MTLBuffer
+        var scratchByBundle: [ObjectIdentifier: LamScratchContext] = [:]
+
+        init(device: MTLDevice) throws {
+            guard let hs = device.makeBuffer(length: 256 * 1024, options: .storageModeShared),
+                  let fb = device.makeBuffer(length: 4, options: .storageModeShared) else {
+                throw LamHostError.metalFailure("Failed to allocate compositor slot slab/fault buffers")
+            }
+            self.hostSlab = hs
+            self.faultBuf = fb
+        }
+
+        func scratch(for bundle: LamLoadedBundle) throws -> UnsafeMutableRawPointer {
+            let key = ObjectIdentifier(bundle)
+            if let ctx = scratchByBundle[key] {
+                return ctx.ptr
+            }
+            let ctx = try bundle.makeScratchContext()
+            scratchByBundle[key] = ctx
+            return ctx.ptr
+        }
+    }
+
     private final class ViewportState {
         let id: String
         var layout: LamViewportLayout
@@ -368,17 +406,18 @@ public final class LamCompositor: @unchecked Sendable {
     private let accumRGBAPSO: MTLComputePipelineState
     private let compositePSO: MTLRenderPipelineState
 
-    // Dedicated off-main-thread Metal compositor queue (M0(a): never stall @MainActor RPCs on nextDrawable!)
+    // Dedicated off-main-thread Metal compositor & snapshot queues (never stall @MainActor RPCs!)
     private let compositorQueue = DispatchQueue(label: "lam.compositor", qos: .userInteractive)
-    private let inFlightSemaphore = DispatchSemaphore(value: 2)
+    private let snapshotQueue = DispatchQueue(label: "lam.compositor.snapshot", qos: .userInitiated)
+    private let inFlightSemaphore = DispatchSemaphore(value: LamCompositor.maxInFlightFrames)
 
     private let lock = NSLock()
     private var viewports: [String: ViewportState] = [:]
     private var clearColor = MTLClearColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
     private var needsComposite: Bool = true
     private var emaGpuMs: Double = 0
-    private var hostSlab: MTLBuffer
-    private var faultBuf: MTLBuffer
+    private let frameSlots: [FrameSlot]
+    private var nextSlotIndex: Int = 0
     public private(set) var totalViewportDispatches: Int = 0
 
     // R2 quasi-random subpixel jitter constants (Roberts 2018, plastic constant g = 1.324717957244746)
@@ -421,12 +460,27 @@ public final class LamCompositor: @unchecked Sendable {
         rpd.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         self.compositePSO = try device.makeRenderPipelineState(descriptor: rpd)
 
-        guard let hs = device.makeBuffer(length: 256 * 1024, options: .storageModeShared),
-              let fb = device.makeBuffer(length: 4, options: .storageModeShared) else {
-            throw LamHostError.metalFailure("Failed to allocate compositor slab/fault buffers")
+        var slots: [FrameSlot] = []
+        slots.reserveCapacity(Self.maxInFlightFrames)
+        for _ in 0..<Self.maxInFlightFrames {
+            slots.append(try FrameSlot(device: device))
         }
-        self.hostSlab = hs
-        self.faultBuf = fb
+        self.frameSlots = slots
+    }
+
+    /// Lightweight offscreen compositor initializer for `snapshot()` that reuses already-compiled
+    /// `LamPresent.metal` PSOs and inherits `clearColor`, with its own isolated `FrameSlot` / scratch.
+    private init(sharingPipelinesFrom parent: LamCompositor, clearColor: MTLClearColor) throws {
+        self.device = parent.device
+        self.commandQueue = parent.commandQueue
+        self.loader = parent.loader
+        self.buffers = parent.buffers
+        self.snapshots = parent.snapshots
+        self.accumRGBPSO = parent.accumRGBPSO
+        self.accumRGBAPSO = parent.accumRGBAPSO
+        self.compositePSO = parent.compositePSO
+        self.clearColor = clearColor
+        self.frameSlots = [try FrameSlot(device: parent.device)]
     }
 
     // MARK: - Viewport Management API
@@ -434,6 +488,12 @@ public final class LamCompositor: @unchecked Sendable {
     public func setClearColor(r: Double, g: Double, b: Double, a: Double = 1.0) {
         lock.lock()
         clearColor = MTLClearColor(red: r, green: g, blue: b, alpha: a)
+        needsComposite = true
+        lock.unlock()
+    }
+
+    public func markNeedsComposite() {
+        lock.lock()
         needsComposite = true
         lock.unlock()
     }
@@ -576,18 +636,22 @@ public final class LamCompositor: @unchecked Sendable {
         guard inFlightSemaphore.wait(timeout: .now()) == .success else { return }
         let drawableScale = Double(layer.contentsScale)
         let layerBox = UncheckedLayerBox(layer: layer)
+        let sem = inFlightSemaphore
         compositorQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self else {
+                sem.signal()
+                return
+            }
             guard let drawable = layerBox.layer.nextDrawable() else {
-                self.inFlightSemaphore.signal()
+                sem.signal()
                 return
             }
             do {
                 _ = try self.renderFrameInternal(into: drawable.texture, drawableScale: drawableScale, presentDrawable: drawable) {
-                    self.inFlightSemaphore.signal()
+                    sem.signal()
                 }
             } catch {
-                self.inFlightSemaphore.signal()
+                sem.signal()
             }
         }
     }
@@ -645,7 +709,7 @@ public final class LamCompositor: @unchecked Sendable {
             guard layout.visible, layout.w >= 1, layout.h >= 1, let b = binding else { continue }
             guard let bundle = loader.bundle(named: b.bundle) else { continue }
             guard let meta = bundle.manifest.kernels[b.kernel] ?? bundle.manifest.kernels.values.first(where: { $0.selector == b.kernel }) else { continue }
-            guard let rcfg = b.renderOverride ?? meta.render.map({ LamViewportRenderConfig(from: $0, fovPath: Self.inferFovPath(meta: meta)) }) else { continue }
+            guard let rcfg = b.renderOverride ?? meta.render.map({ LamViewportRenderConfig(from: $0, fovPath: Self.inferFovPath(meta: meta, structs: bundle.manifest.structs)) }) else { continue }
 
             // Check if any bound buffer mutated since last frame
             var bufVersionChanged = false
@@ -691,33 +755,59 @@ public final class LamCompositor: @unchecked Sendable {
             return LamFrameStats(didDispatchAny: false, viewportsRendered: 0, viewportsComposited: 0, gpuMs: 0, faultBits: 0)
         }
 
+        // Rotate across the ring of in-flight frame slots so Frame N+1 never overwrites Frame N's hostSlab/faultBuf/scratch
+        let slot = frameSlots[nextSlotIndex % frameSlots.count]
+        nextSlotIndex &+= 1
+
         guard let cb = commandQueue.makeCommandBuffer() else {
             onComplete?()
             throw LamHostError.metalFailure("makeCommandBuffer failed in compositor")
         }
-        memset(faultBuf.contents(), 0, 4)
+        memset(slot.faultBuf.contents(), 0, 4)
 
         var cbPtr: UnsafeMutableRawPointer? = Unmanaged.passRetained(cb as AnyObject).toOpaque()
         var encPtr: UnsafeMutableRawPointer? = nil
         var slabOff = 0
         var pinnedReaders: [String] = []
+        var retainedBundles: [LamLoadedBundle] = []
         var renderedCount = 0
+
+        defer {
+            // If an error throws before commit, clean up any remaining encoder/CB and release pinned readers.
+            if let ep = encPtr {
+                (Unmanaged<AnyObject>.fromOpaque(ep).takeRetainedValue() as! MTLComputeCommandEncoder).endEncoding()
+                encPtr = nil
+            }
+            if let cp = cbPtr {
+                _ = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue()
+                cbPtr = nil
+            }
+            if !pinnedReaders.isEmpty {
+                for rid in pinnedReaders { buffers.releaseReader(id: rid) }
+                pinnedReaders.removeAll()
+            }
+        }
 
         for job in jobs {
             let needHost = max(16, job.meta.hostBytes)
-            if slabOff + needHost > hostSlab.length {
-                if let fresh = device.makeBuffer(length: max(slabOff + needHost, hostSlab.length * 2), options: .storageModeShared) {
-                    hostSlab = fresh
+            if slabOff + needHost > slot.hostSlab.length {
+                guard let fresh = device.makeBuffer(length: max(slabOff + needHost, slot.hostSlab.length * 2), options: .storageModeShared) else {
+                    continue
                 }
+                slot.hostSlab = fresh
             }
             let myOff = slabOff
             slabOff += (needHost + 15) & ~15
 
-            // Ensure per-viewport rawOutBuf, accumTex, displayTex match (renderW, renderH)
+            // Validate pixel count & raw output buffer size without integer overflow
             let isRGBA = job.rcfg.format == "rgba32f"
             let pixStride = isRGBA ? 16 : 12
-            let pixCount = job.renderW * job.renderH
-            let rawBytes = max(16, pixCount * pixStride)
+            let (pixCount, pixOv) = job.renderW.multipliedReportingOverflow(by: job.renderH)
+            guard !pixOv, pixCount > 0, pixCount <= Int(Int32.max) else { continue }
+            let (rawCalc, rawOv) = pixCount.multipliedReportingOverflow(by: pixStride)
+            guard !rawOv else { continue }
+            let rawBytes = max(16, rawCalc)
+
             if job.vp.rawOutBuf == nil || job.vp.rawOutBuf!.length < rawBytes {
                 job.vp.rawOutBuf = device.makeBuffer(length: rawBytes, options: .storageModePrivate)
             }
@@ -740,20 +830,27 @@ public final class LamCompositor: @unchecked Sendable {
             }
 
             // Patch width, height, jitterX, jitterY, outputLinear, and symmetric-overscan tanHalfFov into params copy
+            // (supporting both struct-nested params like `cfg.width` and flattened LayContainer leaf params).
+            var flatParamKeys = Set<String>()
+            for p in job.meta.inputs where p.kind == "val" {
+                flatParamKeys.insert(p.label)
+                flatParamKeys.insert(p.jsKey)
+                flatParamKeys.insert(p.name)
+            }
             var patchedParams = job.binding.params
-            Self.setNestedValue(&patchedParams, path: job.rcfg.widthPath, value: job.renderW)
-            Self.setNestedValue(&patchedParams, path: job.rcfg.heightPath, value: job.renderH)
+            Self.setParamValue(&patchedParams, path: job.rcfg.widthPath, value: job.renderW, flatKeys: flatParamKeys)
+            Self.setParamValue(&patchedParams, path: job.rcfg.heightPath, value: job.renderH, flatKeys: flatParamKeys)
             if let jxp = job.rcfg.jitterXPath, let jyp = job.rcfg.jitterYPath {
-                Self.setNestedValue(&patchedParams, path: jxp, value: Double(job.jx))
-                Self.setNestedValue(&patchedParams, path: jyp, value: Double(job.jy))
+                Self.setParamValue(&patchedParams, path: jxp, value: Double(job.jx), flatKeys: flatParamKeys)
+                Self.setParamValue(&patchedParams, path: jyp, value: Double(job.jy), flatKeys: flatParamKeys)
             }
             if let olp = job.rcfg.outputLinearPath {
-                Self.setNestedValue(&patchedParams, path: olp, value: true)
+                Self.setParamValue(&patchedParams, path: olp, value: true, flatKeys: flatParamKeys)
             }
             if job.padPx > 0, let fovPath = job.rcfg.fovPath,
-               let baseFov = Self.getNestedDouble(patchedParams, path: fovPath) {
+               let baseFov = Self.getParamDouble(patchedParams, path: fovPath, flatKeys: flatParamKeys) {
                 let scaledFov = baseFov * (Double(job.renderH) / Double(max(1, job.innerH)))
-                Self.setNestedValue(&patchedParams, path: fovPath, value: scaledFov)
+                Self.setParamValue(&patchedParams, path: fovPath, value: scaledFov, flatKeys: flatParamKeys)
             }
 
             // Build dims array
@@ -764,21 +861,32 @@ public final class LamCompositor: @unchecked Sendable {
                       !expr.contains("*"), Int(expr) == nil, dimMap[expr] == nil,
                       let bid = Self.lookupInput(job.binding.buffers, param: p),
                       let info = try? buffers.info(id: bid) else { continue }
-                dimMap[expr] = Int32(p.metalSize > 0 ? info.byteLength / p.metalSize : info.length)
+                let count = p.metalSize > 0 ? info.byteLength / p.metalSize : info.length
+                guard count <= Int(Int32.max) else { continue }
+                dimMap[expr] = Int32(count)
             }
             let dimArr = job.meta.dims.map { dimMap[$0] ?? 0 }
 
-            // Pin input buffers & pack value params
+            // Pin input buffers (validating byte sizes) & pack value params
+            var jobReaders: [String] = []
             var inBufPtrs: [UnsafeRawPointer?] = []
             var inValDatas: [Data] = []
             var ok = true
             for p in job.meta.inputs {
                 if p.kind == "buf" {
                     guard let bid = Self.lookupInput(job.binding.buffers, param: p),
-                          let (mtlBuf, _, _) = try? buffers.acquireReader(id: bid) else {
+                          let (mtlBuf, byteLen, _) = try? buffers.acquireReader(id: bid) else {
                         ok = false; break
                     }
-                    pinnedReaders.append(bid)
+                    jobReaders.append(bid)
+                    guard let wantElems = try? LamValueCodec.evalDimExpr(p.dimExpr, dims: dimMap),
+                          wantElems >= 0 else {
+                        ok = false; break
+                    }
+                    let (wantBytes, bOv) = wantElems.multipliedReportingOverflow(by: p.metalSize)
+                    if bOv || byteLen < wantBytes {
+                        ok = false; break
+                    }
                     inBufPtrs.append(Unmanaged.passUnretained(mtlBuf as AnyObject).toOpaque())
                 } else {
                     let rawVal = Self.lookupInputAny(patchedParams, param: p)
@@ -788,7 +896,14 @@ public final class LamCompositor: @unchecked Sendable {
                     inValDatas.append(packed)
                 }
             }
-            guard ok, let encodeMetal = job.bundle.descriptor.pointee.encode_metal else { continue }
+            guard ok,
+                  let encodeMetal = job.bundle.descriptor.pointee.encode_metal,
+                  let scratchPtr = try? slot.scratch(for: job.bundle) else {
+                for rid in jobReaders { buffers.releaseReader(id: rid) }
+                continue
+            }
+            pinnedReaders.append(contentsOf: jobReaders)
+            retainedBundles.append(job.bundle)
 
             var outBufPtrs: [UnsafeMutableRawPointer?] = [Unmanaged.passUnretained(rawOutBuf as AnyObject).toOpaque()]
             let status: Int32 = Self.withPackedValPointers(inValDatas) { inValPtrs in
@@ -802,10 +917,10 @@ public final class LamCompositor: @unchecked Sendable {
                                     Unmanaged.passUnretained(commandQueue as AnyObject).toOpaque(),
                                     &cbPtr,
                                     &encPtr,
-                                    Unmanaged.passUnretained(hostSlab as AnyObject).toOpaque(),
+                                    Unmanaged.passUnretained(slot.hostSlab as AnyObject).toOpaque(),
                                     myOff,
-                                    Unmanaged.passUnretained(faultBuf as AnyObject).toOpaque(),
-                                    job.bundle.scratch,
+                                    Unmanaged.passUnretained(slot.faultBuf as AnyObject).toOpaque(),
+                                    scratchPtr,
                                     psoBP.baseAddress,
                                     dimBP.baseAddress,
                                     inBBP.baseAddress,
@@ -820,13 +935,20 @@ public final class LamCompositor: @unchecked Sendable {
             }
             guard status == 0 else { continue }
 
+            // Ensure cbPtr exists (e.g. if a hostSync render kernel committed & cleared _cb) before encoding LamPresent.metal
+            if cbPtr == nil {
+                guard let nextCB = commandQueue.makeCommandBuffer() else { continue }
+                cbPtr = Unmanaged.passRetained(nextCB as AnyObject).toOpaque()
+            }
             // Encode LamPresent.metal accumulation + tonemap into displayTex right on the SAME compute encoder!
             let enc: MTLComputeCommandEncoder
             if let ep = encPtr {
                 enc = Unmanaged<AnyObject>.fromOpaque(ep).takeUnretainedValue() as! MTLComputeCommandEncoder
             } else {
-                let curCB = Unmanaged<AnyObject>.fromOpaque(cbPtr!).takeUnretainedValue() as! MTLCommandBuffer
-                let newEnc = curCB.makeComputeCommandEncoder()!
+                guard let cp = cbPtr,
+                      let newEnc = (Unmanaged<AnyObject>.fromOpaque(cp).takeUnretainedValue() as! MTLCommandBuffer).makeComputeCommandEncoder() else {
+                    continue
+                }
                 encPtr = Unmanaged.passRetained(newEnc as AnyObject).toOpaque()
                 enc = newEnc
             }
@@ -837,7 +959,14 @@ public final class LamCompositor: @unchecked Sendable {
                 var toneMapMode: UInt32
                 var exposure: Float
             }
-            let tmMode: UInt32 = (job.rcfg.toneMapCurve == "aces-narkowicz") ? 1 : 0
+            let tmMode: UInt32
+            if job.rcfg.toneMapCurve == "aces-narkowicz" {
+                tmMode = 1
+            } else if job.rcfg.outputLinearPath != nil {
+                tmMode = 2 // linear output accumulated in accumTex -> apply sRGB transfer for bgra8Unorm swapchain
+            } else {
+                tmMode = 0
+            }
             var pcfg = PresentAccumCfg(
                 width: UInt32(job.renderW),
                 height: UInt32(job.renderH),
@@ -869,7 +998,17 @@ public final class LamCompositor: @unchecked Sendable {
             enc.endEncoding()
             encPtr = nil
         }
-        let finalCB = Unmanaged<AnyObject>.fromOpaque(cbPtr!).takeRetainedValue() as! MTLCommandBuffer
+        let finalCB: MTLCommandBuffer
+        if let cp = cbPtr {
+            finalCB = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue() as! MTLCommandBuffer
+            cbPtr = nil
+        } else {
+            guard let freshCB = commandQueue.makeCommandBuffer() else {
+                onComplete?()
+                throw LamHostError.metalFailure("makeCommandBuffer failed before composite pass")
+            }
+            finalCB = freshCB
+        }
 
         // Pass B: Single render pass compositing all visible viewports into targetTex
         let rpd = MTLRenderPassDescriptor()
@@ -921,10 +1060,12 @@ public final class LamCompositor: @unchecked Sendable {
                 if sx1 <= sx0 || sy1 <= sy0 { continue }
 
                 renc.setScissorRect(MTLScissorRect(x: sx0, y: sy0, width: sx1 - sx0, height: sy1 - sy0))
+                // Skip rounded-rect SDF clipping while overscan is active so splitter-drag overscan pixels are preserved
+                let effectiveCornerRadiusPx: Float = (padCss > 0) ? 0.0 : Float(l.cornerRadius * scale)
                 var u = CompositeUniforms(
                     innerRectPx: SIMD4<Float>(Float(ix), Float(iy), Float(iw), Float(ih)),
                     renderRectPx: SIMD4<Float>(Float(ix - padDrawPx), Float(iy - padDrawPx), Float(iw + 2 * padDrawPx), Float(ih + 2 * padDrawPx)),
-                    cornerRadiusPx: Float(l.cornerRadius * scale)
+                    cornerRadiusPx: effectiveCornerRadiusPx
                 )
                 renc.setFragmentBytes(&u, length: MemoryLayout<CompositeUniforms>.size, index: 0)
                 renc.setFragmentTexture(dispTex, index: 0)
@@ -934,10 +1075,14 @@ public final class LamCompositor: @unchecked Sendable {
             renc.endEncoding()
         }
 
+        let readersToRelease = pinnedReaders
+        pinnedReaders.removeAll()
+        let bundlesToRetain = retainedBundles
+
         if let drawable = presentDrawable {
-            let readersToRelease = pinnedReaders
             let anyInteractive = jobs.contains { $0.vp.interactive }
             finalCB.addCompletedHandler { [weak self] completedCB in
+                _ = bundlesToRetain // keep hot-reloaded bundles alive until GPU finishes
                 for rid in readersToRelease { self?.buffers.releaseReader(id: rid) }
                 if let self = self, anyInteractive, completedCB.gpuEndTime > completedCB.gpuStartTime {
                     let ms = (completedCB.gpuEndTime - completedCB.gpuStartTime) * 1000.0
@@ -951,9 +1096,10 @@ public final class LamCompositor: @unchecked Sendable {
         } else {
             finalCB.commit()
             finalCB.waitUntilCompleted()
-            for rid in pinnedReaders { buffers.releaseReader(id: rid) }
+            _ = bundlesToRetain
+            for rid in readersToRelease { buffers.releaseReader(id: rid) }
             let gpuMs = (finalCB.gpuEndTime > finalCB.gpuStartTime) ? (finalCB.gpuEndTime - finalCB.gpuStartTime) * 1000.0 : 0
-            let flt = faultBuf.contents().load(as: UInt32.self)
+            let flt = slot.faultBuf.contents().load(as: UInt32.self)
             if jobs.contains(where: { $0.vp.interactive }) {
                 adaptInteractiveScale(measuredGpuMs: gpuMs)
             }
@@ -979,17 +1125,39 @@ public final class LamCompositor: @unchecked Sendable {
 
     // MARK: - Offscreen Snapshot (PNG / RGBA8)
 
+    /// Asynchronous off-main-thread snapshot (used by `LamRPCBridge` so GPU rendering + PNG encoding never block `@MainActor`).
+    public func snapshotAsync(id: String, width: Int? = nil, height: Int? = nil, ssaa: Int = 4, format: String = "png") async throws -> (token: String, width: Int, height: Int, byteLength: Int) {
+        try await withCheckedThrowingContinuation { cont in
+            snapshotQueue.async {
+                do {
+                    let res = try self.snapshot(id: id, width: width, height: height, ssaa: ssaa, format: format)
+                    cont.resume(returning: res)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     public func snapshot(id: String, width: Int? = nil, height: Int? = nil, ssaa: Int = 4, format: String = "png") throws -> (token: String, width: Int, height: Int, byteLength: Int) {
         lock.lock()
         guard let vp = viewports[id], let binding = vp.binding else {
             lock.unlock()
             throw LamHostError.notFound("Viewport '\(id)' not found or unbound")
         }
-        let w = max(1, width ?? Int(round(vp.layout.w * vp.layout.dpr)))
-        let h = max(1, height ?? Int(round(vp.layout.h * vp.layout.dpr)))
+        let w = width ?? Int(round(vp.layout.w * vp.layout.dpr))
+        let h = height ?? Int(round(vp.layout.h * vp.layout.dpr))
+        let currentClear = clearColor
         lock.unlock()
 
-        // Create temporary offscreen compositor target and run `ssaa` passes
+        guard w >= 1 && w <= Self.maxSnapshotDim && h >= 1 && h <= Self.maxSnapshotDim else {
+            throw LamHostError.invalidRequest("Snapshot dimensions \(w)x\(h) out of allowed range [1..\(Self.maxSnapshotDim)]")
+        }
+        guard ssaa >= 1 && ssaa <= 64 else {
+            throw LamHostError.invalidRequest("Snapshot ssaa \(ssaa) out of allowed range [1..64]")
+        }
+
+        // Create temporary offscreen compositor target reusing compiled PSOs + clearColor with isolated scratch
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
         td.usage = [.renderTarget, .shaderRead]
         td.storageMode = .shared
@@ -997,14 +1165,14 @@ public final class LamCompositor: @unchecked Sendable {
             throw LamHostError.metalFailure("Failed to allocate snapshot texture")
         }
 
-        let snapComp = try LamCompositor(device: device, commandQueue: commandQueue, loader: loader, buffers: buffers, snapshots: snapshots)
+        let snapComp = try LamCompositor(sharingPipelinesFrom: self, clearColor: currentClear)
         var snapBinding = binding
-        snapBinding.quality.idleSamples = max(1, ssaa)
+        snapBinding.quality.idleSamples = ssaa
         snapBinding.quality.adaptiveScale = false
         snapComp.createViewport(id: "snap")
         snapComp.setLayouts([LamViewportLayout(id: "snap", x: 0, y: 0, w: Double(w), h: Double(h), dpr: 1.0, visible: true)])
         try snapComp.bind(id: "snap", binding: snapBinding)
-        for _ in 0..<max(1, ssaa) {
+        for _ in 0..<ssaa {
             _ = try snapComp.renderFrame(into: targetTex, drawableScale: 1.0)
         }
 
@@ -1027,7 +1195,7 @@ public final class LamCompositor: @unchecked Sendable {
         }
 
         // Encode PNG via NSBitmapImageRep (zero external deps)
-        let rep = NSBitmapImageRep(
+        guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: w,
             pixelsHigh: h,
@@ -1038,7 +1206,9 @@ public final class LamCompositor: @unchecked Sendable {
             colorSpaceName: .deviceRGB,
             bytesPerRow: rowBytes,
             bitsPerPixel: 32
-        )!
+        ) else {
+            throw LamHostError.metalFailure("Failed to allocate NSBitmapImageRep for \(w)x\(h) PNG")
+        }
         if let dst = rep.bitmapData {
             _ = rgba.withUnsafeBytes { src in memcpy(dst, src.baseAddress!, rgba.count) }
         }
@@ -1064,27 +1234,83 @@ public final class LamCompositor: @unchecked Sendable {
         return (Float(jx), Float(jy))
     }
 
-    private static func inferFovPath(meta: LamManifestKernel) -> String? {
+    private static func inferFovPath(meta: LamManifestKernel, structs: [String: LamManifestStruct]) -> String? {
+        // 1. Check any flattened LayContainer leaf param ending in `.tanHalfFov`
         for p in meta.inputs where p.kind == "val" {
-            if p.label == "rcfg" || p.name == "in_rcfg" {
-                return "\(p.label).tanHalfFov"
+            if p.label.hasSuffix(".tanHalfFov") {
+                return p.label
             }
         }
-        return nil
+        // 2. Check struct input params whose manifest struct declares a `tanHalfFov` field (preferring the @render widthPath root)
+        let preferredRoot = meta.render?.widthPath.split(separator: ".").first.map(String.init)
+        var fallback: String? = nil
+        for p in meta.inputs where p.kind == "val" {
+            if let st = structs[p.type], let fields = st.fields, fields.contains(where: { $0.name == "tanHalfFov" }) {
+                let candidate = "\(p.label).tanHalfFov"
+                if p.label == preferredRoot { return candidate }
+                if fallback == nil { fallback = candidate }
+            }
+        }
+        return fallback
     }
 
     private static func lookupInput(_ map: [String: String], param: LamManifestParam) -> String? {
+        if let v = map[param.jsKey] { return v }
         if let v = map[param.label] { return v }
         if let v = map[param.name] { return v }
+        let cleanLabel = param.label.replacingOccurrences(of: ".", with: "_")
+        if let v = map[cleanLabel] { return v }
         if param.name.hasPrefix("in_"), let v = map[String(param.name.dropFirst(3))] { return v }
         return nil
     }
 
     private static func lookupInputAny(_ map: [String: Any], param: LamManifestParam) -> Any? {
+        if let v = map[param.jsKey] { return v }
         if let v = map[param.label] { return v }
         if let v = map[param.name] { return v }
+        let cleanLabel = param.label.replacingOccurrences(of: ".", with: "_")
+        if let v = map[cleanLabel] { return v }
         if param.name.hasPrefix("in_"), let v = map[String(param.name.dropFirst(3))] { return v }
+        // Support nested dictionary lookup for flattened LayContainer leaf params (e.g. `cfg.width` -> map["cfg"]["width"])
+        if param.label.contains(".") {
+            if let nested = getNestedAny(map, path: param.label) { return nested }
+        }
         return nil
+    }
+
+    private static func setParamValue(_ root: inout [String: Any], path: String, value: Any, flatKeys: Set<String>) {
+        let underscored = path.replacingOccurrences(of: ".", with: "_")
+        if flatKeys.contains(path) {
+            root[path] = value
+        }
+        if flatKeys.contains(underscored) {
+            root[underscored] = value
+        }
+        setNestedValue(&root, path: path, value: value)
+    }
+
+    private static func getParamDouble(_ root: [String: Any], path: String, flatKeys: Set<String>) -> Double? {
+        let underscored = path.replacingOccurrences(of: ".", with: "_")
+        if let v = root[path] { return toDouble(v) }
+        if let v = root[underscored] { return toDouble(v) }
+        return getNestedDouble(root, path: path)
+    }
+
+    private static func toDouble(_ v: Any) -> Double? {
+        if let n = v as? NSNumber { return n.doubleValue }
+        if let d = v as? Double { return d }
+        if let f = v as? Float { return Double(f) }
+        return nil
+    }
+
+    private static func getNestedAny(_ root: [String: Any], path: String) -> Any? {
+        let segs = path.split(separator: ".").map(String.init)
+        var cur: Any? = root
+        for k in segs {
+            guard let d = cur as? [String: Any] else { return nil }
+            cur = d[k]
+        }
+        return cur
     }
 
     private static func setNestedValue(_ root: inout [String: Any], path: String, value: Any) {
@@ -1104,16 +1330,8 @@ public final class LamCompositor: @unchecked Sendable {
     }
 
     private static func getNestedDouble(_ root: [String: Any], path: String) -> Double? {
-        let segs = path.split(separator: ".").map(String.init)
-        var cur: Any? = root
-        for k in segs {
-            guard let d = cur as? [String: Any] else { return nil }
-            cur = d[k]
-        }
-        if let n = cur as? NSNumber { return n.doubleValue }
-        if let d = cur as? Double { return d }
-        if let f = cur as? Float { return Double(f) }
-        return nil
+        guard let v = getNestedAny(root, path: path) else { return nil }
+        return toDouble(v)
     }
 
     private static func withPackedValPointers<R>(_ datas: [Data], _ body: (UnsafePointer<UnsafeRawPointer?>?) -> R) -> R {
@@ -1160,10 +1378,14 @@ public final class LamMetalHostView: NSView {
         let scale = window?.backingScaleFactor ?? 2.0
         metalLayer.frame = bounds
         metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(
+        let newSize = CGSize(
             width: max(1, bounds.width * scale),
             height: max(1, bounds.height * scale)
         )
+        if metalLayer.drawableSize != newSize {
+            metalLayer.drawableSize = newSize
+            compositor.markNeedsComposite()
+        }
     }
 
     public func startDisplayLink() {

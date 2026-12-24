@@ -42,6 +42,16 @@ public struct LamManifestParam: Codable, Sendable {
     public let bufIndex: Int?
     public let valIndex: Int?
     public let hostOffset: Int?
+
+    /// Canonical JS/TS property key matching `kernels.d.ts` (`sanitizeABIIdent(label || name)`).
+    public var jsKey: String {
+        let raw = label.isEmpty ? name : label
+        return String(raw.unicodeScalars.map { s in
+            let v = s.value
+            let ok = (v >= 0x61 && v <= 0x7A) || (v >= 0x41 && v <= 0x5A) || (v >= 0x30 && v <= 0x39)
+            return ok ? Character(s) : "_"
+        })
+    }
 }
 
 public struct LamManifestToneMap: Codable, Sendable {

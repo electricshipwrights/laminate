@@ -103,9 +103,26 @@ public final class LamDataSchemeHandler: NSObject, WKURLSchemeHandler {
         let host = url.host ?? ""
         let pathParts = url.pathComponents.filter { $0 != "/" }
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let qOffset = Int(comps?.queryItems?.first(where: { $0.name == "offset" })?.value ?? "0") ?? -1
-        let qLenStr = comps?.queryItems?.first(where: { $0.name == "len" })?.value
-        let qLen = qLenStr.flatMap { Int($0) }
+        let qOffset: Int
+        if let offStr = comps?.queryItems?.first(where: { $0.name == "offset" })?.value {
+            guard let v = Int(offStr), v >= 0 else {
+                respond(urlSchemeTask, url: url, status: 400, body: Data("invalid offset query parameter".utf8))
+                return
+            }
+            qOffset = v
+        } else {
+            qOffset = 0
+        }
+        let qLen: Int?
+        if let lenStr = comps?.queryItems?.first(where: { $0.name == "len" })?.value {
+            guard let v = Int(lenStr), v >= 0 else {
+                respond(urlSchemeTask, url: url, status: 400, body: Data("invalid len query parameter".utf8))
+                return
+            }
+            qLen = v
+        } else {
+            qLen = nil
+        }
 
         if host == "buf", let bufId = pathParts.first {
             do {
@@ -115,7 +132,29 @@ public final class LamDataSchemeHandler: NSObject, WKURLSchemeHandler {
                     return
                 }
                 if method == "PUT" {
-                    let body = req.httpBody ?? Data()
+                    let body: Data
+                    if let direct = req.httpBody {
+                        body = direct
+                    } else if let stream = req.httpBodyStream {
+                        stream.open()
+                        defer { stream.close() }
+                        var accum = Data()
+                        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+                        while true {
+                            let n = stream.read(&chunk, maxLength: chunk.count)
+                            if n > 0 {
+                                accum.append(chunk, count: n)
+                            } else if n == 0 {
+                                break
+                            } else {
+                                respond(urlSchemeTask, url: url, status: 400, body: Data("failed to read request body stream".utf8))
+                                return
+                            }
+                        }
+                        body = accum
+                    } else {
+                        body = Data()
+                    }
                     let ver = try buffers.writeBytes(id: bufId, offset: qOffset, data: body)
                     let js = (try? JSONSerialization.data(withJSONObject: ["version": ver])) ?? Data("{}".utf8)
                     respond(urlSchemeTask, url: url, status: 200, contentType: "application/json", body: js)
@@ -179,9 +218,17 @@ public final class LamAppSchemeHandler: NSObject, WKURLSchemeHandler {
 
     public func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         let url = urlSchemeTask.request.url ?? URL(string: "lam-app://app/")!
+        guard url.host?.lowercased() == "app" else {
+            let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!
+            urlSchemeTask.didReceive(resp)
+            urlSchemeTask.didReceive(Data("Not Found".utf8))
+            urlSchemeTask.didFinish()
+            return
+        }
         var rel = url.path
         if rel.isEmpty || rel == "/" { rel = "/index.html" }
-        let candidate = URL(fileURLWithPath: rootPath).appendingPathComponent(String(rel.dropFirst())).resolvingSymlinksInPath().standardizedFileURL.path
+        let trimmed = rel.hasPrefix("/") ? String(rel.dropFirst()) : rel
+        let candidate = URL(fileURLWithPath: rootPath).appendingPathComponent(trimmed).resolvingSymlinksInPath().standardizedFileURL.path
         guard candidate == rootPath || candidate.hasPrefix(rootPath + "/"),
               let data = FileManager.default.contents(atPath: candidate) else {
             let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!
@@ -257,7 +304,7 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    // Enforce allowed origin on navigation (§3.4)
+    // Enforce allowed origin on navigation (§3.4) for both main frames and subframes
     public func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else {
             decisionHandler(.cancel)
@@ -274,7 +321,12 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
             }
             return
         }
-        decisionHandler(.allow)
+        // Restrict subframes (iframes) to the allowed origin or about:blank (§3.4)
+        if url.absoluteString == "about:blank" || policy.isAllowed(url: url) {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+        }
     }
 
     public func userContentController(
@@ -371,7 +423,12 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
         case "kernel.call":
             let req = try parseCallRequest(params)
             let res = try await executor.call(req)
-            return ["outputs": res.outputs, "gpuMs": res.gpuMs, "faultBits": Int(res.faultBits)]
+            return [
+                "outputs": res.outputs,
+                "outputBufs": Self.encodeBufferInfos(res.outputBufs),
+                "gpuMs": res.gpuMs,
+                "faultBits": Int(res.faultBits),
+            ]
 
         case "kernel.batch":
             guard let rawOps = params["ops"] as? [[String: Any]] else {
@@ -387,7 +444,12 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
             let totalGpu = results.reduce(0.0) { $0 + $1.gpuMs }
             let orFault = results.reduce(UInt32(0)) { $0 | $1.faultBits }
             return [
-                "results": results.map { ["outputs": $0.outputs, "gpuMs": $0.gpuMs, "faultBits": Int($0.faultBits)] },
+                "results": results.map { [
+                    "outputs": $0.outputs,
+                    "outputBufs": Self.encodeBufferInfos($0.outputBufs),
+                    "gpuMs": $0.gpuMs,
+                    "faultBits": Int($0.faultBits),
+                ] },
                 "gpuMs": totalGpu,
                 "faultBits": Int(orFault),
             ]
@@ -395,7 +457,13 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
         case "kernel.fwd":
             let req = try parseCallRequest(params)
             let res = try await executor.callFwd(req)
-            return ["outputs": res.outputs, "tapeId": res.tapeId, "gpuMs": res.gpuMs, "faultBits": Int(res.faultBits)]
+            return [
+                "outputs": res.outputs,
+                "outputBufs": Self.encodeBufferInfos(res.outputBufs),
+                "tapeId": res.tapeId,
+                "gpuMs": res.gpuMs,
+                "faultBits": Int(res.faultBits),
+            ]
 
         case "kernel.bwd":
             guard let tapeId = params["tapeId"] as? String else {
@@ -404,7 +472,12 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
             let cots = params["cotangents"] as? [String: Any] ?? [:]
             let outBufs = params["outBuffers"] as? [String: String] ?? [:]
             let res = try await executor.callBwd(LamBwdRequest(tapeId: tapeId, cotangents: cots, outBuffers: outBufs))
-            return ["grads": res.outputs, "gpuMs": res.gpuMs, "faultBits": Int(res.faultBits)]
+            return [
+                "grads": res.outputs,
+                "gradBufs": Self.encodeBufferInfos(res.outputBufs),
+                "gpuMs": res.gpuMs,
+                "faultBits": Int(res.faultBits),
+            ]
 
         case "tape.dispose":
             guard let tapeId = params["tapeId"] as? String else { throw LamHostError.invalidRequest("Missing 'tapeId'") }
@@ -538,7 +611,7 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
             let h = (params["height"] as? NSNumber)?.intValue
             let ssaa = (params["ssaa"] as? NSNumber)?.intValue ?? 4
             let fmt = (params["format"] as? String) ?? "png"
-            let res = try comp.snapshot(id: id, width: w, height: h, ssaa: ssaa, format: fmt)
+            let res = try await comp.snapshotAsync(id: id, width: w, height: h, ssaa: ssaa, format: fmt)
             return [
                 "token": res.token,
                 "url": "lam-data://snapshot/\(res.token)",
@@ -553,7 +626,7 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
             panel.canChooseDirectories = (params["directories"] as? Bool) ?? false
             panel.canChooseFiles = true
             let resp = panel.runModal()
-            guard resp == .OK else { return ["cancelled": true, "tokens": []] }
+            guard resp == .OK else { return ["cancelled": true, "files": []] }
             let items: [[String: String]] = panel.urls.map { u in
                 let tok = buffers.registerApprovedFile(u.path)
                 return ["token": tok, "name": u.lastPathComponent]
@@ -566,6 +639,22 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
             }
             throw LamHostError.invalidRequest("Unknown RPC method '\(method)'")
         }
+    }
+
+    private static func encodeBufferInfos(_ infos: [String: LamBufferInfo]) -> [String: [String: Any]] {
+        var out: [String: [String: Any]] = [:]
+        out.reserveCapacity(infos.count)
+        for (k, info) in infos {
+            out[k] = [
+                "id": info.id,
+                "dtype": info.dtype,
+                "elemBytes": info.elemBytes,
+                "length": info.length,
+                "byteLength": info.byteLength,
+                "version": info.version,
+            ]
+        }
+        return out
     }
 
     private func parseCallRequest(

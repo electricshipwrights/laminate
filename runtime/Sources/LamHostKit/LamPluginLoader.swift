@@ -4,8 +4,25 @@ import Darwin
 import Foundation
 import Metal
 
+/// Per-execution-context GPU scratch handle owning its own `LamWebScratch*` (not shared across queues or in-flight frames).
+/// Strongly retains its parent `LamLoadedBundle` so hot-reloading cannot tear down the bundle while scratch is in use.
+public final class LamScratchContext: @unchecked Sendable {
+    public let bundle: LamLoadedBundle
+    public let ptr: UnsafeMutableRawPointer
+
+    init(bundle: LamLoadedBundle, ptr: UnsafeMutableRawPointer) {
+        self.bundle = bundle
+        self.ptr = ptr
+    }
+
+    deinit {
+        bundle.descriptor.pointee.destroy_scratch?(ptr)
+    }
+}
+
 /// Holds a loaded Laminate kernel bundle (either dynamically `dlopen`'d `.lamplugin` or statically registered)
-/// along with its compiled Metal compute pipelines and pooled GPU scratch context.
+/// along with its compiled Metal compute pipelines. Each execution context (`LamExecutor`, each in-flight
+/// `LamCompositor` slot, and offscreen `snapshot()`) allocates its own isolated `LamScratchContext` via `makeScratchContext()`.
 public final class LamLoadedBundle: @unchecked Sendable {
     public let name: String
     public let manifest: LamManifest
@@ -13,7 +30,6 @@ public final class LamLoadedBundle: @unchecked Sendable {
     public let device: MTLDevice
     public let pipelines: [MTLComputePipelineState]
     public let psoPointers: [UnsafeRawPointer?]
-    public let scratch: UnsafeMutableRawPointer
     private let dylibHandle: UnsafeMutableRawPointer?
     private let tempDylibPath: String?
 
@@ -23,7 +39,6 @@ public final class LamLoadedBundle: @unchecked Sendable {
         descriptor: UnsafePointer<LamBundleDesc>,
         device: MTLDevice,
         pipelines: [MTLComputePipelineState],
-        scratch: UnsafeMutableRawPointer,
         dylibHandle: UnsafeMutableRawPointer?,
         tempDylibPath: String?
     ) {
@@ -33,13 +48,19 @@ public final class LamLoadedBundle: @unchecked Sendable {
         self.device = device
         self.pipelines = pipelines
         self.psoPointers = pipelines.map { UnsafeRawPointer(Unmanaged.passUnretained($0 as AnyObject).toOpaque()) }
-        self.scratch = scratch
         self.dylibHandle = dylibHandle
         self.tempDylibPath = tempDylibPath
     }
 
+    public func makeScratchContext() throws -> LamScratchContext {
+        guard let createScratch = descriptor.pointee.create_scratch,
+              let raw = createScratch(Unmanaged.passUnretained(device as AnyObject).toOpaque()) else {
+            throw LamHostError.metalFailure("create_scratch returned NULL for bundle '\(name)'")
+        }
+        return LamScratchContext(bundle: self, ptr: raw)
+    }
+
     deinit {
-        descriptor.pointee.destroy_scratch?(scratch)
         if let p = tempDylibPath {
             try? FileManager.default.removeItem(atPath: p)
         }
@@ -96,10 +117,15 @@ public final class LamPluginLoader: @unchecked Sendable {
         // Copy dylib to a unique path per load so hot-reloading always maps a fresh image.
         let tmpPath = NSTemporaryDirectory() + "lam_plugin_\(UUID().uuidString).dylib"
         try FileManager.default.copyItem(atPath: dylibSrc.path, toPath: tmpPath)
+        var transferredTempPath = false
+        defer {
+            if !transferredTempPath {
+                try? FileManager.default.removeItem(atPath: tmpPath)
+            }
+        }
 
         guard let handle = dlopen(tmpPath, RTLD_NOW | RTLD_LOCAL) else {
             let errStr = dlerror().map { String(cString: $0) } ?? "unknown dlopen error"
-            try? FileManager.default.removeItem(atPath: tmpPath)
             throw LamHostError.metalFailure("dlopen failed for \(dylibSrc.path): \(errStr)")
         }
         guard let sym = dlsym(handle, "lam_bundle_descriptor") else {
@@ -111,7 +137,9 @@ public final class LamPluginLoader: @unchecked Sendable {
             throw LamHostError.abiMismatch("lam_bundle_descriptor() returned NULL")
         }
 
-        return try register(descriptor: desc, metalSource: metalSource, dylibHandle: handle, tempDylibPath: tmpPath)
+        let loaded = try register(descriptor: desc, metalSource: metalSource, dylibHandle: handle, tempDylibPath: tmpPath)
+        transferredTempPath = true
+        return loaded
     }
 
     /// Registers a statically linked bundle (for standalone `.app` targets).
@@ -141,9 +169,9 @@ public final class LamPluginLoader: @unchecked Sendable {
 
         let pipelines = try compileOrLoadPipelines(metalSource: metalSource, stageNames: manifest.allStageNames)
 
-        guard let createScratch = d.create_scratch,
-              let scratch = createScratch(Unmanaged.passUnretained(device as AnyObject).toOpaque()) else {
-            throw LamHostError.metalFailure("create_scratch returned NULL")
+        // Sanity-check that create_scratch works on this device before registering.
+        guard d.create_scratch != nil else {
+            throw LamHostError.abiMismatch("Bundle descriptor missing create_scratch")
         }
 
         let loaded = LamLoadedBundle(
@@ -152,7 +180,6 @@ public final class LamPluginLoader: @unchecked Sendable {
             descriptor: descriptor,
             device: device,
             pipelines: pipelines,
-            scratch: scratch,
             dylibHandle: dylibHandle,
             tempDylibPath: tempDylibPath
         )
@@ -203,7 +230,17 @@ public final class LamPluginLoader: @unchecked Sendable {
             }
         }
         if let na = newArchive {
-            try? na.serialize(to: archURL)
+            let tmpURL = cacheDir.appendingPathComponent("pso_\(digest.prefix(24))_\(UUID().uuidString).tmp")
+            do {
+                try na.serialize(to: tmpURL)
+                do {
+                    _ = try FileManager.default.replaceItemAt(archURL, withItemAt: tmpURL)
+                } catch {
+                    try FileManager.default.moveItem(at: tmpURL, to: archURL)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tmpURL)
+            }
         }
         return psos
     }
