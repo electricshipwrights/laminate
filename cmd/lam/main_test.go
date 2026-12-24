@@ -101,5 +101,16 @@ kernel def waveObjective[N](modes: Buf[Mode, N], scale: F64): F64 = {
 		if !strings.Contains(string(cHeader), "lam_hydro__demo__waveObjective__vjp") {
 			t.Fatalf("expected injective C99 symbol lam_hydro__demo__waveObjective__vjp in kernel.h, got:\n%s", string(cHeader))
 		}
+
+		// 5. `lam compile -target web -out <webDir> <layPath>`
+		webDir := filepath.Join(tmpDir, "build_web")
+		if err := cmdCompile([]string{"-target", "web", "-out", webDir, layPath}); err != nil {
+			t.Fatalf("cmdCompile -target web failed: %v", err)
+		}
+		for _, f := range []string{"manifest.json", "kernels.d.ts", "kernels.js", "kernels.metal", "lam_bundle_abi.h", "lam_bundle_registry.m", "c_k0.c"} {
+			if _, err := os.Stat(filepath.Join(webDir, f)); err != nil {
+				t.Fatalf("expected %s in -target web output: %v", f, err)
+			}
+		}
 	}
 }

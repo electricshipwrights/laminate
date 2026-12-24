@@ -23,11 +23,22 @@ Measured via `spikes/m0/webkit-spike` (`M0WebKitSpike --headless`) serving the t
 | 10 MB | **6 ms (`1.63 GB/s`)** | **10–27 ms (`0.37–0.98 GB/s`)** | 7 ms (`1.40 GB/s`) | 16 ms (`0.61 GB/s`) |
 | 32 MB | **20–33 ms (`0.95–1.56 GB/s`)** | **34 ms (`0.94 GB/s`)** | 19 ms (`1.65 GB/s`) | 46 ms (`0.68 GB/s`) |
 
-### 1.3 Key WebKit Behavioral & Security Findings
+### 1.3 Live GUI Display-Link, DOM rAF & Splitter Drag Results
+Measured via `M0WebKitSpike` (GUI Aqua session, `backingScaleFactor = 2`, 60 Hz display):
+- **DOM `requestAnimationFrame`:** `60.28 Hz` (`p50 = 17 ms`, `p95 = 17 ms`, `max = 18 ms`, 90 samples).
+- **Host `CADisplayLink`:** `58.56 Hz` (`median = 16.67 ms`, `p95 = 17.27 ms`, 378 samples).
+- **Splitter drag (60 frames):**
+  - JS→Host `setLayout` RPC: **`p50 = 2 ms`, `p95 = 3 ms`**.
+  - Host `setLayout` → Metal commit: **`p50 = 7.07 ms`, `p95 = 8.11 ms`**.
+  - Host `setLayout` → Metal GPU complete: **`p50 = 8.16 ms`, `p95 = 10.37 ms`** (< 1 frame at 60 Hz).
+- **Live GUI `lam-data://` throughput:** `GET 10 MB` = **7 ms (`1.40 GB/s`)**, `GET 32 MB` = **22 ms (`1.42 GB/s`)**; `PUT 1 MB` = **2 ms**, `PUT 10 MB` = **8 ms (`1.22 GB/s`)**, `PUT 32 MB` = **29 ms (`1.08 GB/s`)** (1.6–2.4× faster than loopback HTTP `PUT`: `19 ms` / `46 ms`).
+- **Main-thread contention catch:** Under live GUI rendering on `@MainActor`, `rpcPing` showed `p50 = 0 ms` but `p95 = 17 ms` (`max = 33 ms`) because `CAMetalLayer.nextDrawable()` blocked the main thread. **Decision for M2/M3:** run `nextDrawable()` + Metal encoding on a dedicated compositor queue off the main thread so control RPCs remain `< 0.2 ms`.
+
+### 1.4 Key WebKit Behavioral & Security Findings
 1. **`lam-data://` `PUT` works cleanly up to 32 MB** on macOS 15 WebKit: `request.httpBody` arrives complete (`hasHttpBody: true`, `hasHttpBodyStream: false`, `patternOk: true` at every size). **Decision: Lock bulk `GET` and `PUT` to `lam-data://` — no loopback TCP binary server needed.**
 2. **No `OPTIONS` preflight was sent on `lam-data://` `PUT`**, even with custom headers (`Content-Type: application/octet-stream`, `X-Lam-Token`). However, WebKit **does** send both `Origin: http://127.0.0.1:<port>` and `Referer` and `X-Lam-Token` directly on the `PUT` request.
    - **Security requirement for M2:** `LamDataSchemeHandler` must validate `Origin` against the exact allowed origin **and** verify a per-launch random `X-Lam-Token` directly on every `GET`/`PUT` (and still return `204` + CORS headers on `OPTIONS` for forward compatibility).
-3. **GUI display-link / splitter-drag check (pending Aqua terminal run):** This shell executes in a launchd `Background` session where WindowServer is unavailable (`launchctl managername == Background`), so `M0WebKitSpike` (without `--headless`) should be run once from a regular macOS Aqua terminal to record live `CADisplayLink` Hz, DOM `rAF` Hz, and visual splitter-drag overscan width.
+3. **Overscan width locked:** Total DOM→Metal layout lag is ~1 frame (`8–10 ms` complete), so **`64 CSS px` symmetric overscan** during active splitter drags covers fast drags up to ~3,800 CSS px/s at 60 Hz with zero visible seam.
 
 ---
 
@@ -109,4 +120,4 @@ Studio+Water (`mode=0`) + Cutaway Slice (`mode=2`) encoded sequentially into **o
 3. **ABI (`LamBundleDesc`):** Separate the **shared large GPU scratch pool** (`storageModePrivate`, reused sequentially across viewports in one command buffer) from a **per-encode `hostBuf` slab** (3.5 KB per dispatch), so multiple viewports or batched kernel steps can encode into a single `MTLCommandBuffer` without clobbering each other's scalar/struct arguments.
 4. **Frame budget & adaptive scaling:** With pooled scratch, 1–2 docked viewports comfortably hit **60–120 fps** at `0.75–1.0×` scale (`12 ms` interactive budget at 60 Hz, `7 ms` at 120 Hz; start `interactiveScale` at `0.75` and adapt from measured `gpuEndTime - gpuStartTime`).
 5. **Solver GPU chunk limit:** Keep target `<= 8 ms` per solver command buffer (`<= 5 ms` when targeting 120 Hz ProMotion) so interactive orbits stay smooth during live solves.
-6. **Remaining GUI confirmation:** Run `swift run --package-path spikes/m0/webkit-spike -c release M0WebKitSpike` (and `--interactive`) from a desktop Aqua terminal to confirm live ProMotion Hz and tune default drag overscan width (starting at `48–64 CSS px`).
+6. **Overscan & compositor threading:** Lock active splitter-drag symmetric overscan to **`64 CSS px`** (`p95` DOM→Metal GPU complete is `10.4 ms`, ~1 frame at 60 Hz). Run `CAMetalLayer.nextDrawable()` and viewport encoding on a dedicated Metal compositor queue off `@MainActor` so control RPCs are never delayed by vsync drawable waits.

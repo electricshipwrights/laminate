@@ -2599,6 +2599,7 @@ func (c *scalaLayChecker) assembleCorpus() (*Corpus, error) {
 						DimParams:  dimParams,
 						Params:     kParams,
 						ReturnType: c.layTypeToASTTypeExpr(sig.retType),
+						Render:     dd.Render.Clone(),
 						Body:       sig.decl.Body.Clone(),
 						StartByte:  dd.StartByte,
 						EndByte:    dd.EndByte,

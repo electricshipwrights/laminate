@@ -51,7 +51,7 @@ Commands:
   primitives   List the 34 .lam value primitives + .lay stage primitives and their reverse-mode AD status
   check        Verify acyclic DAG, shape/kernel types, fault parity (G6), and optional -grad central FD (G4) (-backend vm|c|c-emu|metal|both|all)
   stats        Report static ledger (L_compute + L_plumbing), .lay stage dispatches/DRAM/peak RAM, and dynamic op cost (W_dyn)
-  compile      Compile a typed .lay package to Swift 6 bindings (-target swift) or standalone C99 (-O3) and Apple Metal
+  compile      Compile a typed .lay package to Swift 6 (-target swift), Web/Metal bundle (-target web), or C99/Metal bench
   grad         Print paste-safe @synthesized reverse-mode AD inspection dumps (Tape, Grad, .fwd, .bwd, .vjp) for @grad functions`)
 }
 
@@ -366,14 +366,57 @@ func cmdStats(args []string) error {
 func cmdCompile(args []string) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	corpusPath := fs.String("corpus", "", "path to .lay corpus (may also be passed as positional argument)")
-	targetFlag := fs.String("target", "", "compilation target: \"\" / \"bench\" (C99 + Metal benchmark binaries) or \"swift\" (typed Swift 6 Metal bindings, C8/G1/G7)")
+	targetFlag := fs.String("target", "", "compilation target: \"\" / \"bench\" (C99 + Metal benchmark binaries), \"swift\" (typed Swift 6 Metal bindings, C8/G1/G7), or \"web\" (manifest.json + TS/JS + Metal/C99 C-ABI bundle)")
 	swiftType := fs.String("swift-type", "", "optional Swift module runner struct name for -target swift (defaults to <PascalPkg>Kernels)")
-	entry := fs.String("entry", "", "kernel name (required for C99/Metal benchmark mode; optional filter for -target swift)")
+	bundleName := fs.String("bundle", "", "optional bundle name for -target web (defaults to first package stem)")
+	buildPlugin := fs.Bool("plugin", false, "for -target web, also compile libkernels.dylib into -out for dynamic loading by lam-app")
+	entry := fs.String("entry", "", "kernel name (required for C99/Metal benchmark mode; optional filter for -target swift / -target web)")
 	dimsSpec := fs.String("dims", "", "optional symbolic dimension hint for synthetic benchmark input.bin, e.g. \"N=1024\" or \"1024\"")
 	outDir := fs.String("out", "/tmp/lam_build", "output directory for generated sources / binaries")
 	if err := fs.Parse(reorderFlagsBeforePositional(fs, args)); err != nil {
 		return err
 	}
+	targetMode := strings.ToLower(strings.TrimSpace(*targetFlag))
+
+	if targetMode == "web" {
+		var paths []string
+		if strings.TrimSpace(*corpusPath) != "" {
+			paths = append(paths, strings.TrimSpace(*corpusPath))
+		}
+		paths = append(paths, fs.Args()...)
+		if len(paths) == 0 {
+			paths = []string{"corpus.lay"}
+		}
+		corpora := make([]*ast.Corpus, 0, len(paths))
+		for _, p := range paths {
+			c, err := loadCorpus(p)
+			if err != nil {
+				return err
+			}
+			corpora = append(corpora, c)
+		}
+		wb, err := lam.WriteWebBundle(corpora, lam.CompileWebOptions{
+			BundleName:  strings.TrimSpace(*bundleName),
+			EntryFilter: strings.TrimSpace(*entry),
+			BuildPlugin: *buildPlugin,
+		}, *outDir)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Compiled Web/Metal bundle %q into %s:\n", wb.BundleName, *outDir)
+		fmt.Printf("  Provenance:   lam %s | Source-SHA256: %s\n", wb.Provenance.CompilerVersion, wb.Provenance.SourceSHA256)
+		fmt.Printf("  Kernels:      [%s] (%d Metal stage shaders, %d C99 units)\n",
+			strings.Join(wb.KernelNames, ", "), len(wb.StageNames), len(wb.CFiles))
+		fmt.Printf("  Manifest:     %s/manifest.json\n", *outDir)
+		fmt.Printf("  TS / JS:      %s/kernels.d.ts, %s/kernels.js\n", *outDir, *outDir)
+		fmt.Printf("  Metal source: %s/kernels.metal (%d lines)\n", *outDir, strings.Count(wb.MetalSource, "\n"))
+		fmt.Printf("  Registry:     %s/lam_bundle_registry.m\n", *outDir)
+		if *buildPlugin {
+			fmt.Printf("  Plugin dylib: %s/libkernels.dylib\n", *outDir)
+		}
+		return nil
+	}
+
 	cPath := strings.TrimSpace(*corpusPath)
 	if cPath != "" && fs.NArg() > 0 {
 		return fmt.Errorf("unexpected extra argument(s) %v alongside -corpus %q", fs.Args(), cPath)
@@ -390,7 +433,6 @@ func cmdCompile(args []string) error {
 		cPath = "corpus.lay"
 	}
 
-	targetMode := strings.ToLower(strings.TrimSpace(*targetFlag))
 	if targetMode == "swift" {
 		c, err := loadCorpus(cPath)
 		if err != nil {
@@ -413,7 +455,7 @@ func cmdCompile(args []string) error {
 		return nil
 	}
 	if targetMode != "" && targetMode != "bench" {
-		return fmt.Errorf("unsupported -target %q (expected \"swift\" or \"bench\")", *targetFlag)
+		return fmt.Errorf("unsupported -target %q (expected \"swift\", \"web\", or \"bench\")", *targetFlag)
 	}
 	if *entry == "" {
 		return fmt.Errorf("-entry <kernel_selector> is required")

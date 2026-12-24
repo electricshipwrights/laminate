@@ -1870,6 +1870,12 @@ func (c *scalaLayChecker) resolveDefSignature(
 		}
 	}
 
+	if dd.Render != nil {
+		if err := validateRenderSpec(dd, allTypeParams, params, retTy); err != nil {
+			return nil, err
+		}
+	}
+
 	return &scalaLayDefSig{
 		pkg:         lp,
 		decl:        dd,
@@ -1883,4 +1889,147 @@ func (c *scalaLayChecker) resolveDefSignature(
 		retType:     retTy,
 		rawBody:     dd.Body.Clone(),
 	}, nil
+}
+
+func resolveRenderFieldPathType(params []LayStructField, path string) (LayType, error) {
+	segs := strings.Split(path, ".")
+	var cur LayType
+	found := false
+	for _, p := range params {
+		if p.Name == segs[0] {
+			cur = p.Type.Deref()
+			found = true
+			break
+		}
+	}
+	if !found {
+		return LayType{}, fmt.Errorf("unknown parameter %q in path %q", segs[0], path)
+	}
+	for i := 1; i < len(segs); i++ {
+		if cur.Kind != LayStruct && cur.Kind != LayContainer {
+			return LayType{}, fmt.Errorf("cannot access field %q on non-struct type '%s' in path %q", segs[i], cur.String(), path)
+		}
+		matched := false
+		for _, f := range cur.Fields {
+			if f.Name == segs[i] {
+				cur = f.Type.Deref()
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return LayType{}, fmt.Errorf("struct '%s' has no field %q in path %q", cur.String(), segs[i], path)
+		}
+	}
+	return cur, nil
+}
+
+func countF32LeavesOnly(t LayType) (int, bool) {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32:
+		return 1, true
+	case LayStruct:
+		total := 0
+		for _, f := range t.Fields {
+			n, ok := countF32LeavesOnly(f.Type)
+			if !ok {
+				return 0, false
+			}
+			total += n
+		}
+		return total, total > 0
+	case LayTuple:
+		total := 0
+		for _, e := range t.Elems {
+			n, ok := countF32LeavesOnly(e)
+			if !ok {
+				return 0, false
+			}
+			total += n
+		}
+		return total, total > 0
+	case LayArr:
+		if t.Elem == nil || t.ArrLen <= 0 {
+			return 0, false
+		}
+		n, ok := countF32LeavesOnly(*t.Elem)
+		return n * t.ArrLen, ok
+	default:
+		return 0, false
+	}
+}
+
+func validateRenderSpec(dd *scalaLayDefDecl, typeParams []ScalaTypeParam, params []LayStructField, retTy LayType) error {
+	rs := dd.Render
+	if !dd.IsKernel {
+		return fmt.Errorf("%s:%d:%d: '@render' is only allowed on 'kernel def' declarations", dd.File, rs.Line, rs.Col)
+	}
+	rt := retTy.Deref()
+	if rt.Kind != LayBuf || rt.Elem == nil {
+		return fmt.Errorf("%s:%d:%d: '@render kernel def %s' must return 'Buf[Vec3[F32], N]' or 'Buf[Vec4[F32], N]', got '%s'",
+			dd.File, rs.Line, rs.Col, dd.Name, rt.String())
+	}
+	if rt.Dim.IntVal > 0 || rt.Dim.Sym == "" {
+		return fmt.Errorf("%s:%d:%d: '@render kernel def %s' return buffer dimension must be a single symbolic dim parameter (e.g. 'N'), got '%s'",
+			dd.File, rs.Line, rs.Col, dd.Name, rt.Dim.String())
+	}
+	pixDim := rt.Dim.Sym
+	dimFound := false
+	for _, tp := range typeParams {
+		if tp.Name == pixDim && tp.Bound == ScalaBoundDim {
+			dimFound = true
+			break
+		}
+	}
+	if !dimFound {
+		return fmt.Errorf("%s:%d:%d: '@render kernel def %s' return buffer dim %q must be a symbolic dimension parameter of the kernel",
+			dd.File, rs.Line, rs.Col, dd.Name, pixDim)
+	}
+	rs.PixelDim = pixDim
+
+	wantChannels := 3
+	if rs.Format == "rgba32f" {
+		wantChannels = 4
+	}
+	ch, onlyF32 := countF32LeavesOnly(*rt.Elem)
+	if !onlyF32 || ch != wantChannels {
+		return fmt.Errorf("%s:%d:%d: '@render(format = %s)' on kernel %s requires return element type with exactly %d F32 leaves, got '%s'",
+			dd.File, rs.Line, rs.Col, strings.ToUpper(rs.Format), dd.Name, wantChannels, rt.Elem.String())
+	}
+
+	checkPath := func(label, path string, want LayTypeKind, wantName string) error {
+		t, err := resolveRenderFieldPathType(params, path)
+		if err != nil {
+			return fmt.Errorf("%s:%d:%d: '@render' %s: %w", dd.File, rs.Line, rs.Col, label, err)
+		}
+		if t.Kind != want {
+			return fmt.Errorf("%s:%d:%d: '@render' %s path %q has type '%s', expected '%s'",
+				dd.File, rs.Line, rs.Col, label, path, t.String(), wantName)
+		}
+		return nil
+	}
+	if err := checkPath("width", rs.WidthPath, LayI32, "I32"); err != nil {
+		return err
+	}
+	if err := checkPath("height", rs.HeightPath, LayI32, "I32"); err != nil {
+		return err
+	}
+	if rs.JitterXPath != "" {
+		if err := checkPath("jitter.x", rs.JitterXPath, LayF32, "F32"); err != nil {
+			return err
+		}
+		if err := checkPath("jitter.y", rs.JitterYPath, LayF32, "F32"); err != nil {
+			return err
+		}
+	}
+	if rs.OutputLinearPath != "" {
+		if err := checkPath("outputLinear", rs.OutputLinearPath, LayBool, "Bool"); err != nil {
+			return err
+		}
+	}
+	if rs.ToneMap != nil && rs.ToneMap.Curve == "aces-narkowicz" && rs.ToneMap.Exposure <= 0 {
+		return fmt.Errorf("%s:%d:%d: '@render' AcesNarkowicz exposure must be > 0", dd.File, rs.Line, rs.Col)
+	}
+	return nil
 }

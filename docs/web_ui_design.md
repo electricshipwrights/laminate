@@ -1,6 +1,6 @@
 # Design Spec: Web-Based UIs & Render-Kernel Viewports for Laminate
 
-**Status:** M0 spikes executed on Apple M4 Max (`docs/web_ui_m0_results.md`). ABI, bulk binary transport (`lam-data://`), shader caching (`MTLBinaryArchive`), and pooled-scratch frame budgets are locked; only the Aqua-session visual splitter-drag overscan check remains before starting M1.
+**Status:** M0 spikes complete (`docs/web_ui_m0_results.md`). ABI, bulk binary transport (`lam-data://`), shader caching (`MTLBinaryArchive`), drag overscan (`64 CSS px`), off-main-thread Metal compositor queue, and pooled-scratch frame budgets are locked. M1 implementation in progress.
 
 ### Locked Design Decisions
 1. **Repository**: All components (`lam -target web` codegen, `LamHostKit`, `lam-app`, `@laminate/runtime`) live together inside `electricshipwrights/laminate` so compiler codegen, ABI manifest, native runtime, and JS SDK evolve in lock-step.
@@ -290,7 +290,7 @@ NSWindow.contentView
    - Hidden tabs (`display: none` / zero-area / unmounted) set `visible: false`, dropping that viewport's GPU cost to **0%**.
    - Multiple docked CAD panels (e.g., 4-up quad view or Studio + Cutaway + Adjoint) all composite into **one `CAMetalDrawable`** in **one `MTLCommandBuffer`** per vsync.
 3. **Smooth splitter drag & resize**:
-   - WebKit composites web content from another process, so `presentsWithTransaction` can sync Metal with window resizing but not with a CSS splitter. Instead, during active splitter drags, each viewport renders with **symmetric overscan** (`W' = W + 2·pad`, `H' = H + 2·pad`, scaling `tanHalfFov' = tanHalfFov · H'/H`) so the inner `W × H` camera rays and HTML/SVG overlays stay pixel-identical with zero kernel changes, while `LamPresent.metal` applies an **asymmetric** scissor clip (extending past edges with opaque neighbours and splitting adjacent viewports at the gutter centre). Once idle, `pad` drops to `0` so converged 8-spp stills waste no pixels. M0 sets the overscan width.
+   - WebKit composites web content from another process, so `presentsWithTransaction` can sync Metal with window resizing but not with a CSS splitter. Instead, during active splitter drags, each viewport renders with **symmetric overscan** (`pad = 64 CSS px`, `W' = W + 2·pad`, `H' = H + 2·pad`, scaling `tanHalfFov' = tanHalfFov · H'/H`) so the inner `W × H` camera rays and HTML/SVG overlays stay pixel-identical with zero kernel changes, while `LamPresent.metal` applies an **asymmetric** scissor clip (extending past edges with opaque neighbours and splitting adjacent viewports at the gutter centre). Once idle, `pad` drops to `0` so converged 8-spp stills waste no pixels. Run `CAMetalLayer.nextDrawable()` and viewport encoding on a dedicated compositor queue off `@MainActor` so vsync waits never stall control RPCs.
 4. **Frame budget (locked by M0 on Apple M4 Max, `athena_5365`, 1 spp)**:
    - Pooling the 8 `storageModePrivate` scratch buffers (144 B/px) eliminates ~80% of the unpooled wall time (which was `newBufferWithLength:` page-zeroing):
      - `832×832`: **4.13 ms GPU / 4.35 ms wall** (vs 19.37 ms unpooled)

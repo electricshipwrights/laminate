@@ -103,8 +103,16 @@ LayTopDecl    := 'case' 'class' UpperIdent TypeParams? '(' TypedParams? ')' LayC
                | 'type' UpperIdent TypeParams? '=' TypeExpr
                | 'extension' TypeParams? '(' Ident ':' TypeExpr ')' '{' LayDefDecl* '}'
                | 'val' UpperIdent (':' TypeExpr)? '=' Expr
-               | '@grad'? 'kernel'? LayDefDecl
+               | ('@grad' | RenderAnnot)* 'kernel'? LayDefDecl
                | GradBlock
+RenderAnnot    := '@render' '(' RenderArg (',' RenderArg)* ','? ')'
+RenderArg      := 'width' '=' FieldPath
+                | 'height' '=' FieldPath
+                | 'format' '=' ('RGB32F' | 'RGBA32F')
+                | 'jitter' '=' '(' FieldPath ',' FieldPath ')'
+                | 'outputLinear' '=' FieldPath
+                | 'toneMap' '=' ('None' | 'AcesNarkowicz' ('(' 'exposure' '=' FloatLit ','? ')')?)
+FieldPath      := Ident ('.' Ident)*
 LayClassBody  := '{' LayDefDecl* '}'
 LayDefDecl    := 'def' DefName TypeParams? ParamClause* ':' TypeExpr '=' Expr   // `kernel def` requires at least one ParamClause
 TypeParams    := '[' TypeParam (',' TypeParam)* ']'
@@ -536,7 +544,13 @@ grad quad1Img {
 
 ## 8. Host ABI, Typed Swift Codegen, CLI & Cost Ledgers
 
-### 8.1 C99, Metal, & Swift (`-target swift`) Entrypoint Mapping
+### 8.1 C99, Metal, Swift (`-target swift`), & Web (`-target web`) Entrypoint Mapping
+
+- **`@render(...)` kernel metadata:** Top-level `kernel def` declarations in `.lay` may carry `@render(width = <path>, height = <path>, format = RGB32F | RGBA32F, jitter = (<path>, <path>)?, outputLinear = <path>?, toneMap = None | AcesNarkowicz(exposure = <lit>)?)` (combinable with `@grad` in either order). The compiler verifies that:
+  1. The kernel returns `Buf[E, N]` where `N` is a symbolic dimension parameter of the kernel and `E` consists solely of 3 (`RGB32F`) or 4 (`RGBA32F`) `F32` leaves.
+  2. Every dotted `<path>` resolves from a kernel parameter through `case class` fields to the required leaf type: `width` and `height` as `I32`, `jitter` components as `F32`, and `outputLinear` as `Bool`.
+  3. `AcesNarkowicz` exposure is strictly positive.
+  `@render` does not alter kernel codegen; it is emitted into `manifest.json` by `-target web` for zero-copy GPU viewport presentation.
 
 - **CLI entrypoint names:** Flags (`-entry`, `lam check`, `lam stats`) identify kernels directly as `<fn>` (`kochinRw`) or `<fn>.fwd` / `<fn>.bwd` / `<fn>.vjp` (`kochinRw.vjp`).
 - **Injective C99 & Metal symbols (via reserved `__`):**

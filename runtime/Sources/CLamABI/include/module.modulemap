@@ -1,0 +1,4 @@
+module CLamABI {
+    header "lam_bundle_abi.h"
+    export *
+}
