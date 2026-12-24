@@ -71,7 +71,7 @@ export class WKWebViewTransport {
 }
 
 export class LamBuffer {
-  constructor(transport, info) {
+  constructor(transport, info, owned = true) {
     this._transport = transport;
     this.id = info.id;
     this.dtype = info.dtype;
@@ -79,7 +79,8 @@ export class LamBuffer {
     this.length = info.length;
     this.byteLength = info.byteLength;
     this._disposed = false;
-    if (bufferRegistry) {
+    this._owned = !!owned;
+    if (this._owned && bufferRegistry) {
       bufferRegistry.register(this, { transport, id: info.id }, this);
     }
   }
@@ -164,12 +165,32 @@ function encodeOutBuffers(obj) {
   return out;
 }
 
-function wrapOutputBuffers(transport, dict, bufInfos) {
+function wrapOutputBuffers(transport, dict, bufInfos, callerOut) {
   if (!dict || !bufInfos) return dict ?? {};
+  const callerBufById = new Map();
+  const callerIds = new Set();
+  if (callerOut) {
+    for (const v of Object.values(callerOut)) {
+      if (v instanceof LamBuffer) {
+        callerBufById.set(v.id, v);
+        callerIds.add(v.id);
+      } else if (typeof v === "string") {
+        callerIds.add(v);
+      }
+    }
+  }
   const out = { ...dict };
   for (const [k, info] of Object.entries(bufInfos)) {
     if (info && typeof info.id === "string") {
-      out[k] = new LamBuffer(transport, info);
+      if (callerBufById.has(info.id)) {
+        // Reuse the caller's exact LamBuffer instance so GC never disposes a pre-allocated buffer
+        out[k] = callerBufById.get(info.id);
+      } else if (callerIds.has(info.id)) {
+        // Caller passed a raw buffer ID string; wrap non-owning so FinalizationRegistry won't dispose it
+        out[k] = new LamBuffer(transport, info, false);
+      } else {
+        out[k] = new LamBuffer(transport, info, true);
+      }
     }
   }
   return out;
@@ -237,7 +258,7 @@ export class LamRuntime {
           ...(opts.jobId ? { jobId: opts.jobId } : {}),
         });
         return {
-          outputs: wrapOutputBuffers(runtime.transport, res.outputs, res.outputBufs),
+          outputs: wrapOutputBuffers(runtime.transport, res.outputs, res.outputBufs, opts.out),
           gpuMs: res.gpuMs,
           faultBits: res.faultBits,
         };
@@ -251,7 +272,7 @@ export class LamRuntime {
           outBuffers: encodeOutBuffers(opts.out),
         });
         return {
-          outputs: wrapOutputBuffers(runtime.transport, res.outputs, res.outputBufs),
+          outputs: wrapOutputBuffers(runtime.transport, res.outputs, res.outputBufs, opts.out),
           tape: new LamTape(runtime.transport, res.tapeId),
           gpuMs: res.gpuMs,
           faultBits: res.faultBits,
@@ -265,7 +286,7 @@ export class LamRuntime {
           outBuffers: encodeOutBuffers(opts.out),
         });
         return {
-          grads: wrapOutputBuffers(runtime.transport, res.grads, res.gradBufs),
+          grads: wrapOutputBuffers(runtime.transport, res.grads, res.gradBufs, opts.out),
           gpuMs: res.gpuMs,
           faultBits: res.faultBits,
         };
@@ -289,6 +310,7 @@ export class LamRuntime {
 
   async batch(fn, opts = {}) {
     const ops = [];
+    const opCallerOuts = [];
     const invalidateViewports = [];
     const recorder = {
       call(kernel, inputs = {}, callOpts = {}) {
@@ -301,6 +323,7 @@ export class LamRuntime {
           inputs: encodeInputs(inputs),
           outBuffers: encodeOutBuffers(callOpts.out),
         });
+        opCallerOuts.push(callOpts.out);
         return idx;
       },
       invalidateViewport(vp) {
@@ -316,8 +339,8 @@ export class LamRuntime {
       ...(opts.jobId ? { jobId: opts.jobId } : {}),
     });
     return {
-      results: (res.results ?? []).map((item) => ({
-        outputs: wrapOutputBuffers(this.transport, item.outputs, item.outputBufs),
+      results: (res.results ?? []).map((item, i) => ({
+        outputs: wrapOutputBuffers(this.transport, item.outputs, item.outputBufs, opCallerOuts[i]),
         gpuMs: item.gpuMs,
         faultBits: item.faultBits,
       })),

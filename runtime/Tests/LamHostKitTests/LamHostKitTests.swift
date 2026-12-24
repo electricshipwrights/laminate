@@ -380,6 +380,11 @@ final class LamHostKitTests: XCTestCase {
           // Verify buffer output is wrapped as a real LamBuffer instance
           const scaledVals = await rM.outputs.out_0.readFloat64();
           out.scaledFirst = scaledVals[0];
+          // Verify caller-supplied opts.out LamBuffer is returned by exact identity (never double-registered in FinalizationRegistry)
+          const preDst = await lam.alloc("f64", 4);
+          const rReuse = await weighted.call({ xs: buf, w: 2.0 }, { backend: "metal", out: { out_0: preDst } });
+          out.reusedExactIdentity = (rReuse.outputs.out_0 === preDst);
+          await preDst.dispose();
 
           // Mixed hostSync + ordinary batch
           const bRes = await lam.batch(b => {
@@ -457,6 +462,7 @@ final class LamHostKitTests: XCTestCase {
         XCTAssertEqual((out["metalSum"] as? NSNumber)?.doubleValue ?? -1, 24.0, accuracy: 1e-10)
         XCTAssertEqual((out["cSum"] as? NSNumber)?.doubleValue ?? -1, 24.0, accuracy: 1e-10)
         XCTAssertEqual((out["scaledFirst"] as? NSNumber)?.doubleValue ?? -1, 3.0, accuracy: 1e-10)
+        XCTAssertEqual(out["reusedExactIdentity"] as? Bool, true)
         XCTAssertEqual((out["batchSqrt"] as? NSNumber)?.doubleValue ?? -1, 4.0, accuracy: 1e-10)
         XCTAssertEqual((out["batchSum"] as? NSNumber)?.doubleValue ?? -1, 24.0, accuracy: 1e-10)
         // sum(x^2) = 1+4+9+16 = 30 -> primal = 90, dScale = 30, dx[0] = 2 * 3 * 1 = 6

@@ -345,7 +345,8 @@ public final class LamCompositor: @unchecked Sendable {
     private final class FrameSlot {
         var hostSlab: MTLBuffer
         let faultBuf: MTLBuffer
-        var scratchByBundle: [ObjectIdentifier: LamScratchContext] = [:]
+        // Keyed by bundle name so `--watch` reloads evict stale bundles & GPU scratch pools cleanly
+        var scratchByBundle: [String: LamScratchContext] = [:]
 
         init(device: MTLDevice) throws {
             guard let hs = device.makeBuffer(length: 256 * 1024, options: .storageModeShared),
@@ -357,12 +358,11 @@ public final class LamCompositor: @unchecked Sendable {
         }
 
         func scratch(for bundle: LamLoadedBundle) throws -> UnsafeMutableRawPointer {
-            let key = ObjectIdentifier(bundle)
-            if let ctx = scratchByBundle[key] {
+            if let ctx = scratchByBundle[bundle.name], ctx.bundle === bundle {
                 return ctx.ptr
             }
             let ctx = try bundle.makeScratchContext()
-            scratchByBundle[key] = ctx
+            scratchByBundle[bundle.name] = ctx
             return ctx.ptr
         }
     }
@@ -760,7 +760,6 @@ public final class LamCompositor: @unchecked Sendable {
         nextSlotIndex &+= 1
 
         guard let cb = commandQueue.makeCommandBuffer() else {
-            onComplete?()
             throw LamHostError.metalFailure("makeCommandBuffer failed in compositor")
         }
         memset(slot.faultBuf.contents(), 0, 4)
@@ -1004,7 +1003,6 @@ public final class LamCompositor: @unchecked Sendable {
             cbPtr = nil
         } else {
             guard let freshCB = commandQueue.makeCommandBuffer() else {
-                onComplete?()
                 throw LamHostError.metalFailure("makeCommandBuffer failed before composite pass")
             }
             finalCB = freshCB

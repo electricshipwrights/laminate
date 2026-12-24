@@ -105,8 +105,8 @@ public final class LamExecutor: @unchecked Sendable {
     // Reusable 256KB uniform host slab for batched Metal dispatches (grows if needed)
     private var hostSlab: MTLBuffer
     private var faultBuf: MTLBuffer
-    // Per-bundle scratch contexts owned exclusively by `execQueue` (never shared with LamCompositor)
-    private var scratchByBundle: [ObjectIdentifier: LamScratchContext] = [:]
+    // Per-bundle scratch contexts owned exclusively by `execQueue` (keyed by bundle.name so `--watch` reloads evict stale pools)
+    private var scratchByBundle: [String: LamScratchContext] = [:]
 
     public var onProgress: (@Sendable (_ jobId: String, _ step: Int, _ gpuMs: Double) -> Void)?
 
@@ -236,12 +236,11 @@ public final class LamExecutor: @unchecked Sendable {
     }
 
     private func scratchFor(_ bundle: LamLoadedBundle) throws -> UnsafeMutableRawPointer {
-        let key = ObjectIdentifier(bundle)
-        if let ctx = scratchByBundle[key] {
+        if let ctx = scratchByBundle[bundle.name], ctx.bundle === bundle {
             return ctx.ptr
         }
         let ctx = try bundle.makeScratchContext()
-        scratchByBundle[key] = ctx
+        scratchByBundle[bundle.name] = ctx
         return ctx.ptr
     }
 
