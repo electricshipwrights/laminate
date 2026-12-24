@@ -562,17 +562,23 @@ func CompileWebBundle(corpora []*ast.Corpus, opts CompileWebOptions) (*CompiledW
 		return nil, fmt.Errorf("no exported 'kernel def' entrypoints found")
 	}
 
-	// Build manifest.json
+	// Build manifest.json (use non-nil empty slices so JSON always emits [] rather than null)
+	allStages := make([]string, len(mb.allStageNames))
+	copy(allStages, mb.allStageNames)
 	manifest := webManifest{
 		SchemaVersion: 1,
 		BundleName:    bundleName,
-		AllStageNames: append([]string(nil), mb.allStageNames...),
+		AllStageNames: allStages,
 		Structs:       treg.structs,
 		Kernels:       map[string]webManifestKernel{},
 		KernelOrder:   kernelNames,
 	}
 
 	for _, ent := range entries {
+		dimsSlice := make([]string, len(ent.PrimalPlan.DimParams))
+		copy(dimsSlice, ent.PrimalPlan.DimParams)
+		psoSlice := make([]string, len(ent.PrimalKM.StageNames))
+		copy(psoSlice, ent.PrimalKM.StageNames)
 		mk := webManifestKernel{
 			Index:     ent.Index,
 			Selector:  ent.KD.Selector,
@@ -580,8 +586,8 @@ func CompileWebBundle(corpora []*ast.Corpus, opts CompileWebOptions) (*CompiledW
 			HasGrad:   ent.HasGrad,
 			HostSync:  ent.PrimalKM.HasHostSync,
 			HostBytes: alignUpInt(maxInt(16, ent.PrimalKM.HostStructBytes), 16),
-			Dims:      append([]string(nil), ent.PrimalPlan.DimParams...),
-			PSONames:  append([]string(nil), ent.PrimalKM.StageNames...),
+			Dims:      dimsSlice,
+			PSONames:  psoSlice,
 			Inputs:    webManifestParamsFromPlan(treg, ent.PrimalPlan, ent.PrimalKM, false),
 			Outputs:   webManifestParamsFromPlan(treg, ent.PrimalPlan, ent.PrimalKM, true),
 		}
@@ -1071,7 +1077,7 @@ func emitWebObjCDispatchList(
 		if byteOff < 0 {
 			return
 		}
-		fmt.Fprintf(sb, "%s[_enc setBuffer:_scratch->offTableBuf offset:%du atIndex:%d];\n", ind, byteOff, slot)
+		fmt.Fprintf(sb, "%s[_enc setBuffer:(__bridge id<MTLBuffer>)_scratch->offTableBuf offset:%du atIndex:%d];\n", ind, byteOff, slot)
 	}
 	for _, st := range dispatches {
 		di := *dispSeq
@@ -1899,7 +1905,7 @@ func emitWebRegistryObjC(bundleName, manifestJSON string, mb *swiftMetalModuleBu
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device;
     id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)mtl_queue;
     id<MTLBuffer> flt = (__bridge id<MTLBuffer>)fault_mtl_buf;
-    LamWebScratch* scr = (__bridge LamWebScratch*)scratch;
+    LamWebScratch* scr = (LamWebScratch*)scratch;
     const void* const* p = psos;
     switch (kernel_index) {
 `)
@@ -1935,7 +1941,7 @@ func emitWebRegistryObjC(bundleName, manifestJSON string, mb *swiftMetalModuleBu
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device;
     id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)mtl_queue;
     id<MTLBuffer> flt = (__bridge id<MTLBuffer>)fault_mtl_buf;
-    LamWebScratch* scr = (__bridge LamWebScratch*)scratch;
+    LamWebScratch* scr = (LamWebScratch*)scratch;
     const void* const* p = psos;
     switch (kernel_index) {
 `)
@@ -1958,7 +1964,7 @@ func emitWebRegistryObjC(bundleName, manifestJSON string, mb *swiftMetalModuleBu
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device;
     id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)mtl_queue;
     id<MTLBuffer> flt = (__bridge id<MTLBuffer>)fault_mtl_buf;
-    LamWebScratch* scr = (__bridge LamWebScratch*)scratch;
+    LamWebScratch* scr = (LamWebScratch*)scratch;
     const void* const* p = psos;
     switch (kernel_index) {
 `)
@@ -2269,20 +2275,15 @@ const LamBundleDesc* lam_bundle_descriptor(void);
 `
 
 const webObjCRuntimePreamble = `
-@interface LamWebScratch : NSObject {
-@public
-    id<MTLDevice> dev;
-    id<MTLBuffer> offTableBuf;
-    id<MTLBuffer> defaultHostBuf;
-    id<MTLBuffer> redAccBuf;
-    id<MTLBuffer> redActBuf;
-    NSMutableArray<id<MTLBuffer>>* privSlots;
-    NSMutableArray<id<MTLBuffer>>* sharedSlots;
-}
-@end
-
-@implementation LamWebScratch
-@end
+typedef struct {
+    void* dev;            // retained id<MTLDevice>
+    void* offTableBuf;    // retained id<MTLBuffer>
+    void* defaultHostBuf; // retained id<MTLBuffer>
+    void* redAccBuf;      // retained id<MTLBuffer>
+    void* redActBuf;      // retained id<MTLBuffer>
+    void* privSlots;      // retained NSMutableArray<id<MTLBuffer>>*
+    void* sharedSlots;    // retained NSMutableArray<id<MTLBuffer>>*
+} LamWebScratch;
 
 typedef struct {
     int32_t  dimCount;
@@ -2293,38 +2294,47 @@ typedef struct {
     void**   tapeBufs;       // array of retained id<MTLBuffer>
 } LamWebTape;
 
+static void _lam_release_ref(void** slot) {
+    if (slot && *slot) {
+        id obj = (__bridge_transfer id)(*slot);
+        (void)obj;
+        *slot = NULL;
+    }
+}
+
 static void* _lam_create_scratch(void* mtl_device) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device;
     if (!dev) return NULL;
-    LamWebScratch* s = [[LamWebScratch alloc] init];
+    LamWebScratch* s = (LamWebScratch*)calloc(1, sizeof(LamWebScratch));
     if (!s) return NULL;
-    s->dev = dev;
-    s->offTableBuf = [dev newBufferWithBytes:kLamOffTable length:sizeof(kLamOffTable) options:MTLResourceStorageModeShared];
-    s->privSlots = [NSMutableArray array];
-    s->sharedSlots = [NSMutableArray array];
-    return (__bridge_retained void*)s;
+    s->dev = (__bridge_retained void*)dev;
+    id<MTLBuffer> offBuf = [dev newBufferWithBytes:kLamOffTable length:sizeof(kLamOffTable) options:MTLResourceStorageModeShared];
+    s->offTableBuf = (__bridge_retained void*)offBuf;
+    s->privSlots = (__bridge_retained void*)[NSMutableArray array];
+    s->sharedSlots = (__bridge_retained void*)[NSMutableArray array];
+    return (void*)s;
 }
 
 static void _lam_destroy_scratch(void* scratch) {
     if (!scratch) return;
-    LamWebScratch* s = (__bridge_transfer LamWebScratch*)scratch;
-    (void)s;
+    LamWebScratch* s = (LamWebScratch*)scratch;
+    _lam_release_ref(&s->offTableBuf);
+    _lam_release_ref(&s->defaultHostBuf);
+    _lam_release_ref(&s->redAccBuf);
+    _lam_release_ref(&s->redActBuf);
+    _lam_release_ref(&s->privSlots);
+    _lam_release_ref(&s->sharedSlots);
+    _lam_release_ref(&s->dev);
+    free(s);
 }
 
 static void _lam_destroy_tape(void* tape_ptr) {
     if (!tape_ptr) return;
     LamWebTape* t = (LamWebTape*)tape_ptr;
-    if (t->fwdHostBuf) {
-        id<MTLBuffer> hb = (__bridge_transfer id<MTLBuffer>)t->fwdHostBuf;
-        (void)hb;
-        t->fwdHostBuf = NULL;
-    }
+    _lam_release_ref(&t->fwdHostBuf);
     if (t->tapeBufs) {
         for (int32_t i = 0; i < t->tapeBufCount; i++) {
-            if (t->tapeBufs[i]) {
-                id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)t->tapeBufs[i];
-                (void)b;
-            }
+            _lam_release_ref(&t->tapeBufs[i]);
         }
         free(t->tapeBufs);
     }
@@ -2334,24 +2344,30 @@ static void _lam_destroy_tape(void* tape_ptr) {
 
 static id<MTLBuffer> _lam_scratch_default_host(LamWebScratch* s, NSUInteger bytes) {
     if (bytes < 16u) bytes = 16u;
-    if (!s->defaultHostBuf || s->defaultHostBuf.length < bytes) {
-        s->defaultHostBuf = [s->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)s->dev;
+    id<MTLBuffer> cur = s->defaultHostBuf ? (__bridge id<MTLBuffer>)s->defaultHostBuf : nil;
+    if (!cur || cur.length < bytes) {
+        _lam_release_ref(&s->defaultHostBuf);
+        cur = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!cur) return nil;
+        s->defaultHostBuf = (__bridge_retained void*)cur;
     }
-    return s->defaultHostBuf;
+    return cur;
 }
 
 static id<MTLBuffer> _lam_scratch_slot(LamWebScratch* s, int slot, NSUInteger bytes, int shared) {
     if (bytes < 16u) bytes = 16u;
-    NSMutableArray<id<MTLBuffer>>* arr = shared ? s->sharedSlots : s->privSlots;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)s->dev;
+    NSMutableArray<id<MTLBuffer>>* arr = (__bridge NSMutableArray<id<MTLBuffer>>*)(shared ? s->sharedSlots : s->privSlots);
     MTLResourceOptions opts = shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
     while ((int)arr.count <= slot) {
-        id<MTLBuffer> b = [s->dev newBufferWithLength:16u options:opts];
+        id<MTLBuffer> b = [dev newBufferWithLength:16u options:opts];
         if (!b) return nil;
         [arr addObject:b];
     }
     id<MTLBuffer> cur = arr[(NSUInteger)slot];
     if (cur.length < bytes) {
-        cur = [s->dev newBufferWithLength:bytes options:opts];
+        cur = [dev newBufferWithLength:bytes options:opts];
         if (!cur) return nil;
         arr[(NSUInteger)slot] = cur;
     }
@@ -2360,18 +2376,28 @@ static id<MTLBuffer> _lam_scratch_slot(LamWebScratch* s, int slot, NSUInteger by
 
 static id<MTLBuffer> _lam_scratch_red_acc(LamWebScratch* s, NSUInteger bytes) {
     if (bytes < 16u) bytes = 16u;
-    if (!s->redAccBuf || s->redAccBuf.length < bytes) {
-        s->redAccBuf = [s->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)s->dev;
+    id<MTLBuffer> cur = s->redAccBuf ? (__bridge id<MTLBuffer>)s->redAccBuf : nil;
+    if (!cur || cur.length < bytes) {
+        _lam_release_ref(&s->redAccBuf);
+        cur = [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!cur) return nil;
+        s->redAccBuf = (__bridge_retained void*)cur;
     }
-    return s->redAccBuf;
+    return cur;
 }
 
 static id<MTLBuffer> _lam_scratch_red_act(LamWebScratch* s, NSUInteger bytes) {
     if (bytes < 16u) bytes = 16u;
-    if (!s->redActBuf || s->redActBuf.length < bytes) {
-        s->redActBuf = [s->dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)s->dev;
+    id<MTLBuffer> cur = s->redActBuf ? (__bridge id<MTLBuffer>)s->redActBuf : nil;
+    if (!cur || cur.length < bytes) {
+        _lam_release_ref(&s->redActBuf);
+        cur = [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!cur) return nil;
+        s->redActBuf = (__bridge_retained void*)cur;
     }
-    return s->redActBuf;
+    return cur;
 }
 
 // Host-sync Doolittle LU with partial pivoting (matches Swift/C99 reference)

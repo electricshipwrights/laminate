@@ -1,0 +1,433 @@
+import AppKit
+import Foundation
+import WebKit
+
+// MARK: - Origin & Token Policy (§3.4)
+
+public struct LamSecurityPolicy: Sendable {
+    public let allowedOrigin: String
+    public let token: String
+
+    public init(allowedOrigin: String, token: String? = nil) {
+        self.allowedOrigin = Self.normalizeOrigin(allowedOrigin)
+        self.token = token ?? (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    public static func normalizeOrigin(_ raw: String) -> String {
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
+            return raw.lowercased()
+        }
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    public func isAllowed(url: URL?) -> Bool {
+        guard let url = url else { return false }
+        return Self.normalizeOrigin(url.absoluteString) == allowedOrigin
+    }
+
+    public func isAllowedOriginHeader(_ origin: String?) -> Bool {
+        guard let origin = origin, !origin.isEmpty else { return false }
+        return Self.normalizeOrigin(origin) == allowedOrigin
+    }
+}
+
+// MARK: - Bulk Binary Scheme Handler (`lam-data://`)
+
+public final class LamDataSchemeHandler: NSObject, WKURLSchemeHandler {
+    public let policy: LamSecurityPolicy
+    public let buffers: LamBufferTable
+
+    public init(policy: LamSecurityPolicy, buffers: LamBufferTable) {
+        self.policy = policy
+        self.buffers = buffers
+    }
+
+    private func respond(_ task: any WKURLSchemeTask, url: URL, status: Int, contentType: String = "text/plain", body: Data = Data()) {
+        var headers: [String: String] = [
+            "Access-Control-Allow-Origin": policy.allowedOrigin,
+            "Access-Control-Allow-Methods": "GET, PUT, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-Lam-Token",
+            "Cache-Control": "no-store",
+            "Content-Type": contentType,
+            "Content-Length": "\(body.count)",
+        ]
+        if status == 204 {
+            headers.removeValue(forKey: "Content-Type")
+            headers.removeValue(forKey: "Content-Length")
+        }
+        let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        task.didReceive(resp)
+        if !body.isEmpty {
+            task.didReceive(body)
+        }
+        task.didFinish()
+    }
+
+    public func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+        let req = urlSchemeTask.request
+        let url = req.url ?? URL(string: "lam-data://invalid")!
+        let method = (req.httpMethod ?? "GET").uppercased()
+        let origin = req.value(forHTTPHeaderField: "Origin")
+        let referer = req.value(forHTTPHeaderField: "Referer")
+
+        // Enforce origin allowlist (check Origin header; fall back to Referer only for GET if Origin omitted)
+        let originOK: Bool
+        if let o = origin, !o.isEmpty {
+            originOK = policy.isAllowedOriginHeader(o)
+        } else if method == "GET", let r = referer, let rURL = URL(string: r) {
+            originOK = policy.isAllowed(url: rURL)
+        } else {
+            originOK = false
+        }
+
+        if method == "OPTIONS" {
+            if !originOK {
+                respond(urlSchemeTask, url: url, status: 403, body: Data("forbidden origin".utf8))
+                return
+            }
+            respond(urlSchemeTask, url: url, status: 204)
+            return
+        }
+
+        // Require BOTH allowed origin AND per-launch X-Lam-Token on every GET and PUT (§3.4)
+        guard originOK, req.value(forHTTPHeaderField: "X-Lam-Token") == policy.token else {
+            respond(urlSchemeTask, url: url, status: 403, body: Data("forbidden".utf8))
+            return
+        }
+
+        let host = url.host ?? ""
+        let pathParts = url.pathComponents.filter { $0 != "/" }
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let qOffset = Int(comps?.queryItems?.first(where: { $0.name == "offset" })?.value ?? "0") ?? -1
+        let qLenStr = comps?.queryItems?.first(where: { $0.name == "len" })?.value
+        let qLen = qLenStr.flatMap { Int($0) }
+
+        if host == "buf", let bufId = pathParts.first {
+            do {
+                if method == "GET" {
+                    let data = try buffers.readBytes(id: bufId, offset: qOffset, length: qLen)
+                    respond(urlSchemeTask, url: url, status: 200, contentType: "application/octet-stream", body: data)
+                    return
+                }
+                if method == "PUT" {
+                    let body = req.httpBody ?? Data()
+                    let ver = try buffers.writeBytes(id: bufId, offset: qOffset, data: body)
+                    let js = (try? JSONSerialization.data(withJSONObject: ["version": ver])) ?? Data("{}".utf8)
+                    respond(urlSchemeTask, url: url, status: 200, contentType: "application/json", body: js)
+                    return
+                }
+                respond(urlSchemeTask, url: url, status: 405, body: Data("method not allowed".utf8))
+            } catch let err as LamHostError {
+                let code: Int = switch err {
+                case .notFound: 404
+                case .unauthorized: 403
+                default: 400
+                }
+                respond(urlSchemeTask, url: url, status: code, body: Data(err.localizedDescription.utf8))
+            } catch {
+                respond(urlSchemeTask, url: url, status: 500, body: Data(error.localizedDescription.utf8))
+            }
+            return
+        }
+
+        respond(urlSchemeTask, url: url, status: 404, body: Data("unknown resource".utf8))
+    }
+
+    public func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
+}
+
+// MARK: - Static Web Asset Scheme Handler (`lam-app://app/...`)
+
+public final class LamAppSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let rootPath: String
+
+    public init(rootDirectory: String) {
+        self.rootPath = LamBufferTable.canonicalPath(rootDirectory)
+    }
+
+    private static func mimeType(for ext: String) -> String {
+        switch ext.lowercased() {
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "js", "mjs": return "application/javascript; charset=utf-8"
+        case "css": return "text/css; charset=utf-8"
+        case "json": return "application/json; charset=utf-8"
+        case "svg": return "image/svg+xml"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "wasm": return "application/wasm"
+        default: return "application/octet-stream"
+        }
+    }
+
+    public func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+        let url = urlSchemeTask.request.url ?? URL(string: "lam-app://app/")!
+        var rel = url.path
+        if rel.isEmpty || rel == "/" { rel = "/index.html" }
+        let candidate = URL(fileURLWithPath: rootPath).appendingPathComponent(String(rel.dropFirst())).resolvingSymlinksInPath().standardizedFileURL.path
+        guard candidate == rootPath || candidate.hasPrefix(rootPath + "/"),
+              let data = FileManager.default.contents(atPath: candidate) else {
+            let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!
+            urlSchemeTask.didReceive(resp)
+            urlSchemeTask.didReceive(Data("Not Found".utf8))
+            urlSchemeTask.didFinish()
+            return
+        }
+        let mime = Self.mimeType(for: URL(fileURLWithPath: candidate).pathExtension)
+        let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+            "Content-Type": mime,
+            "Content-Length": "\(data.count)",
+            "Cache-Control": "no-store",
+        ])!
+        urlSchemeTask.didReceive(resp)
+        urlSchemeTask.didReceive(data)
+        urlSchemeTask.didFinish()
+    }
+
+    public func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
+}
+
+// MARK: - Control RPC Bridge (`WKScriptMessageHandlerWithReply` + `WKNavigationDelegate`)
+
+@MainActor
+public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
+    public let policy: LamSecurityPolicy
+    public let executor: LamExecutor
+    public let buffers: LamBufferTable
+    public let loader: LamPluginLoader
+    public weak var webView: WKWebView?
+    public var onCustomRPC: (@MainActor (_ method: String, _ params: [String: Any]) async throws -> Any?)?
+
+    public init(policy: LamSecurityPolicy, executor: LamExecutor, buffers: LamBufferTable, loader: LamPluginLoader) {
+        self.policy = policy
+        self.executor = executor
+        self.buffers = buffers
+        self.loader = loader
+        super.init()
+        executor.onProgress = { [weak self] jobId, step, gpuMs in
+            Task { @MainActor in
+                self?.emitEvent(name: "lam:progress", detail: ["jobId": jobId, "step": step, "gpuMs": gpuMs])
+            }
+        }
+    }
+
+    public func bootstrapUserScript() -> WKUserScript {
+        let escapedToken = policy.token
+        let src = """
+        Object.defineProperty(window, "__LAM_HOST_TOKEN__", {
+          value: "\(escapedToken)",
+          writable: false,
+          enumerable: false,
+          configurable: false
+        });
+        """
+        return WKUserScript(source: src, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+
+    public func emitEvent(name: String, detail: [String: Any]) {
+        guard let webView = webView,
+              let data = try? JSONSerialization.data(withJSONObject: detail),
+              let jsonStr = String(data: data, encoding: .utf8) else { return }
+        let js = "window.dispatchEvent(new CustomEvent(\(String(reflecting: name)), { detail: \(jsonStr) }));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    // Enforce allowed origin on navigation (§3.4)
+    public func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        if navigationAction.targetFrame?.isMainFrame ?? true {
+            if policy.isAllowed(url: url) {
+                decisionHandler(.allow)
+            } else {
+                if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    NSWorkspace.shared.open(url)
+                }
+                decisionHandler(.cancel)
+            }
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    public func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor (Any?, String?) -> Void
+    ) {
+        // Security gate: main frame + allowed origin only (§3.4)
+        guard message.frameInfo.isMainFrame,
+              policy.isAllowed(url: message.frameInfo.request.url) else {
+            replyHandler(nil, "Unauthorized origin or non-main frame")
+            return
+        }
+        guard let payload = message.body as? [String: Any],
+              let method = payload["method"] as? String else {
+            replyHandler(nil, "Invalid RPC payload")
+            return
+        }
+        let params = payload["params"] as? [String: Any] ?? payload
+
+        Task { @MainActor in
+            do {
+                let res = try await self.dispatchRPC(method: method, params: params)
+                replyHandler(res ?? ["ok": true], nil)
+            } catch {
+                replyHandler(nil, error.localizedDescription)
+            }
+        }
+    }
+
+    public func dispatchRPC(method: String, params: [String: Any]) async throws -> Any? {
+        switch method {
+        case "host.info":
+            var bundlesOut: [String: Any] = [:]
+            for b in loader.allBundles() {
+                let enc = try JSONEncoder().encode(b.manifest)
+                if let obj = try JSONSerialization.jsonObject(with: enc) as? [String: Any] {
+                    bundlesOut[b.name] = obj
+                }
+            }
+            return [
+                "gpuName": executor.device.name,
+                "allowedOrigin": policy.allowedOrigin,
+                "bundles": bundlesOut,
+            ]
+
+        case "buffer.alloc":
+            let dtype = params["dtype"] as? String ?? "f32"
+            guard let length = (params["length"] as? NSNumber)?.intValue else {
+                throw LamHostError.invalidRequest("buffer.alloc requires integer 'length'")
+            }
+            let elemBytes = (params["elemBytes"] as? NSNumber)?.intValue
+            let info = try buffers.alloc(dtype: dtype, length: length, elemBytes: elemBytes)
+            return [
+                "id": info.id,
+                "dtype": info.dtype,
+                "elemBytes": info.elemBytes,
+                "length": info.length,
+                "byteLength": info.byteLength,
+                "version": info.version,
+            ]
+
+        case "buffer.info":
+            guard let id = params["id"] as? String else { throw LamHostError.invalidRequest("Missing buffer 'id'") }
+            let info = try buffers.info(id: id)
+            return [
+                "id": info.id,
+                "dtype": info.dtype,
+                "elemBytes": info.elemBytes,
+                "length": info.length,
+                "byteLength": info.byteLength,
+                "version": info.version,
+            ]
+
+        case "buffer.dispose":
+            guard let id = params["id"] as? String else { throw LamHostError.invalidRequest("Missing buffer 'id'") }
+            return ["disposed": buffers.dispose(id: id)]
+
+        case "buffer.loadFile":
+            guard let path = params["path"] as? String else { throw LamHostError.invalidRequest("Missing 'path'") }
+            let dtype = params["dtype"] as? String ?? "f32"
+            let offset = (params["offset"] as? NSNumber)?.intValue ?? 0
+            let length = (params["length"] as? NSNumber)?.intValue
+            let info = try buffers.loadFile(pathOrToken: path, dtype: dtype, byteOffset: offset, byteLength: length)
+            return [
+                "id": info.id,
+                "dtype": info.dtype,
+                "elemBytes": info.elemBytes,
+                "length": info.length,
+                "byteLength": info.byteLength,
+                "version": info.version,
+            ]
+
+        case "kernel.call":
+            let req = try parseCallRequest(params)
+            let res = try await executor.call(req)
+            return ["outputs": res.outputs, "gpuMs": res.gpuMs, "faultBits": Int(res.faultBits)]
+
+        case "kernel.batch":
+            guard let rawOps = params["ops"] as? [[String: Any]] else {
+                throw LamHostError.invalidRequest("kernel.batch requires 'ops' array")
+            }
+            let defaultBackend = (params["backend"] as? String).flatMap(LamBackend.init(rawValue:)) ?? .metal
+            let jobId = params["jobId"] as? String
+            let reqs = try rawOps.map { try parseCallRequest($0, defaultBackend: defaultBackend, defaultJobId: jobId) }
+            let results = try await executor.batch(reqs, jobId: jobId)
+            let totalGpu = results.reduce(0.0) { $0 + $1.gpuMs }
+            let orFault = results.reduce(UInt32(0)) { $0 | $1.faultBits }
+            return [
+                "results": results.map { ["outputs": $0.outputs, "gpuMs": $0.gpuMs, "faultBits": Int($0.faultBits)] },
+                "gpuMs": totalGpu,
+                "faultBits": Int(orFault),
+            ]
+
+        case "kernel.fwd":
+            let req = try parseCallRequest(params)
+            let res = try await executor.callFwd(req)
+            return ["outputs": res.outputs, "tapeId": res.tapeId, "gpuMs": res.gpuMs, "faultBits": Int(res.faultBits)]
+
+        case "kernel.bwd":
+            guard let tapeId = params["tapeId"] as? String else {
+                throw LamHostError.invalidRequest("kernel.bwd requires 'tapeId'")
+            }
+            let cots = params["cotangents"] as? [String: Any] ?? [:]
+            let outBufs = params["outBuffers"] as? [String: String] ?? [:]
+            let res = try await executor.callBwd(LamBwdRequest(tapeId: tapeId, cotangents: cots, outBuffers: outBufs))
+            return ["grads": res.outputs, "gpuMs": res.gpuMs, "faultBits": Int(res.faultBits)]
+
+        case "tape.dispose":
+            guard let tapeId = params["tapeId"] as? String else { throw LamHostError.invalidRequest("Missing 'tapeId'") }
+            return ["disposed": executor.destroyTape(id: tapeId)]
+
+        case "job.cancel":
+            guard let jobId = params["jobId"] as? String else { throw LamHostError.invalidRequest("Missing 'jobId'") }
+            executor.cancel(jobId: jobId)
+            return ["ok": true]
+
+        case "host.openFileDialog":
+            let panel = NSOpenPanel()
+            panel.allowsMultipleSelection = (params["multiple"] as? Bool) ?? false
+            panel.canChooseDirectories = (params["directories"] as? Bool) ?? false
+            panel.canChooseFiles = true
+            let resp = panel.runModal()
+            guard resp == .OK else { return ["cancelled": true, "tokens": []] }
+            let items: [[String: String]] = panel.urls.map { u in
+                let tok = buffers.registerApprovedFile(u.path)
+                return ["token": tok, "name": u.lastPathComponent]
+            }
+            return ["cancelled": false, "files": items]
+
+        default:
+            if let custom = onCustomRPC {
+                return try await custom(method, params)
+            }
+            throw LamHostError.invalidRequest("Unknown RPC method '\(method)'")
+        }
+    }
+
+    private func parseCallRequest(
+        _ p: [String: Any],
+        defaultBackend: LamBackend = .metal,
+        defaultJobId: String? = nil
+    ) throws -> LamCallRequest {
+        guard let bundle = p["bundle"] as? String,
+              let kernel = p["kernel"] as? String else {
+            throw LamHostError.invalidRequest("kernel call requires 'bundle' and 'kernel'")
+        }
+        let backendStr = p["backend"] as? String
+        let backend = backendStr.flatMap(LamBackend.init(rawValue:)) ?? defaultBackend
+        var dims: [String: Int32] = [:]
+        if let rawDims = p["dims"] as? [String: NSNumber] {
+            for (k, v) in rawDims { dims[k] = v.int32Value }
+        }
+        let inputs = p["inputs"] as? [String: Any] ?? [:]
+        let outBuffers = p["outBuffers"] as? [String: String] ?? [:]
+        let jobId = (p["jobId"] as? String) ?? defaultJobId
+        return LamCallRequest(bundle: bundle, kernel: kernel, backend: backend, dims: dims, inputs: inputs, outBuffers: outBuffers, jobId: jobId)
+    }
+}
