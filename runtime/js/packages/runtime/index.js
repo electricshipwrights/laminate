@@ -251,6 +251,7 @@ export class LamRuntime {
 
   async batch(fn, opts = {}) {
     const ops = [];
+    const invalidateViewports = [];
     const recorder = {
       call(kernel, inputs = {}, callOpts = {}) {
         const idx = ops.length;
@@ -264,14 +265,209 @@ export class LamRuntime {
         });
         return idx;
       },
+      invalidateViewport(vp) {
+        const id = typeof vp === "string" ? vp : (vp?.id ?? vp?.viewportId);
+        if (id) invalidateViewports.push(id);
+      },
     };
     fn(recorder);
     return await this.transport.rpc("kernel.batch", {
       ops,
       backend: opts.backend ?? "metal",
+      ...(invalidateViewports.length ? { invalidateViewports } : {}),
       ...(opts.jobId ? { jobId: opts.jobId } : {}),
     });
+  }
+
+  async setClearColor(r, g, b, a = 1.0) {
+    await this.transport.rpc("host.setClearColor", { r, g, b, a });
+  }
+
+  async flushLayout(opts = {}) {
+    const dragging = !!opts.dragging;
+    const overscan = dragging ? (opts.overscanCssPx ?? 64) : 0;
+    const rects = [];
+    for (const el of activeViewportElements) {
+      rects.push(el._measureLayout(overscan));
+    }
+    if (rects.length > 0) {
+      await this.transport.rpc("viewport.setLayout", { rects });
+    }
+  }
+}
+
+// --- <lam-viewport> Custom Element & Handle ---
+
+let nextViewportSeq = 1;
+const activeViewportElements = new Set();
+
+export class LamViewportHandle {
+  constructor(runtime, id) {
+    this._runtime = runtime;
+    this.id = id;
+  }
+
+  async setParams(params, opts = {}) {
+    await this._runtime.transport.rpc("viewport.update", {
+      id: this.id,
+      params,
+      ...(opts.interactive !== undefined ? { interactive: !!opts.interactive } : {}),
+    });
+  }
+
+  async setBuffers(buffers) {
+    await this._runtime.transport.rpc("viewport.update", {
+      id: this.id,
+      buffers: encodeOutBuffers(buffers),
+    });
+  }
+
+  async setInteractive(interactive) {
+    await this._runtime.transport.rpc("viewport.update", {
+      id: this.id,
+      interactive: !!interactive,
+    });
+  }
+
+  async invalidate() {
+    await this._runtime.transport.rpc("viewport.invalidate", { id: this.id });
+  }
+
+  async snapshot(opts = {}) {
+    const res = await this._runtime.transport.rpc("viewport.snapshot", {
+      id: this.id,
+      ...(opts.width !== undefined ? { width: opts.width } : {}),
+      ...(opts.height !== undefined ? { height: opts.height } : {}),
+      ...(opts.ssaa !== undefined ? { ssaa: opts.ssaa } : {}),
+      ...(opts.format !== undefined ? { format: opts.format } : {}),
+    });
+    const token = this._runtime.transport._token ?? "";
+    return {
+      ...res,
+      async readBytes() {
+        const resp = await fetch(res.url, {
+          method: "GET",
+          headers: { "X-Lam-Token": token },
+        });
+        if (!resp.ok) throw new Error(`snapshot fetch failed (${resp.status})`);
+        return await resp.arrayBuffer();
+      },
+    };
+  }
+
+  async unbind() {
+    await this._runtime.transport.rpc("viewport.dispose", { id: this.id });
+  }
+}
+
+const BaseHTMLElement = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
+
+export class LamViewportElement extends BaseHTMLElement {
+  constructor() {
+    super();
+    this.viewportId = `vp_${nextViewportSeq++}`;
+    this._runtime = lam;
+    this._isIntersecting = true;
+    this._ro = null;
+    this._io = null;
+  }
+
+  connectedCallback() {
+    if (this.style && !this.style.display) this.style.display = "block";
+    if (this.style) this.style.background = "transparent";
+    activeViewportElements.add(this);
+    this._runtime.transport.rpc("viewport.create", { id: this.viewportId }).catch(() => {});
+
+    if (typeof ResizeObserver !== "undefined") {
+      this._ro = new ResizeObserver(() => {
+        this._runtime.flushLayout().catch(() => {});
+      });
+      this._ro.observe(this);
+    }
+    if (typeof IntersectionObserver !== "undefined") {
+      this._io = new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          this._isIntersecting = e.isIntersecting;
+        }
+        this._runtime.flushLayout().catch(() => {});
+      });
+      this._io.observe(this);
+    }
+    this._runtime.flushLayout().catch(() => {});
+  }
+
+  disconnectedCallback() {
+    activeViewportElements.delete(this);
+    if (this._ro) { this._ro.disconnect(); this._ro = null; }
+    if (this._io) { this._io.disconnect(); this._io = null; }
+    this._runtime.transport.rpc("viewport.dispose", { id: this.viewportId }).catch(() => {});
+  }
+
+  _measureLayout(overscan = 0) {
+    const r = this.getBoundingClientRect();
+    const cs = typeof getComputedStyle !== "undefined" ? getComputedStyle(this) : null;
+    const cornerRadius = cs ? (parseFloat(cs.borderTopLeftRadius) || 0) : 0;
+    const visible = this._isIntersecting && r.width >= 1 && r.height >= 1 && (!cs || (cs.display !== "none" && cs.visibility !== "hidden"));
+    // Intersect with any overflow:hidden/clip ancestors for exact scissor clipping
+    let cx0 = r.left - overscan;
+    let cy0 = r.top - overscan;
+    let cx1 = r.right + overscan;
+    let cy1 = r.bottom + overscan;
+    let p = this.parentElement;
+    while (p && typeof getComputedStyle !== "undefined") {
+      const pcs = getComputedStyle(p);
+      if (pcs.overflow !== "visible" || pcs.overflowX !== "visible" || pcs.overflowY !== "visible") {
+        const pr = p.getBoundingClientRect();
+        cx0 = Math.max(cx0, pr.left);
+        cy0 = Math.max(cy0, pr.top);
+        cx1 = Math.min(cx1, pr.right);
+        cy1 = Math.min(cy1, pr.bottom);
+      }
+      p = p.parentElement;
+    }
+    return {
+      id: this.viewportId,
+      x: r.left,
+      y: r.top,
+      w: r.width,
+      h: r.height,
+      dpr: typeof window !== "undefined" ? (window.devicePixelRatio || 2) : 2,
+      clip: { x: cx0, y: cy0, w: Math.max(0, cx1 - cx0), h: Math.max(0, cy1 - cy0) },
+      cornerRadius,
+      overscan,
+      visible,
+    };
+  }
+
+  async bind(kernel, opts = {}) {
+    await this._runtime.transport.rpc("viewport.bind", {
+      id: this.viewportId,
+      bundle: kernel.bundle,
+      kernel: kernel.name,
+      buffers: encodeOutBuffers(opts.buffers),
+      params: opts.params ?? {},
+      dims: opts.dims ?? {},
+      ...(opts.quality ? { quality: opts.quality } : {}),
+      ...(opts.render ? { render: opts.render } : {}),
+    });
+    await this._runtime.flushLayout();
+    return new LamViewportHandle(this._runtime, this.viewportId);
+  }
+
+  async invalidate() {
+    await this._runtime.transport.rpc("viewport.invalidate", { id: this.viewportId });
+  }
+
+  async snapshot(opts = {}) {
+    return await new LamViewportHandle(this._runtime, this.viewportId).snapshot(opts);
+  }
+}
+
+export function registerViewportElement(tagName = "lam-viewport") {
+  if (typeof customElements !== "undefined" && !customElements.get(tagName)) {
+    customElements.define(tagName, LamViewportElement);
   }
 }
 
 export const lam = new LamRuntime();
+registerViewportElement();

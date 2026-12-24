@@ -39,10 +39,12 @@ public struct LamSecurityPolicy: Sendable {
 public final class LamDataSchemeHandler: NSObject, WKURLSchemeHandler {
     public let policy: LamSecurityPolicy
     public let buffers: LamBufferTable
+    public let snapshots: LamSnapshotStore
 
-    public init(policy: LamSecurityPolicy, buffers: LamBufferTable) {
+    public init(policy: LamSecurityPolicy, buffers: LamBufferTable, snapshots: LamSnapshotStore = LamSnapshotStore()) {
         self.policy = policy
         self.buffers = buffers
+        self.snapshots = snapshots
     }
 
     private func respond(_ task: any WKURLSchemeTask, url: URL, status: Int, contentType: String = "text/plain", body: Data = Data()) {
@@ -133,6 +135,19 @@ public final class LamDataSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
+        if host == "snapshot", let tok = pathParts.first {
+            guard method == "GET" else {
+                respond(urlSchemeTask, url: url, status: 405, body: Data("method not allowed".utf8))
+                return
+            }
+            guard let snap = snapshots.get(token: tok) else {
+                respond(urlSchemeTask, url: url, status: 404, body: Data("snapshot not found".utf8))
+                return
+            }
+            respond(urlSchemeTask, url: url, status: 200, contentType: snap.mime, body: snap.data)
+            return
+        }
+
         respond(urlSchemeTask, url: url, status: 404, body: Data("unknown resource".utf8))
     }
 
@@ -197,14 +212,22 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
     public let executor: LamExecutor
     public let buffers: LamBufferTable
     public let loader: LamPluginLoader
+    public let compositor: LamCompositor?
     public weak var webView: WKWebView?
     public var onCustomRPC: (@MainActor (_ method: String, _ params: [String: Any]) async throws -> Any?)?
 
-    public init(policy: LamSecurityPolicy, executor: LamExecutor, buffers: LamBufferTable, loader: LamPluginLoader) {
+    public init(
+        policy: LamSecurityPolicy,
+        executor: LamExecutor,
+        buffers: LamBufferTable,
+        loader: LamPluginLoader,
+        compositor: LamCompositor? = nil
+    ) {
         self.policy = policy
         self.executor = executor
         self.buffers = buffers
         self.loader = loader
+        self.compositor = compositor
         super.init()
         executor.onProgress = { [weak self] jobId, step, gpuMs in
             Task { @MainActor in
@@ -358,6 +381,9 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
             let jobId = params["jobId"] as? String
             let reqs = try rawOps.map { try parseCallRequest($0, defaultBackend: defaultBackend, defaultJobId: jobId) }
             let results = try await executor.batch(reqs, jobId: jobId)
+            if let invIds = params["invalidateViewports"] as? [String], let comp = compositor {
+                for vid in invIds { comp.invalidate(id: vid) }
+            }
             let totalGpu = results.reduce(0.0) { $0 + $1.gpuMs }
             let orFault = results.reduce(UInt32(0)) { $0 | $1.faultBits }
             return [
@@ -388,6 +414,138 @@ public final class LamRPCBridge: NSObject, WKScriptMessageHandlerWithReply, WKNa
             guard let jobId = params["jobId"] as? String else { throw LamHostError.invalidRequest("Missing 'jobId'") }
             executor.cancel(jobId: jobId)
             return ["ok": true]
+
+        case "host.setClearColor":
+            let r = (params["r"] as? NSNumber)?.doubleValue ?? 0.08
+            let g = (params["g"] as? NSNumber)?.doubleValue ?? 0.09
+            let b = (params["b"] as? NSNumber)?.doubleValue ?? 0.11
+            let a = (params["a"] as? NSNumber)?.doubleValue ?? 1.0
+            compositor?.setClearColor(r: r, g: g, b: b, a: a)
+            return ["ok": true]
+
+        case "viewport.create":
+            guard let id = params["id"] as? String else { throw LamHostError.invalidRequest("Missing viewport 'id'") }
+            compositor?.createViewport(id: id)
+            return ["ok": true]
+
+        case "viewport.dispose":
+            guard let id = params["id"] as? String else { throw LamHostError.invalidRequest("Missing viewport 'id'") }
+            compositor?.disposeViewport(id: id)
+            return ["ok": true]
+
+        case "viewport.setLayout":
+            guard let rawRects = params["rects"] as? [[String: Any]] else {
+                throw LamHostError.invalidRequest("viewport.setLayout requires 'rects' array")
+            }
+            let layouts: [LamViewportLayout] = rawRects.compactMap { r in
+                guard let id = r["id"] as? String else { return nil }
+                var clip: LamViewportClip? = nil
+                if let c = r["clip"] as? [String: Any] {
+                    clip = LamViewportClip(
+                        x: (c["x"] as? NSNumber)?.doubleValue ?? 0,
+                        y: (c["y"] as? NSNumber)?.doubleValue ?? 0,
+                        w: (c["w"] as? NSNumber)?.doubleValue ?? 0,
+                        h: (c["h"] as? NSNumber)?.doubleValue ?? 0
+                    )
+                }
+                return LamViewportLayout(
+                    id: id,
+                    x: (r["x"] as? NSNumber)?.doubleValue ?? 0,
+                    y: (r["y"] as? NSNumber)?.doubleValue ?? 0,
+                    w: (r["w"] as? NSNumber)?.doubleValue ?? 0,
+                    h: (r["h"] as? NSNumber)?.doubleValue ?? 0,
+                    dpr: (r["dpr"] as? NSNumber)?.doubleValue ?? Double(webView?.window?.backingScaleFactor ?? 2.0),
+                    clip: clip,
+                    cornerRadius: (r["cornerRadius"] as? NSNumber)?.doubleValue ?? 0,
+                    overscanCssPx: (r["overscan"] as? NSNumber)?.doubleValue ?? 0,
+                    visible: (r["visible"] as? Bool) ?? true,
+                    zIndex: (r["zIndex"] as? NSNumber)?.intValue ?? 0
+                )
+            }
+            compositor?.setLayouts(layouts)
+            return ["ok": true]
+
+        case "viewport.bind":
+            guard let comp = compositor else { throw LamHostError.metalFailure("Compositor unavailable") }
+            guard let id = params["id"] as? String,
+                  let bundle = params["bundle"] as? String,
+                  let kernel = params["kernel"] as? String else {
+                throw LamHostError.invalidRequest("viewport.bind requires 'id', 'bundle', 'kernel'")
+            }
+            let bufs = params["buffers"] as? [String: String] ?? [:]
+            let pVals = params["params"] as? [String: Any] ?? [:]
+            var dims: [String: Int32] = [:]
+            if let rawDims = params["dims"] as? [String: NSNumber] {
+                for (k, v) in rawDims { dims[k] = v.int32Value }
+            }
+            var quality = LamViewportQuality()
+            if let q = params["quality"] as? [String: Any] {
+                let fps = webView?.window?.screen?.maximumFramesPerSecond ?? 60
+                let defBudget = fps > 60 ? 7.0 : 12.0
+                quality = LamViewportQuality(
+                    interactiveScale: (q["interactiveScale"] as? NSNumber)?.doubleValue ?? 0.75,
+                    minInteractiveScale: (q["minInteractiveScale"] as? NSNumber)?.doubleValue ?? 0.35,
+                    maxInteractiveScale: (q["maxInteractiveScale"] as? NSNumber)?.doubleValue ?? 1.0,
+                    idleSamples: (q["idleSamples"] as? NSNumber)?.intValue ?? 8,
+                    budgetMs: (q["budgetMs"] as? NSNumber)?.doubleValue ?? defBudget,
+                    adaptiveScale: (q["adaptiveScale"] as? Bool) ?? true
+                )
+            }
+            var renderOverride: LamViewportRenderConfig? = nil
+            if let ro = params["render"] as? [String: Any],
+               let wp = ro["widthPath"] as? String,
+               let hp = ro["heightPath"] as? String,
+               let pd = ro["pixelDim"] as? String {
+                renderOverride = LamViewportRenderConfig(
+                    format: (ro["format"] as? String) ?? "rgb32f",
+                    widthPath: wp,
+                    heightPath: hp,
+                    pixelDim: pd,
+                    jitterXPath: ro["jitterXPath"] as? String,
+                    jitterYPath: ro["jitterYPath"] as? String,
+                    outputLinearPath: ro["outputLinearPath"] as? String,
+                    fovPath: ro["fovPath"] as? String,
+                    toneMapCurve: (ro["toneMapCurve"] as? String) ?? "aces-narkowicz",
+                    toneMapExposure: (ro["toneMapExposure"] as? NSNumber)?.floatValue ?? 1.12
+                )
+            }
+            try comp.bind(id: id, binding: LamViewportBinding(
+                bundle: bundle, kernel: kernel, buffers: bufs, params: pVals, dims: dims,
+                renderOverride: renderOverride, quality: quality
+            ))
+            return ["ok": true]
+
+        case "viewport.update":
+            guard let comp = compositor else { throw LamHostError.metalFailure("Compositor unavailable") }
+            guard let id = params["id"] as? String else { throw LamHostError.invalidRequest("Missing viewport 'id'") }
+            try comp.update(
+                id: id,
+                params: params["params"] as? [String: Any],
+                buffers: params["buffers"] as? [String: String],
+                interactive: params["interactive"] as? Bool
+            )
+            return ["ok": true]
+
+        case "viewport.invalidate":
+            guard let id = params["id"] as? String else { throw LamHostError.invalidRequest("Missing viewport 'id'") }
+            compositor?.invalidate(id: id)
+            return ["ok": true]
+
+        case "viewport.snapshot":
+            guard let comp = compositor else { throw LamHostError.metalFailure("Compositor unavailable") }
+            guard let id = params["id"] as? String else { throw LamHostError.invalidRequest("Missing viewport 'id'") }
+            let w = (params["width"] as? NSNumber)?.intValue
+            let h = (params["height"] as? NSNumber)?.intValue
+            let ssaa = (params["ssaa"] as? NSNumber)?.intValue ?? 4
+            let fmt = (params["format"] as? String) ?? "png"
+            let res = try comp.snapshot(id: id, width: w, height: h, ssaa: ssaa, format: fmt)
+            return [
+                "token": res.token,
+                "url": "lam-data://snapshot/\(res.token)",
+                "width": res.width,
+                "height": res.height,
+                "byteLength": res.byteLength,
+            ]
 
         case "host.openFileDialog":
             let panel = NSOpenPanel()

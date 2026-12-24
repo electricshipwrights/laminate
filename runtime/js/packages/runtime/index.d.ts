@@ -74,12 +74,78 @@ export interface LamKernelRef<In = Record<string, any>, Out = Record<string, any
   grad(inputs: In, cotangents: Record<string, any>, opts?: LamCallOptions): Promise<{ outputs: Out; grads: Record<string, any>; gpuMs: number; faultBits: number }>;
 }
 
+export interface LamViewportQuality {
+  interactiveScale?: number;
+  minInteractiveScale?: number;
+  maxInteractiveScale?: number;
+  idleSamples?: number;
+  budgetMs?: number;
+  adaptiveScale?: boolean;
+}
+
+export interface LamViewportRenderOverride {
+  format?: "rgb32f" | "rgba32f";
+  widthPath: string;
+  heightPath: string;
+  pixelDim: string;
+  jitterXPath?: string;
+  jitterYPath?: string;
+  outputLinearPath?: string;
+  fovPath?: string;
+  toneMapCurve?: "none" | "aces-narkowicz";
+  toneMapExposure?: number;
+}
+
+export interface LamViewportBindOptions {
+  buffers?: Record<string, LamBuffer<any> | string>;
+  params?: Record<string, any>;
+  dims?: Record<string, number>;
+  quality?: LamViewportQuality;
+  render?: LamViewportRenderOverride;
+}
+
+export interface LamSnapshotOptions {
+  width?: number;
+  height?: number;
+  ssaa?: number;
+  format?: "png" | "rgba8";
+}
+
+export interface LamSnapshotResult {
+  token: string;
+  url: string;
+  width: number;
+  height: number;
+  byteLength: number;
+  readBytes(): Promise<ArrayBuffer>;
+}
+
+export class LamViewportHandle {
+  readonly id: string;
+  setParams(params: Record<string, any>, opts?: { interactive?: boolean }): Promise<void>;
+  setBuffers(buffers: Record<string, LamBuffer<any> | string>): Promise<void>;
+  setInteractive(interactive: boolean): Promise<void>;
+  invalidate(): Promise<void>;
+  snapshot(opts?: LamSnapshotOptions): Promise<LamSnapshotResult>;
+  unbind(): Promise<void>;
+}
+
+export class LamViewportElement extends HTMLElement {
+  readonly viewportId: string;
+  bind(kernel: LamKernelRef<any, any, any>, opts: LamViewportBindOptions): Promise<LamViewportHandle>;
+  invalidate(): Promise<void>;
+  snapshot(opts?: LamSnapshotOptions): Promise<LamSnapshotResult>;
+}
+
+export function registerViewportElement(tagName?: string): void;
+
 export interface LamBatchRecorder {
   call<In, Out, OutBufs>(
     kernel: LamKernelRef<In, Out, OutBufs>,
     inputs: In,
     opts?: LamCallOptions<OutBufs>
   ): number;
+  invalidateViewport(viewport: LamViewportHandle | LamViewportElement | string): void;
 }
 
 export interface LamBatchResult {
@@ -106,6 +172,8 @@ export class LamRuntime {
   alloc<T = number>(dtype: LamDType, length: number, elemBytes?: number): Promise<LamBuffer<T>>;
   wrapBuffer<T = number>(info: LamBufferInfo): LamBuffer<T>;
   cancel(jobId: string): Promise<void>;
+  setClearColor(r: number, g: number, b: number, a?: number): Promise<void>;
+  flushLayout(opts?: { dragging?: boolean; overscanCssPx?: number }): Promise<void>;
   kernel<In = any, Out = any, OutBufs = any>(
     bundle: string,
     name: string,

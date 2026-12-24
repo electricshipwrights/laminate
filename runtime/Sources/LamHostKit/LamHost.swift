@@ -52,12 +52,15 @@ public final class LamHostApp: NSObject, NSApplicationDelegate {
     public let loader: LamPluginLoader
     public let buffers: LamBufferTable
     public let executor: LamExecutor
+    public let snapshots: LamSnapshotStore
+    public let compositor: LamCompositor
     public let policy: LamSecurityPolicy
     public let bridge: LamRPCBridge
     public let dataSchemeHandler: LamDataSchemeHandler
     public var appSchemeHandler: LamAppSchemeHandler?
 
     public private(set) var window: NSWindow?
+    public private(set) var metalHostView: LamMetalHostView?
     public private(set) var webView: WKWebView?
     private var watchTimer: DispatchSourceTimer?
     private var pluginMtimes: [String: Date] = [:]
@@ -73,6 +76,8 @@ public final class LamHostApp: NSObject, NSApplicationDelegate {
         self.loader = LamPluginLoader(device: dev)
         self.buffers = LamBufferTable(device: dev, allowRoots: config.allowRoots)
         self.executor = try LamExecutor(device: dev, commandQueue: queue, loader: loader, buffers: buffers)
+        self.snapshots = LamSnapshotStore()
+        self.compositor = try LamCompositor(device: dev, commandQueue: queue, loader: loader, buffers: buffers, snapshots: snapshots)
 
         let origin: String
         switch config.webSource {
@@ -82,8 +87,8 @@ public final class LamHostApp: NSObject, NSApplicationDelegate {
             origin = "lam-app://app"
         }
         self.policy = LamSecurityPolicy(allowedOrigin: origin)
-        self.dataSchemeHandler = LamDataSchemeHandler(policy: policy, buffers: buffers)
-        self.bridge = LamRPCBridge(policy: policy, executor: executor, buffers: buffers, loader: loader)
+        self.dataSchemeHandler = LamDataSchemeHandler(policy: policy, buffers: buffers, snapshots: snapshots)
+        self.bridge = LamRPCBridge(policy: policy, executor: executor, buffers: buffers, loader: loader, compositor: compositor)
         super.init()
 
         for p in config.pluginPaths {
@@ -130,11 +135,24 @@ public final class LamHostApp: NSObject, NSApplicationDelegate {
             win.title = config.title
             win.isOpaque = false
             win.backgroundColor = .clear
+            let container = NSView(frame: NSRect(origin: .zero, size: rect.size))
+            container.autoresizingMask = [.width, .height]
+
+            let mv = LamMetalHostView(frame: container.bounds, compositor: compositor)
+            mv.autoresizingMask = [.width, .height]
+            container.addSubview(mv)
+            self.metalHostView = mv
+
             wv.autoresizingMask = [.width, .height]
-            win.contentView = wv
+            container.addSubview(wv)
+
+            win.contentView = container
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             self.window = win
+
+            mv.layout()
+            mv.startDisplayLink()
         }
 
         let startURL: URL
