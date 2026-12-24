@@ -587,6 +587,43 @@ func (p KernelParam) Clone() KernelParam {
 	return KernelParam{Type: p.Type.Clone(), Name: p.Name}
 }
 
+// RenderToneMap describes optional host-side tone mapping declared in `@render(..., toneMap = ...)`.
+type RenderToneMap struct {
+	Curve    string  // "none" | "aces-narkowicz"
+	Exposure float64 // > 0 when Curve == "aces-narkowicz"
+}
+
+func (t *RenderToneMap) Clone() *RenderToneMap {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+// RenderSpec stores validated `@render(...)` metadata attached to a `kernel def`.
+type RenderSpec struct {
+	Format           string         // "rgb32f" | "rgba32f"
+	WidthPath        string         // dotted path from kernel parameter to I32 field/param
+	HeightPath       string         // dotted path from kernel parameter to I32 field/param
+	PixelDim         string         // symbolic dim parameter of returned Buf[Vec3/Vec4[F32], N]
+	JitterXPath      string         // optional dotted path to F32
+	JitterYPath      string         // optional dotted path to F32
+	OutputLinearPath string         // optional dotted path to Bool
+	ToneMap          *RenderToneMap // optional host tone map
+	Line             int
+	Col              int
+}
+
+func (r *RenderSpec) Clone() *RenderSpec {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.ToneMap = r.ToneMap.Clone()
+	return &cp
+}
+
 // KernelDecl represents `kernel selector -> ReturnType [ body ]`.
 type KernelDecl struct {
 	Module        string
@@ -597,6 +634,7 @@ type KernelDecl struct {
 	Keywords      []string
 	Params        []KernelParam
 	ReturnType    TypeExpr
+	Render        *RenderSpec
 	Body          Body
 	StartByte     int
 	EndByte       int
@@ -616,6 +654,7 @@ func (k KernelDecl) Clone() KernelDecl {
 		Keywords:      append([]string(nil), k.Keywords...),
 		Params:        params,
 		ReturnType:    k.ReturnType.Clone(),
+		Render:        k.Render.Clone(),
 		Body:          k.Body.Clone(),
 		StartByte:     k.StartByte,
 		EndByte:       k.EndByte,

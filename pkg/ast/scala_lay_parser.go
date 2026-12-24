@@ -236,28 +236,52 @@ func (p *scalaLayParser) parseFile() (*rawScalaLayFile, error) {
 			}
 			rf.Consts = append(rf.Consts, cd)
 		case sTokAnnot:
-			if tok.Text == "synthesized" {
-				return nil, p.errAt(tok, "'@synthesized' blocks are inspection-only 'lam grad' output and cannot appear in source files")
-			}
-			if tok.Text != "grad" {
-				return nil, p.errAt(tok, "unsupported annotation '@%s' in .lay file (only '@grad' is supported)", tok.Text)
-			}
 			startByte := tok.StartByte
-			p.next() // '@grad'
-			p.skipNLs()
+			hasGrad := false
+			var renderSpec *RenderSpec
+			for p.cur().Kind == sTokAnnot {
+				at := p.cur()
+				if at.Text == "synthesized" {
+					return nil, p.errAt(at, "'@synthesized' blocks are inspection-only 'lam grad' output and cannot appear in source files")
+				}
+				switch at.Text {
+				case "grad":
+					if hasGrad {
+						return nil, p.errAt(at, "duplicate '@grad' annotation")
+					}
+					hasGrad = true
+					p.next()
+				case "render":
+					if renderSpec != nil {
+						return nil, p.errAt(at, "duplicate '@render' annotation")
+					}
+					rs, err := p.parseRenderAnnot()
+					if err != nil {
+						return nil, err
+					}
+					renderSpec = rs
+				default:
+					return nil, p.errAt(at, "unsupported annotation '@%s' in .lay file (supported: '@grad', '@render')", at.Text)
+				}
+				p.skipNLs()
+			}
 			isKernel := false
 			if p.cur().Kind == sTokKernel {
 				isKernel = true
 				p.next()
 				p.skipNLs()
 			}
-			if p.cur().Kind != sTokDef {
-				return nil, p.errAt(p.cur(), "'@grad' can only annotate a top-level 'def' or 'kernel def' declaration, got %q", p.cur().Text)
+			if renderSpec != nil && !isKernel {
+				return nil, p.errAt(p.cur(), "'@render' can only annotate a top-level 'kernel def' declaration")
 			}
-			dd, err := p.parseDefDecl(true, isKernel, false, "", startByte)
+			if p.cur().Kind != sTokDef {
+				return nil, p.errAt(p.cur(), "annotation can only precede a top-level 'def' or 'kernel def' declaration, got %q", p.cur().Text)
+			}
+			dd, err := p.parseDefDecl(hasGrad, isKernel, false, "", startByte)
 			if err != nil {
 				return nil, err
 			}
+			dd.Render = renderSpec
 			rf.Defs = append(rf.Defs, dd)
 		case sTokKernel:
 			kTok := p.next()
@@ -1195,6 +1219,181 @@ func (p *scalaLayParser) parseDefDeclFull(hasGrad, isKernel, isInstance, inGradB
 		StartByte:  startByte,
 		EndByte:    p.cur().StartByte,
 	}, nil
+}
+
+func (p *scalaLayParser) parseRenderFieldPath() (string, error) {
+	first, err := p.expect(sTokIdent, "parameter name in '@render' field path")
+	if err != nil {
+		return "", err
+	}
+	parts := []string{first.Text}
+	for p.cur().Kind == sTokDot {
+		p.next()
+		seg, err := p.expect(sTokIdent, "field name after '.' in '@render' field path")
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, seg.Text)
+	}
+	return strings.Join(parts, "."), nil
+}
+
+func (p *scalaLayParser) parseRenderToneMap() (*RenderToneMap, error) {
+	id, err := p.expect(sTokIdent, "toneMap curve ('None' or 'AcesNarkowicz')")
+	if err != nil {
+		return nil, err
+	}
+	switch id.Text {
+	case "None":
+		return &RenderToneMap{Curve: "none"}, nil
+	case "AcesNarkowicz":
+		exp := 1.0
+		if p.cur().Kind == sTokLParen {
+			p.next()
+			p.skipNLs()
+			if p.cur().Kind != sTokRParen {
+				k, err := p.expect(sTokIdent, "'exposure' argument in AcesNarkowicz(...)")
+				if err != nil {
+					return nil, err
+				}
+				if k.Text != "exposure" {
+					return nil, p.errAt(k, "unknown AcesNarkowicz parameter %q (expected 'exposure')", k.Text)
+				}
+				if _, err := p.expect(sTokEq, "'=' after 'exposure'"); err != nil {
+					return nil, err
+				}
+				valTok := p.cur()
+				if valTok.Kind != sTokFloat && valTok.Kind != sTokInt {
+					return nil, p.errAt(valTok, "expected numeric literal for AcesNarkowicz exposure, got %q", valTok.Text)
+				}
+				p.next()
+				v, perr := strconv.ParseFloat(valTok.Text, 64)
+				if perr != nil || v <= 0 {
+					return nil, p.errAt(valTok, "AcesNarkowicz exposure must be a positive number, got %q", valTok.Text)
+				}
+				exp = v
+				p.skipNLs()
+				if p.cur().Kind == sTokComma {
+					p.next()
+					p.skipNLs()
+				}
+			}
+			if _, err := p.expect(sTokRParen, "')' closing AcesNarkowicz(...)"); err != nil {
+				return nil, err
+			}
+		}
+		return &RenderToneMap{Curve: "aces-narkowicz", Exposure: exp}, nil
+	default:
+		return nil, p.errAt(id, "unsupported '@render' toneMap %q (expected 'None' or 'AcesNarkowicz')", id.Text)
+	}
+}
+
+func (p *scalaLayParser) parseRenderAnnot() (*RenderSpec, error) {
+	atTok := p.next() // '@render'
+	if _, err := p.expect(sTokLParen, "'(' after '@render'"); err != nil {
+		return nil, err
+	}
+	spec := &RenderSpec{Line: atTok.Line, Col: atTok.Col}
+	seen := map[string]bool{}
+	p.skipNLs()
+	for p.cur().Kind != sTokRParen && p.cur().Kind != sTokEOF {
+		keyTok, err := p.expect(sTokIdent, "named argument in '@render(...)'")
+		if err != nil {
+			return nil, err
+		}
+		if seen[keyTok.Text] {
+			return nil, p.errAt(keyTok, "duplicate '@render' argument %q", keyTok.Text)
+		}
+		seen[keyTok.Text] = true
+		if _, err := p.expect(sTokEq, "'=' after '@render' argument "+keyTok.Text); err != nil {
+			return nil, err
+		}
+		switch keyTok.Text {
+		case "width":
+			path, err := p.parseRenderFieldPath()
+			if err != nil {
+				return nil, err
+			}
+			spec.WidthPath = path
+		case "height":
+			path, err := p.parseRenderFieldPath()
+			if err != nil {
+				return nil, err
+			}
+			spec.HeightPath = path
+		case "format":
+			ft, err := p.expect(sTokIdent, "pixel format ('RGB32F' or 'RGBA32F')")
+			if err != nil {
+				return nil, err
+			}
+			switch ft.Text {
+			case "RGB32F":
+				spec.Format = "rgb32f"
+			case "RGBA32F":
+				spec.Format = "rgba32f"
+			default:
+				return nil, p.errAt(ft, "unsupported '@render' format %q (expected 'RGB32F' or 'RGBA32F')", ft.Text)
+			}
+		case "jitter":
+			if _, err := p.expect(sTokLParen, "'(' starting jitter pair '(jitterX, jitterY)'"); err != nil {
+				return nil, err
+			}
+			p.skipNLs()
+			jx, err := p.parseRenderFieldPath()
+			if err != nil {
+				return nil, err
+			}
+			p.skipNLs()
+			if _, err := p.expect(sTokComma, "',' in jitter pair"); err != nil {
+				return nil, err
+			}
+			p.skipNLs()
+			jy, err := p.parseRenderFieldPath()
+			if err != nil {
+				return nil, err
+			}
+			p.skipNLs()
+			if _, err := p.expect(sTokRParen, "')' closing jitter pair"); err != nil {
+				return nil, err
+			}
+			spec.JitterXPath = jx
+			spec.JitterYPath = jy
+		case "outputLinear":
+			path, err := p.parseRenderFieldPath()
+			if err != nil {
+				return nil, err
+			}
+			spec.OutputLinearPath = path
+		case "toneMap":
+			tm, err := p.parseRenderToneMap()
+			if err != nil {
+				return nil, err
+			}
+			spec.ToneMap = tm
+		default:
+			return nil, p.errAt(keyTok, "unknown '@render' argument %q (supported: width, height, format, jitter, outputLinear, toneMap)", keyTok.Text)
+		}
+		p.skipNLs()
+		if p.cur().Kind == sTokComma {
+			p.next()
+			p.skipNLs()
+		} else {
+			break
+		}
+	}
+	if _, err := p.expect(sTokRParen, "')' closing '@render(...)'"); err != nil {
+		return nil, err
+	}
+	if spec.WidthPath == "" {
+		return nil, p.errAt(atTok, "'@render' requires 'width = <path>'")
+	}
+	if spec.HeightPath == "" {
+		return nil, p.errAt(atTok, "'@render' requires 'height = <path>'")
+	}
+	if spec.Format == "" {
+		return nil, p.errAt(atTok, "'@render' requires 'format = RGB32F | RGBA32F'")
+	}
+	return spec, nil
 }
 
 func (p *scalaLayParser) parseGradBlock() (scalaLayGradBlock, error) {

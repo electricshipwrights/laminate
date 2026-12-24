@@ -150,6 +150,7 @@ type scalaLayTypeAlias struct {
 
 type scalaLayDefDecl struct {
 	HasGrad    bool
+	Render     *RenderSpec
 	IsKernel   bool
 	IsInstance bool
 	Receiver   string // nominal receiver summary when inside `case class`
