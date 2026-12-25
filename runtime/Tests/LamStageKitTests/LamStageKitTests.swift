@@ -259,7 +259,6 @@ final class LamStageKitTests: XCTestCase {
             terminalCommand: "echo LAM_TERM_OK"
         )
         winCtrl.window.layoutIfNeeded()
-        winCtrl.terminalContainer.enableMetalRendererIfAvailable()
         winCtrl.terminalContainer.startShellIfNeeded()
 
         // Pump main runloop for up to 2.5s waiting for shell output
@@ -268,14 +267,26 @@ final class LamStageKitTests: XCTestCase {
         while Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             let tv = winCtrl.terminalContainer.terminalView
-            text = String(data: tv.getBufferAsData(), encoding: .utf8) ?? ""
+            text = String(data: tv.getTerminal().getBufferAsData(), encoding: .utf8) ?? ""
             if text.contains("LAM_TERM_OK") { break }
         }
         let tv = winCtrl.terminalContainer.terminalView
-        tv.drawMetalFrameNow()
         let tvF = tv.frame
+        // Verify CoreGraphics renders crisp glyphs onto the terminal container
+        let cont = winCtrl.terminalContainer
+        let rep = try XCTUnwrap(cont.bitmapImageRepForCachingDisplay(in: cont.bounds))
+        cont.cacheDisplay(in: cont.bounds, to: rep)
+        var brightPixels = 0
+        if let ptr = rep.bitmapData {
+            let totalBytes = rep.bytesPerRow * rep.pixelsHigh
+            for off in stride(from: 0, to: totalBytes, by: 4) {
+                if ptr[off] > 120 || ptr[off + 1] > 120 || ptr[off + 2] > 120 {
+                    brightPixels += 1
+                }
+            }
+        }
         winCtrl.terminalContainer.terminalView.terminate()
-        XCTAssertTrue(tv.isUsingMetalRenderer)
+        XCTAssertGreaterThan(brightPixels, 50, "Expected rendered terminal glyphs, found only \(brightPixels) bright pixels")
         XCTAssertGreaterThan(tvF.width, 100, "terminalView width collapsed: \(tvF)")
         XCTAssertGreaterThan(tvF.height, 100, "terminalView height collapsed: \(tvF)")
         XCTAssertTrue(text.contains("LAM_TERM_OK"), "Expected shell output, got: \(text)")

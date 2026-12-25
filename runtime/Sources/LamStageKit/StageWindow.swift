@@ -307,8 +307,6 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
         terminalView.nativeBackgroundColor = bg
         terminalView.layer?.backgroundColor = bg.cgColor
         terminalView.caretColor = NSColor(calibratedRed: 0.35, green: 0.78, blue: 0.98, alpha: 1.0)
-        // Bare CLI macOS binaries can miss initial window occlusion notifications before app activation.
-        terminalView.suspendsRenderingWhenNotVisible = false
         terminalView.processDelegate = self
         addSubview(terminalView)
     }
@@ -322,14 +320,6 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
         }
     }
 
-    public func enableMetalRendererIfAvailable() {
-        do {
-            try terminalView.setUseMetal(true)
-        } catch {
-            fputs("[lam-stage] SwiftTerm Metal renderer unavailable, using CoreGraphics: \(error)\n", stderr)
-        }
-    }
-
     public func startShellIfNeeded() {
         guard !started else { return }
         started = true
@@ -339,6 +329,8 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
 
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "CLAUDECODE")
+        env.removeValue(forKey: "CLAUDE_CODE_ENTRYPOINT")
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["LAM_STAGE_SOCKET"] = socketPath
@@ -360,7 +352,7 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
                 let deadline = Date().addingTimeInterval(1.5)
                 while !Task.isCancelled {
                     guard let self else { return }
-                    let buf = String(data: self.terminalView.getBufferAsData(), encoding: .utf8) ?? ""
+                    let buf = String(data: self.terminalView.getTerminal().getBufferAsData(), encoding: .utf8) ?? ""
                     let hasOutput = !buf.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     if hasOutput || Date() >= deadline {
                         self.terminalView.send(txt: "\(cmd)\n")
@@ -376,9 +368,6 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
     public nonisolated func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     public nonisolated func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
     public nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-    public nonisolated func processFailedToStart(source: LocalProcessTerminalView, error: LocalProcessError) {
-        fputs("[lam-stage] Embedded terminal failed to start: \(error)\n", stderr)
-    }
     public nonisolated func processTerminated(source: TerminalView, exitCode: Int32?) {
         fputs("[lam-stage] Embedded terminal exited (code=\(exitCode.map(String.init) ?? "nil"))\n", stderr)
         Task { @MainActor in
@@ -419,6 +408,7 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
             defer: false
         )
         window.title = title
+        window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
 
         self.splitView = NSSplitView(frame: NSRect(origin: .zero, size: rect.size))
@@ -511,7 +501,6 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
         NSApplication.shared.activate(ignoringOtherApps: true)
         metalView.startDisplayLink()
         if terminalVisible {
-            terminalContainer.enableMetalRendererIfAvailable()
             terminalContainer.startShellIfNeeded()
             window.makeFirstResponder(terminalContainer.terminalView)
         }
@@ -531,7 +520,6 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
             let pos = max(240, totalW - savedTerminalWidth)
             splitView.setPosition(pos, ofDividerAt: 0)
             window.layoutIfNeeded()
-            terminalContainer.enableMetalRendererIfAvailable()
             terminalContainer.startShellIfNeeded()
             window.makeFirstResponder(terminalContainer.terminalView)
         }
