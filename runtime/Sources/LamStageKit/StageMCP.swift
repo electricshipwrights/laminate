@@ -1,5 +1,5 @@
 import Foundation
-import LamHostKit
+import LamCore
 
 /// Backend that executes MCP `tools/call` — either in-process (`StageController`) or over Unix socket (`StageSocketClient`).
 public protocol StageMCPBackend: Sendable {

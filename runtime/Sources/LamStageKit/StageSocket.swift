@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import LamHostKit
+import LamCore
 
 /// Default user-only Unix domain socket path (`chmod 0600`).
 public func defaultStageSocketPath() -> String {

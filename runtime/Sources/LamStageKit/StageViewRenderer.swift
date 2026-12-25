@@ -2,10 +2,116 @@ import AppKit
 import CLamABI
 import CoreGraphics
 import Foundation
-import LamHostKit
+import LamCore
 import Metal
 import QuartzCore
 import simd
+
+public struct LamViewportQuality: Sendable {
+    public var interactiveScale: Double
+    public var minInteractiveScale: Double
+    public var maxInteractiveScale: Double
+    public var idleSamples: Int
+    public var budgetMs: Double
+    public var adaptiveScale: Bool
+    public var jitterTable: [(Float, Float)]?
+
+    public init(
+        interactiveScale: Double = 0.75,
+        minInteractiveScale: Double = 0.35,
+        maxInteractiveScale: Double = 1.0,
+        idleSamples: Int = 8,
+        budgetMs: Double = 12.0,
+        adaptiveScale: Bool = true,
+        jitterTable: [(Float, Float)]? = nil
+    ) {
+        self.interactiveScale = min(max(interactiveScale, minInteractiveScale), maxInteractiveScale)
+        self.minInteractiveScale = minInteractiveScale
+        self.maxInteractiveScale = maxInteractiveScale
+        self.idleSamples = max(1, idleSamples)
+        self.budgetMs = max(2.0, budgetMs)
+        self.adaptiveScale = adaptiveScale
+        self.jitterTable = jitterTable
+    }
+}
+
+public struct LamViewportRenderConfig: Sendable {
+    public var format: String // "rgb32f" | "rgba32f"
+    public var widthPath: String
+    public var heightPath: String
+    public var pixelDim: String
+    public var jitterXPath: String?
+    public var jitterYPath: String?
+    public var outputLinearPath: String?
+    public var fovPath: String?
+    public var toneMapCurve: String // "none" | "aces-narkowicz"
+    public var toneMapExposure: Float
+
+    public init(from manifestRender: LamManifestRender, fovPath: String? = nil) {
+        self.format = manifestRender.format
+        self.widthPath = manifestRender.widthPath
+        self.heightPath = manifestRender.heightPath
+        self.pixelDim = manifestRender.pixelDim
+        self.jitterXPath = manifestRender.jitterXPath
+        self.jitterYPath = manifestRender.jitterYPath
+        self.outputLinearPath = manifestRender.outputLinearPath
+        self.fovPath = fovPath
+        self.toneMapCurve = manifestRender.toneMap?.curve ?? "none"
+        self.toneMapExposure = Float(manifestRender.toneMap?.exposure ?? 1.0)
+    }
+
+    public init(
+        format: String = "rgb32f",
+        widthPath: String,
+        heightPath: String,
+        pixelDim: String,
+        jitterXPath: String? = nil,
+        jitterYPath: String? = nil,
+        outputLinearPath: String? = nil,
+        fovPath: String? = nil,
+        toneMapCurve: String = "aces-narkowicz",
+        toneMapExposure: Float = 1.12
+    ) {
+        self.format = format
+        self.widthPath = widthPath
+        self.heightPath = heightPath
+        self.pixelDim = pixelDim
+        self.jitterXPath = jitterXPath
+        self.jitterYPath = jitterYPath
+        self.outputLinearPath = outputLinearPath
+        self.fovPath = fovPath
+        self.toneMapCurve = toneMapCurve
+        self.toneMapExposure = toneMapExposure
+    }
+}
+
+public struct LamViewportBinding: @unchecked Sendable {
+    public var bundle: String
+    public var kernel: String
+    public var buffers: [String: String]
+    public var params: [String: Any]
+    public var dims: [String: Int32]
+    public var renderOverride: LamViewportRenderConfig?
+    public var quality: LamViewportQuality
+
+    public init(
+        bundle: String,
+        kernel: String,
+        buffers: [String: String] = [:],
+        params: [String: Any] = [:],
+        dims: [String: Int32] = [:],
+        renderOverride: LamViewportRenderConfig? = nil,
+        quality: LamViewportQuality = LamViewportQuality()
+    ) {
+        self.bundle = bundle
+        self.kernel = kernel
+        self.buffers = buffers
+        self.params = params
+        self.dims = dims
+        self.renderOverride = renderOverride
+        self.quality = quality
+    }
+}
 
 public enum StageViewContent: @unchecked Sendable {
     case empty

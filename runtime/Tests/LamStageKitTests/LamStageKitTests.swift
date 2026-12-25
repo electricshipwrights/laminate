@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import LamHostKit
+import LamCore
 import LamStageKit
 import Metal
 import XCTest

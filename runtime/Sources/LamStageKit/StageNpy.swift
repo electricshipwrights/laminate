@@ -1,5 +1,5 @@
 import Foundation
-import LamHostKit
+import LamCore
 import Metal
 
 // MARK: - NumPy .npy (v1.0 / v2.0) Reader & Writer

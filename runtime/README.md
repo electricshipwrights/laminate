@@ -1,14 +1,15 @@
-# Laminate macOS Runtime (`lam-stage` & `lam-app`)
+# Laminate macOS Runtime (`lam-stage` & `LamCore`)
 
-This zero-dependency Swift package provides two native macOS Metal apps built on `LamHostKit`:
+A zero-dependency native macOS Metal runtime for Laminate:
 
-1. **`lam-stage`** — A dynamic multi-window native Metal physics & live-shader stage with CoreText
-   HUD overlays and a built-in MCP server (~10 ms live MSL compile via `MTLDevice.makeLibrary(source:)`).
-   Every visualization opens in its own native macOS window that you can move, resize, full-screen,
-   tile, keep around, or close with `⌘W` while working in your preferred terminal (`Ghostty`, `iTerm`,
-   `claude`, `agy`, `codex`, etc.).
-2. **`lam-app`** — A `WKWebView` + single-layer `CAMetalLayer` underlay host for full web UIs such
-   as Morphable (`examples/laminate`).
+- **`LamCore`** — Pure `Foundation` + `Metal` compute library (`CLamABI`, manifest decoding, COW
+  `MTLBuffer` table with root-scoped file IO, `.lamplugin` `dlopen` loader, Metal/C99 kernel
+  executor).
+- **`lam-stage`** — Dynamic multi-window native Metal physics & live-shader stage with CoreText
+  HUD overlays and a built-in MCP server (~10 ms live MSL compile via `MTLDevice.makeLibrary(source:)`).
+  Every visualization opens in its own native macOS window that you can move, resize, full-screen,
+  tile, keep around, or close with `⌘W` while working in your preferred terminal (`Ghostty`, `iTerm`,
+  `claude`, `agy`, `codex`, etc.).
 
 ---
 
@@ -17,24 +18,23 @@ This zero-dependency Swift package provides two native macOS Metal apps built on
 - **macOS 15+** on Apple Silicon (or Metal-capable Mac)
 - **Xcode Command Line Tools** (`xcode-select --install`) — provides `swift`, `clang`, and Metal
 - **Go 1.22+** (`brew install go`) — for `lam compile -target web -plugin`
-- **Node.js 20+** (`brew install node`) — only needed for `lam-app` + Morphable
 - **Python 3 + NumPy** — only needed if baking reference hull bricks in `laminate-physics`
 
 ---
 
-## 2. `lam-stage`: Multi-Window Metal Stage + MCP
-
-### Build
+## 2. Build
 
 ```bash
 cd ~/projects/laminate/runtime
 swift build --product lam-stage
 ```
 
-Zero third-party SwiftPM dependencies — links only Apple system frameworks (`AppKit`, `Metal`,
-`QuartzCore`, `CoreGraphics`, `CoreText`).
+Zero third-party SwiftPM dependencies and no WebKit — links only Apple system frameworks (`AppKit`,
+`Metal`, `QuartzCore`, `CoreGraphics`, `CoreText`).
 
-### Register `lam-stage` as an MCP server in your agent harness
+---
+
+## 3. Register `lam-stage` as an MCP Server
 
 `lam-stage mcp` speaks stdio MCP (JSON-RPC 2.0) and connects over a user-only Unix socket
 (`$LAM_STAGE_SOCKET`, default `~/Library/Caches/lam-stage/stage.sock`) to the `lam-stage gui`
@@ -75,7 +75,9 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   --context "Focus on catamaran hull resistance optimization"
 ```
 
-### Window & camera controls
+---
+
+## 4. Window & Camera Controls
 
 - **Per-view native macOS windows**: Each `open_view_shader` / `open_view_kernel` call spawns a
   window (cascaded, without stealing keyboard focus from your terminal) or updates an existing
@@ -92,7 +94,9 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   + discovered `laminate-physics` baked bricks in MCP `initialize` instructions so agents don't
   re-download Go or rebuild `lam`.
 
-### MCP tools exposed by `lam-stage`
+---
+
+## 5. MCP Tools
 
 - **File IO & GPU buffers** (root-scoped to `cwd` + `/tmp` + `~/.cache/lam-stage` + `--allow-root`,
   or unrestricted with `--allow-all-files`):
@@ -110,54 +114,3 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `update_view_uniforms`, `set_view_camera`, `set_view_hud` (CoreText title, subtitle, metrics lines, colorbar legend)
   - `list_views`, `tile_views`, `close_view(id)`, `close_all_views`
   - `snapshot(id, width?, height?, ssaa?, out_path?)` — renders a view offscreen to PNG and returns an MCP `image` block directly so multimodal agents can inspect their output and iterate.
-
----
-
-## 3. `lam-app`: Web UI Host (Morphable + `laminate-physics`)
-
-### One-command launcher (Morphable + `laminate-physics`)
-
-Assuming `laminate`, `laminate-physics`, and `morphable-ui` (`feat/laminate-integration`) are
-sibling checkouts with bricks baked (`python3 scripts/bake_reference_bricks.py`):
-
-```bash
-cd ~/projects/morphable-ui
-npm --workspace=@morphable/example-laminate run lam-app
-```
-
-### Manual build & launch
-
-```bash
-cd ~/projects/laminate
-go run ./cmd/lam compile -target web -plugin -bundle sdf_raymarch \
-  -out /tmp/sdf_raymarch.lamplugin \
-  ~/projects/laminate-physics/lam_sdf_brick/sdf_raymarch.lay
-
-cd ~/projects/laminate/runtime
-swift build --product lam-app
-.build/debug/lam-app \
-  --url http://127.0.0.1:5173 \
-  --plugin /tmp/sdf_raymarch.lamplugin \
-  --watch \
-  --title "Laminate Physics Studio" \
-  --width 1400 --height 900
-```
-
-### Connecting an agent harness to Morphable (`morphable-connect`)
-
-Build the local connector once in `~/projects/morphable-ui`:
-
-```bash
-npm --workspace=@morphable/connect run build
-```
-
-Then add it to your harness (e.g. Claude Code):
-
-```bash
-claude mcp add --scope user morphable-laminate -- \
-  node ~/projects/morphable-ui/packages/connect/dist/connect.cjs \
-  --origin http://127.0.0.1:5173
-```
-
-Open the **Chat** panel in `lam-app`, switch to **External AI**, and paste the one-time pairing
-code into your agent conversation.

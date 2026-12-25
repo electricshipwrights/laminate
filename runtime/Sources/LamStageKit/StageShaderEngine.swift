@@ -1,5 +1,5 @@
 import Foundation
-import LamHostKit
+import LamCore
 import Metal
 
 /// Standard MSL prelude auto-prepended to agent-injected shaders unless `raw == true`

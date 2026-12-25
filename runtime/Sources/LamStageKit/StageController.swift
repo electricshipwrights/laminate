@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import LamHostKit
+import LamCore
 import Metal
 import simd
 

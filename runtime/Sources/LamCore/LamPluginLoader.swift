@@ -22,7 +22,7 @@ public final class LamScratchContext: @unchecked Sendable {
 
 /// Holds a loaded Laminate kernel bundle (either dynamically `dlopen`'d `.lamplugin` or statically registered)
 /// along with its compiled Metal compute pipelines. Each execution context (`LamExecutor`, each in-flight
-/// `LamCompositor` slot, and offscreen `snapshot()`) allocates its own isolated `LamScratchContext` via `makeScratchContext()`.
+/// `StageViewRenderer` slot, and offscreen `snapshot()`) allocates its own isolated `LamScratchContext` via `makeScratchContext()`.
 public final class LamLoadedBundle: @unchecked Sendable {
     public let name: String
     public let manifest: LamManifest
