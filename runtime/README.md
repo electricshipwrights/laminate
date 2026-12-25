@@ -47,7 +47,8 @@ The Stage Hub window displays:
 - One-click **Copy `claude mcp add`**, **Copy `codex mcp add`**, and **Copy JSON** buttons pre-filled with the exact `lam-stage` binary path and configured project folders.
 - **Project & Files** picker (`+ Folder…` / `⌘⇧O`, `Open File / 3D…` / `⌘O`, or **drag-and-drop** onto the window) — add project directories on the fly or open `.stl`/`.obj` 3D models (instant native Metal 3D preview + GPU vertex/normal buffers), `.npy` arrays, SDF bricks, `.lamp` plugins, `.lay` files, or any other file to share directly with your agent.
 - **`.lamp` Plugins** list — shows all loaded Laminate (`.lay` → `.lamp`) and MSL shader `.lamp` plugins with one-click **Load `.lamp`…**, **View**, **Reload** (hot-reloads open views), and **Show** (reveal in Finder).
-- Live **Open Views** list (focus, tile, close), GPU buffer stats, and recent MCP tool activity.
+- **Open Views** list — focus, tile, close, plus one-click **Photo** and **● Rec / ■ Stop** video capture per window.
+- **Captures gallery** — lists all captured `.png` photos and H.264 `.mp4` videos with one-click **View** (native photo viewer & `AVPlayerView` video player), **Show** in Finder, and delete.
 
 `lam-stage mcp` speaks stdio MCP (JSON-RPC 2.0) and connects over a user-only Unix socket
 (`$LAM_STAGE_SOCKET`, default `~/Library/Caches/lam-stage/stage.sock`) to the running Stage Hub
@@ -102,6 +103,8 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `⌘W` — close active window (app stays alive for future views)
   - `⌘⇧W` — close all open view windows
   - `⌘⇧T` — auto-tile all open view windows on screen
+  - `⌘⇧P` — capture a PNG photo of the active view into the Captures gallery
+  - `⌘⇧R` — start / stop live H.264 MP4 video recording of the active view
   - `^⌘F` — native macOS Full Screen on any view window
   - `⌘Q` — quit `lam-stage`
 - **Camera**: left-drag to orbit, right-drag / Shift+drag to pan, scroll to zoom, double-click or `R` to reset camera.
@@ -133,4 +136,9 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `open_view_mesh(path, id?, title?, width?, height?, focus?)` — load a `.stl` (binary/ASCII) or `.obj` 3D mesh into GPU vertex/normal buffers and open a native interactive Metal 3D window.
   - `update_view_uniforms`, `set_view_camera`, `set_view_hud` (CoreText title, subtitle, metrics lines, colorbar legend)
   - `list_views`, `tile_views`, `close_view(id)`, `close_all_views`
-  - `snapshot(id, width?, height?, ssaa?, out_path?)` — renders a view offscreen to PNG and returns an MCP `image` block directly so multimodal agents can inspect their output and iterate.
+  - `snapshot(id, width?, height?, ssaa?, out_path?, save_capture?)` — renders a view offscreen to PNG and returns an MCP `image` block directly so multimodal agents can inspect their output and iterate.
+- **Photo & video capture**:
+  - `capture_photo(id?, width?, height?, ssaa?, out_path?)` — captures a PNG photo, saves it to the Captures gallery, and returns metadata + inline PNG image
+  - `start_recording(id?, fps?, width?, height?, out_path?)` / `stop_recording(id?)` — live H.264 MP4 recording of an open view window (captures interactive camera motion & live animations)
+  - `record_video(id?, duration_sec?, fps?, width?, height?, ssaa?, orbit_turns?, out_path?)` — deterministic offscreen H.264 MP4 capture (advances shader time and optionally orbits the camera `orbit_turns` full revolutions)
+  - `list_captures`, `open_capture(id)` — list saved photos/videos and open them in a native preview/player window

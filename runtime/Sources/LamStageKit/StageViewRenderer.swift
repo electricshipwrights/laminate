@@ -130,6 +130,7 @@ public struct StageViewSummary: Sendable {
     public let height: Int
     public let sampleCount: Int
     public let lastGpuMs: Double
+    public let isRecording: Bool
     public let camera: StageOrbitCamera
 
     public func toDictionary() -> [String: Any] {
@@ -143,6 +144,7 @@ public struct StageViewSummary: Sendable {
             "height": height,
             "sampleCount": sampleCount,
             "lastGpuMs": lastGpuMs,
+            "isRecording": isRecording,
             "camera": camera.toDictionary(),
         ]
     }
@@ -410,6 +412,10 @@ public final class StageViewRenderer: @unchecked Sendable {
         let layer: CAMetalLayer
     }
 
+    private struct SendableTextureBox: @unchecked Sendable {
+        let texture: MTLTexture
+    }
+
     private final class FrameSlot: @unchecked Sendable {
         var hostSlab: MTLBuffer
         let faultBuf: MTLBuffer
@@ -481,6 +487,10 @@ public final class StageViewRenderer: @unchecked Sendable {
     private var needsRender: Bool = true
     private var needsComposite: Bool = true
     private var hovered: Bool = false
+    private var activeRecorder: StageVideoRecorder?
+    private var recordingStartedAt: Double = 0
+    private var lastRecordedAt: Double = 0
+    private var captureTex: MTLTexture?
     private var mouseNdc: SIMD2<Float> = .zero
     private var overlayTex: MTLTexture?
     private var overlayKey: String = ""
@@ -724,6 +734,68 @@ public final class StageViewRenderer: @unchecked Sendable {
         return hud.title.isEmpty ? id : hud.title
     }
 
+    public var isRecording: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeRecorder != nil
+    }
+
+    public func startLiveRecording(outputURL: URL, fps: Int = 30, width: Int? = nil, height: Int? = nil) throws {
+        lock.lock()
+        if activeRecorder != nil {
+            lock.unlock()
+            throw LamHostError.invalidRequest("View '\(id)' is already recording")
+        }
+        let w = max(16, ((width ?? lastDisplayW) / 2) * 2)
+        let h = max(16, ((height ?? lastDisplayH) / 2) * 2)
+        lock.unlock()
+
+        let rec = try StageVideoRecorder(outputURL: outputURL, width: w, height: h, fps: fps)
+        try rec.start()
+
+        lock.lock()
+        self.activeRecorder = rec
+        self.recordingStartedAt = CFAbsoluteTimeGetCurrent()
+        self.lastRecordedAt = 0
+        self.needsComposite = true
+        lock.unlock()
+    }
+
+    private func detachActiveRecorder() throws -> StageVideoRecorder {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let rec = activeRecorder else {
+            throw LamHostError.invalidRequest("View '\(id)' is not recording")
+        }
+        activeRecorder = nil
+        needsComposite = true
+        return rec
+    }
+
+    private func currentDisplayAndCamera() -> (w: Int, h: Int, cam: StageOrbitCamera) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (lastDisplayW, lastDisplayH, camera)
+    }
+
+    public func stopLiveRecording() async throws -> StageCaptureItem {
+        let rec = try detachActiveRecorder()
+        // Drain any in-flight live render pass that might still be writing to `rec`
+        renderQueue.sync {}
+        let (dur, frames, bytes) = try await rec.finish()
+        return StageCaptureItem(
+            kind: "video",
+            viewId: id,
+            name: rec.outputURL.lastPathComponent,
+            path: rec.outputURL.path,
+            width: rec.width,
+            height: rec.height,
+            durationSec: dur,
+            frameCount: frames,
+            byteLength: bytes
+        )
+    }
+
     public func summary() -> StageViewSummary {
         lock.lock()
         defer { lock.unlock() }
@@ -749,6 +821,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             height: lastDisplayH,
             sampleCount: sampleCount,
             lastGpuMs: lastGpuMs,
+            isRecording: activeRecorder != nil,
             camera: camera
         )
     }
@@ -770,7 +843,14 @@ public final class StageViewRenderer: @unchecked Sendable {
         lastDisplayW = max(1, Int(Double(drawW) / max(1.0, scale)))
         lastDisplayH = max(1, Int(Double(drawH) / max(1.0, scale)))
         let needR = needsRenderLocked(targetW: drawW, targetH: drawH)
-        guard needR || needsComposite else {
+        let nowTick = CFAbsoluteTimeGetCurrent()
+        let needRecFrame: Bool
+        if let rec = activeRecorder {
+            needRecFrame = (lastRecordedAt == 0) || ((nowTick - lastRecordedAt) >= (1.0 / Double(rec.fps)))
+        } else {
+            needRecFrame = false
+        }
+        guard needR || needsComposite || needRecFrame else {
             lock.unlock()
             inFlightSemaphore.signal()
             return
@@ -941,7 +1021,7 @@ public final class StageViewRenderer: @unchecked Sendable {
 
         lock.lock()
         let isEmpty: Bool
-        let statusLine: String
+        var statusLine: String
         switch content {
         case .empty:
             isEmpty = true; statusLine = ""
@@ -956,6 +1036,20 @@ public final class StageViewRenderer: @unchecked Sendable {
         case .mesh(let m):
             isEmpty = false
             statusLine = "\(m.triangleCount) tris · \(String(format: "%.1f", lastGpuMs)) ms"
+        }
+        let recNow = CFAbsoluteTimeGetCurrent()
+        var recForFrame: StageVideoRecorder? = nil
+        var recPts: Double = 0
+        if let rec = activeRecorder {
+            let elapsed = max(0, recNow - recordingStartedAt)
+            let secs = Int(elapsed)
+            let recTag = String(format: "● REC %02d:%02d", secs / 60, secs % 60)
+            statusLine = statusLine.isEmpty ? recTag : "\(statusLine)  ·  \(recTag)"
+            if lastRecordedAt == 0 || (recNow - lastRecordedAt) >= (1.0 / Double(rec.fps)) {
+                lastRecordedAt = recNow
+                recForFrame = rec
+                recPts = recNow
+            }
         }
         let ovKey = "\(drawW)x\(drawH)@\(Int(scale * 10)):\(isEmpty):\(isHov):\(curHud.title):\(curHud.subtitle):\(curHud.metrics.joined(separator: "|")):\(curHud.colorbar?.label ?? ""):\(curHud.colorbar?.minVal ?? 0):\(curHud.colorbar?.maxVal ?? 0):\(curHud.colorbar?.colormap ?? ""):\(statusLine)"
         if overlayKey != ovKey || overlayTex == nil {
@@ -973,6 +1067,16 @@ public final class StageViewRenderer: @unchecked Sendable {
             overlayKey = ovKey
         }
         let ovTex = overlayTex
+        var capTexToEncode: MTLTexture? = nil
+        if let rec = recForFrame {
+            if captureTex == nil || captureTex?.width != rec.width || captureTex?.height != rec.height {
+                let cd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: rec.width, height: rec.height, mipmapped: false)
+                cd.usage = [.renderTarget, .shaderRead]
+                cd.storageMode = .shared
+                captureTex = device.makeTexture(descriptor: cd)
+            }
+            capTexToEncode = captureTex
+        }
         lock.unlock()
 
         let dispTex = isEmpty ? nil : liveTargets.displayTex
@@ -991,9 +1095,36 @@ public final class StageViewRenderer: @unchecked Sendable {
             enc.endEncoding()
         }
 
+        if let capTex = capTexToEncode {
+            let capRpd = MTLRenderPassDescriptor()
+            capRpd.colorAttachments[0].texture = capTex
+            capRpd.colorAttachments[0].loadAction = .clear
+            capRpd.colorAttachments[0].storeAction = .store
+            capRpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
+            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: capRpd) {
+                var u = (UInt32(dispTex != nil ? 1 : 0), UInt32(ovTex != nil ? 1 : 0), UInt32(0), UInt32(0))
+                enc.setRenderPipelineState(pipelines.compositePSO)
+                enc.setFragmentBytes(&u, length: MemoryLayout.size(ofValue: u), index: 0)
+                enc.setFragmentTexture(dispTex ?? pipelines.fallbackDummyTex, index: 0)
+                enc.setFragmentTexture(ovTex ?? pipelines.fallbackDummyTex, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+            }
+        }
+
         let pinned = pinnedBufIDs
+        let capturedRec = recForFrame
+        let capturedTexBox = capTexToEncode.map { SendableTextureBox(texture: $0) }
+        let capturedPts = recPts
         cmdBuf.addCompletedHandler { [weak self] _ in
             guard let self else { return }
+            if let rec = capturedRec, let tex = capturedTexBox?.texture {
+                let w = tex.width
+                let h = tex.height
+                var bgra = [UInt8](repeating: 0, count: w * h * 4)
+                tex.getBytes(&bgra, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                rec.appendBGRA(bytes: bgra, srcWidth: w, srcHeight: h, ptsSeconds: capturedPts, waitUntilReady: false)
+            }
             for id in pinned { self.buffers.releaseReader(id: id) }
             self.inFlightSemaphore.signal()
         }
@@ -1001,7 +1132,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         cmdBuf.commit()
     }
 
-    // MARK: - Offscreen PNG Snapshot
+    // MARK: - Offscreen PNG Snapshot & Deterministic MP4 Video Capture
 
     public func snapshotPNG(width: Int? = nil, height: Int? = nil, ssaa: Int = 4) async throws -> (data: Data, width: Int, height: Int) {
         try await withCheckedThrowingContinuation { cont in
@@ -1019,14 +1150,92 @@ public final class StageViewRenderer: @unchecked Sendable {
         }
     }
 
+    /// Deterministically renders `durationSec * fps` frames offscreen (optionally orbiting the camera
+    /// by `orbitTurns` full revolutions and advancing shader `time`) and encodes an H.264 `.mp4`.
+    public func recordVideoMP4(
+        outputURL: URL,
+        durationSec: Double = 4.0,
+        fps: Int = 30,
+        width: Int? = nil,
+        height: Int? = nil,
+        ssaa: Int = 1,
+        orbitTurns: Double = 0.0
+    ) async throws -> StageCaptureItem {
+        let (defW, defH, baseCam) = currentDisplayAndCamera()
+
+        let clampedFps = max(1, min(60, fps))
+        let clampedDur = max(0.1, min(60.0, durationSec))
+        let totalFrames = max(2, Int((clampedDur * Double(clampedFps)).rounded()))
+        let outW = max(16, (min(3840, width ?? defW) / 2) * 2)
+        let outH = max(16, (min(2160, height ?? defH) / 2) * 2)
+        let samples = max(1, min(8, ssaa))
+
+        let recorder = try StageVideoRecorder(outputURL: outputURL, width: outW, height: outH, fps: clampedFps)
+        try recorder.start()
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            snapshotQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(throwing: LamHostError.metalFailure("View renderer deallocated"))
+                    return
+                }
+                do {
+                    let slot = try FrameSlot(device: self.device)
+                    let targets = GPUTargets()
+                    let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
+                    outDesc.usage = [.renderTarget, .shaderRead]
+                    outDesc.storageMode = .shared
+                    guard let outTex = self.device.makeTexture(descriptor: outDesc) else {
+                        throw LamHostError.metalFailure("Failed to allocate video capture texture")
+                    }
+                    for idx in 0..<totalFrames {
+                        let pts = Double(idx) / Double(clampedFps)
+                        let frac = Double(idx) / Double(max(1, totalFrames))
+                        var cam = baseCam
+                        if abs(orbitTurns) > 1e-6 {
+                            cam.azimuth += Float(2.0 * Double.pi * orbitTurns * frac)
+                        }
+                        let bgra = try self.renderFrameBGRASync(
+                            outW: outW,
+                            outH: outH,
+                            samples: samples,
+                            timeOverride: Float(pts),
+                            cameraOverride: cam,
+                            frameIndexOverride: UInt32(idx),
+                            statusSuffix: String(format: "video %.1fs", pts),
+                            slot: slot,
+                            targets: targets,
+                            outTex: outTex
+                        )
+                        recorder.appendBGRA(bytes: bgra, srcWidth: outW, srcHeight: outH, ptsSeconds: pts, waitUntilReady: true)
+                    }
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+
+        let (dur, frames, bytes) = try await recorder.finish()
+        return StageCaptureItem(
+            kind: "video",
+            viewId: id,
+            name: outputURL.lastPathComponent,
+            path: outputURL.path,
+            width: outW,
+            height: outH,
+            durationSec: dur,
+            frameCount: frames,
+            byteLength: bytes
+        )
+    }
+
     private func renderSnapshotSync(width: Int?, height: Int?, ssaa: Int) throws -> (data: Data, width: Int, height: Int) {
         lock.lock()
-        let curContent = content
-        let cam = camera
-        let curHud = hud
-        let fNum = frameCounter
         let defW = lastDisplayW
         let defH = lastDisplayH
+        let cam = camera
+        let fNum = frameCounter
         lock.unlock()
 
         let outW = max(16, min(4096, width ?? defW))
@@ -1034,127 +1243,28 @@ public final class StageViewRenderer: @unchecked Sendable {
         let samples = max(1, min(32, ssaa))
         let snapSlot = try FrameSlot(device: device)
         let snapTargets = GPUTargets()
-        let nowT = Float(CFAbsoluteTimeGetCurrent() - startTime)
-
-        let isEmpty: Bool
-        var statusLine = ""
-        switch curContent {
-        case .empty:
-            isEmpty = true
-        case .kernel(let binding, let camPaths):
-            isEmpty = false
-            for sIdx in 0..<samples {
-                guard let cmdBuf = commandQueue.makeCommandBuffer() else {
-                    throw LamHostError.metalFailure("Failed to create snapshot command buffer")
-                }
-                var pinned: [String] = []
-                _ = encodeKernel(
-                    targets: snapTargets,
-                    binding: binding,
-                    camera: cam,
-                    cameraPaths: camPaths,
-                    w: outW,
-                    h: outH,
-                    sampleIndex: sIdx,
-                    interactive: false,
-                    cmdBuf: cmdBuf,
-                    slot: snapSlot,
-                    pinnedBufIDs: &pinned
-                )
-                cmdBuf.commit()
-                cmdBuf.waitUntilCompleted()
-                for id in pinned { buffers.releaseReader(id: id) }
-            }
-            statusLine = "\(samples) spp (snapshot)"
-        case .shader(let sh):
-            isEmpty = false
-            let nSamp = sh.animate ? 1 : samples
-            for sIdx in 0..<nSamp {
-                guard let cmdBuf = commandQueue.makeCommandBuffer() else {
-                    throw LamHostError.metalFailure("Failed to create snapshot command buffer")
-                }
-                var pinned: [String] = []
-                _ = encodeShader(
-                    targets: snapTargets,
-                    shader: sh,
-                    camera: cam,
-                    w: outW,
-                    h: outH,
-                    sampleIndex: sIdx,
-                    frameCounter: fNum,
-                    time: nowT,
-                    mouseNdc: .zero,
-                    interactive: false,
-                    cmdBuf: cmdBuf,
-                    pinnedBufIDs: &pinned
-                )
-                cmdBuf.commit()
-                cmdBuf.waitUntilCompleted()
-                for id in pinned { buffers.releaseReader(id: id) }
-            }
-            statusLine = sh.animate ? "live (snapshot)" : "\(nSamp) spp (snapshot)"
-        case .mesh(let m):
-            isEmpty = false
-            guard let cmdBuf = commandQueue.makeCommandBuffer() else {
-                throw LamHostError.metalFailure("Failed to create mesh snapshot command buffer")
-            }
-            var pinned: [String] = []
-            _ = encodeMesh(
-                targets: snapTargets,
-                mesh: m,
-                camera: cam,
-                w: outW,
-                h: outH,
-                cmdBuf: cmdBuf,
-                pinnedBufIDs: &pinned
-            )
-            cmdBuf.commit()
-            cmdBuf.waitUntilCompleted()
-            for id in pinned { buffers.releaseReader(id: id) }
-            statusLine = "\(m.triangleCount) tris (snapshot)"
-        }
-
-        let ovTex = StageOverlayRenderer.renderTexture(
-            device: device,
-            badge: id,
-            widthPx: outW,
-            heightPx: outH,
-            scale: 1.0,
-            hud: curHud,
-            statusLine: statusLine,
-            isEmpty: isEmpty,
-            isHovered: false
-        )
-
         let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
         outDesc.usage = [.renderTarget, .shaderRead]
         outDesc.storageMode = .shared
-        guard let outTex = device.makeTexture(descriptor: outDesc),
-              let cmdBuf = commandQueue.makeCommandBuffer() else {
+        guard let outTex = device.makeTexture(descriptor: outDesc) else {
             throw LamHostError.metalFailure("Failed to allocate snapshot output texture")
         }
 
-        let dispTex = isEmpty ? nil : snapTargets.displayTex
-        let rpd = MTLRenderPassDescriptor()
-        rpd.colorAttachments[0].texture = outTex
-        rpd.colorAttachments[0].loadAction = .clear
-        rpd.colorAttachments[0].storeAction = .store
-        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
-        if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
-            var u = (UInt32(dispTex != nil ? 1 : 0), UInt32(ovTex != nil ? 1 : 0), UInt32(0), UInt32(0))
-            enc.setRenderPipelineState(pipelines.compositePSO)
-            enc.setFragmentBytes(&u, length: MemoryLayout.size(ofValue: u), index: 0)
-            enc.setFragmentTexture(dispTex ?? pipelines.fallbackDummyTex, index: 0)
-            enc.setFragmentTexture(ovTex ?? pipelines.fallbackDummyTex, index: 1)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            enc.endEncoding()
-        }
-        cmdBuf.commit()
-        cmdBuf.waitUntilCompleted()
+        let nowT = Float(CFAbsoluteTimeGetCurrent() - startTime)
+        let bgra = try renderFrameBGRASync(
+            outW: outW,
+            outH: outH,
+            samples: samples,
+            timeOverride: nowT,
+            cameraOverride: cam,
+            frameIndexOverride: fNum,
+            statusSuffix: "snapshot",
+            slot: snapSlot,
+            targets: snapTargets,
+            outTex: outTex
+        )
 
         let rowBytes = outW * 4
-        var bgra = [UInt8](repeating: 0, count: rowBytes * outH)
-        outTex.getBytes(&bgra, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, outW, outH), mipmapLevel: 0)
         var rgba = [UInt8](repeating: 0, count: bgra.count)
         for i in stride(from: 0, to: bgra.count, by: 4) {
             rgba[i] = bgra[i + 2]
@@ -1183,6 +1293,140 @@ public final class StageViewRenderer: @unchecked Sendable {
             throw LamHostError.metalFailure("PNG encoding failed")
         }
         return (png, outW, outH)
+    }
+
+    private func renderFrameBGRASync(
+        outW: Int,
+        outH: Int,
+        samples: Int,
+        timeOverride: Float,
+        cameraOverride: StageOrbitCamera,
+        frameIndexOverride: UInt32,
+        statusSuffix: String,
+        slot: FrameSlot,
+        targets: GPUTargets,
+        outTex: MTLTexture
+    ) throws -> [UInt8] {
+        lock.lock()
+        let curContent = content
+        let curHud = hud
+        lock.unlock()
+
+        let isEmpty: Bool
+        var statusLine = ""
+        switch curContent {
+        case .empty:
+            isEmpty = true
+        case .kernel(let binding, let camPaths):
+            isEmpty = false
+            for sIdx in 0..<samples {
+                guard let cmdBuf = commandQueue.makeCommandBuffer() else {
+                    throw LamHostError.metalFailure("Failed to create offscreen command buffer")
+                }
+                var pinned: [String] = []
+                _ = encodeKernel(
+                    targets: targets,
+                    binding: binding,
+                    camera: cameraOverride,
+                    cameraPaths: camPaths,
+                    w: outW,
+                    h: outH,
+                    sampleIndex: sIdx,
+                    interactive: false,
+                    cmdBuf: cmdBuf,
+                    slot: slot,
+                    pinnedBufIDs: &pinned
+                )
+                cmdBuf.commit()
+                cmdBuf.waitUntilCompleted()
+                for id in pinned { buffers.releaseReader(id: id) }
+            }
+            statusLine = "\(samples) spp (\(statusSuffix))"
+        case .shader(let sh):
+            isEmpty = false
+            let nSamp = sh.animate ? 1 : samples
+            for sIdx in 0..<nSamp {
+                guard let cmdBuf = commandQueue.makeCommandBuffer() else {
+                    throw LamHostError.metalFailure("Failed to create offscreen command buffer")
+                }
+                var pinned: [String] = []
+                _ = encodeShader(
+                    targets: targets,
+                    shader: sh,
+                    camera: cameraOverride,
+                    w: outW,
+                    h: outH,
+                    sampleIndex: sIdx,
+                    frameCounter: frameIndexOverride,
+                    time: timeOverride,
+                    mouseNdc: .zero,
+                    interactive: false,
+                    cmdBuf: cmdBuf,
+                    pinnedBufIDs: &pinned
+                )
+                cmdBuf.commit()
+                cmdBuf.waitUntilCompleted()
+                for id in pinned { buffers.releaseReader(id: id) }
+            }
+            statusLine = sh.animate ? "live (\(statusSuffix))" : "\(nSamp) spp (\(statusSuffix))"
+        case .mesh(let m):
+            isEmpty = false
+            guard let cmdBuf = commandQueue.makeCommandBuffer() else {
+                throw LamHostError.metalFailure("Failed to create mesh offscreen command buffer")
+            }
+            var pinned: [String] = []
+            _ = encodeMesh(
+                targets: targets,
+                mesh: m,
+                camera: cameraOverride,
+                w: outW,
+                h: outH,
+                cmdBuf: cmdBuf,
+                pinnedBufIDs: &pinned
+            )
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            for id in pinned { buffers.releaseReader(id: id) }
+            statusLine = "\(m.triangleCount) tris (\(statusSuffix))"
+        }
+
+        let ovTex = StageOverlayRenderer.renderTexture(
+            device: device,
+            badge: id,
+            widthPx: outW,
+            heightPx: outH,
+            scale: 1.0,
+            hud: curHud,
+            statusLine: statusLine,
+            isEmpty: isEmpty,
+            isHovered: false
+        )
+
+        guard let cmdBuf = commandQueue.makeCommandBuffer() else {
+            throw LamHostError.metalFailure("Failed to create composite command buffer")
+        }
+        let dispTex = isEmpty ? nil : targets.displayTex
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = outTex
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
+        if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
+            var u = (UInt32(dispTex != nil ? 1 : 0), UInt32(ovTex != nil ? 1 : 0), UInt32(0), UInt32(0))
+            enc.setRenderPipelineState(pipelines.compositePSO)
+            enc.setFragmentBytes(&u, length: MemoryLayout.size(ofValue: u), index: 0)
+            enc.setFragmentTexture(dispTex ?? pipelines.fallbackDummyTex, index: 0)
+            enc.setFragmentTexture(ovTex ?? pipelines.fallbackDummyTex, index: 1)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+        }
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        let rowBytes = outW * 4
+        var bgra = [UInt8](repeating: 0, count: rowBytes * outH)
+        outTex.getBytes(&bgra, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, 0, outW, outH), mipmapLevel: 0)
+        return bgra
     }
 
     // MARK: - Compute Encoders

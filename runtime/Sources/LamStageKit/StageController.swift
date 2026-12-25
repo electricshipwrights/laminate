@@ -168,9 +168,11 @@ public final class StageController: @unchecked Sendable {
     public let commandQueue: MTLCommandQueue
     public let loader: LamPluginLoader
     public let shaderLamps: StageShaderLampRegistry
+    public let captures: StageCaptureStore
     public let buffers: LamBufferTable
     public let executor: LamExecutor
     public let views: StageViewManager
+    public var onOpenCapture: (@MainActor @Sendable (StageCaptureItem) -> Void)?
 
     public init(config: StageConfig = StageConfig()) throws {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -199,6 +201,7 @@ public final class StageController: @unchecked Sendable {
             guiEnabled: config.guiEnabled
         )
         self.shaderLamps = StageShaderLampRegistry(engine: self.views.shaderEngine)
+        self.captures = StageCaptureStore(capturesDir: config.cacheDir.appendingPathComponent("captures", isDirectory: true))
 
         for p in config.pluginPaths {
             if StageShaderLampRegistry.isShaderLamp(directory: p) {
@@ -302,6 +305,93 @@ public final class StageController: @unchecked Sendable {
             stealFocus: true
         )
         renderer.setShader(loaded.compiled, hud: StageHudSpec(title: loaded.name, subtitle: "shader .lamp"))
+    }
+
+    // MARK: - Native Photo & Video Capture
+
+    public func capturePhoto(
+        viewId: String,
+        width: Int? = nil,
+        height: Int? = nil,
+        ssaa: Int = 4,
+        outPath: String? = nil
+    ) async throws -> (item: StageCaptureItem, pngData: Data) {
+        let renderer = try views.renderer(id: viewId)
+        let snap = try await renderer.snapshotPNG(width: width, height: height, ssaa: ssaa)
+        let outURL: URL
+        if let explicit = outPath, !explicit.isEmpty {
+            let resolved = try buffers.resolveApprovedPath(explicit)
+            outURL = URL(fileURLWithPath: resolved)
+            try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } else {
+            outURL = captures.makeOutputURL(viewId: viewId, ext: "png")
+        }
+        try snap.data.write(to: outURL, options: .atomic)
+        let item = captures.add(StageCaptureItem(
+            kind: "photo",
+            viewId: viewId,
+            name: outURL.lastPathComponent,
+            path: outURL.path,
+            width: snap.width,
+            height: snap.height,
+            byteLength: snap.data.count
+        ))
+        return (item, snap.data)
+    }
+
+    public func startLiveRecording(
+        viewId: String,
+        fps: Int = 30,
+        width: Int? = nil,
+        height: Int? = nil,
+        outPath: String? = nil
+    ) throws -> (outputURL: URL, fps: Int) {
+        let renderer = try views.renderer(id: viewId)
+        let outURL: URL
+        if let explicit = outPath, !explicit.isEmpty {
+            let resolved = try buffers.resolveApprovedPath(explicit)
+            outURL = URL(fileURLWithPath: resolved)
+        } else {
+            outURL = captures.makeOutputURL(viewId: viewId, ext: "mp4")
+        }
+        try renderer.startLiveRecording(outputURL: outURL, fps: fps, width: width, height: height)
+        return (outURL, max(1, min(60, fps)))
+    }
+
+    public func stopLiveRecording(viewId: String) async throws -> StageCaptureItem {
+        let renderer = try views.renderer(id: viewId)
+        let item = try await renderer.stopLiveRecording()
+        return captures.add(item)
+    }
+
+    public func recordVideo(
+        viewId: String,
+        durationSec: Double = 4.0,
+        fps: Int = 30,
+        width: Int? = nil,
+        height: Int? = nil,
+        ssaa: Int = 1,
+        orbitTurns: Double = 0.0,
+        outPath: String? = nil
+    ) async throws -> StageCaptureItem {
+        let renderer = try views.renderer(id: viewId)
+        let outURL: URL
+        if let explicit = outPath, !explicit.isEmpty {
+            let resolved = try buffers.resolveApprovedPath(explicit)
+            outURL = URL(fileURLWithPath: resolved)
+        } else {
+            outURL = captures.makeOutputURL(viewId: viewId, ext: "mp4")
+        }
+        let item = try await renderer.recordVideoMP4(
+            outputURL: outURL,
+            durationSec: durationSec,
+            fps: fps,
+            width: width,
+            height: height,
+            ssaa: ssaa,
+            orbitTurns: orbitTurns
+        )
+        return captures.add(item)
     }
 
     public func listUserProjectRoots() -> [String] {
@@ -876,8 +966,70 @@ public final class StageController: @unchecked Sendable {
                     "height": ["type": "integer", "description": "Output height in pixels."],
                     "ssaa": ["type": "integer", "description": "SSAA sample count (default 4)."],
                     "out_path": ["type": "string", "description": "Optional PNG output path within approved roots."],
+                    "save_capture": ["type": "boolean", "description": "If true (or when out_path is set), also save and list the photo in the Stage Hub Captures gallery."],
                 ],
                 required: []
+            ),
+            toolDef(
+                name: "capture_photo",
+                description: "Take a PNG photo of an open view window, save it to the Stage Hub Captures gallery, and return both metadata and an inline PNG image.",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID (defaults to most recently opened view)."],
+                    "width": ["type": "integer", "description": "Output width in pixels."],
+                    "height": ["type": "integer", "description": "Output height in pixels."],
+                    "ssaa": ["type": "integer", "description": "SSAA sample count (default 4)."],
+                    "out_path": ["type": "string", "description": "Optional custom PNG output path within approved roots."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "start_recording",
+                description: "Start live H.264 MP4 video recording of an open view window (captures interactive camera motion & live animations until stop_recording is called).",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID (defaults to most recently opened view)."],
+                    "fps": ["type": "integer", "description": "Target frames per second (default 30, range 1..60)."],
+                    "width": ["type": "integer", "description": "Optional output video width in pixels (rounded to even)."],
+                    "height": ["type": "integer", "description": "Optional output video height in pixels (rounded to even)."],
+                    "out_path": ["type": "string", "description": "Optional custom MP4 output path within approved roots."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "stop_recording",
+                description: "Stop live video recording on a view window, finalize the MP4, and add it to the Stage Hub Captures gallery.",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID (defaults to currently recording view)."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "record_video",
+                description: "Deterministically render an H.264 MP4 video offscreen from an open view window (advancing shader time and optionally orbiting the camera by `orbit_turns`), and add it to the Stage Hub Captures gallery.",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID (defaults to most recently opened view)."],
+                    "duration_sec": ["type": "number", "description": "Video duration in seconds (default 4.0, range 0.1..60)."],
+                    "fps": ["type": "integer", "description": "Frames per second (default 30, range 1..60)."],
+                    "width": ["type": "integer", "description": "Output width in pixels (rounded to even)."],
+                    "height": ["type": "integer", "description": "Output height in pixels (rounded to even)."],
+                    "ssaa": ["type": "integer", "description": "SSAA samples per frame (default 1, max 8)."],
+                    "orbit_turns": ["type": "number", "description": "Optional full 360-degree camera orbit turns across the video (e.g. 1.0 for a full turntable)."],
+                    "out_path": ["type": "string", "description": "Optional custom MP4 output path within approved roots."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "list_captures",
+                description: "List all captured photos (.png) and videos (.mp4) saved in the Stage Hub Captures gallery.",
+                properties: [:],
+                required: []
+            ),
+            toolDef(
+                name: "open_capture",
+                description: "Open a captured photo or video in a native macOS preview/player window.",
+                properties: [
+                    "id": ["type": "string", "description": "Capture ID from list_captures / capture_photo / record_video."],
+                ],
+                required: ["id"]
             ),
         ]
     }
@@ -932,6 +1084,12 @@ public final class StageController: @unchecked Sendable {
             case "close_all_views": return .json(["closed": views.closeAllViews()])
             case "tile_views": return .json(["tiled": views.tileViews()])
             case "snapshot": return try await handleSnapshot(args)
+            case "capture_photo": return try await handleCapturePhoto(args)
+            case "start_recording": return try handleStartRecording(args)
+            case "stop_recording": return try await handleStopRecording(args)
+            case "record_video": return try await handleRecordVideo(args)
+            case "list_captures": return handleListCaptures()
+            case "open_capture": return try handleOpenCapture(args)
             default: return .error("Unknown tool '\(name)'")
             }
         } catch {
@@ -953,6 +1111,7 @@ public final class StageController: @unchecked Sendable {
             "approvedRoots": buffers.currentApprovedRoots(),
             "projectRoots": listUserProjectRoots(),
             "openedFiles": listOpenedFiles().map { $0.toDictionary() },
+            "captures": captures.list().map { $0.toDictionary() },
             "environment": envInfo.toDictionary(),
         ])
     }
@@ -1531,16 +1690,131 @@ public final class StageController: @unchecked Sendable {
             "height": snap.height,
             "byteLength": snap.data.count,
         ]
+        let saveCapture = (args["save_capture"] as? Bool) ?? false
         if let outPath = args["out_path"] as? String {
             let resolved = try buffers.resolveApprovedPath(outPath)
             let url = URL(fileURLWithPath: resolved)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try snap.data.write(to: url, options: .atomic)
             meta["savedPath"] = resolved
+            let item = captures.add(StageCaptureItem(
+                kind: "photo",
+                viewId: targetId,
+                name: url.lastPathComponent,
+                path: resolved,
+                width: snap.width,
+                height: snap.height,
+                byteLength: snap.data.count
+            ))
+            meta["captureId"] = item.id
+        } else if saveCapture {
+            let url = captures.makeOutputURL(viewId: targetId, ext: "png")
+            try snap.data.write(to: url, options: .atomic)
+            let item = captures.add(StageCaptureItem(
+                kind: "photo",
+                viewId: targetId,
+                name: url.lastPathComponent,
+                path: url.path,
+                width: snap.width,
+                height: snap.height,
+                byteLength: snap.data.count
+            ))
+            meta["savedPath"] = url.path
+            meta["captureId"] = item.id
         }
         let metaText = (try? JSONSerialization.data(withJSONObject: meta, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return StageToolResult(content: [.text(metaText), .png(snap.data)], isError: false)
+    }
+
+    private func resolveTargetViewId(_ explicit: String?, preferRecording: Bool = false) throws -> String {
+        if let explicit, !explicit.isEmpty { return explicit }
+        let list = views.listSummaries()
+        if preferRecording, let rec = list.first(where: { $0.isRecording }) {
+            return rec.id
+        }
+        if let last = list.last?.id { return last }
+        throw LamHostError.notFound("No open views available; call open_view_shader, open_view_kernel, or open_view_mesh first")
+    }
+
+    private func handleCapturePhoto(_ args: [String: Any]) async throws -> StageToolResult {
+        let targetId = try resolveTargetViewId(args["id"] as? String)
+        let width = (args["width"] as? NSNumber)?.intValue
+        let height = (args["height"] as? NSNumber)?.intValue
+        let ssaa = (args["ssaa"] as? NSNumber)?.intValue ?? 4
+        let outPath = args["out_path"] as? String
+        let (item, png) = try await capturePhoto(viewId: targetId, width: width, height: height, ssaa: ssaa, outPath: outPath)
+        let metaText = (try? JSONSerialization.data(withJSONObject: item.toDictionary(), options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return StageToolResult(content: [.text(metaText), .png(png)], isError: false)
+    }
+
+    private func handleStartRecording(_ args: [String: Any]) throws -> StageToolResult {
+        let targetId = try resolveTargetViewId(args["id"] as? String)
+        let fps = (args["fps"] as? NSNumber)?.intValue ?? 30
+        let width = (args["width"] as? NSNumber)?.intValue
+        let height = (args["height"] as? NSNumber)?.intValue
+        let outPath = args["out_path"] as? String
+        let (outURL, effFps) = try startLiveRecording(viewId: targetId, fps: fps, width: width, height: height, outPath: outPath)
+        return .json([
+            "recording": true,
+            "viewId": targetId,
+            "fps": effFps,
+            "path": outURL.path,
+        ])
+    }
+
+    private func handleStopRecording(_ args: [String: Any]) async throws -> StageToolResult {
+        let targetId = try resolveTargetViewId(args["id"] as? String, preferRecording: true)
+        let item = try await stopLiveRecording(viewId: targetId)
+        return .json(item.toDictionary())
+    }
+
+    private func handleRecordVideo(_ args: [String: Any]) async throws -> StageToolResult {
+        let targetId = try resolveTargetViewId(args["id"] as? String)
+        let durationSec = (args["duration_sec"] as? NSNumber)?.doubleValue ?? 4.0
+        let fps = (args["fps"] as? NSNumber)?.intValue ?? 30
+        let width = (args["width"] as? NSNumber)?.intValue
+        let height = (args["height"] as? NSNumber)?.intValue
+        let ssaa = (args["ssaa"] as? NSNumber)?.intValue ?? 1
+        let orbitTurns = (args["orbit_turns"] as? NSNumber)?.doubleValue ?? 0.0
+        let outPath = args["out_path"] as? String
+        let item = try await recordVideo(
+            viewId: targetId,
+            durationSec: durationSec,
+            fps: fps,
+            width: width,
+            height: height,
+            ssaa: ssaa,
+            orbitTurns: orbitTurns,
+            outPath: outPath
+        )
+        return .json(item.toDictionary())
+    }
+
+    private func handleListCaptures() -> StageToolResult {
+        .json([
+            "capturesDir": captures.capturesDir.path,
+            "captures": captures.list().map { $0.toDictionary() },
+        ])
+    }
+
+    private func handleOpenCapture(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String, !id.isEmpty else {
+            throw LamHostError.invalidRequest("open_capture requires 'id'")
+        }
+        guard let item = captures.item(id: id) else {
+            throw LamHostError.notFound("Capture '\(id)' not found")
+        }
+        if let openCb = onOpenCapture {
+            Task { @MainActor in
+                openCb(item)
+            }
+        }
+        return .json([
+            "opened": true,
+            "capture": item.toDictionary(),
+        ])
     }
 
     // MARK: - Helpers

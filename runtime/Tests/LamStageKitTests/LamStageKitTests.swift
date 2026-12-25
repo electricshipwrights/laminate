@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 import LamCore
@@ -625,6 +626,93 @@ final class LamStageKitTests: XCTestCase {
         let c2 = try XCTUnwrap(rep2.colorAt(x: 180, y: 140))
         XCTAssertGreaterThan(c2.greenComponent, 0.8)
         XCTAssertLessThan(c2.redComponent, 0.2)
+    }
+
+    func testPhotoAndVideoCaptureStoreAndMp4Encoding() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        let animMsl = """
+        kernel void shade(
+            constant LamPaneFrame& frame [[buffer(0)]],
+            texture2d<float, access::write> outTex [[texture(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;
+            float t = frame.right.w;
+            float2 uv = float2(gid) / max(float2(frame.dims.xy), float2(1.0f));
+            float3 col = float3(0.5f + 0.5f * sin(t * 6.0f + uv.x * 3.0f), uv.y, 0.4f);
+            outTex.write(float4(col, 1.0f), gid);
+        }
+        """
+
+        let openRes = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "wave_anim",
+            "msl": animMsl,
+            "animate": true,
+            "tone_map": "none",
+        ])
+        XCTAssertFalse(openRes.isError, openRes.content.first?.text ?? "")
+
+        // 1. Capture a PNG photo into the gallery
+        let photoRes = await controller.callTool(name: "capture_photo", arguments: [
+            "id": "wave_anim",
+            "width": 240,
+            "height": 180,
+            "ssaa": 1,
+        ])
+        XCTAssertFalse(photoRes.isError, photoRes.content.first?.text ?? "")
+        XCTAssertEqual(photoRes.content.count, 2)
+        let photoObj = try parseJSONText(photoRes)
+        let photoId = try XCTUnwrap(photoObj["id"] as? String)
+        let photoPath = try XCTUnwrap(photoObj["path"] as? String)
+        XCTAssertEqual(photoObj["kind"] as? String, "photo")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: photoPath))
+
+        // 2. Record a deterministic 0.4s @ 15fps H.264 MP4 video with camera turntable
+        let vidRes = await controller.callTool(name: "record_video", arguments: [
+            "id": "wave_anim",
+            "duration_sec": 0.4,
+            "fps": 15,
+            "width": 240,
+            "height": 180,
+            "orbit_turns": 0.25,
+        ])
+        XCTAssertFalse(vidRes.isError, vidRes.content.first?.text ?? "")
+        let vidObj = try parseJSONText(vidRes)
+        let vidId = try XCTUnwrap(vidObj["id"] as? String)
+        let vidPath = try XCTUnwrap(vidObj["path"] as? String)
+        XCTAssertEqual(vidObj["kind"] as? String, "video")
+        XCTAssertTrue(vidPath.hasSuffix(".mp4"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vidPath))
+        XCTAssertGreaterThan((vidObj["byteLength"] as? Int) ?? 0, 500)
+
+        // Verify valid H.264 MP4 via AVURLAsset
+        let asset = AVURLAsset(url: URL(fileURLWithPath: vidPath))
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        XCTAssertEqual(tracks.count, 1)
+        let natSize = try await tracks[0].load(.naturalSize)
+        XCTAssertEqual(Int(natSize.width), 240)
+        XCTAssertEqual(Int(natSize.height), 180)
+        let dur = try await asset.load(.duration)
+        XCTAssertGreaterThan(dur.seconds, 0.25)
+
+        // 3. list_captures lists both photo and video
+        let listRes = await controller.callTool(name: "list_captures", arguments: [:])
+        let listObj = try parseJSONText(listRes)
+        let caps = try XCTUnwrap(listObj["captures"] as? [[String: Any]])
+        XCTAssertEqual(Set(caps.compactMap { $0["id"] as? String }), Set([photoId, vidId]))
+
+        // 4. open_capture dispatches to onOpenCapture callback
+        let openedBox = XCTestExpectation(description: "open_capture invokes callback")
+        controller.onOpenCapture = { item in
+            if item.id == vidId { openedBox.fulfill() }
+        }
+        let openCapRes = await controller.callTool(name: "open_capture", arguments: ["id": vidId])
+        XCTAssertFalse(openCapRes.isError)
+        await fulfillment(of: [openedBox], timeout: 2.0)
     }
 
     private func parseJSONText(_ res: StageToolResult) throws -> [String: Any] {

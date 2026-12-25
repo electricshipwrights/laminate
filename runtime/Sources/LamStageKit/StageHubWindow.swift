@@ -20,6 +20,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private var lastRenderedViewSignature: String = ""
     private var lastRenderedWorkspaceSignature: String = ""
     private var lastRenderedPluginsSignature: String = ""
+    private var lastRenderedCapturesSignature: String = ""
+    private let capturePreview = StageCapturePreviewManager()
 
     // UI elements
     private let statusDot = NSView()
@@ -32,6 +34,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private let pluginsStack = NSStackView()
     private let viewsHeaderLabel = NSTextField(labelWithString: "OPEN VIEWS (0)")
     private let viewsStack = NSStackView()
+    private let capturesHeaderLabel = NSTextField(labelWithString: "CAPTURES (0)")
+    private let capturesStack = NSStackView()
     private let runtimeSummaryLabel = NSTextField(labelWithString: "")
     private let activityStack = NSStackView()
     private var refreshTask: Task<Void, Never>?
@@ -86,6 +90,9 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
         super.init()
         window.delegate = self
+        controller.onOpenCapture = { [weak self] item in
+            self?.capturePreview.open(item: item)
+        }
         buildUI()
         refreshNow(force: true)
         startRefreshLoop()
@@ -461,11 +468,50 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let viewsScroll = makeScrollContainer(for: viewsStack)
         viewsCardStack.addArrangedSubview(viewsScroll)
         viewsScroll.widthAnchor.constraint(equalTo: viewsCardStack.widthAnchor).isActive = true
-        viewsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 92).isActive = true
+        viewsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
 
         mainStack.addArrangedSubview(viewsCard)
         viewsCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-        viewsCard.setContentHuggingPriority(.defaultLow, for: .vertical)
+
+        // 6. Captures (Photos & Videos) Card
+        let capCard = makeCard()
+        let capCardStack = NSStackView()
+        capCardStack.orientation = .vertical
+        capCardStack.alignment = .leading
+        capCardStack.spacing = 7
+        capCardStack.translatesAutoresizingMaskIntoConstraints = false
+        capCard.addSubview(capCardStack)
+        pin(capCardStack, inside: capCard, inset: 10)
+
+        let capTopRow = NSStackView()
+        capTopRow.orientation = .horizontal
+        capTopRow.alignment = .centerY
+        capTopRow.spacing = 6
+        capturesHeaderLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        capturesHeaderLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
+        let capSpacer = NSView()
+        capSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        capTopRow.addArrangedSubview(capturesHeaderLabel)
+        capTopRow.addArrangedSubview(capSpacer)
+        capTopRow.addArrangedSubview(makeActionButton("Photo (⌘⇧P)", action: #selector(captureActivePhotoBtnAction)))
+        capTopRow.addArrangedSubview(makeActionButton("Rec (⌘⇧R)", action: #selector(toggleActiveRecBtnAction)))
+        capTopRow.addArrangedSubview(makeActionButton("Folder", action: #selector(revealCapturesDirAction)))
+        capCardStack.addArrangedSubview(capTopRow)
+        capTopRow.widthAnchor.constraint(equalTo: capCardStack.widthAnchor).isActive = true
+
+        capturesStack.orientation = .vertical
+        capturesStack.alignment = .leading
+        capturesStack.spacing = 5
+        capturesStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let capScroll = makeScrollContainer(for: capturesStack)
+        capCardStack.addArrangedSubview(capScroll)
+        capScroll.widthAnchor.constraint(equalTo: capCardStack.widthAnchor).isActive = true
+        capScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
+
+        mainStack.addArrangedSubview(capCard)
+        capCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        capCard.setContentHuggingPriority(.defaultLow, for: .vertical)
 
         // 5. Runtime & Recent MCP Activity Card
         let footCard = makeCard()
@@ -574,6 +620,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         updateWorkspace(force: force)
         updateLoadedPlugins(force: force)
         updateOpenViews(force: force)
+        updateCaptures(force: force)
         updateRuntimeAndActivity()
     }
 
@@ -840,7 +887,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let summaries = controller.views.listSummaries()
         viewsHeaderLabel.stringValue = "OPEN VIEWS (\(summaries.count))"
 
-        let sig = summaries.map { "\($0.id)|\($0.title)|\($0.mode)|\($0.width)x\($0.height)" }.joined(separator: ";")
+        let sig = summaries.map { "\($0.id)|\($0.title)|\($0.mode)|\($0.width)x\($0.height)|\($0.isRecording)" }.joined(separator: ";")
         guard force || sig != lastRenderedViewSignature else { return }
         lastRenderedViewSignature = sig
 
@@ -918,8 +965,115 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         row.addArrangedSubview(badge)
         row.addArrangedSubview(infoStack)
         row.addArrangedSubview(sp)
+        row.addArrangedSubview(TaggedActionButton(title: "Photo", payload: summary.id, target: self, action: #selector(captureViewPhotoAction(_:))))
+        let recBtn = TaggedActionButton(
+            title: summary.isRecording ? "■ Stop" : "● Rec",
+            payload: summary.id,
+            target: self,
+            action: #selector(toggleViewRecAction(_:))
+        )
+        if summary.isRecording {
+            recBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.36, alpha: 1.0)
+        }
+        row.addArrangedSubview(recBtn)
         row.addArrangedSubview(TaggedActionButton(title: "Focus", payload: summary.id, target: self, action: #selector(focusViewAction(_:))))
         row.addArrangedSubview(TaggedActionButton(title: "×", payload: summary.id, target: self, action: #selector(closeViewAction(_:))))
+        return card
+    }
+
+    private func updateCaptures(force: Bool) {
+        let items = controller.captures.list()
+        capturesHeaderLabel.stringValue = "CAPTURES (\(items.count))"
+
+        let sig = items.map { "\($0.id)|\($0.name)|\($0.byteLength)" }.joined(separator: ";")
+        guard force || sig != lastRenderedCapturesSignature else { return }
+        lastRenderedCapturesSignature = sig
+
+        for v in capturesStack.arrangedSubviews {
+            capturesStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+
+        if items.isEmpty {
+            let empty = NSTextField(wrappingLabelWithString: "No photos or videos captured yet — use Photo / Rec on any view (⌘⇧P / ⌘⇧R) or capture_photo / record_video via MCP.")
+            empty.font = NSFont.systemFont(ofSize: 11)
+            empty.textColor = NSColor(calibratedWhite: 0.52, alpha: 1.0)
+            capturesStack.addArrangedSubview(empty)
+            empty.widthAnchor.constraint(equalTo: capturesStack.widthAnchor).isActive = true
+            return
+        }
+
+        for item in items {
+            let row = makeCaptureRow(item: item)
+            capturesStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: capturesStack.widthAnchor).isActive = true
+        }
+    }
+
+    private func makeCaptureRow(item: StageCaptureItem) -> NSView {
+        let card = makeCard(
+            bg: NSColor(calibratedRed: 0.125, green: 0.145, blue: 0.18, alpha: 1.0),
+            border: NSColor(calibratedWhite: 1.0, alpha: 0.06),
+            radius: 6
+        )
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 7
+        row.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 5),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -5),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 7),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -7),
+        ])
+
+        let isVideo = (item.kind == "video")
+        let badge = makeBadge(
+            isVideo ? "VID" : "IMG",
+            color: isVideo
+                ? NSColor(calibratedRed: 1.0, green: 0.52, blue: 0.44, alpha: 1.0)
+                : NSColor(calibratedRed: 0.48, green: 0.86, blue: 0.98, alpha: 1.0)
+        )
+
+        let infoStack = NSStackView()
+        infoStack.orientation = .vertical
+        infoStack.alignment = .leading
+        infoStack.spacing = 1
+
+        let nameLbl = NSTextField(labelWithString: item.name)
+        nameLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        nameLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
+        nameLbl.lineBreakMode = .byTruncatingMiddle
+        nameLbl.toolTip = item.path
+
+        let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(item.byteLength), countStyle: .file)
+        let detail: String
+        if let dur = item.durationSec {
+            detail = String(format: "%d×%d · %.1fs · %@", item.width, item.height, dur, sizeStr)
+        } else if item.width > 0 && item.height > 0 {
+            detail = "\(item.width)×\(item.height) · \(sizeStr)"
+        } else {
+            detail = sizeStr
+        }
+        let subLbl = NSTextField(labelWithString: detail)
+        subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
+        subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
+        subLbl.lineBreakMode = .byTruncatingTail
+
+        infoStack.addArrangedSubview(nameLbl)
+        infoStack.addArrangedSubview(subLbl)
+
+        let sp = NSView()
+        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        row.addArrangedSubview(badge)
+        row.addArrangedSubview(infoStack)
+        row.addArrangedSubview(sp)
+        row.addArrangedSubview(TaggedActionButton(title: "View", payload: item.id, target: self, action: #selector(openCaptureAction(_:))))
+        row.addArrangedSubview(TaggedActionButton(title: "Show", payload: item.path, target: self, action: #selector(revealPathAction(_:))))
+        row.addArrangedSubview(TaggedActionButton(title: "×", payload: item.id, target: self, action: #selector(deleteCaptureAction(_:))))
         return card
     }
 
@@ -1088,6 +1242,83 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     @objc private func revealPathAction(_ sender: TaggedActionButton) {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: sender.payload)])
+    }
+
+    @objc private func revealCapturesDirAction() {
+        NSWorkspace.shared.open(controller.captures.capturesDir)
+    }
+
+    public func captureActiveViewPhoto() {
+        guard let vid = controller.views.activeOrLastViewId() else {
+            showFeedback("No open view to photograph", isError: true)
+            return
+        }
+        capturePhotoForView(id: vid)
+    }
+
+    public func toggleActiveViewRecording() {
+        guard let vid = controller.views.activeOrLastViewId() else {
+            showFeedback("No open view to record", isError: true)
+            return
+        }
+        toggleRecordingForView(id: vid)
+    }
+
+    @objc private func captureActivePhotoBtnAction() { captureActiveViewPhoto() }
+    @objc private func toggleActiveRecBtnAction() { toggleActiveViewRecording() }
+
+    @objc private func captureViewPhotoAction(_ sender: TaggedActionButton) {
+        capturePhotoForView(id: sender.payload)
+    }
+
+    @objc private func toggleViewRecAction(_ sender: TaggedActionButton) {
+        toggleRecordingForView(id: sender.payload)
+    }
+
+    private func capturePhotoForView(id: String) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let (item, _) = try await self.controller.capturePhoto(viewId: id)
+                self.showFeedback("Saved photo \(item.name)")
+                self.refreshNow(force: true)
+            } catch {
+                self.showFeedback(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    private func toggleRecordingForView(id: String) {
+        if let r = try? controller.views.renderer(id: id), r.isRecording {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let item = try await self.controller.stopLiveRecording(viewId: id)
+                    self.showFeedback("Saved video \(item.name)")
+                    self.refreshNow(force: true)
+                } catch {
+                    self.showFeedback(error.localizedDescription, isError: true)
+                }
+            }
+        } else {
+            do {
+                _ = try controller.startLiveRecording(viewId: id, fps: 30)
+                showFeedback("Recording \(id)…")
+                refreshNow(force: true)
+            } catch {
+                showFeedback(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    @objc private func openCaptureAction(_ sender: TaggedActionButton) {
+        guard let item = controller.captures.item(id: sender.payload) else { return }
+        capturePreview.open(item: item)
+    }
+
+    @objc private func deleteCaptureAction(_ sender: TaggedActionButton) {
+        _ = controller.captures.remove(id: sender.payload, deleteFile: true)
+        refreshNow(force: true)
     }
 }
 

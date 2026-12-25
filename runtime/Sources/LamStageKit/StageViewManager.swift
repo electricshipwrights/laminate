@@ -277,6 +277,19 @@ public final class StageViewManager: @unchecked Sendable {
         }
     }
 
+    @MainActor
+    public func activeOrLastViewId() -> String? {
+        if let key = NSApplication.shared.keyWindow {
+            for (id, wc) in windows where wc.window === key {
+                return id
+            }
+        }
+        lock.lock()
+        let last = order.last
+        lock.unlock()
+        return last
+    }
+
     public func openOrGetView(
         id requestedId: String?,
         title: String?,
@@ -564,6 +577,16 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(tile)
         viewMenu.addItem(.separator())
 
+        let capturePhoto = NSMenuItem(title: "Capture Photo of View", action: #selector(capturePhotoMenuAction), keyEquivalent: "p")
+        capturePhoto.keyEquivalentModifierMask = [.command, .shift]
+        capturePhoto.target = self
+        viewMenu.addItem(capturePhoto)
+        let toggleRec = NSMenuItem(title: "Start / Stop Video Recording", action: #selector(toggleRecordingMenuAction), keyEquivalent: "r")
+        toggleRec.keyEquivalentModifierMask = [.command, .shift]
+        toggleRec.target = self
+        viewMenu.addItem(toggleRec)
+        viewMenu.addItem(.separator())
+
         let fullScreen = NSMenuItem(title: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullScreen.keyEquivalentModifierMask = [.control, .command]
         viewMenu.addItem(fullScreen)
@@ -614,4 +637,10 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showHubAction() { hubController.show(stealFocus: true) }
     @objc private func tileViewsAction() { _ = viewManager.tileViews() }
     @objc private func closeAllViewsAction() { _ = viewManager.closeAllViews() }
+    @objc private func capturePhotoMenuAction() {
+        hubController.captureActiveViewPhoto()
+    }
+    @objc private func toggleRecordingMenuAction() {
+        hubController.toggleActiveViewRecording()
+    }
 }

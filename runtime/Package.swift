@@ -34,10 +34,14 @@ let package = Package(
             path: "Sources/LamStageKit",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("AVKit"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("CoreVideo"),
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
-                .linkedFramework("CoreGraphics"),
-                .linkedFramework("CoreText"),
             ]
         ),
         .executableTarget(
