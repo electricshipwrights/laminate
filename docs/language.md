@@ -638,7 +638,7 @@ These packages are bundled into `lam`. Import a package to use its types and met
 | `tests` | List of test cases (required). |
 | `tol` | Comparison tolerance, `1e-6` by default. |
 | `g3_budget` | Justification, required when `tol` exceeds `1e-6` (**G3**). |
-| `max_dispatches` | Optional maximum allowed dispatches per call (`> 0`); `lam check` fails if exceeded. |
+| `max_dispatches` | Optional maximum allowed dynamic dispatches per call across evaluated test cases (`> 0`); `lam check` fails if exceeded. |
 | `max_w_dyn` | Optional maximum allowed dynamic `W_dyn` per primary work item (`> 0`); `lam check` fails if exceeded. |
 | `grad_active` | One Boolean per input, choosing which inputs `-grad` checks. All are checked by default. |
 | `grad_skip`, `grad_skip_reason` | Skip gradient checks for this kernel, and why. |

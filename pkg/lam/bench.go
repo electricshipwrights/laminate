@@ -238,19 +238,20 @@ type LamProblem struct {
 }
 
 type LamResult struct {
-	ProblemID      string
-	Passed         int
-	Total          int
-	LStatic        float64
-	Tol            float64
-	IsG3           bool
-	G3Budget       string
-	HasPerfGate    bool
-	MaxDispatches  int
-	MaxWDyn        float64
-	MeanDispatches float64
-	WDyn           float64
-	Error          string
+	ProblemID             string
+	Passed                int
+	Total                 int
+	LStatic               float64
+	Tol                   float64
+	IsG3                  bool
+	G3Budget              string
+	HasPerfGate           bool
+	MaxDispatches         int
+	MaxWDyn               float64
+	MeanDispatches        float64
+	ObservedMaxDispatches int
+	WDyn                  float64
+	Error                 string
 }
 
 func LoadLamProblems(path string) ([]LamProblem, error) {
@@ -734,48 +735,49 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 // CheckUntestedCorpusKernels reports every non-AD `kernel` in `c` that has no matching problem entry in `probs`
 // (exempting `lam grad`-generated VJP, Fwd, and Bwd kernels).
 func checkProblemPerfBudgets(c *ast.Corpus, kd ast.KernelDecl, p LamProblem, res *LamResult) {
+	_ = kd
 	res.HasPerfGate = true
 	res.MaxDispatches = p.MaxDispatches
 	res.MaxWDyn = p.MaxWDyn
+
+	if !c.IsLay && p.MaxDispatches > 0 {
+		res.Error = "performance budget evaluation failed: max_dispatches is only supported on .lay stage kernels"
+		return
+	}
 
 	dynRep, dynErr := ComputeDynamicCosts(c, []LamProblem{p})
 	if dynErr != nil {
 		res.Error = fmt.Sprintf("performance budget evaluation failed: %v", dynErr)
 		return
 	}
-	if dynRep != nil {
-		if ed, ok := dynRep.ByProblem[p.ID]; ok {
-			res.WDyn = ed.WDyn
-			res.MeanDispatches = ed.MeanDispatches
-			var fails []string
-			if p.MaxDispatches > 0 {
-				dispEps := 1e-9 * math.Max(1.0, float64(p.MaxDispatches))
-				if ed.MeanDispatches > float64(p.MaxDispatches)+dispEps {
-					fails = append(fails, fmt.Sprintf("dispatches/call = %.1f exceeds max_dispatches = %d", ed.MeanDispatches, p.MaxDispatches))
-				}
-			}
-			if p.MaxWDyn > 0 {
-				wEps := 1e-9 * math.Max(1.0, p.MaxWDyn)
-				if ed.WDyn > p.MaxWDyn+wEps {
-					fails = append(fails, fmt.Sprintf("W_dyn = %.2f exceeds max_w_dyn = %g", ed.WDyn, p.MaxWDyn))
-				}
-			}
-			if len(fails) > 0 {
-				res.Error = "performance budget exceeded: " + strings.Join(fails, "; ")
-			}
-			return
+	if dynRep == nil {
+		res.Error = "performance budget evaluation failed: max_dispatches / max_w_dyn requires at least one non-faulting test case"
+		return
+	}
+	ed, ok := dynRep.ByProblem[p.ID]
+	if !ok {
+		res.Error = "performance budget evaluation failed: max_dispatches / max_w_dyn requires at least one non-faulting test case"
+		return
+	}
+
+	res.WDyn = ed.WDyn
+	res.MeanDispatches = ed.MeanDispatches
+	res.ObservedMaxDispatches = ed.MaxDispatches
+	var fails []string
+	if p.MaxDispatches > 0 {
+		if ed.MaxDispatches > p.MaxDispatches {
+			fails = append(fails, fmt.Sprintf("max dispatches/call = %d (mean %.1f) exceeds max_dispatches = %d",
+				ed.MaxDispatches, ed.MeanDispatches, p.MaxDispatches))
 		}
 	}
-	// Fallback when all test fixtures in `p.Tests` were fault-only probes (`validTests == 0`):
-	if c.IsLay && p.MaxDispatches > 0 {
-		if plan, err := LowerLayKernel(c, kd); err == nil {
-			st := ComputeLayStaticKernelStats(plan)
-			res.MeanDispatches = float64(st.MaxDispatches)
-			if st.MaxDispatches > p.MaxDispatches {
-				res.Error = fmt.Sprintf("performance budget exceeded: static max_dispatches = %d exceeds max_dispatches = %d",
-					st.MaxDispatches, p.MaxDispatches)
-			}
+	if p.MaxWDyn > 0 {
+		wEps := 1e-9 * math.Max(1.0, p.MaxWDyn)
+		if ed.WDyn > p.MaxWDyn+wEps {
+			fails = append(fails, fmt.Sprintf("W_dyn = %.2f exceeds max_w_dyn = %g", ed.WDyn, p.MaxWDyn))
 		}
+	}
+	if len(fails) > 0 {
+		res.Error = "performance budget exceeded: " + strings.Join(fails, "; ")
 	}
 }
 
@@ -2396,6 +2398,7 @@ type EntryDynamicStat struct {
 	WDyn                 float64
 	IsLay                bool
 	MeanDispatches       float64
+	MaxDispatches        int
 	MeanDRAMBytesRead    float64
 	MeanDRAMBytesWritten float64
 	MaxPeakBufferBytes   int64
@@ -2674,6 +2677,7 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 			continue
 		}
 		var sumWDyn, sumRaw, sumN, sumDisp, sumDRAMRead, sumDRAMWrite float64
+		var maxDisp int
 		var maxPeakBytes int64
 		var probErr error
 		validTests := 0
@@ -2710,6 +2714,9 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 				sumN += float64(nPrim)
 				sumWDyn += lStats.RawOps / float64(nPrim)
 				sumDisp += float64(lStats.Dispatches)
+				if lStats.Dispatches > maxDisp {
+					maxDisp = lStats.Dispatches
+				}
 				sumDRAMRead += float64(lStats.DRAMBytesRead)
 				sumDRAMWrite += float64(lStats.DRAMBytesWritten)
 				if lStats.PeakBufferBytes > maxPeakBytes {
@@ -2748,6 +2755,7 @@ func ComputeDynamicCosts(c *ast.Corpus, probs []LamProblem) (*CorpusDynamicRepor
 			WDyn:                 sumWDyn / nt,
 			IsLay:                c.IsLay,
 			MeanDispatches:       sumDisp / nt,
+			MaxDispatches:        maxDisp,
 			MeanDRAMBytesRead:    sumDRAMRead / nt,
 			MeanDRAMBytesWritten: sumDRAMWrite / nt,
 			MaxPeakBufferBytes:   maxPeakBytes,

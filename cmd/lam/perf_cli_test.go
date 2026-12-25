@@ -78,7 +78,7 @@ kernel def unfusedPair[N](u: Buf[F32, N]): (Buf[F32, N], Buf[F32, N]) = {
 	if !strings.Contains(outCheck, "=== Performance Hints ===") || !strings.Contains(outCheck, "PERF_UNFUSED_SIBLING_STAGES") {
 		t.Fatalf("expected cmdCheck output to include PERF_UNFUSED_SIBLING_STAGES hint, got:\n%s", outCheck)
 	}
-	if !strings.Contains(outCheck, "[perf: dispatches=2.0<=2, W_dyn=2.00<=2.5]") {
+	if !strings.Contains(outCheck, "[perf: dispatches=2<=2, W_dyn=2.00<=2.5]") {
 		t.Fatalf("expected cmdCheck PASS line to display perf budget tag, got:\n%s", outCheck)
 	}
 

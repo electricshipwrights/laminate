@@ -443,6 +443,15 @@ func (bc *layBodyChecker) evalQuotBodyAbstract(q lamInferVal, qe *lamInferEnv, s
 	defer func() {
 		bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = prevLits, prevConsts, prevCalls
 	}()
+	prevLocals := bc.activeLocalVals
+	if len(prevLocals) > 0 && len(q.quotPars) > 0 {
+		trimmed := cloneLocalValExprs(prevLocals)
+		for _, pn := range q.quotPars {
+			delete(trimmed, pn)
+		}
+		bc.activeLocalVals = trimmed
+		defer func() { bc.activeLocalVals = prevLocals }()
+	}
 	return bc.evalLamBodyAbstract(q.quotBody, qe, site)
 }
 
@@ -498,6 +507,10 @@ func (bc *layBodyChecker) inferLamMethodValsAtSite(
 	for i, pn := range md.Params {
 		env.vars[pn] = argVals[i]
 	}
+	prevCallLocals := bc.activeLocalVals
+	bc.activeLocalVals = nil
+	defer func() { bc.activeLocalVals = prevCallLocals }()
+
 	bodyCopy := md.Body.Clone()
 	res, err := bc.evalLamBodyAbstract(&bodyCopy, env, site)
 	if err != nil {
@@ -541,7 +554,8 @@ func (bc *layBodyChecker) evalLamBodyAbstract(b *Body, env *lamInferEnv, site Ex
 	defer func() { bc.lamAbstractDepth-- }()
 
 	prevLocals, prevSafe := bc.activeLocalVals, bc.safeSubULPCmps
-	bc.activeLocalVals, bc.safeSubULPCmps = markSafeSubULPComparisons(b, prevLocals)
+	bc.activeLocalVals = cloneLocalValExprs(prevLocals)
+	bc.safeSubULPCmps = markSafeSubULPComparisons(b, prevLocals)
 	defer func() {
 		bc.activeLocalVals, bc.safeSubULPCmps = prevLocals, prevSafe
 	}()
@@ -555,6 +569,7 @@ func (bc *layBodyChecker) evalLamBodyAbstract(b *Body, env *lamInferEnv, site Ex
 		}
 		if a.Var != "" {
 			scope.vars[a.Var] = val
+			bc.activeLocalVals[a.Var] = a.Value
 		} else {
 			ut := val.ty.Deref()
 			if ut.Kind == LayStruct {
@@ -565,6 +580,7 @@ func (bc *layBodyChecker) evalLamBodyAbstract(b *Body, env *lamInferEnv, site Ex
 			}
 			for i, vn := range a.TuplePat {
 				scope.vars[vn] = lamInferVal{ty: ut.Elems[i]}
+				delete(bc.activeLocalVals, vn)
 			}
 		}
 	}

@@ -116,6 +116,7 @@ func AnalyzeCorpusPerf(c *ast.Corpus) ([]PerfWarning, error) {
 type perfAnalyzer struct {
 	corpus       *ast.Corpus
 	shapeMap     map[string]ast.ShapeDecl
+	slotNames    map[string]bool
 	constMap     map[string]ast.ConstDecl
 	modMethods   map[string]ast.MethodDecl
 	instMethods  map[string]ast.MethodDecl
@@ -133,6 +134,7 @@ func newPerfAnalyzer(c *ast.Corpus) *perfAnalyzer {
 	pa := &perfAnalyzer{
 		corpus:            c,
 		shapeMap:          c.ShapeMap(),
+		slotNames:         map[string]bool{},
 		constMap:          c.ConstMap(),
 		modMethods:        c.ModuleMethodMap(),
 		instMethods:       c.InstanceMethodMap(),
@@ -141,6 +143,13 @@ func newPerfAnalyzer(c *ast.Corpus) *perfAnalyzer {
 		gradMethods:       map[string]bool{},
 		reachableMeths:    map[string]bool{},
 		checkedSelectLocs: map[string]bool{},
+	}
+	for _, sd := range c.Shapes {
+		for _, sl := range sd.Slots {
+			if sl.Name != "" {
+				pa.slotNames[sl.Name] = true
+			}
+		}
 	}
 	for _, md := range c.Methods {
 		if md.IsInstance {
@@ -443,7 +452,11 @@ func (pa *perfAnalyzer) analyzeKernelsAndStages() error {
 			env := newSelectLintEnv(false)
 			for _, p := range kd.Params {
 				isF64 := typeExprHasF64(pa.shapeMap, p.Type)
-				env.vars[p.Name] = selectVarMeta{isUniform: false, isF64: isF64}
+				env.vars[p.Name] = selectVarMeta{
+					isUniform: false,
+					isF64:     isF64,
+					typeName:  typeExprReceiverName(p.Type),
+				}
 			}
 			pa.lintBodyForEagerSelect(kd.Body, env, kd.Selector, nil)
 		}
@@ -469,7 +482,11 @@ func (pa *perfAnalyzer) analyzeKernelsAndStages() error {
 			env := newSelectLintEnv(false)
 			for _, p := range plan.Kernel.Params {
 				isF64 := typeExprHasF64(pa.shapeMap, p.Type)
-				env.vars[p.Name] = selectVarMeta{isUniform: false, isF64: isF64}
+				env.vars[p.Name] = selectVarMeta{
+					isUniform: false,
+					isF64:     isF64,
+					typeName:  typeExprReceiverName(p.Type),
+				}
 			}
 			pa.lintBodyForEagerSelect(plan.Kernel.Body, env, ownerName, nil)
 		}
@@ -551,11 +568,38 @@ func (pa *perfAnalyzer) analyzeStandaloneMethods() {
 		}
 		isF64 := strings.HasSuffix(md.Selector, "_lay_F64") || strings.Contains(md.Selector, "_F64")
 		env := newSelectLintEnv(isF64)
+		if md.IsInstance && md.Receiver != "" {
+			env.selfTypeName = md.Receiver
+		}
 		for _, p := range md.Params {
 			env.vars[p] = selectVarMeta{isUniform: false, isF64: isF64}
 		}
 		pa.lintBodyForEagerSelect(md.Body, env, formatMethodOwnerLabel(md), map[string]bool{md.Key(): true})
 	}
+}
+
+func typeExprReceiverName(t ast.TypeExpr) string {
+	switch t.Kind {
+	case ast.TypeBuiltin:
+		switch t.Name {
+		case "f32", "f64":
+			return "Float"
+		case "i32":
+			return "Int"
+		case "bool":
+			return "Bool"
+		}
+	case ast.TypeNamed:
+		if t.Name == "Buf" || t.Name == "Buf2D" {
+			return "Buffer"
+		}
+		return t.Name
+	case ast.TypeTuple:
+		return "Tuple"
+	case ast.TypeArray:
+		return "Array"
+	}
+	return ""
 }
 
 func typeExprHasF64(shapeMap map[string]ast.ShapeDecl, t ast.TypeExpr) bool {
@@ -595,9 +639,11 @@ func typeExprHasF64(shapeMap map[string]ast.ShapeDecl, t ast.TypeExpr) bool {
 // =============================================================================
 
 type selectVarMeta struct {
-	isUniform  bool // true when derived solely from thread-uniform HostCaps / constants
-	isF64      bool
-	isRuntimeB bool // true when variable refers to a captured runtime .lay Buf / Buf2D
+	isUniform    bool // true when derived solely from thread-uniform HostCaps / constants
+	isF64        bool
+	isRuntimeB   bool   // true when variable refers to a captured runtime .lay Buf / Buf2D
+	typeName     string // concrete or nominal receiver type when statically known (e.g. "Float", "Panel")
+	elemTypeName string // element receiver type when isRuntimeB is true
 }
 
 type selectLintEnv struct {
@@ -605,6 +651,7 @@ type selectLintEnv struct {
 	hasThreadInputs bool // true inside a .lay per-thread closure where uniform vs thread-varying is known
 	selfUniform     bool
 	selfIsBuf       bool
+	selfTypeName    string
 	vars            map[string]selectVarMeta
 }
 
@@ -621,6 +668,7 @@ func (e *selectLintEnv) clone() *selectLintEnv {
 		hasThreadInputs: e.hasThreadInputs,
 		selfUniform:     e.selfUniform,
 		selfIsBuf:       e.selfIsBuf,
+		selfTypeName:    e.selfTypeName,
 		vars:            make(map[string]selectVarMeta, len(e.vars)),
 	}
 	for k, v := range e.vars {
@@ -702,6 +750,7 @@ func (pa *perfAnalyzer) checkClosureEagerSelect(cl LayClosureRecord, kernelName 
 			sv := cl.BlockEnv.self
 			env.selfUniform = sv.Kind == LayValHost
 			env.selfIsBuf = sv.Kind == LayValBuf || sv.Kind == LayValContainer
+			env.selfTypeName = sv.ReceiverTypeName()
 			if sv.Kind == LayValHost && shapeHasF64Leaf(sv.HostShape) {
 				env.defaultF64 = true
 			}
@@ -710,12 +759,26 @@ func (pa *perfAnalyzer) checkClosureEagerSelect(cl LayClosureRecord, kernelName 
 			switch ov.Kind {
 			case LayValHost:
 				f64 := shapeHasF64Leaf(ov.HostShape)
-				env.vars[name] = selectVarMeta{isUniform: true, isF64: f64}
+				env.vars[name] = selectVarMeta{isUniform: true, isF64: f64, typeName: ov.ReceiverTypeName()}
 			case LayValBuf, LayValContainer:
 				f64 := ov.Kind == LayValBuf && ov.View != nil && shapeHasF64Leaf(ov.View.ElemShape)
-				env.vars[name] = selectVarMeta{isUniform: false, isF64: f64, isRuntimeB: true}
+				elemTy := ""
+				if ov.Kind == LayValBuf && ov.View != nil {
+					elemTy = ov.View.ElemShape.ReceiverTypeName()
+				}
+				env.vars[name] = selectVarMeta{
+					isUniform:    false,
+					isF64:        f64,
+					isRuntimeB:   true,
+					typeName:     ov.ReceiverTypeName(),
+					elemTypeName: elemTy,
+				}
 			case LayValPair:
-				env.vars[name] = selectVarMeta{isUniform: !ov.IsBufferOrZip(), isRuntimeB: ov.IsBufferOrZip()}
+				env.vars[name] = selectVarMeta{
+					isUniform:  !ov.IsBufferOrZip(),
+					isRuntimeB: ov.IsBufferOrZip(),
+					typeName:   ov.ReceiverTypeName(),
+				}
 			}
 		}
 	}
@@ -728,7 +791,11 @@ func (pa *perfAnalyzer) checkClosureEagerSelect(cl LayClosureRecord, kernelName 
 		if f64 {
 			anyF64Par = true
 		}
-		env.vars[bp] = selectVarMeta{isUniform: false, isF64: f64}
+		tyName := ""
+		if i < len(parShapes) && parShapes[i].Kind != 0 {
+			tyName = parShapes[i].ReceiverTypeName()
+		}
+		env.vars[bp] = selectVarMeta{isUniform: false, isF64: f64, typeName: tyName}
 	}
 	if anyF64Par {
 		env.defaultF64 = true
@@ -788,22 +855,7 @@ func countBodyIdentUses(b ast.Body) map[string]int {
 			}
 		case ast.ExprBlock:
 			if e.BlockBody != nil {
-				sub := make(map[string]bool, len(shadowed)+len(e.BlockPars))
-				for k := range shadowed {
-					sub[k] = true
-				}
-				for _, p := range e.BlockPars {
-					sub[p] = true
-				}
-				for _, a := range e.BlockBody.Assigns {
-					if a.Var != "" {
-						sub[a.Var] = true
-					}
-					for _, tp := range a.TuplePat {
-						sub[tp] = true
-					}
-				}
-				// Still count reads of outer variables before any local shadowing:
+				// Count reads of outer variables before any local shadowing:
 				curSub := make(map[string]bool, len(shadowed)+len(e.BlockPars))
 				for k := range shadowed {
 					curSub[k] = true
@@ -1022,89 +1074,411 @@ func staticCollectionTripCount(recv ast.Expr) int {
 	return 1
 }
 
-type tupleDestructDef struct {
-	vars []string
-	rhs  ast.Expr
+func countBodyDefNames(b ast.Body) map[string]int {
+	defs := map[string]int{}
+	for _, a := range b.Assigns {
+		if a.Var != "" && a.Var != "_" {
+			defs[a.Var]++
+		}
+		for _, tp := range a.TuplePat {
+			if tp != "" && tp != "_" {
+				defs[tp]++
+			}
+		}
+	}
+	return defs
+}
+
+// computeArmExclusiveCone computes the transitive single-use/arm-exclusive cone of local bindings
+// in `assignsSoFar` consumed exclusively by `arm`:
+//   - A scalar `val v = rhs` (uniquely defined in the enclosing body) is arm-exclusive iff
+//     `bodyUseCounts[v] > 0` and all `bodyUseCounts[v]` reads occur inside `arm` or inside already-arm-exclusive `rhs`s.
+//   - A tuple destructuring `val (t1, ..., tk) = rhs` is arm-exclusive iff every non-`_` `ti` is uniquely defined,
+//     has `coneUses[ti] == bodyUseCounts[ti]` (either unused `0` or exclusively consumed in the cone),
+//     and at least one `ti` has `coneUses[ti] > 0`.
+func computeArmExclusiveCone(
+	arm ast.Expr,
+	assignsSoFar []ast.AssignStmt,
+	bodyDefCounts map[string]int,
+	bodyUseCounts map[string]int,
+) (
+	exclusiveVars map[string]ast.Expr,
+	exclusiveTuples map[int]ast.Expr,
+	varToTupleIdx map[string]int,
+) {
+	exclusiveVars = map[string]ast.Expr{}
+	exclusiveTuples = map[int]ast.Expr{}
+	varToTupleIdx = map[string]int{}
+	if len(assignsSoFar) == 0 || len(bodyUseCounts) == 0 {
+		return exclusiveVars, exclusiveTuples, varToTupleIdx
+	}
+
+	coneUses := countIdentUsesInExpr(arm)
+	admittedAssign := make([]bool, len(assignsSoFar))
+
+	for {
+		changed := false
+		for idx := len(assignsSoFar) - 1; idx >= 0; idx-- {
+			if admittedAssign[idx] {
+				continue
+			}
+			a := assignsSoFar[idx]
+			if a.Var != "" && a.Var != "_" {
+				if bodyDefCounts[a.Var] != 1 {
+					continue
+				}
+				tot := bodyUseCounts[a.Var]
+				if tot > 0 && coneUses[a.Var] == tot {
+					admittedAssign[idx] = true
+					exclusiveVars[a.Var] = a.Value
+					for k, c := range countIdentUsesInExpr(a.Value) {
+						coneUses[k] += c
+					}
+					changed = true
+				}
+			} else if len(a.TuplePat) > 0 {
+				allExcl := true
+				anyUsed := false
+				for _, tv := range a.TuplePat {
+					if tv == "" || tv == "_" {
+						continue
+					}
+					if bodyDefCounts[tv] != 1 || coneUses[tv] != bodyUseCounts[tv] {
+						allExcl = false
+						break
+					}
+					if coneUses[tv] > 0 {
+						anyUsed = true
+					}
+				}
+				if allExcl && anyUsed {
+					admittedAssign[idx] = true
+					exclusiveTuples[idx] = a.Value
+					for _, tv := range a.TuplePat {
+						if tv != "" && tv != "_" {
+							varToTupleIdx[tv] = idx
+						}
+					}
+					for k, c := range countIdentUsesInExpr(a.Value) {
+						coneUses[k] += c
+					}
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return exclusiveVars, exclusiveTuples, varToTupleIdx
+}
+
+func stripMonoTypeSuffix(name string) string {
+	for _, suf := range []string{"_lay_F32", "_lay_F64", "_F32", "_F64"} {
+		if strings.HasSuffix(name, suf) {
+			return strings.TrimSuffix(name, suf)
+		}
+	}
+	if i := strings.Index(name, "_lay_"); i > 0 {
+		return name[:i]
+	}
+	return name
+}
+
+func (pa *perfAnalyzer) lookupShapeDecl(typeName string) (ast.ShapeDecl, bool) {
+	if typeName == "" {
+		return ast.ShapeDecl{}, false
+	}
+	if sd, ok := pa.shapeMap[typeName]; ok {
+		return sd, true
+	}
+	base := stripMonoTypeSuffix(typeName)
+	if base != typeName {
+		if sd, ok := pa.shapeMap[base]; ok {
+			return sd, true
+		}
+	}
+	return ast.ShapeDecl{}, false
+}
+
+func (pa *perfAnalyzer) shapeHasSlot(typeName, slot string) (ast.TypeExpr, bool) {
+	sd, ok := pa.lookupShapeDecl(typeName)
+	if !ok {
+		return ast.TypeExpr{}, false
+	}
+	for _, sl := range sd.Slots {
+		if sl.Name == slot {
+			return sl.Type, true
+		}
+	}
+	return ast.TypeExpr{}, false
+}
+
+func (pa *perfAnalyzer) inferExprReceiverType(
+	e ast.Expr,
+	env *selectLintEnv,
+	localAssigns map[string]ast.Expr,
+	shadowed map[string]bool,
+	depth int,
+) string {
+	if depth > 8 {
+		return ""
+	}
+	switch e.Kind {
+	case ast.ExprFloat:
+		return "Float"
+	case ast.ExprInt:
+		return "Int"
+	case ast.ExprBool:
+		return "Bool"
+	case ast.ExprTuple:
+		return "Tuple"
+	case ast.ExprSelf:
+		return env.selfTypeName
+	case ast.ExprIdent:
+		if e.IsConst {
+			if cd, ok := pa.constMap[e.Sym]; ok {
+				return pa.inferExprReceiverType(cd.Value, env, nil, nil, depth+1)
+			}
+			return ""
+		}
+		if shadowed[e.Sym] {
+			return ""
+		}
+		if vm, ok := env.vars[e.Sym]; ok && vm.typeName != "" {
+			return vm.typeName
+		}
+		if rhs, ok := localAssigns[e.Sym]; ok {
+			return pa.inferExprReceiverType(rhs, env, localAssigns, shadowed, depth+1)
+		}
+	case ast.ExprBlock:
+		if e.BlockBody != nil && len(e.BlockPars) == 0 {
+			sub := make(map[string]bool, len(shadowed)+len(e.BlockBody.Assigns))
+			for k := range shadowed {
+				sub[k] = true
+			}
+			for _, a := range e.BlockBody.Assigns {
+				if a.Var != "" {
+					sub[a.Var] = true
+				}
+				for _, tp := range a.TuplePat {
+					sub[tp] = true
+				}
+			}
+			return pa.inferExprReceiverType(e.BlockBody.Result, env, localAssigns, sub, depth+1)
+		}
+	case ast.ExprSend:
+		if e.SendKind == ast.SendShapeCtor || e.SendKind == ast.SendShapeFromTuple {
+			if e.TargetShape != "" {
+				return e.TargetShape
+			}
+			return e.Selector
+		}
+		op := e.EffectiveOp()
+		switch op {
+		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt, ast.OpToF32, ast.OpToF64:
+			return "Float"
+		case ast.OpDiv:
+			if e.Receiver != nil && len(e.Args) == 1 {
+				lt := pa.inferExprReceiverType(*e.Receiver, env, localAssigns, shadowed, depth+1)
+				rt := pa.inferExprReceiverType(e.Args[0], env, localAssigns, shadowed, depth+1)
+				if lt == "Int" && rt == "Int" {
+					return "Int"
+				}
+				if lt == "Float" || rt == "Float" {
+					return "Float"
+				}
+			}
+		case ast.OpAdd, ast.OpSub, ast.OpMul:
+			if e.Receiver != nil && len(e.Args) == 1 {
+				lt := pa.inferExprReceiverType(*e.Receiver, env, localAssigns, shadowed, depth+1)
+				rt := pa.inferExprReceiverType(e.Args[0], env, localAssigns, shadowed, depth+1)
+				if lt == "Float" || rt == "Float" {
+					return "Float"
+				}
+				if lt == "Int" && rt == "Int" {
+					return "Int"
+				}
+			}
+		case ast.OpNeg:
+			if e.Receiver != nil {
+				return pa.inferExprReceiverType(*e.Receiver, env, localAssigns, shadowed, depth+1)
+			}
+		case ast.OpMod:
+			return "Int"
+		case ast.OpLt, ast.OpLe, ast.OpGt, ast.OpGe, ast.OpEq, ast.OpNe, ast.OpNot, ast.OpAnd, ast.OpOr, ast.OpSolves:
+			return "Bool"
+		case ast.OpSelect, ast.OpIf:
+			if len(e.Args) == 2 {
+				if t0 := pa.inferExprReceiverType(e.Args[0], env, localAssigns, shadowed, depth+1); t0 != "" {
+					return t0
+				}
+				return pa.inferExprReceiverType(e.Args[1], env, localAssigns, shadowed, depth+1)
+			}
+		case ast.OpAt:
+			if e.Receiver != nil && e.Receiver.Kind == ast.ExprIdent && !shadowed[e.Receiver.Sym] {
+				if vm, ok := env.vars[e.Receiver.Sym]; ok && vm.elemTypeName != "" {
+					return vm.elemTypeName
+				}
+			}
+		case ast.OpNone:
+			if e.SendKind == ast.SendValue && e.Receiver != nil && len(e.Args) == 0 {
+				rt := pa.inferExprReceiverType(*e.Receiver, env, localAssigns, shadowed, depth+1)
+				if rt != "" {
+					sel := e.EffectiveSelector(pa.corpus.Dialect)
+					if slTy, ok := pa.shapeHasSlot(rt, sel); ok {
+						return typeExprReceiverName(slTy)
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (pa *perfAnalyzer) resolveInstMethodForCall(
+	e ast.Expr,
+	env *selectLintEnv,
+	localAssigns map[string]ast.Expr,
+	shadowed map[string]bool,
+	preferF64 bool,
+) (ast.MethodDecl, bool) {
+	if e.Receiver == nil {
+		return ast.MethodDecl{}, false
+	}
+	sel := e.EffectiveSelector(pa.corpus.Dialect)
+	arity := len(e.Args)
+	recvType := pa.inferExprReceiverType(*e.Receiver, env, localAssigns, shadowed, 0)
+
+	// 1. Known struct field projection (`len(e.Args) == 0` on a shape declaring slot `sel`) has 0 method cost.
+	if arity == 0 && recvType != "" {
+		if _, isField := pa.shapeHasSlot(recvType, sel); isField {
+			return ast.MethodDecl{}, false
+		}
+	}
+
+	// 2. Filter candidate instance methods by exact arity and non-synthesized status.
+	rawCands := pa.methodsBySel[sel]
+	if len(rawCands) == 0 {
+		return ast.MethodDecl{}, false
+	}
+	var cands []ast.MethodDecl
+	for _, m := range rawCands {
+		if !m.IsSynthesized && len(m.Params) == arity {
+			cands = append(cands, m)
+		}
+	}
+	if len(cands) == 0 {
+		return ast.MethodDecl{}, false
+	}
+
+	// 3. When receiver type is statically known, resolve strictly against that receiver type (or trait chain).
+	if recvType != "" {
+		if md, ok := ast.LookupInstanceMethodInMap(pa.instMethods, recvType, sel); ok && !md.IsSynthesized && len(md.Params) == arity {
+			return md, true
+		}
+		baseRecv := stripMonoTypeSuffix(recvType)
+		var baseMatches []ast.MethodDecl
+		for _, m := range cands {
+			if stripMonoTypeSuffix(m.Receiver) == baseRecv {
+				baseMatches = append(baseMatches, m)
+			}
+		}
+		if len(baseMatches) == 1 {
+			return baseMatches[0], true
+		}
+		if len(baseMatches) > 1 {
+			for _, m := range baseMatches {
+				mIsF64 := strings.HasSuffix(m.Receiver, "_F64") || strings.HasSuffix(m.Selector, "_F64")
+				if mIsF64 == preferF64 {
+					return m, true
+				}
+			}
+			return baseMatches[0], true
+		}
+		return ast.MethodDecl{}, false
+	}
+
+	// 4. Unknown receiver type (e.g. untyped `.lam` parameter):
+	//    Never misattribute a potential 0-arg case-class field read (`p.area`) to an unrelated method!
+	if arity == 0 && pa.slotNames[sel] {
+		return ast.MethodDecl{}, false
+	}
+	if len(cands) == 1 {
+		return cands[0], true
+	}
+	// Multiple candidates with unknown receiver: only resolve if all candidates are F32/F64 monomorphizations
+	// of the exact same base receiver type; otherwise treat as ambiguous and skip.
+	firstBase := stripMonoTypeSuffix(cands[0].Receiver)
+	for _, m := range cands[1:] {
+		if stripMonoTypeSuffix(m.Receiver) != firstBase {
+			return ast.MethodDecl{}, false
+		}
+	}
+	for _, m := range cands {
+		mIsF64 := strings.HasSuffix(m.Receiver, "_F64") || strings.HasSuffix(m.Selector, "_F64")
+		if mIsF64 == preferF64 {
+			return m, true
+		}
+	}
+	return cands[0], true
 }
 
 func (pa *perfAnalyzer) estimateExclusiveArmCost(
 	arm ast.Expr,
 	env *selectLintEnv,
 	localAssigns map[string]ast.Expr,
-	tupleAssigns []tupleDestructDef,
+	assignsSoFar []ast.AssignStmt,
+	bodyDefCounts map[string]int,
 	bodyUseCounts map[string]int,
 	visitedMethods map[string]bool,
 ) armEstCost {
-	directArmUses := countIdentUsesInExpr(arm)
+	exclusiveVars, exclusiveTuples, varToTupleIdx := computeArmExclusiveCone(arm, assignsSoFar, bodyDefCounts, bodyUseCounts)
 	expandedVars := map[string]bool{}
 	expandedTuples := map[int]bool{}
 
-	var estExpr func(e ast.Expr, inDirectArm bool) armEstCost
-	var estBody func(b ast.Body) armEstCost
+	var estExpr func(e ast.Expr, shadowed map[string]bool) armEstCost
+	var estBody func(b ast.Body, shadowed map[string]bool) armEstCost
 
-	estBody = func(b ast.Body) armEstCost {
+	estBody = func(b ast.Body, shadowed map[string]bool) armEstCost {
 		var tot armEstCost
-		for _, a := range b.Assigns {
-			tot.add(estExpr(a.Value, false))
+		cur := make(map[string]bool, len(shadowed)+len(b.Assigns))
+		for k := range shadowed {
+			cur[k] = true
 		}
-		tot.add(estExpr(b.Result, false))
+		for _, a := range b.Assigns {
+			tot.add(estExpr(a.Value, cur))
+			if a.Var != "" {
+				cur[a.Var] = true
+			}
+			for _, tp := range a.TuplePat {
+				cur[tp] = true
+			}
+		}
+		tot.add(estExpr(b.Result, cur))
 		return tot
 	}
 
-	estExpr = func(e ast.Expr, inDirectArm bool) armEstCost {
-		if pa.exprIsCompileTimeConst(e, localAssigns, 0) {
+	estExpr = func(e ast.Expr, shadowed map[string]bool) armEstCost {
+		if len(shadowed) == 0 && pa.exprIsCompileTimeConst(e, localAssigns, 0) {
+			return armEstCost{}
+		}
+		if len(shadowed) > 0 && pa.exprIsCompileTimeConst(e, nil, 0) {
 			return armEstCost{}
 		}
 		switch e.Kind {
 		case ast.ExprIdent:
-			if e.IsConst {
+			if e.IsConst || shadowed[e.Sym] {
 				return armEstCost{}
 			}
-			// Attribute local `val v = rhs` to this arm iff:
-			//   - `v` is a single-use `val` binding (`bodyUseCounts[v] == 1`), OR
-			//   - all uses of `v` in the enclosing block occur directly inside this `select` arm (`inDirectArm && directArmUses[v] == bodyUseCounts[v]`).
-			if rhs, isLocal := localAssigns[e.Sym]; isLocal && !expandedVars[e.Sym] {
-				totUses := bodyUseCounts[e.Sym]
-				if totUses == 1 || (inDirectArm && totUses > 0 && directArmUses[e.Sym] == totUses) {
-					expandedVars[e.Sym] = true
-					return estExpr(rhs, false)
-				}
+			if rhs, isExcl := exclusiveVars[e.Sym]; isExcl && !expandedVars[e.Sym] {
+				expandedVars[e.Sym] = true
+				return estExpr(rhs, nil)
 			}
-			// Also check single-use tuple destructurings `val (a, b) = rhs` feeding exclusively this arm:
-			for idx, td := range tupleAssigns {
-				if expandedTuples[idx] {
-					continue
-				}
-				matchesVar := false
-				allExclusive := true
-				for _, tv := range td.vars {
-					if tv == e.Sym {
-						matchesVar = true
-					}
-					u := bodyUseCounts[tv]
-					if u > 1 || (u == 1 && !inDirectArm && directArmUses[tv] == 0) {
-						if u > 1 {
-							allExclusive = false
-						}
-					}
-				}
-				if matchesVar && allExclusive {
-					// Verify every used element of `td.vars` has `u <= 1` and if `inDirectArm` or single-use chain:
-					okTuple := true
-					for _, tv := range td.vars {
-						if bodyUseCounts[tv] > 1 {
-							okTuple = false
-							break
-						}
-						if bodyUseCounts[tv] == 1 && inDirectArm && directArmUses[tv] != 1 {
-							okTuple = false
-							break
-						}
-					}
-					if okTuple {
-						expandedTuples[idx] = true
-						return estExpr(td.rhs, false)
-					}
+			if tIdx, hasTup := varToTupleIdx[e.Sym]; hasTup && !expandedTuples[tIdx] {
+				if rhs, isExcl := exclusiveTuples[tIdx]; isExcl {
+					expandedTuples[tIdx] = true
+					return estExpr(rhs, nil)
 				}
 			}
 			return armEstCost{}
@@ -1112,13 +1486,20 @@ func (pa *perfAnalyzer) estimateExclusiveArmCost(
 		case ast.ExprTuple:
 			var tot armEstCost
 			for _, el := range e.Tuple {
-				tot.add(estExpr(el, inDirectArm))
+				tot.add(estExpr(el, shadowed))
 			}
 			return tot
 
 		case ast.ExprBlock:
 			if e.BlockBody != nil {
-				return estBody(*e.BlockBody)
+				sub := make(map[string]bool, len(shadowed)+len(e.BlockPars))
+				for k := range shadowed {
+					sub[k] = true
+				}
+				for _, bp := range e.BlockPars {
+					sub[bp] = true
+				}
+				return estBody(*e.BlockBody, sub)
 			}
 			return armEstCost{}
 
@@ -1126,7 +1507,7 @@ func (pa *perfAnalyzer) estimateExclusiveArmCost(
 			if e.SendKind == ast.SendShapeCtor || e.SendKind == ast.SendShapeFromTuple {
 				var tot armEstCost
 				for _, a := range e.Args {
-					tot.add(estExpr(a, inDirectArm))
+					tot.add(estExpr(a, shadowed))
 				}
 				return tot
 			}
@@ -1135,7 +1516,7 @@ func (pa *perfAnalyzer) estimateExclusiveArmCost(
 				var tot armEstCost
 				argF64 := env.defaultF64
 				for _, a := range e.Args {
-					tot.add(estExpr(a, inDirectArm))
+					tot.add(estExpr(a, shadowed))
 					if pa.inferExprF64(a, env, localAssigns, 0) {
 						argF64 = true
 					}
@@ -1149,32 +1530,32 @@ func (pa *perfAnalyzer) estimateExclusiveArmCost(
 
 			op := e.EffectiveOp()
 			if op == ast.OpIf && e.Receiver != nil && len(e.Args) == 2 {
-				cCost := estExpr(*e.Receiver, inDirectArm)
-				tCost := estExpr(e.Args[0], false)
-				fCost := estExpr(e.Args[1], false)
+				cCost := estExpr(*e.Receiver, shadowed)
+				tCost := estExpr(e.Args[0], shadowed)
+				fCost := estExpr(e.Args[1], shadowed)
 				cCost.add(maxArmEstCost(tCost, fCost))
 				return cCost
 			}
 
 			if (op == ast.OpMap || op == ast.OpFoldLeft || op == ast.OpScan) && e.Receiver != nil && len(e.Args) >= 1 {
 				var tot armEstCost
-				tot.add(estExpr(*e.Receiver, inDirectArm))
+				tot.add(estExpr(*e.Receiver, shadowed))
 				trips := staticCollectionTripCount(*e.Receiver)
 				fnIdx := len(e.Args) - 1
 				if fnIdx == 1 {
-					tot.add(estExpr(e.Args[0], inDirectArm))
+					tot.add(estExpr(e.Args[0], shadowed))
 				}
-				bodyCost := estExpr(e.Args[fnIdx], false).scale(trips)
+				bodyCost := estExpr(e.Args[fnIdx], shadowed).scale(trips)
 				tot.add(bodyCost)
 				return tot
 			}
 
 			var tot armEstCost
 			if e.Receiver != nil {
-				tot.add(estExpr(*e.Receiver, inDirectArm))
+				tot.add(estExpr(*e.Receiver, shadowed))
 			}
 			for _, a := range e.Args {
-				tot.add(estExpr(a, inDirectArm))
+				tot.add(estExpr(a, shadowed))
 			}
 
 			isF64 := pa.inferExprF64(e, env, localAssigns, 0)
@@ -1187,8 +1568,7 @@ func (pa *perfAnalyzer) estimateExclusiveArmCost(
 
 			// User instance / extension method call:
 			if op == ast.OpNone {
-				sel := e.EffectiveSelector(pa.corpus.Dialect)
-				if md, ok := pa.pickUniqueOrFirstInstMethod(sel); ok && !visitedMethods[md.Key()] {
+				if md, ok := pa.resolveInstMethodForCall(e, env, localAssigns, shadowed, isF64); ok && !visitedMethods[md.Key()] {
 					tot.add(pa.estimateMethodBodyCost(md, isF64, visitedMethods))
 				}
 				return tot
@@ -1213,7 +1593,7 @@ func (pa *perfAnalyzer) estimateExclusiveArmCost(
 			case ast.OpSelect:
 				tot.wDyn += alu
 			case ast.OpAt:
-				if e.Receiver != nil && pa.recvIsRuntimeBuf(*e.Receiver, env) {
+				if e.Receiver != nil && !isShadowedIdent(*e.Receiver, shadowed) && pa.recvIsRuntimeBuf(*e.Receiver, env) {
 					tot.bufGathers++
 					tot.wDyn += 1.5
 				} else if len(e.Args) == 1 && !pa.exprIsCompileTimeConst(e.Args[0], localAssigns, 0) {
@@ -1227,20 +1607,11 @@ func (pa *perfAnalyzer) estimateExclusiveArmCost(
 		return armEstCost{}
 	}
 
-	return estExpr(arm, true)
+	return estExpr(arm, nil)
 }
 
-func (pa *perfAnalyzer) pickUniqueOrFirstInstMethod(sel string) (ast.MethodDecl, bool) {
-	cands := pa.methodsBySel[sel]
-	if len(cands) == 0 {
-		return ast.MethodDecl{}, false
-	}
-	for _, m := range cands {
-		if m.Receiver == "Float" || m.Receiver == "Number" {
-			return m, true
-		}
-	}
-	return cands[0], true
+func isShadowedIdent(e ast.Expr, shadowed map[string]bool) bool {
+	return len(shadowed) > 0 && e.Kind == ast.ExprIdent && shadowed[e.Sym]
 }
 
 func (pa *perfAnalyzer) estimateMethodBodyCost(md ast.MethodDecl, isF64 bool, visited map[string]bool) armEstCost {
@@ -1252,22 +1623,23 @@ func (pa *perfAnalyzer) estimateMethodBodyCost(md ast.MethodDecl, isF64 bool, vi
 	nextVisited[key] = true
 
 	subEnv := newSelectLintEnv(isF64 || strings.HasSuffix(md.Selector, "_lay_F64") || strings.Contains(md.Selector, "__f64lit"))
+	if md.IsInstance && md.Receiver != "" {
+		subEnv.selfTypeName = md.Receiver
+	}
 	for _, p := range md.Params {
 		subEnv.vars[p] = selectVarMeta{isF64: subEnv.defaultF64}
 	}
 	localAssigns := map[string]ast.Expr{}
-	var tupleAssigns []tupleDestructDef
 	for _, a := range md.Body.Assigns {
 		if a.Var != "" {
 			localAssigns[a.Var] = a.Value
-		} else if len(a.TuplePat) > 0 {
-			tupleAssigns = append(tupleAssigns, tupleDestructDef{vars: a.TuplePat, rhs: a.Value})
 		}
 	}
-	// Estimate whole body cost by wrapping `md.Body` as a 0-arg block:
+	// Estimate whole body cost by wrapping `md.Body` as a 0-arg block (`assignsSoFar: nil` and `bodyUseCounts: nil`
+	// because `estBody` already sums every `Assign.Value` in `md.Body` once).
 	bc := md.Body
 	blk := ast.Expr{Kind: ast.ExprBlock, BlockBody: &bc}
-	return pa.estimateExclusiveArmCost(blk, subEnv, localAssigns, tupleAssigns, map[string]int{}, nextVisited)
+	return pa.estimateExclusiveArmCost(blk, subEnv, localAssigns, nil, nil, nil, nextVisited)
 }
 
 func (pa *perfAnalyzer) lintBodyForEagerSelect(
@@ -1280,9 +1652,10 @@ func (pa *perfAnalyzer) lintBodyForEagerSelect(
 		callStack = map[string]bool{}
 	}
 	scope := env.clone()
+	defCounts := countBodyDefNames(b)
 	useCounts := countBodyIdentUses(b)
 	localAssigns := map[string]ast.Expr{}
-	var tupleAssigns []tupleDestructDef
+	var assignsSoFar []ast.AssignStmt
 
 	var scanExpr func(e ast.Expr)
 	scanExpr = func(e ast.Expr) {
@@ -1306,7 +1679,7 @@ func (pa *perfAnalyzer) lintBodyForEagerSelect(
 				pa.propagateClosureCallToMethod(e, scope, localAssigns, callStack)
 			}
 			if op == ast.OpSelect && e.Receiver != nil && len(e.Args) == 2 {
-				pa.inspectSelectExpr(e, scope, localAssigns, tupleAssigns, useCounts, owner)
+				pa.inspectSelectExpr(e, scope, localAssigns, assignsSoFar, defCounts, useCounts, owner)
 			}
 			if e.Receiver != nil {
 				scanExpr(*e.Receiver)
@@ -1321,12 +1694,14 @@ func (pa *perfAnalyzer) lintBodyForEagerSelect(
 		scanExpr(a.Value)
 		u, _ := pa.exprIsThreadUniform(a.Value, scope, localAssigns, 0)
 		f64 := pa.inferExprF64(a.Value, scope, localAssigns, 0)
+		tyName := pa.inferExprReceiverType(a.Value, scope, localAssigns, nil, 0)
+		assignsSoFar = append(assignsSoFar, a)
 		if a.Var != "" {
 			localAssigns[a.Var] = a.Value
-			scope.vars[a.Var] = selectVarMeta{isUniform: u, isF64: f64}
+			scope.vars[a.Var] = selectVarMeta{isUniform: u, isF64: f64, typeName: tyName}
 		} else if len(a.TuplePat) > 0 {
-			tupleAssigns = append(tupleAssigns, tupleDestructDef{vars: a.TuplePat, rhs: a.Value})
 			for _, tv := range a.TuplePat {
+				delete(localAssigns, tv)
 				scope.vars[tv] = selectVarMeta{isUniform: u, isF64: f64}
 			}
 		}
@@ -1344,17 +1719,15 @@ func (pa *perfAnalyzer) propagateClosureCallToMethod(
 	var ok bool
 	selfUniform := false
 	selfF64 := env.defaultF64
+	selfTyName := ""
 
 	if e.SendKind == ast.SendModuleMethod {
 		md, ok = pa.modMethods[e.TargetModule+"."+e.Selector]
 	} else if e.SendKind == ast.SendValue && e.EffectiveOp() == ast.OpNone && e.Receiver != nil {
-		sel := e.EffectiveSelector(pa.corpus.Dialect)
-		cands := pa.methodsBySel[sel]
-		if len(cands) == 1 {
-			md, ok = cands[0], true
-			selfUniform, _ = pa.exprIsThreadUniform(*e.Receiver, env, localAssigns, 0)
-			selfF64 = pa.inferExprF64(*e.Receiver, env, localAssigns, 0)
-		}
+		selfUniform, _ = pa.exprIsThreadUniform(*e.Receiver, env, localAssigns, 0)
+		selfF64 = pa.inferExprF64(*e.Receiver, env, localAssigns, 0)
+		selfTyName = pa.inferExprReceiverType(*e.Receiver, env, localAssigns, nil, 0)
+		md, ok = pa.resolveInstMethodForCall(e, env, localAssigns, nil, selfF64)
 	}
 	if !ok || md.IsLay || md.IsSynthesized || strings.HasPrefix(md.ImportedFrom, "stdlib.") {
 		return
@@ -1365,14 +1738,20 @@ func (pa *perfAnalyzer) propagateClosureCallToMethod(
 	calleeEnv := newSelectLintEnv(selfF64)
 	calleeEnv.hasThreadInputs = true
 	calleeEnv.selfUniform = selfUniform
+	if selfTyName != "" {
+		calleeEnv.selfTypeName = selfTyName
+	} else if md.IsInstance && md.Receiver != "" {
+		calleeEnv.selfTypeName = md.Receiver
+	}
 	anyF64 := selfF64
 	for i, p := range md.Params {
 		u, _ := pa.exprIsThreadUniform(e.Args[i], env, localAssigns, 0)
 		f64 := pa.inferExprF64(e.Args[i], env, localAssigns, 0)
+		argTy := pa.inferExprReceiverType(e.Args[i], env, localAssigns, nil, 0)
 		if f64 {
 			anyF64 = true
 		}
-		calleeEnv.vars[p] = selectVarMeta{isUniform: u, isF64: f64}
+		calleeEnv.vars[p] = selectVarMeta{isUniform: u, isF64: f64, typeName: argTy}
 	}
 	calleeEnv.defaultF64 = anyF64
 
@@ -1388,13 +1767,14 @@ func (pa *perfAnalyzer) inspectSelectExpr(
 	e ast.Expr,
 	env *selectLintEnv,
 	localAssigns map[string]ast.Expr,
-	tupleAssigns []tupleDestructDef,
+	assignsSoFar []ast.AssignStmt,
+	defCounts map[string]int,
 	useCounts map[string]int,
 	owner string,
 ) {
 	cond := *e.Receiver
 	// Compile-time constant boolean conditions are eliminated by 64-bit partial evaluation (§6.3) with 0 runtime cost.
-	if cond.Kind == ast.ExprBool {
+	if pa.exprIsCompileTimeConst(cond, localAssigns, 0) {
 		return
 	}
 	// Skip host-dispatched stage `select`s (lowered as `LayStmtIf` in `lay.go`).
@@ -1402,8 +1782,8 @@ func (pa *perfAnalyzer) inspectSelectExpr(
 		return
 	}
 
-	costTrue := pa.estimateExclusiveArmCost(e.Args[0], env, localAssigns, tupleAssigns, useCounts, map[string]bool{})
-	costFalse := pa.estimateExclusiveArmCost(e.Args[1], env, localAssigns, tupleAssigns, useCounts, map[string]bool{})
+	costTrue := pa.estimateExclusiveArmCost(e.Args[0], env, localAssigns, assignsSoFar, defCounts, useCounts, map[string]bool{})
+	costFalse := pa.estimateExclusiveArmCost(e.Args[1], env, localAssigns, assignsSoFar, defCounts, useCounts, map[string]bool{})
 	if !costTrue.isHeavy() && !costFalse.isHeavy() {
 		return
 	}
@@ -1411,26 +1791,46 @@ func (pa *perfAnalyzer) inspectSelectExpr(
 	f, l, col := firstExprSpanLoc(e)
 	loc := formatSpanLocation(f, l, col)
 	isUniform, _ := pa.exprIsThreadUniform(cond, env, localAssigns, 0)
+	isKnownThreadVarying := env.hasThreadInputs && !isUniform
 	if loc != "" {
-		// If we already emitted a more specific thread-uniform diagnostic for this exact span, don't overwrite it with a generic standalone pass.
-		if pa.checkedSelectLocs[loc+":uniform"] {
+		// Priority order across multiple call sites / passes for the same `select` span:
+		//   1. `varying` (`env.hasThreadInputs && !isUniform`): at least one per-thread call site has a
+		//      thread-varying condition, so NEVER claim the condition is globally thread-uniform.
+		//   2. `uniform` (`env.hasThreadInputs && isUniform`): all observed per-thread call sites are uniform.
+		//   3. `standalone` (`!env.hasThreadInputs`): fallback when not reached from a per-thread closure.
+		if pa.checkedSelectLocs[loc+":varying"] {
 			return
 		}
-		if !isUniform && pa.checkedSelectLocs[loc+":generic"] {
-			return
-		}
-		if isUniform {
-			// Remove any earlier non-uniform generic warning at the exact same span:
-			filtered := pa.warnings[:0]
-			for _, w := range pa.warnings {
-				if !(w.Code == PerfEagerSelect && w.Location == loc) {
-					filtered = append(filtered, w)
+		if isKnownThreadVarying {
+			if pa.checkedSelectLocs[loc+":uniform"] || pa.checkedSelectLocs[loc+":standalone"] {
+				filtered := pa.warnings[:0]
+				for _, w := range pa.warnings {
+					if !(w.Code == PerfEagerSelect && w.Location == loc) {
+						filtered = append(filtered, w)
+					}
 				}
+				pa.warnings = filtered
 			}
-			pa.warnings = filtered
+			pa.checkedSelectLocs[loc+":varying"] = true
+		} else if isUniform {
+			if pa.checkedSelectLocs[loc+":uniform"] {
+				return
+			}
+			if pa.checkedSelectLocs[loc+":standalone"] {
+				filtered := pa.warnings[:0]
+				for _, w := range pa.warnings {
+					if !(w.Code == PerfEagerSelect && w.Location == loc) {
+						filtered = append(filtered, w)
+					}
+				}
+				pa.warnings = filtered
+			}
 			pa.checkedSelectLocs[loc+":uniform"] = true
 		} else {
-			pa.checkedSelectLocs[loc+":generic"] = true
+			if pa.checkedSelectLocs[loc+":uniform"] || pa.checkedSelectLocs[loc+":standalone"] {
+				return
+			}
+			pa.checkedSelectLocs[loc+":standalone"] = true
 		}
 	}
 
@@ -1471,6 +1871,74 @@ const (
 	affineIdxOffset
 )
 
+type iotaVarInfo struct {
+	rootVar string
+	dim     LayDim
+}
+
+type affineScanScope struct {
+	shadowed      map[string]bool
+	threadVarying map[string]bool
+	localDefs     map[string]ast.Expr
+	iotaVars      map[string]iotaVarInfo
+	tupleViews    map[string]*LayBufView
+}
+
+func (s *affineScanScope) clone() *affineScanScope {
+	out := &affineScanScope{
+		shadowed:      make(map[string]bool, len(s.shadowed)),
+		threadVarying: make(map[string]bool, len(s.threadVarying)),
+		localDefs:     make(map[string]ast.Expr, len(s.localDefs)),
+		iotaVars:      make(map[string]iotaVarInfo, len(s.iotaVars)),
+		tupleViews:    make(map[string]*LayBufView, len(s.tupleViews)),
+	}
+	for k, v := range s.shadowed {
+		out.shadowed[k] = v
+	}
+	for k, v := range s.threadVarying {
+		out.threadVarying[k] = v
+	}
+	for k, v := range s.localDefs {
+		out.localDefs[k] = v
+	}
+	for k, v := range s.iotaVars {
+		out.iotaVars[k] = v
+	}
+	for k, v := range s.tupleViews {
+		out.tupleViews[k] = v
+	}
+	return out
+}
+
+func (s *affineScanScope) shadowName(name string) {
+	if name == "" || name == "_" {
+		return
+	}
+	s.shadowed[name] = true
+	delete(s.localDefs, name)
+	delete(s.threadVarying, name)
+	delete(s.tupleViews, name)
+	for k, info := range s.iotaVars {
+		if k == name || info.rootVar == name {
+			delete(s.iotaVars, k)
+		}
+	}
+}
+
+func (s *affineScanScope) bindView(vw *LayBufView, exprKey, rootVar string) {
+	if vw == nil || exprKey == "" || exprKey == "_" {
+		return
+	}
+	switch vw.Kind {
+	case LayViewIota:
+		s.iotaVars[exprKey] = iotaVarInfo{rootVar: rootVar, dim: vw.Dim}
+	case LayViewZip:
+		s.tupleViews[exprKey] = vw
+		s.bindView(vw.Left, fmt.Sprintf("(%s)._1", exprKey), rootVar)
+		s.bindView(vw.Right, fmt.Sprintf("(%s)._2", exprKey), rootVar)
+	}
+}
+
 func (pa *perfAnalyzer) checkClosureAffineGather(
 	plan *LayKernelPlan,
 	cl LayClosureRecord,
@@ -1481,32 +1949,29 @@ func (pa *perfAnalyzer) checkClosureAffineGather(
 		return
 	}
 
-	iotaVars, tupleViews := extractClosureIotaBindings(cl)
-	if len(iotaVars) == 0 && len(tupleViews) == 0 {
-		return
+	initScope := &affineScanScope{
+		shadowed:      map[string]bool{},
+		threadVarying: map[string]bool{},
+		localDefs:     map[string]ast.Expr{},
+		iotaVars:      map[string]iotaVarInfo{},
+		tupleViews:    map[string]*LayBufView{},
 	}
-
-	// Collect all thread-varying local bindings inside `cl.RawBody` so offsets can distinguish
-	// thread-invariant strides/constants from thread-varying indices.
-	threadVarying := map[string]bool{}
 	for _, bp := range cl.BlockPars {
-		threadVarying[bp] = true
-	}
-	localDefs := map[string]ast.Expr{}
-	for _, a := range cl.RawBody.Assigns {
-		varies := exprDependsOnVars(a.Value, threadVarying)
-		if a.Var != "" {
-			localDefs[a.Var] = a.Value
-			if varies {
-				threadVarying[a.Var] = true
-			}
-		} else {
-			for _, tp := range a.TuplePat {
-				if varies {
-					threadVarying[tp] = true
-				}
-			}
+		if bp != "" && bp != "_" {
+			initScope.shadowed[bp] = true
+			initScope.threadVarying[bp] = true
 		}
+	}
+	if len(cl.Views) == 1 && len(cl.BlockPars) == 2 {
+		// `.fold(zero) { (acc, elem) => ... }`: second parameter binds to `cl.Views[0]`.
+		initScope.bindView(cl.Views[0], cl.BlockPars[1], cl.BlockPars[1])
+	} else {
+		for i := 0; i < len(cl.Views) && i < len(cl.BlockPars); i++ {
+			initScope.bindView(cl.Views[i], cl.BlockPars[i], cl.BlockPars[i])
+		}
+	}
+	if len(initScope.iotaVars) == 0 && len(initScope.tupleViews) == 0 {
+		return
 	}
 
 	isGrad := kernelIsGrad
@@ -1525,56 +1990,102 @@ func (pa *perfAnalyzer) checkClosureAffineGather(
 		owner = fmt.Sprintf("%s (in %s)", kernelName, cl.ViaMethod)
 	}
 
-	localShadow := map[string]bool{}
-	for _, bp := range cl.BlockPars {
-		localShadow[bp] = true
-	}
+	var scanBody func(b ast.Body, sc *affineScanScope)
+	var scanExpr func(e ast.Expr, sc *affineScanScope)
 
-	var scanBody func(b ast.Body, shadowed map[string]bool)
-	var scanExpr func(e ast.Expr, shadowed map[string]bool)
-
-	scanBody = func(b ast.Body, shadowed map[string]bool) {
-		cur := make(map[string]bool, len(shadowed))
-		for k := range shadowed {
-			cur[k] = true
-		}
+	scanBody = func(b ast.Body, sc *affineScanScope) {
+		cur := sc.clone()
 		for _, a := range b.Assigns {
 			scanExpr(a.Value, cur)
+			varies := exprDependsOnVars(a.Value, cur.threadVarying)
 			if a.Var != "" {
-				cur[a.Var] = true
-			}
-			for _, tp := range a.TuplePat {
-				cur[tp] = true
+				var aliasIota *iotaVarInfo
+				var aliasTup *LayBufView
+				if a.Value.Kind == ast.ExprIdent {
+					if info, ok := cur.iotaVars[a.Value.Sym]; ok {
+						cp := info
+						aliasIota = &cp
+					}
+					if vw, ok := cur.tupleViews[a.Value.Sym]; ok {
+						aliasTup = vw
+					}
+				} else if a.Value.Kind == ast.ExprSend && a.Value.EffectiveOp() == ast.OpTupleProj {
+					key := ast.FormatExpr(a.Value)
+					if info, ok := cur.iotaVars[key]; ok {
+						cp := info
+						aliasIota = &cp
+					}
+					if vw, ok := cur.tupleViews[key]; ok {
+						aliasTup = vw
+					}
+				}
+				cur.shadowName(a.Var)
+				if !exprDependsOnVars(a.Value, map[string]bool{a.Var: true}) {
+					cur.localDefs[a.Var] = a.Value
+				}
+				if varies {
+					cur.threadVarying[a.Var] = true
+				}
+				if aliasIota != nil {
+					cur.iotaVars[a.Var] = iotaVarInfo{rootVar: a.Var, dim: aliasIota.dim}
+				}
+				if aliasTup != nil {
+					cur.bindView(aliasTup, a.Var, a.Var)
+				}
+			} else {
+				var tupVw *LayBufView
+				if a.Value.Kind == ast.ExprIdent && len(a.TuplePat) == 2 {
+					tupVw = cur.tupleViews[a.Value.Sym]
+				}
+				for _, tp := range a.TuplePat {
+					if tp == "" || tp == "_" {
+						continue
+					}
+					cur.shadowName(tp)
+					if varies {
+						cur.threadVarying[tp] = true
+					}
+				}
+				if tupVw != nil {
+					cur.bindView(tupVw.Left, a.TuplePat[0], a.TuplePat[0])
+					cur.bindView(tupVw.Right, a.TuplePat[1], a.TuplePat[1])
+				}
 			}
 		}
 		scanExpr(b.Result, cur)
 	}
 
-	scanExpr = func(e ast.Expr, shadowed map[string]bool) {
+	scanExpr = func(e ast.Expr, sc *affineScanScope) {
 		switch e.Kind {
 		case ast.ExprTuple:
 			for _, el := range e.Tuple {
-				scanExpr(el, shadowed)
+				scanExpr(el, sc)
 			}
 		case ast.ExprBlock:
 			if e.BlockBody != nil {
-				sub := make(map[string]bool, len(shadowed)+len(e.BlockPars))
-				for k := range shadowed {
-					sub[k] = true
-				}
+				sub := sc.clone()
 				for _, bp := range e.BlockPars {
-					sub[bp] = true
+					if bp != "" && bp != "_" {
+						sub.shadowName(bp)
+						sub.threadVarying[bp] = true
+					}
 				}
 				scanBody(*e.BlockBody, sub)
 			}
 		case ast.ExprSend:
 			if e.SendKind == ast.SendValue && e.EffectiveOp() == ast.OpAt && e.Receiver != nil && len(e.Args) == 1 {
-				if bufLabel, bufDim, ok := resolveCaptured1DBuf(*e.Receiver, cl.BlockEnv, shadowed); ok {
-					for idxExprKey, iotaDim := range iotaVars {
+				if bufLabel, bufDim, ok := resolveCaptured1DBuf(*e.Receiver, cl.BlockEnv, sc.shadowed); ok && len(sc.iotaVars) > 0 {
+					keys := make([]string, 0, len(sc.iotaVars))
+					for k := range sc.iotaVars {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					for _, idxExprKey := range keys {
+						iotaDim := sc.iotaVars[idxExprKey].dim
 						if !bufDim.Equal(iotaDim) {
 							continue
 						}
-						kind := classifyAffineIndexExpr(e.Args[0], idxExprKey, localDefs, threadVarying)
+						kind := classifyAffineIndexExpr(e.Args[0], idxExprKey, sc.localDefs, sc.threadVarying)
 						if kind == affineIdxNone {
 							continue
 						}
@@ -1609,68 +2120,16 @@ func (pa *perfAnalyzer) checkClosureAffineGather(
 				}
 			}
 			if e.Receiver != nil {
-				scanExpr(*e.Receiver, shadowed)
+				scanExpr(*e.Receiver, sc)
 			}
 			for _, a := range e.Args {
-				scanExpr(a, shadowed)
+				scanExpr(a, sc)
 			}
 		}
 	}
 
-	scanBody(cl.RawBody, localShadow)
+	scanBody(cl.RawBody, initScope)
 	_ = plan
-}
-
-func extractClosureIotaBindings(cl LayClosureRecord) (map[string]LayDim, map[string]*LayBufView) {
-	iotaVars := map[string]LayDim{}
-	tupleViews := map[string]*LayBufView{}
-
-	var bind func(vw *LayBufView, exprKey string)
-	bind = func(vw *LayBufView, exprKey string) {
-		if vw == nil || exprKey == "" {
-			return
-		}
-		switch vw.Kind {
-		case LayViewIota:
-			iotaVars[exprKey] = vw.Dim
-		case LayViewZip:
-			tupleViews[exprKey] = vw
-			// Also support direct `t._1` / `t._2` projections without `val (a, b) = t` destructuring:
-			bind(vw.Left, fmt.Sprintf("(%s)._1", exprKey))
-			bind(vw.Right, fmt.Sprintf("(%s)._2", exprKey))
-		}
-	}
-
-	if len(cl.Views) == 1 && len(cl.BlockPars) == 2 {
-		// `.fold(zero) { (acc, elem) => ... }`: second parameter binds to `cl.Views[0]`.
-		bind(cl.Views[0], cl.BlockPars[1])
-	} else {
-		for i := 0; i < len(cl.Views) && i < len(cl.BlockPars); i++ {
-			bind(cl.Views[i], cl.BlockPars[i])
-		}
-	}
-
-	// Trace compiler-desugared and user-written tuple destructurings `val (a, b) = _tup`:
-	for _, a := range cl.RawBody.Assigns {
-		if a.Value.Kind == ast.ExprIdent {
-			if d, ok := iotaVars[a.Value.Sym]; ok && a.Var != "" {
-				iotaVars[a.Var] = d
-			}
-			if vw, ok := tupleViews[a.Value.Sym]; ok && len(a.TuplePat) == 2 {
-				bind(vw.Left, a.TuplePat[0])
-				bind(vw.Right, a.TuplePat[1])
-			}
-		} else if a.Var != "" && a.Value.Kind == ast.ExprSend && a.Value.EffectiveOp() == ast.OpTupleProj {
-			key := ast.FormatExpr(a.Value)
-			if d, ok := iotaVars[key]; ok {
-				iotaVars[a.Var] = d
-			}
-			if vw, ok := tupleViews[key]; ok {
-				tupleViews[a.Var] = vw
-			}
-		}
-	}
-	return iotaVars, tupleViews
 }
 
 func resolveCaptured1DBuf(recv ast.Expr, env *layEnv, shadowed map[string]bool) (label string, dim LayDim, ok bool) {
@@ -1728,38 +2187,54 @@ func resolveCaptured1DBuf(recv ast.Expr, env *layEnv, shadowed map[string]bool) 
 }
 
 func exprDependsOnVars(e ast.Expr, vars map[string]bool) bool {
+	if len(vars) == 0 {
+		return false
+	}
 	found := false
-	var walk func(ex ast.Expr)
-	walk = func(ex ast.Expr) {
+	var walk func(ex ast.Expr, shadowed map[string]bool)
+	walk = func(ex ast.Expr, shadowed map[string]bool) {
 		if found {
 			return
 		}
 		switch ex.Kind {
 		case ast.ExprIdent:
-			if !ex.IsConst && vars[ex.Sym] {
+			if !ex.IsConst && !shadowed[ex.Sym] && vars[ex.Sym] {
 				found = true
 			}
 		case ast.ExprTuple:
 			for _, el := range ex.Tuple {
-				walk(el)
+				walk(el, shadowed)
 			}
 		case ast.ExprBlock:
 			if ex.BlockBody != nil {
-				for _, a := range ex.BlockBody.Assigns {
-					walk(a.Value)
+				sub := make(map[string]bool, len(shadowed)+len(ex.BlockPars)+len(ex.BlockBody.Assigns))
+				for k := range shadowed {
+					sub[k] = true
 				}
-				walk(ex.BlockBody.Result)
+				for _, bp := range ex.BlockPars {
+					sub[bp] = true
+				}
+				for _, a := range ex.BlockBody.Assigns {
+					walk(a.Value, sub)
+					if a.Var != "" {
+						sub[a.Var] = true
+					}
+					for _, tp := range a.TuplePat {
+						sub[tp] = true
+					}
+				}
+				walk(ex.BlockBody.Result, sub)
 			}
 		case ast.ExprSend:
 			if ex.Receiver != nil {
-				walk(*ex.Receiver)
+				walk(*ex.Receiver, shadowed)
 			}
 			for _, a := range ex.Args {
-				walk(a)
+				walk(a, shadowed)
 			}
 		}
 	}
-	walk(e)
+	walk(e, nil)
 	return found
 }
 

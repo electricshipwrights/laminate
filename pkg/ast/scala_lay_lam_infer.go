@@ -643,20 +643,26 @@ func (bc *layBodyChecker) initSigPerfContext(sig *scalaLayDefSig, typeSubst map[
 			}
 		}
 	}
-	if !hasUnboundTP {
-		selName, _ := bc.chk.computeMonoSelectorForSig(sig, typeSubst)
-		if sig.isInstance {
-			recv := bc.chk.mapLayReceiverToCorpusReceiver(substituteLayType(sig.recvType, typeSubst, nil))
-			bc.declKey = recv + ">>" + selName
-		} else {
-			bc.declKey = sig.pkg.modName + "." + selName
-		}
+	if hasUnboundTP {
+		// Uninstantiated generic `.lay` helper in Pass 1: skip sub-ULP candidate promotion so unused/imported
+		// generic helpers cannot bypass dead-definition pruning with an empty DeclKey; all live instantiations
+		// are checked in `enqueueMonoJob` with a concrete `typeSubst` and populated `bc.declKey`.
+		bc.skipPerfHints = true
+		return
+	}
+	selName, _ := bc.chk.computeMonoSelectorForSig(sig, typeSubst)
+	if sig.isInstance {
+		recv := bc.chk.mapLayReceiverToCorpusReceiver(substituteLayType(sig.recvType, typeSubst, nil))
+		bc.declKey = recv + ">>" + selName
+	} else {
+		bc.declKey = sig.pkg.modName + "." + selName
 	}
 }
 
 func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, inClosure bool) (layTypedVal, error) {
 	prevLocals, prevSafe := bc.activeLocalVals, bc.safeSubULPCmps
-	bc.activeLocalVals, bc.safeSubULPCmps = markSafeSubULPComparisons(b, prevLocals)
+	bc.activeLocalVals = cloneLocalValExprs(prevLocals)
+	bc.safeSubULPCmps = markSafeSubULPComparisons(b, prevLocals)
 	defer func() {
 		bc.activeLocalVals, bc.safeSubULPCmps = prevLocals, prevSafe
 	}()
@@ -689,6 +695,7 @@ func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, 
 		}
 		if a.Var != "" {
 			scope.vars[a.Var] = val
+			bc.activeLocalVals[a.Var] = a.Value
 		} else {
 			ut := val.ty.Deref()
 			if ut.Kind == LayStruct || ut.Kind == LayContainer {
@@ -700,6 +707,7 @@ func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, 
 			}
 			for j, vName := range a.TuplePat {
 				scope.vars[vName] = layTypedVal{ty: ut.Elems[j]}
+				delete(bc.activeLocalVals, vName)
 			}
 		}
 	}
@@ -944,6 +952,15 @@ func (bc *layBodyChecker) checkLambdaExpr(lam *Expr, paramTypes []LayType, env *
 			pt = u
 		}
 		childEnv.vars[pn] = layTypedVal{ty: pt}
+	}
+	prevLocals := bc.activeLocalVals
+	if len(prevLocals) > 0 && len(lam.BlockPars) > 0 {
+		trimmed := cloneLocalValExprs(prevLocals)
+		for _, pn := range lam.BlockPars {
+			delete(trimmed, pn)
+		}
+		bc.activeLocalVals = trimmed
+		defer func() { bc.activeLocalVals = prevLocals }()
 	}
 	res, err := bc.checkBody(lam.BlockBody, childEnv, expected, inClosure)
 	if err != nil {

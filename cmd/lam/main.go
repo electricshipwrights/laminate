@@ -197,7 +197,7 @@ func cmdCheck(args []string) error {
 		if r.HasPerfGate && r.Error == "" {
 			var parts []string
 			if r.MaxDispatches > 0 {
-				parts = append(parts, fmt.Sprintf("dispatches=%.1f<=%d", r.MeanDispatches, r.MaxDispatches))
+				parts = append(parts, fmt.Sprintf("dispatches=%d<=%d", r.ObservedMaxDispatches, r.MaxDispatches))
 			}
 			if r.MaxWDyn > 0 {
 				parts = append(parts, fmt.Sprintf("W_dyn=%.2f<=%g", r.WDyn, r.MaxWDyn))

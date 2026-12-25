@@ -317,13 +317,13 @@ func armDividesByGuardedTarget(arm Expr, otherExpr Expr, localVals map[string]Ex
 }
 
 // markSafeSubULPComparisons scans a single Body scope (without descending into nested closures)
-// and returns (localVals, safeCmpPtrs) identifying relational comparison *Expr nodes that act
+// and returns safeCmpPtrs identifying relational comparison *Expr nodes that act
 // as floor/ceiling clamps (`select(x < 1e-12, 1e-12, x)`) or direct division-by-zero guards (`select(d > 1e-12, a / d, 0.0)`).
-func markSafeSubULPComparisons(b *Body, outerVals map[string]Expr) (map[string]Expr, map[*Expr]bool) {
+func markSafeSubULPComparisons(b *Body, outerVals map[string]Expr) map[*Expr]bool {
 	localVals := cloneLocalValExprs(outerVals)
 	safeCmps := map[*Expr]bool{}
 	if b == nil {
-		return localVals, safeCmps
+		return safeCmps
 	}
 	cmpByVar := map[string]*Expr{}
 
@@ -427,11 +427,20 @@ func markSafeSubULPComparisons(b *Body, outerVals map[string]Expr) (map[string]E
 			localVals[a.Var] = a.Value
 			if a.Value.Kind == ExprSend && isRelCompOp(a.Value.EffectiveOp()) {
 				cmpByVar[a.Var] = &a.Value
+			} else {
+				delete(cmpByVar, a.Var)
+			}
+		} else {
+			for _, tp := range a.TuplePat {
+				if tp != "" && tp != "_" {
+					delete(localVals, tp)
+					delete(cmpByVar, tp)
+				}
 			}
 		}
 	}
 	scanExpr(&b.Result)
-	return localVals, safeCmps
+	return safeCmps
 }
 
 func isCompileTimeConstAstExpr(e Expr, localVals map[string]Expr) bool {
@@ -624,18 +633,30 @@ func (bc *layBodyChecker) maybeRecordSubULPComparison(
 		op:     op.Format(DialectScala),
 		precTy: unifiedTy,
 	}
-	if inLam || orig.FromLam {
+	if orig.FromLam {
 		cand.lamFile = orig.File
 		cand.lamLine = orig.Line
 		cand.lamCol = orig.Col
 		cand.lamMethod = orig.LamMethod
-		if cand.lamMethod == "" {
+		if cand.lamMethod == "" && inLam {
 			cand.lamMethod = bc.currentLamMethodLabel()
 		}
-		if cand.lamLine == 0 {
+		if cand.lamLine == 0 && inLam {
 			cand.lamFile, cand.lamLine, cand.lamCol = firstNonEmptyExprSpan(*cmpExpr, "")
 		}
-		cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(laySite, bc.defaultFile)
+		if inLam {
+			cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(laySite, bc.defaultFile)
+		} else {
+			cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(*cmpExpr, bc.defaultFile)
+		}
+	} else if inLam {
+		// The sub-ULP literal itself came from `.lay` (e.g. passed as an argument into a `.lam` helper):
+		// do not misattribute the `.lay` literal span as a `.lam` definition site.
+		if orig.Line > 0 {
+			cand.layFile, cand.layLine, cand.layCol = orig.File, orig.Line, orig.Col
+		} else {
+			cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(laySite, bc.defaultFile)
+		}
 	} else {
 		cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(*cmpExpr, bc.defaultFile)
 		if cand.layLine == 0 && orig.Line > 0 {
@@ -660,17 +681,33 @@ func (bc *layBodyChecker) maybeRecordSubULPSolves(
 		op:     "solves",
 		precTy: precTy,
 	}
-	if inLam || tolOrig.FromLam {
+	if tolOrig.FromLam {
 		cand.lamFile = tolOrig.File
 		cand.lamLine = tolOrig.Line
 		cand.lamCol = tolOrig.Col
 		cand.lamMethod = tolOrig.LamMethod
-		if cand.lamMethod == "" {
+		if cand.lamMethod == "" && inLam {
 			cand.lamMethod = bc.currentLamMethodLabel()
 		}
-		cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(laySite, bc.defaultFile)
+		if cand.lamLine == 0 && inLam && solvesExpr != nil {
+			cand.lamFile, cand.lamLine, cand.lamCol = firstNonEmptyExprSpan(*solvesExpr, "")
+		}
+		if inLam {
+			cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(laySite, bc.defaultFile)
+		} else if solvesExpr != nil {
+			cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(*solvesExpr, bc.defaultFile)
+		}
+	} else if inLam {
+		if tolOrig.Line > 0 {
+			cand.layFile, cand.layLine, cand.layCol = tolOrig.File, tolOrig.Line, tolOrig.Col
+		} else {
+			cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(laySite, bc.defaultFile)
+		}
 	} else if solvesExpr != nil {
 		cand.layFile, cand.layLine, cand.layCol = firstNonEmptyExprSpan(*solvesExpr, bc.defaultFile)
+		if cand.layLine == 0 && tolOrig.Line > 0 {
+			cand.layFile, cand.layLine, cand.layCol = tolOrig.File, tolOrig.Line, tolOrig.Col
+		}
 	}
 	bc.subULPCands = append(bc.subULPCands, cand)
 }
@@ -693,6 +730,9 @@ func (bc *layBodyChecker) promoteResolvedSubULPCandidates(typeSubst map[string]L
 			} else {
 				declKey = bc.sig.pkg.modName + "." + selName
 			}
+		}
+		if declKey == "" {
+			continue
 		}
 		bc.chk.subULPTolSites = append(bc.chk.subULPTolSites, SubULPTolSite{
 			Val:       cand.val,

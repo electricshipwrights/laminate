@@ -597,7 +597,7 @@ kernel def twoStageScale[N](u: Buf[F32, N]): Buf[F32, N] = {
 		t.Fatalf("unexpected passing LamResult: %+v", resPass)
 	}
 
-	// 2. Exceeds max_dispatches (2.0 > 1):
+	// 2. Exceeds max_dispatches (max=2 > 1):
 	failDispProbs := []LamProblem{{
 		ID:            "twoStageScale",
 		MaxDispatches: 1,
@@ -605,7 +605,7 @@ kernel def twoStageScale[N](u: Buf[F32, N]): Buf[F32, N] = {
 		Tests:         []LamTestCase{tc},
 	}}
 	resDisp, err := VerifyLamCorpus(c, failDispProbs, true, "vm")
-	if err == nil || !strings.Contains(err.Error(), "dispatches/call = 2.0 exceeds max_dispatches = 1") {
+	if err == nil || !strings.Contains(err.Error(), "max dispatches/call = 2 (mean 2.0) exceeds max_dispatches = 1") {
 		t.Fatalf("expected max_dispatches failure, got err=%v res=%+v", err, resDisp)
 	}
 
@@ -628,4 +628,326 @@ kernel def twoStageScale[N](u: Buf[F32, N]): Buf[F32, N] = {
 	if _, err := VerifyLamCorpus(c, []LamProblem{{ID: "twoStageScale", MaxWDyn: -0.1, Tests: []LamTestCase{tc}}}, false, "vm"); err == nil {
 		t.Fatalf("expected negative max_w_dyn to fail validation")
 	}
+}
+
+func TestPR57ReviewRegressions(t *testing.T) {
+	InitLamPrimitives()
+
+	t.Run("finding1_tuple_exclusivity_and_helper_no_double_count", func(t *testing.T) {
+		src := `package review.f1
+
+def oneDivTupleHelper(x: F32): F32 = {
+  val (a, b) = (1.0f / (x + 1.0f), x)
+  a + b
+}
+
+kernel def noFalsePositives[N](u: Buf[F32, N], flag: Bool): Buf[F32, N] = {
+  u.map { x =>
+    // 1a: Helper has only 1 division; must NOT double-count tuple rhs to 2 divisions.
+    val h = select(flag, oneDivTupleHelper(x), 0.0f)
+    // 1b: Shared tuple where sibling 'b' is consumed outside the select arm via 'r + b'.
+    val (a, b) = (x.sin, x.cos)
+    val c = a + 1.0f
+    val r = select(flag, c, 0.0f)
+    h + r + b
+  }
+}
+
+kernel def exclusiveTupleConeDetected[N](u: Buf[F32, N], flag: Bool): Buf[F32, N] = {
+  u.map { x =>
+    val (a, _) = (x.sin, x.cos)
+    val c = a + 1.0f
+    select(flag, c, 0.0f)
+  }
+}
+`
+		c, err := ast.ParseScalaLay(src)
+		if err != nil {
+			t.Fatalf("ParseScalaLay: %v", err)
+		}
+		ws, err := AnalyzeCorpusPerf(c)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf: %v", err)
+		}
+		if len(ws) != 1 || ws[0].Code != PerfEagerSelect || ws[0].KernelOrMethod != "exclusiveTupleConeDetected" {
+			t.Fatalf("expected exactly 1 PERF_EAGER_SELECT on exclusiveTupleConeDetected (0 on noFalsePositives), got: %+v", ws)
+		}
+	})
+
+	t.Run("finding2_affine_gather_nested_blocks_and_shadowing", func(t *testing.T) {
+		src := `package review.f2
+
+kernel def dynamicInnerLoopsAndShadowing[N](u: Buf[F32, N], ks: Arr[I32, 4], flag: Bool): Buf[F32, N] = {
+  (0 until N).map { idx =>
+    val s1 = ks.foldLeft(0.0f) { (acc, k) =>
+      acc + u((idx + k) % 4)
+    }
+    val s2 = ks.foldLeft(0.0f) { (acc, k) =>
+      acc + u(idx + k)
+    }
+    val s3 = ks.foldLeft(0.0f) { (acc, idx) =>
+      acc + u(idx)
+    }
+    val s4 = if (flag) {
+      val off = (idx * 3) % 4
+      u(idx + off)
+    } else {
+      0.0f
+    }
+    s1 + s2 + s3 + s4
+  }.toBuf
+}
+
+kernel def trueAffineInsideIfBranch[N](u: Buf[F32, N]): Buf[F32, N] = {
+  (0 until N).map { idx =>
+    if (idx > 0) {
+      val prev = idx - 1
+      u(prev)
+    } else {
+      0.0f
+    }
+  }.toBuf
+}
+`
+		c, err := ast.ParseScalaLay(src)
+		if err != nil {
+			t.Fatalf("ParseScalaLay: %v", err)
+		}
+		ws, err := AnalyzeCorpusPerf(c)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf: %v", err)
+		}
+		aff := filterPerfCode(ws, PerfAffineGather)
+		if len(aff) != 1 || aff[0].KernelOrMethod != "trueAffineInsideIfBranch" {
+			t.Fatalf("expected 0 PERF_AFFINE_GATHER on dynamicInnerLoopsAndShadowing and 1 on trueAffineInsideIfBranch, got: %+v", aff)
+		}
+	})
+
+	t.Run("finding3_case_class_fields_arity_and_receiver_resolution", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		lamSrc := `package review.f3
+
+case class Panel(x, area)
+case class HeavyTri(a, b, c) {
+  def area = (a * a + b * b + c * c).sqrt
+  def eval(s, t) = (a * s + b * t).sin
+}
+case class LightBox(w) {
+  def eval(s) = w * s
+}
+
+def untypedFieldSelect(cond, p) = select(cond, p.area, 0.0)
+`
+		laySrc := `package review.f3
+
+case class Panel(x: F32, area: F32)
+case class HeavyTri(a: F32, b: F32, c: F32)
+case class LightBox(w: F32)
+
+kernel def fieldAndOverloadClean[N](u: Buf[F32, N], flag: Bool): Buf[F32, N] = {
+  val tri = HeavyTri(1.0f, 2.0f, 3.0f)
+  val keepHeavyAlive = tri.area + tri.eval(1.0f, 2.0f)
+  u.map { x =>
+    val p = Panel(x, x * 2.0f)
+    val box = LightBox(x)
+    val f1 = select(flag, p.area, 0.0f)
+    val f2 = untypedFieldSelect(flag, p)
+    val f3 = select(flag, box.eval(2.0f), 0.0f)
+    f1 + f2 + f3 + keepHeavyAlive * 0.0f
+  }
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "f3.lam"), []byte(lamSrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		layPath := filepath.Join(tmpDir, "f3.lay")
+		if err := os.WriteFile(layPath, []byte(laySrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile: %v", err)
+		}
+		ws, err := AnalyzeCorpusPerf(c)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf: %v", err)
+		}
+		if len(ws) != 0 {
+			t.Fatalf("expected 0 warnings on struct field reads and distinct-arity/receiver methods, got: %+v", ws)
+		}
+	})
+
+	t.Run("finding4_and_5_and_nit4_sub_ulp_pruning_span_and_shadowing", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		lamSrc := `package review.f45
+
+extension (x: Float) {
+  def absVal = select(x < 0.0, -x, x)
+}
+
+def checkPassedTol(err, tol) = err.absVal < tol
+`
+		laySrc := `package review.f45
+
+// Unused generic .lay helper with explicit F32 sub-ULP comparison: must be pruned with 0 warnings!
+def unusedGenericTol[T: Float](x: T, y: F32): Bool = (y - 1.0f).absVal < 1e-12f
+
+kernel def callerLiteralTol[N](u: Buf[F32, N]): Buf[F32, N] = {
+  val rSq = 4.0f
+  // Outer binding 'v' looks squared, but lambda parameter 'v' shadows it:
+  val v = rSq * rSq
+  u.map { v =>
+    val conv = checkPassedTol(v - 1.0f, 1e-12)
+    val direct = v < 1e-24f && (v - 0.5f).absVal < 1e-12f
+    if (conv || direct) 1.0f else (v + 0.0f)
+  }
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "f45.lam"), []byte(lamSrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		layPath := filepath.Join(tmpDir, "f45.lay")
+		if err := os.WriteFile(layPath, []byte(laySrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile: %v", err)
+		}
+		ws, err := AnalyzeCorpusPerf(c)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf: %v", err)
+		}
+		sub := filterPerfCode(ws, PerfF32SubULPTol)
+		// Expect:
+		//   - 0 from unusedGenericTol
+		//   - 1 from checkPassedTol(v - 1.0f, 1e-12) (with NO "defined in .lam" misattribution!)
+		//   - 1 from (v - 0.5f).abs < 1e-12f (and 0 from v < 1e-24f underflow floor, even though outer 'v' was squared!)
+		if len(sub) != 2 {
+			t.Fatalf("expected exactly 2 PERF_F32_SUB_ULP_TOL warnings, got %d: %+v", len(sub), ws)
+		}
+		for _, w := range sub {
+			if w.KernelOrMethod == "unusedGenericTol" {
+				t.Fatalf("unused generic .lay helper should have been pruned, got: %+v", w)
+			}
+			if strings.Contains(w.Message, "defined in .lam") || strings.Contains(w.Message, "f45.lam") {
+				t.Fatalf("literal passed from .lay into .lam must not claim it was defined in .lam: %+v", w)
+			}
+		}
+	})
+
+	t.Run("finding6_fault_only_and_per_test_max_dispatches", func(t *testing.T) {
+		src := `package review.f6
+
+kernel def branchedStages[N](u: Buf[F32, N], multiPass: Bool): Buf[F32, N] = {
+  if (multiPass) {
+    val a = u.map { x => x.sqrt * 2.0f }
+    val b = a.map { x => x + 1.0f }
+    b.map { x => x * 0.5f }
+  } else {
+    u.map { x => x.sqrt + 0.5f }
+  }
+}
+`
+		c, err := ast.ParseScalaLay(src)
+		if err != nil {
+			t.Fatalf("ParseScalaLay: %v", err)
+		}
+
+		// 6a: Fault-only problem with max_w_dyn or max_dispatches must fail clearly, NOT silently pass!
+		faultOnlyProb := []LamProblem{{
+			ID:      "branchedStages",
+			MaxWDyn: 10.0,
+			Tests: []LamTestCase{{
+				In:    []any{[]any{-1.0, 4.0}, false},
+				Fault: "FAULT_DOMAIN",
+			}},
+		}}
+		if _, err := VerifyLamCorpus(c, faultOnlyProb, true, "vm"); err == nil || !strings.Contains(err.Error(), "requires at least one non-faulting test case") {
+			t.Fatalf("expected fault-only max_w_dyn problem to fail clearly, got err=%v", err)
+		}
+
+		faultOnlyDispProb := []LamProblem{{
+			ID:            "branchedStages",
+			MaxDispatches: 5,
+			Tests: []LamTestCase{{
+				In:    []any{[]any{-1.0, 4.0}, false},
+				Fault: "FAULT_DOMAIN",
+			}},
+		}}
+		if _, err := VerifyLamCorpus(c, faultOnlyDispProb, true, "vm"); err == nil || !strings.Contains(err.Error(), "requires at least one non-faulting test case") {
+			t.Fatalf("expected fault-only max_dispatches problem to fail clearly, got err=%v", err)
+		}
+
+		// 6b: Test #1 runs 1 dispatch, Test #2 runs 3 dispatches -> mean is 2.0, max is 3.
+		// Setting max_dispatches = 2 MUST fail against per-test max = 3!
+		mixedTests := []LamTestCase{
+			{
+				In:  []any{[]any{1.0, 4.0}, false},
+				Out: []any{1.5, 2.5},
+			},
+			{
+				In:  []any{[]any{1.0, 4.0}, true},
+				Out: []any{1.5, 2.5},
+			},
+		}
+		if _, err := VerifyLamCorpus(c, []LamProblem{{
+			ID:            "branchedStages",
+			MaxDispatches: 2,
+			Tests:         mixedTests,
+		}}, true, "vm"); err == nil || !strings.Contains(err.Error(), "max dispatches/call = 3 (mean 2.0) exceeds max_dispatches = 2") {
+			t.Fatalf("expected per-test max dispatches (3 > 2) to fail despite mean 2.0, got err=%v", err)
+		}
+		if _, err := VerifyLamCorpus(c, []LamProblem{{
+			ID:            "branchedStages",
+			MaxDispatches: 3,
+			Tests:         mixedTests,
+		}}, true, "vm"); err != nil {
+			t.Fatalf("expected max_dispatches = 3 to pass, got err=%v", err)
+		}
+	})
+
+	t.Run("nits2_and_3_const_select_cond_and_mixed_uniform_varying_callsites", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		lamSrc := `package review.nits
+
+def gatedWave(flag, x) = select(flag, x.sin, 0.0)
+`
+		laySrc := `package review.nits
+
+kernel def mixedCallSites[N](u: Buf[F32, N], uniformFlag: Bool): Buf[F32, N] = {
+  u.map { x =>
+    // Nit 2: compile-time constant condition (1 < 2) is folded at compile time -> 0 warning!
+    val cFolded = 1 < 2
+    val folded = select(cFolded, (x * 3.0f).cos, 0.0f)
+    // Nit 3: gatedWave called FIRST with uniformFlag, THEN with thread-varying (x > 0.0f):
+    // must NOT claim condition is globally thread-uniform!
+    val u1 = gatedWave(uniformFlag, x)
+    val v2 = gatedWave(x > 0.0f, x)
+    folded + u1 + v2
+  }
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "nits.lam"), []byte(lamSrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		layPath := filepath.Join(tmpDir, "nits.lay")
+		if err := os.WriteFile(layPath, []byte(laySrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile: %v", err)
+		}
+		ws, err := AnalyzeCorpusPerf(c)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf: %v", err)
+		}
+		if len(ws) != 1 || ws[0].Code != PerfEagerSelect {
+			t.Fatalf("expected exactly 1 PERF_EAGER_SELECT (only on gatedWave, 0 on constant condition), got: %+v", ws)
+		}
+		if strings.Contains(ws[0].Message, "thread-uniform") {
+			t.Fatalf("expected mixed uniform+varying helper call sites NOT to claim thread-uniformity, got: %s", ws[0].Message)
+		}
+	})
 }
