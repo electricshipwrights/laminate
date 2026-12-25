@@ -200,25 +200,41 @@ public final class StageCompositor: @unchecked Sendable {
     private static let r2A2 = 0.5698402909980532
 
     private final class FrameSlot: @unchecked Sendable {
-        var hostSlab: MTLBuffer
+        var hostSlabs: [MTLBuffer] // one dedicated uniform slab per pane (0..3) so panes never overwrite each other
         let faultBuf: MTLBuffer
-        var scratchByBundle: [String: LamScratchContext] = [:]
+        var scratchByPaneAndBundle: [String: LamScratchContext] = [:]
 
         init(device: MTLDevice) throws {
-            guard let hs = device.makeBuffer(length: 256 * 1024, options: .storageModeShared),
-                  let fb = device.makeBuffer(length: 4, options: .storageModeShared) else {
-                throw LamHostError.metalFailure("Failed to allocate stage frame slot buffers")
+            var slabs: [MTLBuffer] = []
+            for _ in 0..<StageCompositor.paneCount {
+                guard let hs = device.makeBuffer(length: 256 * 1024, options: .storageModeShared) else {
+                    throw LamHostError.metalFailure("Failed to allocate stage pane host slab")
+                }
+                slabs.append(hs)
             }
-            self.hostSlab = hs
+            guard let fb = device.makeBuffer(length: 4, options: .storageModeShared) else {
+                throw LamHostError.metalFailure("Failed to allocate stage fault buffer")
+            }
+            self.hostSlabs = slabs
             self.faultBuf = fb
         }
 
-        func scratch(for bundle: LamLoadedBundle) throws -> UnsafeMutableRawPointer {
-            if let ctx = scratchByBundle[bundle.name], ctx.bundle === bundle {
+        func hostSlab(forPane paneIndex: Int, minBytes: Int, device: MTLDevice) -> MTLBuffer {
+            let idx = max(0, min(hostSlabs.count - 1, paneIndex))
+            if minBytes > hostSlabs[idx].length,
+               let grown = device.makeBuffer(length: minBytes, options: .storageModeShared) {
+                hostSlabs[idx] = grown
+            }
+            return hostSlabs[idx]
+        }
+
+        func scratch(forPane paneIndex: Int, bundle: LamLoadedBundle) throws -> UnsafeMutableRawPointer {
+            let key = "\(paneIndex):\(bundle.name)"
+            if let ctx = scratchByPaneAndBundle[key], ctx.bundle === bundle {
                 return ctx.ptr
             }
             let ctx = try bundle.makeScratchContext()
-            scratchByBundle[bundle.name] = ctx
+            scratchByPaneAndBundle[key] = ctx
             return ctx.ptr
         }
     }
@@ -1314,17 +1330,13 @@ public final class StageCompositor: @unchecked Sendable {
         }
 
         let dimVals: [Int32] = kMeta.dims.map { dims[$0] ?? 0 }
-        guard let scratchPtr = try? slot.scratch(for: bundle) else {
+        guard let scratchPtr = try? slot.scratch(forPane: ps.index, bundle: bundle) else {
             for id in acquired { buffers.releaseReader(id: id) }
             return nil
         }
 
         let slabSize = max(256, kMeta.hostBytes)
-        if slabSize > slot.hostSlab.length {
-            if let grown = device.makeBuffer(length: slabSize, options: .storageModeShared) {
-                slot.hostSlab = grown
-            }
-        }
+        let paneHostSlab = slot.hostSlab(forPane: ps.index, minBytes: slabSize, device: device)
         var outBufPtrs: [UnsafeMutableRawPointer?] = [
             Unmanaged.passUnretained(rawOutBuf as AnyObject).toOpaque(),
         ]
@@ -1332,7 +1344,7 @@ public final class StageCompositor: @unchecked Sendable {
         var encPtr: UnsafeMutableRawPointer? = nil
         let devPtr = Unmanaged.passUnretained(device as AnyObject).toOpaque()
         let qPtr = Unmanaged.passUnretained(commandQueue as AnyObject).toOpaque()
-        let slabPtr = Unmanaged.passUnretained(slot.hostSlab as AnyObject).toOpaque()
+        let slabPtr = Unmanaged.passUnretained(paneHostSlab as AnyObject).toOpaque()
         let faultPtr = Unmanaged.passUnretained(slot.faultBuf as AnyObject).toOpaque()
         let kIdx = UInt32(kMeta.index)
 

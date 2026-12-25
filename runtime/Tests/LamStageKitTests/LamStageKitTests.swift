@@ -145,6 +145,46 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertEqual(fullSnap.content.count, 2)
     }
 
+    func testMultiPaneLayoutSwitchRendersDistinctPanesSimultaneously() async throws {
+        let controller = try StageController(config: StageConfig())
+
+        let solidMsl = """
+        kernel void shade(
+            constant LamPaneFrame& frame [[buffer(0)]],
+            constant float* u            [[buffer(1)]],
+            texture2d<float, access::write> outTex [[texture(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;
+            outTex.write(float4(u[0], u[1], u[2], 1.0f), gid);
+        }
+        """
+        // Pane 0 = pure red, Pane 1 = pure green
+        let r0 = await controller.callTool(name: "set_pane_shader", arguments: [
+            "pane": 0, "msl": solidMsl, "uniforms": [1.0, 0.0, 0.0], "tone_map": "none",
+        ])
+        let r1 = await controller.callTool(name: "set_pane_shader", arguments: [
+            "pane": 1, "msl": solidMsl, "uniforms": [0.0, 1.0, 0.0], "tone_map": "none",
+        ])
+        XCTAssertFalse(r0.isError)
+        XCTAssertFalse(r1.isError)
+
+        // Switch from 1 -> 2h and immediately render a combined snapshot
+        _ = await controller.callTool(name: "set_layout", arguments: ["mode": "1", "pane": 0])
+        _ = await controller.callTool(name: "set_layout", arguments: ["mode": "2h"])
+        let snap = await controller.callTool(name: "snapshot", arguments: ["width": 200, "height": 100, "ssaa": 1])
+        XCTAssertFalse(snap.isError)
+        let pngData = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snap.content[1].data)))
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: pngData))
+        // Sample center of left pane (x=50, y=50) vs center of right pane (x=150, y=50)
+        let leftCol = try XCTUnwrap(rep.colorAt(x: 50, y: 50))
+        let rightCol = try XCTUnwrap(rep.colorAt(x: 150, y: 50))
+        XCTAssertGreaterThan(leftCol.redComponent, 0.8)
+        XCTAssertLessThan(leftCol.greenComponent, 0.2)
+        XCTAssertGreaterThan(rightCol.greenComponent, 0.8)
+        XCTAssertLessThan(rightCol.redComponent, 0.2)
+    }
+
     func testMcpJsonRpcAndUnixSocketRoundTrip() async throws {
         let tmp = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tmp) }
