@@ -21,11 +21,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private var lastRenderedWorkspaceSignature: String = ""
     private var lastRenderedPluginsSignature: String = ""
     private var lastRenderedCapturesSignature: String = ""
+    private var lastRenderedProgressSignature: String = ""
     private let capturePreview = StageCapturePreviewManager()
 
     // UI elements
     private let statusDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "Waiting for agent")
+    private var progressCard = NSView()
+    private let progressStack = NSStackView()
     private let codeValueLabel = NSTextField(labelWithString: "")
     private let copyFeedbackLabel = NSTextField(labelWithString: "")
     private let workspaceHeaderLabel = NSTextField(labelWithString: "PROJECT & FILES")
@@ -33,6 +36,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private let pluginsHeaderLabel = NSTextField(labelWithString: ".LAMP PLUGINS (0)")
     private let pluginsStack = NSStackView()
     private let viewsHeaderLabel = NSTextField(labelWithString: "OPEN VIEWS (0)")
+    private var linkCamsBtn: NSButton?
     private let viewsStack = NSStackView()
     private let capturesHeaderLabel = NSTextField(labelWithString: "CAPTURES (0)")
     private let capturesStack = NSStackView()
@@ -193,6 +197,43 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc public func saveWorkspaceAction() {
+        let panel = NSSavePanel()
+        panel.title = "Save Stage Workspace"
+        panel.nameFieldStringValue = "workspace.lamstage.json"
+        panel.canCreateDirectories = true
+        panel.beginSheetModal(for: window) { [weak self] resp in
+            guard resp == .OK, let url = panel.url, let self else { return }
+            self.controller.buffers.approveFile(url.path)
+            do {
+                _ = try self.controller.saveWorkspace(to: url.path)
+                self.showFeedback("Saved workspace \(url.lastPathComponent)")
+            } catch {
+                self.showFeedback(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    @objc public func loadWorkspaceAction() {
+        let panel = NSOpenPanel()
+        panel.title = "Load Stage Workspace"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.beginSheetModal(for: window) { [weak self] resp in
+            guard resp == .OK, let url = panel.url, let self else { return }
+            Task { @MainActor in
+                do {
+                    _ = try await self.controller.loadWorkspace(from: url.path)
+                    self.showFeedback("Restored \(url.lastPathComponent)")
+                    self.refreshNow(force: true)
+                } catch {
+                    self.showFeedback(error.localizedDescription, isError: true)
+                }
+            }
+        }
+    }
+
     private func handleDroppedOrSelectedURLs(_ urls: [URL]) {
         var openedCount = 0
         var lastErr: String?
@@ -293,6 +334,22 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         headerRow.addArrangedSubview(pill)
         mainStack.addArrangedSubview(headerRow)
         headerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+
+        // 1b. Live Progress Bars Card (auto-hidden when idle, appears smoothly during compile / record / optimization)
+        progressCard = makeCard(
+            bg: NSColor(calibratedRed: 0.095, green: 0.125, blue: 0.175, alpha: 1.0),
+            border: NSColor(calibratedRed: 0.32, green: 0.64, blue: 1.0, alpha: 0.35),
+            radius: 9
+        )
+        progressStack.orientation = .vertical
+        progressStack.alignment = .leading
+        progressStack.spacing = 6
+        progressStack.translatesAutoresizingMaskIntoConstraints = false
+        progressCard.addSubview(progressStack)
+        pin(progressStack, inside: progressCard, inset: 10)
+        progressCard.isHidden = true
+        mainStack.addArrangedSubview(progressCard)
+        progressCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
         // 2. Connect Agent (MCP Pairing Code + Setup Snippets) Card
         let connectCard = makeCard()
@@ -453,8 +510,11 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         viewsHeaderLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
         let viewsSpacer = NSView()
         viewsSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let linkBtn = makeActionButton("Link Cams", action: #selector(toggleLinkCamerasAction))
+        self.linkCamsBtn = linkBtn
         viewsTopRow.addArrangedSubview(viewsHeaderLabel)
         viewsTopRow.addArrangedSubview(viewsSpacer)
+        viewsTopRow.addArrangedSubview(linkBtn)
         viewsTopRow.addArrangedSubview(makeActionButton("Tile (⌘⇧T)", action: #selector(tileViewsAction)))
         viewsTopRow.addArrangedSubview(makeActionButton("Close All", action: #selector(closeAllViewsAction)))
         viewsCardStack.addArrangedSubview(viewsTopRow)
@@ -617,11 +677,95 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     public func refreshNow(force: Bool) {
         updateConnectionBadge()
+        updateProgressBars(force: force)
         updateWorkspace(force: force)
         updateLoadedPlugins(force: force)
         updateOpenViews(force: force)
         updateCaptures(force: force)
         updateRuntimeAndActivity()
+    }
+
+    private func updateProgressBars(force: Bool) {
+        let tasks = controller.progress.list(includeRecentlyFinishedSec: 6.0)
+        progressCard.isHidden = tasks.isEmpty
+        guard !tasks.isEmpty else {
+            lastRenderedProgressSignature = ""
+            return
+        }
+        let sig = tasks.map {
+            let p = $0.progress.map { String(format: "%.3f", $0) } ?? "ind"
+            return "\($0.id)|\($0.title)|\($0.detail)|\(p)|\($0.status)"
+        }.joined(separator: ";")
+        guard force || sig != lastRenderedProgressSignature else { return }
+        lastRenderedProgressSignature = sig
+
+        for v in progressStack.arrangedSubviews {
+            progressStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+
+        for t in tasks.prefix(4) {
+            let block = NSStackView()
+            block.orientation = .vertical
+            block.alignment = .leading
+            block.spacing = 3
+            block.translatesAutoresizingMaskIntoConstraints = false
+
+            let top = NSStackView()
+            top.orientation = .horizontal
+            top.alignment = .centerY
+            top.spacing = 6
+
+            let icon = t.status == "done" ? "✓" : (t.status == "error" ? "✗" : "◌")
+            let titleLbl = NSTextField(labelWithString: "\(icon) \(t.title)")
+            titleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+            titleLbl.textColor = t.status == "error"
+                ? NSColor(calibratedRed: 0.98, green: 0.48, blue: 0.48, alpha: 1.0)
+                : (t.status == "done"
+                    ? NSColor(calibratedRed: 0.42, green: 0.88, blue: 0.58, alpha: 1.0)
+                    : NSColor(calibratedWhite: 0.94, alpha: 1.0))
+
+            let pctText: String
+            if let p = t.progress {
+                pctText = "\(Int((p * 100.0).rounded()))%"
+            } else {
+                pctText = String(format: "%.1fs", t.elapsedSec)
+            }
+            let rightLbl = NSTextField(labelWithString: t.detail.isEmpty ? pctText : "\(t.detail)  ·  \(pctText)")
+            rightLbl.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+            rightLbl.textColor = NSColor(calibratedWhite: 0.68, alpha: 1.0)
+            rightLbl.lineBreakMode = .byTruncatingMiddle
+
+            let sp = NSView()
+            sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            top.addArrangedSubview(titleLbl)
+            top.addArrangedSubview(sp)
+            top.addArrangedSubview(rightLbl)
+            block.addArrangedSubview(top)
+            top.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+
+            let bar = NSProgressIndicator()
+            bar.style = .bar
+            bar.controlSize = .small
+            bar.minValue = 0.0
+            bar.maxValue = 1.0
+            if let p = t.progress {
+                bar.isIndeterminate = false
+                bar.doubleValue = p
+            } else if t.status == "running" {
+                bar.isIndeterminate = true
+                bar.startAnimation(nil)
+            } else {
+                bar.isIndeterminate = false
+                bar.doubleValue = 1.0
+            }
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            block.addArrangedSubview(bar)
+            bar.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+
+            progressStack.addArrangedSubview(block)
+            block.widthAnchor.constraint(equalTo: progressStack.widthAnchor).isActive = true
+        }
     }
 
     private func updateLoadedPlugins(force: Bool) {
@@ -885,9 +1029,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     private func updateOpenViews(force: Bool) {
         let summaries = controller.views.listSummaries()
+        let links = controller.views.listCameraLinks()
+        let isLinked = !links.isEmpty
+        linkCamsBtn?.title = isLinked ? "Unlink Cams" : "Link Cams"
         viewsHeaderLabel.stringValue = "OPEN VIEWS (\(summaries.count))"
 
-        let sig = summaries.map { "\($0.id)|\($0.title)|\($0.mode)|\($0.width)x\($0.height)|\($0.isRecording)" }.joined(separator: ";")
+        let sig = summaries.map {
+            "\($0.id)|\($0.title)|\($0.mode)|\($0.width)x\($0.height)|\($0.isRecording)|\(controller.views.cameraGroup(for: $0.id) ?? "")"
+        }.joined(separator: ";")
         guard force || sig != lastRenderedViewSignature else { return }
         lastRenderedViewSignature = sig
 
@@ -936,6 +1085,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             case "shader": return ("MSL", NSColor(calibratedRed: 0.52, green: 0.85, blue: 1.0, alpha: 1.0))
             case "kernel": return ("LAM", NSColor(calibratedRed: 0.56, green: 0.90, blue: 0.64, alpha: 1.0))
             case "mesh": return ("3D", NSColor(calibratedRed: 0.72, green: 0.62, blue: 1.0, alpha: 1.0))
+            case "plot": return ("PLT", NSColor(calibratedRed: 0.98, green: 0.80, blue: 0.36, alpha: 1.0))
+            case "diff": return ("DIF", NSColor(calibratedRed: 0.98, green: 0.54, blue: 0.74, alpha: 1.0))
             default: return ("—", NSColor(calibratedWhite: 0.70, alpha: 1.0))
             }
         }()
@@ -951,7 +1102,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         titleLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
         titleLbl.lineBreakMode = .byTruncatingTail
 
-        let subLbl = NSTextField(labelWithString: "\(summary.id)  ·  \(summary.width)×\(summary.height)")
+        let grpTag = controller.views.cameraGroup(for: summary.id).map { " · 🔗\($0)" } ?? ""
+        let subLbl = NSTextField(labelWithString: "\(summary.id) · \(summary.width)×\(summary.height)\(grpTag)")
         subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
         subLbl.lineBreakMode = .byTruncatingTail
@@ -1080,11 +1232,12 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private func updateRuntimeAndActivity() {
         let lamStatus = controller.envInfo.lamBinary != nil ? "lam ✓" : "lam —"
         let plugins = controller.listLoadedLamps().count
+        let watches = controller.watcher.list().count
         let bufs = controller.buffers.listInfos()
         let totalMB = Double(bufs.reduce(0) { $0 + $1.byteLength }) / (1024.0 * 1024.0)
         runtimeSummaryLabel.stringValue = String(
-            format: "%@  ·  %d .lamp  ·  %d buffers (%.1f MB)",
-            lamStatus, plugins, bufs.count, totalMB
+            format: "%@ · %d .lamp · %d watch · %d buf (%.1f MB)",
+            lamStatus, plugins, watches, bufs.count, totalMB
         )
 
         for v in activityStack.arrangedSubviews {
@@ -1192,6 +1345,22 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func tileViewsAction() { _ = controller.views.tileViews() }
+
+    @objc private func toggleLinkCamerasAction() {
+        if !controller.views.listCameraLinks().isEmpty {
+            controller.views.unlinkCameras()
+            showFeedback("Unlinked cameras")
+        } else {
+            let ids = controller.views.listSummaries().map(\.id)
+            if ids.count < 2 {
+                showFeedback("Open 2+ views to link cameras", isError: true)
+            } else {
+                _ = controller.views.linkCameras(viewIds: ids)
+                showFeedback("Linked \(ids.count) cameras")
+            }
+        }
+        refreshNow(force: true)
+    }
 
     @objc private func closeAllViewsAction() {
         _ = controller.views.closeAllViews()

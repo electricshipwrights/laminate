@@ -169,6 +169,8 @@ public final class StageController: @unchecked Sendable {
     public let loader: LamPluginLoader
     public let shaderLamps: StageShaderLampRegistry
     public let captures: StageCaptureStore
+    public let progress: StageProgressTracker
+    public let watcher: StageFileWatcher
     public let buffers: LamBufferTable
     public let executor: LamExecutor
     public let views: StageViewManager
@@ -202,6 +204,8 @@ public final class StageController: @unchecked Sendable {
         )
         self.shaderLamps = StageShaderLampRegistry(engine: self.views.shaderEngine)
         self.captures = StageCaptureStore(capturesDir: config.cacheDir.appendingPathComponent("captures", isDirectory: true))
+        self.progress = StageProgressTracker()
+        self.watcher = StageFileWatcher()
 
         for p in config.pluginPaths {
             if StageShaderLampRegistry.isShaderLamp(directory: p) {
@@ -230,6 +234,7 @@ public final class StageController: @unchecked Sendable {
             .reduce(into: [String]()) { acc, item in
                 if !acc.contains(item) { acc.append(item) }
             }
+        installWatcherHandler()
     }
 
     // MARK: - Interactive Workspace Folders & Files (Hub UI + Agent Visibility)
@@ -382,16 +387,31 @@ public final class StageController: @unchecked Sendable {
         } else {
             outURL = captures.makeOutputURL(viewId: viewId, ext: "mp4")
         }
-        let item = try await renderer.recordVideoMP4(
-            outputURL: outURL,
-            durationSec: durationSec,
-            fps: fps,
-            width: width,
-            height: height,
-            ssaa: ssaa,
-            orbitTurns: orbitTurns
-        )
-        return captures.add(item)
+        let tid = "video_\(viewId)"
+        _ = progress.start(id: tid, title: "Recording \(viewId).mp4", detail: "starting…", progress: 0.0)
+        do {
+            let item = try await renderer.recordVideoMP4(
+                outputURL: outURL,
+                durationSec: durationSec,
+                fps: fps,
+                width: width,
+                height: height,
+                ssaa: ssaa,
+                orbitTurns: orbitTurns,
+                onProgress: { [weak self] cur, total in
+                    _ = self?.progress.upsert(
+                        id: tid,
+                        detail: "frame \(cur)/\(total)",
+                        progress: Double(cur) / Double(max(1, total))
+                    )
+                }
+            )
+            progress.finish(id: tid, detail: "\(item.frameCount ?? 0) frames · \(item.name)")
+            return captures.add(item)
+        } catch {
+            progress.finish(id: tid, detail: error.localizedDescription, isError: true)
+            throw error
+        }
     }
 
     public func listUserProjectRoots() -> [String] {
@@ -1031,10 +1051,10 @@ public final class StageController: @unchecked Sendable {
                 ],
                 required: ["id"]
             ),
-        ]
+        ] + extendedToolDefinitions()
     }
 
-    private static func toolDef(name: String, description: String, properties: [String: Any], required: [String]) -> [String: Any] {
+    static func toolDef(name: String, description: String, properties: [String: Any], required: [String]) -> [String: Any] {
         [
             "name": name,
             "description": description,
@@ -1090,7 +1110,11 @@ public final class StageController: @unchecked Sendable {
             case "record_video": return try await handleRecordVideo(args)
             case "list_captures": return handleListCaptures()
             case "open_capture": return try handleOpenCapture(args)
-            default: return .error("Unknown tool '\(name)'")
+            default:
+                if let ext = try await dispatchExtendedTool(name: name, args: args) {
+                    return ext
+                }
+                return .error("Unknown tool '\(name)'")
             }
         } catch {
             return .error(error.localizedDescription)
@@ -1112,6 +1136,9 @@ public final class StageController: @unchecked Sendable {
             "projectRoots": listUserProjectRoots(),
             "openedFiles": listOpenedFiles().map { $0.toDictionary() },
             "captures": captures.list().map { $0.toDictionary() },
+            "cameraLinks": views.listCameraLinks(),
+            "watches": watcher.list().map { $0.toDictionary() },
+            "progress": progress.list().map { $0.toDictionary() },
             "environment": envInfo.toDictionary(),
         ])
     }
@@ -1320,21 +1347,29 @@ public final class StageController: @unchecked Sendable {
         let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
         let outDir = try resolveShaderLampOutDir(bundleName: bundleName, explicitOutPath: args["out_path"] as? String)
 
-        let loaded = try shaderLamps.compileAndLoadLamp(
-            bundleName: bundleName,
-            source: msl,
-            entry: entry,
-            raw: raw,
-            toneMap: toneMap,
-            exposure: exposure,
-            animate: animate,
-            idleSamples: idleSamples,
-            defaultUniforms: uniforms,
-            outDir: outDir
-        )
-        views.reloadShaderLamp(loaded)
-        refreshEnvironmentDiscovery()
-        return .json(loaded.toDictionary())
+        let tid = "shader_\(bundleName)"
+        _ = progress.start(id: tid, title: "Compiling \(bundleName).lamp", detail: "Metal MSL (\(entry))")
+        do {
+            let loaded = try shaderLamps.compileAndLoadLamp(
+                bundleName: bundleName,
+                source: msl,
+                entry: entry,
+                raw: raw,
+                toneMap: toneMap,
+                exposure: exposure,
+                animate: animate,
+                idleSamples: idleSamples,
+                defaultUniforms: uniforms,
+                outDir: outDir
+            )
+            views.reloadShaderLamp(loaded)
+            refreshEnvironmentDiscovery()
+            progress.finish(id: tid, detail: String(format: "%.1f ms", loaded.compiled.compileMs))
+            return .json(loaded.toDictionary())
+        } catch {
+            progress.finish(id: tid, detail: "compile error", isError: true)
+            throw error
+        }
     }
 
     private func handleCompileLay(_ args: [String: Any]) async throws -> StageToolResult {
@@ -1360,6 +1395,8 @@ public final class StageController: @unchecked Sendable {
             .appendingPathComponent("\(bundleName)_\(UUID().uuidString.prefix(8)).lamp")
         try FileManager.default.createDirectory(at: outDir.deletingLastPathComponent(), withIntermediateDirectories: true)
 
+        let tid = "lay_\(bundleName)"
+        _ = progress.start(id: tid, title: "Compiling \(bundleName).lamp", detail: "lam compile -target lamp")
         let lamExec = resolveLamExecutable()
         let t0 = CFAbsoluteTimeGetCurrent()
         let (exitCode, stdout, stderr) = try await runSubprocess(
@@ -1374,10 +1411,12 @@ public final class StageController: @unchecked Sendable {
         )
         let compileMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         guard exitCode == 0 else {
+            progress.finish(id: tid, detail: "exit \(exitCode)", isError: true)
             throw LamHostError.metalFailure("lam compile failed (exit \(exitCode)):\n\(stderr)\n\(stdout)")
         }
 
         let loaded = try loadLamp(directory: outDir.path)
+        progress.finish(id: tid, detail: String(format: "%.0f ms · %d kernels", compileMs, loaded.kernels.count))
         var res = loaded.toDictionary()
         res["compileMs"] = compileMs
         return .json(res)
@@ -1540,20 +1579,27 @@ public final class StageController: @unchecked Sendable {
                 ?? explicitTitle.map { sanitizeLampSlug($0) }
                 ?? "shader_\(entry)"
             let outDir = try resolveShaderLampOutDir(bundleName: bundleName, explicitOutPath: args["out_path"] as? String)
-
-            // Compile into a .lamp bundle and load it BEFORE opening/modifying any window
-            loadedLamp = try shaderLamps.compileAndLoadLamp(
-                bundleName: bundleName,
-                source: msl,
-                entry: entry,
-                raw: raw,
-                toneMap: toneMap,
-                exposure: exposure,
-                animate: animate,
-                idleSamples: idleSamples,
-                defaultUniforms: uniforms,
-                outDir: outDir
-            )
+            let tid = "shader_\(bundleName)"
+            _ = progress.start(id: tid, title: "Compiling \(bundleName).lamp", detail: "Metal MSL (\(entry))")
+            do {
+                // Compile into a .lamp bundle and load it BEFORE opening/modifying any window
+                loadedLamp = try shaderLamps.compileAndLoadLamp(
+                    bundleName: bundleName,
+                    source: msl,
+                    entry: entry,
+                    raw: raw,
+                    toneMap: toneMap,
+                    exposure: exposure,
+                    animate: animate,
+                    idleSamples: idleSamples,
+                    defaultUniforms: uniforms,
+                    outDir: outDir
+                )
+                progress.finish(id: tid, detail: String(format: "%.1f ms", loadedLamp.compiled.compileMs))
+            } catch {
+                progress.finish(id: tid, detail: "compile error", isError: true)
+                throw error
+            }
             refreshEnvironmentDiscovery()
         } else if let bundleName = explicitBundle, !bundleName.isEmpty {
             guard let existing = shaderLamps.shaderLamp(named: bundleName) else {
@@ -1642,6 +1688,7 @@ public final class StageController: @unchecked Sendable {
         let renderer = try views.renderer(id: id)
         let cam = parseCamera(args, base: renderer.currentCamera()) ?? renderer.currentCamera()
         renderer.setCamera(cam, setAsDefault: true)
+        views.propagateCamera(from: id, camera: cam, interactive: false)
         return .json(["id": id, "camera": cam.toDictionary()])
     }
 
@@ -1923,7 +1970,9 @@ public final class StageController: @unchecked Sendable {
         }
         if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
             for dir in pathEnv.split(separator: ":") {
-                let candidate = String(dir) + "/lam"
+                let d = String(dir)
+                if d == "/usr/bin" || d == "/bin" { continue }
+                let candidate = d + "/lam"
                 if FileManager.default.isExecutableFile(atPath: candidate) {
                     return (candidate, [], nil)
                 }

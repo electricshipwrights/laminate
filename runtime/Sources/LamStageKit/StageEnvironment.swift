@@ -136,11 +136,13 @@ public enum StageEnvironment {
             candidates.append(lr + "/lam")
             candidates.append(lr + "/bin/lam")
         }
-        // Standard Go bin & PATH
+        // Standard Go bin & PATH (skip macOS BSD /usr/bin/lam & /bin/lam text utilities!)
         candidates.append(NSHomeDirectory() + "/go/bin/lam")
         if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
             for dir in pathEnv.split(separator: ":") {
-                candidates.append(String(dir) + "/lam")
+                let d = String(dir)
+                if d == "/usr/bin" || d == "/bin" { continue }
+                candidates.append(d + "/lam")
             }
         }
 
@@ -168,7 +170,9 @@ public enum StageEnvironment {
         }
 
         for c in candidates where fm.isExecutableFile(atPath: c) {
-            return URL(fileURLWithPath: c).resolvingSymlinksInPath().path
+            let resolved = URL(fileURLWithPath: c).resolvingSymlinksInPath().path
+            if resolved == "/usr/bin/lam" || resolved == "/bin/lam" { continue }
+            return resolved
         }
 
         // If `lam` wasn't found yet but we have the `laminate` repo and `go`, build it once into cacheDir/bin/lam!

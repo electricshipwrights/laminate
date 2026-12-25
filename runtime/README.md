@@ -43,11 +43,12 @@ Launch the persistent **Stage Hub** window directly:
 ```
 
 The Stage Hub window displays:
+- **Live Progress Bars** — automatically shown during `.lay` / MSL shader compiles, video recording, kernel benchmarks, auto-reloads, or agent `set_progress` optimization loops.
 - A live **6-character pairing code** (e.g. `K7M-429`) with **Copy Code** and **Copy Prompt** buttons — paste into your agent chat to attach to that specific window via `connect_stage(code)` (useful if you run multiple Stage windows side-by-side).
 - One-click **Copy `claude mcp add`**, **Copy `codex mcp add`**, and **Copy JSON** buttons pre-filled with the exact `lam-stage` binary path and configured project folders.
 - **Project & Files** picker (`+ Folder…` / `⌘⇧O`, `Open File / 3D…` / `⌘O`, or **drag-and-drop** onto the window) — add project directories on the fly or open `.stl`/`.obj` 3D models (instant native Metal 3D preview + GPU vertex/normal buffers), `.npy` arrays, SDF bricks, `.lamp` plugins, `.lay` files, or any other file to share directly with your agent.
 - **`.lamp` Plugins** list — shows all loaded Laminate (`.lay` → `.lamp`) and MSL shader `.lamp` plugins with one-click **Load `.lamp`…**, **View**, **Reload** (hot-reloads open views), and **Show** (reveal in Finder).
-- **Open Views** list — focus, tile, close, plus one-click **Photo** and **● Rec / ■ Stop** video capture per window.
+- **Open Views** list — focus, tile, **Link Cams / Unlink Cams**, close, plus one-click **Photo** and **● Rec / ■ Stop** video capture per window.
 - **Captures gallery** — lists all captured `.png` photos and H.264 `.mp4` videos with one-click **View** (native photo viewer & `AVPlayerView` video player), **Show** in Finder, and delete.
 
 `lam-stage mcp` speaks stdio MCP (JSON-RPC 2.0) and connects over a user-only Unix socket
@@ -99,6 +100,7 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
 - **Shortcuts**:
   - `⌘O` — open a file or 3D model (`.stl`/`.obj` opens a live 3D Metal preview immediately)
   - `⌘⇧O` — add a project folder
+  - `⌘S` / `⌘⇧L` — save / load session workspace (`.lamstage.json`)
   - `⌘0` — show/focus the Stage Hub window (also re-opens when clicking the Dock icon)
   - `⌘W` — close active window (app stays alive for future views)
   - `⌘⇧W` — close all open view windows
@@ -107,7 +109,11 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `⌘⇧R` — start / stop live H.264 MP4 video recording of the active view
   - `^⌘F` — native macOS Full Screen on any view window
   - `⌘Q` — quit `lam-stage`
-- **Camera**: left-drag to orbit, right-drag / Shift+drag to pan, scroll to zoom, double-click or `R` to reset camera.
+- **View interaction**:
+  - **Camera**: left-drag to orbit, right-drag / Shift+drag to pan, scroll to zoom, double-click or `R` to reset camera (synced across linked views!).
+  - **Probes**: `⌥+Click` drops a numbered probe crosshair (samples pixel RGBA, 2D plot data coordinates, and 3D ray); `⌥+Delete` clears probes.
+  - **Playback**: `Space` play/pause, `←`/`→` step frames, `0` reset `t = 0`.
+  - **A/B Wipe Diff**: drag horizontally to slide the split curtain.
 - **Built-in `lam` compiler & context discovery**: On startup `lam-stage` automatically locates `lam`
   (or builds it once via `go build` into `~/.cache/lam-stage/bin/lam`) and advertises its exact path
   + discovered `laminate-physics` baked bricks in MCP `initialize` instructions so agents don't
@@ -142,3 +148,14 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `start_recording(id?, fps?, width?, height?, out_path?)` / `stop_recording(id?)` — live H.264 MP4 recording of an open view window (captures interactive camera motion & live animations)
   - `record_video(id?, duration_sec?, fps?, width?, height?, ssaa?, orbit_turns?, out_path?)` — deterministic offscreen H.264 MP4 capture (advances shader time and optionally orbits the camera `orbit_turns` full revolutions)
   - `list_captures`, `open_capture(id)` — list saved photos/videos and open them in a native preview/player window
+- **Interactive workbench, plots, diffs, profiling & workspaces**:
+  - `set_progress(id, title?, detail?, progress?, status?)`, `clear_progress(id?)` — drive live progress bars in the Stage Hub
+  - `set_view_controls(id, controls)`, `get_view_state(id)` — attach interactive sliders/toggles/selects bound to uniforms or kernel params and read user-adjusted state
+  - `link_cameras(ids?, group?)`, `unlink_cameras(id?)` — synchronize cameras across open view windows
+  - `add_probe(id, x, y, label?)`, `get_probes(id)`, `clear_probes(id)` — numbered inspection probes
+  - `set_view_playback(id, playing?, time?, speed?, step_sec?, show_bar?)`, `step_view(id, steps?)` — animation timeline control
+  - `open_view_plot(...)`, `append_plot_points(...)` — native Retina 2D line/scatter/bar plots, log axes, GPU buffer plotting & histograms, live streaming curves
+  - `open_view_diff(...)` — interactive A/B split-wipe curtain or GPU abs/signed diff heatmap with L2/L∞/RMSE/MAE stats
+  - `benchmark_kernel(bundle, kernel, inputs, warmup?, iters?, check_parity?)` — GPU timing percentiles (min/p50/p95/max) + Metal vs C99 parity check
+  - `watch_path(path, ...)`, `unwatch_path(path?)`, `list_watches` — auto-recompile/reload `.lay`, `.lamp`, meshes, and buffers on save
+  - `save_workspace(path)`, `load_workspace(path)` — save & restore full session workspaces

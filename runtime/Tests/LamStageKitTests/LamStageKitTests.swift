@@ -715,6 +715,181 @@ final class LamStageKitTests: XCTestCase {
         await fulfillment(of: [openedBox], timeout: 2.0)
     }
 
+    func testProgressBarsControlsCameraSyncProbesAndPlayback() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        // 1. Progress bars
+        let p1 = await controller.callTool(name: "set_progress", arguments: [
+            "id": "opt_1", "title": "Optimizing hull", "detail": "iter 5/20", "progress": 0.25, "status": "running",
+        ])
+        XCTAssertFalse(p1.isError)
+        XCTAssertEqual(controller.progress.list().first?.title, "Optimizing hull")
+        XCTAssertEqual(controller.progress.list().first?.progress ?? -1, 0.25, accuracy: 1e-6)
+        _ = await controller.callTool(name: "set_progress", arguments: ["id": "opt_1", "status": "done", "progress": 1.0])
+        let clr = await controller.callTool(name: "clear_progress", arguments: [:])
+        XCTAssertEqual(try parseJSONText(clr)["cleared"] as? Int, 1)
+
+        // Open two shader views for controls, camera sync, probes & playback
+        let msl = """
+        kernel void shade(
+            constant LamPaneFrame& frame [[buffer(0)]],
+            constant float* u [[buffer(1)]],
+            texture2d<float, access::write> outTex [[texture(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;
+            float r = clamp(u[0], 0.0f, 1.0f);
+            float g = clamp(0.5f + 0.5f * sin(frame.right.w), 0.0f, 1.0f);
+            outTex.write(float4(r, g, 0.2f, 1.0f), gid);
+        }
+        """
+        _ = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "vA", "msl": msl, "uniforms": [0.2], "animate": true, "tone_map": "none",
+        ])
+        _ = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "vB", "msl": msl, "uniforms": [0.8], "animate": false, "tone_map": "none",
+        ])
+
+        // 2. Declarative controls bound to uniform_index 0
+        let ctrlRes = await controller.callTool(name: "set_view_controls", arguments: [
+            "id": "vA",
+            "controls": [
+                ["id": "red_gain", "label": "Red Gain", "kind": "slider", "value": 0.9, "min": 0.0, "max": 1.0, "uniform_index": 0],
+            ],
+        ])
+        XCTAssertFalse(ctrlRes.isError)
+        // Simulate user dragging slider to 0.42
+        try controller.views.renderer(id: "vA").updateControlValue(controlId: "red_gain", value: 0.42)
+        let stateRes = await controller.callTool(name: "get_view_state", arguments: ["id": "vA"])
+        let stateObj = try parseJSONText(stateRes)
+        let uniforms = try XCTUnwrap(stateObj["uniforms"] as? [Double])
+        XCTAssertEqual(uniforms[0], 0.42, accuracy: 1e-4)
+
+        // 3. Camera synchronization across vA and vB
+        let linkRes = await controller.callTool(name: "link_cameras", arguments: ["ids": ["vA", "vB"], "group": "pair"])
+        XCTAssertFalse(linkRes.isError)
+        _ = await controller.callTool(name: "set_view_camera", arguments: ["id": "vA", "azimuth": 1.23, "distance": 7.5])
+        let camB = try controller.views.renderer(id: "vB").currentCamera()
+        XCTAssertEqual(camB.azimuth, 1.23, accuracy: 1e-4)
+        XCTAssertEqual(camB.distance, 7.5, accuracy: 1e-4)
+        _ = await controller.callTool(name: "unlink_cameras", arguments: ["id": "vB"])
+
+        // 4. Probes
+        let prbRes = await controller.callTool(name: "add_probe", arguments: ["id": "vA", "x": 0.5, "y": 0.5, "label": "center"])
+        XCTAssertFalse(prbRes.isError)
+        let prbObj = try parseJSONText(prbRes)
+        XCTAssertEqual(prbObj["index"] as? Int, 1)
+        XCTAssertNotNil(prbObj["rayOrigin"])
+        XCTAssertNotNil(prbObj["rayDir"])
+        let listP = await controller.callTool(name: "get_probes", arguments: ["id": "vA"])
+        XCTAssertEqual((try parseJSONText(listP)["probes"] as? [[String: Any]])?.count, 1)
+        _ = await controller.callTool(name: "clear_probes", arguments: ["id": "vA"])
+        XCTAssertTrue(try controller.views.renderer(id: "vA").getProbes().isEmpty)
+
+        // 5. Playback timeline & frame stepping
+        _ = await controller.callTool(name: "set_view_playback", arguments: ["id": "vA", "playing": false, "time": 1.0, "step_sec": 0.25])
+        let stepRes = await controller.callTool(name: "step_view", arguments: ["id": "vA", "steps": 3])
+        XCTAssertEqual(try parseJSONText(stepRes)["time"] as? Double ?? -1, 1.75, accuracy: 1e-6)
+    }
+
+    func testPlotDiffBenchmarkWatcherAndWorkspaceSaveRestore() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        // 1. 2D Plot + streaming append + snapshot + data-coordinate probe
+        let plotRes = await controller.callTool(name: "open_view_plot", arguments: [
+            "id": "conv_plot",
+            "title": "Residual",
+            "x_label": "Iteration",
+            "y_label": "Loss",
+            "log_y": true,
+            "series": [
+                ["name": "L2", "kind": "line", "x": [1, 2, 3], "y": [1.0, 0.25, 0.05]],
+            ],
+        ])
+        XCTAssertFalse(plotRes.isError, plotRes.content.first?.text ?? "")
+        let appRes = await controller.callTool(name: "append_plot_points", arguments: [
+            "id": "conv_plot", "series": "L2", "x": [4, 5], "y": [0.01, 0.002],
+        ])
+        XCTAssertEqual(try parseJSONText(appRes)["totalPoints"] as? Int, 5)
+        let plotSnap = await controller.callTool(name: "snapshot", arguments: ["id": "conv_plot", "width": 320, "height": 220])
+        XCTAssertFalse(plotSnap.isError)
+        let plotProbe = await controller.callTool(name: "add_probe", arguments: ["id": "conv_plot", "x": 0.5, "y": 0.5])
+        XCTAssertNotNil(try parseJSONText(plotProbe)["dataXY"])
+
+        // 2. Buffer histogram & GPU diff view with exact stats
+        let b1Res = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f32", "length": 16])
+        let b2Res = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f32", "length": 16])
+        let b1 = try XCTUnwrap(try parseJSONText(b1Res)["id"] as? String)
+        let b2 = try XCTUnwrap(try parseJSONText(b2Res)["id"] as? String)
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": b1, "values": Array(repeating: 1.0, count: 16)])
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": b2, "values": Array(repeating: 1.5, count: 16)])
+
+        let histRes = await controller.callTool(name: "open_view_plot", arguments: ["id": "hist_v", "histogram_buffer": b1, "bins": 8])
+        XCTAssertFalse(histRes.isError)
+
+        let diffRes = await controller.callTool(name: "open_view_diff", arguments: [
+            "id": "diff_v", "buffer_a": b1, "buffer_b": b2, "buf_width": 4, "buf_height": 4, "mode": "abs_diff",
+        ])
+        XCTAssertFalse(diffRes.isError, diffRes.content.first?.text ?? "")
+        let diffStats = try XCTUnwrap(try parseJSONText(diffRes)["stats"] as? [String: Any])
+        XCTAssertEqual(diffStats["linf"] as? Double ?? -1, 0.5, accuracy: 1e-5)
+        XCTAssertEqual(diffStats["rmse"] as? Double ?? -1, 0.5, accuracy: 1e-5)
+        let diffSnap = await controller.callTool(name: "snapshot", arguments: ["id": "diff_v", "width": 200, "height": 150])
+        XCTAssertFalse(diffSnap.isError)
+
+        // 3. Benchmark kernel + Metal vs C99 parity (via compile_lay)
+        if controller.envInfo.lamBinary != nil {
+            let laySrc = """
+            package test.bench
+            kernel def double_it[N](xs: Buf[F64, N], gain: F64): (Buf[F64, N], F64) = {
+              val ys = xs.view.map { x => x * gain }.toBuf
+              (ys, ys.view.sum)
+            }
+            """
+            let cRes = await controller.callTool(name: "compile_lay", arguments: ["bundle": "bench_mod", "source": laySrc])
+            XCTAssertFalse(cRes.isError, cRes.content.first?.text ?? "")
+            let xsAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f64", "length": 8])
+            let xsId = try XCTUnwrap(try parseJSONText(xsAlloc)["id"] as? String)
+            _ = await controller.callTool(name: "write_buffer", arguments: ["id": xsId, "values": [1, 2, 3, 4, 5, 6, 7, 8]])
+            let benchRes = await controller.callTool(name: "benchmark_kernel", arguments: [
+                "bundle": "bench_mod", "kernel": "double_it", "inputs": ["xs": xsId, "gain": 3.0],
+                "warmup": 1, "iters": 4, "check_parity": true,
+            ])
+            XCTAssertFalse(benchRes.isError, benchRes.content.first?.text ?? "")
+            let benchObj = try parseJSONText(benchRes)
+            let parity = try XCTUnwrap(benchObj["parity"] as? [String: Any])
+            XCTAssertLessThan((parity["maxAbsError"] as? Double) ?? 1.0, 1e-6)
+            XCTAssertEqual(parity["allFinite"] as? Bool, true)
+        }
+
+        // 4. Watcher + Workspace Save & Restore
+        let lampDir = tmp.appendingPathComponent("watch_sh.lamp").path
+        let redMsl = "kernel void shade(constant LamPaneFrame& frame [[buffer(0)]], texture2d<float, access::write> outTex [[texture(0)]], uint2 gid [[thread_position_in_grid]]) { if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return; outTex.write(float4(1,0,0,1), gid); }"
+        _ = await controller.callTool(name: "open_view_shader", arguments: ["id": "sh_w", "bundle": "watch_sh", "msl": redMsl, "out_path": lampDir, "tone_map": "none"])
+        let wRes = await controller.callTool(name: "watch_path", arguments: ["path": lampDir])
+        XCTAssertFalse(wRes.isError)
+        XCTAssertEqual(controller.watcher.list().count, 1)
+
+        let wsPath = tmp.appendingPathComponent("session.lamstage.json").path
+        let saveWs = await controller.callTool(name: "save_workspace", arguments: ["path": wsPath])
+        XCTAssertFalse(saveWs.isError, saveWs.content.first?.text ?? "")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wsPath))
+
+        // Restore into a brand-new StageController
+        let controller2 = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp.appendingPathComponent("c2")))
+        let loadWs = await controller2.callTool(name: "load_workspace", arguments: ["path": wsPath])
+        XCTAssertFalse(loadWs.isError, loadWs.content.first?.text ?? "")
+        let restoredIds = Set(controller2.views.listSummaries().map(\.id))
+        XCTAssertTrue(restoredIds.contains("conv_plot"))
+        XCTAssertTrue(restoredIds.contains("sh_w"))
+        XCTAssertTrue(controller2.listLoadedLamps().contains { $0.name == "watch_sh" })
+        XCTAssertEqual(controller2.watcher.list().count, 1)
+    }
+
     private func parseJSONText(_ res: StageToolResult) throws -> [String: Any] {
         let text = try XCTUnwrap(res.content.first?.text)
         let obj = try JSONSerialization.jsonObject(with: Data(text.utf8))

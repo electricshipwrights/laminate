@@ -113,11 +113,61 @@ public struct LamViewportBinding: @unchecked Sendable {
     }
 }
 
+public enum StageDiffMode: String, Codable, Sendable {
+    case wipe = "wipe"
+    case absDiff = "abs_diff"
+    case signedDiff = "signed_diff"
+
+    public var shaderCode: UInt32 {
+        switch self {
+        case .wipe: return 0
+        case .absDiff: return 1
+        case .signedDiff: return 2
+        }
+    }
+}
+
+public struct StageDiffConfig: Codable, Sendable, Equatable {
+    public var viewA: String?
+    public var viewB: String?
+    public var bufferA: String?
+    public var bufferB: String?
+    public var bufWidth: Int
+    public var bufHeight: Int
+    public var mode: StageDiffMode
+    public var splitX: Double // [0, 1] for wipe mode
+    public var gain: Float
+
+    public init(
+        viewA: String? = nil,
+        viewB: String? = nil,
+        bufferA: String? = nil,
+        bufferB: String? = nil,
+        bufWidth: Int = 0,
+        bufHeight: Int = 0,
+        mode: StageDiffMode = .wipe,
+        splitX: Double = 0.5,
+        gain: Float = 4.0
+    ) {
+        self.viewA = viewA
+        self.viewB = viewB
+        self.bufferA = bufferA
+        self.bufferB = bufferB
+        self.bufWidth = bufWidth
+        self.bufHeight = bufHeight
+        self.mode = mode
+        self.splitX = min(1.0, max(0.0, splitX))
+        self.gain = max(0.01, gain)
+    }
+}
+
 public enum StageViewContent: @unchecked Sendable {
     case empty
     case kernel(binding: LamViewportBinding, cameraPaths: StageCameraParamPaths?)
     case shader(CompiledStageShader)
     case mesh(StageMeshAsset)
+    case plot(StagePlotSpec)
+    case diff(StageDiffConfig)
 }
 
 public struct StageViewSummary: Sendable {
@@ -234,6 +284,61 @@ kernel void stage_accum_tex(
     displayTex.write(float4(stage_tonemap(accum.rgb, cfg.toneMapMode, cfg.exposure), clamp(accum.a, 0.0f, 1.0f)), gid);
 }
 
+struct StageDiffCfg {
+    uint  width;
+    uint  height;
+    uint  mode;   // 0 = wipe, 1 = abs_diff (turbo), 2 = signed_diff (coolwarm)
+    float splitX; // [0, 1]
+    float gain;
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+};
+
+static inline float3 diff_turbo(float t) {
+    t = clamp(t, 0.0f, 1.0f);
+    float4 v4 = float4(1.0f, t, t * t, t * t * t);
+    float2 v2 = v4.zw * v4.z;
+    float r = dot(v4, float4(0.13572138f, 4.61539260f, -42.66032258f, 132.13108234f)) + dot(v2, float2(-152.94239396f, 59.28637943f));
+    float g = dot(v4, float4(0.09140261f, 2.19418839f, 4.84296658f, -14.18503333f)) + dot(v2, float2(4.27729857f, 2.82956604f));
+    float b = dot(v4, float4(0.10667330f, 12.64194608f, -60.58204836f, 110.36276771f)) + dot(v2, float2(-89.90310912f, 27.34824973f));
+    return clamp(float3(r, g, b), 0.0f, 1.0f);
+}
+
+static inline float3 diff_coolwarm(float t) {
+    t = clamp(t, 0.0f, 1.0f);
+    const float3 lo = float3(0.10f, 0.28f, 0.76f);
+    const float3 mid = float3(0.88f, 0.89f, 0.91f);
+    const float3 hi = float3(0.82f, 0.14f, 0.14f);
+    return t < 0.5f ? mix(lo, mid, t * 2.0f) : mix(mid, hi, (t - 0.5f) * 2.0f);
+}
+
+kernel void stage_diff_tex(
+    constant StageDiffCfg& cfg [[buffer(0)]],
+    texture2d<float, access::sample> texA [[texture(0)]],
+    texture2d<float, access::sample> texB [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= cfg.width || gid.y >= cfg.height) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 uv = (float2(gid) + 0.5f) / float2(max(1u, cfg.width), max(1u, cfg.height));
+    float4 a = texA.sample(s, uv);
+    float4 b = texB.sample(s, uv);
+    float3 rgb;
+    if (cfg.mode == 0u) {
+        rgb = (uv.x < cfg.splitX) ? a.rgb : b.rgb;
+    } else if (cfg.mode == 1u) {
+        float d = length(b.rgb - a.rgb) * cfg.gain;
+        rgb = diff_turbo(d);
+    } else {
+        float lumA = dot(a.rgb, float3(0.299f, 0.587f, 0.114f));
+        float lumB = dot(b.rgb, float3(0.299f, 0.587f, 0.114f));
+        rgb = diff_coolwarm(0.5f + 0.5f * (lumB - lumA) * cfg.gain);
+    }
+    outTex.write(float4(rgb, 1.0f), gid);
+}
+
 struct StageViewCompositeU {
     uint hasContent;
     uint hasOverlay;
@@ -345,6 +450,7 @@ public final class StageSharedPipelines: @unchecked Sendable {
     public let accumRGBPSO: MTLComputePipelineState
     public let accumRGBAPSO: MTLComputePipelineState
     public let accumTexPSO: MTLComputePipelineState
+    public let diffTexPSO: MTLComputePipelineState
     public let compositePSO: MTLRenderPipelineState
     public let meshPSO: MTLRenderPipelineState
     public let meshDepthState: MTLDepthStencilState
@@ -356,6 +462,7 @@ public final class StageSharedPipelines: @unchecked Sendable {
         guard let fnRGB = lib.makeFunction(name: "stage_accum_rgb32f"),
               let fnRGBA = lib.makeFunction(name: "stage_accum_rgba32f"),
               let fnTex = lib.makeFunction(name: "stage_accum_tex"),
+              let fnDiff = lib.makeFunction(name: "stage_diff_tex"),
               let fnVS = lib.makeFunction(name: "stage_view_vs"),
               let fnFS = lib.makeFunction(name: "stage_view_fs"),
               let fnMeshVS = lib.makeFunction(name: "stage_mesh_vs"),
@@ -365,6 +472,7 @@ public final class StageSharedPipelines: @unchecked Sendable {
         self.accumRGBPSO = try device.makeComputePipelineState(function: fnRGB)
         self.accumRGBAPSO = try device.makeComputePipelineState(function: fnRGBA)
         self.accumTexPSO = try device.makeComputePipelineState(function: fnTex)
+        self.diffTexPSO = try device.makeComputePipelineState(function: fnDiff)
 
         let rpd = MTLRenderPipelineDescriptor()
         rpd.vertexFunction = fnVS
@@ -491,6 +599,22 @@ public final class StageViewRenderer: @unchecked Sendable {
     private var recordingStartedAt: Double = 0
     private var lastRecordedAt: Double = 0
     private var captureTex: MTLTexture?
+
+    // Playback timeline state (for animated shaders & step-by-step inspection)
+    private var playbackPaused: Bool = false
+    private var playbackSpeed: Double = 1.0
+    private var playbackTime: Double = 0.0
+    private var playbackStepSec: Double = 1.0 / 60.0
+    private var lastClockTick: Double = CFAbsoluteTimeGetCurrent()
+    private var timelineExplicit: Bool = false
+
+    // Declarative interactive controls, probes, plot bounds, diff resolver
+    private var controls: [StageControlSpec] = []
+    private var probes: [StageProbe] = []
+    private var nextProbeIndex: Int = 1
+    private var lastPlotBounds: StagePlotBounds?
+    public var resolveViewTexture: (@Sendable (String) -> MTLTexture?)?
+    public var onControlsOrTimelineChanged: (@MainActor @Sendable () -> Void)?
     private var mouseNdc: SIMD2<Float> = .zero
     private var overlayTex: MTLTexture?
     private var overlayKey: String = ""
@@ -552,7 +676,9 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.needsRender = true
         self.needsComposite = true
         lock.unlock()
+        notifyUIStateChanged()
     }
+
 
     public func setShader(
         _ shader: CompiledStageShader,
@@ -575,7 +701,9 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.needsRender = true
         self.needsComposite = true
         lock.unlock()
+        notifyUIStateChanged()
     }
+
 
     public func setMesh(
         _ mesh: StageMeshAsset,
@@ -611,6 +739,390 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.needsRender = true
         self.needsComposite = true
         lock.unlock()
+        notifyUIStateChanged()
+    }
+
+    public func setPlot(_ spec: StagePlotSpec, hud: StageHudSpec? = nil) {
+        lock.lock()
+        self.content = .plot(spec)
+        if let h = hud {
+            self.hud = h
+        } else {
+            self.hud = StageHudSpec(title: spec.title.isEmpty ? id : spec.title, subtitle: "\(spec.series.count) series", showStats: false)
+        }
+        self.lastBufferVersions = [:]
+        self.sampleCount = 0
+        self.needsRender = true
+        self.needsComposite = true
+        lock.unlock()
+        notifyUIStateChanged()
+    }
+
+    public func appendPlotPoints(seriesName: String, x: [Double], y: [Double], kind: String = "line", colorHex: String? = nil) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .plot(var spec) = content else {
+            throw LamHostError.invalidRequest("View '\(id)' is not a 2D plot view")
+        }
+        let n = min(x.count, y.count)
+        if let idx = spec.series.firstIndex(where: { $0.name == seriesName }) {
+            spec.series[idx].x.append(contentsOf: x.prefix(n))
+            spec.series[idx].y.append(contentsOf: y.prefix(n))
+            if let c = colorHex { spec.series[idx].colorHex = c }
+        } else {
+            spec.series.append(StagePlotSeries(name: seriesName, kind: kind, x: Array(x.prefix(n)), y: Array(y.prefix(n)), colorHex: colorHex))
+        }
+        content = .plot(spec)
+        needsRender = true
+        needsComposite = true
+        return spec.series.first(where: { $0.name == seriesName })?.x.count ?? n
+    }
+
+    public func setDiff(_ cfg: StageDiffConfig, hud: StageHudSpec? = nil) {
+        lock.lock()
+        self.content = .diff(cfg)
+        if let h = hud {
+            self.hud = h
+        } else {
+            let pair = (cfg.viewA != nil && cfg.viewB != nil) ? "\(cfg.viewA!) vs \(cfg.viewB!)" : "A vs B"
+            self.hud = StageHudSpec(title: "Diff: \(pair)", subtitle: cfg.mode.rawValue)
+        }
+        self.lastBufferVersions = [:]
+        self.sampleCount = 0
+        self.needsRender = true
+        self.needsComposite = true
+        lock.unlock()
+        notifyUIStateChanged()
+    }
+
+    public var isWipeDiff: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if case .diff(let cfg) = content { return cfg.mode == .wipe }
+        return false
+    }
+
+    public func setWipeSplit(_ splitX: Double) {
+        lock.lock()
+        if case .diff(var cfg) = content {
+            cfg.splitX = min(1.0, max(0.0, splitX))
+            content = .diff(cfg)
+            needsRender = true
+            needsComposite = true
+        }
+        lock.unlock()
+    }
+
+    public func liveDisplayTexture() -> MTLTexture? {
+        liveTargets.displayTex
+    }
+
+    // MARK: - Controls, Playback & Probes
+
+    private func notifyUIStateChanged() {
+        lock.lock()
+        let cb = onControlsOrTimelineChanged
+        lock.unlock()
+        if let cb {
+            Task { @MainActor in cb() }
+        }
+    }
+
+    public func setControls(_ specs: [StageControlSpec]) {
+        lock.lock()
+        self.controls = specs
+        for c in specs {
+            applyControlLocked(c)
+        }
+        self.sampleCount = 0
+        self.needsRender = true
+        self.needsComposite = true
+        lock.unlock()
+        notifyUIStateChanged()
+    }
+
+    public func getControls() -> [StageControlSpec] {
+        lock.lock()
+        defer { lock.unlock() }
+        return controls
+    }
+
+    public func updateControlValue(controlId: String, value: Double) {
+        lock.lock()
+        if let idx = controls.firstIndex(where: { $0.id == controlId }) {
+            var c = controls[idx]
+            if c.kind == "slider" {
+                var v = min(c.maxValue, max(c.minValue, value))
+                if c.step > 0 {
+                    v = (v / c.step).rounded() * c.step
+                }
+                c.value = v
+            } else {
+                c.value = value
+            }
+            controls[idx] = c
+            applyControlLocked(c)
+            sampleCount = 0
+            needsRender = true
+            needsComposite = true
+        }
+        lock.unlock()
+    }
+
+    private func applyControlLocked(_ c: StageControlSpec) {
+        switch content {
+        case .shader(var sh):
+            if let uIdx = c.uniformIndex, uIdx >= 0 {
+                if sh.uniforms.count <= uIdx {
+                    sh.uniforms.append(contentsOf: repeatElement(Float(0), count: uIdx + 1 - sh.uniforms.count))
+                }
+                sh.uniforms[uIdx] = Float(c.value)
+                content = .shader(sh)
+            }
+        case .kernel(var binding, let camPaths):
+            if let path = c.paramPath, !path.isEmpty {
+                var params = binding.params
+                let val: Any = (c.kind == "toggle") ? (c.value >= 0.5) : c.value
+                Self.setParam(&params, path: path, value: val, flatKeys: [])
+                binding.params = params
+                content = .kernel(binding: binding, cameraPaths: camPaths)
+            }
+        default:
+            break
+        }
+    }
+
+    public func playbackState() -> (playing: Bool, time: Double, speed: Double, stepSec: Double, showBar: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        let isAnim: Bool
+        if case .shader(let sh) = content { isAnim = sh.animate } else { isAnim = false }
+        return (!playbackPaused, playbackTime, playbackSpeed, playbackStepSec, timelineExplicit || isAnim)
+    }
+
+    public func setPlayback(playing: Bool? = nil, time: Double? = nil, speed: Double? = nil, stepSec: Double? = nil, showTimeline: Bool? = nil) {
+        lock.lock()
+        if let playing { playbackPaused = !playing }
+        if let time { playbackTime = max(0, time) }
+        if let speed { playbackSpeed = max(0.01, min(16.0, speed)) }
+        if let stepSec { playbackStepSec = max(1e-4, min(10.0, stepSec)) }
+        if let showTimeline { timelineExplicit = showTimeline }
+        lastClockTick = CFAbsoluteTimeGetCurrent()
+        sampleCount = 0
+        needsRender = true
+        needsComposite = true
+        lock.unlock()
+        notifyUIStateChanged()
+    }
+
+    public func togglePlayPause() {
+        lock.lock()
+        playbackPaused.toggle()
+        lastClockTick = CFAbsoluteTimeGetCurrent()
+        needsRender = true
+        needsComposite = true
+        lock.unlock()
+        notifyUIStateChanged()
+    }
+
+    public func stepPlayback(steps: Int = 1) {
+        lock.lock()
+        playbackPaused = true
+        playbackTime = max(0, playbackTime + Double(steps) * playbackStepSec)
+        lastClockTick = CFAbsoluteTimeGetCurrent()
+        sampleCount = 0
+        needsRender = true
+        needsComposite = true
+        lock.unlock()
+        notifyUIStateChanged()
+    }
+
+    public func resetPlayback() {
+        lock.lock()
+        playbackTime = 0
+        lastClockTick = CFAbsoluteTimeGetCurrent()
+        sampleCount = 0
+        needsRender = true
+        needsComposite = true
+        lock.unlock()
+        notifyUIStateChanged()
+    }
+
+    @discardableResult
+    public func dropProbe(normX: Double, normY: Double, label: String? = nil) -> StageProbe {
+        let nx = min(1.0, max(0.0, normX))
+        let ny = min(1.0, max(0.0, normY))
+
+        lock.lock()
+        let idx = nextProbeIndex
+        nextProbeIndex += 1
+        let dw = max(1, lastDisplayW)
+        let dh = max(1, lastDisplayH)
+        let cam = camera
+        let pBounds = lastPlotBounds
+        let curContent = content
+        lock.unlock()
+
+        let px = min(dw - 1, max(0, Int((nx * Double(dw)).rounded())))
+        let py = min(dh - 1, max(0, Int((ny * Double(dh)).rounded())))
+
+        var dataXY: [Double]? = nil
+        if let pb = pBounds, let (dx, dy) = pb.dataCoords(normX: nx, normY: ny) {
+            dataXY = [dx, dy]
+        }
+
+        var rayOrigin: [Double]? = nil
+        var rayDir: [Double]? = nil
+        switch curContent {
+        case .shader, .kernel, .mesh:
+            let (eye, fwd, right, up) = cam.basis()
+            let aspect = Float(dw) / max(1.0, Float(dh))
+            let ndcX = (2.0 * Float(nx) - 1.0) * aspect * cam.tanHalfFov
+            let ndcY = (1.0 - 2.0 * Float(ny)) * cam.tanHalfFov
+            let dir = simd_normalize(fwd + right * ndcX + up * ndcY)
+            rayOrigin = [Double(eye.x), Double(eye.y), Double(eye.z)]
+            rayDir = [Double(dir.x), Double(dir.y), Double(dir.z)]
+        default:
+            break
+        }
+
+        // Sample pixel color if displayTex is shared (or via quick 1x1 blit when private)
+        var rgba: [Double]? = nil
+        if let disp = liveTargets.displayTex, disp.width > 0 && disp.height > 0 {
+            let sx = min(disp.width - 1, max(0, Int(nx * Double(disp.width))))
+            let sy = min(disp.height - 1, max(0, Int(ny * Double(disp.height))))
+            if disp.storageMode == .shared {
+                var px4 = [UInt8](repeating: 0, count: 4)
+                disp.getBytes(&px4, bytesPerRow: 4, from: MTLRegionMake2D(sx, sy, 1, 1), mipmapLevel: 0)
+                rgba = [Double(px4[2]) / 255.0, Double(px4[1]) / 255.0, Double(px4[0]) / 255.0, Double(px4[3]) / 255.0]
+            } else if let tmpBuf = device.makeBuffer(length: 4, options: .storageModeShared),
+                      let cb = commandQueue.makeCommandBuffer(),
+                      let blit = cb.makeBlitCommandEncoder() {
+                blit.copy(from: disp, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: sx, y: sy, z: 0), sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: tmpBuf, destinationOffset: 0, destinationBytesPerRow: 4, destinationBytesPerImage: 4)
+                blit.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                let ptr = tmpBuf.contents().assumingMemoryBound(to: UInt8.self)
+                rgba = [Double(ptr[2]) / 255.0, Double(ptr[1]) / 255.0, Double(ptr[0]) / 255.0, Double(ptr[3]) / 255.0]
+            }
+        }
+
+        let probe = StageProbe(
+            index: idx,
+            id: "probe_\(idx)",
+            normX: nx,
+            normY: ny,
+            pixelX: px,
+            pixelY: py,
+            label: label ?? "#\(idx)",
+            rgba: rgba,
+            dataXY: dataXY,
+            rayOrigin: rayOrigin,
+            rayDir: rayDir
+        )
+        lock.lock()
+        probes.append(probe)
+        overlayKey = ""
+        needsComposite = true
+        lock.unlock()
+        return probe
+    }
+
+    public func getProbes() -> [StageProbe] {
+        lock.lock()
+        defer { lock.unlock() }
+        return probes
+    }
+
+    public func clearProbes() {
+        lock.lock()
+        probes.removeAll()
+        nextProbeIndex = 1
+        overlayKey = ""
+        needsComposite = true
+        lock.unlock()
+    }
+
+    public func getStateDictionary(linkedGroup: String? = nil) -> [String: Any] {
+        lock.lock()
+        let sum = summaryLocked()
+        let ctrls = controls.map { $0.toDictionary() }
+        let prbs = probes.map { $0.toDictionary() }
+        let pb: [String: Any] = [
+            "playing": !playbackPaused,
+            "time": playbackTime,
+            "speed": playbackSpeed,
+            "stepSec": playbackStepSec,
+        ]
+        var extra: [String: Any] = [:]
+        switch content {
+        case .shader(let sh):
+            extra["uniforms"] = sh.uniforms.map(Double.init)
+            extra["buffers"] = sh.bufferIDs
+            if let bn = sh.bundleName { extra["bundle"] = bn }
+        case .plot(let sp):
+            extra["plot"] = sp.toDictionary()
+        case .diff(let cfg):
+            extra["diff"] = ["mode": cfg.mode.rawValue, "split": cfg.splitX, "gain": Double(cfg.gain)]
+        case .mesh(let m):
+            extra["mesh"] = m.toDictionary()
+        default:
+            break
+        }
+        lock.unlock()
+
+        var out = sum.toDictionary()
+        out["controls"] = ctrls
+        out["probes"] = prbs
+        out["playback"] = pb
+        if let linkedGroup { out["cameraGroup"] = linkedGroup }
+        for (k, v) in extra { out[k] = v }
+        return out
+    }
+
+    public func workspaceSnapshot() -> StageViewWorkspaceRecord {
+        lock.lock()
+        defer { lock.unlock() }
+        var rec = StageViewWorkspaceRecord(
+            id: id,
+            title: hud.title,
+            subtitle: hud.subtitle,
+            width: lastDisplayW,
+            height: lastDisplayH,
+            mode: "empty",
+            camera: camera,
+            controls: controls,
+            playbackTime: playbackTime,
+            playbackPaused: playbackPaused,
+            playbackSpeed: playbackSpeed
+        )
+        switch content {
+        case .empty:
+            rec.mode = "empty"
+        case .shader(let sh):
+            rec.mode = "shader"
+            rec.bundle = sh.bundleName
+            rec.shaderSource = sh.source
+            rec.shaderEntry = sh.entry
+            rec.uniforms = sh.uniforms.map(Double.init)
+            rec.toneMap = sh.toneMap.rawValue
+            rec.exposure = Double(sh.exposure)
+            rec.animate = sh.animate
+        case .mesh(let m):
+            rec.mode = "mesh"
+            rec.meshPath = m.sourcePath
+        case .plot(let p):
+            rec.mode = "plot"
+            rec.plotSpec = p
+        case .diff(let d):
+            rec.mode = "diff"
+            rec.diffConfig = d
+        case .kernel(let b, _):
+            rec.mode = "kernel"
+            rec.bundle = b.bundle
+            rec.kernel = b.kernel
+        }
+        return rec
     }
 
     public func updateShaderUniforms(uniforms: [Float]?, bufferIDs: [String]?) throws {
@@ -799,6 +1311,10 @@ public final class StageViewRenderer: @unchecked Sendable {
     public func summary() -> StageViewSummary {
         lock.lock()
         defer { lock.unlock() }
+        return summaryLocked()
+    }
+
+    private func summaryLocked() -> StageViewSummary {
         let mode: String
         let detail: String
         switch content {
@@ -807,9 +1323,13 @@ public final class StageViewRenderer: @unchecked Sendable {
         case .kernel(let binding, _):
             mode = "kernel"; detail = "\(binding.bundle):\(binding.kernel)"
         case .shader(let sh):
-            mode = "shader"; detail = sh.entry
+            mode = "shader"; detail = sh.bundleName ?? sh.entry
         case .mesh(let m):
             mode = "mesh"; detail = "\(m.triangleCount) tris"
+        case .plot(let p):
+            mode = "plot"; detail = "\(p.series.count) series"
+        case .diff(let d):
+            mode = "diff"; detail = d.mode.rawValue
         }
         return StageViewSummary(
             id: id,
@@ -885,7 +1405,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             }
             return !interactive && sampleCount < binding.quality.idleSamples
         case .shader(let sh):
-            if sh.animate { return true }
+            if sh.animate && !playbackPaused { return true }
             let renderScale = interactive ? 0.75 : 1.0
             let rw = max(4, Int((Double(targetW) * renderScale).rounded()))
             let rh = max(4, Int((Double(targetH) * renderScale).rounded()))
@@ -905,6 +1425,11 @@ public final class StageViewRenderer: @unchecked Sendable {
                 return true
             }
             return false
+        case .plot:
+            return needsRender || lastRenderW != targetW || lastRenderH != targetH
+        case .diff(let cfg):
+            if cfg.viewA != nil || cfg.viewB != nil { return true }
+            return needsRender || lastRenderW != targetW || lastRenderH != targetH
         }
     }
 
@@ -915,6 +1440,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             return
         }
 
+        let wallNow = CFAbsoluteTimeGetCurrent()
         lock.lock()
         let curContent = content
         let cam = camera
@@ -927,9 +1453,14 @@ public final class StageViewRenderer: @unchecked Sendable {
         let prevW = lastRenderW
         let prevH = lastRenderH
         let fNum = frameCounter
+        if !playbackPaused {
+            let dt = min(0.25, max(0.0, wallNow - lastClockTick))
+            playbackTime += dt * playbackSpeed
+        }
+        lastClockTick = wallNow
+        let nowT = Float(playbackTime)
         lock.unlock()
 
-        let nowT = Float(CFAbsoluteTimeGetCurrent() - startTime)
         var pinnedBufIDs: [String] = []
         let t0 = CFAbsoluteTimeGetCurrent()
 
@@ -1016,12 +1547,37 @@ public final class StageViewRenderer: @unchecked Sendable {
                     lastGpuMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                     lock.unlock()
                 }
+            case .plot(let spec):
+                if let rendered = StagePlotRenderer.render(spec: spec, device: device, widthPx: drawW, heightPx: drawH, scale: scale) {
+                    liveTargets.displayTex = rendered.texture
+                    lock.lock()
+                    lastPlotBounds = rendered.bounds
+                    lastRenderW = drawW
+                    lastRenderH = drawH
+                    sampleCount = 1
+                    frameCounter &+= 1
+                    needsRender = false
+                    lastGpuMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    lock.unlock()
+                }
+            case .diff(let cfg):
+                if encodeDiff(targets: liveTargets, cfg: cfg, w: drawW, h: drawH, cmdBuf: cmdBuf) {
+                    lock.lock()
+                    lastRenderW = drawW
+                    lastRenderH = drawH
+                    sampleCount = 1
+                    frameCounter &+= 1
+                    needsRender = false
+                    lastGpuMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    lock.unlock()
+                }
             }
         }
 
         lock.lock()
         let isEmpty: Bool
         var statusLine: String
+        var wipeX: Double? = nil
         switch content {
         case .empty:
             isEmpty = true; statusLine = ""
@@ -1030,13 +1586,26 @@ public final class StageViewRenderer: @unchecked Sendable {
             statusLine = "\(sampleCount)/\(binding.quality.idleSamples) spp · \(String(format: "%.1f", lastGpuMs)) ms"
         case .shader(let sh):
             isEmpty = false
-            statusLine = sh.animate
-                ? "live · \(String(format: "%.1f", lastGpuMs)) ms"
-                : "\(sampleCount)/\(sh.idleSamples) spp · \(String(format: "%.1f", lastGpuMs)) ms"
+            if sh.animate {
+                let pTag = playbackPaused ? "paused" : "live"
+                statusLine = "\(pTag) t=\(String(format: "%.2f", playbackTime))s · \(String(format: "%.1f", lastGpuMs)) ms"
+            } else {
+                statusLine = "\(sampleCount)/\(sh.idleSamples) spp · \(String(format: "%.1f", lastGpuMs)) ms"
+            }
         case .mesh(let m):
             isEmpty = false
             statusLine = "\(m.triangleCount) tris · \(String(format: "%.1f", lastGpuMs)) ms"
+        case .plot(let p):
+            isEmpty = false
+            statusLine = "\(p.series.count) series"
+        case .diff(let d):
+            isEmpty = false
+            if d.mode == .wipe { wipeX = d.splitX }
+            statusLine = d.mode == .wipe ? "wipe \(Int((d.splitX * 100).rounded()))%" : "\(d.mode.rawValue) ×\(String(format: "%.1f", d.gain))"
         }
+        let curProbes = probes
+        let probeKey = curProbes.map { "\($0.index):\($0.normX),\($0.normY):\($0.label)" }.joined(separator: ";")
+        let wipeKey = wipeX.map { String(format: "%.3f", $0) } ?? ""
         let recNow = CFAbsoluteTimeGetCurrent()
         var recForFrame: StageVideoRecorder? = nil
         var recPts: Double = 0
@@ -1051,7 +1620,7 @@ public final class StageViewRenderer: @unchecked Sendable {
                 recPts = recNow
             }
         }
-        let ovKey = "\(drawW)x\(drawH)@\(Int(scale * 10)):\(isEmpty):\(isHov):\(curHud.title):\(curHud.subtitle):\(curHud.metrics.joined(separator: "|")):\(curHud.colorbar?.label ?? ""):\(curHud.colorbar?.minVal ?? 0):\(curHud.colorbar?.maxVal ?? 0):\(curHud.colorbar?.colormap ?? ""):\(statusLine)"
+        let ovKey = "\(drawW)x\(drawH)@\(Int(scale * 10)):\(isEmpty):\(isHov):\(curHud.title):\(curHud.subtitle):\(curHud.metrics.joined(separator: "|")):\(curHud.colorbar?.label ?? ""):\(curHud.colorbar?.minVal ?? 0):\(curHud.colorbar?.maxVal ?? 0):\(curHud.colorbar?.colormap ?? ""):\(statusLine):\(probeKey):\(wipeKey)"
         if overlayKey != ovKey || overlayTex == nil {
             overlayTex = StageOverlayRenderer.renderTexture(
                 device: device,
@@ -1062,7 +1631,9 @@ public final class StageViewRenderer: @unchecked Sendable {
                 hud: curHud,
                 statusLine: statusLine,
                 isEmpty: isEmpty,
-                isHovered: isHov
+                isHovered: isHov,
+                probes: curProbes,
+                wipeSplitX: wipeX
             )
             overlayKey = ovKey
         }
@@ -1159,7 +1730,8 @@ public final class StageViewRenderer: @unchecked Sendable {
         width: Int? = nil,
         height: Int? = nil,
         ssaa: Int = 1,
-        orbitTurns: Double = 0.0
+        orbitTurns: Double = 0.0,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> StageCaptureItem {
         let (defW, defH, baseCam) = currentDisplayAndCamera()
 
@@ -1208,6 +1780,7 @@ public final class StageViewRenderer: @unchecked Sendable {
                             outTex: outTex
                         )
                         recorder.appendBGRA(bytes: bgra, srcWidth: outW, srcHeight: outH, ptsSeconds: pts, waitUntilReady: true)
+                        onProgress?(idx + 1, totalFrames)
                     }
                     cont.resume()
                 } catch {
@@ -1310,10 +1883,12 @@ public final class StageViewRenderer: @unchecked Sendable {
         lock.lock()
         let curContent = content
         let curHud = hud
+        let curProbes = probes
         lock.unlock()
 
         let isEmpty: Bool
         var statusLine = ""
+        var wipeX: Double? = nil
         switch curContent {
         case .empty:
             isEmpty = true
@@ -1388,6 +1963,25 @@ public final class StageViewRenderer: @unchecked Sendable {
             cmdBuf.waitUntilCompleted()
             for id in pinned { buffers.releaseReader(id: id) }
             statusLine = "\(m.triangleCount) tris (\(statusSuffix))"
+        case .plot(let spec):
+            isEmpty = false
+            if let rendered = StagePlotRenderer.render(spec: spec, device: device, widthPx: outW, heightPx: outH, scale: 1.0) {
+                targets.displayTex = rendered.texture
+                lock.lock()
+                lastPlotBounds = rendered.bounds
+                lock.unlock()
+            }
+            statusLine = "\(spec.series.count) series"
+        case .diff(let cfg):
+            isEmpty = false
+            if cfg.mode == .wipe { wipeX = cfg.splitX }
+            guard let cmdBuf = commandQueue.makeCommandBuffer() else {
+                throw LamHostError.metalFailure("Failed to create diff offscreen command buffer")
+            }
+            _ = encodeDiff(targets: targets, cfg: cfg, w: outW, h: outH, cmdBuf: cmdBuf)
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            statusLine = cfg.mode.rawValue
         }
 
         let ovTex = StageOverlayRenderer.renderTexture(
@@ -1399,7 +1993,9 @@ public final class StageViewRenderer: @unchecked Sendable {
             hud: curHud,
             statusLine: statusLine,
             isEmpty: isEmpty,
-            isHovered: false
+            isHovered: false,
+            probes: curProbes,
+            wipeSplitX: wipeX
         )
 
         guard let cmdBuf = commandQueue.makeCommandBuffer() else {
@@ -1430,6 +2026,89 @@ public final class StageViewRenderer: @unchecked Sendable {
     }
 
     // MARK: - Compute Encoders
+
+    private func encodeDiff(
+        targets: GPUTargets,
+        cfg: StageDiffConfig,
+        w: Int,
+        h: Int,
+        cmdBuf: MTLCommandBuffer
+    ) -> Bool {
+        guard ensureTargets(targets, w: w, h: h, needShaderOut: false),
+              let dispTex = targets.displayTex else {
+            return false
+        }
+        let texA: MTLTexture?
+        let texB: MTLTexture?
+        if let va = cfg.viewA, let vb = cfg.viewB {
+            texA = resolveViewTexture?(va)
+            texB = resolveViewTexture?(vb)
+        } else if let ba = cfg.bufferA, let bb = cfg.bufferB, cfg.bufWidth > 0 && cfg.bufHeight > 0 {
+            texA = makeScalarBufferTexture(bufferID: ba, width: cfg.bufWidth, height: cfg.bufHeight)
+            texB = makeScalarBufferTexture(bufferID: bb, width: cfg.bufWidth, height: cfg.bufHeight)
+        } else {
+            return false
+        }
+        guard let a = texA, let b = texB else { return false }
+
+        if let enc = cmdBuf.makeComputeCommandEncoder() {
+            var u = (UInt32(w), UInt32(h), cfg.mode.shaderCode, Float(cfg.splitX), cfg.gain, UInt32(0), UInt32(0), UInt32(0))
+            enc.setComputePipelineState(pipelines.diffTexPSO)
+            enc.setBytes(&u, length: MemoryLayout.size(ofValue: u), index: 0)
+            enc.setTexture(a, index: 0)
+            enc.setTexture(b, index: 1)
+            enc.setTexture(dispTex, index: 2)
+            enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            enc.endEncoding()
+        }
+        return true
+    }
+
+    private func makeScalarBufferTexture(bufferID: String, width: Int, height: Int) -> MTLTexture? {
+        guard let info = try? buffers.info(id: bufferID),
+              let data = try? buffers.readBytes(id: bufferID, offset: 0, length: nil) else {
+            return nil
+        }
+        let count = width * height
+        var vals = [Float](repeating: 0, count: count)
+        if info.dtype == "f32" {
+            data.withUnsafeBytes { raw in
+                let p = raw.bindMemory(to: Float.self)
+                for i in 0..<min(count, p.count) { vals[i] = p[i] }
+            }
+        } else if info.dtype == "f64" {
+            data.withUnsafeBytes { raw in
+                let p = raw.bindMemory(to: Double.self)
+                for i in 0..<min(count, p.count) { vals[i] = Float(p[i]) }
+            }
+        }
+        var lo: Float = .greatestFiniteMagnitude
+        var hi: Float = -.greatestFiniteMagnitude
+        for v in vals where v.isFinite {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let span = max(1e-6, hi - lo)
+        var bgra = [UInt8](repeating: 255, count: count * 4)
+        for i in 0..<count {
+            let t = max(0, min(1, (vals[i] - lo) / span))
+            let c = UInt8((t * 255.0).rounded())
+            bgra[i * 4] = c
+            bgra[i * 4 + 1] = c
+            bgra[i * 4 + 2] = c
+            bgra[i * 4 + 3] = 255
+        }
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        td.usage = [.shaderRead]
+        td.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: td) else { return nil }
+        bgra.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: base, bytesPerRow: width * 4)
+            }
+        }
+        return tex
+    }
 
     private func ensureTargets(_ t: GPUTargets, w: Int, h: Int, needShaderOut: Bool, needDepth: Bool = false) -> Bool {
         if t.accumTex == nil || t.accumTex?.width != w || t.accumTex?.height != h {

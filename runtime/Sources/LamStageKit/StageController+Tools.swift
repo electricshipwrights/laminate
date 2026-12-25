@@ -1,0 +1,955 @@
+import Foundation
+import LamCore
+
+// MARK: - Workbench Tools: Progress, Controls, Camera Sync, Probes, Playback, Plots, Diffs, Benchmarks, Watcher & Workspaces
+
+extension StageController {
+    static func extendedToolDefinitions() -> [[String: Any]] {
+        [
+            // Progress bars
+            toolDef(
+                name: "set_progress",
+                description: "Create or update a live progress bar in the Stage Hub window (ideal during multi-step optimizations, sweeps, shader builds, or long runs).",
+                properties: [
+                    "id": ["type": "string", "description": "Task identifier (reusing an ID updates that bar in place)."],
+                    "title": ["type": "string", "description": "Short task title (e.g. 'Optimizing hull')."],
+                    "detail": ["type": "string", "description": "Status detail (e.g. 'iter 12/50 · loss=0.0142')."],
+                    "progress": ["type": "number", "description": "Fraction in [0, 1] for a determinate bar; omit for an indeterminate progress indicator."],
+                    "status": ["type": "string", "enum": ["running", "done", "error"], "description": "Task state (default 'running')."],
+                ],
+                required: ["id"]
+            ),
+            toolDef(
+                name: "clear_progress",
+                description: "Clear a specific progress bar by ID, or clear all completed/errored tasks if ID is omitted.",
+                properties: [
+                    "id": ["type": "string", "description": "Optional task ID."],
+                ],
+                required: []
+            ),
+
+            // Declarative controls & view state
+            toolDef(
+                name: "set_view_controls",
+                description: "Attach interactive sliders, toggles, or dropdowns to a view window bound directly to shader uniforms (uniform_index) or kernel params (param_path). User adjustments update the GPU live at 60-120 FPS.",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID."],
+                    "controls": [
+                        "type": "array",
+                        "description": "Array of { id, label?, kind ('slider'|'toggle'|'select'), value, min?, max?, step?, options?, uniform_index?, param_path? }.",
+                        "items": ["type": "object", "additionalProperties": true],
+                    ],
+                ],
+                required: ["id", "controls"]
+            ),
+            toolDef(
+                name: "get_view_state",
+                description: "Read back an open view window's full live state including user-adjusted control values, camera, playback time, probes, uniforms, and camera link group.",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID."],
+                ],
+                required: ["id"]
+            ),
+
+            // Synchronized cameras
+            toolDef(
+                name: "link_cameras",
+                description: "Synchronize orbit/pan/zoom cameras across two or more open view windows so moving one moves all linked views in lockstep.",
+                properties: [
+                    "ids": ["type": "array", "items": ["type": "string"], "description": "List of view IDs to link (omit to link all currently open views)."],
+                    "group": ["type": "string", "description": "Optional link group name (default 'default')."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "unlink_cameras",
+                description: "Unlink a view's camera from its sync group, or clear all camera links if id is omitted.",
+                properties: [
+                    "id": ["type": "string", "description": "Optional view ID to unlink."],
+                ],
+                required: []
+            ),
+
+            // Interactive probes
+            toolDef(
+                name: "get_probes",
+                description: "Read all numbered probe markers dropped in a view window (via Option-click or add_probe), including pixel RGBA, 2D plot data coordinates, and 3D ray origin/direction.",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID."],
+                ],
+                required: ["id"]
+            ),
+            toolDef(
+                name: "add_probe",
+                description: "Drop a numbered crosshair probe marker at normalized (x, y) in [0, 1] from top-left and return sampled pixel/data/ray metadata.",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID."],
+                    "x": ["type": "number", "description": "Normalized horizontal position [0, 1] from left."],
+                    "y": ["type": "number", "description": "Normalized vertical position [0, 1] from top."],
+                    "label": ["type": "string", "description": "Optional short probe label."],
+                ],
+                required: ["id", "x", "y"]
+            ),
+            toolDef(
+                name: "clear_probes",
+                description: "Clear all probe markers from a view window.",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID."],
+                ],
+                required: ["id"]
+            ),
+
+            // Timeline / playback
+            toolDef(
+                name: "set_view_playback",
+                description: "Control playback time, play/pause, speed, and step size for an animated view (and show/hide its playback bar).",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID."],
+                    "playing": ["type": "boolean", "description": "True to play, false to pause."],
+                    "time": ["type": "number", "description": "Explicit shader time in seconds."],
+                    "speed": ["type": "number", "description": "Playback speed multiplier (e.g. 0.5, 1.0, 2.0)."],
+                    "step_sec": ["type": "number", "description": "Step increment in seconds for step_view / arrow keys (default 1/60)."],
+                    "show_bar": ["type": "boolean", "description": "Show or hide the view's playback bar."],
+                ],
+                required: ["id"]
+            ),
+            toolDef(
+                name: "step_view",
+                description: "Pause and advance (or rewind) an animated view by N steps (default +1).",
+                properties: [
+                    "id": ["type": "string", "description": "Open view window ID."],
+                    "steps": ["type": "integer", "description": "Signed frame steps (default 1)."],
+                ],
+                required: ["id"]
+            ),
+
+            // 2D Plots & Histograms
+            toolDef(
+                name: "open_view_plot",
+                description: "Open (or update) a native Retina 2D plot/chart window (line, scatter, bar, linear/log10 axes) from inline series, a GPU buffer slice (y_buffer), or a GPU buffer histogram (histogram_buffer).",
+                properties: [
+                    "id": ["type": "string", "description": "Optional view window ID."],
+                    "title": ["type": "string"],
+                    "x_label": ["type": "string"],
+                    "y_label": ["type": "string"],
+                    "log_x": ["type": "boolean"],
+                    "log_y": ["type": "boolean"],
+                    "x_min": ["type": "number"],
+                    "x_max": ["type": "number"],
+                    "y_min": ["type": "number"],
+                    "y_max": ["type": "number"],
+                    "series": [
+                        "type": "array",
+                        "description": "Array of { name, kind ('line'|'scatter'|'bar'), x?: number[], y: number[], color?: '#rrggbb' }.",
+                        "items": ["type": "object", "additionalProperties": true],
+                    ],
+                    "y_buffer": ["type": "string", "description": "Optional GPU buffer ID to plot directly as a 1D line series."],
+                    "x_buffer": ["type": "string", "description": "Optional GPU buffer ID for X coordinates when y_buffer is set."],
+                    "histogram_buffer": ["type": "string", "description": "Optional GPU buffer ID to plot as a bar histogram."],
+                    "bins": ["type": "integer", "description": "Histogram bin count (default 32)."],
+                    "width": ["type": "integer"],
+                    "height": ["type": "integer"],
+                    "focus": ["type": "boolean"],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "append_plot_points",
+                description: "Stream new (x, y) data points into an open 2D plot view (ideal for live optimization or solver residual curves).",
+                properties: [
+                    "id": ["type": "string", "description": "Open plot view ID."],
+                    "series": ["type": "string", "description": "Series name (created if not present)."],
+                    "x": ["type": "array", "items": ["type": "number"]],
+                    "y": ["type": "array", "items": ["type": "number"]],
+                    "kind": ["type": "string", "enum": ["line", "scatter", "bar"]],
+                    "color": ["type": "string"],
+                ],
+                required: ["id", "series", "x", "y"]
+            ),
+
+            // A/B Split-Wipe & GPU Diff
+            toolDef(
+                name: "open_view_diff",
+                description: "Open a GPU A/B comparison view comparing two open views (view_a, view_b) or two 2D buffers (buffer_a, buffer_b) as an interactive split-wipe curtain or abs/signed difference heatmap with L2/Linf/MAE error metrics.",
+                properties: [
+                    "id": ["type": "string"],
+                    "title": ["type": "string"],
+                    "view_a": ["type": "string", "description": "First open view ID."],
+                    "view_b": ["type": "string", "description": "Second open view ID."],
+                    "buffer_a": ["type": "string", "description": "First GPU buffer ID (requires buffer_b, buf_width, buf_height)."],
+                    "buffer_b": ["type": "string", "description": "Second GPU buffer ID."],
+                    "buf_width": ["type": "integer"],
+                    "buf_height": ["type": "integer"],
+                    "mode": ["type": "string", "enum": ["wipe", "abs_diff", "signed_diff"], "description": "Comparison mode (default 'wipe')."],
+                    "split": ["type": "number", "description": "Initial wipe divider position [0, 1] (default 0.5)."],
+                    "gain": ["type": "number", "description": "Difference magnification multiplier for abs_diff/signed_diff (default 4.0)."],
+                    "width": ["type": "integer"],
+                    "height": ["type": "integer"],
+                    "focus": ["type": "boolean"],
+                ],
+                required: []
+            ),
+
+            // GPU Benchmark & Metal/C99 Parity
+            toolDef(
+                name: "benchmark_kernel",
+                description: "Benchmark a Laminate kernel over warmup + N timed GPU iterations (reporting min/p50/p95/max/mean GPU ms) and optionally verify exact Metal vs C99 numerical parity.",
+                properties: [
+                    "bundle": ["type": "string"],
+                    "kernel": ["type": "string"],
+                    "inputs": ["type": "object", "additionalProperties": true],
+                    "dims": ["type": "object", "additionalProperties": ["type": "integer"]],
+                    "warmup": ["type": "integer", "description": "Warmup runs (default 3)."],
+                    "iters": ["type": "integer", "description": "Timed iterations (default 20)."],
+                    "check_parity": ["type": "boolean", "description": "If true, also run C99 backend and compute maxAbsError / maxRelError."],
+                ],
+                required: ["bundle", "kernel"]
+            ),
+
+            // File Watcher
+            toolDef(
+                name: "watch_path",
+                description: "Watch a .lay source file, .lamp plugin directory, .stl/.obj 3D mesh, or .npy/.bin data file and automatically recompile/reload/re-render on save.",
+                properties: [
+                    "path": ["type": "string", "description": "Path to watch within approved roots."],
+                    "bundle": ["type": "string", "description": "Bundle name when watching a .lay source file."],
+                    "buffer_id": ["type": "string", "description": "Existing GPU buffer ID to update in-place when watching a .npy/.bin file."],
+                    "dtype": ["type": "string", "description": "Element dtype when watching a raw .bin file."],
+                    "view_id": ["type": "string", "description": "Optional view ID to update when watching a .stl/.obj mesh."],
+                ],
+                required: ["path"]
+            ),
+            toolDef(
+                name: "unwatch_path",
+                description: "Stop watching a specific path, or stop all active file watches if path is omitted.",
+                properties: [
+                    "path": ["type": "string"],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "list_watches",
+                description: "List all active auto-reload file/bundle watches.",
+                properties: [:],
+                required: []
+            ),
+
+            // Session Workspace Save / Restore
+            toolDef(
+                name: "save_workspace",
+                description: "Save the current Stage workspace (project folders, loaded .lamp plugins, open views, cameras, controls, plots, diffs, camera links, and watches) to a JSON file.",
+                properties: [
+                    "path": ["type": "string", "description": "Output .lamstage.json path within approved roots."],
+                ],
+                required: ["path"]
+            ),
+            toolDef(
+                name: "load_workspace",
+                description: "Restore a previously saved .lamstage.json workspace file.",
+                properties: [
+                    "path": ["type": "string", "description": "Path to .lamstage.json file."],
+                ],
+                required: ["path"]
+            ),
+        ]
+    }
+
+    func dispatchExtendedTool(name: String, args: [String: Any]) async throws -> StageToolResult? {
+        switch name {
+        case "set_progress": return try handleSetProgress(args)
+        case "clear_progress": return handleClearProgress(args)
+        case "set_view_controls": return try handleSetViewControls(args)
+        case "get_view_state": return try handleGetViewState(args)
+        case "link_cameras": return handleLinkCameras(args)
+        case "unlink_cameras": return handleUnlinkCameras(args)
+        case "get_probes": return try handleGetProbes(args)
+        case "add_probe": return try handleAddProbe(args)
+        case "clear_probes": return try handleClearProbes(args)
+        case "set_view_playback": return try handleSetViewPlayback(args)
+        case "step_view": return try handleStepView(args)
+        case "open_view_plot": return try handleOpenViewPlot(args)
+        case "append_plot_points": return try handleAppendPlotPoints(args)
+        case "open_view_diff": return try handleOpenViewDiff(args)
+        case "benchmark_kernel": return try await handleBenchmarkKernel(args)
+        case "watch_path": return try handleWatchPath(args)
+        case "unwatch_path": return handleUnwatchPath(args)
+        case "list_watches": return .json(["watches": watcher.list().map { $0.toDictionary() }])
+        case "save_workspace": return try handleSaveWorkspace(args)
+        case "load_workspace": return try await handleLoadWorkspace(args)
+        default: return nil
+        }
+    }
+
+    // MARK: - Progress Bars
+
+    private func handleSetProgress(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String, !id.isEmpty else {
+            throw LamHostError.invalidRequest("set_progress requires 'id'")
+        }
+        let title = args["title"] as? String
+        let detail = args["detail"] as? String
+        let hasProgKey = args.keys.contains("progress")
+        let prog = (args["progress"] as? NSNumber)?.doubleValue
+        let clearProg = hasProgKey && (args["progress"] is NSNull)
+        let status = args["status"] as? String
+        let task = progress.upsert(
+            id: id,
+            title: title,
+            detail: detail,
+            progress: prog,
+            clearProgress: clearProg,
+            status: status
+        )
+        return .json(task.toDictionary())
+    }
+
+    private func handleClearProgress(_ args: [String: Any]) -> StageToolResult {
+        let cleared = progress.clear(id: args["id"] as? String)
+        return .json(["cleared": cleared])
+    }
+
+    // MARK: - Declarative Controls & State
+
+    private func handleSetViewControls(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("set_view_controls requires 'id'")
+        }
+        guard let rawList = args["controls"] as? [[String: Any]] else {
+            throw LamHostError.invalidRequest("set_view_controls requires 'controls' array")
+        }
+        let renderer = try views.renderer(id: id)
+        let specs = rawList.compactMap { StageControlSpec.parse($0) }
+        renderer.setControls(specs)
+        return .json([
+            "id": id,
+            "controls": renderer.getControls().map { $0.toDictionary() },
+        ])
+    }
+
+    private func handleGetViewState(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("get_view_state requires 'id'")
+        }
+        let renderer = try views.renderer(id: id)
+        return .json(renderer.getStateDictionary(linkedGroup: views.cameraGroup(for: id)))
+    }
+
+    // MARK: - Camera Sync
+
+    private func handleLinkCameras(_ args: [String: Any]) -> StageToolResult {
+        let group = (args["group"] as? String) ?? "default"
+        let requested = (args["ids"] as? [String]) ?? views.listSummaries().map(\.id)
+        let linked = views.linkCameras(viewIds: requested, group: group)
+        return .json([
+            "group": group,
+            "linked": linked,
+            "allGroups": views.listCameraLinks(),
+        ])
+    }
+
+    private func handleUnlinkCameras(_ args: [String: Any]) -> StageToolResult {
+        views.unlinkCameras(viewId: args["id"] as? String)
+        return .json(["allGroups": views.listCameraLinks()])
+    }
+
+    // MARK: - Probes
+
+    private func handleGetProbes(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("get_probes requires 'id'")
+        }
+        let renderer = try views.renderer(id: id)
+        return .json([
+            "id": id,
+            "probes": renderer.getProbes().map { $0.toDictionary() },
+        ])
+    }
+
+    private func handleAddProbe(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String,
+              let x = (args["x"] as? NSNumber)?.doubleValue,
+              let y = (args["y"] as? NSNumber)?.doubleValue else {
+            throw LamHostError.invalidRequest("add_probe requires 'id', 'x', and 'y'")
+        }
+        let renderer = try views.renderer(id: id)
+        let probe = renderer.dropProbe(normX: x, normY: y, label: args["label"] as? String)
+        return .json(probe.toDictionary())
+    }
+
+    private func handleClearProbes(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("clear_probes requires 'id'")
+        }
+        let renderer = try views.renderer(id: id)
+        renderer.clearProbes()
+        return .json(["id": id, "cleared": true])
+    }
+
+    // MARK: - Playback
+
+    private func handleSetViewPlayback(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("set_view_playback requires 'id'")
+        }
+        let renderer = try views.renderer(id: id)
+        renderer.setPlayback(
+            playing: args["playing"] as? Bool,
+            time: (args["time"] as? NSNumber)?.doubleValue,
+            speed: (args["speed"] as? NSNumber)?.doubleValue,
+            stepSec: (args["step_sec"] as? NSNumber)?.doubleValue,
+            showTimeline: args["show_bar"] as? Bool
+        )
+        let pb = renderer.playbackState()
+        return .json([
+            "id": id,
+            "playing": pb.playing,
+            "time": pb.time,
+            "speed": pb.speed,
+            "stepSec": pb.stepSec,
+        ])
+    }
+
+    private func handleStepView(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("step_view requires 'id'")
+        }
+        let steps = (args["steps"] as? NSNumber)?.intValue ?? 1
+        let renderer = try views.renderer(id: id)
+        renderer.stepPlayback(steps: steps)
+        let pb = renderer.playbackState()
+        return .json(["id": id, "playing": pb.playing, "time": pb.time])
+    }
+
+    // MARK: - 2D Plots & Histograms
+
+    private func readBufferAsDoubles(id: String) throws -> [Double] {
+        let info = try buffers.info(id: id)
+        let data = try buffers.readBytes(id: id, offset: 0, length: nil)
+        switch info.dtype {
+        case "f32": return data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)).map(Double.init) }
+        case "f64": return data.withUnsafeBytes { Array($0.bindMemory(to: Double.self)) }
+        case "i32": return data.withUnsafeBytes { Array($0.bindMemory(to: Int32.self)).map(Double.init) }
+        case "u32": return data.withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)).map(Double.init) }
+        case "u8", "bool": return data.map(Double.init)
+        default:
+            throw LamHostError.invalidRequest("Cannot plot buffer dtype '\(info.dtype)' directly")
+        }
+    }
+
+    private func handleOpenViewPlot(_ args: [String: Any]) throws -> StageToolResult {
+        var seriesList: [StagePlotSeries] = []
+
+        if let rawSeries = args["series"] as? [[String: Any]] {
+            for (idx, s) in rawSeries.enumerated() {
+                let name = (s["name"] as? String) ?? "series_\(idx + 1)"
+                let kind = (s["kind"] as? String) ?? "line"
+                let y = ((s["y"] as? [NSNumber]) ?? []).map { $0.doubleValue }
+                let x: [Double]
+                if let rx = s["x"] as? [NSNumber] {
+                    x = rx.map { $0.doubleValue }
+                } else {
+                    x = (0..<y.count).map(Double.init)
+                }
+                seriesList.append(StagePlotSeries(name: name, kind: kind, x: x, y: y, colorHex: s["color"] as? String))
+            }
+        }
+
+        if let yBufID = args["y_buffer"] as? String, !yBufID.isEmpty {
+            let ys = try readBufferAsDoubles(id: yBufID)
+            let xs: [Double]
+            if let xBufID = args["x_buffer"] as? String, !xBufID.isEmpty {
+                xs = try readBufferAsDoubles(id: xBufID)
+            } else {
+                xs = (0..<ys.count).map(Double.init)
+            }
+            seriesList.append(StagePlotSeries(name: yBufID.prefix(8) + "…", kind: "line", x: xs, y: ys))
+        }
+
+        if let histBufID = args["histogram_buffer"] as? String, !histBufID.isEmpty {
+            let vals = try readBufferAsDoubles(id: histBufID).filter { $0.isFinite }
+            guard !vals.isEmpty else {
+                throw LamHostError.invalidRequest("Histogram buffer '\(histBufID)' has no finite values")
+            }
+            let bins = max(2, min(256, (args["bins"] as? NSNumber)?.intValue ?? 32))
+            let lo = vals.min()!
+            let hi = vals.max()!
+            let span = max(1e-12, hi - lo)
+            var counts = [Double](repeating: 0, count: bins)
+            for v in vals {
+                let bi = min(bins - 1, max(0, Int(((v - lo) / span) * Double(bins))))
+                counts[bi] += 1
+            }
+            let centers = (0..<bins).map { lo + (Double($0) + 0.5) * span / Double(bins) }
+            seriesList.append(StagePlotSeries(name: "histogram", kind: "bar", x: centers, y: counts))
+        }
+
+        let title = (args["title"] as? String) ?? "Plot"
+        let spec = StagePlotSpec(
+            title: title,
+            xLabel: (args["x_label"] as? String) ?? "",
+            yLabel: (args["y_label"] as? String) ?? "",
+            logX: (args["log_x"] as? Bool) ?? false,
+            logY: (args["log_y"] as? Bool) ?? false,
+            xMin: (args["x_min"] as? NSNumber)?.doubleValue,
+            xMax: (args["x_max"] as? NSNumber)?.doubleValue,
+            yMin: (args["y_min"] as? NSNumber)?.doubleValue,
+            yMax: (args["y_max"] as? NSNumber)?.doubleValue,
+            series: seriesList
+        )
+
+        let (renderer, created) = try views.openOrGetView(
+            id: args["id"] as? String,
+            title: title,
+            width: (args["width"] as? NSNumber)?.intValue ?? 760,
+            height: (args["height"] as? NSNumber)?.intValue ?? 500,
+            stealFocus: (args["focus"] as? Bool) ?? false
+        )
+        renderer.setPlot(spec)
+        return .json([
+            "id": renderer.id,
+            "created": created,
+            "title": title,
+            "seriesCount": seriesList.count,
+        ])
+    }
+
+    private func handleAppendPlotPoints(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String,
+              let series = args["series"] as? String,
+              let rawX = args["x"] as? [NSNumber],
+              let rawY = args["y"] as? [NSNumber] else {
+            throw LamHostError.invalidRequest("append_plot_points requires 'id', 'series', 'x', and 'y'")
+        }
+        let renderer = try views.renderer(id: id)
+        let count = try renderer.appendPlotPoints(
+            seriesName: series,
+            x: rawX.map { $0.doubleValue },
+            y: rawY.map { $0.doubleValue },
+            kind: (args["kind"] as? String) ?? "line",
+            colorHex: args["color"] as? String
+        )
+        return .json(["id": id, "series": series, "totalPoints": count])
+    }
+
+    // MARK: - A/B Split-Wipe & GPU Diff
+
+    private func handleOpenViewDiff(_ args: [String: Any]) throws -> StageToolResult {
+        let viewA = args["view_a"] as? String
+        let viewB = args["view_b"] as? String
+        let bufA = args["buffer_a"] as? String
+        let bufB = args["buffer_b"] as? String
+        let mode = (args["mode"] as? String).flatMap(StageDiffMode.init(rawValue:)) ?? .wipe
+        let split = (args["split"] as? NSNumber)?.doubleValue ?? 0.5
+        let gain = (args["gain"] as? NSNumber)?.floatValue ?? 4.0
+
+        var stats: [String: Any] = [:]
+        var metrics: [String] = []
+        var bufW = (args["buf_width"] as? NSNumber)?.intValue ?? 0
+        var bufH = (args["buf_height"] as? NSNumber)?.intValue ?? 0
+
+        if let va = viewA, let vb = viewB {
+            _ = try views.renderer(id: va)
+            _ = try views.renderer(id: vb)
+        } else if let ba = bufA, let bb = bufB {
+            let aVals = try readBufferAsDoubles(id: ba)
+            let bVals = try readBufferAsDoubles(id: bb)
+            let n = min(aVals.count, bVals.count)
+            guard n > 0 else {
+                throw LamHostError.invalidRequest("Buffers '\(ba)' and '\(bb)' are empty")
+            }
+            if bufW <= 0 || bufH <= 0 {
+                let side = max(1, Int(sqrt(Double(n)).rounded()))
+                bufW = side
+                bufH = max(1, (n + side - 1) / side)
+            }
+            var sumSq = 0.0
+            var sumAbs = 0.0
+            var maxAbs = 0.0
+            for i in 0..<n {
+                let d = abs(bVals[i] - aVals[i])
+                if d.isFinite {
+                    sumSq += d * d
+                    sumAbs += d
+                    if d > maxAbs { maxAbs = d }
+                }
+            }
+            let l2 = sqrt(sumSq)
+            let rmse = sqrt(sumSq / Double(n))
+            let mae = sumAbs / Double(n)
+            stats = ["count": n, "l2": l2, "linf": maxAbs, "rmse": rmse, "mae": mae]
+            metrics = [
+                String(format: "L∞ = %.3g", maxAbs),
+                String(format: "RMSE = %.3g", rmse),
+                String(format: "MAE = %.3g", mae),
+            ]
+        } else {
+            throw LamHostError.invalidRequest("open_view_diff requires either (view_a, view_b) or (buffer_a, buffer_b)")
+        }
+
+        let cfg = StageDiffConfig(
+            viewA: viewA,
+            viewB: viewB,
+            bufferA: bufA,
+            bufferB: bufB,
+            bufWidth: bufW,
+            bufHeight: bufH,
+            mode: mode,
+            splitX: split,
+            gain: gain
+        )
+        let defaultTitle = (viewA != nil && viewB != nil) ? "Diff: \(viewA!) vs \(viewB!)" : "Buffer Diff (\(mode.rawValue))"
+        let title = (args["title"] as? String) ?? defaultTitle
+
+        let (renderer, created) = try views.openOrGetView(
+            id: args["id"] as? String,
+            title: title,
+            width: (args["width"] as? NSNumber)?.intValue ?? 820,
+            height: (args["height"] as? NSNumber)?.intValue ?? 620,
+            stealFocus: (args["focus"] as? Bool) ?? false
+        )
+        renderer.setDiff(cfg, hud: StageHudSpec(title: title, subtitle: mode.rawValue, metrics: metrics))
+        var out: [String: Any] = [
+            "id": renderer.id,
+            "created": created,
+            "title": title,
+            "mode": mode.rawValue,
+        ]
+        if !stats.isEmpty { out["stats"] = stats }
+        return .json(out)
+    }
+
+    // MARK: - GPU Benchmark & Metal/C99 Parity
+
+    private func handleBenchmarkKernel(_ args: [String: Any]) async throws -> StageToolResult {
+        guard let bundle = args["bundle"] as? String,
+              let kernel = args["kernel"] as? String else {
+            throw LamHostError.invalidRequest("benchmark_kernel requires 'bundle' and 'kernel'")
+        }
+        let inputs = args["inputs"] as? [String: Any] ?? [:]
+        var dims: [String: Int32] = [:]
+        if let rawDims = args["dims"] as? [String: NSNumber] {
+            for (k, v) in rawDims { dims[k] = v.int32Value }
+        }
+        let warmup = max(0, min(50, (args["warmup"] as? NSNumber)?.intValue ?? 3))
+        let iters = max(1, min(500, (args["iters"] as? NSNumber)?.intValue ?? 20))
+        let checkParity = (args["check_parity"] as? Bool) ?? false
+
+        let taskId = "bench_\(kernel)"
+        _ = progress.start(id: taskId, title: "Benchmarking \(kernel)", detail: "warmup 0/\(warmup)", progress: 0.0)
+        let totalSteps = warmup + iters + (checkParity ? 1 : 0)
+        var step = 0
+
+        let reqM = LamCallRequest(bundle: bundle, kernel: kernel, backend: .metal, dims: dims, inputs: inputs)
+        var lastMetalRes: LamCallResult?
+        var timesMs: [Double] = []
+        timesMs.reserveCapacity(iters)
+
+        do {
+            for w in 0..<warmup {
+                let r = try await executor.call(reqM)
+                for (_, b) in r.outputBufs { _ = buffers.dispose(id: b.id) }
+                step += 1
+                _ = progress.upsert(id: taskId, detail: "warmup \(w + 1)/\(warmup)", progress: Double(step) / Double(max(1, totalSteps)))
+            }
+            for i in 0..<iters {
+                let r = try await executor.call(reqM)
+                timesMs.append(r.gpuMs)
+                if let prev = lastMetalRes {
+                    for (_, b) in prev.outputBufs { _ = buffers.dispose(id: b.id) }
+                }
+                lastMetalRes = r
+                step += 1
+                _ = progress.upsert(id: taskId, detail: "iter \(i + 1)/\(iters) · \(String(format: "%.2f", r.gpuMs)) ms", progress: Double(step) / Double(max(1, totalSteps)))
+            }
+
+            let sorted = timesMs.sorted()
+            let mean = timesMs.reduce(0, +) / Double(timesMs.count)
+            let p50 = sorted[sorted.count / 2]
+            let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+
+            var result: [String: Any] = [
+                "bundle": bundle,
+                "kernel": kernel,
+                "warmup": warmup,
+                "iters": iters,
+                "minMs": sorted.first ?? 0,
+                "p50Ms": p50,
+                "p95Ms": p95,
+                "maxMs": sorted.last ?? 0,
+                "meanMs": mean,
+                "faultBits": Int(lastMetalRes?.faultBits ?? 0),
+            ]
+
+            if checkParity, let mRes = lastMetalRes {
+                let reqC = LamCallRequest(bundle: bundle, kernel: kernel, backend: .c, dims: dims, inputs: inputs)
+                let cRes = try await executor.call(reqC)
+                defer {
+                    for (_, b) in cRes.outputBufs { _ = buffers.dispose(id: b.id) }
+                }
+                var maxAbs = 0.0
+                var maxRel = 0.0
+                var allFinite = true
+                for (k, mVal) in mRes.outputs {
+                    if let mNum = mVal as? NSNumber, let cNum = cRes.outputs[k] as? NSNumber {
+                        let mv = mNum.doubleValue, cv = cNum.doubleValue
+                        if !mv.isFinite || !cv.isFinite { allFinite = false }
+                        let ae = abs(mv - cv)
+                        let re = ae / max(1e-12, abs(cv))
+                        maxAbs = max(maxAbs, ae)
+                        maxRel = max(maxRel, re)
+                    } else if let mBid = mVal as? String, let cBid = cRes.outputs[k] as? String,
+                              let mArr = try? readBufferAsDoubles(id: mBid),
+                              let cArr = try? readBufferAsDoubles(id: cBid) {
+                        for idx in 0..<min(mArr.count, cArr.count) {
+                            let mv = mArr[idx], cv = cArr[idx]
+                            if !mv.isFinite || !cv.isFinite { allFinite = false }
+                            let ae = abs(mv - cv)
+                            let re = ae / max(1e-12, abs(cv))
+                            maxAbs = max(maxAbs, ae)
+                            maxRel = max(maxRel, re)
+                        }
+                    }
+                }
+                result["parity"] = [
+                    "maxAbsError": maxAbs,
+                    "maxRelError": maxRel,
+                    "allFinite": allFinite,
+                    "cFaultBits": Int(cRes.faultBits),
+                ]
+            }
+
+            if let prev = lastMetalRes {
+                for (_, b) in prev.outputBufs { _ = buffers.dispose(id: b.id) }
+            }
+            progress.finish(id: taskId, detail: String(format: "p50 %.2f ms · p95 %.2f ms", p50, p95))
+            return .json(result)
+        } catch {
+            if let prev = lastMetalRes {
+                for (_, b) in prev.outputBufs { _ = buffers.dispose(id: b.id) }
+            }
+            progress.finish(id: taskId, detail: error.localizedDescription, isError: true)
+            throw error
+        }
+    }
+
+    // MARK: - Auto-Watch & Hot-Reload
+
+    func installWatcherHandler() {
+        watcher.onChange = { [weak self] entry in
+            guard let self else { return }
+            Task {
+                await self.handleWatchedPathChanged(entry)
+            }
+        }
+    }
+
+    private func handleWatchedPathChanged(_ entry: StageWatchEntry) async {
+        let name = URL(fileURLWithPath: entry.path).lastPathComponent
+        let tid = "watch_\(name)"
+        _ = progress.start(id: tid, title: "Auto-reloading \(name)", detail: entry.kind)
+        do {
+            switch entry.kind {
+            case "lay":
+                let bName = entry.bundleName ?? URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent
+                let res = await callTool(name: "compile_lay", arguments: ["bundle": bName, "path": entry.path])
+                if res.isError {
+                    progress.finish(id: tid, detail: res.content.first?.text ?? "compile error", isError: true)
+                } else {
+                    progress.finish(id: tid, detail: "recompiled \(bName).lamp")
+                }
+            case "lamp":
+                let loaded = try loadLamp(directory: entry.path)
+                progress.finish(id: tid, detail: "reloaded \(loaded.name).lamp")
+            case "mesh":
+                let mesh = try StageMeshLoader.load(path: entry.path, into: buffers)
+                if let vid = entry.viewID, let r = try? views.renderer(id: vid) {
+                    r.setMesh(mesh)
+                } else {
+                    _ = try openUserFile(entry.path)
+                }
+                progress.finish(id: tid, detail: "reloaded \(mesh.triangleCount) tris")
+            case "buffer":
+                if let bid = entry.bufferID, let data = FileManager.default.contents(atPath: entry.path) {
+                    if StageNpy.isNpy(data) || entry.path.hasSuffix(".npy") {
+                        let hdr = try StageNpy.parseHeader(data)
+                        let payload = data.subdata(in: hdr.dataOffset..<data.count)
+                        _ = try buffers.writeBytes(id: bid, offset: 0, data: payload)
+                    } else {
+                        _ = try buffers.writeBytes(id: bid, offset: 0, data: data)
+                    }
+                    views.markAllNeedsComposite()
+                }
+                progress.finish(id: tid, detail: "buffer updated")
+            default:
+                progress.finish(id: tid, detail: "changed")
+            }
+        } catch {
+            progress.finish(id: tid, detail: error.localizedDescription, isError: true)
+        }
+    }
+
+    private func handleWatchPath(_ args: [String: Any]) throws -> StageToolResult {
+        guard let path = args["path"] as? String else {
+            throw LamHostError.invalidRequest("watch_path requires 'path'")
+        }
+        let resolved = try buffers.resolveApprovedPath(path)
+        let ext = URL(fileURLWithPath: resolved).pathExtension.lowercased()
+        let kind: String
+        if ext == "lay" {
+            kind = "lay"
+        } else if ext == "lamp" || ext == "lamplugin" {
+            kind = "lamp"
+        } else if StageMeshLoader.meshExtensions.contains(ext) {
+            kind = "mesh"
+        } else {
+            kind = "buffer"
+        }
+        let entry = StageWatchEntry(
+            path: resolved,
+            kind: kind,
+            bundleName: args["bundle"] as? String,
+            bufferID: args["buffer_id"] as? String,
+            dtype: args["dtype"] as? String,
+            viewID: args["view_id"] as? String
+        )
+        watcher.watch(entry)
+        return .json(["watching": entry.toDictionary()])
+    }
+
+    private func handleUnwatchPath(_ args: [String: Any]) -> StageToolResult {
+        let count = watcher.unwatch(path: args["path"] as? String)
+        return .json(["removed": count])
+    }
+
+    // MARK: - Save / Restore Session Workspace
+
+    public func saveWorkspace(to path: String) throws -> StageWorkspaceSnapshot {
+        let resolved = try buffers.resolveApprovedPath(path)
+        let snap = StageWorkspaceSnapshot(
+            projectRoots: listUserProjectRoots(),
+            pluginPaths: listLoadedLamps().compactMap(\.sourceDirectory),
+            openedFilePaths: listOpenedFiles().map(\.path),
+            views: views.allWorkspaceRecords(),
+            cameraLinks: views.listCameraLinks(),
+            watches: watcher.list()
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try enc.encode(snap)
+        let url = URL(fileURLWithPath: resolved)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        return snap
+    }
+
+    public func loadWorkspace(from path: String) async throws -> [String: Any] {
+        let canon = LamBufferTable.canonicalPath(path)
+        let data = try Data(contentsOf: URL(fileURLWithPath: canon))
+        let snap = try JSONDecoder().decode(StageWorkspaceSnapshot.self, from: data)
+
+        let tid = "workspace_load"
+        _ = progress.start(id: tid, title: "Restoring workspace", detail: URL(fileURLWithPath: canon).lastPathComponent, progress: 0.1)
+
+        for r in snap.projectRoots where FileManager.default.fileExists(atPath: r) {
+            addProjectRoot(r)
+        }
+        var restoredPlugins = 0
+        for p in snap.pluginPaths where FileManager.default.fileExists(atPath: p) {
+            if (try? loadLamp(directory: p)) != nil {
+                restoredPlugins += 1
+            }
+        }
+        var restoredViews = 0
+        for v in snap.views {
+            switch v.mode {
+            case "shader":
+                var args: [String: Any] = [
+                    "id": v.id,
+                    "title": v.title,
+                    "width": v.width,
+                    "height": v.height,
+                ]
+                if let b = v.bundle, shaderLamps.shaderLamp(named: b) != nil {
+                    args["bundle"] = b
+                } else if let src = v.shaderSource {
+                    args["msl"] = src
+                    if let b = v.bundle { args["bundle"] = b }
+                }
+                if let e = v.shaderEntry { args["entry"] = e }
+                if let u = v.uniforms { args["uniforms"] = u }
+                if let tm = v.toneMap { args["tone_map"] = tm }
+                if let ex = v.exposure { args["exposure"] = ex }
+                if let an = v.animate { args["animate"] = an }
+                let res = await callTool(name: "open_view_shader", arguments: args)
+                if !res.isError, let r = try? views.renderer(id: v.id) {
+                    r.setCamera(v.camera.toCamera(), setAsDefault: true)
+                    if !v.controls.isEmpty { r.setControls(v.controls) }
+                    r.setPlayback(playing: !v.playbackPaused, time: v.playbackTime, speed: v.playbackSpeed)
+                    restoredViews += 1
+                }
+            case "plot":
+                if let ps = v.plotSpec,
+                   let (r, _) = try? views.openOrGetView(id: v.id, title: v.title, width: v.width, height: v.height) {
+                    r.setPlot(ps)
+                    restoredViews += 1
+                }
+            case "mesh":
+                if let mp = v.meshPath, FileManager.default.fileExists(atPath: mp) {
+                    buffers.approveFile(mp)
+                    if let mesh = try? StageMeshLoader.load(path: mp, into: buffers),
+                       let (r, _) = try? views.openOrGetView(id: v.id, title: v.title, width: v.width, height: v.height) {
+                        r.setMesh(mesh, camera: v.camera.toCamera())
+                        restoredViews += 1
+                    }
+                }
+            case "diff":
+                if let dc = v.diffConfig,
+                   let (r, _) = try? views.openOrGetView(id: v.id, title: v.title, width: v.width, height: v.height) {
+                    r.setDiff(dc)
+                    restoredViews += 1
+                }
+            default:
+                break
+            }
+        }
+        for (grp, ids) in snap.cameraLinks {
+            _ = views.linkCameras(viewIds: ids, group: grp)
+        }
+        for w in snap.watches where FileManager.default.fileExists(atPath: w.path) {
+            watcher.watch(w)
+        }
+
+        progress.finish(id: tid, detail: "\(restoredPlugins) plugins · \(restoredViews) views")
+        return [
+            "path": canon,
+            "projectRoots": snap.projectRoots.count,
+            "pluginsRestored": restoredPlugins,
+            "viewsRestored": restoredViews,
+            "cameraGroups": snap.cameraLinks.count,
+            "watchesRestored": snap.watches.count,
+        ]
+    }
+
+    private func handleSaveWorkspace(_ args: [String: Any]) throws -> StageToolResult {
+        guard let path = args["path"] as? String else {
+            throw LamHostError.invalidRequest("save_workspace requires 'path'")
+        }
+        let snap = try saveWorkspace(to: path)
+        return .json([
+            "saved": true,
+            "path": LamBufferTable.canonicalPath(path),
+            "views": snap.views.count,
+            "plugins": snap.pluginPaths.count,
+            "projectRoots": snap.projectRoots.count,
+        ])
+    }
+
+    private func handleLoadWorkspace(_ args: [String: Any]) async throws -> StageToolResult {
+        guard let path = args["path"] as? String else {
+            throw LamHostError.invalidRequest("load_workspace requires 'path'")
+        }
+        let resolved = try buffers.resolveApprovedPath(path)
+        let summary = try await loadWorkspace(from: resolved)
+        return .json(summary)
+    }
+}

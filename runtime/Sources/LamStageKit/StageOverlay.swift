@@ -53,7 +53,9 @@ public enum StageOverlayRenderer {
         hud: StageHudSpec,
         statusLine: String,
         isEmpty: Bool,
-        isHovered: Bool
+        isHovered: Bool,
+        probes: [StageProbe] = [],
+        wipeSplitX: Double? = nil
     ) -> MTLTexture? {
         let w = max(2, widthPx)
         let h = max(2, heightPx)
@@ -240,6 +242,72 @@ public enum StageOverlayRenderer {
                 if !cb.label.isEmpty {
                     drawText(ctx: ctx, text: cb.label, font: subFont, color: lblCol, x: panelRect.minX + 6.0 * s, y: panelRect.maxY - 15.0 * s)
                 }
+            }
+
+            // A/B split-wipe divider line with A | B badge
+            if let splitX = wipeSplitX {
+                let sx = max(2.0 * s, min(wf - 2.0 * s, CGFloat(splitX) * wf))
+                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.92))
+                ctx.setLineWidth(2.0 * s)
+                ctx.move(to: CGPoint(x: sx, y: 0))
+                ctx.addLine(to: CGPoint(x: sx, y: hf))
+                ctx.strokePath()
+
+                let handleW: CGFloat = 46 * s
+                let handleH: CGFloat = 20 * s
+                let handleRect = CGRect(x: sx - handleW * 0.5, y: hf * 0.5 - handleH * 0.5, width: handleW, height: handleH)
+                drawRoundedRect(
+                    ctx: ctx,
+                    rect: handleRect,
+                    radius: 10 * s,
+                    fill: CGColor(red: 0.06, green: 0.08, blue: 0.12, alpha: 0.90),
+                    stroke: CGColor(red: 1, green: 1, blue: 1, alpha: 0.65),
+                    lineWidth: 1.2 * s
+                )
+                let hTxt = "A ◄► B"
+                let hw = measureWidth(hTxt, font: badgeFont)
+                drawText(ctx: ctx, text: hTxt, font: badgeFont, color: CGColor(red: 0.95, green: 0.97, blue: 1, alpha: 1), x: handleRect.midX - hw * 0.5, y: handleRect.midY - 4.0 * s)
+            }
+
+            // Numbered probe crosshair markers
+            for probe in probes {
+                let px = CGFloat(probe.normX) * wf
+                let py = (1.0 - CGFloat(probe.normY)) * hf
+                let arm: CGFloat = 7.0 * s
+                ctx.setStrokeColor(CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.85))
+                ctx.setLineWidth(3.0 * s)
+                ctx.move(to: CGPoint(x: px - arm, y: py)); ctx.addLine(to: CGPoint(x: px + arm, y: py))
+                ctx.move(to: CGPoint(x: px, y: py - arm)); ctx.addLine(to: CGPoint(x: px, y: py + arm))
+                ctx.strokePath()
+
+                ctx.setStrokeColor(CGColor(red: 1.0, green: 0.84, blue: 0.24, alpha: 0.98))
+                ctx.setLineWidth(1.5 * s)
+                ctx.move(to: CGPoint(x: px - arm, y: py)); ctx.addLine(to: CGPoint(x: px + arm, y: py))
+                ctx.move(to: CGPoint(x: px, y: py - arm)); ctx.addLine(to: CGPoint(x: px, y: py + arm))
+                ctx.strokePath()
+
+                var tag = "#\(probe.index)"
+                if let dxy = probe.dataXY, dxy.count == 2 {
+                    tag += " (\(formatCompact(dxy[0])), \(formatCompact(dxy[1])))"
+                } else if !probe.label.isEmpty && probe.label != "#\(probe.index)" {
+                    tag += " \(probe.label)"
+                } else if let rgb = probe.rgba, rgb.count >= 3 {
+                    tag += String(format: " [%.2f,%.2f,%.2f]", rgb[0], rgb[1], rgb[2])
+                }
+                let tw = measureWidth(tag, font: subFont)
+                let boxW = tw + 10 * s
+                let boxH = 17 * s
+                let bx = min(wf - boxW - 4 * s, max(4 * s, px + 9 * s))
+                let by = min(hf - boxH - 4 * s, max(4 * s, py + 6 * s))
+                drawRoundedRect(
+                    ctx: ctx,
+                    rect: CGRect(x: bx, y: by, width: boxW, height: boxH),
+                    radius: 4 * s,
+                    fill: CGColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 0.86),
+                    stroke: CGColor(red: 1.0, green: 0.84, blue: 0.24, alpha: 0.72),
+                    lineWidth: 1.0 * s
+                )
+                drawText(ctx: ctx, text: tag, font: subFont, color: CGColor(red: 1.0, green: 0.92, blue: 0.56, alpha: 1.0), x: bx + 5 * s, y: by + 4.5 * s)
             }
 
             // Subtle centered watermark on empty views

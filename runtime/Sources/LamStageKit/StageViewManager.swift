@@ -11,10 +11,11 @@ import simd
 public final class StageMetalView: NSView {
     public let metalLayer: CAMetalLayer
     public let renderer: StageViewRenderer
+    public var onCameraChanged: (@Sendable (String, StageOrbitCamera, Bool) -> Void)?
     private var displayLink: CADisplayLink?
     private var trackingArea: NSTrackingArea?
 
-    private enum DragMode { case none, orbit, pan }
+    private enum DragMode { case none, orbit, pan, wipe }
     private var dragMode: DragMode = .none
     private var lastPoint: NSPoint = .zero
     private var wheelEndTimer: Timer?
@@ -103,13 +104,32 @@ public final class StageMetalView: NSView {
 
     public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        lastPoint = convert(event.locationInWindow, from: nil)
-        if event.clickCount == 2 {
-            renderer.resetCamera()
+        let pt = convert(event.locationInWindow, from: nil)
+        lastPoint = pt
+
+        // Option-click drops a numbered probe marker (pixel color + plot data XY + 3D ray)
+        if event.modifierFlags.contains(.option) && !event.modifierFlags.contains(.shift) {
+            let nx = Double(pt.x / max(1, bounds.width))
+            let ny = 1.0 - Double(pt.y / max(1, bounds.height))
+            _ = renderer.dropProbe(normX: nx, normY: ny)
             dragMode = .none
             return
         }
-        let panMod = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.option)
+
+        // In A/B wipe diff mode, dragging slides the split curtain
+        if renderer.isWipeDiff {
+            renderer.setWipeSplit(Double(pt.x / max(1, bounds.width)))
+            dragMode = .wipe
+            return
+        }
+
+        if event.clickCount == 2 {
+            renderer.resetCamera()
+            onCameraChanged?(renderer.id, renderer.currentCamera(), false)
+            dragMode = .none
+            return
+        }
+        let panMod = event.modifierFlags.contains(.shift)
         dragMode = panMod ? .pan : .orbit
     }
 
@@ -130,11 +150,15 @@ public final class StageMetalView: NSView {
         switch dragMode {
         case .none:
             break
+        case .wipe:
+            renderer.setWipeSplit(Double(pt.x / max(1, bounds.width)))
         case .orbit:
             renderer.interactCamera(interactive: true) { $0.orbit(dxPx: dx, dyPx: dy) }
+            onCameraChanged?(renderer.id, renderer.currentCamera(), true)
         case .pan:
             let h = Float(max(1.0, bounds.height))
             renderer.interactCamera(interactive: true) { $0.pan(dxPx: dx, dyPx: dy, viewportHeightPx: h) }
+            onCameraChanged?(renderer.id, renderer.currentCamera(), true)
         }
     }
 
@@ -143,7 +167,11 @@ public final class StageMetalView: NSView {
 
     private func endDrag() {
         if dragMode != .none {
+            let wasCam = (dragMode == .orbit || dragMode == .pan)
             renderer.setInteractive(false)
+            if wasCam {
+                onCameraChanged?(renderer.id, renderer.currentCamera(), false)
+            }
             dragMode = .none
         }
     }
@@ -153,20 +181,268 @@ public final class StageMetalView: NSView {
         guard abs(dy) > 1e-4 else { return }
         let scale: Float = event.hasPreciseScrollingDeltas ? 0.5 : 4.0
         renderer.interactCamera(interactive: true) { $0.dolly(deltaY: -dy * scale) }
+        onCameraChanged?(renderer.id, renderer.currentCamera(), true)
         wheelEndTimer?.invalidate()
         let r = renderer
+        let cb = onCameraChanged
         wheelEndTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: false) { _ in
             r.setInteractive(false)
+            Task { @MainActor in
+                cb?(r.id, r.currentCamera(), false)
+            }
         }
     }
 
     public override func keyDown(with event: NSEvent) {
-        if event.charactersIgnoringModifiers?.lowercased() == "r" {
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if chars == "r" && event.modifierFlags.intersection([.command, .control]).isEmpty {
             renderer.resetCamera()
+            onCameraChanged?(renderer.id, renderer.currentCamera(), false)
+            return
+        }
+        if chars == " " {
+            renderer.togglePlayPause()
+            return
+        }
+        if event.keyCode == 124 { // Right arrow -> step +1 frame
+            renderer.stepPlayback(steps: 1)
+            return
+        }
+        if event.keyCode == 123 { // Left arrow -> step -1 frame
+            renderer.stepPlayback(steps: -1)
+            return
+        }
+        if chars == "0" && event.modifierFlags.intersection([.command, .control]).isEmpty {
+            renderer.resetPlayback()
+            return
+        }
+        if event.keyCode == 51 && event.modifierFlags.contains(.option) { // Option+Delete clears probes
+            renderer.clearProbes()
             return
         }
         super.keyDown(with: event)
     }
+}
+
+// MARK: - Per-View Bottom Controls & Playback Bar
+
+@MainActor
+private final class StageViewBottomBar: NSView {
+    private let renderer: StageViewRenderer
+    private let outerStack = NSStackView()
+    private var valueLabels: [String: NSTextField] = [:]
+    private var timeLabel: NSTextField?
+    private var playBtn: NSButton?
+    private var timeRefreshTimer: Timer?
+
+    init(renderer: StageViewRenderer) {
+        self.renderer = renderer
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(calibratedRed: 0.085, green: 0.098, blue: 0.125, alpha: 1.0).cgColor
+
+        outerStack.orientation = .vertical
+        outerStack.alignment = .leading
+        outerStack.spacing = 6
+        outerStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(outerStack)
+        NSLayoutConstraint.activate([
+            outerStack.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            outerStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            outerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            outerStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func stopTimer() {
+        timeRefreshTimer?.invalidate()
+        timeRefreshTimer = nil
+    }
+
+    /// Rebuilds the bottom bar from the renderer's current controls & playback state. Returns `true` if visible.
+    @discardableResult
+    func rebuild() -> Bool {
+        for v in outerStack.arrangedSubviews {
+            outerStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        valueLabels.removeAll()
+        timeLabel = nil
+        playBtn = nil
+        stopTimer()
+
+        let ctrls = renderer.getControls()
+        let pb = renderer.playbackState()
+        let shouldShow = !ctrls.isEmpty || pb.showBar
+        isHidden = !shouldShow
+        guard shouldShow else { return false }
+
+        if pb.showBar {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 6
+
+            let pBtn = NSButton(title: pb.playing ? "⏸ Pause" : "▶ Play", target: self, action: #selector(togglePlayAction))
+            pBtn.bezelStyle = .rounded
+            pBtn.controlSize = .small
+            self.playBtn = pBtn
+
+            let stepBack = NSButton(title: "⏮", target: self, action: #selector(stepBackAction))
+            stepBack.bezelStyle = .rounded
+            stepBack.controlSize = .small
+            let stepFwd = NSButton(title: "⏭", target: self, action: #selector(stepFwdAction))
+            stepFwd.bezelStyle = .rounded
+            stepFwd.controlSize = .small
+            let rst = NSButton(title: "t=0", target: self, action: #selector(resetTimeAction))
+            rst.bezelStyle = .rounded
+            rst.controlSize = .small
+
+            let tLbl = NSTextField(labelWithString: String(format: "t = %.2fs", pb.time))
+            tLbl.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+            tLbl.textColor = NSColor(calibratedWhite: 0.85, alpha: 1.0)
+            self.timeLabel = tLbl
+
+            let speedPopup = NSPopUpButton()
+            speedPopup.controlSize = .small
+            speedPopup.addItems(withTitles: ["0.25×", "0.5×", "1×", "2×", "4×"])
+            let speeds = [0.25, 0.5, 1.0, 2.0, 4.0]
+            if let closest = speeds.enumerated().min(by: { abs($0.element - pb.speed) < abs($1.element - pb.speed) })?.offset {
+                speedPopup.selectItem(at: closest)
+            }
+            speedPopup.target = self
+            speedPopup.action = #selector(speedChangedAction(_:))
+
+            row.addArrangedSubview(pBtn)
+            row.addArrangedSubview(stepBack)
+            row.addArrangedSubview(stepFwd)
+            row.addArrangedSubview(rst)
+            row.addArrangedSubview(tLbl)
+            row.addArrangedSubview(NSView())
+            row.addArrangedSubview(speedPopup)
+            outerStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+
+            timeRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let s = self.renderer.playbackState()
+                    self.timeLabel?.stringValue = String(format: "t = %.2fs", s.time)
+                    self.playBtn?.title = s.playing ? "⏸ Pause" : "▶ Play"
+                }
+            }
+        }
+
+        for c in ctrls {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+
+            let lbl = NSTextField(labelWithString: c.label)
+            lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            lbl.textColor = NSColor(calibratedWhite: 0.86, alpha: 1.0)
+            lbl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            lbl.widthAnchor.constraint(greaterThanOrEqualToConstant: 86).isActive = true
+            row.addArrangedSubview(lbl)
+
+            if c.kind == "toggle" {
+                let sw = TaggedCheckbox(controlId: c.id, title: "", target: self, action: #selector(toggleChanged(_:)))
+                sw.state = c.value >= 0.5 ? .on : .off
+                row.addArrangedSubview(sw)
+                row.addArrangedSubview(NSView())
+            } else if c.kind == "select" && !c.options.isEmpty {
+                let pop = TaggedPopup(controlId: c.id, target: self, action: #selector(selectChanged(_:)))
+                pop.controlSize = .small
+                pop.addItems(withTitles: c.options)
+                let idx = max(0, min(c.options.count - 1, Int(c.value.rounded())))
+                pop.selectItem(at: idx)
+                row.addArrangedSubview(pop)
+                row.addArrangedSubview(NSView())
+            } else {
+                let slider = TaggedSlider(controlId: c.id, min: c.minValue, max: c.maxValue, value: c.value, target: self, action: #selector(sliderChanged(_:)))
+                slider.isContinuous = true
+                let valLbl = NSTextField(labelWithString: String(format: "%.3g", c.value))
+                valLbl.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+                valLbl.textColor = NSColor(calibratedWhite: 0.72, alpha: 1.0)
+                valLbl.alignment = .right
+                valLbl.widthAnchor.constraint(equalToConstant: 56).isActive = true
+                valueLabels[c.id] = valLbl
+                row.addArrangedSubview(slider)
+                row.addArrangedSubview(valLbl)
+            }
+            outerStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
+        }
+        return true
+    }
+
+    @objc private func togglePlayAction() {
+        renderer.togglePlayPause()
+        let s = renderer.playbackState()
+        playBtn?.title = s.playing ? "⏸ Pause" : "▶ Play"
+    }
+    @objc private func stepBackAction() { renderer.stepPlayback(steps: -1) }
+    @objc private func stepFwdAction() { renderer.stepPlayback(steps: 1) }
+    @objc private func resetTimeAction() { renderer.resetPlayback() }
+    @objc private func speedChangedAction(_ sender: NSPopUpButton) {
+        let speeds = [0.25, 0.5, 1.0, 2.0, 4.0]
+        let idx = max(0, min(speeds.count - 1, sender.indexOfSelectedItem))
+        renderer.setPlayback(speed: speeds[idx])
+    }
+    @objc private func sliderChanged(_ sender: TaggedSlider) {
+        let v = sender.doubleValue
+        renderer.updateControlValue(controlId: sender.controlId, value: v)
+        valueLabels[sender.controlId]?.stringValue = String(format: "%.3g", v)
+    }
+    @objc private func toggleChanged(_ sender: TaggedCheckbox) {
+        renderer.updateControlValue(controlId: sender.controlId, value: sender.state == .on ? 1.0 : 0.0)
+    }
+    @objc private func selectChanged(_ sender: TaggedPopup) {
+        renderer.updateControlValue(controlId: sender.controlId, value: Double(sender.indexOfSelectedItem))
+    }
+}
+
+private final class TaggedSlider: NSSlider {
+    let controlId: String
+    init(controlId: String, min: Double, max: Double, value: Double, target: AnyObject?, action: Selector?) {
+        self.controlId = controlId
+        super.init(frame: .zero)
+        self.minValue = min
+        self.maxValue = max
+        self.doubleValue = value
+        self.controlSize = .small
+        self.target = target
+        self.action = action
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+}
+
+private final class TaggedCheckbox: NSButton {
+    let controlId: String
+    init(controlId: String, title: String, target: AnyObject?, action: Selector?) {
+        self.controlId = controlId
+        super.init(frame: .zero)
+        self.setButtonType(.switch)
+        self.title = title
+        self.controlSize = .small
+        self.target = target
+        self.action = action
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+}
+
+private final class TaggedPopup: NSPopUpButton {
+    let controlId: String
+    init(controlId: String, target: AnyObject?, action: Selector?) {
+        self.controlId = controlId
+        super.init(frame: .zero, pullsDown: false)
+        self.target = target
+        self.action = action
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 }
 
 // MARK: - Individual Native View Window
@@ -176,12 +452,14 @@ final class StageViewWindowController: NSObject, NSWindowDelegate {
     let id: String
     let window: NSWindow
     let metalView: StageMetalView
+    private let bottomBar: StageViewBottomBar
     private let onClosed: @MainActor (String) -> Void
 
     init(
         renderer: StageViewRenderer,
         title: String,
         frame: NSRect,
+        onCameraChanged: @escaping @Sendable (String, StageOrbitCamera, Bool) -> Void,
         onClosed: @escaping @MainActor (String) -> Void
     ) {
         self.id = renderer.id
@@ -199,10 +477,38 @@ final class StageViewWindowController: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
 
         self.metalView = StageMetalView(frame: NSRect(origin: .zero, size: frame.size), renderer: renderer)
-        metalView.autoresizingMask = [.width, .height]
+        self.metalView.onCameraChanged = onCameraChanged
+        self.metalView.translatesAutoresizingMaskIntoConstraints = false
+        self.bottomBar = StageViewBottomBar(renderer: renderer)
+        self.bottomBar.translatesAutoresizingMaskIntoConstraints = false
+
         super.init()
         window.delegate = self
-        window.contentView = metalView
+
+        let container = NSStackView(views: [metalView, bottomBar])
+        container.orientation = .vertical
+        container.spacing = 0
+        container.alignment = .leading
+        container.translatesAutoresizingMaskIntoConstraints = false
+
+        let root = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        root.addSubview(container)
+        NSLayoutConstraint.activate([
+            container.topAnchor.constraint(equalTo: root.topAnchor),
+            container.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            container.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            metalView.widthAnchor.constraint(equalTo: container.widthAnchor),
+            bottomBar.widthAnchor.constraint(equalTo: container.widthAnchor),
+        ])
+        metalView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        bottomBar.setContentHuggingPriority(.required, for: .vertical)
+
+        window.contentView = root
+        bottomBar.rebuild()
+        renderer.onControlsOrTimelineChanged = { [weak self] in
+            self?.bottomBar.rebuild()
+        }
         metalView.startDisplayLink()
     }
 
@@ -217,19 +523,22 @@ final class StageViewWindowController: NSObject, NSWindowDelegate {
 
     func closeProgrammatically() {
         metalView.stopDisplayLink()
+        bottomBar.stopTimer()
         window.delegate = nil
         window.close()
     }
 
     func windowWillClose(_ notification: Notification) {
         metalView.stopDisplayLink()
+        bottomBar.stopTimer()
         onClosed(id)
     }
 }
 
 // MARK: - Dynamic Multi-Window View Manager
 
-/// Manages an arbitrary number of named Metal output windows (plus headless offscreen views in tests/CI).
+/// Manages an arbitrary number of named Metal output windows (plus headless offscreen views in tests/CI)
+/// and optional synchronized camera groups.
 public final class StageViewManager: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
@@ -243,6 +552,7 @@ public final class StageViewManager: @unchecked Sendable {
     private var renderers: [String: StageViewRenderer] = [:]
     private var order: [String] = []
     private var nextAutoId: Int = 1
+    private var viewToCameraGroup: [String: String] = [:]
 
     // MainActor-only window state
     @MainActor private var windows: [String: StageViewWindowController] = [:]
@@ -290,6 +600,68 @@ public final class StageViewManager: @unchecked Sendable {
         return last
     }
 
+    // MARK: - Synchronized Camera Link Groups
+
+    @discardableResult
+    public func linkCameras(viewIds: [String], group: String = "default") -> [String] {
+        lock.lock()
+        let valid = viewIds.filter { renderers[$0] != nil }
+        for id in valid {
+            viewToCameraGroup[id] = group
+        }
+        let firstCam = valid.first.flatMap { renderers[$0]?.currentCamera() }
+        let peers = valid.dropFirst().compactMap { renderers[$0] }
+        lock.unlock()
+        if let cam = firstCam {
+            for p in peers { p.setCamera(cam, setAsDefault: false) }
+        }
+        return valid
+    }
+
+    public func unlinkCameras(viewId: String? = nil) {
+        lock.lock()
+        if let id = viewId, !id.isEmpty {
+            viewToCameraGroup.removeValue(forKey: id)
+        } else {
+            viewToCameraGroup.removeAll()
+        }
+        lock.unlock()
+    }
+
+    public func cameraGroup(for viewId: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return viewToCameraGroup[viewId]
+    }
+
+    public func listCameraLinks() -> [String: [String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        var groups: [String: [String]] = [:]
+        for id in order {
+            if let g = viewToCameraGroup[id] {
+                groups[g, default: []].append(id)
+            }
+        }
+        return groups.filter { $0.value.count >= 2 }
+    }
+
+    public func propagateCamera(from sourceId: String, camera: StageOrbitCamera, interactive: Bool) {
+        lock.lock()
+        guard let group = viewToCameraGroup[sourceId] else {
+            lock.unlock()
+            return
+        }
+        let peers = order.compactMap { id -> StageViewRenderer? in
+            guard id != sourceId, viewToCameraGroup[id] == group else { return nil }
+            return renderers[id]
+        }
+        lock.unlock()
+        for peer in peers {
+            peer.interactCamera(interactive: interactive) { $0 = camera }
+        }
+    }
+
     public func openOrGetView(
         id requestedId: String?,
         title: String?,
@@ -331,6 +703,9 @@ public final class StageViewManager: @unchecked Sendable {
             initialWidth: viewW,
             initialHeight: viewH
         )
+        renderer.resolveViewTexture = { [weak self] targetId in
+            self?.resolveLiveTexture(for: targetId)
+        }
         renderers[id] = renderer
         order.append(id)
         lock.unlock()
@@ -342,6 +717,13 @@ public final class StageViewManager: @unchecked Sendable {
             }
         }
         return (renderer, true)
+    }
+
+    private func resolveLiveTexture(for targetId: String) -> MTLTexture? {
+        lock.lock()
+        let r = renderers[targetId]
+        lock.unlock()
+        return r?.liveDisplayTexture()
     }
 
     public func renderer(id: String) throws -> StageViewRenderer {
@@ -358,6 +740,13 @@ public final class StageViewManager: @unchecked Sendable {
         let ordered = order.compactMap { renderers[$0] }
         lock.unlock()
         return ordered.map { $0.summary() }
+    }
+
+    public func allWorkspaceRecords() -> [StageViewWorkspaceRecord] {
+        lock.lock()
+        let ordered = order.compactMap { renderers[$0] }
+        lock.unlock()
+        return ordered.map { $0.workspaceSnapshot() }
     }
 
     public func invalidateAll() {
@@ -386,6 +775,7 @@ public final class StageViewManager: @unchecked Sendable {
         lock.lock()
         let existed = renderers.removeValue(forKey: id) != nil
         order.removeAll { $0 == id }
+        viewToCameraGroup.removeValue(forKey: id)
         lock.unlock()
         if guiEnabled {
             Task { @MainActor in
@@ -402,6 +792,7 @@ public final class StageViewManager: @unchecked Sendable {
         let ids = order
         renderers.removeAll()
         order.removeAll()
+        viewToCameraGroup.removeAll()
         lock.unlock()
         if guiEnabled {
             Task { @MainActor in
@@ -444,7 +835,6 @@ public final class StageViewManager: @unchecked Sendable {
         height: Int,
         stealFocus: Bool
     ) {
-        // Guard against race where closeView ran before MainActor spawned the window
         lock.lock()
         let stillOpen = renderers[renderer.id] != nil
         lock.unlock()
@@ -465,13 +855,17 @@ public final class StageViewManager: @unchecked Sendable {
         let wc = StageViewWindowController(
             renderer: renderer,
             title: title,
-            frame: NSRect(x: x, y: y, width: w, height: h)
+            frame: NSRect(x: x, y: y, width: w, height: h),
+            onCameraChanged: { [weak self] srcId, cam, inter in
+                self?.propagateCamera(from: srcId, camera: cam, interactive: inter)
+            }
         ) { [weak self] closedId in
             guard let self else { return }
             self.windows.removeValue(forKey: closedId)
             self.lock.lock()
             self.renderers.removeValue(forKey: closedId)
             self.order.removeAll { $0 == closedId }
+            self.viewToCameraGroup.removeValue(forKey: closedId)
             self.lock.unlock()
         }
         windows[renderer.id] = wc
@@ -558,6 +952,14 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
         addFolderItem.target = self
         fileMenu.addItem(addFolderItem)
         fileMenu.addItem(.separator())
+        let saveWsItem = NSMenuItem(title: "Save Workspace…", action: #selector(saveWorkspaceMenuAction), keyEquivalent: "s")
+        saveWsItem.target = self
+        fileMenu.addItem(saveWsItem)
+        let loadWsItem = NSMenuItem(title: "Load Workspace…", action: #selector(loadWorkspaceMenuAction), keyEquivalent: "l")
+        loadWsItem.keyEquivalentModifierMask = [.command, .shift]
+        loadWsItem.target = self
+        fileMenu.addItem(loadWsItem)
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let closeAll = NSMenuItem(title: "Close All Views", action: #selector(closeAllViewsAction), keyEquivalent: "w")
         closeAll.keyEquivalentModifierMask = [.command, .shift]
@@ -634,13 +1036,17 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
         hubController.show(stealFocus: true)
         hubController.addFolderAction()
     }
+    @objc private func saveWorkspaceMenuAction() {
+        hubController.show(stealFocus: true)
+        hubController.saveWorkspaceAction()
+    }
+    @objc private func loadWorkspaceMenuAction() {
+        hubController.show(stealFocus: true)
+        hubController.loadWorkspaceAction()
+    }
     @objc private func showHubAction() { hubController.show(stealFocus: true) }
     @objc private func tileViewsAction() { _ = viewManager.tileViews() }
     @objc private func closeAllViewsAction() { _ = viewManager.closeAllViews() }
-    @objc private func capturePhotoMenuAction() {
-        hubController.captureActiveViewPhoto()
-    }
-    @objc private func toggleRecordingMenuAction() {
-        hubController.toggleActiveViewRecording()
-    }
+    @objc private func capturePhotoMenuAction() { hubController.captureActiveViewPhoto() }
+    @objc private func toggleRecordingMenuAction() { hubController.toggleActiveViewRecording() }
 }
