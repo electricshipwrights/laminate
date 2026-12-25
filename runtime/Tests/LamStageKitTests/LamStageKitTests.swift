@@ -195,6 +195,49 @@ final class LamStageKitTests: XCTestCase {
         let curLayout = controller.compositor.currentLayout()
         XCTAssertEqual(curLayout.mode, .onePlusTwo)
         XCTAssertEqual(curLayout.splitX, 0.6, accuracy: 1e-6)
+
+        // 4. Solo pane 2 via MCP set_layout and toggle back via toggleSoloPane
+        let soloReply = await mcp.handleMessage([
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": [
+                "name": "set_layout",
+                "arguments": ["mode": "1", "pane": 2],
+            ],
+        ])
+        let soloResult = try XCTUnwrap(soloReply?["result"] as? [String: Any])
+        XCTAssertEqual(soloResult["isError"] as? Bool, false)
+        let soloRects = controller.compositor.visiblePaneRects()
+        XCTAssertEqual(soloRects.count, 1)
+        XCTAssertEqual(soloRects[0].paneIndex, 2)
+        controller.compositor.toggleSoloPane(2)
+        XCTAssertEqual(controller.compositor.currentLayout().mode, .onePlusTwo)
+    }
+
+    func testDynamicMcpInstructionsAndLamDiscovery() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let controller = try StageController(config: StageConfig(
+            allowRoots: [tmp.path],
+            extraContext: "Focus on Hummingbird catamaran resistance optimization."
+        ))
+        let mcp = StageMCPServer(backend: InProcessStageBackend(controller: controller))
+        let initReply = await mcp.handleMessage([
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": ["protocolVersion": "2024-11-05"],
+        ])
+        let initResult = try XCTUnwrap(initReply?["result"] as? [String: Any])
+        let instructions = try XCTUnwrap(initResult["instructions"] as? String)
+        XCTAssertTrue(instructions.contains("Focus on Hummingbird catamaran resistance optimization."))
+        XCTAssertTrue(instructions.contains("Live Stage Environment"))
+        if let lamBin = controller.envInfo.lamBinary {
+            XCTAssertTrue(instructions.contains(lamBin))
+            XCTAssertTrue(FileManager.default.isExecutableFile(atPath: lamBin))
+        }
     }
 
     func testLoadSdfBrickFormatV2() async throws {

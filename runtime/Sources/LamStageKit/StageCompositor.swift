@@ -287,6 +287,8 @@ public final class StageCompositor: @unchecked Sendable {
     private let lock = NSLock()
     private var panes: [PaneState]
     private var layoutMode: StageLayoutMode = .grid2x2
+    private var focusedPane: Int = 0
+    private var preSoloLayout: (mode: StageLayoutMode, splitX: Double, splitY: Double)? = nil
     private var splitX: Double = 0.5
     private var splitY: Double = 0.5
     private var hoveredPane: Int = -1
@@ -340,9 +342,17 @@ public final class StageCompositor: @unchecked Sendable {
 
     // MARK: - Layout & Pane API
 
-    public func setLayout(mode: StageLayoutMode, splitX: Double? = nil, splitY: Double? = nil) {
+    public func setLayout(mode: StageLayoutMode, splitX: Double? = nil, splitY: Double? = nil, focusedPane: Int? = nil) {
         lock.lock()
+        if mode != .single {
+            self.preSoloLayout = nil
+        } else if self.layoutMode != .single {
+            self.preSoloLayout = (self.layoutMode, self.splitX, self.splitY)
+        }
         self.layoutMode = mode
+        if let fp = focusedPane, fp >= 0 && fp < Self.paneCount {
+            self.focusedPane = fp
+        }
         if let sx = splitX { self.splitX = max(0.15, min(0.85, sx)) }
         if let sy = splitY { self.splitY = max(0.15, min(0.85, sy)) }
         for p in panes { p.resetAccumulation() }
@@ -350,10 +360,35 @@ public final class StageCompositor: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func currentLayout() -> (mode: StageLayoutMode, splitX: Double, splitY: Double) {
+    /// Toggles showing `pane` (0..3) as the sole pane; calling again on the soloed pane restores the previous multi-pane layout.
+    public func toggleSoloPane(_ pane: Int) {
+        guard pane >= 0 && pane < Self.paneCount else { return }
+        lock.lock()
+        if layoutMode == .single && focusedPane == pane {
+            if let prev = preSoloLayout {
+                layoutMode = prev.mode
+                splitX = prev.splitX
+                splitY = prev.splitY
+                preSoloLayout = nil
+            } else {
+                layoutMode = .grid2x2
+            }
+        } else {
+            if layoutMode != .single {
+                preSoloLayout = (layoutMode, splitX, splitY)
+            }
+            focusedPane = pane
+            layoutMode = .single
+        }
+        for p in panes { p.resetAccumulation() }
+        needsComposite = true
+        lock.unlock()
+    }
+
+    public func currentLayout() -> (mode: StageLayoutMode, splitX: Double, splitY: Double, focusedPane: Int) {
         lock.lock()
         defer { lock.unlock() }
-        return (layoutMode, splitX, splitY)
+        return (layoutMode, splitX, splitY, focusedPane)
     }
 
     public func visiblePaneRects() -> [StagePaneRect] {
@@ -361,14 +396,21 @@ public final class StageCompositor: @unchecked Sendable {
         let mode = layoutMode
         let sx = splitX
         let sy = splitY
+        let fp = focusedPane
         lock.unlock()
-        return Self.computePaneRects(mode: mode, splitX: sx, splitY: sy)
+        return Self.computePaneRects(mode: mode, splitX: sx, splitY: sy, focusedPane: fp)
     }
 
-    public static func computePaneRects(mode: StageLayoutMode, splitX: Double, splitY: Double) -> [StagePaneRect] {
+    public static func computePaneRects(
+        mode: StageLayoutMode,
+        splitX: Double,
+        splitY: Double,
+        focusedPane: Int = 0
+    ) -> [StagePaneRect] {
         switch mode {
         case .single:
-            return [StagePaneRect(paneIndex: 0, x: 0, y: 0, w: 1, h: 1)]
+            let p = max(0, min(paneCount - 1, focusedPane))
+            return [StagePaneRect(paneIndex: p, x: 0, y: 0, w: 1, h: 1)]
         case .twoHorizontal:
             return [
                 StagePaneRect(paneIndex: 0, x: 0, y: 0, w: splitX, h: 1),
@@ -619,8 +661,9 @@ public final class StageCompositor: @unchecked Sendable {
         let mode = layoutMode
         let sx = splitX
         let sy = splitY
+        let fp = focusedPane
         let hovered = hoveredPane
-        let rects = Self.computePaneRects(mode: mode, splitX: sx, splitY: sy)
+        let rects = Self.computePaneRects(mode: mode, splitX: sx, splitY: sy, focusedPane: fp)
         var anyWork = needsComposite
         for r in rects {
             let ps = panes[r.paneIndex]

@@ -38,12 +38,12 @@ swift build --product lam-stage
   --title "Laminate Stage"
 ```
 
-- **Left**: 4 Metal-rendered panes (`1`, `2`, `3`, `4` keys or `⌘1`–`⌘4` switch layouts; drag
-  splitters to resize; left-drag to orbit, right-drag / Shift+drag to pan, scroll to zoom,
-  double-click or `R` to reset camera).
-- **Right**: Collapsible `SwiftTerm` terminal (`⌘T` to toggle) with `LAM_STAGE_SOCKET`
-  automatically exported in its environment. Pass `--cmd claude` or `--cmd agy` to start your
-  agent automatically inside the window, or `--no-terminal` to hide the drawer on launch.
+- **Left**: 4 Metal-rendered panes:
+  - **Layouts**: `⌘1`–`⌘4` (or `1`–`4` when stage is focused) switch between `1`, `2h`, `1+2`, `2x2`; drag splitters to resize.
+  - **Solo any pane**: `⌘⇧1`–`⌘⇧4` solos/unsolos pane 0–3, `⌘Return` (or `F` / `Space` / `Shift+Double-Click`) toggles solo on the active pane, and **`^⌘F`** toggles native macOS Full Screen (`⌘T` hides/shows the terminal sidebar).
+  - **Camera**: left-drag to orbit, right-drag / Shift+drag to pan, scroll to zoom, double-click or `R` to reset camera.
+- **Right**: Collapsible `SwiftTerm` terminal (`⌘T` to toggle) with `LAM_STAGE_SOCKET`, `LAM_BIN`, `LAM_STAGE_CONTEXT_FILE`, and `lam`'s bin directory automatically prepended to `PATH`. Pass `--cmd claude` or `--cmd agy` to start your agent inside the window, `--context <file-or-text>` to pre-load domain context into MCP `initialize` instructions, or `--no-terminal` to hide the drawer on launch.
+- **Built-in `lam` compiler**: On startup `lam-stage` automatically locates `lam` (or builds it once via `go build` into `~/.cache/lam-stage/bin/lam`), puts it on `PATH` / `$LAM_BIN` in the embedded terminal, and advertises its exact path + discovered `laminate-physics` bricks in MCP `initialize` instructions so the agent won't download Go or rebuild `lam`.
 
 ### Register `lam-stage` as an MCP server in your agent harness
 
@@ -89,7 +89,7 @@ codex mcp add lam-stage -- \
   - `compile_lay(bundle, path | source)` — invoke `lam compile -target web -plugin` and hot-load live
   - `list_kernels`, `run_kernel` (Metal or C99)
 - **4-pane display & live shader injection**:
-  - `set_layout(mode: "1" | "2h" | "2v" | "1+2" | "2x2", split_x?, split_y?)`
+  - `set_layout(mode: "1" | "2h" | "2v" | "1+2" | "2x2", pane?: 0..3, split_x?, split_y?)`
   - `set_pane_kernel(pane, bundle, kernel, buffers, params, render?, camera?, camera_paths?, quality?, hud?)`
   - `set_pane_shader(pane, msl, entry?, buffers?, uniforms?, tone_map?, exposure?, animate?, idle_samples?, camera?, hud?)` — compiles raw MSL in ~10 ms via `MTLDevice.makeLibrary(source:)`, auto-prepending `LamPaneFrame` (camera/dims/jitter/time), `lam_ray_dir`, `lam_viridis`, `lam_coolwarm`, and `lam_turbo`. Compile errors preserve the previous working shader and return exact Metal diagnostics.
   - `set_pane_uniforms`, `set_pane_camera`, `set_pane_hud` (CoreText title, subtitle, metrics lines, colorbar legend), `clear_pane`

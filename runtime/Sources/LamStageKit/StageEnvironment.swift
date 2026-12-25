@@ -1,0 +1,242 @@
+import Foundation
+
+/// Auto-discovered local Laminate toolchain & workspace context shared with both
+/// the embedded terminal (`PATH`, `LAM_BIN`, `LAM_STAGE_CONTEXT_FILE`) and MCP `initialize` instructions.
+public struct StageEnvironmentInfo: Sendable {
+    public let lamBinary: String?
+    public let laminateRepo: String?
+    public let laminatePhysicsRepo: String?
+    public let availableBricks: [String]
+    public let contextFilePath: String?
+
+    public func toDictionary() -> [String: Any] {
+        var d: [String: Any] = [
+            "availableBricks": availableBricks,
+        ]
+        if let lamBinary { d["lamBinary"] = lamBinary }
+        if let laminateRepo { d["laminateRepo"] = laminateRepo }
+        if let laminatePhysicsRepo { d["laminatePhysicsRepo"] = laminatePhysicsRepo }
+        if let contextFilePath { d["contextFilePath"] = contextFilePath }
+        return d
+    }
+}
+
+public enum StageEnvironment {
+    /// Discovers (or builds once into `cacheDir/bin/lam` if `go` is installed) the `lam` compiler binary,
+    /// locates sibling `laminate` / `laminate-physics` repos and baked SDF bricks, and writes a session context file.
+    public static func discover(
+        explicitLamBin: String?,
+        cacheDir: URL,
+        allowRoots: [String],
+        allowAllFiles: Bool,
+        socketPath: String,
+        loadedBundles: [String]
+    ) -> StageEnvironmentInfo {
+        let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).resolvingSymlinksInPath()
+
+        let laminateRepo = findLaminateRepo(startingFrom: [exeDir, cwd] + allowRoots.map { URL(fileURLWithPath: $0) })
+        let physicsRepo = findLaminatePhysicsRepo(startingFrom: [cwd, exeDir] + allowRoots.map { URL(fileURLWithPath: $0) }, laminateRepo: laminateRepo)
+
+        let lamBin = findOrBuildLamBinary(
+            explicit: explicitLamBin,
+            exeDir: exeDir,
+            laminateRepo: laminateRepo,
+            cacheDir: cacheDir
+        )
+
+        let bricks = discoverBakedBricks(physicsRepo: physicsRepo)
+
+        let ctxFile = writeContextFile(
+            cacheDir: cacheDir,
+            lamBinary: lamBin,
+            laminateRepo: laminateRepo,
+            physicsRepo: physicsRepo,
+            bricks: bricks,
+            allowRoots: allowRoots,
+            allowAllFiles: allowAllFiles,
+            socketPath: socketPath,
+            loadedBundles: loadedBundles
+        )
+
+        return StageEnvironmentInfo(
+            lamBinary: lamBin,
+            laminateRepo: laminateRepo,
+            laminatePhysicsRepo: physicsRepo,
+            availableBricks: bricks,
+            contextFilePath: ctxFile
+        )
+    }
+
+    private static func findLaminateRepo(startingFrom roots: [URL]) -> String? {
+        let fm = FileManager.default
+        for start in roots {
+            var cur = start.standardizedFileURL
+            for _ in 0..<6 {
+                if fm.fileExists(atPath: cur.appendingPathComponent("cmd/lam/main.go").path) {
+                    return cur.path
+                }
+                let sib = cur.appendingPathComponent("laminate")
+                if fm.fileExists(atPath: sib.appendingPathComponent("cmd/lam/main.go").path) {
+                    return sib.path
+                }
+                let parent = cur.deletingLastPathComponent()
+                if parent.path == cur.path { break }
+                cur = parent
+            }
+        }
+        return nil
+    }
+
+    private static func findLaminatePhysicsRepo(startingFrom roots: [URL], laminateRepo: String?) -> String? {
+        let fm = FileManager.default
+        if let env = ProcessInfo.processInfo.environment["LAMINATE_PHYSICS_DIR"],
+           fm.fileExists(atPath: env + "/lam_sdf_brick/sdf_raymarch.lay") {
+            return env
+        }
+        var search = roots
+        if let lr = laminateRepo {
+            search.insert(URL(fileURLWithPath: lr).deletingLastPathComponent(), at: 0)
+        }
+        for start in search {
+            var cur = start.standardizedFileURL
+            for _ in 0..<5 {
+                if fm.fileExists(atPath: cur.appendingPathComponent("lam_sdf_brick/sdf_raymarch.lay").path) {
+                    return cur.path
+                }
+                let sib = cur.appendingPathComponent("laminate-physics")
+                if fm.fileExists(atPath: sib.appendingPathComponent("lam_sdf_brick/sdf_raymarch.lay").path) {
+                    return sib.path
+                }
+                let parent = cur.deletingLastPathComponent()
+                if parent.path == cur.path { break }
+                cur = parent
+            }
+        }
+        return nil
+    }
+
+    private static func findOrBuildLamBinary(
+        explicit: String?,
+        exeDir: URL,
+        laminateRepo: String?,
+        cacheDir: URL
+    ) -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let explicit, !explicit.isEmpty { candidates.append(explicit) }
+        if let env = ProcessInfo.processInfo.environment["LAM_BIN"], !env.isEmpty { candidates.append(env) }
+        // Next to lam-stage binary
+        candidates.append(exeDir.appendingPathComponent("lam").path)
+        // Cached prebuilt binary
+        let cachedBin = cacheDir.appendingPathComponent("bin/lam").path
+        candidates.append(cachedBin)
+        // Inside laminate repo
+        if let lr = laminateRepo {
+            candidates.append(lr + "/lam")
+            candidates.append(lr + "/bin/lam")
+        }
+        // Standard Go bin & PATH
+        candidates.append(NSHomeDirectory() + "/go/bin/lam")
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                candidates.append(String(dir) + "/lam")
+            }
+        }
+
+        for c in candidates where fm.isExecutableFile(atPath: c) {
+            return URL(fileURLWithPath: c).resolvingSymlinksInPath().path
+        }
+
+        // If `lam` wasn't found yet but we have the `laminate` repo and `go`, build it once into cacheDir/bin/lam!
+        if let lr = laminateRepo, let goExe = findGoBinary() {
+            let binDir = cacheDir.appendingPathComponent("bin", isDirectory: true)
+            try? fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: goExe)
+            proc.arguments = ["build", "-o", cachedBin, "./cmd/lam"]
+            proc.currentDirectoryURL = URL(fileURLWithPath: lr)
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            if (try? proc.run()) != nil {
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 && fm.isExecutableFile(atPath: cachedBin) {
+                    fputs("[lam-stage] Built cached lam compiler at \(cachedBin)\n", stderr)
+                    return cachedBin
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func findGoBinary() -> String? {
+        let fm = FileManager.default
+        var candidates = ["/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go"]
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                candidates.insert(String(dir) + "/go", at: 0)
+            }
+        }
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    private static func discoverBakedBricks(physicsRepo: String?) -> [String] {
+        guard let pr = physicsRepo else { return [] }
+        let dir = pr + "/validation/bricks"
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
+        return items
+            .filter { $0.hasSuffix(".json") }
+            .map { String($0.dropLast(5)) }
+            .filter { name in
+                FileManager.default.fileExists(atPath: "\(dir)/\(name).pool.bin")
+                    && FileManager.default.fileExists(atPath: "\(dir)/\(name).blocks.bin")
+                    && FileManager.default.fileExists(atPath: "\(dir)/\(name).coarse.bin")
+            }
+            .sorted()
+    }
+
+    private static func writeContextFile(
+        cacheDir: URL,
+        lamBinary: String?,
+        laminateRepo: String?,
+        physicsRepo: String?,
+        bricks: [String],
+        allowRoots: [String],
+        allowAllFiles: Bool,
+        socketPath: String,
+        loadedBundles: [String]
+    ) -> String? {
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let url = cacheDir.appendingPathComponent("session-context.md")
+        var lines: [String] = [
+            "# Laminate Stage Session Context",
+            "",
+            "- MCP server: `lam-stage` (connected via `LAM_STAGE_SOCKET=\(socketPath)`)",
+            "- File access: " + (allowAllFiles ? "unrestricted (--allow-all-files)" : allowRoots.joined(separator: ", ")),
+        ]
+        if let lamBinary {
+            lines.append("- `lam` compiler: `\(lamBinary)` (already built and on `PATH` / `$LAM_BIN` — do NOT install Go or rebuild `lam`)")
+        }
+        if let laminateRepo {
+            lines.append("- `laminate` repo: `\(laminateRepo)`")
+        }
+        if let physicsRepo {
+            lines.append("- `laminate-physics` repo: `\(physicsRepo)` (raymarcher: `\(physicsRepo)/lam_sdf_brick/sdf_raymarch.lay`)")
+        }
+        if !bricks.isEmpty {
+            lines.append("- Baked reference SDF bricks (`validation/bricks/`): " + bricks.joined(separator: ", "))
+        }
+        if !loadedBundles.isEmpty {
+            lines.append("- Pre-loaded `.lamplugin` bundles: " + loadedBundles.joined(separator: ", "))
+        }
+        lines.append("")
+        lines.append("Use the `lam-stage` MCP tools (`compile_lay`, `load_plugin`, `load_sdf_brick`, `run_kernel`, `set_pane_kernel`, `set_pane_shader`, `set_layout`, `snapshot`) to run physics and render into panes 0..3.")
+        let text = lines.joined(separator: "\n") + "\n"
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return url.path
+        } catch {
+            return nil
+        }
+    }
+}

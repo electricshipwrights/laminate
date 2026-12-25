@@ -168,8 +168,12 @@ public final class StageSocketServer: @unchecked Sendable {
             let sem = DispatchSemaphore(value: 0)
             let ctrl = self.controller
             Task {
-                let res = await ctrl.callTool(name: tool, arguments: box.args)
-                box.result = res.toDictionary()
+                if tool == "__instructions__" {
+                    box.result = ["instructions": ctrl.dynamicMcpInstructions()]
+                } else {
+                    let res = await ctrl.callTool(name: tool, arguments: box.args)
+                    box.result = res.toDictionary()
+                }
                 sem.signal()
             }
             sem.wait()

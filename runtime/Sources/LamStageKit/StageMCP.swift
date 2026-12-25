@@ -4,6 +4,7 @@ import LamHostKit
 /// Backend that executes MCP `tools/call` — either in-process (`StageController`) or over Unix socket (`StageSocketClient`).
 public protocol StageMCPBackend: Sendable {
     func callTool(name: String, arguments: [String: Any]) async -> [String: Any]
+    func mcpInstructions() async -> String
 }
 
 public final class InProcessStageBackend: StageMCPBackend {
@@ -14,6 +15,9 @@ public final class InProcessStageBackend: StageMCPBackend {
     public func callTool(name: String, arguments: [String: Any]) async -> [String: Any] {
         await controller.callTool(name: name, arguments: arguments).toDictionary()
     }
+    public func mcpInstructions() async -> String {
+        controller.dynamicMcpInstructions()
+    }
 }
 
 public final class SocketStageBackend: StageMCPBackend {
@@ -23,6 +27,15 @@ public final class SocketStageBackend: StageMCPBackend {
     public init(client: StageSocketClient, autoLaunchArgs: [String]? = nil) {
         self.client = client
         self.autoLaunchArgs = autoLaunchArgs
+    }
+
+    public func mcpInstructions() async -> String {
+        if client.isReachable(),
+           let resp = try? client.callTool(name: "__instructions__", arguments: [:]),
+           let text = resp["instructions"] as? String {
+            return text
+        }
+        return StageController.mcpInstructions
     }
 
     public func callTool(name: String, arguments: [String: Any]) async -> [String: Any] {
@@ -86,6 +99,7 @@ public final class StageMCPServer: @unchecked Sendable {
         switch method {
         case "initialize":
             let clientProto = (params["protocolVersion"] as? String) ?? "2024-11-05"
+            let instructions = await backend.mcpInstructions()
             let res: [String: Any] = [
                 "protocolVersion": clientProto,
                 "capabilities": [
@@ -95,7 +109,7 @@ public final class StageMCPServer: @unchecked Sendable {
                     "name": "lam-stage",
                     "version": version,
                 ],
-                "instructions": StageController.mcpInstructions,
+                "instructions": instructions,
             ]
             return id.map { okResponse(id: $0, result: res) }
 

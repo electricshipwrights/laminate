@@ -63,6 +63,8 @@ public struct StageConfig: Sendable {
     public var lamBinary: String?
     public var cacheDir: URL
     public var initialLayout: StageLayoutMode
+    public var socketPath: String
+    public var extraContext: String?
 
     public init(
         allowRoots: [String] = [],
@@ -70,7 +72,9 @@ public struct StageConfig: Sendable {
         pluginPaths: [String] = [],
         lamBinary: String? = nil,
         cacheDir: URL? = nil,
-        initialLayout: StageLayoutMode = .grid2x2
+        initialLayout: StageLayoutMode = .grid2x2,
+        socketPath: String = defaultStageSocketPath(),
+        extraContext: String? = nil
     ) {
         let baseCache = cacheDir ?? (
             FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -90,6 +94,8 @@ public struct StageConfig: Sendable {
         self.pluginPaths = pluginPaths
         self.lamBinary = lamBinary
         self.initialLayout = initialLayout
+        self.socketPath = socketPath
+        self.extraContext = extraContext
     }
 }
 
@@ -99,6 +105,7 @@ public final class StageController: @unchecked Sendable {
     private static let maxInlineBytes = 64 * 1024
 
     public let config: StageConfig
+    public let envInfo: StageEnvironmentInfo
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
     public let loader: LamPluginLoader
@@ -131,6 +138,43 @@ public final class StageController: @unchecked Sendable {
         for p in config.pluginPaths {
             try loader.loadPlugin(directory: p)
         }
+        self.envInfo = StageEnvironment.discover(
+            explicitLamBin: config.lamBinary,
+            cacheDir: config.cacheDir,
+            allowRoots: self.buffers.currentApprovedRoots(),
+            allowAllFiles: config.allowAllFiles,
+            socketPath: config.socketPath,
+            loadedBundles: self.loader.allBundles().map { $0.name }.sorted()
+        )
+    }
+
+    public func dynamicMcpInstructions() -> String {
+        var sections: [String] = [Self.mcpInstructions]
+        var envLines: [String] = ["## Live Stage Environment"]
+        envLines.append("- GPU: \(device.name)")
+        if let lamBin = envInfo.lamBinary {
+            envLines.append("- `lam` compiler is ALREADY BUILT at `\(lamBin)` (also on `$PATH` / `$LAM_BIN`). Use `compile_lay` or run `lam` directly — do NOT install Go or rebuild `lam`.")
+        }
+        if let lr = envInfo.laminateRepo {
+            envLines.append("- `laminate` repo: `\(lr)`")
+        }
+        if let pr = envInfo.laminatePhysicsRepo {
+            envLines.append("- `laminate-physics` repo: `\(pr)` (raymarcher: `\(pr)/lam_sdf_brick/sdf_raymarch.lay`)")
+        }
+        if !envInfo.availableBricks.isEmpty {
+            envLines.append("- Baked reference SDF bricks in `validation/bricks/`: " + envInfo.availableBricks.joined(separator: ", "))
+        }
+        let bundles = loader.allBundles().map { b in "\(b.name) [\(b.manifest.kernelOrder.joined(separator: ", "))]" }.sorted()
+        if !bundles.isEmpty {
+            envLines.append("- Pre-loaded bundles: " + bundles.joined(separator: "; "))
+        }
+        envLines.append("- Approved file roots: " + (buffers.isAllowAllFiles() ? "ALL (--allow-all-files)" : buffers.currentApprovedRoots().joined(separator: ", ")))
+        sections.append(envLines.joined(separator: "\n"))
+
+        if let extra = config.extraContext, !extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("## Session Context\n" + extra)
+        }
+        return sections.joined(separator: "\n\n")
     }
 
     // MARK: - MCP Tool Catalog
@@ -282,9 +326,10 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "set_layout",
-                description: "Configure the 4-pane window layout ('1', '2h', '2v', '1+2', '2x2') and optional divider positions.",
+                description: "Configure the 4-pane window layout ('1', '2h', '2v', '1+2', '2x2'), optional solo pane index (0..3) when mode='1', and optional divider positions.",
                 properties: [
                     "mode": ["type": "string", "enum": ["1", "2h", "2v", "1+2", "2x2"]],
+                    "pane": ["type": "integer", "minimum": 0, "maximum": 3, "description": "Pane index 0..3 to solo when mode is '1'."],
                     "split_x": ["type": "number", "description": "Horizontal split ratio in [0.15, 0.85]."],
                     "split_y": ["type": "number", "description": "Vertical split ratio in [0.15, 0.85]."],
                 ],
@@ -459,7 +504,7 @@ public final class StageController: @unchecked Sendable {
     // MARK: - Handlers
 
     private func handleStageInfo() -> StageToolResult {
-        let (mode, sx, sy) = compositor.currentLayout()
+        let (mode, sx, sy, fp) = compositor.currentLayout()
         let panes = compositor.summaries().map { s -> [String: Any] in
             [
                 "pane": s.pane,
@@ -474,12 +519,13 @@ public final class StageController: @unchecked Sendable {
         }
         return .json([
             "gpuName": device.name,
-            "layout": ["mode": mode.rawValue, "splitX": sx, "splitY": sy],
+            "layout": ["mode": mode.rawValue, "splitX": sx, "splitY": sy, "focusedPane": fp],
             "panes": panes,
             "bundles": loader.allBundles().map { $0.name }.sorted(),
             "liveBuffers": buffers.liveCount,
             "allowAllFiles": buffers.isAllowAllFiles(),
             "approvedRoots": buffers.currentApprovedRoots(),
+            "environment": envInfo.toDictionary(),
         ])
     }
 
@@ -732,11 +778,12 @@ public final class StageController: @unchecked Sendable {
               let mode = StageLayoutMode(rawValue: rawMode) else {
             throw LamHostError.invalidRequest("set_layout requires 'mode' in [1, 2h, 2v, 1+2, 2x2]")
         }
+        let pane = (args["pane"] as? NSNumber)?.intValue
         let sx = (args["split_x"] as? NSNumber)?.doubleValue
         let sy = (args["split_y"] as? NSNumber)?.doubleValue
-        compositor.setLayout(mode: mode, splitX: sx, splitY: sy)
+        compositor.setLayout(mode: mode, splitX: sx, splitY: sy, focusedPane: pane)
         let cur = compositor.currentLayout()
-        return .json(["mode": cur.mode.rawValue, "splitX": cur.splitX, "splitY": cur.splitY])
+        return .json(["mode": cur.mode.rawValue, "splitX": cur.splitX, "splitY": cur.splitY, "focusedPane": cur.focusedPane])
     }
 
     private func handleSetPaneKernel(_ args: [String: Any]) throws -> StageToolResult {
@@ -1001,6 +1048,9 @@ public final class StageController: @unchecked Sendable {
     }
 
     private func resolveLamExecutable() -> (executable: String, prefixArgs: [String], workingDir: String?) {
+        if let discovered = envInfo.lamBinary, FileManager.default.isExecutableFile(atPath: discovered) {
+            return (discovered, [], nil)
+        }
         if let explicit = config.lamBinary, !explicit.isEmpty {
             return (explicit, [], nil)
         }

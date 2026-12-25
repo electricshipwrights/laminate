@@ -100,7 +100,7 @@ public final class StageMetalView: NSView {
     }
 
     private func hitSplitter(u: Double, v: Double) -> DragAction {
-        let (mode, sx, sy) = compositor.currentLayout()
+        let (mode, sx, sy, _) = compositor.currentLayout()
         let tolX = 6.0 / max(1.0, Double(bounds.width))
         let tolY = 6.0 / max(1.0, Double(bounds.height))
         let nearX: Bool
@@ -166,7 +166,11 @@ public final class StageMetalView: NSView {
             if let hit = paneAt(u: u, v: v) {
                 activePane = hit.pane
                 if event.clickCount == 2 {
-                    compositor.resetCamera(pane: hit.pane)
+                    if event.modifierFlags.contains(.shift) {
+                        compositor.toggleSoloPane(hit.pane)
+                    } else {
+                        compositor.resetCamera(pane: hit.pane)
+                    }
                     dragAction = .none
                     return
                 }
@@ -206,13 +210,13 @@ public final class StageMetalView: NSView {
         case .none:
             break
         case .splitX:
-            let (mode, _, sy) = compositor.currentLayout()
+            let (mode, _, sy, _) = compositor.currentLayout()
             compositor.setLayout(mode: mode, splitX: u, splitY: sy)
         case .splitY:
-            let (mode, sx, _) = compositor.currentLayout()
+            let (mode, sx, _, _) = compositor.currentLayout()
             compositor.setLayout(mode: mode, splitX: sx, splitY: v)
         case .splitBoth:
-            let (mode, _, _) = compositor.currentLayout()
+            let (mode, _, _, _) = compositor.currentLayout()
             compositor.setLayout(mode: mode, splitX: u, splitY: v)
         case .orbit(let pane):
             compositor.interactCamera(pane: pane, interactive: true) { $0.orbit(dxPx: dx, dyPx: dy) }
@@ -265,8 +269,10 @@ public final class StageMetalView: NSView {
         switch chars {
         case "r":
             compositor.resetCamera(pane: activePane)
+        case "f", " ":
+            compositor.toggleSoloPane(activePane)
         case "1":
-            compositor.setLayout(mode: .single)
+            compositor.setLayout(mode: .single, focusedPane: activePane)
         case "2":
             compositor.setLayout(mode: .twoHorizontal)
         case "3":
@@ -277,6 +283,8 @@ public final class StageMetalView: NSView {
             super.keyDown(with: event)
         }
     }
+
+    public var currentActivePane: Int { activePane }
 }
 
 // MARK: - Embedded SwiftTerm Panel
@@ -287,13 +295,24 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
     private let socketPath: String
     private let initialCommand: String?
     private let initialDirectory: String
+    private let extraEnv: [String: String]
+    private let extraPathDirs: [String]
     private var started = false
     private var pendingCommandTask: Task<Void, Never>?
 
-    public init(frame: NSRect, socketPath: String, initialDirectory: String, initialCommand: String? = nil) {
+    public init(
+        frame: NSRect,
+        socketPath: String,
+        initialDirectory: String,
+        initialCommand: String? = nil,
+        extraEnv: [String: String] = [:],
+        extraPathDirs: [String] = []
+    ) {
         self.socketPath = socketPath
         self.initialDirectory = initialDirectory
         self.initialCommand = initialCommand
+        self.extraEnv = extraEnv
+        self.extraPathDirs = extraPathDirs
         self.terminalView = LocalProcessTerminalView(frame: NSRect(origin: .zero, size: frame.size))
         super.init(frame: frame)
         wantsLayer = true
@@ -334,6 +353,12 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["LAM_STAGE_SOCKET"] = socketPath
+        for (k, v) in extraEnv { env[k] = v }
+        if !extraPathDirs.isEmpty {
+            let existing = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+            let prefix = extraPathDirs.joined(separator: ":")
+            env["PATH"] = "\(prefix):\(existing)"
+        }
         let envList = env.map { "\($0.key)=\($0.value)" }
 
         let execName = "-" + URL(fileURLWithPath: shell).lastPathComponent
@@ -397,7 +422,8 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
         socketPath: String,
         workingDirectory: String,
         showTerminal: Bool = true,
-        terminalCommand: String? = nil
+        terminalCommand: String? = nil,
+        envInfo: StageEnvironmentInfo? = nil
     ) {
         self.terminalVisible = showTerminal
         let rect = NSRect(x: 80, y: 80, width: width, height: height)
@@ -409,6 +435,7 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
         )
         window.title = title
         window.appearance = NSAppearance(named: .darkAqua)
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
 
         self.splitView = NSSplitView(frame: NSRect(origin: .zero, size: rect.size))
@@ -422,11 +449,25 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
             frame: NSRect(x: 0, y: 0, width: max(200, CGFloat(width) - termW), height: CGFloat(height)),
             compositor: compositor
         )
+        var extraEnv: [String: String] = [:]
+        var extraPathDirs: [String] = []
+        if let lamBin = envInfo?.lamBinary {
+            extraEnv["LAM_BIN"] = lamBin
+            extraPathDirs.append(URL(fileURLWithPath: lamBin).deletingLastPathComponent().path)
+        }
+        if let ctxFile = envInfo?.contextFilePath {
+            extraEnv["LAM_STAGE_CONTEXT_FILE"] = ctxFile
+        }
+        if let phys = envInfo?.laminatePhysicsRepo {
+            extraEnv["LAMINATE_PHYSICS_DIR"] = phys
+        }
         self.terminalContainer = StageTerminalContainer(
             frame: NSRect(x: 0, y: 0, width: max(240, termW), height: CGFloat(height)),
             socketPath: socketPath,
             initialDirectory: workingDirectory,
-            initialCommand: terminalCommand
+            initialCommand: terminalCommand,
+            extraEnv: extraEnv,
+            extraPathDirs: extraPathDirs
         )
 
         super.init()
@@ -466,7 +507,7 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
         viewMenu.addItem(termToggle)
         viewMenu.addItem(.separator())
 
-        let l1 = NSMenuItem(title: "1 Pane", action: #selector(layout1Action), keyEquivalent: "1")
+        let l1 = NSMenuItem(title: "1 Pane (Active)", action: #selector(layout1Action), keyEquivalent: "1")
         l1.target = self
         let l2 = NSMenuItem(title: "2 Panes (Side by Side)", action: #selector(layout2HAction), keyEquivalent: "2")
         l2.target = self
@@ -478,6 +519,26 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
         viewMenu.addItem(l2)
         viewMenu.addItem(l3)
         viewMenu.addItem(l4)
+        viewMenu.addItem(.separator())
+
+        let soloActive = NSMenuItem(title: "Toggle Solo Active Pane", action: #selector(soloActiveAction), keyEquivalent: "\r")
+        soloActive.keyEquivalentModifierMask = [.command]
+        soloActive.target = self
+        viewMenu.addItem(soloActive)
+
+        for idx in 0..<4 {
+            let item = NSMenuItem(title: "Solo Pane \(idx)", action: #selector(soloPaneMenuAction(_:)), keyEquivalent: "\(idx + 1)")
+            item.keyEquivalentModifierMask = [.command, .shift]
+            item.tag = idx
+            item.target = self
+            viewMenu.addItem(item)
+        }
+        viewMenu.addItem(.separator())
+
+        let fullScreen = NSMenuItem(title: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.control, .command]
+        viewMenu.addItem(fullScreen)
+
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
 
@@ -527,10 +588,12 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
     }
 
     @objc private func toggleTerminalAction() { toggleTerminal() }
-    @objc private func layout1Action() { metalView.compositor.setLayout(mode: .single) }
+    @objc private func layout1Action() { metalView.compositor.setLayout(mode: .single, focusedPane: metalView.currentActivePane) }
     @objc private func layout2HAction() { metalView.compositor.setLayout(mode: .twoHorizontal) }
     @objc private func layout1Plus2Action() { metalView.compositor.setLayout(mode: .onePlusTwo) }
     @objc private func layout2x2Action() { metalView.compositor.setLayout(mode: .grid2x2) }
+    @objc private func soloActiveAction() { metalView.compositor.toggleSoloPane(metalView.currentActivePane) }
+    @objc private func soloPaneMenuAction(_ sender: NSMenuItem) { metalView.compositor.toggleSoloPane(sender.tag) }
 
     public func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
         240

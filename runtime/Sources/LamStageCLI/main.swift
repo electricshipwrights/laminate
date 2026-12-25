@@ -18,7 +18,8 @@ func printUsage() {
       --allow-root <dir>         Approve directory for file reads/writes (repeatable; defaults to cwd + /tmp + cache)
       --allow-all-files          Allow reading/writing any local file accessible to the current user
       --plugin <dir.lamplugin>   Pre-load a compiled .lamplugin bundle (repeatable)
-      --lam-bin <path>           Path to `lam` compiler binary for live `compile_lay`
+      --lam-bin <path>           Path to `lam` compiler binary (auto-discovered or auto-built if omitted)
+      --context <file-or-text>   Pre-load extra context into MCP instructions & $LAM_STAGE_CONTEXT_FILE (repeatable)
       --layout <mode>            Initial pane layout: 1, 2h, 2v, 1+2, 2x2 (default: 2x2)
       --title <text>             Window title (default: "Laminate Stage")
       --width <px>               Initial window width (default: 1500)
@@ -43,6 +44,8 @@ var allowRoots: [String] = []
 var allowAllFiles = false
 var plugins: [String] = []
 var lamBin: String? = nil
+var contextRawArgs: [String] = []
+var contextParts: [String] = []
 var layoutMode: StageLayoutMode = .grid2x2
 var title = "Laminate Stage"
 var width = 1500
@@ -65,6 +68,18 @@ while i < rawArgs.count {
         i += 1; if i < rawArgs.count { plugins.append(rawArgs[i]) }
     case "--lam-bin":
         i += 1; if i < rawArgs.count { lamBin = rawArgs[i] }
+    case "--context":
+        i += 1
+        if i < rawArgs.count {
+            let val = rawArgs[i]
+            contextRawArgs.append(val)
+            if FileManager.default.fileExists(atPath: val),
+               let content = try? String(contentsOfFile: val, encoding: .utf8) {
+                contextParts.append(content)
+            } else {
+                contextParts.append(val)
+            }
+        }
     case "--layout":
         i += 1
         if i < rawArgs.count, let parsed = StageLayoutMode(rawValue: rawArgs[i]) {
@@ -98,7 +113,9 @@ let stageCfg = StageConfig(
     allowAllFiles: allowAllFiles,
     pluginPaths: plugins,
     lamBinary: lamBin,
-    initialLayout: layoutMode
+    initialLayout: layoutMode,
+    socketPath: socketPath,
+    extraContext: contextParts.isEmpty ? nil : contextParts.joined(separator: "\n\n")
 )
 
 // Keep this file free of top-level `await`. It would make main async, so NSApplication.run() would
@@ -129,6 +146,7 @@ if mode == "mcp" {
         if allowAllFiles { launchArgs.append("--allow-all-files") }
         for p in plugins { launchArgs += ["--plugin", p] }
         if let lb = lamBin { launchArgs += ["--lam-bin", lb] }
+        for c in contextRawArgs { launchArgs += ["--context", c] }
 
         let client = StageSocketClient(socketPath: socketPath)
         let backend = SocketStageBackend(client: client, autoLaunchArgs: launchArgs)
@@ -151,7 +169,8 @@ if mode == "mcp" {
             socketPath: socketPath,
             workingDirectory: cwd,
             showTerminal: showTerminal,
-            terminalCommand: terminalCmd
+            terminalCommand: terminalCmd,
+            envInfo: controller.envInfo
         )
         // Keep winCtrl alive for the duration of NSApplication.run()
         withExtendedLifetime((winCtrl, sockServer)) {
