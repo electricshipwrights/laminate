@@ -66,6 +66,7 @@ const (
 	OpAt          // `a at: i` / `a(i)` / `mat(i, j)`
 	OpRotate      // `a rotate: k` / `a.rotate(k)`
 	OpSlice       // `a sliceFrom: s dropLast: d` / `a.slice(s, d)`
+	OpUpdated     // `a at: i put: v` / `a.updated(i, v)`
 	OpShift3D     // `.lam` 2-arg periodic `a shift3d: dims by: delta`
 	OpShift3DHalo // `.lay` 3-arg `u shift3d: dims by: delta halo: mode` / `u.shift3d(dims, delta, mode)`
 	OpView        // `buf.view`
@@ -159,6 +160,8 @@ func PrimOpFromSmalltalkSelector(sel string) PrimOp {
 		return OpRotate
 	case "sliceFrom:dropLast:":
 		return OpSlice
+	case "at:put:":
+		return OpUpdated
 	case "shift3d:by:":
 		return OpShift3D
 	case "shift3d:by:halo:":
@@ -323,6 +326,8 @@ func (op PrimOp) SmalltalkSelector(arity int) (string, bool, []string) {
 		return "rotate:", false, []string{"rotate:"}
 	case OpSlice:
 		return "sliceFrom:dropLast:", false, []string{"sliceFrom:", "dropLast:"}
+	case OpUpdated:
+		return "at:put:", false, []string{"at:", "put:"}
 	case OpShift3D:
 		return "shift3d:by:", false, []string{"shift3d:", "by:"}
 	case OpShift3DHalo:
@@ -438,6 +443,8 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 		return "rotate"
 	case OpSlice:
 		return "slice"
+	case OpUpdated:
+		return "updated"
 	case OpShift3D, OpShift3DHalo:
 		return "shift3d"
 	case OpView:
@@ -622,6 +629,8 @@ func (op PrimOp) ScalaMethodName() string {
 		return "rotate"
 	case OpSlice:
 		return "slice"
+	case OpUpdated:
+		return "updated"
 	case OpMap:
 		return "map"
 	case OpZip:
@@ -705,9 +714,9 @@ func IsScalaBuiltinMethodOnReceiver(recv, sel string) bool {
 		case "==", "!=", "!", "&&", "||":
 			return true
 		}
-	case "Array":
+	case "Array", "Arr":
 		switch sel {
-		case "==", "!=", "size", "apply", "rotate", "slice", "shift3d",
+		case "==", "!=", "size", "apply", "rotate", "slice", "updated", "shift3d",
 			"map", "zip", "foldLeft", "scan":
 			return true
 		}
@@ -749,7 +758,7 @@ func (e Expr) EffectiveOp() PrimOp {
 	return OpNone
 }
 
-// DefaultScalaLamPrimitives documents the 34 base `.lam` primitives of Laminate Scala-lite (`docs/language.md` §5.1).
+// DefaultScalaLamPrimitives documents the 35 base `.lam` primitives of Laminate Scala-lite (`docs/language.md` §5.1).
 var DefaultScalaLamPrimitives = []PrimitiveInfo{
 	// Scalar Arithmetic (6)
 	{Name: "+", Category: "arith", Effect: "a + b -> Num", Desc: "Addition (I32 + I32 -> I32, else F32/F64; mixed F32+F64 requires .toF64/.toF32)"},
@@ -784,13 +793,14 @@ var DefaultScalaLamPrimitives = []PrimitiveInfo{
 	{Name: "select", Category: "mux", Effect: "select(c, t, f) -> Val", Desc: "Eager branchless MUX discarding unselected fault taints"},
 	{Name: "if", Category: "ctrl", Effect: "if (c) t else f -> Val", Desc: "Structured lazy conditional evaluating only the chosen arm"},
 
-	// Arr Construction & Views (6)
+	// Arr Construction & Views (7)
 	{Name: "Arr", Category: "view", Effect: "Arr(e0, e1, ...) -> Arr[T, K]", Desc: "Compile-time fixed-size register array literal (K >= 1)"},
 	{Name: "until", Category: "view", Effect: "0 until K -> Arr[I32, K]", Desc: "0-based register index range [0 .. K-1] (K integer literal)"},
 	{Name: "apply", Category: "view", Effect: "arr(idx) -> T", Desc: "0-based bounds-tainted indexed element read (1.5 W_dyn)"},
 	{Name: "size", Category: "view", Effect: "arr.size -> I32", Desc: "Array length as I32"},
 	{Name: "rotate", Category: "view", Effect: "arr.rotate(k) -> Arr[T, K]", Desc: "Zero-copy cyclic 1D shift out(i) = arr((i + k) mod K)"},
 	{Name: "slice", Category: "view", Effect: "arr.slice(from, dropLast) -> Arr[T, M]", Desc: "Zero-copy subview arr[from : K - dropLast]"},
+	{Name: "updated", Category: "view", Effect: "arr.updated(idx, newVal) -> Arr[T, K]", Desc: "0-based bounds-tainted functional element update (0 ops when idx Known)"},
 
 	// Arr Combinators & Implicit Equation AD (5)
 	{Name: "map", Category: "soac", Effect: "arr.map { x => ... } -> Arr[B, K]", Desc: "Per-thread pull-array map across elements"},
@@ -837,7 +847,7 @@ func PrimOpCostUnits(op PrimOp) (int, int, bool) {
 	case OpAdd, OpSub, OpMul, OpNeg, OpToF32, OpToF64,
 		OpEq, OpNe, OpLt, OpGt, OpLe, OpGe, OpNot, OpAnd, OpOr,
 		OpSelect,
-		OpIota, OpArrLit, OpSize, OpRows, OpCols, OpAt, OpRotate, OpSlice, OpShift3D, OpShift3DHalo,
+		OpIota, OpArrLit, OpSize, OpRows, OpCols, OpAt, OpRotate, OpSlice, OpUpdated, OpShift3D, OpShift3DHalo,
 		OpView, OpToBuf, OpUnzipToBuf, OpZip,
 		OpApplyQuot:
 		return 20, 0, true // 1.00

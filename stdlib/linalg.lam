@@ -1,0 +1,112 @@
+// Per-thread fixed-size register linear algebra solvers in Laminate stdlib (.lam).
+package stdlib.linalg
+
+def safePivot(d, eps) = {
+  val absEps = select(eps < 0.0, -eps, eps)
+  val absD = select(d < 0.0, -d, d)
+  select(absD >= absEps, d, select(d < 0.0, -absEps, absEps))
+}
+
+def unflattenMat(flatMat, rhs) = {
+  val n = rhs.size
+  val idx = 0 until n
+  idx.map { i =>
+    idx.map { j => flatMat(i * n + j) }
+  }
+}
+
+def matVec(mat, x) = {
+  mat.map { row =>
+    row.zip(x).foldLeft(0.0) { (acc, p) =>
+      val (a, xi) = p
+      acc + a * xi
+    }
+  }
+}
+
+// Symmetric / SPD K x K register LDL^T solver (mat: Arr[Arr[T, K], K], rhs: Arr[T, K], eps: T -> Arr[T, K]).
+// Runs outer-product LDL^T factorization storing D on the diagonal and L^T in the strict upper triangle (j > i),
+// fused with L*y = rhs, and floors |d_k| < |eps| to +-|eps| so inactive/singular threads never trap.
+def ldltSolve(mat, rhs, eps) = {
+  val n = rhs.size
+  val idx = 0 until n
+  val (ltMat, yVec) = idx.foldLeft((mat, rhs)) { (state, k) =>
+    val (a, y) = state
+    val rowK = a(k)
+    val dk = safePivot(rowK(k), eps)
+    val yk = y(k)
+    val nextA = idx.map { i =>
+      val rowI = a(i)
+      val lik = select(i > k, rowI(k) / dk, 0.0)
+      idx.map { j =>
+        select(i == k && j >= k, select(j == k, dk, rowK(j) / dk),
+          select(i > k && j > k, rowI(j) - lik * rowK(j), rowI(j)))
+      }
+    }
+    val nextY = idx.map { i =>
+      val lik = select(i > k, a(i)(k) / dk, 0.0)
+      select(i > k, y(i) - lik * yk, y(i))
+    }
+    (nextA, nextY)
+  }
+  val zVec = rhs.map { _ => 0.0 }
+  idx.foldLeft(zVec) { (xAcc, step) =>
+    val i = (n - 1) - step
+    val ltRowI = ltMat(i)
+    val s = idx.foldLeft(0.0) { (acc, j) =>
+      acc + select(j > i, ltRowI(j) * xAcc(j), 0.0)
+    }
+    xAcc.updated(i, yVec(i) / ltRowI(i) - s)
+  }
+}
+
+def ldltSolveFlat(flatMat, rhs, eps) = ldltSolve(unflattenMat(flatMat, rhs), rhs, eps)
+
+// Partial-pivoted Gaussian / LU solver for general K x K register systems (mat: Arr[Arr[T, K], K], rhs: Arr[T, K], eps: T -> Arr[T, K]).
+// Selects the largest pivot in column k across rows i >= k, swaps rows via Arr.updated, and floors |piv| < |eps| to +-|eps|.
+def luSolve(mat, rhs, eps) = {
+  val n = rhs.size
+  val idx = 0 until n
+  val (uMat, yVec) = idx.foldLeft((mat, rhs)) { (state, k) =>
+    val (a, y) = state
+    val initVal = a(k)(k)
+    val initAbs = select(initVal < 0.0, -initVal, initVal)
+    val (pivIdx, _) = idx.foldLeft((k, initAbs)) { (best, i) =>
+      val (bestI, bestAbs) = best
+      val v = a(i)(k)
+      val cAbs = select(v < 0.0, -v, v)
+      select(i > k && cAbs > bestAbs, (i, cAbs), best)
+    }
+    val rowK = a(k)
+    val rowP = a(pivIdx)
+    val aSwap = a.updated(k, rowP).updated(pivIdx, rowK)
+    val yK = y(k)
+    val yP = y(pivIdx)
+    val ySwap = y.updated(k, yP).updated(pivIdx, yK)
+    val piv = safePivot(rowP(k), eps)
+    val nextA = idx.map { i =>
+      val rowI = aSwap(i)
+      val mult = select(i > k, rowI(k) / piv, 0.0)
+      idx.map { j =>
+        select(i > k && j >= k, select(j == k, 0.0, rowI(j) - mult * rowP(j)), rowI(j))
+      }
+    }
+    val nextY = idx.map { i =>
+      val mult = select(i > k, aSwap(i)(k) / piv, 0.0)
+      select(i > k, ySwap(i) - mult * yP, ySwap(i))
+    }
+    (nextA, nextY)
+  }
+  val zVec = rhs.map { _ => 0.0 }
+  idx.foldLeft(zVec) { (xAcc, step) =>
+    val i = (n - 1) - step
+    val uRowI = uMat(i)
+    val s = idx.foldLeft(0.0) { (acc, j) =>
+      acc + select(j > i, uRowI(j) * xAcc(j), 0.0)
+    }
+    val uii = safePivot(uRowI(i), eps)
+    xAcc.updated(i, (yVec(i) - s) / uii)
+  }
+}
+
+def luSolveFlat(flatMat, rhs, eps) = luSolve(unflattenMat(flatMat, rhs), rhs, eps)

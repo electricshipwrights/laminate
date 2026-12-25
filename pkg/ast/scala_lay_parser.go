@@ -238,6 +238,7 @@ func (p *scalaLayParser) parseFile() (*rawScalaLayFile, error) {
 		case sTokAnnot:
 			startByte := tok.StartByte
 			hasGrad := false
+			gradRemat := false
 			var renderSpec *RenderSpec
 			for p.cur().Kind == sTokAnnot {
 				at := p.cur()
@@ -251,6 +252,28 @@ func (p *scalaLayParser) parseFile() (*rawScalaLayFile, error) {
 					}
 					hasGrad = true
 					p.next()
+					if p.cur().Kind == sTokLParen {
+						p.next() // '('
+						p.skipNLs()
+						if p.cur().Kind == sTokRParen {
+							return nil, p.errAt(p.cur(), "'@grad(...)' requires a mode argument (supported: '@grad(remat)', or bare '@grad')")
+						}
+						if p.cur().Kind != sTokIdent {
+							return nil, p.errAt(p.cur(), "unknown '@grad' argument %q (supported: '@grad(remat)')", p.cur().Text)
+						}
+						modeTok := p.next()
+						if modeTok.Text != "remat" {
+							return nil, p.errAt(modeTok, "unknown '@grad' mode %q (supported: '@grad(remat)')", modeTok.Text)
+						}
+						p.skipNLs()
+						if p.cur().Kind == sTokComma {
+							return nil, p.errAt(p.cur(), "'@grad(remat)' takes no additional arguments")
+						}
+						if _, err := p.expect(sTokRParen, "')' closing '@grad(remat)'"); err != nil {
+							return nil, err
+						}
+						gradRemat = true
+					}
 				case "render":
 					if renderSpec != nil {
 						return nil, p.errAt(at, "duplicate '@render' annotation")
@@ -281,6 +304,7 @@ func (p *scalaLayParser) parseFile() (*rawScalaLayFile, error) {
 			if err != nil {
 				return nil, err
 			}
+			dd.GradRemat = gradRemat
 			dd.Render = renderSpec
 			rf.Defs = append(rf.Defs, dd)
 		case sTokKernel:
@@ -2746,6 +2770,23 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 				}
 			}
 			res := p.withSpan(MakePrimSend(DialectScala, OpSlice, &recv, exprs[0], exprs[1]), tok)
+			res.NamedArgCount = namedCnt
+			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
+		case "updated":
+			cl0 := clauses[0]
+			exprs, names, namedCnt := extractArgExprsAndNames(cl0)
+			if len(exprs) != 2 {
+				return Expr{}, p.errAt(tok, "'.updated(idx, newVal)' expects 2 arguments, got %d", len(exprs))
+			}
+			if len(names) > 0 {
+				var err error
+				exprs, err = ReorderNamedArgs([]string{"idx", "newVal"}, exprs, names, "updated")
+				if err != nil {
+					return Expr{}, p.errAt(tok, "%s", err.Error())
+				}
+			}
+			res := p.withSpan(MakePrimSend(DialectScala, OpUpdated, &recv, exprs[0], exprs[1]), tok)
 			res.NamedArgCount = namedCnt
 			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
 

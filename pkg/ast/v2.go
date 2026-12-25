@@ -25,7 +25,7 @@ func PrimSelectorCostUnits(selector string) (int, int, bool) {
 	case "+", "-", "*", "negated", "f32", "f64",
 		"=", "~=", "<", ">", "<=", ">=", "not", "&", "|",
 		"select:else:",
-		"iota", "length", "at:", "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "shift3d:by:halo:",
+		"iota", "length", "at:", "rotate:", "sliceFrom:dropLast:", "at:put:", "shift3d:by:", "shift3d:by:halo:",
 		"value", "value:", "value:value:":
 		return 20, 0, true // 1.00
 	case "asTuple":

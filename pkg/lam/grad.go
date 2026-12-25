@@ -775,6 +775,7 @@ const (
 	opViewAt
 	opViewRotate
 	opViewSlice
+	opViewUpdated
 	opViewShift3D
 	opBranch
 	opMap
@@ -856,7 +857,7 @@ func newANFLowerer(c *ast.Corpus) *anfLowerer {
 	}
 	cg := map[string]ast.ScalaGradSpec{}
 	for _, sp := range c.ScalaGradSpecs {
-		if sp.IsCustom && !sp.IsStage && !sp.IsKernel {
+		if (sp.IsCustom || (sp.IsRemat && sp.Synthesized)) && !sp.IsStage && !sp.IsKernel {
 			cg[sp.Module+"."+sp.MonoPrimalSel] = sp
 		}
 	}
@@ -1032,7 +1033,7 @@ func buildADOpaqueMethods(c *ast.Corpus) map[string]PEOpaqueMethodSig {
 	shapes := c.ShapeMap()
 	var out map[string]PEOpaqueMethodSig
 	for _, sp := range c.ScalaGradSpecs {
-		if !sp.IsCustom || sp.IsStage || sp.IsKernel {
+		if (!sp.IsCustom && !(sp.IsRemat && sp.Synthesized)) || sp.IsStage || sp.IsKernel {
 			continue
 		}
 		anon := 0
@@ -2078,6 +2079,35 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, op ast.PrimO
 				Args:     []string{recv.varName},
 			}), nil
 
+		case ast.OpUpdated:
+			idx, newVal := args[0], args[1]
+			if idx.shape.Kind != KindInt {
+				return true, anfEnvVal{}, fmt.Errorf("%s expected i32 index", opName)
+			}
+			uElem, ok := UnifyShapes(*recv.shape.Elem, newVal.shape)
+			if !ok {
+				return true, anfEnvVal{}, fmt.Errorf("%s: value type %s incompatible with array element %s",
+					opName, newVal.shape.String(), recv.shape.Elem.String())
+			}
+			var outSh Shape
+			if recv.shape.ArrayLen > 0 {
+				outSh = ArrayShape(recv.shape.ArrayLen, uElem)
+			} else {
+				outSh = SymbolicArrayShape(recv.shape.DimSym, uElem)
+			}
+			recvC, err := l.coerceANFVal(fn, recv, outSh)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			valC, err := l.coerceANFVal(fn, newVal, uElem)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			return true, l.emitStmt(fn, "upd", outSh, nil, anfStmt{
+				Op:   opViewUpdated,
+				Args: []string{recvC.varName, idx.varName, valC.varName},
+			}), nil
+
 		case ast.OpShift3D:
 			dims, delta := args[0], args[1]
 			i3Sh := TupleShape([]Shape{ScalarShape(KindInt), ScalarShape(KindInt), ScalarShape(KindInt)})
@@ -2618,6 +2648,8 @@ func emitPrimalOnly(g *astGen, fn *anfFunc, paramExprs []ast.Expr) ast.Expr {
 			expr = g.prim(ast.OpRotate, env[st.Args[0]], env[st.Args[1]])
 		case opViewSlice:
 			expr = g.prim(ast.OpSlice, env[st.Args[0]], astInt(st.Start), astInt(st.DropLast))
+		case opViewUpdated:
+			expr = g.prim(ast.OpUpdated, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]])
 		case opViewShift3D:
 			expr = g.prim(ast.OpShift3D, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]])
 		case opBranch:
@@ -3283,6 +3315,10 @@ func computeActivity(fn *anfFunc) map[string]bool {
 			if act[st.Args[0]] {
 				act[st.Dst] = true
 			}
+		case opViewUpdated:
+			if act[st.Args[0]] || act[st.Args[2]] {
+				act[st.Dst] = true
+			}
 		case opUnary:
 			if (st.Prim == ast.OpNeg || st.Prim == ast.OpSin || st.Prim == ast.OpCos || st.Prim == ast.OpExp || st.Prim == ast.OpSqrt || st.Prim == ast.OpToF32 || st.Prim == ast.OpToF64) && act[st.Args[0]] {
 				act[st.Dst] = true
@@ -3685,6 +3721,14 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				plans[i].tapeStart, plans[i].tapeCount = allocTape(SymbolicArrayShape(arrSh.DimSym, ScalarShape(KindInt)))
 			}
 
+		case opViewUpdated:
+			arrVar, idxVar, valVar := st.Args[0], st.Args[1], st.Args[2]
+			if act[arrVar] || act[valVar] {
+				if _, isConst := fn.ConstInts[idxVar]; !isConst {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(ScalarShape(KindInt))
+				}
+			}
+
 		case opViewShift3D:
 			arrVar, dimsVar, deltaVar := st.Args[0], st.Args[1], st.Args[2]
 			if act[arrVar] {
@@ -4058,6 +4102,12 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						astInt(-1),
 						astBlock([]string{ki, ke}, ast.Body{Result: g.prim(ast.OpAdd, astIdent(ki), astInt(1))}),
 					))
+				}
+
+			case opViewUpdated:
+				dstExpr = g.bind("up", g.prim(ast.OpUpdated, env[st.Args[0]], env[st.Args[1]], env[st.Args[2]]))
+				if pl.tapeCount == 1 {
+					tapeOut[pl.tapeStart] = env[st.Args[1]]
 				}
 
 			case opViewShift3D:
@@ -5093,6 +5143,60 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						)
 						emitAdd(arrVar, padded)
 
+					case opViewUpdated:
+						arrVar, idxVar, valVar := st.Args[0], st.Args[1], st.Args[2]
+						arrSh := fn.VarShapes[arrVar]
+						elCotSh := CotShape(*arrSh.Elem)
+						if elCotSh.Kind == KindZeroCot || (!act[arrVar] && !act[valVar]) {
+							return nil
+						}
+						zEl, err := buildZeroExpr(eg, elCotSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						zElBound := eg.bind("zu", zEl)
+						if cIdx, isConst := fn.ConstInts[idxVar]; isConst && arrSh.ArrayLen > 0 {
+							if cIdx >= 0 && cIdx < arrSh.ArrayLen {
+								if act[valVar] {
+									emitAdd(valVar, eg.prim(ast.OpAt, dv, astInt(cIdx)))
+								}
+								if act[arrVar] {
+									emitAdd(arrVar, eg.prim(ast.OpUpdated, dv, astInt(cIdx), zElBound))
+								}
+							} else if act[arrVar] {
+								emitAdd(arrVar, dv)
+							}
+							return nil
+						}
+						idxExpr := tapeExprs[pl.tapeStart]
+						indices, err := buildIndicesExpr(eg, arrSh, dimWitness)
+						if err != nil {
+							return err
+						}
+						var nExpr ast.Expr
+						if arrSh.ArrayLen > 0 {
+							nExpr = astInt(arrSh.ArrayLen)
+						} else {
+							nExpr = eg.prim(ast.OpSize, indices)
+						}
+						if act[valVar] {
+							inBounds := eg.bind("uok", eg.prim(ast.OpAnd,
+								eg.prim(ast.OpGe, idxExpr, astInt(0)),
+								eg.prim(ast.OpLt, idxExpr, nExpr),
+							))
+							dVal := eg.condMux(inBounds, eg.prim(ast.OpAt, dv, idxExpr), zElBound, elCotSh)
+							emitAdd(valVar, dVal)
+						}
+						if act[arrVar] {
+							pi := eg.freshParam("i")
+							dArr := eg.prim(ast.OpMap, indices,
+								astBlock([]string{pi}, ast.Body{
+									Result: eg.condMux(eg.prim(ast.OpEq, astIdent(pi), idxExpr), zElBound, eg.prim(ast.OpAt, dv, astIdent(pi)), elCotSh),
+								}),
+							)
+							emitAdd(arrVar, dArr)
+						}
+
 					case opViewShift3D:
 						arrVar := st.Args[0]
 						if !act[arrVar] {
@@ -5821,23 +5925,29 @@ func emitScanOrGeneralReduceBwd(
 		nextSlots[2+j] = sg.bind("dc", buildAddCotExpr(sg, csh, prevSlots[2+j], stepGrads[2+j]))
 	}
 
-	revStates := g.bind("rvs", g.prim(ast.OpScan, indices,
-		packTapeTupleExpr(initRevExprs),
-		astBlock([]string{pst, pj}, sg.finish(packTapeTupleExpr(nextSlots))),
-	))
-
-	if actMap[arrVar] && elemCotSh.Kind != KindZeroCot {
-		pi := g.freshParam("i")
-		eg := g.subGen()
-		revAt := eg.prim(ast.OpAt, revStates, eg.prim(ast.OpSub, eg.prim(ast.OpSub, nExpr, astInt(1)), astIdent(pi)))
-		slots := unpackTapeTupleExpr(eg, revAt, revSlotShapes)
-		dArr := g.prim(ast.OpMap, indices,
-			astBlock([]string{pi}, eg.finish(slots[1])),
-		)
-		addCot(arrVar, dArr)
+	var lastState ast.Expr
+	if isReduce && (!actMap[arrVar] || elemCotSh.Kind == KindZeroCot) {
+		lastState = g.bind("rvl", g.prim(ast.OpFoldLeft, indices,
+			packTapeTupleExpr(initRevExprs),
+			astBlock([]string{pst, pj}, sg.finish(packTapeTupleExpr(nextSlots))),
+		))
+	} else {
+		revStates := g.bind("rvs", g.prim(ast.OpScan, indices,
+			packTapeTupleExpr(initRevExprs),
+			astBlock([]string{pst, pj}, sg.finish(packTapeTupleExpr(nextSlots))),
+		))
+		if actMap[arrVar] && elemCotSh.Kind != KindZeroCot {
+			pi := g.freshParam("i")
+			eg := g.subGen()
+			revAt := eg.prim(ast.OpAt, revStates, eg.prim(ast.OpSub, eg.prim(ast.OpSub, nExpr, astInt(1)), astIdent(pi)))
+			slots := unpackTapeTupleExpr(eg, revAt, revSlotShapes)
+			dArr := g.prim(ast.OpMap, indices,
+				astBlock([]string{pi}, eg.finish(slots[1])),
+			)
+			addCot(arrVar, dArr)
+		}
+		lastState = g.bind("rvl", g.prim(ast.OpAt, revStates, g.prim(ast.OpSub, nExpr, astInt(1))))
 	}
-
-	lastState := g.bind("rvl", g.prim(ast.OpAt, revStates, g.prim(ast.OpSub, nExpr, astInt(1))))
 	finalSlots := unpackTapeTupleExpr(g, lastState, revSlotShapes)
 	if actMap[initVar] && accCotSh.Kind != KindZeroCot {
 		addCot(initVar, finalSlots[0])

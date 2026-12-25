@@ -179,7 +179,7 @@ func IsBuiltinMethodOnReceiver(recv, sel string) bool {
 		}
 	case "Array":
 		switch sel {
-		case "length", "at:", "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "shift3d:by:halo:",
+		case "length", "at:", "rotate:", "sliceFrom:dropLast:", "at:put:", "shift3d:by:", "shift3d:by:halo:",
 			"collect:", "with:collect:", "inject:into:", "scan:into:":
 			return true
 		}
@@ -891,6 +891,7 @@ type ScalaGradSpec struct {
 	IsKernel       bool          // `@grad kernel def` vs `@grad def`
 	IsStage        bool          // true when parameters/return/body use runtime `Buf`/`Buf2D`/containers
 	IsCustom       bool          // true when overridden by a hand-written same-file `grad f { ... }` block
+	IsRemat        bool          // true when annotated with `@grad(remat)` (input-checkpointed Tape = (p1, ..., pk))
 	Params         []KernelParam // concrete primal parameters `(p1: T1, ..., pk: Tk)`
 	ParamClauses   [][]string    // source parameter clauses
 	ParamActive    []bool        // `true` iff parameter `i` has >= 1 float leaf (and appears in `Grad`)

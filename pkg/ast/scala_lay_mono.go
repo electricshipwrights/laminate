@@ -1084,6 +1084,19 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			el := rt.Elem.Deref()
 			return lamInferVal{ty: LayType{Kind: LayArr, Elem: &el, ArrLen: nl}}, nil
 
+		case OpUpdated:
+			if rt.Kind != LayArr || len(args) != 2 {
+				return lamInferVal{}, fmt.Errorf("'.updated(idx, newVal)' requires Arr receiver and (idx, newVal), got '%s'", rt.String())
+			}
+			if _, err := unifyLayTypes(args[0].ty, LayType{Kind: LayI32}); err != nil {
+				return lamInferVal{}, err
+			}
+			uEl, err := unifyLayTypes(rt.Elem.Deref(), args[1].ty)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: LayType{Kind: LayArr, Elem: &uEl, ArrLen: rt.ArrLen}}, nil
+
 		case OpZip:
 			at := args[0].ty.Deref()
 			if rt.Kind != LayArr || at.Kind != LayArr || rt.ArrLen != at.ArrLen {

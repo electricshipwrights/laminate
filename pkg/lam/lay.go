@@ -568,7 +568,7 @@ func newLayLowerer(c *ast.Corpus) *layLowerer {
 	cg := map[string]ast.ScalaGradSpec{}
 	if c != nil {
 		for _, sp := range c.ScalaGradSpecs {
-			if sp.IsCustom && !sp.IsKernel {
+			if (sp.IsCustom || (sp.IsRemat && sp.Synthesized)) && !sp.IsKernel {
 				cg[sp.Module+"."+sp.MonoPrimalSel] = sp
 			}
 		}
@@ -2552,7 +2552,7 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 	// combinators on the host with 0 GPU dispatches!
 	if view.Dim.Concrete > 0 {
 		switch op {
-		case ast.OpScan, ast.OpRotate, ast.OpSlice, ast.OpShift3D:
+		case ast.OpScan, ast.OpRotate, ast.OpSlice, ast.OpUpdated, ast.OpShift3D:
 			return l.evalPureHostPrimitive(recv, e, op, args)
 		}
 	}

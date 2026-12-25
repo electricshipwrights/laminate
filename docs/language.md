@@ -103,8 +103,9 @@ LayTopDecl    := 'case' 'class' UpperIdent TypeParams? '(' TypedParams? ')' LayC
                | 'type' UpperIdent TypeParams? '=' TypeExpr
                | 'extension' TypeParams? '(' Ident ':' TypeExpr ')' '{' LayDefDecl* '}'
                | 'val' UpperIdent (':' TypeExpr)? '=' Expr
-               | ('@grad' | RenderAnnot)* 'kernel'? LayDefDecl
+               | (GradAnnot | RenderAnnot)* 'kernel'? LayDefDecl
                | GradBlock
+GradAnnot      := '@grad' ('(' 'remat' ')')?
 RenderAnnot    := '@render' '(' RenderArg (',' RenderArg)* ','? ')'
 RenderArg      := 'width' '=' FieldPath
                 | 'height' '=' FieldPath
@@ -310,7 +311,7 @@ case class Complex(re, im) {
 | **Precision** | `x.toF64` · `x.toF32` | On scalar `F32`/`F64` or scalar `I32`, converts directly to `F64`/`F32` (e.g. `i.toF64 / N.toF64`). On composite tuples, `Arr`s, and value `case class`es, converts float leaves recursively while leaving `I32`/`Bool` fields unchanged (`0` float-cast ops on C99; `df64` `(hi, lo)` on Metal). Adjoints on float leaves: `(toF64)† = toF32`, `(toF32)† = toF64` (`I32` cast: **zero**). |
 | **Comparisons & Logic** | `a == b` · `a != b` · `a < b` · `a <= b` · `a > b` · `a >= b` · `!b` · `a && b` · `a \|\| b` | Produce `Bool` (per-thread `&&` and `\|\|` lower to fault-masking `select`). **zero**. |
 | **Conditionals** | `select(c, t, f)` · `if (c) t else f` | Eager branchless MUX vs. structured lazy `branch`; reverse mode gates unselected arm with structural `0_adj`. **yes**. |
-| **`Arr` Construction & Views** | `Arr(e0, e1, ...)` · `0 until K` · `arr(idx)` · `arr.size` · `arr.rotate(k)` · `arr.slice(from, dropLast)` | `K`, `from`, `dropLast` must be compile-time integer literals in `.lam`; `0`-based `arr(idx)` checks bounds via `FAULT_OOB` tainting. `0 until K`, `.size`: **zero**; `Arr(...)`, `arr(idx)`, `rotate`, `slice`: **yes**. |
+| **`Arr` Construction & Views** | `Arr(e0, e1, ...)` · `0 until K` · `arr(idx)` · `arr.updated(idx, newVal)` · `arr.size` · `arr.rotate(k)` · `arr.slice(from, dropLast)` | `K`, `from`, `dropLast` must be compile-time integer literals in `.lam`; `0`-based `arr(idx)` and functional update `arr.updated(idx, newVal)` check bounds via `FAULT_OOB` tainting (`arr.updated` compiles to `O(1)` register rebinding with `0` scratch copies when `idx` is `Known(i)`). `0 until K`, `.size`: **zero**; `Arr(...)`, `arr(idx)`, `arr.updated`, `rotate`, `slice`: **yes**. |
 | **`Arr` Combinators** | `arr.map { x => ... }`<br>`a.zip(b)`<br>`arr.foldLeft(init) { (acc, x) => ... }`<br>`arr.scan(init) { (acc, x) => ... }` | Per-thread register pull-array combinators (`a.zip(b)` returns pull `Arr` of 2-tuples). **`arr.scan(init)(f)` returns the `K`-element post-step `Arr` `[s_1, ..., s_K]`** where `s_0 = init` and `s_{k+1} = f(s_k, arr(k))` (named `.scan` rather than `.scanLeft` so its `K`-element length is never confused with Scala stdlib's `(K + 1)`-element `scanLeft`). `foldLeft` uses parallel sum/selection AD when applicable, falling back to `scan` state replay for general sequential folds. **yes**. |
 | **Implicit Equation AD** | `x.solves(resTol) { s => ... }` | Checks that `x` is a root of the closure and differentiates it with the Implicit Function Theorem (§5.3). **yes**. |
 
@@ -432,7 +433,7 @@ Ahead of `W_dyn`, reverse-mode AD, and codegen, `lam` runs 64-bit partial evalua
 
 ### 7.1 Single `@grad` Annotation, Uniform Float-Only `Cot(T)`, & `Tape` Reuse
 
-Laminate has **one** AD annotation—`@grad`, valid on source `.lay` `def`s and `kernel def`s whose return type has at least one float leaf—and **never invents mangled top-level function names**. Annotating `@grad def f[Params...](p1: T1, ..., pk: Tk): Out` exposes five structured members under `f`:
+Laminate has **one** AD annotation—`@grad` (with optional input-checkpointing mode `@grad(remat)` for value-type functions), valid on source `.lay` `def`s and `kernel def`s whose return type has at least one float leaf—and **never invents mangled top-level function names**. Annotating `@grad def f[Params...](p1: T1, ..., pk: Tk): Out` (or `@grad(remat) def f...`) exposes five structured members under `f`:
 
 | Member | Kind & Signature | Semantics |
 |---|---|---|
@@ -454,6 +455,7 @@ Laminate has **one** AD annotation—`@grad`, valid on source `.lay` `def`s and 
   - **`ScalarFloat` precision rule:** With at most one `[T: Float]` allowed on `@grad`, if all float leaves of `f.Grad` use `T`, `ScalarFloat` is `T`; for concrete signatures, `ScalarFloat` is `F64` whenever any `F64` leaf is present (widening `F32` leaf products via `.toF64` before summing) and `F32` when all float leaves are `F32` (if a generic `[T: Float]` `@grad` function mixes `T` with concrete `F32`/`F64`, `+` is synthesized and `*`/`dot` are omitted).
   - `dot` accepts primal-typed tangent values `(dP1: T1, ...)` for `f`'s differentiable parameters (ignoring any non-float fields on mixed structs like `FacePair` so `Dual2[FacePair]` tangents pass directly).
 - **`kernel` inheritance & higher-order AD:** When `@grad` annotates a `kernel def`, `fwd`, `bwd`, and `vjp` are all exposed as kernel entrypoints (compiling the `fwd` and `bwd` Metal pipelines once while supporting both one-shot `f.vjp` and IPOPT tape-caching `f.fwd` + `f.bwd`). Higher-order derivatives are written by calling `g.vjp(...)` or `g.fwd`/`g.bwd` inside another `@grad def` / `@grad kernel def` (`@grad` annotates source `def` declarations, not generated projections).
+- **Input-checkpointing `@grad(remat)` on value-type functions:** Annotating `@grad(remat) def f(p1: T1, ..., pk: Tk): Out` (or `@grad(remat) kernel def ...`, where all parameter and return types are value types and `f` does not launch `.lay` buffer stages or carry a manual `grad f` override block) synthesizes `f.Tape` holding **only the primal inputs** `(p1, ..., pk)` (`Unit` when `k == 0`). `f.fwd` evaluates `f` once to produce `(f(p1, ..., pk), tape)`, and `f.bwd` unpacks `(p1, ..., pk)` from `tape` and runs the synthesized local VJP of `f`'s body at `dOut`. Both direct `f.fwd`/`f.bwd` callers and transitive calls to `f(...)` inside outer `@grad` functions or stage closures (`tabulate2d`, `map`, `reduce2d`) record `f`'s compact input `Tape` instead of inlining all-branch intermediate residuals (e.g. an asymmetric `if (far) dipole else heavyNearField` panel kernel), and `lam grad` dumps the compact input `Tape` and rematerialized `bwd` under `@synthesized`.
 
 ### 7.2 In-Memory Compile-Time Synthesis, `@synthesized` Inspection Dumps, & Custom `grad` Overrides
 
@@ -572,9 +574,9 @@ grad quad1Img {
 `lam stats` reports identifier-length-invariant AST complexity alongside dynamic per-thread and buffer-stage hardware ledgers:
 
 - **`L_static`:**
-  - `0.00`: comments, `package`, `import`, type annotations (`: TypeExpr`, `[M, N]`, `[T: Float]`, `type` aliases), `@grad`.
+  - `0.00`: comments, `package`, `import`, type annotations (`: TypeExpr`, `[M, N]`, `[T: Float]`, `type` aliases), `@grad`, `@grad(remat)`.
   - `0.05` (`L_plumbing`): variable/parameter/dimension-witness reads, `val` bindings (`0.05` per bound identifier), tuple pack/destructure/index (`._1`), `case class` field reads, constructor/copy/call named-argument slots (`0.05` per slot), and lambda parameters (`0.05` per parameter). `case class` and top-level `val` declarations pay `0.15` framing (+ initializer AST cost).
-  - `1.00`: literals, top-level constant reads (`Gauss9`), user function/method calls, `+ - *` unary `-`, `.toF32 .toF64`, comparisons, `! && ||`, `select`, `0 until n`, `.size .rows .cols`, indexing `a(i)`, `rotate`, `slice`, `.view`, `.toBuf`, `.unzipToBuf`, `zip`, `shift3d`.
+  - `1.00`: literals, top-level constant reads (`Gauss9`), user function/method calls, `+ - *` unary `-`, `.toF32 .toF64`, comparisons, `! && ||`, `select`, `0 until n`, `.size .rows .cols`, indexing `a(i)`, `updated`, `rotate`, `slice`, `.view`, `.toBuf`, `.unzipToBuf`, `zip`, `shift3d`.
   - `1.50`: higher-order combinators & control (`map`, `foldLeft`, `scan`, `solves`, `if/else`, `tabulate2d`, `fold`, `sum`, `reduce2d`, `scatterAdd`, `Solver.*`).
   - `3.00`: `/`, `%`, `sqrt`, `exp`, `sin`, `cos`.
   - Framing: `+2.00` per `def` (function or `extension` method), `+1.00` per `kernel def`.
@@ -605,6 +607,7 @@ These packages are bundled into `lam`. Import a package to use its types and met
 | `stdlib.complex` | `Complex(re, im)` with `+`, `-`, `*`, unary `-`, `normSq`, `cross(o)`, and `rotateCwBy(cs)`, which rotates clockwise by the unit phasor `cs`. On floats: `theta.cis`, which is `Complex(theta.cos, theta.sin)`. |
 | `stdlib.vec3` | `Vec3(x, y, z)` with `+`, `-`, `* s`, `scale(s)`, unary `-`, `dot(o)`, `cross(o)`, and `normSq`. |
 | `stdlib.pegasus` | `PegasusBracket(a, fa, b, fb, steps)`, the state of a bracketed root search, with `nextCandidate` and `updateAt(xNew, fNew)`. Certify the result with `x.solves` (§5.3). |
+| `stdlib.linalg` | Fixed-size per-thread register linear solvers over `Arr`: `ldltSolve(mat, rhs, eps)` ($LDL^T$ solver for symmetric / SPD $K \times K$ `Arr[Arr[T, K], K]` systems with safe pivot floor `eps`), `luSolve(mat, rhs, eps)` (partial-pivoted Gaussian / $LU$ solver for general $K \times K$ systems), flat row-major `Arr[T, K*K]` wrappers `ldltSolveFlat(flatMat, rhs, eps)` and `luSolveFlat(flatMat, rhs, eps)`, plus `unflattenMat(flatMat, rhs)` and `matVec(mat, x)`. All operations support reverse-mode `@grad` in `F32` and `F64`. |
 
 ---
 

@@ -1919,6 +1919,7 @@ func (c *scalaLayChecker) recordGradInstantiation(
 		IsKernel:       sig.decl.IsKernel,
 		IsStage:        isStage,
 		IsCustom:       gi.customBlock != nil,
+		IsRemat:        sig.decl.GradRemat,
 		Params:         kParams,
 		ParamClauses:   cloneClauseNames(sig.clauses),
 		ParamActive:    append([]bool(nil), gi.paramActive...),

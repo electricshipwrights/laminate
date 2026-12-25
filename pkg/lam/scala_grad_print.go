@@ -587,6 +587,10 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		return fmt.Sprintf("%s.slice(%s, %s)", recvStr,
 			formatScalaExpr(e.Args[0], indent, curGradName, curTapeName),
 			formatScalaExpr(e.Args[1], indent, curGradName, curTapeName))
+	case ast.OpUpdated:
+		return fmt.Sprintf("%s.updated(%s, %s)", recvStr,
+			formatScalaExpr(e.Args[0], indent, curGradName, curTapeName),
+			formatScalaExpr(e.Args[1], indent, curGradName, curTapeName))
 	case ast.OpShift3D:
 		return fmt.Sprintf("%s.shift3d(%s, %s)", recvStr,
 			formatScalaExpr(e.Args[0], indent, curGradName, curTapeName),

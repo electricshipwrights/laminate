@@ -1295,6 +1295,11 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					return arrayElemTag(fullRT), true
 				case "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "reversed", "shift3d:by:halo:", "scatterAddFrom:using:":
 					return fullRT, true
+				case "at:put:":
+					if fullRT == "Array" && len(argTags) == 2 && argTags[1] != "" {
+						return makeArrayTag(argTags[1]), true
+					}
+					return fullRT, true
 				case "zip:":
 					if len(argTags) == 1 {
 						return makeArrayTag(makePairTag(arrayElemTag(fullRT), arrayElemTag(argTags[0]))), true

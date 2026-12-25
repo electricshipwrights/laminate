@@ -1937,6 +1937,45 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			}
 			return true, attachFaultToValue(av, recv.Fault|s.Fault|d.Fault), nil
 
+		case ast.OpUpdated:
+			idx, newVal := args[0], args[1]
+			if idx.Kind != KindInt {
+				return true, Value{}, fmt.Errorf("%s expected i32 index, got %s", opName, idx.Shape.String())
+			}
+			if newVal.Kind == KindQuot {
+				return true, Value{}, fmt.Errorf("%s: value cannot be a block closure", opName)
+			}
+			uElem, ok := UnifyShapes(*recv.Shape.Elem, newVal.Shape)
+			if !ok {
+				return true, Value{}, fmt.Errorf("%s: value type %s incompatible with array element %s",
+					opName, newVal.Shape.String(), recv.Shape.Elem.String())
+			}
+			n := len(recv.Elems)
+			fMask := recv.Fault | idx.Fault
+			i := int(idx.I32)
+			out := make([]Value, n)
+			for j := 0; j < n; j++ {
+				cv, err := CoerceValueToShape(recv.Elems[j], uElem)
+				if err != nil {
+					return true, Value{}, err
+				}
+				out[j] = cv
+			}
+			if i < 0 || i >= n {
+				fMask |= FaultOOB
+			} else {
+				nv, err := CoerceValueToShape(newVal, uElem)
+				if err != nil {
+					return true, Value{}, err
+				}
+				out[i] = nv
+			}
+			av, err := ArrayVal(out)
+			if err != nil {
+				return true, Value{}, err
+			}
+			return true, attachFaultToValue(av, fMask), nil
+
 		case ast.OpShift3D:
 			unpackI3 := func(v Value, label string) (int, int, int, FaultMask, error) {
 				if v.Kind == KindPair && v.Left.Kind == KindInt && v.Right.Kind == KindPair &&

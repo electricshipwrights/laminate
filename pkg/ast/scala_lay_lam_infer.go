@@ -408,6 +408,9 @@ func (c *scalaLayChecker) verifyNoLayRecursionAndStageClosureCalls(checkedDefs m
 		for callPtr, rec := range bc.genericCalls {
 			if rec != nil && rec.sig != nil {
 				edges = append(edges, callEdge{site: *callPtr, callee: rec.sig})
+				if rec.sig.isGradMember && rec.sig.gradTarget != nil {
+					edges = append(edges, callEdge{site: *callPtr, callee: rec.sig.gradTarget})
+				}
 			}
 		}
 		var scanSumStruct func(t LayType, site Expr)
@@ -483,8 +486,20 @@ func (c *scalaLayChecker) verifyNoLayRecursionAndStageClosureCalls(checkedDefs m
 		}
 	}
 
-	// 2. Reject per-thread closures invoking any `.lay` function/method that directly or transitively runs stage ops:
+	// 2. Reject per-thread closures invoking any `.lay` function/method that directly or transitively runs stage ops,
+	// and reject `@grad(remat)` on functions whose body directly or transitively launches `.lay` buffer stages:
 	for _, sig := range allSigs {
+		if hasStage[sig] {
+			if sig.gradInfo != nil {
+				sig.gradInfo.bodyHasStage = true
+				sig.gradInfo.tapeIsStage = true
+				sig.gradInfo.tapeType.TapeIsStage = true
+			}
+			if sig.decl != nil && sig.decl.GradRemat {
+				return fmt.Errorf("%s:%d:%d: '@grad(remat)' on '%s' is only supported on per-thread value functions, not functions launching .lay buffer stages (use bare '@grad' or 'Solver.evolve')",
+					sig.decl.File, sig.decl.Line, sig.decl.Col, sig.decl.Name)
+			}
+		}
 		bc := checkedDefs[sig]
 		if bc == nil {
 			continue
@@ -2565,6 +2580,38 @@ func (bc *layBodyChecker) checkPrimSend(
 		}
 		el := rt.Elem.Deref()
 		return layTypedVal{ty: LayType{Kind: LayArr, Elem: &el, ArrLen: newLen}}, nil
+
+	case OpUpdated:
+		rv, err := bc.checkExpr(e.Receiver, env, expected, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		rt := rv.ty.Deref()
+		if rt.Kind != LayArr {
+			if rt.Kind == LayBuf || rt.Kind == LayView {
+				return layTypedVal{}, bc.errAtExpr(*e, "'.updated(idx, newVal)' is only defined on fixed-size register 'Arr[T, K]', not runtime '%s' (use '.map' or '.scatterAdd' for stage buffers)", rt.String())
+			}
+			return layTypedVal{}, bc.errAtExpr(*e, "'.updated(idx, newVal)' is only defined on fixed-size register 'Arr[T, K]', got '%s'", rt.String())
+		}
+		intTy := LayType{Kind: LayI32}
+		iv, err := bc.checkExpr(&e.Args[0], env, &intTy, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(iv.ty, intTy); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'.updated(idx, newVal)' index must have type I32, got '%s'", iv.ty.String())
+		}
+		elemExp := rt.Elem.Deref()
+		vv, err := bc.checkExpr(&e.Args[1], env, &elemExp, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		uElem, err := unifyLayTypes(elemExp, vv.ty)
+		if err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'.updated(idx, newVal)' value type mismatch: array element is '%s', got '%s' (%v)",
+				elemExp.String(), vv.ty.String(), err)
+		}
+		return layTypedVal{ty: LayType{Kind: LayArr, Elem: &uElem, ArrLen: rt.ArrLen}}, nil
 
 	case OpFoldLeft, OpScan:
 		var recvExp *LayType
