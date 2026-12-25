@@ -43,6 +43,7 @@ public final class LamBufferTable: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
     private var approvedRoots: [String] = []
+    private var approvedFiles: Set<String> = []
     private var allowAllFiles: Bool = false
     private var fileTokens: [String: String] = [:] // opaque token -> resolved path
 
@@ -71,6 +72,33 @@ public final class LamBufferTable: @unchecked Sendable {
             approvedRoots.append(canon)
         }
         lock.unlock()
+    }
+
+    public func removeApprovedRoot(_ path: String) {
+        let canon = Self.canonicalPath(path)
+        lock.lock()
+        approvedRoots.removeAll { $0 == canon }
+        lock.unlock()
+    }
+
+    public func approveFile(_ path: String) {
+        let canon = Self.canonicalPath(path)
+        lock.lock()
+        approvedFiles.insert(canon)
+        lock.unlock()
+    }
+
+    public func removeApprovedFile(_ path: String) {
+        let canon = Self.canonicalPath(path)
+        lock.lock()
+        approvedFiles.remove(canon)
+        lock.unlock()
+    }
+
+    public func currentApprovedFiles() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return approvedFiles.sorted()
     }
 
     public static func canonicalPath(_ path: String) -> String {
@@ -108,12 +136,14 @@ public final class LamBufferTable: @unchecked Sendable {
         lock.lock()
         let tokPath = fileTokens[pathOrToken]
         let roots = approvedRoots
+        let files = approvedFiles
         let allowAll = allowAllFiles
         lock.unlock()
 
         if let p = tokPath { return p }
         let resolved = Self.canonicalPath(pathOrToken)
         if allowAll { return resolved }
+        if files.contains(resolved) { return resolved }
         for root in roots {
             if resolved == root || resolved.hasPrefix(root + "/") {
                 return resolved

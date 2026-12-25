@@ -117,6 +117,7 @@ public enum StageViewContent: @unchecked Sendable {
     case empty
     case kernel(binding: LamViewportBinding, cameraPaths: StageCameraParamPaths?)
     case shader(CompiledStageShader)
+    case mesh(StageMeshAsset)
 }
 
 public struct StageViewSummary: Sendable {
@@ -273,6 +274,68 @@ fragment float4 stage_view_fs(
     }
     return float4(base.rgb, 1.0f);
 }
+
+struct StageMeshUniforms {
+    float4 eye;       // xyz = eye, w = tanHalfFov
+    float4 fwd;       // xyz = fwd, w = aspect
+    float4 right;     // xyz = right, w = nearZ
+    float4 up;        // xyz = up, w = farZ
+};
+
+struct StageMeshOut {
+    float4 pos [[position]];
+    float3 worldPos;
+    float3 normal;
+};
+
+vertex StageMeshOut stage_mesh_vs(
+    uint vid [[vertex_id]],
+    device const packed_float3* positions [[buffer(0)]],
+    device const packed_float3* normals   [[buffer(1)]],
+    constant StageMeshUniforms& u         [[buffer(2)]]
+) {
+    float3 wp = float3(positions[vid]);
+    float3 wn = float3(normals[vid]);
+    float3 d = wp - u.eye.xyz;
+    float x = dot(d, u.right.xyz);
+    float y = dot(d, u.up.xyz);
+    float z = dot(d, u.fwd.xyz);
+    float tanH = u.eye.w;
+    float aspect = u.fwd.w;
+    float nearZ = u.right.w;
+    float farZ = u.up.w;
+    StageMeshOut o;
+    o.pos = float4(
+        x / (tanH * aspect),
+        y / tanH,
+        (z * farZ - nearZ * farZ) / max(1e-5f, farZ - nearZ),
+        z
+    );
+    o.worldPos = wp;
+    o.normal = wn;
+    return o;
+}
+
+fragment float4 stage_mesh_fs(
+    StageMeshOut in [[stage_in]],
+    constant StageMeshUniforms& u [[buffer(2)]]
+) {
+    float3 N = normalize(in.normal);
+    float3 V = normalize(u.eye.xyz - in.worldPos);
+    if (dot(N, V) < 0.0f) N = -N;
+    float3 L1 = normalize(u.right.xyz * 0.45f + u.up.xyz * 0.72f - u.fwd.xyz * 0.52f);
+    float3 L2 = normalize(-u.right.xyz * 0.75f + u.up.xyz * 0.25f - u.fwd.xyz * 0.20f);
+    float diff1 = max(dot(N, L1), 0.0f);
+    float diff2 = max(dot(N, L2), 0.0f);
+    float3 H = normalize(L1 + V);
+    float spec = pow(max(dot(N, H), 0.0f), 42.0f) * 0.35f;
+    float hemi = 0.5f + 0.5f * N.z;
+    float3 baseCol = float3(0.58f, 0.70f, 0.84f);
+    float3 amb = mix(float3(0.08f, 0.10f, 0.14f), float3(0.22f, 0.28f, 0.36f), hemi);
+    float3 lin = amb * baseCol + baseCol * (diff1 * 0.92f + diff2 * 0.28f) + float3(spec);
+    float3 tm = stage_aces(lin, 1.15f);
+    return float4(stage_srgb1(tm.x), stage_srgb1(tm.y), stage_srgb1(tm.z), 1.0f);
+}
 """
 
 public final class StageSharedPipelines: @unchecked Sendable {
@@ -281,6 +344,8 @@ public final class StageSharedPipelines: @unchecked Sendable {
     public let accumRGBAPSO: MTLComputePipelineState
     public let accumTexPSO: MTLComputePipelineState
     public let compositePSO: MTLRenderPipelineState
+    public let meshPSO: MTLRenderPipelineState
+    public let meshDepthState: MTLDepthStencilState
     public let fallbackDummyTex: MTLTexture
 
     public init(device: MTLDevice) throws {
@@ -290,7 +355,9 @@ public final class StageSharedPipelines: @unchecked Sendable {
               let fnRGBA = lib.makeFunction(name: "stage_accum_rgba32f"),
               let fnTex = lib.makeFunction(name: "stage_accum_tex"),
               let fnVS = lib.makeFunction(name: "stage_view_vs"),
-              let fnFS = lib.makeFunction(name: "stage_view_fs") else {
+              let fnFS = lib.makeFunction(name: "stage_view_fs"),
+              let fnMeshVS = lib.makeFunction(name: "stage_mesh_vs"),
+              let fnMeshFS = lib.makeFunction(name: "stage_mesh_fs") else {
             throw LamHostError.metalFailure("Failed to locate stage view presentation shaders")
         }
         self.accumRGBPSO = try device.makeComputePipelineState(function: fnRGB)
@@ -302,6 +369,21 @@ public final class StageSharedPipelines: @unchecked Sendable {
         rpd.fragmentFunction = fnFS
         rpd.colorAttachments[0].pixelFormat = .bgra8Unorm
         self.compositePSO = try device.makeRenderPipelineState(descriptor: rpd)
+
+        let meshDesc = MTLRenderPipelineDescriptor()
+        meshDesc.vertexFunction = fnMeshVS
+        meshDesc.fragmentFunction = fnMeshFS
+        meshDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        meshDesc.depthAttachmentPixelFormat = .depth32Float
+        self.meshPSO = try device.makeRenderPipelineState(descriptor: meshDesc)
+
+        let dsd = MTLDepthStencilDescriptor()
+        dsd.depthCompareFunction = .lessEqual
+        dsd.isDepthWriteEnabled = true
+        guard let depthState = device.makeDepthStencilState(descriptor: dsd) else {
+            throw LamHostError.metalFailure("Failed to create mesh depth stencil state")
+        }
+        self.meshDepthState = depthState
 
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
         td.usage = [.shaderRead]
@@ -365,6 +447,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         var shaderOutTex: MTLTexture?
         var accumTex: MTLTexture?
         var displayTex: MTLTexture?
+        var depthTex: MTLTexture?
     }
 
     public let id: String
@@ -476,6 +559,42 @@ public final class StageViewRenderer: @unchecked Sendable {
             self.hud = h
         } else if self.hud.title.isEmpty {
             self.hud.title = "MSL: \(shader.entry)"
+        }
+        self.lastBufferVersions = [:]
+        self.sampleCount = 0
+        self.needsRender = true
+        self.needsComposite = true
+        lock.unlock()
+    }
+
+    public func setMesh(
+        _ mesh: StageMeshAsset,
+        camera: StageOrbitCamera? = nil,
+        hud: StageHudSpec? = nil
+    ) {
+        lock.lock()
+        self.content = .mesh(mesh)
+        let framedCam = camera ?? StageOrbitCamera(
+            target: mesh.center,
+            azimuth: -2.35,
+            elevation: 0.35,
+            distance: max(0.05, mesh.radius * 2.8),
+            tanHalfFov: 0.40
+        )
+        self.camera = framedCam
+        self.defaultCamera = framedCam
+        if let h = hud {
+            self.hud = h
+        } else {
+            let fname = URL(fileURLWithPath: mesh.sourcePath).lastPathComponent
+            let ext = mesh.boundsMax - mesh.boundsMin
+            self.hud = StageHudSpec(
+                title: fname,
+                subtitle: "\(mesh.triangleCount) triangles",
+                metrics: [
+                    String(format: "size: %.3g × %.3g × %.3g", ext.x, ext.y, ext.z),
+                ]
+            )
         }
         self.lastBufferVersions = [:]
         self.sampleCount = 0
@@ -602,6 +721,8 @@ public final class StageViewRenderer: @unchecked Sendable {
             mode = "kernel"; detail = "\(binding.bundle):\(binding.kernel)"
         case .shader(let sh):
             mode = "shader"; detail = sh.entry
+        case .mesh(let m):
+            mode = "mesh"; detail = "\(m.triangleCount) tris"
         }
         return StageViewSummary(
             id: id,
@@ -682,6 +803,13 @@ public final class StageViewRenderer: @unchecked Sendable {
                 }
             }
             return !interactive && sampleCount < sh.idleSamples
+        case .mesh(let m):
+            if needsRender || lastRenderW != targetW || lastRenderH != targetH { return true }
+            if let pInfo = try? buffers.info(id: m.positionsBufferID), lastBufferVersions[m.positionsBufferID] != pInfo.version {
+                needsRender = true
+                return true
+            }
+            return false
         }
     }
 
@@ -773,6 +901,26 @@ public final class StageViewRenderer: @unchecked Sendable {
                     lastGpuMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                     lock.unlock()
                 }
+            case .mesh(let m):
+                if let newVers = encodeMesh(
+                    targets: liveTargets,
+                    mesh: m,
+                    camera: cam,
+                    w: drawW,
+                    h: drawH,
+                    cmdBuf: cmdBuf,
+                    pinnedBufIDs: &pinnedBufIDs
+                ) {
+                    lock.lock()
+                    lastRenderW = drawW
+                    lastRenderH = drawH
+                    sampleCount = 1
+                    frameCounter &+= 1
+                    needsRender = false
+                    lastBufferVersions = newVers
+                    lastGpuMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    lock.unlock()
+                }
             }
         }
 
@@ -790,6 +938,9 @@ public final class StageViewRenderer: @unchecked Sendable {
             statusLine = sh.animate
                 ? "live · \(String(format: "%.1f", lastGpuMs)) ms"
                 : "\(sampleCount)/\(sh.idleSamples) spp · \(String(format: "%.1f", lastGpuMs)) ms"
+        case .mesh(let m):
+            isEmpty = false
+            statusLine = "\(m.triangleCount) tris · \(String(format: "%.1f", lastGpuMs)) ms"
         }
         let ovKey = "\(drawW)x\(drawH)@\(Int(scale * 10)):\(isEmpty):\(isHov):\(curHud.title):\(curHud.subtitle):\(curHud.metrics.joined(separator: "|")):\(curHud.colorbar?.label ?? ""):\(curHud.colorbar?.minVal ?? 0):\(curHud.colorbar?.maxVal ?? 0):\(curHud.colorbar?.colormap ?? ""):\(statusLine)"
         if overlayKey != ovKey || overlayTex == nil {
@@ -927,6 +1078,25 @@ public final class StageViewRenderer: @unchecked Sendable {
                 for id in pinned { buffers.releaseReader(id: id) }
             }
             statusLine = sh.animate ? "live (snapshot)" : "\(nSamp) spp (snapshot)"
+        case .mesh(let m):
+            isEmpty = false
+            guard let cmdBuf = commandQueue.makeCommandBuffer() else {
+                throw LamHostError.metalFailure("Failed to create mesh snapshot command buffer")
+            }
+            var pinned: [String] = []
+            _ = encodeMesh(
+                targets: snapTargets,
+                mesh: m,
+                camera: cam,
+                w: outW,
+                h: outH,
+                cmdBuf: cmdBuf,
+                pinnedBufIDs: &pinned
+            )
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            for id in pinned { buffers.releaseReader(id: id) }
+            statusLine = "\(m.triangleCount) tris (snapshot)"
         }
 
         let ovTex = StageOverlayRenderer.renderTexture(
@@ -1002,13 +1172,13 @@ public final class StageViewRenderer: @unchecked Sendable {
 
     // MARK: - Compute Encoders
 
-    private func ensureTargets(_ t: GPUTargets, w: Int, h: Int, needShaderOut: Bool) -> Bool {
+    private func ensureTargets(_ t: GPUTargets, w: Int, h: Int, needShaderOut: Bool, needDepth: Bool = false) -> Bool {
         if t.accumTex == nil || t.accumTex?.width != w || t.accumTex?.height != h {
             let accDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: w, height: h, mipmapped: false)
             accDesc.usage = [.shaderRead, .shaderWrite]
             accDesc.storageMode = .private
             let dispDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
-            dispDesc.usage = [.shaderRead, .shaderWrite]
+            dispDesc.usage = [.shaderRead, .shaderWrite, .renderTarget]
             dispDesc.storageMode = .private
             guard let a = device.makeTexture(descriptor: accDesc),
                   let d = device.makeTexture(descriptor: dispDesc) else {
@@ -1017,6 +1187,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             t.accumTex = a
             t.displayTex = d
             t.shaderOutTex = nil
+            t.depthTex = nil
         }
         if needShaderOut && (t.shaderOutTex == nil || t.shaderOutTex?.width != w || t.shaderOutTex?.height != h) {
             let sDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: w, height: h, mipmapped: false)
@@ -1025,7 +1196,78 @@ public final class StageViewRenderer: @unchecked Sendable {
             guard let s = device.makeTexture(descriptor: sDesc) else { return false }
             t.shaderOutTex = s
         }
+        if needDepth && (t.depthTex == nil || t.depthTex?.width != w || t.depthTex?.height != h) {
+            let dDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: w, height: h, mipmapped: false)
+            dDesc.usage = [.renderTarget]
+            dDesc.storageMode = .private
+            guard let dt = device.makeTexture(descriptor: dDesc) else { return false }
+            t.depthTex = dt
+        }
         return true
+    }
+
+    private struct StageMeshUniformsSwift {
+        var eye: SIMD4<Float>
+        var fwd: SIMD4<Float>
+        var right: SIMD4<Float>
+        var up: SIMD4<Float>
+    }
+
+    private func encodeMesh(
+        targets: GPUTargets,
+        mesh: StageMeshAsset,
+        camera: StageOrbitCamera,
+        w: Int,
+        h: Int,
+        cmdBuf: MTLCommandBuffer,
+        pinnedBufIDs: inout [String]
+    ) -> [String: UInt64]? {
+        guard ensureTargets(targets, w: w, h: h, needShaderOut: false, needDepth: true),
+              let dispTex = targets.displayTex,
+              let depthTex = targets.depthTex,
+              let (posBuf, _, posVer) = try? buffers.acquireReader(id: mesh.positionsBufferID) else {
+            return nil
+        }
+        guard let (nrmBuf, _, nrmVer) = try? buffers.acquireReader(id: mesh.normalsBufferID) else {
+            buffers.releaseReader(id: mesh.positionsBufferID)
+            return nil
+        }
+        pinnedBufIDs.append(mesh.positionsBufferID)
+        pinnedBufIDs.append(mesh.normalsBufferID)
+
+        let (eye, fwd, right, up) = camera.basis()
+        let aspect = Float(w) / max(1.0, Float(h))
+        let nearZ = max(1e-4, min(camera.distance * 0.01, mesh.radius * 0.02))
+        let farZ = max(nearZ * 1000.0, camera.distance + mesh.radius * 10.0)
+        var u = StageMeshUniformsSwift(
+            eye: SIMD4<Float>(eye.x, eye.y, eye.z, camera.tanHalfFov),
+            fwd: SIMD4<Float>(fwd.x, fwd.y, fwd.z, aspect),
+            right: SIMD4<Float>(right.x, right.y, right.z, nearZ),
+            up: SIMD4<Float>(up.x, up.y, up.z, farZ)
+        )
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = dispTex
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.075, green: 0.088, blue: 0.112, alpha: 1.0)
+        rpd.depthAttachment.texture = depthTex
+        rpd.depthAttachment.loadAction = .clear
+        rpd.depthAttachment.storeAction = .dontCare
+        rpd.depthAttachment.clearDepth = 1.0
+
+        if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
+            enc.setRenderPipelineState(pipelines.meshPSO)
+            enc.setDepthStencilState(pipelines.meshDepthState)
+            enc.setCullMode(.none)
+            enc.setVertexBuffer(posBuf, offset: 0, index: 0)
+            enc.setVertexBuffer(nrmBuf, offset: 0, index: 1)
+            enc.setVertexBytes(&u, length: MemoryLayout<StageMeshUniformsSwift>.stride, index: 2)
+            enc.setFragmentBytes(&u, length: MemoryLayout<StageMeshUniformsSwift>.stride, index: 2)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.vertexCount)
+            enc.endEncoding()
+        }
+        return [mesh.positionsBufferID: posVer, mesh.normalsBufferID: nrmVer]
     }
 
     private func encodeShader(

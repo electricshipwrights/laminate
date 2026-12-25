@@ -4,7 +4,13 @@ import LamCore
 /// Backend that executes MCP `tools/call` — either in-process (`StageController`) or over Unix socket (`StageSocketClient`).
 public protocol StageMCPBackend: Sendable {
     func callTool(name: String, arguments: [String: Any]) async -> [String: Any]
-    func mcpInstructions() async -> String
+    func mcpInstructions(clientName: String?) async -> String
+}
+
+public extension StageMCPBackend {
+    func mcpInstructions() async -> String {
+        await mcpInstructions(clientName: nil)
+    }
 }
 
 public final class InProcessStageBackend: StageMCPBackend {
@@ -15,45 +21,137 @@ public final class InProcessStageBackend: StageMCPBackend {
     public func callTool(name: String, arguments: [String: Any]) async -> [String: Any] {
         await controller.callTool(name: name, arguments: arguments).toDictionary()
     }
-    public func mcpInstructions() async -> String {
+    public func mcpInstructions(clientName: String?) async -> String {
         controller.dynamicMcpInstructions()
     }
 }
 
-public final class SocketStageBackend: StageMCPBackend {
-    public let client: StageSocketClient
+public final class SocketStageBackend: StageMCPBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _client: StageSocketClient
     private let autoLaunchArgs: [String]?
+    private let sessionsDir: URL
+    private var clientName: String?
 
-    public init(client: StageSocketClient, autoLaunchArgs: [String]? = nil) {
-        self.client = client
-        self.autoLaunchArgs = autoLaunchArgs
+    public var client: StageSocketClient {
+        lock.lock()
+        defer { lock.unlock() }
+        return _client
     }
 
-    public func mcpInstructions() async -> String {
-        if client.isReachable(),
-           let resp = try? client.callTool(name: "__instructions__", arguments: [:]),
-           let text = resp["instructions"] as? String {
-            return text
+    public init(
+        client: StageSocketClient,
+        autoLaunchArgs: [String]? = nil,
+        sessionsDir: URL = StageSessionRegistry.defaultSessionsDir()
+    ) {
+        self._client = client
+        self.autoLaunchArgs = autoLaunchArgs
+        self.sessionsDir = sessionsDir
+    }
+
+    public func switchTarget(socketPath: String) {
+        lock.lock()
+        _client = StageSocketClient(socketPath: socketPath)
+        lock.unlock()
+    }
+
+    private func setClientName(_ name: String) {
+        lock.lock()
+        self.clientName = name
+        lock.unlock()
+    }
+
+    public func mcpInstructions(clientName: String?) async -> String {
+        if let clientName, !clientName.isEmpty {
+            setClientName(clientName)
+        }
+        let c = self.client
+        if c.isReachable() {
+            var helloArgs: [String: Any] = [:]
+            if let name = clientName, !name.isEmpty { helloArgs["client"] = name }
+            _ = try? c.callTool(name: "__hello__", arguments: helloArgs)
+            if let resp = try? c.callTool(name: "__instructions__", arguments: [:]),
+               let text = resp["instructions"] as? String {
+                return text
+            }
         }
         return StageController.mcpInstructions
     }
 
     public func callTool(name: String, arguments: [String: Any]) async -> [String: Any] {
-        if !client.isReachable(), let launchArgs = autoLaunchArgs {
-            do {
-                try ensureDaemonRunning(launchArgs: launchArgs)
-            } catch {
-                return StageToolResult.error("Failed to auto-launch lam-stage GUI: \(error.localizedDescription)").toDictionary()
+        if name == "connect_stage" {
+            return handleConnectStage(arguments)
+        }
+        var c = self.client
+        if !c.isReachable() {
+            // If default socket isn't running, check if a single live GUI session exists in the registry before auto-launching
+            let active = StageSessionRegistry.listActive(sessionsDir: sessionsDir)
+            if active.count == 1 {
+                switchTarget(socketPath: active[0].socketPath)
+                c = self.client
+                _ = try? c.callTool(name: "__hello__", arguments: currentClientHelloArgs())
+            } else if let launchArgs = autoLaunchArgs {
+                do {
+                    try ensureDaemonRunning(launchArgs: launchArgs, target: c)
+                    _ = try? c.callTool(name: "__hello__", arguments: currentClientHelloArgs())
+                } catch {
+                    return StageToolResult.error("Failed to auto-launch lam-stage GUI: \(error.localizedDescription)").toDictionary()
+                }
             }
         }
         do {
-            return try client.callTool(name: name, arguments: arguments)
+            return try c.callTool(name: name, arguments: arguments)
         } catch {
             return StageToolResult.error(error.localizedDescription).toDictionary()
         }
     }
 
-    private func ensureDaemonRunning(launchArgs: [String]) throws {
+    private func currentClientHelloArgs() -> [String: Any] {
+        lock.lock()
+        let name = clientName
+        lock.unlock()
+        if let name, !name.isEmpty { return ["client": name] }
+        return [:]
+    }
+
+    private func handleConnectStage(_ args: [String: Any]) -> [String: Any] {
+        guard let rawCode = args["code"] as? String, !rawCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let active = StageSessionRegistry.listActive(sessionsDir: sessionsDir)
+            let codes = active.map { "\($0.code) (\($0.cwd))" }
+            let hint = codes.isEmpty ? "No running lam-stage windows found." : "Active sessions: \(codes.joined(separator: ", "))"
+            return StageToolResult.error("connect_stage requires 'code' (e.g. \"K7M-429\"). \(hint)").toDictionary()
+        }
+        let norm = StageSessionRegistry.normalizeCode(rawCode)
+        guard let session = StageSessionRegistry.lookup(code: norm, sessionsDir: sessionsDir) else {
+            let active = StageSessionRegistry.listActive(sessionsDir: sessionsDir)
+            let codes = active.map(\.code)
+            let hint = codes.isEmpty
+                ? "No running lam-stage windows found — launch `lam-stage` first."
+                : "Active codes: \(codes.joined(separator: ", "))."
+            return StageToolResult.error("No active lam-stage session matches code '\(norm)'. \(hint)").toDictionary()
+        }
+        switchTarget(socketPath: session.socketPath)
+        let c = self.client
+        var helloArgs = currentClientHelloArgs()
+        helloArgs["code"] = session.code
+        let hello = (try? c.callTool(name: "__hello__", arguments: helloArgs)) ?? [:]
+        let infoResp = try? c.callTool(name: "stage_info", arguments: [:])
+        var payload: [String: Any] = [
+            "connected": true,
+            "code": session.code,
+            "socketPath": session.socketPath,
+            "cwd": session.cwd,
+        ]
+        if let gpu = hello["gpuName"] as? String { payload["gpuName"] = gpu }
+        if let content = infoResp?["content"] as? [[String: Any]],
+           let firstText = content.first?["text"] as? String,
+           let parsed = try? JSONSerialization.jsonObject(with: Data(firstText.utf8)) {
+            payload["stage"] = parsed
+        }
+        return StageToolResult.json(payload).toDictionary()
+    }
+
+    private func ensureDaemonRunning(launchArgs: [String], target: StageSocketClient) throws {
         let exe = CommandLine.arguments[0]
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: exe)
@@ -66,10 +164,10 @@ public final class SocketStageBackend: StageMCPBackend {
         // Wait up to 6 seconds for the GUI window's Unix socket to become reachable
         let deadline = Date().addingTimeInterval(6.0)
         while Date() < deadline {
-            if client.isReachable() { return }
+            if target.isReachable() { return }
             Thread.sleep(forTimeInterval: 0.1)
         }
-        throw LamHostError.metalFailure("Timed out waiting for lam-stage socket \(client.socketPath)")
+        throw LamHostError.metalFailure("Timed out waiting for lam-stage socket \(target.socketPath)")
     }
 }
 
@@ -99,7 +197,9 @@ public final class StageMCPServer: @unchecked Sendable {
         switch method {
         case "initialize":
             let clientProto = (params["protocolVersion"] as? String) ?? "2024-11-05"
-            let instructions = await backend.mcpInstructions()
+            let clientInfo = params["clientInfo"] as? [String: Any]
+            let clientName = clientInfo?["name"] as? String
+            let instructions = await backend.mcpInstructions(clientName: clientName)
             let res: [String: Any] = [
                 "protocolVersion": clientProto,
                 "capabilities": [

@@ -5,11 +5,11 @@ A zero-dependency native macOS Metal runtime for Laminate:
 - **`LamCore`** — Pure `Foundation` + `Metal` compute library (`CLamABI`, manifest decoding, COW
   `MTLBuffer` table with root-scoped file IO, `.lamplugin` `dlopen` loader, Metal/C99 kernel
   executor).
-- **`lam-stage`** — Dynamic multi-window native Metal physics & live-shader stage with CoreText
-  HUD overlays and a built-in MCP server (~10 ms live MSL compile via `MTLDevice.makeLibrary(source:)`).
-  Every visualization opens in its own native macOS window that you can move, resize, full-screen,
-  tile, keep around, or close with `⌘W` while working in your preferred terminal (`Ghostty`, `iTerm`,
-  `claude`, `agy`, `codex`, etc.).
+- **`lam-stage`** — Native macOS Metal physics & live-shader stage with a persistent **Stage Hub**
+  window (pairing code, one-click MCP setup, live open-views manager, and tool activity feed) plus
+  dynamic per-view Metal windows with CoreText HUD overlays and ~10 ms live MSL compile via
+  `MTLDevice.makeLibrary(source:)`. Every visualization opens in its own native macOS window that
+  you can move, resize, full-screen, tile, keep around, or close with `⌘W`.
 
 ---
 
@@ -34,12 +34,24 @@ Zero third-party SwiftPM dependencies and no WebKit — links only Apple system 
 
 ---
 
-## 3. Register `lam-stage` as an MCP Server
+## 3. Launch the Stage Hub & Connect via MCP
+
+Launch the persistent **Stage Hub** window directly:
+
+```bash
+.build/debug/lam-stage --allow-root ~/projects
+```
+
+The Stage Hub window displays:
+- A live **6-character pairing code** (e.g. `K7M-429`) with **Copy Code** and **Copy Prompt** buttons — paste into your agent chat to attach to that specific window via `connect_stage(code)` (useful if you run multiple Stage windows side-by-side).
+- One-click **Copy `claude mcp add`**, **Copy `codex mcp add`**, and **Copy JSON** buttons pre-filled with the exact `lam-stage` binary path and configured project folders.
+- **Project & Files** picker (`+ Folder…` / `⌘⇧O`, `Open File / 3D…` / `⌘O`, or **drag-and-drop** onto the window) — add project directories on the fly or open `.stl`/`.obj` 3D models (instant native Metal 3D preview + GPU vertex/normal buffers), `.npy` arrays, SDF bricks, `.lamplugin` bundles, `.lay` files, or any other file to share directly with your agent.
+- Live **Open Views** list (focus, tile, close), GPU buffer stats, and recent MCP tool activity.
 
 `lam-stage mcp` speaks stdio MCP (JSON-RPC 2.0) and connects over a user-only Unix socket
-(`$LAM_STAGE_SOCKET`, default `~/Library/Caches/lam-stage/stage.sock`) to the `lam-stage gui`
-daemon, **auto-launching it in the background on the first tool call** (pass `--headless` for
-CI/SSH with no GUI windows).
+(`$LAM_STAGE_SOCKET`, default `~/Library/Caches/lam-stage/stage.sock`) to the running Stage Hub
+(or auto-launches it in the background on the first tool call; pass `--code <XXX-XXX>` to target a
+specific Hub window, or `--headless` for CI/SSH with no GUI windows).
 
 **Claude Code:**
 ```bash
@@ -83,7 +95,10 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   window (cascaded, without stealing keyboard focus from your terminal) or updates an existing
   window in place when reusing the same `id`.
 - **Shortcuts**:
-  - `⌘W` — close active view window (daemon stays alive for future views)
+  - `⌘O` — open a file or 3D model (`.stl`/`.obj` opens a live 3D Metal preview immediately)
+  - `⌘⇧O` — add a project folder
+  - `⌘0` — show/focus the Stage Hub window (also re-opens when clicking the Dock icon)
+  - `⌘W` — close active window (app stays alive for future views)
   - `⌘⇧W` — close all open view windows
   - `⌘⇧T` — auto-tile all open view windows on screen
   - `^⌘F` — native macOS Full Screen on any view window
@@ -98,9 +113,11 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
 
 ## 5. MCP Tools
 
+- **Pairing & inspection**:
+  - `connect_stage(code)` — attach to a specific running Stage Hub window using its 6-character pairing code
+  - `stage_info` — inspect open views, loaded plugins, buffers, approved roots, and discovered `lam` binary/bricks
 - **File IO & GPU buffers** (root-scoped to `cwd` + `/tmp` + `~/.cache/lam-stage` + `--allow-root`,
   or unrestricted with `--allow-all-files`):
-  - `stage_info` — inspect open views, loaded plugins, buffers, approved roots, and discovered `lam` binary/bricks
   - `load_file(path, dtype?)` — zero-copy load of `.bin` or NumPy `.npy` (auto dtype/shape) into `MTLBuffer`
   - `load_sdf_brick(base_path)` — loads `laminate-physics` format-v2 `<base>.{json,pool.bin,blocks.bin,coarse.bin}` in one call
   - `alloc_buffer`, `write_buffer`, `read_buffer`, `buffer_stats`, `save_buffer` (`.bin` / `.npy`), `list_buffers`, `dispose_buffer`
@@ -111,6 +128,7 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
 - **Multi-window display & live shader injection**:
   - `open_view_kernel(id?, title?, width?, height?, focus?, bundle, kernel, buffers, params, render?, camera?, camera_paths?, quality?, hud?)`
   - `open_view_shader(id?, title?, width?, height?, focus?, msl, entry?, buffers?, uniforms?, tone_map?, exposure?, animate?, idle_samples?, camera?, hud?)` — compiles raw MSL in ~10 ms via `MTLDevice.makeLibrary(source:)`, auto-prepending `LamPaneFrame` (camera/dims/jitter/time), `lam_ray_dir`, `lam_viridis`, `lam_coolwarm`, and `lam_turbo`. Compile errors preserve any existing working view and return exact Metal diagnostics.
+  - `open_view_mesh(path, id?, title?, width?, height?, focus?)` — load a `.stl` (binary/ASCII) or `.obj` 3D mesh into GPU vertex/normal buffers and open a native interactive Metal 3D window.
   - `update_view_uniforms`, `set_view_camera`, `set_view_hud` (CoreText title, subtitle, metrics lines, colorbar legend)
   - `list_views`, `tile_views`, `close_view(id)`, `close_all_views`
   - `snapshot(id, width?, height?, ssaa?, out_path?)` — renders a view offscreen to PNG and returns an MCP `image` block directly so multimodal agents can inspect their output and iterate.

@@ -99,13 +99,50 @@ public struct StageConfig: Sendable {
     }
 }
 
+public struct StageOpenedFile: Sendable {
+    public let id: String
+    public let name: String
+    public let path: String
+    public let kind: String // "model_3d" | "sdf_brick" | "npy" | "plugin" | "lay" | "binary" | "file"
+    public let byteLength: Int
+    public let summary: String
+    public let bufferIDs: [String: String]
+    public let viewId: String?
+    public let pluginName: String?
+
+    public func toDictionary() -> [String: Any] {
+        var d: [String: Any] = [
+            "id": id,
+            "name": name,
+            "path": path,
+            "kind": kind,
+            "byteLength": byteLength,
+            "summary": summary,
+        ]
+        if !bufferIDs.isEmpty { d["buffers"] = bufferIDs }
+        if let viewId { d["viewId"] = viewId }
+        if let pluginName { d["pluginName"] = pluginName }
+        return d
+    }
+}
+
 /// Central controller executing MCP tools against `LamBufferTable`, `LamPluginLoader`,
 /// `LamExecutor`, and `StageViewManager` (dynamic multi-window Metal views).
 public final class StageController: @unchecked Sendable {
     private static let maxInlineBytes = 64 * 1024
 
     public let config: StageConfig
-    public let envInfo: StageEnvironmentInfo
+    private let stateLock = NSLock()
+    private var _envInfo: StageEnvironmentInfo
+    private var _userProjectRoots: [String] = []
+    private var _openedFiles: [StageOpenedFile] = []
+
+    public var envInfo: StageEnvironmentInfo {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _envInfo
+    }
+
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
     public let loader: LamPluginLoader
@@ -143,7 +180,7 @@ public final class StageController: @unchecked Sendable {
         for p in config.pluginPaths {
             try loader.loadPlugin(directory: p)
         }
-        self.envInfo = StageEnvironment.discover(
+        self._envInfo = StageEnvironment.discover(
             explicitLamBin: config.lamBinary,
             cacheDir: config.cacheDir,
             allowRoots: self.buffers.currentApprovedRoots(),
@@ -151,6 +188,242 @@ public final class StageController: @unchecked Sendable {
             socketPath: config.socketPath,
             loadedBundles: self.loader.allBundles().map { $0.name }.sorted()
         )
+        // Track user-supplied project roots (excluding internal temp/cache roots)
+        let ignored = Set([
+            LamBufferTable.canonicalPath("/tmp"),
+            LamBufferTable.canonicalPath(NSTemporaryDirectory()),
+            LamBufferTable.canonicalPath(config.cacheDir.path),
+        ])
+        self._userProjectRoots = config.allowRoots
+            .map { LamBufferTable.canonicalPath($0) }
+            .filter { !ignored.contains($0) }
+            .reduce(into: [String]()) { acc, item in
+                if !acc.contains(item) { acc.append(item) }
+            }
+    }
+
+    // MARK: - Interactive Workspace Folders & Files (Hub UI + Agent Visibility)
+
+    public func listUserProjectRoots() -> [String] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _userProjectRoots
+    }
+
+    public func listOpenedFiles() -> [StageOpenedFile] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _openedFiles
+    }
+
+    public func addProjectRoot(_ path: String) {
+        let canon = LamBufferTable.canonicalPath(path)
+        buffers.addApprovedRoot(canon)
+        stateLock.lock()
+        if !_userProjectRoots.contains(canon) {
+            _userProjectRoots.append(canon)
+        }
+        stateLock.unlock()
+        refreshEnvironmentDiscovery()
+    }
+
+    public func removeProjectRoot(_ path: String) {
+        let canon = LamBufferTable.canonicalPath(path)
+        buffers.removeApprovedRoot(canon)
+        stateLock.lock()
+        _userProjectRoots.removeAll { $0 == canon }
+        stateLock.unlock()
+        refreshEnvironmentDiscovery()
+    }
+
+    public func removeOpenedFile(id: String) {
+        stateLock.lock()
+        let removed = _openedFiles.first { $0.id == id }
+        _openedFiles.removeAll { $0.id == id }
+        stateLock.unlock()
+        if let r = removed {
+            buffers.removeApprovedFile(r.path)
+        }
+    }
+
+    @discardableResult
+    public func openUserFile(_ path: String) throws -> StageOpenedFile {
+        let canon = LamBufferTable.canonicalPath(path)
+        let url = URL(fileURLWithPath: canon)
+        let name = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: canon, isDirectory: &isDir) else {
+            throw LamHostError.notFound("File not found: \(canon)")
+        }
+
+        // Handle .lamplugin directory bundles directly
+        if isDir.boolValue {
+            if ext == "lamplugin" {
+                let loaded = try loader.loadPlugin(directory: canon)
+                refreshEnvironmentDiscovery()
+                let entry = StageOpenedFile(
+                    id: UUID().uuidString.prefix(8).lowercased(),
+                    name: name,
+                    path: canon,
+                    kind: "plugin",
+                    byteLength: 0,
+                    summary: "bundle '\(loaded.name)' (\(loaded.manifest.kernelOrder.count) kernels)",
+                    bufferIDs: [:],
+                    viewId: nil,
+                    pluginName: loaded.name
+                )
+                return upsertOpenedFile(entry)
+            }
+            addProjectRoot(canon)
+            return StageOpenedFile(
+                id: UUID().uuidString.prefix(8).lowercased(),
+                name: name,
+                path: canon,
+                kind: "folder",
+                byteLength: 0,
+                summary: "project root",
+                bufferIDs: [:],
+                viewId: nil,
+                pluginName: nil
+            )
+        }
+
+        buffers.approveFile(canon)
+        let attrs = try? fm.attributesOfItem(atPath: canon)
+        let byteLen = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+
+        // 1. Format-v2 SDF brick (.json with sibling .pool.bin/.blocks.bin/.coarse.bin)
+        if ext == "json" {
+            let base = String(canon.dropLast(5))
+            if fm.fileExists(atPath: base + ".pool.bin")
+                && fm.fileExists(atPath: base + ".blocks.bin")
+                && fm.fileExists(atPath: base + ".coarse.bin") {
+                buffers.approveFile(base + ".pool.bin")
+                buffers.approveFile(base + ".blocks.bin")
+                buffers.approveFile(base + ".coarse.bin")
+                let res = try handleLoadSdfBrick(["base_path": base])
+                if !res.isError,
+                   let text = res.content.first?.text,
+                   let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                   let bufs = obj["buffers"] as? [String: String] {
+                    let bName = (obj["name"] as? String) ?? url.deletingPathExtension().lastPathComponent
+                    let entry = StageOpenedFile(
+                        id: UUID().uuidString.prefix(8).lowercased(),
+                        name: name,
+                        path: canon,
+                        kind: "sdf_brick",
+                        byteLength: byteLen,
+                        summary: "SDF brick '\(bName)' (3 GPU buffers)",
+                        bufferIDs: bufs,
+                        viewId: nil,
+                        pluginName: nil
+                    )
+                    return upsertOpenedFile(entry)
+                }
+            }
+        }
+
+        // 2. NumPy .npy array -> load straight into GPU buffer
+        if ext == "npy" {
+            let res = try handleLoadFile(["path": canon])
+            if !res.isError,
+               let text = res.content.first?.text,
+               let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+               let bid = obj["id"] as? String {
+                let dtype = (obj["dtype"] as? String) ?? "f32"
+                let shape = (obj["shape"] as? [Int]) ?? []
+                let shapeStr = shape.isEmpty ? "" : " [\(shape.map(String.init).joined(separator: "×"))]"
+                let entry = StageOpenedFile(
+                    id: UUID().uuidString.prefix(8).lowercased(),
+                    name: name,
+                    path: canon,
+                    kind: "npy",
+                    byteLength: byteLen,
+                    summary: "\(dtype)\(shapeStr) · GPU ready",
+                    bufferIDs: ["data": bid],
+                    viewId: nil,
+                    pluginName: nil
+                )
+                return upsertOpenedFile(entry)
+            }
+        }
+
+        // 3. 3D Mesh (.stl / .obj) -> parse into GPU buffers + open interactive 3D Metal preview window!
+        if StageMeshLoader.canPreviewNatively(path: canon) {
+            let mesh = try StageMeshLoader.load(path: canon, into: buffers)
+            let stem = url.deletingPathExtension().lastPathComponent
+            let cleanStem = stem.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }
+            let viewId = "mesh_" + String(cleanStem.prefix(24))
+            let (renderer, _) = try views.openOrGetView(
+                id: viewId,
+                title: name,
+                width: 860,
+                height: 640,
+                stealFocus: true
+            )
+            renderer.setMesh(mesh)
+            let entry = StageOpenedFile(
+                id: UUID().uuidString.prefix(8).lowercased(),
+                name: name,
+                path: canon,
+                kind: "model_3d",
+                byteLength: byteLen,
+                summary: "\(mesh.triangleCount) tris · 3D view open",
+                bufferIDs: ["positions": mesh.positionsBufferID, "normals": mesh.normalsBufferID],
+                viewId: viewId,
+                pluginName: nil
+            )
+            return upsertOpenedFile(entry)
+        }
+
+        // 4. Other 3D models (.ply, .glb, .gltf, .usdz, .step, ...) or .lay / generic files
+        let kind: String
+        if StageMeshLoader.model3DExtensions.contains(ext) {
+            kind = "model_3d"
+        } else if ext == "lay" {
+            kind = "lay"
+        } else if ext == "bin" {
+            kind = "binary"
+        } else {
+            kind = "file"
+        }
+        let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(byteLen), countStyle: .file)
+        let entry = StageOpenedFile(
+            id: UUID().uuidString.prefix(8).lowercased(),
+            name: name,
+            path: canon,
+            kind: kind,
+            byteLength: byteLen,
+            summary: "\(ext.isEmpty ? "file" : ".\(ext)") · \(sizeStr)",
+            bufferIDs: [:],
+            viewId: nil,
+            pluginName: nil
+        )
+        return upsertOpenedFile(entry)
+    }
+
+    private func upsertOpenedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
+        stateLock.lock()
+        _openedFiles.removeAll { $0.path == entry.path }
+        _openedFiles.insert(entry, at: 0)
+        stateLock.unlock()
+        return entry
+    }
+
+    private func refreshEnvironmentDiscovery() {
+        let updated = StageEnvironment.discover(
+            explicitLamBin: config.lamBinary,
+            cacheDir: config.cacheDir,
+            allowRoots: self.buffers.currentApprovedRoots(),
+            allowAllFiles: config.allowAllFiles,
+            socketPath: config.socketPath,
+            loadedBundles: self.loader.allBundles().map { $0.name }.sorted()
+        )
+        stateLock.lock()
+        self._envInfo = updated
+        stateLock.unlock()
     }
 
     // MARK: - MCP Instructions & Tool Catalog
@@ -158,6 +431,7 @@ public final class StageController: @unchecked Sendable {
     public static let mcpInstructions = """
     lam-stage is a native macOS multi-window Metal physics & shader stage.
     Each visualization opens in its own native macOS window (which the user can move across monitors, resize, full-screen with ^⌘F, keep around for comparison, or close with ⌘W).
+    If the user gives you a 6-character pairing code from their Laminate Stage Hub window (e.g. "K7M-429"), call `connect_stage(code)` first to attach to that specific window.
 
     Window management best practices:
     - Call `open_view_kernel` or `open_view_shader` with a descriptive `id` (or omit `id` to spawn a fresh window).
@@ -196,6 +470,14 @@ public final class StageController: @unchecked Sendable {
             envLines.append("- Pre-loaded bundles: " + bundles.joined(separator: "; "))
         }
         envLines.append("- Approved file roots: " + (buffers.isAllowAllFiles() ? "ALL (--allow-all-files)" : buffers.currentApprovedRoots().joined(separator: ", ")))
+        let opened = listOpenedFiles()
+        if !opened.isEmpty {
+            let desc = opened.map { f in
+                let bufs = f.bufferIDs.isEmpty ? "" : " buffers=\(f.bufferIDs)"
+                return "`\(f.path)` (\(f.kind): \(f.summary)\(bufs))"
+            }.joined(separator: "; ")
+            envLines.append("- Files/models opened in Stage Hub: " + desc)
+        }
         sections.append(envLines.joined(separator: "\n"))
 
         if let extra = config.extraContext, !extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -206,6 +488,14 @@ public final class StageController: @unchecked Sendable {
 
     public static func toolDefinitions() -> [[String: Any]] {
         [
+            toolDef(
+                name: "connect_stage",
+                description: "Pair with a specific running Laminate Stage window using the 6-character code shown in its Hub window (e.g. \"K7M-429\").",
+                properties: [
+                    "code": ["type": "string", "description": "6-character pairing code shown in the Laminate Stage Hub window (dashes optional)."],
+                ],
+                required: ["code"]
+            ),
             toolDef(
                 name: "stage_info",
                 description: "Inspect GPU device, currently open view windows, loaded bundles, live buffer count, lam compiler path, and approved file roots.",
@@ -379,6 +669,19 @@ public final class StageController: @unchecked Sendable {
                 required: ["msl"]
             ),
             toolDef(
+                name: "open_view_mesh",
+                description: "Load a local .stl (binary or ASCII) or .obj 3D mesh into GPU buffers and display it in a native interactive Metal 3D window. Returns vertex/normal buffer IDs, bounds, and view ID.",
+                properties: [
+                    "path": ["type": "string", "description": "Path to .stl or .obj file within approved roots or opened files."],
+                    "id": ["type": "string", "description": "Optional view window ID."],
+                    "title": ["type": "string", "description": "Optional window title."],
+                    "width": ["type": "integer", "description": "Initial window width in points (default 860)."],
+                    "height": ["type": "integer", "description": "Initial window height in points (default 640)."],
+                    "focus": ["type": "boolean", "description": "If true, brings the window to the front (default false)."],
+                ],
+                required: ["path"]
+            ),
+            toolDef(
                 name: "update_view_uniforms",
                 description: "Update an open MSL shader view window's float uniforms and/or bound buffer IDs without recompiling.",
                 properties: [
@@ -473,6 +776,12 @@ public final class StageController: @unchecked Sendable {
     public func callTool(name: String, arguments args: [String: Any]) async -> StageToolResult {
         do {
             switch name {
+            case "connect_stage":
+                return .json([
+                    "connected": true,
+                    "mode": "in_process",
+                    "note": "Running in-process (--headless); already attached to local StageController.",
+                ])
             case "stage_info": return handleStageInfo()
             case "load_file": return try handleLoadFile(args)
             case "load_sdf_brick": return try handleLoadSdfBrick(args)
@@ -489,6 +798,7 @@ public final class StageController: @unchecked Sendable {
             case "run_kernel": return try await handleRunKernel(args)
             case "open_view_kernel": return try handleOpenViewKernel(args)
             case "open_view_shader": return try handleOpenViewShader(args)
+            case "open_view_mesh": return try handleOpenViewMesh(args)
             case "update_view_uniforms": return try handleUpdateViewUniforms(args)
             case "set_view_camera": return try handleSetViewCamera(args)
             case "set_view_hud": return try handleSetViewHud(args)
@@ -514,8 +824,37 @@ public final class StageController: @unchecked Sendable {
             "liveBuffers": buffers.liveCount,
             "allowAllFiles": buffers.isAllowAllFiles(),
             "approvedRoots": buffers.currentApprovedRoots(),
+            "projectRoots": listUserProjectRoots(),
+            "openedFiles": listOpenedFiles().map { $0.toDictionary() },
             "environment": envInfo.toDictionary(),
         ])
+    }
+
+    private func handleOpenViewMesh(_ args: [String: Any]) throws -> StageToolResult {
+        guard let path = args["path"] as? String else {
+            throw LamHostError.invalidRequest("open_view_mesh requires 'path'")
+        }
+        let resolved = try buffers.resolveApprovedPath(path)
+        let mesh = try StageMeshLoader.load(path: resolved, into: buffers)
+        let name = URL(fileURLWithPath: resolved).lastPathComponent
+        let reqId = args["id"] as? String
+        let title = (args["title"] as? String) ?? name
+        let width = (args["width"] as? NSNumber)?.intValue ?? 860
+        let height = (args["height"] as? NSNumber)?.intValue ?? 640
+        let focus = (args["focus"] as? Bool) ?? false
+        let (renderer, created) = try views.openOrGetView(
+            id: reqId,
+            title: title,
+            width: width,
+            height: height,
+            stealFocus: focus
+        )
+        renderer.setMesh(mesh)
+        var out = mesh.toDictionary()
+        out["id"] = renderer.id
+        out["created"] = created
+        out["title"] = title
+        return .json(out)
     }
 
     private func handleLoadFile(_ args: [String: Any]) throws -> StageToolResult {

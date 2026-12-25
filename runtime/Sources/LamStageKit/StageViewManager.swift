@@ -247,6 +247,7 @@ public final class StageViewManager: @unchecked Sendable {
     // MainActor-only window state
     @MainActor private var windows: [String: StageViewWindowController] = [:]
     @MainActor private var cascadeIndex: Int = 0
+    @MainActor private weak var hubWindow: NSWindow?
 
     public init(
         device: MTLDevice,
@@ -262,6 +263,18 @@ public final class StageViewManager: @unchecked Sendable {
         self.shaderEngine = StageShaderEngine(device: device)
         self.pipelines = try StageSharedPipelines(device: device)
         self.guiEnabled = guiEnabled
+    }
+
+    @MainActor
+    public func registerHubWindow(_ window: NSWindow?) {
+        self.hubWindow = window
+    }
+
+    public func focusView(id: String) {
+        guard guiEnabled else { return }
+        Task { @MainActor in
+            self.windows[id]?.show(stealFocus: true)
+        }
     }
 
     public func openOrGetView(
@@ -417,8 +430,9 @@ public final class StageViewManager: @unchecked Sendable {
         lock.unlock()
         guard stillOpen else { return }
 
-        let workArea = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let workArea = availableAreaForViews(screenFrame: screenFrame)
 
         let w = min(CGFloat(width), max(320, workArea.width - 24))
         let h = min(CGFloat(height), max(240, workArea.height - 24))
@@ -445,11 +459,28 @@ public final class StageViewManager: @unchecked Sendable {
     }
 
     @MainActor
+    private func availableAreaForViews(screenFrame: NSRect) -> NSRect {
+        guard let hub = hubWindow, hub.isVisible, hub.frame.intersects(screenFrame) else {
+            return screenFrame
+        }
+        let leftSpace = hub.frame.minX - screenFrame.minX
+        let rightSpace = screenFrame.maxX - hub.frame.maxX
+        if leftSpace >= 480 && leftSpace >= rightSpace {
+            return NSRect(x: screenFrame.minX, y: screenFrame.minY, width: leftSpace - 10, height: screenFrame.height)
+        }
+        if rightSpace >= 480 {
+            return NSRect(x: hub.frame.maxX + 10, y: screenFrame.minY, width: rightSpace - 10, height: screenFrame.height)
+        }
+        return screenFrame
+    }
+
+    @MainActor
     private func tileWindowsOnMain(orderedIds: [String]) {
         let openWCs = orderedIds.compactMap { windows[$0] }
         guard !openWCs.isEmpty else { return }
-        let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let area = availableAreaForViews(screenFrame: screenFrame)
         let n = openWCs.count
         let cols = Int(ceil(sqrt(Double(n))))
         let rows = Int(ceil(Double(n) / Double(cols)))
@@ -468,14 +499,22 @@ public final class StageViewManager: @unchecked Sendable {
     }
 }
 
-// MARK: - Native AppKit Application Delegate (Multi-Window Stage Daemon)
+// MARK: - Native AppKit Application Delegate (Persistent Hub + Multi-Window Views)
 
 @MainActor
 public final class StageAppDelegate: NSObject, NSApplicationDelegate {
     public let viewManager: StageViewManager
+    public let hubController: StageHubWindowController
+    private let startInBackground: Bool
 
-    public init(viewManager: StageViewManager) {
+    public init(
+        viewManager: StageViewManager,
+        hubController: StageHubWindowController,
+        startInBackground: Bool = false
+    ) {
         self.viewManager = viewManager
+        self.hubController = hubController
+        self.startInBackground = startInBackground
         super.init()
         setupMenus()
     }
@@ -491,6 +530,14 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
         let fileItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
+        let openFileItem = NSMenuItem(title: "Open File / 3D Model…", action: #selector(openFileMenuAction), keyEquivalent: "o")
+        openFileItem.target = self
+        fileMenu.addItem(openFileItem)
+        let addFolderItem = NSMenuItem(title: "Add Project Folder…", action: #selector(addFolderMenuAction), keyEquivalent: "o")
+        addFolderItem.keyEquivalentModifierMask = [.command, .shift]
+        addFolderItem.target = self
+        fileMenu.addItem(addFolderItem)
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let closeAll = NSMenuItem(title: "Close All Views", action: #selector(closeAllViewsAction), keyEquivalent: "w")
         closeAll.keyEquivalentModifierMask = [.command, .shift]
@@ -501,6 +548,9 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
+        let showHub = NSMenuItem(title: "Show Stage Hub", action: #selector(showHubAction), keyEquivalent: "0")
+        showHub.target = self
+        viewMenu.addItem(showHub)
         let tile = NSMenuItem(title: "Tile Open Views", action: #selector(tileViewsAction), keyEquivalent: "t")
         tile.keyEquivalentModifierMask = [.command, .shift]
         tile.target = self
@@ -531,9 +581,30 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
         app.run()
     }
 
-    // Keep multi-window daemon alive even after all output windows are closed with Cmd+W; quit with Cmd+Q.
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        viewManager.registerHubWindow(hubController.window)
+        hubController.show(stealFocus: !startInBackground)
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            hubController.show(stealFocus: true)
+        }
+        return true
+    }
+
+    // Keep stage alive even if windows are closed with Cmd+W; re-open Hub via Dock icon or Cmd+0, quit with Cmd+Q.
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    @objc private func openFileMenuAction() {
+        hubController.show(stealFocus: true)
+        hubController.openFileAction()
+    }
+    @objc private func addFolderMenuAction() {
+        hubController.show(stealFocus: true)
+        hubController.addFolderAction()
+    }
+    @objc private func showHubAction() { hubController.show(stealFocus: true) }
     @objc private func tileViewsAction() { _ = viewManager.tileViews() }
     @objc private func closeAllViewsAction() { _ = viewManager.closeAllViews() }
 }

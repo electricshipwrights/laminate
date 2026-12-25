@@ -2,20 +2,180 @@ import Darwin
 import Foundation
 import LamCore
 
+/// Default cache directory for `lam-stage` runtime state (socket, session registry, PSO cache).
+public func defaultStageCacheDir() -> URL {
+    let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        ?? URL(fileURLWithPath: "/tmp")
+    return base.appendingPathComponent("lam-stage", isDirectory: true)
+}
+
 /// Default user-only Unix domain socket path (`chmod 0600`).
 public func defaultStageSocketPath() -> String {
     if let env = ProcessInfo.processInfo.environment["LAM_STAGE_SOCKET"], !env.isEmpty {
         return env
     }
-    let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-        ?? URL(fileURLWithPath: "/tmp")
-    let dir = base.appendingPathComponent("lam-stage", isDirectory: true)
+    let dir = defaultStageCacheDir()
     let candidate = dir.appendingPathComponent("stage.sock").path
     if candidate.utf8.count <= 96 {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return candidate
     }
     return "/tmp/lam-stage-\(Darwin.getuid()).sock"
+}
+
+/// Unique per-session socket path when a second `lam-stage` instance launches alongside an existing one.
+public func sessionStageSocketPath(code: String) -> String {
+    let slug = StageSessionRegistry.normalizeCode(code).lowercased().replacingOccurrences(of: "-", with: "")
+    let dir = defaultStageCacheDir()
+    let candidate = dir.appendingPathComponent("stage-\(slug).sock").path
+    if candidate.utf8.count <= 96 {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return candidate
+    }
+    return "/tmp/lam-stage-\(slug).sock"
+}
+
+// MARK: - Pairing Code Session Registry
+
+public struct StageSessionInfo: Codable, Sendable, Equatable {
+    public let code: String
+    public let socketPath: String
+    public let pid: Int32
+    public let cwd: String
+    public let startedAt: Double
+
+    public init(code: String, socketPath: String, pid: Int32, cwd: String, startedAt: Double = Date().timeIntervalSince1970) {
+        self.code = code
+        self.socketPath = socketPath
+        self.pid = pid
+        self.cwd = cwd
+        self.startedAt = startedAt
+    }
+}
+
+/// Tracks active local `lam-stage` GUI instances by short human-friendly pairing code (e.g. `K7M-429`),
+/// allowing any MCP agent to connect to a specific Stage window via `connect_stage(code)` or `--code`.
+public enum StageSessionRegistry {
+    private static let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+
+    public static func defaultSessionsDir() -> URL {
+        defaultStageCacheDir().appendingPathComponent("sessions", isDirectory: true)
+    }
+
+    public static func generateCode() -> String {
+        var chars: [Character] = []
+        chars.reserveCapacity(6)
+        for _ in 0..<6 {
+            let idx = Int.random(in: 0..<alphabet.count)
+            chars.append(alphabet[idx])
+        }
+        return "\(String(chars[0..<3]))-\(String(chars[3..<6]))"
+    }
+
+    public static func normalizeCode(_ raw: String) -> String {
+        let stripped = raw.uppercased().filter { $0.isLetter || $0.isNumber }
+        if stripped.count == 6 {
+            let i = stripped.index(stripped.startIndex, offsetBy: 3)
+            return "\(stripped[..<i])-\(stripped[i...])"
+        }
+        return stripped
+    }
+
+    @discardableResult
+    public static func register(
+        code: String,
+        socketPath: String,
+        cwd: String = FileManager.default.currentDirectoryPath,
+        sessionsDir: URL = defaultSessionsDir()
+    ) throws -> StageSessionInfo {
+        let fm = FileManager.default
+        try fm.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+        pruneDeadSessions(in: sessionsDir)
+
+        let norm = normalizeCode(code)
+        let info = StageSessionInfo(
+            code: norm,
+            socketPath: socketPath,
+            pid: Darwin.getpid(),
+            cwd: cwd
+        )
+        let url = sessionsDir.appendingPathComponent("\(norm).json")
+        let data = try JSONEncoder().encode(info)
+        try data.write(to: url, options: .atomic)
+        _ = Darwin.chmod(url.path, 0o600)
+        return info
+    }
+
+    public static func unregister(code: String, sessionsDir: URL = defaultSessionsDir()) {
+        let norm = normalizeCode(code)
+        let url = sessionsDir.appendingPathComponent("\(norm).json")
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    public static func lookup(code: String, sessionsDir: URL = defaultSessionsDir()) -> StageSessionInfo? {
+        let norm = normalizeCode(code)
+        guard !norm.isEmpty else { return nil }
+        let url = sessionsDir.appendingPathComponent("\(norm).json")
+        guard let data = try? Data(contentsOf: url),
+              let info = try? JSONDecoder().decode(StageSessionInfo.self, from: data) else {
+            return nil
+        }
+        guard isSessionAlive(info) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return info
+    }
+
+    public static func listActive(sessionsDir: URL = defaultSessionsDir()) -> [StageSessionInfo] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        var active: [StageSessionInfo] = []
+        for url in files where url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let info = try? JSONDecoder().decode(StageSessionInfo.self, from: data) else {
+                continue
+            }
+            if isSessionAlive(info) {
+                active.append(info)
+            } else {
+                try? fm.removeItem(at: url)
+            }
+        }
+        return active.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    private static func pruneDeadSessions(in sessionsDir: URL) {
+        _ = listActive(sessionsDir: sessionsDir)
+    }
+
+    private static func isSessionAlive(_ info: StageSessionInfo) -> Bool {
+        if info.pid > 0 {
+            let alive = (Darwin.kill(info.pid, 0) == 0) || (errno == EPERM)
+            if !alive { return false }
+        }
+        return StageSocketClient(socketPath: info.socketPath).isReachable()
+    }
+}
+
+// MARK: - Activity Telemetry for Hub Window
+
+public struct StageActivityEvent: Sendable {
+    public let timestamp: Date
+    public let tool: String
+    public let durationMs: Double
+    public let isError: Bool
+    public let detail: String?
+
+    public init(timestamp: Date = Date(), tool: String, durationMs: Double, isError: Bool, detail: String? = nil) {
+        self.timestamp = timestamp
+        self.tool = tool
+        self.durationMs = durationMs
+        self.isError = isError
+        self.detail = detail
+    }
 }
 
 // MARK: - POSIX Unix Socket Helpers
@@ -82,13 +242,18 @@ private func readLineData(fd: Int32, buffer: inout Data) -> Data? {
 public final class StageSocketServer: @unchecked Sendable {
     public let socketPath: String
     public let controller: StageController
+    public let sessionCode: String?
+    public var onClientConnected: (@Sendable (String?) -> Void)?
+    public var onActivity: (@Sendable (StageActivityEvent) -> Void)?
+
     private var listenFd: Int32 = -1
     private let acceptQueue = DispatchQueue(label: "lam.stage.socket.accept", qos: .userInitiated)
     private var stopped = false
 
-    public init(socketPath: String, controller: StageController) {
+    public init(socketPath: String, controller: StageController, sessionCode: String? = nil) {
         self.socketPath = socketPath
         self.controller = controller
+        self.sessionCode = sessionCode
     }
 
     public func start() throws {
@@ -150,6 +315,7 @@ public final class StageSocketServer: @unchecked Sendable {
     private final class CallBox: @unchecked Sendable {
         let args: [String: Any]
         var result: [String: Any] = [:]
+        var isError: Bool = false
         init(args: [String: Any]) { self.args = args }
     }
 
@@ -167,16 +333,48 @@ public final class StageSocketServer: @unchecked Sendable {
             let box = CallBox(args: req["arguments"] as? [String: Any] ?? [:])
             let sem = DispatchSemaphore(value: 0)
             let ctrl = self.controller
+            let t0 = Date()
+            let clientLabel = box.args["client"] as? String
             Task {
                 if tool == "__instructions__" {
                     box.result = ["instructions": ctrl.dynamicMcpInstructions()]
+                } else if tool == "__hello__" {
+                    var info: [String: Any] = [
+                        "ok": true,
+                        "gpuName": ctrl.device.name,
+                        "socketPath": self.socketPath,
+                    ]
+                    if let code = self.sessionCode { info["code"] = code }
+                    box.result = info
                 } else {
                     let res = await ctrl.callTool(name: tool, arguments: box.args)
+                    box.isError = res.isError
                     box.result = res.toDictionary()
                 }
                 sem.signal()
             }
             sem.wait()
+            let elapsedMs = Date().timeIntervalSince(t0) * 1000.0
+            if tool == "__hello__" || tool == "__instructions__" {
+                onClientConnected?(clientLabel)
+                if tool == "__hello__" {
+                    onActivity?(StageActivityEvent(
+                        tool: "connected",
+                        durationMs: elapsedMs,
+                        isError: false,
+                        detail: clientLabel ?? "MCP client"
+                    ))
+                }
+            } else {
+                onClientConnected?(nil)
+                let detail = (box.args["id"] as? String) ?? (box.args["bundle"] as? String) ?? (box.args["path"] as? String)
+                onActivity?(StageActivityEvent(
+                    tool: tool,
+                    durationMs: elapsedMs,
+                    isError: box.isError,
+                    detail: detail
+                ))
+            }
             sendJSONLine(fd: fd, obj: box.result)
         }
     }

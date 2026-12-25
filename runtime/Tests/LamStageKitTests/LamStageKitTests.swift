@@ -242,6 +242,7 @@ final class LamStageKitTests: XCTestCase {
         let listReply = await mcp.handleMessage(["jsonrpc": "2.0", "id": 2, "method": "tools/list"])
         let tools = try XCTUnwrap((listReply?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         let toolNames = Set(tools.compactMap { $0["name"] as? String })
+        XCTAssertTrue(toolNames.contains("connect_stage"))
         XCTAssertTrue(toolNames.contains("open_view_shader"))
         XCTAssertTrue(toolNames.contains("open_view_kernel"))
         XCTAssertTrue(toolNames.contains("list_views"))
@@ -365,6 +366,199 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertNotNil(bufs["pool"])
         XCTAssertNotNil(bufs["slots"])
         XCTAssertNotNil(bufs["coarse"])
+    }
+
+    func testSessionCodeRegistryAndConnectStageSwitching() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sessionsDir = tmp.appendingPathComponent("sessions", isDirectory: true)
+
+        // Start two independent StageSocketServer instances with distinct pairing codes
+        let ctrlA = try StageController(config: StageConfig(allowRoots: [tmp.path]))
+        let ctrlB = try StageController(config: StageConfig(allowRoots: [tmp.path]))
+        let sockA = "/tmp/lam_stage_a_\(UUID().uuidString.prefix(8)).sock"
+        let sockB = "/tmp/lam_stage_b_\(UUID().uuidString.prefix(8)).sock"
+        let codeA = StageSessionRegistry.generateCode()
+        let codeB = StageSessionRegistry.generateCode()
+
+        final class ConnectFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _labels: [String] = []
+            func record(_ s: String) { lock.lock(); _labels.append(s); lock.unlock() }
+            var labels: [String] { lock.lock(); defer { lock.unlock() }; return _labels }
+        }
+        let flagA = ConnectFlag()
+        let srvA = StageSocketServer(socketPath: sockA, controller: ctrlA, sessionCode: codeA)
+        srvA.onClientConnected = { flagA.record($0 ?? "anon") }
+        let srvB = StageSocketServer(socketPath: sockB, controller: ctrlB, sessionCode: codeB)
+        try srvA.start()
+        try srvB.start()
+        defer {
+            StageSessionRegistry.unregister(code: codeA, sessionsDir: sessionsDir)
+            StageSessionRegistry.unregister(code: codeB, sessionsDir: sessionsDir)
+            srvA.stop()
+            srvB.stop()
+        }
+
+        _ = try StageSessionRegistry.register(code: codeA, socketPath: sockA, cwd: "/tmp/projA", sessionsDir: sessionsDir)
+        _ = try StageSessionRegistry.register(code: codeB, socketPath: sockB, cwd: "/tmp/projB", sessionsDir: sessionsDir)
+        XCTAssertEqual(StageSessionRegistry.listActive(sessionsDir: sessionsDir).count, 2)
+
+        // Create MCP server starting on an unconnected socket, then pair to Stage A via lowercase/un-dashed code
+        let backend = SocketStageBackend(
+            client: StageSocketClient(socketPath: "/tmp/lam_stage_unused.sock"),
+            autoLaunchArgs: nil,
+            sessionsDir: sessionsDir
+        )
+        let mcp = StageMCPServer(backend: backend)
+        _ = await mcp.handleMessage([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": "2024-11-05", "clientInfo": ["name": "claude-code"]],
+        ])
+
+        let unDashedA = codeA.replacingOccurrences(of: "-", with: "").lowercased()
+        let connA = await mcp.handleMessage([
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": ["name": "connect_stage", "arguments": ["code": unDashedA]],
+        ])
+        let connARes = try XCTUnwrap(connA?["result"] as? [String: Any])
+        XCTAssertEqual(connARes["isError"] as? Bool, false)
+        XCTAssertTrue(flagA.labels.contains("claude-code"))
+
+        // Open a view on Stage A
+        _ = await mcp.handleMessage([
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": [
+                "name": "open_view_shader",
+                "arguments": [
+                    "id": "only_on_a",
+                    "msl": "kernel void shade(constant LamPaneFrame& frame [[buffer(0)]], texture2d<float, access::write> outTex [[texture(0)]], uint2 gid [[thread_position_in_grid]]) { if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return; outTex.write(float4(1,0,0,1), gid); }",
+                ],
+            ],
+        ])
+        XCTAssertEqual(ctrlA.views.listSummaries().map(\.id), ["only_on_a"])
+        XCTAssertTrue(ctrlB.views.listSummaries().isEmpty)
+
+        // Switch live to Stage B via connect_stage(codeB)
+        let connB = await mcp.handleMessage([
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": ["name": "connect_stage", "arguments": ["code": codeB]],
+        ])
+        let connBRes = try XCTUnwrap(connB?["result"] as? [String: Any])
+        XCTAssertEqual(connBRes["isError"] as? Bool, false)
+
+        let listB = await mcp.handleMessage([
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": ["name": "list_views", "arguments": [:]],
+        ])
+        let listBRes = try XCTUnwrap(listB?["result"] as? [String: Any])
+        let listBContent = try XCTUnwrap((listBRes["content"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(listBContent.contains("\"views\":[]"))
+
+        // Bogus pairing code returns error listing active codes
+        let badConn = await mcp.handleMessage([
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": ["name": "connect_stage", "arguments": ["code": "ZZZ-999"]],
+        ])
+        let badRes = try XCTUnwrap(badConn?["result"] as? [String: Any])
+        XCTAssertEqual(badRes["isError"] as? Bool, true)
+        let badText = try XCTUnwrap((badRes["content"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(badText.contains(codeA) || badText.contains(codeB))
+    }
+
+    func testProjectRootsAndStlObjModelOpening() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let projDir = tmp.appendingPathComponent("my_hull_project", isDirectory: true)
+        // Put outsideDir outside /tmp and NSTemporaryDirectory() so StageConfig's default temp roots don't cover it
+        let outsideDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/lam_stage_outside_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outsideDir) }
+
+        // Write an ASCII STL triangle and an OBJ quad + a sibling secret file outside approved roots
+        let stlPath = outsideDir.appendingPathComponent("prism.stl").path
+        let stlSrc = """
+        solid prism
+          facet normal 0 0 1
+            outer loop
+              vertex -1 -1 0
+              vertex  1 -1 0
+              vertex  0  1 0.5
+            endloop
+          endfacet
+          facet normal 0 1 0
+            outer loop
+              vertex -1 -1 0
+              vertex  0  1 0.5
+              vertex  0  0 -1
+            endloop
+          endfacet
+        endsolid prism
+        """
+        try stlSrc.write(to: URL(fileURLWithPath: stlPath), atomically: true, encoding: .utf8)
+
+        let objPath = projDir.appendingPathComponent("plate.obj").path
+        let objSrc = """
+        v -1 -1 0
+        v  1 -1 0
+        v  1  1 0
+        v -1  1 0
+        f 1 2 3 4
+        """
+        try objSrc.write(to: URL(fileURLWithPath: objPath), atomically: true, encoding: .utf8)
+
+        let secretPath = outsideDir.appendingPathComponent("secret.bin").path
+        try Data([1, 2, 3, 4]).write(to: URL(fileURLWithPath: secretPath))
+
+        // Controller starts without either dir in allowRoots (only explicit empty subdir)
+        let startDir = tmp.appendingPathComponent("start", isDirectory: true)
+        try FileManager.default.createDirectory(at: startDir, withIntermediateDirectories: true)
+        let controller = try StageController(config: StageConfig(allowRoots: [startDir.path]))
+
+        // 1. Adding a project folder grants access and exposes it in stage_info
+        controller.addProjectRoot(projDir.path)
+        XCTAssertTrue(controller.listUserProjectRoots().contains(LamBufferTable.canonicalPath(projDir.path)))
+
+        // 2. Opening a single .stl file outside approved roots approves ONLY that file, parses triangles,
+        //    loads GPU buffers, opens an interactive 3D view, and renders a PNG snapshot!
+        let openedStl = try controller.openUserFile(stlPath)
+        XCTAssertEqual(openedStl.kind, "model_3d")
+        XCTAssertNotNil(openedStl.bufferIDs["positions"])
+        XCTAssertNotNil(openedStl.bufferIDs["normals"])
+        let stlViewId = try XCTUnwrap(openedStl.viewId)
+        XCTAssertTrue(controller.views.listSummaries().map(\.id).contains(stlViewId))
+
+        // Sibling file in outsideDir is STILL rejected!
+        let badLoad = await controller.callTool(name: "load_file", arguments: ["path": secretPath, "dtype": "u8"])
+        XCTAssertTrue(badLoad.isError)
+
+        // Snapshot of the 3D mesh view succeeds and returns valid PNG bytes
+        let snapStl = await controller.callTool(name: "snapshot", arguments: ["id": stlViewId, "width": 200, "height": 150])
+        XCTAssertFalse(snapStl.isError, snapStl.content.first?.text ?? "")
+        let pngBytes = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snapStl.content[1].data)))
+        XCTAssertEqual(Array(pngBytes.prefix(8)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        // 3. Opening .obj via open_view_mesh MCP tool triangulates the quad into 2 triangles
+        let objRes = await controller.callTool(name: "open_view_mesh", arguments: ["path": objPath, "id": "obj_plate"])
+        XCTAssertFalse(objRes.isError, objRes.content.first?.text ?? "")
+        let objJson = try parseJSONText(objRes)
+        XCTAssertEqual(objJson["triangleCount"] as? Int, 2)
+        XCTAssertEqual(objJson["id"] as? String, "obj_plate")
+
+        // 4. stage_info & MCP instructions advertise both projectRoots and openedFiles
+        let infoRes = await controller.callTool(name: "stage_info", arguments: [:])
+        let infoJson = try parseJSONText(infoRes)
+        let openedList = try XCTUnwrap(infoJson["openedFiles"] as? [[String: Any]])
+        XCTAssertEqual(openedList.count, 1)
+        XCTAssertTrue(controller.dynamicMcpInstructions().contains("prism.stl"))
+
+        // 5. Removing opened file revokes exact-file approval
+        controller.removeOpenedFile(id: openedStl.id)
+        XCTAssertTrue(controller.listOpenedFiles().isEmpty)
+        XCTAssertThrowsError(try controller.buffers.resolveApprovedPath(stlPath))
     }
 
     private func parseJSONText(_ res: StageToolResult) throws -> [String: Any] {
