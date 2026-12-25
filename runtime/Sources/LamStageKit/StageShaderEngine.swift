@@ -74,6 +74,8 @@ public enum StageToneMapMode: String, Sendable {
 }
 
 public struct CompiledStageShader: @unchecked Sendable {
+    public var bundleName: String?
+    public var sourceDirectory: String?
     public let entry: String
     public let source: String
     public let pipeline: MTLComputePipelineState
@@ -86,6 +88,62 @@ public struct CompiledStageShader: @unchecked Sendable {
     public var exposure: Float
     public var animate: Bool
     public var idleSamples: Int
+}
+
+public struct StageShaderLampManifest: Codable, Sendable {
+    public let schemaVersion: Int
+    public let kind: String // "msl_shader"
+    public let bundleName: String
+    public let entry: String
+    public let raw: Bool
+    public let toneMap: String
+    public let exposure: Float
+    public let animate: Bool
+    public let idleSamples: Int
+    public let defaultUniforms: [Float]
+
+    public init(
+        bundleName: String,
+        entry: String = "shade",
+        raw: Bool = false,
+        toneMap: StageToneMapMode = .aces,
+        exposure: Float = 1.0,
+        animate: Bool = false,
+        idleSamples: Int = 8,
+        defaultUniforms: [Float] = []
+    ) {
+        self.schemaVersion = 1
+        self.kind = "msl_shader"
+        self.bundleName = bundleName
+        self.entry = entry
+        self.raw = raw
+        self.toneMap = toneMap.rawValue
+        self.exposure = exposure
+        self.animate = animate
+        self.idleSamples = max(1, min(64, idleSamples))
+        self.defaultUniforms = defaultUniforms
+    }
+}
+
+public struct StageLoadedShaderLamp: Sendable {
+    public let name: String
+    public let manifest: StageShaderLampManifest
+    public let sourceDirectory: String
+    public let compiled: CompiledStageShader
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "bundle": name,
+            "kind": manifest.kind,
+            "entry": manifest.entry,
+            "pluginDir": sourceDirectory,
+            "toneMap": manifest.toneMap,
+            "exposure": Double(manifest.exposure),
+            "animate": manifest.animate,
+            "idleSamples": manifest.idleSamples,
+            "compileMs": compiled.compileMs,
+        ]
+    }
 }
 
 public final class StageShaderEngine: @unchecked Sendable {
@@ -106,7 +164,9 @@ public final class StageShaderEngine: @unchecked Sendable {
         toneMap: StageToneMapMode = .aces,
         exposure: Float = 1.0,
         animate: Bool = false,
-        idleSamples: Int = 8
+        idleSamples: Int = 8,
+        bundleName: String? = nil,
+        sourceDirectory: String? = nil
     ) throws -> CompiledStageShader {
         let t0 = CFAbsoluteTimeGetCurrent()
         let needsPrelude = !raw && !source.contains("struct LamPaneFrame")
@@ -140,6 +200,8 @@ public final class StageShaderEngine: @unchecked Sendable {
 
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         return CompiledStageShader(
+            bundleName: bundleName,
+            sourceDirectory: sourceDirectory,
             entry: entry,
             source: source,
             pipeline: pso,
@@ -151,5 +213,127 @@ public final class StageShaderEngine: @unchecked Sendable {
             animate: animate,
             idleSamples: max(1, min(64, idleSamples))
         )
+    }
+}
+
+/// Manages MSL shader `.lamp` bundles (`manifest.json` with `"kind": "msl_shader"` + `kernels.metal`),
+/// so every on-the-fly shader compiles into a real, reloadable `.lamp` plugin on disk.
+public final class StageShaderLampRegistry: @unchecked Sendable {
+    public let engine: StageShaderEngine
+    private let lock = NSLock()
+    private var lamps: [String: StageLoadedShaderLamp] = [:]
+
+    public init(engine: StageShaderEngine) {
+        self.engine = engine
+    }
+
+    public static func isShaderLamp(directory: String) -> Bool {
+        let mfURL = URL(fileURLWithPath: directory).appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: mfURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["kind"] as? String) == "msl_shader" else {
+            return false
+        }
+        return true
+    }
+
+    public func allShaderLamps() -> [StageLoadedShaderLamp] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lamps.values.sorted { $0.name < $1.name }
+    }
+
+    public func shaderLamp(named name: String) -> StageLoadedShaderLamp? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lamps[name]
+    }
+
+    /// Compiles an MSL shader first (validating via Metal before touching disk), writes a `.lamp`
+    /// bundle (`manifest.json` + `kernels.metal`) to `outDir`, and loads it into the registry.
+    @discardableResult
+    public func compileAndLoadLamp(
+        bundleName: String,
+        source: String,
+        entry: String = "shade",
+        raw: Bool = false,
+        toneMap: StageToneMapMode = .aces,
+        exposure: Float = 1.0,
+        animate: Bool = false,
+        idleSamples: Int = 8,
+        defaultUniforms: [Float] = [],
+        outDir: URL
+    ) throws -> StageLoadedShaderLamp {
+        // Validate & compile first so errors never write a broken .lamp or clobber a working bundle.
+        _ = try engine.compile(
+            source: source,
+            entry: entry,
+            raw: raw,
+            toneMap: toneMap,
+            exposure: exposure,
+            animate: animate,
+            idleSamples: idleSamples
+        )
+
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let manifest = StageShaderLampManifest(
+            bundleName: bundleName,
+            entry: entry,
+            raw: raw,
+            toneMap: toneMap,
+            exposure: exposure,
+            animate: animate,
+            idleSamples: idleSamples,
+            defaultUniforms: defaultUniforms
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let mfData = try enc.encode(manifest)
+        try mfData.write(to: outDir.appendingPathComponent("manifest.json"), options: .atomic)
+        try source.write(to: outDir.appendingPathComponent("kernels.metal"), atomically: true, encoding: .utf8)
+
+        return try loadShaderLamp(directory: outDir.path)
+    }
+
+    /// Loads (or hot-reloads) an MSL shader `.lamp` bundle from disk.
+    @discardableResult
+    public func loadShaderLamp(directory: String) throws -> StageLoadedShaderLamp {
+        let canonDir = LamBufferTable.canonicalPath(directory)
+        let dirURL = URL(fileURLWithPath: canonDir)
+        let mfURL = dirURL.appendingPathComponent("manifest.json")
+        let mslURL = dirURL.appendingPathComponent("kernels.metal")
+        guard let mfData = try? Data(contentsOf: mfURL) else {
+            throw LamHostError.notFound("Missing manifest.json in shader .lamp '\(canonDir)'")
+        }
+        let manifest = try JSONDecoder().decode(StageShaderLampManifest.self, from: mfData)
+        guard manifest.kind == "msl_shader" else {
+            throw LamHostError.invalidRequest("'\(canonDir)' is not an msl_shader .lamp bundle")
+        }
+        guard let source = try? String(contentsOf: mslURL, encoding: .utf8) else {
+            throw LamHostError.notFound("Missing kernels.metal in shader .lamp '\(canonDir)'")
+        }
+        let toneMap = StageToneMapMode(rawValue: manifest.toneMap) ?? .aces
+        let compiled = try engine.compile(
+            source: source,
+            entry: manifest.entry,
+            raw: manifest.raw,
+            uniforms: manifest.defaultUniforms,
+            toneMap: toneMap,
+            exposure: manifest.exposure,
+            animate: manifest.animate,
+            idleSamples: manifest.idleSamples,
+            bundleName: manifest.bundleName,
+            sourceDirectory: canonDir
+        )
+        let loaded = StageLoadedShaderLamp(
+            name: manifest.bundleName,
+            manifest: manifest,
+            sourceDirectory: canonDir,
+            compiled: compiled
+        )
+        lock.lock()
+        lamps[manifest.bundleName] = loaded
+        lock.unlock()
+        return loaded
     }
 }

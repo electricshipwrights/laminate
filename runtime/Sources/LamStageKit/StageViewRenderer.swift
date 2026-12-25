@@ -617,6 +617,21 @@ public final class StageViewRenderer: @unchecked Sendable {
         needsComposite = true
     }
 
+    public func reloadShaderLampIfMatching(_ lamp: StageLoadedShaderLamp) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .shader(let current) = content, current.bundleName == lamp.name else { return }
+        var updated = lamp.compiled
+        updated.bufferIDs = current.bufferIDs
+        if !current.uniforms.isEmpty {
+            updated.uniforms = current.uniforms
+        }
+        content = .shader(updated)
+        sampleCount = 0
+        needsRender = true
+        needsComposite = true
+    }
+
     public func setCamera(_ cam: StageOrbitCamera, setAsDefault: Bool = true) {
         lock.lock()
         self.camera = cam

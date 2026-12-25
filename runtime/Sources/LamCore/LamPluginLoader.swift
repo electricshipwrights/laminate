@@ -30,6 +30,7 @@ public final class LamLoadedBundle: @unchecked Sendable {
     public let device: MTLDevice
     public let pipelines: [MTLComputePipelineState]
     public let psoPointers: [UnsafeRawPointer?]
+    public let sourceDirectory: String?
     private let dylibHandle: UnsafeMutableRawPointer?
     private let tempDylibPath: String?
 
@@ -39,6 +40,7 @@ public final class LamLoadedBundle: @unchecked Sendable {
         descriptor: UnsafePointer<LamBundleDesc>,
         device: MTLDevice,
         pipelines: [MTLComputePipelineState],
+        sourceDirectory: String?,
         dylibHandle: UnsafeMutableRawPointer?,
         tempDylibPath: String?
     ) {
@@ -48,6 +50,7 @@ public final class LamLoadedBundle: @unchecked Sendable {
         self.device = device
         self.pipelines = pipelines
         self.psoPointers = pipelines.map { UnsafeRawPointer(Unmanaged.passUnretained($0 as AnyObject).toOpaque()) }
+        self.sourceDirectory = sourceDirectory
         self.dylibHandle = dylibHandle
         self.tempDylibPath = tempDylibPath
     }
@@ -137,7 +140,8 @@ public final class LamPluginLoader: @unchecked Sendable {
             throw LamHostError.abiMismatch("lam_bundle_descriptor() returned NULL")
         }
 
-        let loaded = try register(descriptor: desc, metalSource: metalSource, dylibHandle: handle, tempDylibPath: tmpPath)
+        let canonDir = LamBufferTable.canonicalPath(directory)
+        let loaded = try register(descriptor: desc, metalSource: metalSource, sourceDirectory: canonDir, dylibHandle: handle, tempDylibPath: tmpPath)
         transferredTempPath = true
         return loaded
     }
@@ -145,12 +149,13 @@ public final class LamPluginLoader: @unchecked Sendable {
     /// Registers a statically linked bundle (for standalone `.app` targets).
     @discardableResult
     public func registerStaticBundle(descriptor: UnsafePointer<LamBundleDesc>, metalSource: String) throws -> LamLoadedBundle {
-        return try register(descriptor: descriptor, metalSource: metalSource, dylibHandle: nil, tempDylibPath: nil)
+        return try register(descriptor: descriptor, metalSource: metalSource, sourceDirectory: nil, dylibHandle: nil, tempDylibPath: nil)
     }
 
     private func register(
         descriptor: UnsafePointer<LamBundleDesc>,
         metalSource: String,
+        sourceDirectory: String?,
         dylibHandle: UnsafeMutableRawPointer?,
         tempDylibPath: String?
     ) throws -> LamLoadedBundle {
@@ -180,6 +185,7 @@ public final class LamPluginLoader: @unchecked Sendable {
             descriptor: descriptor,
             device: device,
             pipelines: pipelines,
+            sourceDirectory: sourceDirectory,
             dylibHandle: dylibHandle,
             tempDylibPath: tempDylibPath
         )

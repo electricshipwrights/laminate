@@ -99,6 +99,27 @@ public struct StageConfig: Sendable {
     }
 }
 
+public struct StageLoadedLampSummary: Sendable {
+    public let name: String
+    public let kind: String // "laminate" | "msl_shader"
+    public let detail: String
+    public let sourceDirectory: String?
+    public let kernels: [String]
+    public let stageCount: Int
+
+    public func toDictionary() -> [String: Any] {
+        var d: [String: Any] = [
+            "bundle": name,
+            "kind": kind,
+            "detail": detail,
+            "kernels": kernels,
+            "stageCount": stageCount,
+        ]
+        if let sourceDirectory { d["pluginDir"] = sourceDirectory }
+        return d
+    }
+}
+
 public struct StageOpenedFile: Sendable {
     public let id: String
     public let name: String
@@ -146,6 +167,7 @@ public final class StageController: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
     public let loader: LamPluginLoader
+    public let shaderLamps: StageShaderLampRegistry
     public let buffers: LamBufferTable
     public let executor: LamExecutor
     public let views: StageViewManager
@@ -176,9 +198,14 @@ public final class StageController: @unchecked Sendable {
             buffers: buffers,
             guiEnabled: config.guiEnabled
         )
+        self.shaderLamps = StageShaderLampRegistry(engine: self.views.shaderEngine)
 
         for p in config.pluginPaths {
-            try loader.loadPlugin(directory: p)
+            if StageShaderLampRegistry.isShaderLamp(directory: p) {
+                _ = try self.shaderLamps.loadShaderLamp(directory: p)
+            } else {
+                _ = try self.loader.loadPlugin(directory: p)
+            }
         }
         self._envInfo = StageEnvironment.discover(
             explicitLamBin: config.lamBinary,
@@ -186,7 +213,7 @@ public final class StageController: @unchecked Sendable {
             allowRoots: self.buffers.currentApprovedRoots(),
             allowAllFiles: config.allowAllFiles,
             socketPath: config.socketPath,
-            loadedBundles: self.loader.allBundles().map { $0.name }.sorted()
+            loadedBundles: (self.loader.allBundles().map { $0.name } + self.shaderLamps.allShaderLamps().map { $0.name }).sorted()
         )
         // Track user-supplied project roots (excluding internal temp/cache roots)
         let ignored = Set([
@@ -203,6 +230,79 @@ public final class StageController: @unchecked Sendable {
     }
 
     // MARK: - Interactive Workspace Folders & Files (Hub UI + Agent Visibility)
+
+    public func listLoadedLamps() -> [StageLoadedLampSummary] {
+        var out: [StageLoadedLampSummary] = []
+        for b in loader.allBundles() {
+            let ks = b.manifest.kernelOrder
+            let preview = ks.prefix(3).joined(separator: ", ") + (ks.count > 3 ? ", …" : "")
+            out.append(StageLoadedLampSummary(
+                name: b.name,
+                kind: "laminate",
+                detail: "\(ks.count) kernel\(ks.count == 1 ? "" : "s")\(preview.isEmpty ? "" : " · \(preview)")",
+                sourceDirectory: b.sourceDirectory,
+                kernels: ks,
+                stageCount: b.pipelines.count
+            ))
+        }
+        for s in shaderLamps.allShaderLamps() {
+            out.append(StageLoadedLampSummary(
+                name: s.name,
+                kind: "msl_shader",
+                detail: "entry: \(s.manifest.entry)\(s.manifest.animate ? " · live" : "")",
+                sourceDirectory: s.sourceDirectory,
+                kernels: [s.manifest.entry],
+                stageCount: 1
+            ))
+        }
+        return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    @discardableResult
+    public func loadLamp(directory: String) throws -> StageLoadedLampSummary {
+        let canon = LamBufferTable.canonicalPath(directory)
+        if StageShaderLampRegistry.isShaderLamp(directory: canon) {
+            let loaded = try shaderLamps.loadShaderLamp(directory: canon)
+            views.reloadShaderLamp(loaded)
+            refreshEnvironmentDiscovery()
+            return StageLoadedLampSummary(
+                name: loaded.name,
+                kind: "msl_shader",
+                detail: "entry: \(loaded.manifest.entry)\(loaded.manifest.animate ? " · live" : "")",
+                sourceDirectory: loaded.sourceDirectory,
+                kernels: [loaded.manifest.entry],
+                stageCount: 1
+            )
+        } else {
+            let loaded = try loader.loadPlugin(directory: canon)
+            views.invalidateAll()
+            refreshEnvironmentDiscovery()
+            let ks = loaded.manifest.kernelOrder
+            let preview = ks.prefix(3).joined(separator: ", ") + (ks.count > 3 ? ", …" : "")
+            return StageLoadedLampSummary(
+                name: loaded.name,
+                kind: "laminate",
+                detail: "\(ks.count) kernel\(ks.count == 1 ? "" : "s")\(preview.isEmpty ? "" : " · \(preview)")",
+                sourceDirectory: loaded.sourceDirectory,
+                kernels: ks,
+                stageCount: loaded.pipelines.count
+            )
+        }
+    }
+
+    public func openShaderLampView(bundleName: String) throws {
+        guard let loaded = shaderLamps.shaderLamp(named: bundleName) else {
+            throw LamHostError.notFound("Shader .lamp '\(bundleName)' is not loaded")
+        }
+        let (renderer, _) = try views.openOrGetView(
+            id: loaded.name,
+            title: loaded.name,
+            width: 820,
+            height: 620,
+            stealFocus: true
+        )
+        renderer.setShader(loaded.compiled, hud: StageHudSpec(title: loaded.name, subtitle: "shader .lamp"))
+    }
 
     public func listUserProjectRoots() -> [String] {
         stateLock.lock()
@@ -261,15 +361,14 @@ public final class StageController: @unchecked Sendable {
         // Handle .lamp (and legacy .lamplugin) directory bundles directly
         if isDir.boolValue {
             if ext == "lamp" || ext == "lamplugin" {
-                let loaded = try loader.loadPlugin(directory: canon)
-                refreshEnvironmentDiscovery()
+                let loaded = try loadLamp(directory: canon)
                 let entry = StageOpenedFile(
                     id: UUID().uuidString.prefix(8).lowercased(),
                     name: name,
                     path: canon,
                     kind: "plugin",
                     byteLength: 0,
-                    summary: "bundle '\(loaded.name)' (\(loaded.manifest.kernelOrder.count) kernels)",
+                    summary: "bundle '\(loaded.name)' (\(loaded.detail))",
                     bufferIDs: [:],
                     viewId: nil,
                     pluginName: loaded.name
@@ -419,7 +518,7 @@ public final class StageController: @unchecked Sendable {
             allowRoots: self.buffers.currentApprovedRoots(),
             allowAllFiles: config.allowAllFiles,
             socketPath: config.socketPath,
-            loadedBundles: self.loader.allBundles().map { $0.name }.sorted()
+            loadedBundles: listLoadedLamps().map { $0.name }
         )
         stateLock.lock()
         self._envInfo = updated
@@ -433,13 +532,19 @@ public final class StageController: @unchecked Sendable {
     Each visualization opens in its own native macOS window (which the user can move across monitors, resize, full-screen with ^⌘F, keep around for comparison, or close with ⌘W).
     If the user gives you a 6-character pairing code from their Laminate Stage Hub window (e.g. "K7M-429"), call `connect_stage(code)` first to attach to that specific window.
 
+    Workflow — compile & load `.lamp` plugins for all physics and shaders:
+    - Every shader and physics kernel runs from a loaded `.lamp` plugin bundle (visible & reloadable in the Stage Hub).
+    - For Laminate physics/render kernels (`.lay`): call `compile_lay(bundle, path | source)` to compile & load `<bundle>.lamp`, then `open_view_kernel(bundle, kernel, ...)` or `run_kernel`.
+    - For new MSL compute shaders: call `compile_shader(bundle, msl, ...)` to compile & load `<bundle>.lamp`, then `open_view_shader(bundle, ...)` (or pass `msl` directly to `open_view_shader`, which compiles and loads `<bundle>.lamp` automatically).
+    - Call `load_plugin(path)` to load or hot-reload any `.lamp` bundle from disk.
+
     Window management best practices:
     - Call `open_view_kernel` or `open_view_shader` with a descriptive `id` (or omit `id` to spawn a fresh window).
     - Passing a new `id` (or omitting `id`) opens a new cascaded window without stealing keyboard focus from the user's terminal.
     - Passing an existing `id` updates that window live in place (great when iterating on a shader or updating a simulation).
     - Call `tile_views` to arrange open windows into a clean grid, `list_views` to see which windows the user kept open, and `snapshot(id)` to visually inspect any view as a PNG image.
 
-    On-the-fly MSL shader contract for `open_view_shader`:
+    On-the-fly MSL shader contract for `compile_shader` / `open_view_shader`:
     - The host auto-prepends `struct LamPaneFrame`, `lam_ray_dir(frame, gid)`, `lam_viridis(t)`, `lam_coolwarm(t)`, and `lam_turbo(t)`.
     - Bindings:
       - `constant LamPaneFrame& frame [[buffer(0)]]` (auto-updated with per-window orbit/pan/zoom camera, dims, jitter, time)
@@ -603,6 +708,23 @@ public final class StageController: @unchecked Sendable {
                 required: ["bundle"]
             ),
             toolDef(
+                name: "compile_shader",
+                description: "Compile an MSL compute shader into a .lamp plugin bundle (manifest.json + kernels.metal), load it into lam-stage, and hot-reload any open views using that bundle.",
+                properties: [
+                    "bundle": ["type": "string", "description": "Plugin bundle name (e.g. 'wave_field' or 'hull_slice')."],
+                    "msl": ["type": "string", "description": "Metal Shading Language compute shader source. Prelude with LamPaneFrame, lam_ray_dir, lam_viridis, lam_coolwarm, lam_turbo is auto-prepended unless raw=true."],
+                    "entry": ["type": "string", "description": "Compute kernel entry function name (default 'shade')."],
+                    "raw": ["type": "boolean", "description": "If true, do not prepend standard LamPaneFrame prelude."],
+                    "uniforms": ["type": "array", "items": ["type": "number"], "description": "Optional default float32 uniforms stored in the .lamp manifest."],
+                    "tone_map": ["type": "string", "enum": ["aces-narkowicz", "none"], "description": "Presentation tone mapping (default 'aces-narkowicz')."],
+                    "exposure": ["type": "number", "description": "ACES exposure multiplier (default 1.0)."],
+                    "animate": ["type": "boolean", "description": "If true, re-render continuously every display tick updating frame.right.w (time)."],
+                    "idle_samples": ["type": "integer", "description": "Progressive R2 SSAA sample count when static (default 8)."],
+                    "out_path": ["type": "string", "description": "Optional output .lamp directory path within approved roots (defaults to stage cache plugins dir)."],
+                ],
+                required: ["bundle", "msl"]
+            ),
+            toolDef(
                 name: "list_kernels",
                 description: "List loaded Laminate bundles, their kernels, input/output signatures, struct definitions, and @render contracts.",
                 properties: [
@@ -647,14 +769,15 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "open_view_shader",
-                description: "Compile an MSL compute shader in ~10 ms and open a new Metal output window (or hot-swap an existing window with the same `id`). On compile error, keeps any existing window intact and returns exact Metal compiler diagnostics.",
+                description: "Display a loaded shader .lamp plugin in a Metal output window (or compile `msl` into a .lamp bundle, load it, and open/update the window in one step). On compile error, keeps any existing .lamp and window intact and returns exact Metal compiler diagnostics.",
                 properties: [
                     "id": ["type": "string", "description": "Optional view window ID. Omit to spawn a new window; pass an existing ID to hot-swap that window in place."],
+                    "bundle": ["type": "string", "description": "Shader .lamp bundle name (loads an already-compiled shader .lamp when `msl` is omitted, or names the compiled .lamp when `msl` is provided)."],
                     "title": ["type": "string", "description": "Window title (also used as HUD title if hud.title is omitted)."],
                     "width": ["type": "integer", "description": "Initial window width in points (default 820)."],
                     "height": ["type": "integer", "description": "Initial window height in points (default 620)."],
                     "focus": ["type": "boolean", "description": "Bring window to keyboard focus (default false)."],
-                    "msl": ["type": "string", "description": "Metal Shading Language compute shader source. Prelude with LamPaneFrame, lam_ray_dir, lam_viridis, lam_coolwarm, lam_turbo is auto-prepended unless raw=true."],
+                    "msl": ["type": "string", "description": "Optional MSL compute shader source. When provided, compiles into a .lamp bundle and loads it before opening the view."],
                     "entry": ["type": "string", "description": "Compute kernel entry function name (default 'shade')."],
                     "raw": ["type": "boolean", "description": "If true, do not prepend standard LamPaneFrame prelude."],
                     "buffers": ["type": "array", "items": ["type": "string"], "description": "Ordered LamBuffer IDs bound to [[buffer(1)]], [[buffer(2)]], ..."],
@@ -663,10 +786,11 @@ public final class StageController: @unchecked Sendable {
                     "exposure": ["type": "number", "description": "ACES exposure multiplier (default 1.0)."],
                     "animate": ["type": "boolean", "description": "If true, re-render continuously every display tick updating frame.right.w (time)."],
                     "idle_samples": ["type": "integer", "description": "Progressive R2 SSAA sample count when static (default 8)."],
+                    "out_path": ["type": "string", "description": "Optional output .lamp directory path within approved roots when compiling `msl`."],
                     "camera": ["type": "object", "additionalProperties": true],
                     "hud": ["type": "object", "additionalProperties": true],
                 ],
-                required: ["msl"]
+                required: []
             ),
             toolDef(
                 name: "open_view_mesh",
@@ -794,6 +918,7 @@ public final class StageController: @unchecked Sendable {
             case "dispose_buffer": return try handleDisposeBuffer(args)
             case "load_plugin": return try handleLoadPlugin(args)
             case "compile_lay": return try await handleCompileLay(args)
+            case "compile_shader": return try handleCompileShader(args)
             case "list_kernels": return handleListKernels(args)
             case "run_kernel": return try await handleRunKernel(args)
             case "open_view_kernel": return try handleOpenViewKernel(args)
@@ -817,10 +942,12 @@ public final class StageController: @unchecked Sendable {
     // MARK: - Handlers
 
     private func handleStageInfo() -> StageToolResult {
-        .json([
+        let lamps = listLoadedLamps()
+        return .json([
             "gpuName": device.name,
             "views": views.listSummaries().map { $0.toDictionary() },
-            "bundles": loader.allBundles().map { $0.name }.sorted(),
+            "bundles": lamps.map { $0.name },
+            "plugins": lamps.map { $0.toDictionary() },
             "liveBuffers": buffers.liveCount,
             "allowAllFiles": buffers.isAllowAllFiles(),
             "approvedRoots": buffers.currentApprovedRoots(),
@@ -997,13 +1124,58 @@ public final class StageController: @unchecked Sendable {
             throw LamHostError.invalidRequest("load_plugin requires 'path'")
         }
         let resolved = try buffers.resolveApprovedPath(path)
-        let bundle = try loader.loadPlugin(directory: resolved)
-        views.invalidateAll()
-        return .json([
-            "bundle": bundle.name,
-            "kernels": bundle.manifest.kernelOrder,
-            "stageCount": bundle.pipelines.count,
-        ])
+        let loaded = try loadLamp(directory: resolved)
+        return .json(loaded.toDictionary())
+    }
+
+    private func sanitizeLampSlug(_ raw: String) -> String {
+        let cleaned = raw.lowercased().map { ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") ? $0 : "_" }
+        let s = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+        return s.isEmpty ? "shader" : String(s.prefix(48))
+    }
+
+    private func resolveShaderLampOutDir(bundleName: String, explicitOutPath: String?) throws -> URL {
+        if let outPath = explicitOutPath, !outPath.isEmpty {
+            let resolved = try buffers.resolveApprovedPath(outPath)
+            return URL(fileURLWithPath: resolved, isDirectory: true)
+        }
+        let slug = sanitizeLampSlug(bundleName)
+        return config.cacheDir
+            .appendingPathComponent("plugins", isDirectory: true)
+            .appendingPathComponent("\(slug).lamp", isDirectory: true)
+    }
+
+    private func handleCompileShader(_ args: [String: Any]) throws -> StageToolResult {
+        guard let bundleName = args["bundle"] as? String, !bundleName.isEmpty else {
+            throw LamHostError.invalidRequest("compile_shader requires 'bundle'")
+        }
+        guard let msl = args["msl"] as? String else {
+            throw LamHostError.invalidRequest("compile_shader requires 'msl'")
+        }
+        let entry = (args["entry"] as? String) ?? "shade"
+        let raw = (args["raw"] as? Bool) ?? false
+        let uniforms = ((args["uniforms"] as? [NSNumber]) ?? []).map { $0.floatValue }
+        let toneMap = (args["tone_map"] as? String).flatMap(StageToneMapMode.init(rawValue:)) ?? .aces
+        let exposure = (args["exposure"] as? NSNumber)?.floatValue ?? 1.0
+        let animate = (args["animate"] as? Bool) ?? false
+        let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
+        let outDir = try resolveShaderLampOutDir(bundleName: bundleName, explicitOutPath: args["out_path"] as? String)
+
+        let loaded = try shaderLamps.compileAndLoadLamp(
+            bundleName: bundleName,
+            source: msl,
+            entry: entry,
+            raw: raw,
+            toneMap: toneMap,
+            exposure: exposure,
+            animate: animate,
+            idleSamples: idleSamples,
+            defaultUniforms: uniforms,
+            outDir: outDir
+        )
+        views.reloadShaderLamp(loaded)
+        refreshEnvironmentDiscovery()
+        return .json(loaded.toDictionary())
     }
 
     private func handleCompileLay(_ args: [String: Any]) async throws -> StageToolResult {
@@ -1046,15 +1218,10 @@ public final class StageController: @unchecked Sendable {
             throw LamHostError.metalFailure("lam compile failed (exit \(exitCode)):\n\(stderr)\n\(stdout)")
         }
 
-        let loaded = try loader.loadPlugin(directory: outDir.path)
-        views.invalidateAll()
-        return .json([
-            "bundle": loaded.name,
-            "pluginDir": outDir.path,
-            "kernels": loaded.manifest.kernelOrder,
-            "stageCount": loaded.pipelines.count,
-            "compileMs": compileMs,
-        ])
+        let loaded = try loadLamp(directory: outDir.path)
+        var res = loaded.toDictionary()
+        res["compileMs"] = compileMs
+        return .json(res)
     }
 
     private func handleListKernels(_ args: [String: Any]) -> StageToolResult {
@@ -1067,7 +1234,16 @@ public final class StageController: @unchecked Sendable {
                 out[b.name] = obj
             }
         }
-        return .json(["bundles": out])
+        var shaderOut: [String: Any] = [:]
+        for s in shaderLamps.allShaderLamps() {
+            if let f = filter, s.name != f { continue }
+            shaderOut[s.name] = s.toDictionary()
+        }
+        return .json([
+            "bundles": out,
+            "shaderLamps": shaderOut,
+            "plugins": listLoadedLamps().filter { filter == nil || $0.name == filter }.map { $0.toDictionary() },
+        ])
     }
 
     private func handleRunKernel(_ args: [String: Any]) async throws -> StageToolResult {
@@ -1182,40 +1358,80 @@ public final class StageController: @unchecked Sendable {
     }
 
     private func handleOpenViewShader(_ args: [String: Any]) throws -> StageToolResult {
-        guard let msl = args["msl"] as? String else {
-            throw LamHostError.invalidRequest("open_view_shader requires 'msl'")
-        }
-        let entry = (args["entry"] as? String) ?? "shade"
-        let raw = (args["raw"] as? Bool) ?? false
         let bufferIDs = (args["buffers"] as? [String]) ?? []
         for bid in bufferIDs { _ = try buffers.info(id: bid) }
-        let uniforms = ((args["uniforms"] as? [NSNumber]) ?? []).map { $0.floatValue }
-        let toneMap = (args["tone_map"] as? String).flatMap(StageToneMapMode.init(rawValue:)) ?? .aces
-        let exposure = (args["exposure"] as? NSNumber)?.floatValue ?? 1.0
-        let animate = (args["animate"] as? Bool) ?? false
-        let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
-
-        // Compile BEFORE opening/modifying any window so errors never spawn empty windows or clobber working ones
-        let compiled = try views.shaderEngine.compile(
-            source: msl,
-            entry: entry,
-            raw: raw,
-            bufferIDs: bufferIDs,
-            uniforms: uniforms,
-            toneMap: toneMap,
-            exposure: exposure,
-            animate: animate,
-            idleSamples: idleSamples
-        )
-
         let requestedId = args["id"] as? String
+        let explicitBundle = args["bundle"] as? String
+        let explicitTitle = (args["title"] as? String) ?? (args["hud"] as? [String: Any])?["title"] as? String
+
+        let loadedLamp: StageLoadedShaderLamp
+        let uniforms: [Float]
+
+        if let msl = args["msl"] as? String {
+            let entry = (args["entry"] as? String) ?? "shade"
+            let raw = (args["raw"] as? Bool) ?? false
+            uniforms = ((args["uniforms"] as? [NSNumber]) ?? []).map { $0.floatValue }
+            let toneMap = (args["tone_map"] as? String).flatMap(StageToneMapMode.init(rawValue:)) ?? .aces
+            let exposure = (args["exposure"] as? NSNumber)?.floatValue ?? 1.0
+            let animate = (args["animate"] as? Bool) ?? false
+            let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
+
+            let bundleName = explicitBundle
+                ?? requestedId
+                ?? explicitTitle.map { sanitizeLampSlug($0) }
+                ?? "shader_\(entry)"
+            let outDir = try resolveShaderLampOutDir(bundleName: bundleName, explicitOutPath: args["out_path"] as? String)
+
+            // Compile into a .lamp bundle and load it BEFORE opening/modifying any window
+            loadedLamp = try shaderLamps.compileAndLoadLamp(
+                bundleName: bundleName,
+                source: msl,
+                entry: entry,
+                raw: raw,
+                toneMap: toneMap,
+                exposure: exposure,
+                animate: animate,
+                idleSamples: idleSamples,
+                defaultUniforms: uniforms,
+                outDir: outDir
+            )
+            refreshEnvironmentDiscovery()
+        } else if let bundleName = explicitBundle, !bundleName.isEmpty {
+            guard let existing = shaderLamps.shaderLamp(named: bundleName) else {
+                throw LamHostError.notFound("Shader .lamp '\(bundleName)' is not loaded — compile it first with compile_shader or load_plugin")
+            }
+            loadedLamp = existing
+            if let rawU = args["uniforms"] as? [NSNumber] {
+                uniforms = rawU.map { $0.floatValue }
+            } else {
+                uniforms = existing.manifest.defaultUniforms
+            }
+        } else {
+            throw LamHostError.invalidRequest("open_view_shader requires 'bundle' (loaded shader .lamp) or 'msl'")
+        }
+
+        var compiled = loadedLamp.compiled
+        compiled.bufferIDs = bufferIDs
+        compiled.uniforms = uniforms
+        if let tmStr = args["tone_map"] as? String, let tm = StageToneMapMode(rawValue: tmStr) {
+            compiled.toneMap = tm
+        }
+        if let exp = (args["exposure"] as? NSNumber)?.floatValue {
+            compiled.exposure = exp
+        }
+        if let anim = args["animate"] as? Bool {
+            compiled.animate = anim
+        }
+        if let idle = (args["idle_samples"] as? NSNumber)?.intValue {
+            compiled.idleSamples = max(1, min(64, idle))
+        }
+
         var hud = parseHud(args["hud"] as? [String: Any])
-        let explicitTitle = (args["title"] as? String) ?? hud?.title
         if let explicitTitle, !explicitTitle.isEmpty {
             if hud == nil { hud = StageHudSpec(title: explicitTitle) }
             else if hud!.title.isEmpty { hud!.title = explicitTitle }
         }
-        let winTitle = explicitTitle ?? "MSL: \(entry)"
+        let winTitle = explicitTitle ?? loadedLamp.name
         let width = (args["width"] as? NSNumber)?.intValue
         let height = (args["height"] as? NSNumber)?.intValue
         let focus = (args["focus"] as? Bool) ?? false
@@ -1236,6 +1452,8 @@ public final class StageController: @unchecked Sendable {
             "id": renderer.id,
             "created": created,
             "title": winTitle,
+            "bundle": loadedLamp.name,
+            "pluginDir": loadedLamp.sourceDirectory,
             "entry": compiled.entry,
             "compileMs": compiled.compileMs,
             "animate": compiled.animate,

@@ -354,6 +354,13 @@ public final class StageViewManager: @unchecked Sendable {
         for r in list { r.invalidate() }
     }
 
+    public func reloadShaderLamp(_ lamp: StageLoadedShaderLamp) {
+        lock.lock()
+        let list = Array(renderers.values)
+        lock.unlock()
+        for r in list { r.reloadShaderLampIfMatching(lamp) }
+    }
+
     public func markAllNeedsComposite() {
         lock.lock()
         let list = Array(renderers.values)

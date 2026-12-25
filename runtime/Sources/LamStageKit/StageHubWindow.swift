@@ -19,6 +19,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private var recentEvents: [StageActivityEvent] = []
     private var lastRenderedViewSignature: String = ""
     private var lastRenderedWorkspaceSignature: String = ""
+    private var lastRenderedPluginsSignature: String = ""
 
     // UI elements
     private let statusDot = NSView()
@@ -27,6 +28,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private let copyFeedbackLabel = NSTextField(labelWithString: "")
     private let workspaceHeaderLabel = NSTextField(labelWithString: "PROJECT & FILES")
     private let workspaceStack = NSStackView()
+    private let pluginsHeaderLabel = NSTextField(labelWithString: ".LAMP PLUGINS (0)")
+    private let pluginsStack = NSStackView()
     private let viewsHeaderLabel = NSTextField(labelWithString: "OPEN VIEWS (0)")
     private let viewsStack = NSStackView()
     private let runtimeSummaryLabel = NSTextField(labelWithString: "")
@@ -60,8 +63,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
         let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let winW: CGFloat = 450
-        let winH: CGFloat = min(760, max(600, screen.height - 60))
+        let winW: CGFloat = 460
+        let winH: CGFloat = min(840, max(680, screen.height - 50))
         let frame = NSRect(
             x: screen.maxX - winW - 18,
             y: screen.maxY - winH - 18,
@@ -78,7 +81,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         window.title = "Laminate Stage"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0)
-        window.minSize = NSSize(width: 400, height: 540)
+        window.minSize = NSSize(width: 400, height: 600)
         window.isReleasedWhenClosed = false
 
         super.init()
@@ -151,6 +154,35 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         panel.beginSheetModal(for: window) { [weak self] resp in
             guard resp == .OK, let self else { return }
             self.handleDroppedOrSelectedURLs(panel.urls)
+        }
+    }
+
+    @objc public func loadLampAction() {
+        let panel = NSOpenPanel()
+        panel.title = "Load .lamp Plugin"
+        panel.message = "Select a compiled .lamp plugin bundle directory."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.beginSheetModal(for: window) { [weak self] resp in
+            guard resp == .OK, let self else { return }
+            var loadedCount = 0
+            var lastErr: String?
+            for url in panel.urls {
+                do {
+                    _ = try self.controller.loadLamp(directory: url.path)
+                    loadedCount += 1
+                } catch {
+                    lastErr = error.localizedDescription
+                }
+            }
+            if let err = lastErr {
+                self.showFeedback(err, isError: true)
+            } else if loadedCount > 0 {
+                self.showFeedback("Loaded \(loadedCount) .lamp plugin\(loadedCount == 1 ? "" : "s")")
+            }
+            self.refreshNow(force: true)
         }
     }
 
@@ -354,12 +386,49 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let wsScroll = makeScrollContainer(for: workspaceStack)
         wsCardStack.addArrangedSubview(wsScroll)
         wsScroll.widthAnchor.constraint(equalTo: wsCardStack.widthAnchor).isActive = true
-        wsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 96).isActive = true
+        wsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
 
         mainStack.addArrangedSubview(wsCard)
         wsCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
-        // 4. Open Views Card
+        // 4. Loaded .lamp Plugins Card
+        let pluginsCard = makeCard()
+        let pluginsCardStack = NSStackView()
+        pluginsCardStack.orientation = .vertical
+        pluginsCardStack.alignment = .leading
+        pluginsCardStack.spacing = 7
+        pluginsCardStack.translatesAutoresizingMaskIntoConstraints = false
+        pluginsCard.addSubview(pluginsCardStack)
+        pin(pluginsCardStack, inside: pluginsCard, inset: 10)
+
+        let pluginsTopRow = NSStackView()
+        pluginsTopRow.orientation = .horizontal
+        pluginsTopRow.alignment = .centerY
+        pluginsTopRow.spacing = 6
+        pluginsHeaderLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        pluginsHeaderLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
+        let pluginsSpacer = NSView()
+        pluginsSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        pluginsTopRow.addArrangedSubview(pluginsHeaderLabel)
+        pluginsTopRow.addArrangedSubview(pluginsSpacer)
+        pluginsTopRow.addArrangedSubview(makeActionButton("+ Load .lamp…", action: #selector(loadLampAction)))
+        pluginsCardStack.addArrangedSubview(pluginsTopRow)
+        pluginsTopRow.widthAnchor.constraint(equalTo: pluginsCardStack.widthAnchor).isActive = true
+
+        pluginsStack.orientation = .vertical
+        pluginsStack.alignment = .leading
+        pluginsStack.spacing = 5
+        pluginsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let pluginsScroll = makeScrollContainer(for: pluginsStack)
+        pluginsCardStack.addArrangedSubview(pluginsScroll)
+        pluginsScroll.widthAnchor.constraint(equalTo: pluginsCardStack.widthAnchor).isActive = true
+        pluginsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
+
+        mainStack.addArrangedSubview(pluginsCard)
+        pluginsCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+
+        // 5. Open Views Card
         let viewsCard = makeCard()
         let viewsCardStack = NSStackView()
         viewsCardStack.orientation = .vertical
@@ -503,8 +572,100 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     public func refreshNow(force: Bool) {
         updateConnectionBadge()
         updateWorkspace(force: force)
+        updateLoadedPlugins(force: force)
         updateOpenViews(force: force)
         updateRuntimeAndActivity()
+    }
+
+    private func updateLoadedPlugins(force: Bool) {
+        let lamps = controller.listLoadedLamps()
+        pluginsHeaderLabel.stringValue = ".LAMP PLUGINS (\(lamps.count))"
+
+        let sig = lamps.map { "\($0.name)|\($0.kind)|\($0.detail)|\($0.sourceDirectory ?? "")" }.joined(separator: ";")
+        guard force || sig != lastRenderedPluginsSignature else { return }
+        lastRenderedPluginsSignature = sig
+
+        for v in pluginsStack.arrangedSubviews {
+            pluginsStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+
+        if lamps.isEmpty {
+            let empty = NSTextField(wrappingLabelWithString: "No .lamp plugins loaded yet — compile a .lay or MSL shader via MCP, or load a .lamp bundle.")
+            empty.font = NSFont.systemFont(ofSize: 11)
+            empty.textColor = NSColor(calibratedWhite: 0.52, alpha: 1.0)
+            pluginsStack.addArrangedSubview(empty)
+            empty.widthAnchor.constraint(equalTo: pluginsStack.widthAnchor).isActive = true
+            return
+        }
+
+        for lamp in lamps {
+            let row = makePluginRow(lamp: lamp)
+            pluginsStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: pluginsStack.widthAnchor).isActive = true
+        }
+    }
+
+    private func makePluginRow(lamp: StageLoadedLampSummary) -> NSView {
+        let card = makeCard(
+            bg: NSColor(calibratedRed: 0.125, green: 0.145, blue: 0.18, alpha: 1.0),
+            border: NSColor(calibratedWhite: 1.0, alpha: 0.06),
+            radius: 6
+        )
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 7
+        row.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 5),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -5),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 7),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -7),
+        ])
+
+        let isShader = (lamp.kind == "msl_shader")
+        let badge = makeBadge(
+            isShader ? "MSL" : "LAY",
+            color: isShader
+                ? NSColor(calibratedRed: 0.52, green: 0.85, blue: 1.0, alpha: 1.0)
+                : NSColor(calibratedRed: 0.56, green: 0.90, blue: 0.64, alpha: 1.0)
+        )
+
+        let infoStack = NSStackView()
+        infoStack.orientation = .vertical
+        infoStack.alignment = .leading
+        infoStack.spacing = 1
+
+        let nameLbl = NSTextField(labelWithString: "\(lamp.name).lamp")
+        nameLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        nameLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
+        nameLbl.lineBreakMode = .byTruncatingTail
+        nameLbl.toolTip = lamp.sourceDirectory
+
+        let subLbl = NSTextField(labelWithString: lamp.detail)
+        subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
+        subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
+        subLbl.lineBreakMode = .byTruncatingTail
+
+        infoStack.addArrangedSubview(nameLbl)
+        infoStack.addArrangedSubview(subLbl)
+
+        let sp = NSView()
+        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        row.addArrangedSubview(badge)
+        row.addArrangedSubview(infoStack)
+        row.addArrangedSubview(sp)
+        if isShader {
+            row.addArrangedSubview(TaggedActionButton(title: "View", payload: lamp.name, target: self, action: #selector(openShaderLampAction(_:))))
+        }
+        if let dir = lamp.sourceDirectory {
+            row.addArrangedSubview(TaggedActionButton(title: "Reload", payload: dir, target: self, action: #selector(reloadLampAction(_:))))
+            row.addArrangedSubview(TaggedActionButton(title: "Show", payload: dir, target: self, action: #selector(revealPathAction(_:))))
+        }
+        return card
     }
 
     private func updateConnectionBadge() {
@@ -764,12 +925,12 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     private func updateRuntimeAndActivity() {
         let lamStatus = controller.envInfo.lamBinary != nil ? "lam ✓" : "lam —"
-        let bundles = controller.loader.allBundles().count
+        let plugins = controller.listLoadedLamps().count
         let bufs = controller.buffers.listInfos()
         let totalMB = Double(bufs.reduce(0) { $0 + $1.byteLength }) / (1024.0 * 1024.0)
         runtimeSummaryLabel.stringValue = String(
-            format: "%@  ·  %d plugins  ·  %d buffers (%.1f MB)",
-            lamStatus, bundles, bufs.count, totalMB
+            format: "%@  ·  %d .lamp  ·  %d buffers (%.1f MB)",
+            lamStatus, plugins, bufs.count, totalMB
         )
 
         for v in activityStack.arrangedSubviews {
@@ -904,6 +1065,29 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     @objc private func copyFilePathAction(_ sender: TaggedActionButton) {
         copyToPasteboard(sender.payload, feedback: "Copied path!")
+    }
+
+    @objc private func reloadLampAction(_ sender: TaggedActionButton) {
+        do {
+            let loaded = try controller.loadLamp(directory: sender.payload)
+            showFeedback("Reloaded \(loaded.name).lamp")
+        } catch {
+            showFeedback(error.localizedDescription, isError: true)
+        }
+        refreshNow(force: true)
+    }
+
+    @objc private func openShaderLampAction(_ sender: TaggedActionButton) {
+        do {
+            try controller.openShaderLampView(bundleName: sender.payload)
+        } catch {
+            showFeedback(error.localizedDescription, isError: true)
+        }
+        refreshNow(force: true)
+    }
+
+    @objc private func revealPathAction(_ sender: TaggedActionButton) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: sender.payload)])
     }
 }
 

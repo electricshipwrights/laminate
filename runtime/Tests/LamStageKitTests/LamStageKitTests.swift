@@ -112,6 +112,12 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertEqual(injObj["id"] as? String, "field_main")
         XCTAssertEqual(injObj["created"] as? Bool, true)
         XCTAssertEqual(injObj["entry"] as? String, "shade")
+        XCTAssertEqual(injObj["bundle"] as? String, "field_main")
+        let shaderLampDir = try XCTUnwrap(injObj["pluginDir"] as? String)
+        XCTAssertTrue(shaderLampDir.hasSuffix(".lamp"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shaderLampDir + "/manifest.json"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shaderLampDir + "/kernels.metal"))
+        XCTAssertTrue(controller.listLoadedLamps().contains { $0.name == "field_main" && $0.kind == "msl_shader" })
 
         // Injecting an invalid shader returns Metal compiler diagnostics without clobbering existing view or spawning a broken view
         let badShaderRes = await controller.callTool(name: "open_view_shader", arguments: [
@@ -559,6 +565,66 @@ final class LamStageKitTests: XCTestCase {
         controller.removeOpenedFile(id: openedStl.id)
         XCTAssertTrue(controller.listOpenedFiles().isEmpty)
         XCTAssertThrowsError(try controller.buffers.resolveApprovedPath(stlPath))
+    }
+
+    func testCompileShaderLampLoadAndHotReload() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path]))
+        let lampOut = tmp.appendingPathComponent("solid_color.lamp").path
+
+        let redMsl = """
+        kernel void shade(
+            constant LamPaneFrame& frame [[buffer(0)]],
+            texture2d<float, access::write> outTex [[texture(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;
+            outTex.write(float4(1.0f, 0.0f, 0.0f, 1.0f), gid);
+        }
+        """
+
+        // 1. Compile shader into an explicit .lamp bundle and load it
+        let compRes = await controller.callTool(name: "compile_shader", arguments: [
+            "bundle": "solid_color",
+            "msl": redMsl,
+            "tone_map": "none",
+            "out_path": lampOut,
+        ])
+        XCTAssertFalse(compRes.isError, compRes.content.first?.text ?? "")
+        let compObj = try parseJSONText(compRes)
+        XCTAssertEqual(compObj["bundle"] as? String, "solid_color")
+        XCTAssertEqual(compObj["kind"] as? String, "msl_shader")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lampOut + "/manifest.json"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lampOut + "/kernels.metal"))
+        XCTAssertTrue(controller.listLoadedLamps().contains { $0.name == "solid_color" })
+
+        // 2. Open view directly from the loaded shader .lamp (no inline msl needed!)
+        let openRes = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "v_lamp",
+            "bundle": "solid_color",
+        ])
+        XCTAssertFalse(openRes.isError, openRes.content.first?.text ?? "")
+
+        let snap1 = await controller.callTool(name: "snapshot", arguments: ["id": "v_lamp", "width": 240, "height": 180, "ssaa": 1])
+        let rep1 = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snap1.content[1].data)))))
+        let c1 = try XCTUnwrap(rep1.colorAt(x: 180, y: 140))
+        XCTAssertGreaterThan(c1.redComponent, 0.8)
+        XCTAssertLessThan(c1.greenComponent, 0.2)
+
+        // 3. Edit kernels.metal inside solid_color.lamp to green and hot-reload via load_plugin
+        let greenMsl = redMsl.replacingOccurrences(of: "float4(1.0f, 0.0f, 0.0f, 1.0f)", with: "float4(0.0f, 1.0f, 0.0f, 1.0f)")
+        try greenMsl.write(toFile: lampOut + "/kernels.metal", atomically: true, encoding: .utf8)
+
+        let reloadRes = await controller.callTool(name: "load_plugin", arguments: ["path": lampOut])
+        XCTAssertFalse(reloadRes.isError, reloadRes.content.first?.text ?? "")
+
+        let snap2 = await controller.callTool(name: "snapshot", arguments: ["id": "v_lamp", "width": 240, "height": 180, "ssaa": 1])
+        let rep2 = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snap2.content[1].data)))))
+        let c2 = try XCTUnwrap(rep2.colorAt(x: 180, y: 140))
+        XCTAssertGreaterThan(c2.greenComponent, 0.8)
+        XCTAssertLessThan(c2.redComponent, 0.2)
     }
 
     private func parseJSONText(_ res: StageToolResult) throws -> [String: Any] {

@@ -46,6 +46,7 @@ The Stage Hub window displays:
 - A live **6-character pairing code** (e.g. `K7M-429`) with **Copy Code** and **Copy Prompt** buttons — paste into your agent chat to attach to that specific window via `connect_stage(code)` (useful if you run multiple Stage windows side-by-side).
 - One-click **Copy `claude mcp add`**, **Copy `codex mcp add`**, and **Copy JSON** buttons pre-filled with the exact `lam-stage` binary path and configured project folders.
 - **Project & Files** picker (`+ Folder…` / `⌘⇧O`, `Open File / 3D…` / `⌘O`, or **drag-and-drop** onto the window) — add project directories on the fly or open `.stl`/`.obj` 3D models (instant native Metal 3D preview + GPU vertex/normal buffers), `.npy` arrays, SDF bricks, `.lamp` plugins, `.lay` files, or any other file to share directly with your agent.
+- **`.lamp` Plugins** list — shows all loaded Laminate (`.lay` → `.lamp`) and MSL shader `.lamp` plugins with one-click **Load `.lamp`…**, **View**, **Reload** (hot-reloads open views), and **Show** (reveal in Finder).
 - Live **Open Views** list (focus, tile, close), GPU buffer stats, and recent MCP tool activity.
 
 `lam-stage mcp` speaks stdio MCP (JSON-RPC 2.0) and connects over a user-only Unix socket
@@ -121,13 +122,14 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `load_file(path, dtype?)` — zero-copy load of `.bin` or NumPy `.npy` (auto dtype/shape) into `MTLBuffer`
   - `load_sdf_brick(base_path)` — loads `laminate-physics` format-v2 `<base>.{json,pool.bin,blocks.bin,coarse.bin}` in one call
   - `alloc_buffer`, `write_buffer`, `read_buffer`, `buffer_stats`, `save_buffer` (`.bin` / `.npy`), `list_buffers`, `dispose_buffer`
-- **Physics execution**:
-  - `load_plugin(path)` — load or hot-reload a `.lamp` plugin bundle
-  - `compile_lay(bundle, path | source)` — invoke `lam compile -target lamp` and hot-load live
+- **Physics & shader `.lamp` plugins**:
+  - `load_plugin(path)` — load or hot-reload any `.lamp` plugin bundle (Laminate or MSL shader) and refresh open views
+  - `compile_lay(bundle, path | source)` — invoke `lam compile -target lamp` and hot-load the resulting `.lamp` bundle
+  - `compile_shader(bundle, msl, entry?, tone_map?, exposure?, animate?, idle_samples?, uniforms?, out_path?)` — compile raw MSL into a `.lamp` bundle (`manifest.json` + `kernels.metal`), load it into the Stage Hub, and hot-reload open views
   - `list_kernels`, `run_kernel` (Metal or C99)
-- **Multi-window display & live shader injection**:
+- **Multi-window display**:
   - `open_view_kernel(id?, title?, width?, height?, focus?, bundle, kernel, buffers, params, render?, camera?, camera_paths?, quality?, hud?)`
-  - `open_view_shader(id?, title?, width?, height?, focus?, msl, entry?, buffers?, uniforms?, tone_map?, exposure?, animate?, idle_samples?, camera?, hud?)` — compiles raw MSL in ~10 ms via `MTLDevice.makeLibrary(source:)`, auto-prepending `LamPaneFrame` (camera/dims/jitter/time), `lam_ray_dir`, `lam_viridis`, `lam_coolwarm`, and `lam_turbo`. Compile errors preserve any existing working view and return exact Metal diagnostics.
+  - `open_view_shader(id?, bundle?, msl?, title?, width?, height?, focus?, entry?, buffers?, uniforms?, tone_map?, exposure?, animate?, idle_samples?, out_path?, camera?, hud?)` — display a loaded shader `.lamp` plugin (or compile `msl` into a `.lamp` bundle and load it first, ~10 ms via Metal, auto-prepending `LamPaneFrame`, `lam_ray_dir`, `lam_viridis`, `lam_coolwarm`, and `lam_turbo`). Compile errors preserve any existing `.lamp` and view and return exact Metal diagnostics.
   - `open_view_mesh(path, id?, title?, width?, height?, focus?)` — load a `.stl` (binary/ASCII) or `.obj` 3D mesh into GPU vertex/normal buffers and open a native interactive Metal 3D window.
   - `update_view_uniforms`, `set_view_camera`, `set_view_hud` (CoreText title, subtitle, metrics lines, colorbar legend)
   - `list_views`, `tile_views`, `close_view(id)`, `close_all_views`
