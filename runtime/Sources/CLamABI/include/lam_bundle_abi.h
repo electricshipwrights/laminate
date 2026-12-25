@@ -87,7 +87,7 @@ typedef struct LamBundleDesc {
     void        (*destroy_tape)(uint32_t kernel_index, void* tape);
 } LamBundleDesc;
 
-// Exported symbol for both statically linked bundles and dynamically loaded `.lamplugin` dylibs.
+// Exported symbol for both statically linked bundles and dynamically loaded `.lamp` dylibs.
 const LamBundleDesc* lam_bundle_descriptor(void);
 
 #ifdef __cplusplus

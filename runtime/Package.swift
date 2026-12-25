@@ -6,8 +6,9 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [
         .library(name: "CLamABI", targets: ["CLamABI"]),
-        .library(name: "LamHostKit", targets: ["LamHostKit"]),
-        .executable(name: "lam-app", targets: ["LamAppCLI"]),
+        .library(name: "LamCore", targets: ["LamCore"]),
+        .library(name: "LamStageKit", targets: ["LamStageKit"]),
+        .executable(name: "lam-stage", targets: ["LamStageCLI"]),
     ],
     targets: [
         .target(
@@ -16,25 +17,47 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
-            name: "LamHostKit",
+            name: "LamCore",
             dependencies: ["CLamABI"],
-            path: "Sources/LamHostKit",
+            path: "Sources/LamCore",
+            linkerSettings: [
+                .linkedFramework("Metal"),
+                .linkedFramework("QuartzCore"),
+            ]
+        ),
+        .target(
+            name: "LamStageKit",
+            dependencies: [
+                "LamCore",
+                "CLamABI",
+            ],
+            path: "Sources/LamStageKit",
             linkerSettings: [
                 .linkedFramework("AppKit"),
-                .linkedFramework("WebKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("AVKit"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("CoreVideo"),
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
             ]
         ),
         .executableTarget(
-            name: "LamAppCLI",
-            dependencies: ["LamHostKit"],
-            path: "Sources/LamAppCLI"
+            name: "LamStageCLI",
+            dependencies: ["LamStageKit", "LamCore"],
+            path: "Sources/LamStageCLI"
         ),
         .testTarget(
-            name: "LamHostKitTests",
-            dependencies: ["LamHostKit", "CLamABI"],
-            path: "Tests/LamHostKitTests"
+            name: "LamCoreTests",
+            dependencies: ["LamCore", "CLamABI"],
+            path: "Tests/LamCoreTests"
+        ),
+        .testTarget(
+            name: "LamStageKitTests",
+            dependencies: ["LamStageKit", "LamCore", "CLamABI"],
+            path: "Tests/LamStageKitTests"
         ),
     ]
 )

@@ -1,186 +1,161 @@
-# `lam-app` & `LamHostKit` (macOS Web UI Runtime)
+# Laminate macOS Runtime (`lam-stage` & `LamCore`)
 
-`lam-app` is a native macOS `WKWebView` + Metal host for web UIs backed by Laminate kernels. It
-embeds a single full-window `CAMetalLayer` underlay behind transparent `<lam-viewport>` cutouts,
-serves binary GPU buffer transfers over `lam-data://`, and dispatches compiled `.lamplugin`
-Metal/C99 kernel bundles with progressive R2 SSAA.
+A zero-dependency native macOS Metal runtime for Laminate:
 
-This guide covers running `lam-app` on macOS together with the Morphable `laminate-physics` hull
-studio and connecting an external AI agent harness (Claude Code, Codex, Gemini CLI, etc.) over MCP
-so the agent can inspect and modify the live UI and documents.
+- **`LamCore`** — Pure `Foundation` + `Metal` compute library (`CLamABI`, manifest decoding, COW
+  `MTLBuffer` table with root-scoped file IO, `.lamp` plugin `dlopen` loader, Metal/C99 kernel
+  executor).
+- **`lam-stage`** — Native macOS Metal physics & live-shader stage with a persistent **Stage Hub**
+  window (pairing code, one-click MCP setup, live open-views manager, and tool activity feed) plus
+  dynamic per-view Metal windows with CoreText HUD overlays and ~10 ms live MSL compile via
+  `MTLDevice.makeLibrary(source:)`. Every visualization opens in its own native macOS window that
+  you can move, resize, full-screen, tile, keep around, or close with `⌘W`.
 
 ---
 
 ## 1. Prerequisites (macOS)
 
-- **macOS 14+** on Apple Silicon (or Metal-capable Mac)
+- **macOS 15+** on Apple Silicon (or Metal-capable Mac)
 - **Xcode Command Line Tools** (`xcode-select --install`) — provides `swift`, `clang`, and Metal
-- **Go 1.22+** (`brew install go`) — for `lam compile -target web -plugin`
-- **Node.js 20+** (`brew install node`) — for Morphable + `morphable-connect` MCP bridge
-- **Python 3 + NumPy** (only if baking reference hull bricks in `laminate-physics`)
-
-Check out the three repositories as siblings (or override paths via `LAMINATE_DIR` and
-`LAMINATE_PHYSICS_DIR`):
-
-```bash
-mkdir -p ~/projects && cd ~/projects
-git clone https://github.com/electricshipwrights/laminate.git
-git clone https://github.com/electricshipwrights/laminate-physics.git
-git clone https://github.com/electricshipwrights/morphable-ui.git
-```
-
-Install dependencies and bake the reference SDF hull bricks (one-time, ~30–60 s):
-
-```bash
-cd ~/projects/laminate-physics
-python3 scripts/bake_reference_bricks.py
-
-cd ~/projects/morphable-ui
-git checkout feat/laminate-integration
-npm install
-```
+- **Go 1.22+** (`brew install go`) — for `lam compile -target lamp`
+- **Python 3 + NumPy** — only needed if baking reference hull bricks in `laminate-physics`
 
 ---
 
-## 2. Running `lam-app`
-
-### Option A: One-command launcher (Morphable + `laminate-physics`)
-
-From `~/projects/morphable-ui`:
-
-```bash
-npm --workspace=@morphable/example-laminate run lam-app
-```
-
-This script (`examples/laminate/scripts/run-lam-app.sh`):
-1. Compiles `laminate-physics/lam_sdf_brick/sdf_raymarch.lay` into a Metal `.lamplugin` bundle
-   (`/tmp/morphable-laminate-plugins/sdf_raymarch.lamplugin`, cached across runs).
-2. Builds `lam-app` via `swift build --product lam-app` in `laminate/runtime`.
-3. Starts Vite on `http://127.0.0.1:5173` (serving `/bricks/*` from
-   `laminate-physics/validation/bricks`) and opens `lam-app`.
-
-### Option B: Manual build & launch (any web UI or custom `.lamplugin`)
-
-1. Compile a Laminate `.lay` file into a `.lamplugin` bundle:
-
-```bash
-cd ~/projects/laminate
-go run ./cmd/lam compile -target web -plugin -bundle sdf_raymarch \
-  -out /tmp/sdf_raymarch.lamplugin \
-  ~/projects/laminate-physics/lam_sdf_brick/sdf_raymarch.lay
-```
-
-2. Build and launch `lam-app`:
+## 2. Build
 
 ```bash
 cd ~/projects/laminate/runtime
-swift build --product lam-app
-
-# Against a dev server (Vite, etc.):
-.build/debug/lam-app \
-  --url http://127.0.0.1:5173 \
-  --plugin /tmp/sdf_raymarch.lamplugin \
-  --watch \
-  --title "Laminate Physics Studio" \
-  --width 1400 --height 900
-
-# Or against a static production build (served over lam-app://app/):
-.build/debug/lam-app \
-  --web ~/projects/morphable-ui/examples/laminate/dist \
-  --plugin /tmp/sdf_raymarch.lamplugin
+swift build --product lam-stage
 ```
 
-Useful `lam-app` flags:
-- `--plugin <dir.lamplugin>` — load one or more compiled bundles (repeatable)
-- `--watch` — hot-reload `.lamplugin` dylibs automatically on rebuild
-- `--allow-root <dir>` — authorize directories for native zero-copy `buffer.loadFile`
-- `--headless` — run `WKWebView` without creating a window (useful for CI/smoke tests)
+Zero third-party SwiftPM dependencies and no WebKit — links only Apple system frameworks (`AppKit`,
+`Metal`, `QuartzCore`, `CoreGraphics`, `CoreText`).
 
 ---
 
-## 3. Connecting an Agent Harness via MCP (`morphable-connect`)
+## 3. Launch the Stage Hub & Connect via MCP
 
-Morphable includes a built-in stdio MCP server (`@morphable/connect`) that opens a local loopback
-WebSocket (`ws://127.0.0.1:19747/tab`) to the running app inside `lam-app`. Once paired, an
-external agent can inspect the workspace, edit documents, and author/update UI panels and plugins
-live (with full TypeScript typings for `laminateViewport`, `morph.ext.laminate`, and
-`morph.ext.hullBricks`).
-
-### Step 1: Build the local MCP connector (once)
+Launch the persistent **Stage Hub** window directly:
 
 ```bash
-cd ~/projects/morphable-ui
-npm --workspace=@morphable/connect run build
+.build/debug/lam-stage --allow-root ~/projects
 ```
 
-This produces `~/projects/morphable-ui/packages/connect/dist/connect.cjs`.
+The Stage Hub window displays:
+- **Live Progress Bars** — automatically shown during `.lay` / MSL shader compiles, video recording, kernel benchmarks, auto-reloads, or agent `set_progress` optimization loops.
+- A live **6-character pairing code** (e.g. `K7M-429`) with **Copy Code** and **Copy Prompt** buttons — paste into your agent chat to attach to that specific window via `connect_stage(code)` (useful if you run multiple Stage windows side-by-side).
+- One-click **Copy `claude mcp add`**, **Copy `codex mcp add`**, and **Copy JSON** buttons pre-filled with the exact `lam-stage` binary path and configured project folders.
+- **Project & Files** picker (`+ Folder…` / `⌘⇧O`, `Open File / 3D…` / `⌘O`, or **drag-and-drop** onto the window) — add project directories on the fly or open `.stl`/`.obj` 3D models (instant native Metal 3D preview + GPU vertex/normal buffers), `.npy` arrays, SDF bricks, `.lamp` plugins, `.lay` files, or any other file to share directly with your agent.
+- **`.lamp` Plugins** list — shows all loaded Laminate (`.lay` → `.lamp`) and MSL shader `.lamp` plugins with one-click **Load `.lamp`…**, **View**, **Reload** (hot-reloads open views), and **Show** (reveal in Finder).
+- **Open Views** list — focus, tile, **Link Cams / Unlink Cams**, close, plus one-click **Photo** and **● Rec / ■ Stop** video capture per window.
+- **Captures gallery** — lists all captured `.png` photos and H.264 `.mp4` videos with one-click **View** (native photo viewer & `AVPlayerView` video player), **Show** in Finder, and delete.
 
-> **Tip:** You can also copy the ready-to-paste `npx` command directly from the app's **Chat**
-> panel (**External AI** mode); using the local `connect.cjs` path below works offline and starts
-> instantaneously.
-
-### Step 2: Register the MCP server in your agent harness
-
-Pick the harness you use (assuming Vite runs on `http://127.0.0.1:5173`):
+`lam-stage mcp` speaks stdio MCP (JSON-RPC 2.0) and connects over a user-only Unix socket
+(`$LAM_STAGE_SOCKET`, default `~/Library/Caches/lam-stage/stage.sock`) to the running Stage Hub
+(or auto-launches it in the background on the first tool call; pass `--code <XXX-XXX>` to target a
+specific Hub window, or `--headless` for CI/SSH with no GUI windows).
 
 **Claude Code:**
 ```bash
-claude mcp add --scope user morphable-laminate -- \
-  node ~/projects/morphable-ui/packages/connect/dist/connect.cjs \
-  --origin http://127.0.0.1:5173
+claude mcp add --scope user lam-stage -- \
+  /Users/<you>/projects/laminate/runtime/.build/debug/lam-stage mcp \
+  --allow-root /Users/<you>/projects
 ```
 
 **Codex CLI:**
 ```bash
-codex mcp add morphable-laminate -- \
-  node ~/projects/morphable-ui/packages/connect/dist/connect.cjs \
-  --origin http://127.0.0.1:5173
+codex mcp add lam-stage -- \
+  /Users/<you>/projects/laminate/runtime/.build/debug/lam-stage mcp \
+  --allow-root /Users/<you>/projects
 ```
 
-**Generic MCP config** (Gemini CLI, Cursor, Windsurf, custom harnesses):
+**Generic MCP config** (`agy`, Gemini CLI, Cursor, etc.):
 ```json
 {
   "mcpServers": {
-    "morphable-laminate": {
-      "command": "node",
-      "args": [
-        "/Users/<you>/projects/morphable-ui/packages/connect/dist/connect.cjs",
-        "--origin",
-        "http://127.0.0.1:5173"
-      ]
+    "lam-stage": {
+      "command": "/Users/<you>/projects/laminate/runtime/.build/debug/lam-stage",
+      "args": ["mcp", "--allow-root", "/Users/<you>/projects"]
     }
   }
 }
 ```
 
-**Claude Desktop:** Open the app's **Chat** panel, switch to **External AI**, and download the
-`.mcpb` extension bundle for Claude Desktop directly from the setup UI.
+You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass `--context`):
 
-### Step 3: Pair and control the live app
+```bash
+.build/debug/lam-stage gui \
+  --allow-root ~/projects \
+  --context "Focus on catamaran hull resistance optimization"
+```
 
-1. Launch `lam-app` (Section 2). The **Chat** panel is docked in the lower-right column (or open it
-   via **View → Chat**).
-2. In the **Chat** panel, choose **External AI** to display a one-time pairing code (e.g.
-   `ABCD-EFGH`).
-3. Start your agent harness and send the code, e.g.:
-   > Connect to Laminate Physics Studio with the Morphable code `ABCD-EFGH`, then switch to the
-   > `athena_5365` hull in Cutaway SDF Slice mode and add a quick-preset toolbar button for bow
-   > wave inspection.
-4. The agent calls `morphable_connect(code)` and then `morphable_call(session, tool, args)` using
-   Morphable's live tools (`inspect_workspace`, `inspect_document`, `inspect_plugin`, `read_guide`,
-   `check_plugin`, `propose_plugin`, `propose_document_edit`).
-5. Review and click **Apply** / **Install** on proposals in the app's **Chat** panel (or enable
-   **Auto** in the Chat panel for hands-free iteration).
+---
 
-### Troubleshooting
+## 4. Window & Camera Controls
 
-- **Origin mismatch:** `--origin` passed to `morphable-connect` must exactly match the URL origin
-  loaded in `lam-app` (default `http://127.0.0.1:5173`; pass multiple `--origin` flags if you use
-  multiple ports).
-- **Port conflict on `19747`:** Pass `--port <port>` to `morphable-connect` if another connector is
-  already listening on `127.0.0.1:19747`.
-- **Re-pairing after reload:** Reloading `lam-app` invalidates the previous session; copy the new
-  one-time code from the **Chat** panel.
-- **DevTools / Web Inspector:** `lam-app` enables Safari Web Inspector (`inspectable: true`). Right-click
-  any non-viewport UI area → **Inspect Element** to inspect console logs, WebSocket traffic, or
-  `<lam-viewport>` layout bounds.
+- **Per-view native macOS windows**: Each `open_view_shader` / `open_view_kernel` call spawns a
+  window (cascaded, without stealing keyboard focus from your terminal) or updates an existing
+  window in place when reusing the same `id`.
+- **Shortcuts**:
+  - `⌘O` — open a file or 3D model (`.stl`/`.obj` opens a live 3D Metal preview immediately)
+  - `⌘⇧O` — add a project folder
+  - `⌘S` / `⌘⇧L` — save / load session workspace (`.lamstage.json`)
+  - `⌘0` — show/focus the Stage Hub window (also re-opens when clicking the Dock icon)
+  - `⌘W` — close active window (app stays alive for future views)
+  - `⌘⇧W` — close all open view windows
+  - `⌘⇧T` — auto-tile all open view windows on screen
+  - `⌘⇧P` — capture a PNG photo of the active view into the Captures gallery
+  - `⌘⇧R` — start / stop live H.264 MP4 video recording of the active view
+  - `^⌘F` — native macOS Full Screen on any view window
+  - `⌘Q` — quit `lam-stage`
+- **View interaction**:
+  - **Camera**: left-drag to orbit, right-drag / Shift+drag to pan, scroll to zoom, double-click or `R` to reset camera (synced across linked views!).
+  - **Probes**: `⌥+Click` drops a numbered probe crosshair (samples pixel RGBA, 2D plot data coordinates, and 3D ray); `⌥+Delete` clears probes.
+  - **Playback**: `Space` play/pause, `←`/`→` step frames, `0` reset `t = 0`.
+  - **A/B Wipe Diff**: drag horizontally to slide the split curtain.
+- **Built-in `lam` compiler & context discovery**: On startup `lam-stage` automatically locates `lam`
+  (or builds it once via `go build` into `~/.cache/lam-stage/bin/lam`) and advertises its exact path
+  + discovered `laminate-physics` baked bricks in MCP `initialize` instructions so agents don't
+  re-download Go or rebuild `lam`.
+
+---
+
+## 5. MCP Tools
+
+- **Pairing & inspection**:
+  - `connect_stage(code)` — attach to a specific running Stage Hub window using its 6-character pairing code
+  - `stage_info` — inspect open views, loaded plugins, buffers, approved roots, and discovered `lam` binary/bricks
+- **File IO & GPU buffers** (root-scoped to `cwd` + `/tmp` + `~/.cache/lam-stage` + `--allow-root`,
+  or unrestricted with `--allow-all-files`):
+  - `load_file(path, dtype?)` — zero-copy load of `.bin` or NumPy `.npy` (auto dtype/shape) into `MTLBuffer`
+  - `load_sdf_brick(base_path)` — loads `laminate-physics` format-v2 `<base>.{json,pool.bin,blocks.bin,coarse.bin}` in one call
+  - `alloc_buffer`, `write_buffer`, `read_buffer`, `buffer_stats`, `save_buffer` (`.bin` / `.npy`), `list_buffers`, `dispose_buffer`
+- **Physics & shader `.lamp` plugins**:
+  - `load_plugin(path)` — load or hot-reload any `.lamp` plugin bundle (Laminate or MSL shader) and refresh open views
+  - `compile_lay(bundle, path | source)` — invoke `lam compile -target lamp` (precompiling `kernels.metallib` when Xcode Metal Toolchain is installed, plus bundled `pso.metallib` binary archive) and hot-load the resulting `.lamp` bundle
+  - `compile_shader(bundle, msl | metallib_path, entry?, tone_map?, exposure?, animate?, idle_samples?, uniforms?, out_path?)` — compile raw MSL (or package an existing precompiled `.metallib`) into a `.lamp` bundle with bundled `pso.metallib`, load it into the Stage Hub, and hot-reload open views
+  - `list_kernels`, `run_kernel` (Metal or C99)
+- **Multi-window display**:
+  - `open_view_kernel(id?, title?, width?, height?, focus?, bundle, kernel, buffers, params, render?, camera?, camera_paths?, quality?, hud?)`
+  - `open_view_shader(id?, bundle?, msl?, title?, width?, height?, focus?, entry?, buffers?, uniforms?, tone_map?, exposure?, animate?, idle_samples?, out_path?, camera?, hud?)` — display a loaded shader `.lamp` plugin (or compile `msl` into a `.lamp` bundle and load it first, ~10 ms via Metal, auto-prepending `LamPaneFrame`, `lam_ray_dir`, `lam_viridis`, `lam_coolwarm`, and `lam_turbo`). Compile errors preserve any existing `.lamp` and view and return exact Metal diagnostics.
+  - `open_view_mesh(path, id?, title?, width?, height?, focus?)` — load a `.stl` (binary/ASCII) or `.obj` 3D mesh into GPU vertex/normal buffers and open a native interactive Metal 3D window.
+  - `update_view_uniforms`, `set_view_camera`, `set_view_hud` (CoreText title, subtitle, metrics lines, colorbar legend)
+  - `list_views`, `tile_views`, `close_view(id)`, `close_all_views`
+  - `snapshot(id, width?, height?, ssaa?, out_path?, save_capture?)` — renders a view offscreen to PNG and returns an MCP `image` block directly so multimodal agents can inspect their output and iterate.
+- **Photo & video capture**:
+  - `capture_photo(id?, width?, height?, ssaa?, out_path?)` — captures a PNG photo, saves it to the Captures gallery, and returns metadata + inline PNG image
+  - `start_recording(id?, fps?, width?, height?, out_path?)` / `stop_recording(id?)` — live H.264 MP4 recording of an open view window (captures interactive camera motion & live animations)
+  - `record_video(id?, duration_sec?, fps?, width?, height?, ssaa?, orbit_turns?, out_path?)` — deterministic offscreen H.264 MP4 capture (advances shader time and optionally orbits the camera `orbit_turns` full revolutions)
+  - `list_captures`, `open_capture(id)` — list saved photos/videos and open them in a native preview/player window
+- **Interactive workbench, plots, diffs, profiling & workspaces**:
+  - `set_progress(id, title?, detail?, progress?, status?)`, `clear_progress(id?)` — drive live progress bars in the Stage Hub
+  - `set_view_controls(id, controls)`, `get_view_state(id)` — attach interactive sliders/toggles/selects bound to uniforms or kernel params and read user-adjusted state
+  - `link_cameras(ids?, group?)`, `unlink_cameras(id?)` — synchronize cameras across open view windows
+  - `add_probe(id, x, y, label?)`, `get_probes(id)`, `clear_probes(id)` — numbered inspection probes
+  - `set_view_playback(id, playing?, time?, speed?, step_sec?, show_bar?)`, `step_view(id, steps?)` — animation timeline control
+  - `open_view_plot(...)`, `append_plot_points(...)` — native Retina 2D line/scatter/bar plots, log axes, GPU buffer plotting & histograms, live streaming curves
+  - `open_view_diff(...)` — interactive A/B split-wipe curtain or GPU abs/signed diff heatmap with L2/L∞/RMSE/MAE stats
+  - `benchmark_kernel(bundle, kernel, inputs, warmup?, iters?, check_parity?)` — GPU timing percentiles (min/p50/p95/max) + Metal vs C99 parity check
+  - `watch_path(path, ...)`, `unwatch_path(path?)`, `list_watches` — auto-recompile/reload `.lay`, `.lamp`, meshes, and buffers on save
+  - `save_workspace(path)`, `load_workspace(path)` — save & restore full session workspaces
