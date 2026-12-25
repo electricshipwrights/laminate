@@ -4793,6 +4793,10 @@ func (l *layLowerer) lowerLaySolves(recv LayVal, args []LayVal, e ast.Expr) (Lay
 			if !bv.Dim.Equal(sl.Dim) {
 				return LayVal{}, fmt.Errorf("residual buffer dimension %s does not match %s", bv.Dim.Display(), sl.Dim.Display())
 			}
+			if bv.Is2D != sl.Is2D || (bv.Is2D && (!bv.RowsDim.Equal(sl.RowsDim) || !bv.ColsDim.Equal(sl.ColsDim))) {
+				return LayVal{}, fmt.Errorf("residual buffer 2D shape (%v, %s, %s) does not match (%v, %s, %s)",
+					bv.Is2D, bv.RowsDim.Display(), bv.ColsDim.Display(), sl.Is2D, sl.RowsDim.Display(), sl.ColsDim.Display())
+			}
 			if u, ok := UnifyShapes(bv.ElemShape, sl.ElemShape); !ok || !DefaultConcreteShape(u).Equal(sl.ElemShape) {
 				return LayVal{}, fmt.Errorf("residual buffer element %s does not match %s", bv.ElemShape.String(), sl.ElemShape.String())
 			}

@@ -1918,6 +1918,14 @@ func emitWebObjCDispatchList(
 			}
 			fmt.Fprintf(sb, "%sint32_t _ebSteps = *(const int32_t*)(_hostPtr + %d);\n", sub, st.EvolveStepsOff)
 			fmt.Fprintf(sb, "%suint32_t _ebFlt = *(const uint32_t*)(_hostPtr + %d);\n", sub, st.EvolveStepsFltOff)
+			var ebScrFrees []string
+			for i, sl := range st.ConvSlots {
+				if sl.IsBuf && sl.ElemBytes > 0 {
+					sv := fmt.Sprintf("_ebScrB%d", i)
+					fmt.Fprintf(sb, "%suint8_t* %s = NULL;\n", sub, sv)
+					ebScrFrees = append(ebScrFrees, sv)
+				}
+			}
 			emitWebCopySlots := func(ind string, slots []swiftConvSlot, fromKind, toKind string, addFlt bool, extraFltExpr string, tag string) {
 				stagedBuf := map[string]string{}
 				stagedBufLen := map[string]string{}
@@ -1948,6 +1956,14 @@ func emitWebObjCDispatchList(
 							cntE := layDimObjCExpr(slJ.Dim, km, dimExpr)
 							fmt.Fprintf(sb, "%sint64_t %s_cnt = %s; size_t %s = (%s_cnt > 0) ? ((size_t)%s_cnt * %du) : 0u;\n", ind, sv, cntE, ln, sv, sv, slJ.ElemBytes)
 							fmt.Fprintf(sb, "%suint8_t* %s = (%s > 0u) ? (uint8_t*)malloc(%s) : NULL;\n", ind, sv, ln, ln)
+							fmt.Fprintf(sb, "%sif (%s > 0u && !%s) { ", ind, ln, sv)
+							for _, prev := range stagedHeapFrees {
+								fmt.Fprintf(sb, "free(%s); ", prev)
+							}
+							for _, scr := range ebScrFrees {
+								fmt.Fprintf(sb, "free(%s); ", scr)
+							}
+							sb.WriteString("_err = LAM_WEB_ERR_ALLOC; goto _lam_fail; }\n")
 							fmt.Fprintf(sb, "%sif (%s) memcpy(%s, [%s contents], %s);\n", ind, sv, sv, resolveBuf(slJ.InBufID), ln)
 							stagedBuf[slJ.InBufID] = sv
 							stagedBufLen[slJ.InBufID] = ln
@@ -2079,7 +2095,7 @@ func emitWebObjCDispatchList(
 					if sl.ElemBytes > 0 {
 						cntE := layDimObjCExpr(sl.Dim, km, dimExpr)
 						fmt.Fprintf(sb, "%sint64_t _ebCntB%d = %s; size_t _ebSlotB%d = (_ebCntB%d > 0) ? ((size_t)_ebCntB%d * %du) : 0u;\n", sub2, i, cntE, i, i, i, sl.ElemBytes)
-						fmt.Fprintf(sb, "%suint8_t* _ebScrB%d = (_ebSlotB%d > 0u) ? (uint8_t*)malloc((size_t)%d * _ebSlotB%d) : NULL;\n", sub2, i, i, C, i)
+						fmt.Fprintf(sb, "%s_ebScrB%d = (_ebSlotB%d > 0u) ? (uint8_t*)malloc((size_t)%d * _ebSlotB%d) : NULL;\n", sub2, i, i, C, i)
 						fmt.Fprintf(sb, "%sif (_ebSlotB%d > 0u && !_ebScrB%d) { _ebFlt |= (1u << 3); _ebFailed = 1; }\n", sub2, i, i)
 					}
 				} else if sl.ValBytes > 0 && sl.InValOff >= 0 {

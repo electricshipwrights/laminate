@@ -3510,6 +3510,26 @@ func isSingleOuterProdBufCot(contribs []layBufCotContrib) bool {
 }
 
 func (s *layADScope) emitBwdEvolve(g *astGen, st LayStmt) error {
+	anyContrib := false
+	for _, sl := range st.EvolveSlots {
+		if sl.IsBuf {
+			cSh := CotShape(DefaultConcreteShape(sl.ElemShape))
+			if cSh.Kind != KindZeroCot && s.actBuf[sl.OutID] && len(s.cotBuf[sl.OutID]) > 0 {
+				anyContrib = true
+				break
+			}
+		} else {
+			cSh := CotShape(DefaultConcreteShape(sl.HostShape))
+			if cSh.Kind != KindZeroCot && s.actHost[sl.OutID] && len(s.cotHost[sl.OutID]) > 0 {
+				anyContrib = true
+				break
+			}
+		}
+	}
+	if !anyContrib {
+		return nil
+	}
+
 	// 1. Collect incoming cotangents for every float-bearing state slot:
 	var floatSlotIndices []int
 	var dOutSlotExprs []ast.Expr
@@ -5318,42 +5338,50 @@ func (s *layADScope) emitBwdSolves(g *astGen, st LayStmt) error {
 				}
 			}
 			pIdx := eg.freshParam("shi")
-			sg := eg.subGen()
-			readSlotAt := func(i int) ast.Expr {
+			readSlotBody := func(i int) ast.Body {
+				bg := eg.subGen()
 				m := metas[i]
 				sl := floatSlots[i]
-				rel := sg.bind("srel", sg.prim(ast.OpSub, astIdent(pIdx), m.offExpr))
+				rel := bg.bind("srel", bg.prim(ast.OpSub, astIdent(pIdx), m.offExpr))
 				if !sl.IsBuf {
 					if m.k == 1 {
-						return astIdent(boundVars[i])
+						return bg.finish(astIdent(boundVars[i]))
 					}
-					return sg.prim(ast.OpAt, astIdent(hostArrVars[i]), rel)
+					return bg.finish(bg.prim(ast.OpAt, astIdent(hostArrVars[i]), rel))
 				}
-				leafJ := sg.bind("slj", sg.prim(ast.OpDiv, rel, m.elemCnt))
-				elemIdx := sg.bind("sei", sg.prim(ast.OpMod, rel, m.elemCnt))
+				leafJ := bg.bind("slj", bg.prim(ast.OpDiv, rel, m.elemCnt))
+				elemIdx := bg.bind("sei", bg.prim(ast.OpMod, rel, m.elemCnt))
 				var el ast.Expr
 				if sl.Is2D {
-					rIdx := sg.prim(ast.OpDiv, elemIdx, m.colsCnt)
-					cIdx := sg.prim(ast.OpMod, elemIdx, m.colsCnt)
-					el = sg.bind("sel2", sg.prim(ast.OpAt, astIdent(boundVars[i]), rIdx, cIdx))
+					rIdx := bg.prim(ast.OpDiv, elemIdx, m.colsCnt)
+					cIdx := bg.prim(ast.OpMod, elemIdx, m.colsCnt)
+					el = bg.bind("sel2", bg.prim(ast.OpAt, astIdent(boundVars[i]), rIdx, cIdx))
 				} else {
-					el = sg.bind("sel1", sg.prim(ast.OpAt, astIdent(boundVars[i]), elemIdx))
+					el = bg.bind("sel1", bg.prim(ast.OpAt, astIdent(boundVars[i]), elemIdx))
 				}
 				var leaves []ast.Expr
-				flattenCotValueToF64Leaves(sg, el, m.cotSh, &leaves)
+				flattenCotValueToF64Leaves(bg, el, m.cotSh, &leaves)
 				if m.k == 1 {
-					return leaves[0]
+					return bg.finish(leaves[0])
 				}
-				arr := sg.bind("sla", ast.MakeArrLit(leaves...))
-				return sg.prim(ast.OpAt, arr, leafJ)
+				arr := bg.bind("sla", ast.MakeArrLit(leaves...))
+				return bg.finish(bg.prim(ast.OpAt, arr, leafJ))
 			}
-			curVal := readSlotAt(len(floatSlots) - 1)
-			for i := len(floatSlots) - 2; i >= 0; i-- {
-				inI := sg.prim(ast.OpLt, astIdent(pIdx), metas[i].endExpr)
-				curVal = sg.prim(ast.OpSelect, inI, readSlotAt(i), curVal)
+			var buildDispatchBody func(i int) ast.Body
+			buildDispatchBody = func(i int) ast.Body {
+				if i == len(floatSlots)-1 {
+					return readSlotBody(i)
+				}
+				cg := eg.subGen()
+				inI := cg.prim(ast.OpLt, astIdent(pIdx), metas[i].endExpr)
+				ifExpr := cg.prim(ast.OpIf, inI,
+					astBlock(nil, readSlotBody(i)),
+					astBlock(nil, buildDispatchBody(i+1)),
+				)
+				return cg.finish(ifExpr)
 			}
 			return eg.bind("shflat", eg.matMap(eg.prim(ast.OpIota, totalLenVar),
-				astBlock([]string{pIdx}, sg.finish(curVal))))
+				astBlock([]string{pIdx}, buildDispatchBody(0))))
 		}
 
 		unpackFlatToHet := func(eg *astGen, flatBuf ast.Expr) []ast.Expr {

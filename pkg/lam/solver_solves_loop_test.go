@@ -235,8 +235,29 @@ kernel def checkRootCert[N](uGuess: Buf[F64, N], rhs: Buf[F64, N], resTol: F64, 
 	if !strings.Contains(rankineDump, "Solver.luFactor") || !strings.Contains(rankineDump, "Solver.luSolveFactored") || !strings.Contains(rankineDump, "Solver.bicgstab") {
 		t.Fatalf("expected single-site cached Solver.luFactor + Solver.luSolveFactored + Solver.bicgstab in rankineSolvesEq:\n%s", rankineDump)
 	}
-	if strings.Contains(rankineDump, "Solver.evolveCheckpointed") || strings.Contains(rankineDump, "Solver.evolveBwd") {
-		t.Fatalf("expected rankineSolvesEq primal Solver.loop to NOT be checkpointed or differentiated:\n%s", rankineDump)
+	if strings.Contains(rankineDump, "Solver.evolveCheckpointed") || strings.Contains(rankineDump, "Solver.evolveBwd") || strings.Contains(rankineDump, "ezb_") {
+		t.Fatalf("expected rankineSolvesEq primal Solver.loop to NOT be checkpointed, differentiated, or emit dead ezb_ fills:\n%s", rankineDump)
+	}
+
+	// Verify Solver.loop -> Solver.solves with Buf state (`containerSolvesEq` & `hetHullwaveSolvesEq`) emits zero dead
+	// `ezb_` / `zbuf_` dispatches, AND verify Case 4 `packHetToFlat` uses lazy `if (...)` single-gather dispatch (no eager `select` over gathers):
+	containerDump, err := FormatScalaSynthesizedGrad(c, "containerSolvesEq")
+	if err != nil {
+		t.Fatalf("FormatScalaSynthesizedGrad(containerSolvesEq): %v", err)
+	}
+	if strings.Contains(containerDump, "ezb_") || strings.Contains(containerDump, "zbuf_") || strings.Contains(containerDump, "Solver.evolveBwd") {
+		t.Fatalf("expected zero dead ezb_/zbuf_ dispatches and zero evolveBwd on Solver.loop -> Solver.solves in containerSolvesEq:\n%s", containerDump)
+	}
+
+	hetDump, err := FormatScalaSynthesizedGrad(c, "hetHullwaveSolvesEq")
+	if err != nil {
+		t.Fatalf("FormatScalaSynthesizedGrad(hetHullwaveSolvesEq): %v", err)
+	}
+	if strings.Contains(hetDump, "ezb_") || strings.Contains(hetDump, "zbuf_") || strings.Contains(hetDump, "Solver.evolveBwd") {
+		t.Fatalf("expected zero dead ezb_/zbuf_ dispatches on Solver.loop -> Solver.solves in hetHullwaveSolvesEq:\n%s", hetDump)
+	}
+	if !strings.Contains(hetDump, "if ((shi_") || strings.Contains(hetDump, "select((shi_") {
+		t.Fatalf("expected lazy if/else single-gather slot dispatch (not eager select) in hetHullwaveSolvesEq packHetToFlat:\n%s", hetDump)
 	}
 
 	makeF64Arr := func(xs []float64) Value {
