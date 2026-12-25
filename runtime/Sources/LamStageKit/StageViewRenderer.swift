@@ -1855,6 +1855,44 @@ public final class StageViewRenderer: @unchecked Sendable {
         )
     }
 
+    public static func resolveSnapshotDimensions(
+        requestedWidth: Int?,
+        requestedHeight: Int?,
+        drawableWidth: Int,
+        drawableHeight: Int,
+        backingScale: Double,
+        maxDim: Int = 4096
+    ) -> (width: Int, height: Int, overlayScale: Double) {
+        let defW = max(16, drawableWidth)
+        let defH = max(16, drawableHeight)
+        let defScale = max(1.0, backingScale)
+
+        if let rw = requestedWidth, let rh = requestedHeight {
+            return (max(16, min(maxDim, rw)), max(16, min(maxDim, rh)), 1.0)
+        }
+        if let rw = requestedWidth {
+            let outW = max(16, min(maxDim, rw))
+            let scaledH = Int((Double(outW) * Double(defH) / Double(defW)).rounded())
+            return (outW, max(16, min(maxDim, scaledH)), 1.0)
+        }
+        if let rh = requestedHeight {
+            let outH = max(16, min(maxDim, rh))
+            let scaledW = Int((Double(outH) * Double(defW) / Double(defH)).rounded())
+            return (max(16, min(maxDim, scaledW)), outH, 1.0)
+        }
+
+        // Neither width nor height specified: use native Retina pixels, scaling proportionally if > maxDim (e.g. 5K/6K).
+        let largest = max(defW, defH)
+        if largest > maxDim {
+            let factor = Double(maxDim) / Double(largest)
+            let outW = max(16, min(maxDim, Int((Double(defW) * factor).rounded())))
+            let outH = max(16, min(maxDim, Int((Double(defH) * factor).rounded())))
+            let scaledOverlay = max(1.0, defScale * factor)
+            return (outW, outH, scaledOverlay)
+        }
+        return (defW, defH, defScale)
+    }
+
     private func renderSnapshotSync(width: Int?, height: Int?, ssaa: Int) throws -> (data: Data, width: Int, height: Int) {
         lock.lock()
         let defW = lastDrawableW
@@ -1865,9 +1903,13 @@ public final class StageViewRenderer: @unchecked Sendable {
         let nowT = Float(playbackTime)
         lock.unlock()
 
-        let outW = max(16, min(4096, width ?? defW))
-        let outH = max(16, min(4096, height ?? defH))
-        let overlayScale: Double = (width == nil && height == nil) ? defScale : 1.0
+        let (outW, outH, overlayScale) = Self.resolveSnapshotDimensions(
+            requestedWidth: width,
+            requestedHeight: height,
+            drawableWidth: defW,
+            drawableHeight: defH,
+            backingScale: defScale
+        )
         let samples = max(1, min(32, ssaa))
         let snapSlot = try FrameSlot(device: device)
         let snapTargets = GPUTargets()

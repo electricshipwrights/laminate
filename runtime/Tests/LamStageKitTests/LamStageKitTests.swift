@@ -1067,4 +1067,92 @@ final class LamStageKitTests: XCTestCase {
         let obj = try JSONSerialization.jsonObject(with: Data(text.utf8))
         return try XCTUnwrap(obj as? [String: Any])
     }
+
+    @MainActor
+    func testHubWindowStaysAboveDockWithActivityAndProgress() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        // Simulate a 1440x900 display with a 70pt bottom Dock (visibleFrame minY = 70, height = 780)
+        let visible = NSRect(x: 0, y: 70, width: 1440, height: 780)
+        let hub = StageHubWindowController(
+            controller: controller,
+            sessionCode: "TST-123",
+            socketPath: tmp.appendingPathComponent("test.sock").path,
+            executablePath: "/usr/local/bin/lam-stage",
+            screenVisibleFrame: visible
+        )
+        defer { hub.window.close() }
+
+        hub.window.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(hub.window.frame.minY, visible.minY, "Cold-launch Hub window must stay above Dock")
+        XCTAssertLessThanOrEqual(hub.window.frame.maxY, visible.maxY, "Cold-launch Hub window must stay below menu bar")
+        XCTAssertLessThanOrEqual(hub.window.frame.height, visible.height, "Cold-launch Hub height must fit visibleFrame")
+
+        // Unhide progressCard and populate 5 MCP activity rows; Auto Layout must NOT expand the window behind the Dock
+        _ = controller.progress.start(id: "p1", title: "Compiling shader", detail: "Metal MSL", progress: 0.5)
+        for i in 0..<5 {
+            hub.recordActivity(StageActivityEvent(tool: "open_view_shader", durationMs: Double(10 + i), isError: false, detail: "view_\(i)"))
+        }
+        hub.refreshNow(force: true)
+        hub.window.layoutIfNeeded()
+
+        XCTAssertGreaterThanOrEqual(hub.window.frame.minY, visible.minY, "Hub window with progress + activity must stay above Dock")
+        XCTAssertLessThanOrEqual(hub.window.frame.maxY, visible.maxY, "Hub window with progress + activity must stay below menu bar")
+        XCTAssertLessThanOrEqual(hub.window.frame.height, visible.height, "Hub window height with progress + activity must fit visibleFrame")
+    }
+
+    func testRetinaSnapshotNativeResolutionAnd5KProportionalClamp() async throws {
+        // 1. Unit-check dimension & overlay scale resolution for 2x, 5K/6K proportional clamp, and single-axis requests
+        let r2x = StageViewRenderer.resolveSnapshotDimensions(
+            requestedWidth: nil, requestedHeight: nil, drawableWidth: 1640, drawableHeight: 1240, backingScale: 2.0
+        )
+        XCTAssertEqual(r2x.width, 1640)
+        XCTAssertEqual(r2x.height, 1240)
+        XCTAssertEqual(r2x.overlayScale, 2.0, accuracy: 1e-6)
+
+        let r5k = StageViewRenderer.resolveSnapshotDimensions(
+            requestedWidth: nil, requestedHeight: nil, drawableWidth: 5120, drawableHeight: 2880, backingScale: 2.0
+        )
+        XCTAssertEqual(r5k.width, 4096)
+        XCTAssertEqual(r5k.height, 2304)
+        XCTAssertEqual(r5k.overlayScale, 1.6, accuracy: 1e-6)
+
+        let rOneW = StageViewRenderer.resolveSnapshotDimensions(
+            requestedWidth: 820, requestedHeight: nil, drawableWidth: 1640, drawableHeight: 1240, backingScale: 2.0
+        )
+        XCTAssertEqual(rOneW.width, 820)
+        XCTAssertEqual(rOneW.height, 620)
+        XCTAssertEqual(rOneW.overlayScale, 1.0, accuracy: 1e-6)
+
+        let rOneH = StageViewRenderer.resolveSnapshotDimensions(
+            requestedWidth: nil, requestedHeight: 620, drawableWidth: 1640, drawableHeight: 1240, backingScale: 2.0
+        )
+        XCTAssertEqual(rOneH.width, 820)
+        XCTAssertEqual(rOneH.height, 620)
+        XCTAssertEqual(rOneH.overlayScale, 1.0, accuracy: 1e-6)
+
+        // 2. End-to-end: after a 2x Retina tick with 640x480 drawable pixels, snapshotPNG(nil, nil) returns 640x480
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+        let msl = "kernel void shade(constant LamPaneFrame& frame [[buffer(0)]], texture2d<float, access::write> outTex [[texture(0)]], uint2 gid [[thread_position_in_grid]]) { if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return; outTex.write(float4(0.2, 0.6, 0.9, 1.0), gid); }"
+        let openRes = await controller.callTool(name: "open_view_shader", arguments: ["id": "retina_v", "msl": msl, "width": 320, "height": 240])
+        XCTAssertFalse(openRes.isError, openRes.content.first?.text ?? "")
+
+        let renderer = try controller.views.renderer(id: "retina_v")
+        let layer = CAMetalLayer()
+        layer.device = controller.device
+        layer.pixelFormat = .bgra8Unorm
+        layer.drawableSize = CGSize(width: 640, height: 480)
+        renderer.tick(layer: layer, scale: 2.0)
+
+        let snap = try await renderer.snapshotPNG(width: nil, height: nil, ssaa: 1)
+        XCTAssertEqual(snap.width, 640)
+        XCTAssertEqual(snap.height, 480)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: snap.data))
+        XCTAssertEqual(rep.pixelsWide, 640)
+        XCTAssertEqual(rep.pixelsHigh, 480)
+    }
 }

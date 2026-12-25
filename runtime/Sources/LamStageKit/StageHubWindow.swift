@@ -57,7 +57,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         socketPath: String,
         executablePath: String,
         allowRootsForSnippet: [String] = [],
-        allowAllFiles: Bool = false
+        allowAllFiles: Bool = false,
+        screenVisibleFrame: NSRect? = nil
     ) {
         self.controller = controller
         self.sessionCode = sessionCode
@@ -69,7 +70,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             controller.addProjectRoot(r)
         }
 
-        let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        let screen = screenVisibleFrame
+            ?? (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable]
         let margin: CGFloat = 12
@@ -93,7 +95,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         window.title = "Laminate Stage"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0)
-        window.minSize = NSSize(width: min(400, outerW), height: min(600, maxAvailH))
+        window.minSize = NSSize(width: min(400, outerW), height: min(520, maxAvailH))
         window.setFrame(outerFrame, display: false)
         window.isReleasedWhenClosed = false
 
@@ -104,6 +106,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
         buildUI()
         refreshNow(force: true)
+        window.setFrame(outerFrame, display: false)
         startRefreshLoop()
     }
 
@@ -264,21 +267,48 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let root = HubDropRootView(frame: window.contentLayoutRect) { [weak self] urls in
             self?.handleDroppedOrSelectedURLs(urls)
         }
-        root.translatesAutoresizingMaskIntoConstraints = false
+        root.autoresizingMask = [.width, .height]
         window.contentView = root
+
+        // Wrap mainStack in an outer vertical scroll view so required inner card heights,
+        // activity rows, or the progress card never force AppKit to expand the Hub window behind the Dock.
+        let outerScroll = NSScrollView()
+        outerScroll.drawsBackground = false
+        outerScroll.hasVerticalScroller = true
+        outerScroll.autohidesScrollers = true
+        outerScroll.borderType = .noBorder
+        outerScroll.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(outerScroll)
+        NSLayoutConstraint.activate([
+            outerScroll.topAnchor.constraint(equalTo: root.topAnchor),
+            outerScroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            outerScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            outerScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+        ])
+
+        let outerDoc = FlippedContainerView()
+        outerDoc.translatesAutoresizingMaskIntoConstraints = false
 
         let mainStack = NSStackView()
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
         mainStack.spacing = 10
         mainStack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(mainStack)
+        outerDoc.addSubview(mainStack)
 
         NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            mainStack.topAnchor.constraint(equalTo: outerDoc.topAnchor, constant: 12),
+            mainStack.leadingAnchor.constraint(equalTo: outerDoc.leadingAnchor, constant: 12),
+            mainStack.trailingAnchor.constraint(equalTo: outerDoc.trailingAnchor, constant: -12),
+            mainStack.bottomAnchor.constraint(equalTo: outerDoc.bottomAnchor, constant: -12),
+        ])
+
+        outerScroll.documentView = outerDoc
+        let minFillHeight = outerDoc.heightAnchor.constraint(greaterThanOrEqualTo: outerScroll.contentView.heightAnchor)
+        minFillHeight.priority = .defaultLow
+        NSLayoutConstraint.activate([
+            outerDoc.widthAnchor.constraint(equalTo: outerScroll.contentView.widthAnchor),
+            minFillHeight,
         ])
 
         // 1. Header Row
