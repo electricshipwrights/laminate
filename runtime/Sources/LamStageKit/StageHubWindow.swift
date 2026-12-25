@@ -143,7 +143,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     @objc public func openFileAction() {
         let panel = NSOpenPanel()
         panel.title = "Open File or 3D Model"
-        panel.message = "Open .stl/.obj 3D models (instant Metal preview), .npy arrays, SDF bricks, .lamplugin bundles, .lay files, or any file to share with your agent."
+        panel.message = "Open .stl/.obj 3D models (instant Metal preview), .npy arrays, SDF bricks, .lamp plugins, .lay files, or any file to share with your agent."
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.treatsFilePackagesAsDirectories = false
@@ -532,7 +532,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
 
         if roots.isEmpty && files.isEmpty {
-            let empty = NSTextField(wrappingLabelWithString: "Drop folders or 3D models (.stl, .obj, .npy, .lay, .lamplugin) here — or use the buttons above.")
+            let empty = NSTextField(wrappingLabelWithString: "Drop folders or 3D models (.stl, .obj, .npy, .lay, .lamp) here — or use the buttons above.")
             empty.font = NSFont.systemFont(ofSize: 11)
             empty.textColor = NSColor(calibratedWhite: 0.52, alpha: 1.0)
             workspaceStack.addArrangedSubview(empty)

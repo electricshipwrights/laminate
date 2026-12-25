@@ -72,10 +72,10 @@ final class LamCoreTests: XCTestCase {
         }
         """
         try src.write(to: layURL, atomically: true, encoding: .utf8)
-        let pluginDir = tmpDir.appendingPathComponent("core_suite.lamplugin")
+        let pluginDir = tmpDir.appendingPathComponent("core_suite.lamp")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: lamBin)
-        proc.arguments = ["compile", "-target", "web", "-plugin", "-bundle", "core_suite", "-out", pluginDir.path, layURL.path]
+        proc.arguments = ["compile", "-target", "lamp", "-bundle", "core_suite", "-out", pluginDir.path, layURL.path]
         let pipe = Pipe()
         proc.standardError = pipe
         proc.standardOutput = pipe

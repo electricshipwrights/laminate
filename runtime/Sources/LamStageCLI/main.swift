@@ -19,7 +19,7 @@ func printUsage() {
       --code <XXX-XXX>           (mcp mode) Connect directly to the running Stage Hub showing this pairing code
       --allow-root <dir>         Approve directory for file reads/writes (repeatable; defaults to cwd + /tmp + cache)
       --allow-all-files          Allow reading/writing any local file accessible to the current user
-      --plugin <dir.lamplugin>   Pre-load a compiled .lamplugin bundle (repeatable)
+      --plugin <dir.lamp>        Pre-load a compiled .lamp plugin bundle (repeatable)
       --lam-bin <path>           Path to `lam` compiler binary (auto-discovered or auto-built if omitted)
       --context <file-or-text>   Pre-load extra context into MCP instructions & session-context.md (repeatable)
       --background               (gui mode) Open the Stage Hub window without stealing keyboard focus

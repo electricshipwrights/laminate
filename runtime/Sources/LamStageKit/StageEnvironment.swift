@@ -144,6 +144,29 @@ public enum StageEnvironment {
             }
         }
 
+        // Check whether cachedBin is stale compared to local laminate repo sources
+        if let lr = laminateRepo, fm.isExecutableFile(atPath: cachedBin),
+           let binMtime = (try? fm.attributesOfItem(atPath: cachedBin)[.modificationDate]) as? Date {
+            let watched = [lr + "/cmd/lam/main.go", lr + "/pkg/lam/web_compile.go"]
+            let isStale = watched.contains { p in
+                if let srcMtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date {
+                    return srcMtime > binMtime
+                }
+                return false
+            }
+            if isStale, let goExe = findGoBinary() {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: goExe)
+                proc.arguments = ["build", "-o", cachedBin, "./cmd/lam"]
+                proc.currentDirectoryURL = URL(fileURLWithPath: lr)
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                if (try? proc.run()) != nil {
+                    proc.waitUntilExit()
+                }
+            }
+        }
+
         for c in candidates where fm.isExecutableFile(atPath: c) {
             return URL(fileURLWithPath: c).resolvingSymlinksInPath().path
         }
@@ -227,7 +250,7 @@ public enum StageEnvironment {
             lines.append("- Baked reference SDF bricks (`validation/bricks/`): " + bricks.joined(separator: ", "))
         }
         if !loadedBundles.isEmpty {
-            lines.append("- Pre-loaded `.lamplugin` bundles: " + loadedBundles.joined(separator: ", "))
+            lines.append("- Pre-loaded `.lamp` plugins: " + loadedBundles.joined(separator: ", "))
         }
         lines.append("")
         lines.append("Use the `lam-stage` MCP tools (`compile_lay`, `load_plugin`, `load_sdf_brick`, `run_kernel`, `open_view_kernel`, `open_view_shader`, `list_views`, `tile_views`, `close_view`, `snapshot`) to run physics and open native macOS Metal view windows.")

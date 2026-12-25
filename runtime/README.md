@@ -3,7 +3,7 @@
 A zero-dependency native macOS Metal runtime for Laminate:
 
 - **`LamCore`** — Pure `Foundation` + `Metal` compute library (`CLamABI`, manifest decoding, COW
-  `MTLBuffer` table with root-scoped file IO, `.lamplugin` `dlopen` loader, Metal/C99 kernel
+  `MTLBuffer` table with root-scoped file IO, `.lamp` plugin `dlopen` loader, Metal/C99 kernel
   executor).
 - **`lam-stage`** — Native macOS Metal physics & live-shader stage with a persistent **Stage Hub**
   window (pairing code, one-click MCP setup, live open-views manager, and tool activity feed) plus
@@ -17,7 +17,7 @@ A zero-dependency native macOS Metal runtime for Laminate:
 
 - **macOS 15+** on Apple Silicon (or Metal-capable Mac)
 - **Xcode Command Line Tools** (`xcode-select --install`) — provides `swift`, `clang`, and Metal
-- **Go 1.22+** (`brew install go`) — for `lam compile -target web -plugin`
+- **Go 1.22+** (`brew install go`) — for `lam compile -target lamp`
 - **Python 3 + NumPy** — only needed if baking reference hull bricks in `laminate-physics`
 
 ---
@@ -45,7 +45,7 @@ Launch the persistent **Stage Hub** window directly:
 The Stage Hub window displays:
 - A live **6-character pairing code** (e.g. `K7M-429`) with **Copy Code** and **Copy Prompt** buttons — paste into your agent chat to attach to that specific window via `connect_stage(code)` (useful if you run multiple Stage windows side-by-side).
 - One-click **Copy `claude mcp add`**, **Copy `codex mcp add`**, and **Copy JSON** buttons pre-filled with the exact `lam-stage` binary path and configured project folders.
-- **Project & Files** picker (`+ Folder…` / `⌘⇧O`, `Open File / 3D…` / `⌘O`, or **drag-and-drop** onto the window) — add project directories on the fly or open `.stl`/`.obj` 3D models (instant native Metal 3D preview + GPU vertex/normal buffers), `.npy` arrays, SDF bricks, `.lamplugin` bundles, `.lay` files, or any other file to share directly with your agent.
+- **Project & Files** picker (`+ Folder…` / `⌘⇧O`, `Open File / 3D…` / `⌘O`, or **drag-and-drop** onto the window) — add project directories on the fly or open `.stl`/`.obj` 3D models (instant native Metal 3D preview + GPU vertex/normal buffers), `.npy` arrays, SDF bricks, `.lamp` plugins, `.lay` files, or any other file to share directly with your agent.
 - Live **Open Views** list (focus, tile, close), GPU buffer stats, and recent MCP tool activity.
 
 `lam-stage mcp` speaks stdio MCP (JSON-RPC 2.0) and connects over a user-only Unix socket
@@ -122,8 +122,8 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `load_sdf_brick(base_path)` — loads `laminate-physics` format-v2 `<base>.{json,pool.bin,blocks.bin,coarse.bin}` in one call
   - `alloc_buffer`, `write_buffer`, `read_buffer`, `buffer_stats`, `save_buffer` (`.bin` / `.npy`), `list_buffers`, `dispose_buffer`
 - **Physics execution**:
-  - `load_plugin(path)` — load or hot-reload a `.lamplugin` bundle
-  - `compile_lay(bundle, path | source)` — invoke `lam compile -target web -plugin` and hot-load live
+  - `load_plugin(path)` — load or hot-reload a `.lamp` plugin bundle
+  - `compile_lay(bundle, path | source)` — invoke `lam compile -target lamp` and hot-load live
   - `list_kernels`, `run_kernel` (Metal or C99)
 - **Multi-window display & live shader injection**:
   - `open_view_kernel(id?, title?, width?, height?, focus?, bundle, kernel, buffers, params, render?, camera?, camera_paths?, quality?, hud?)`

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -102,14 +103,37 @@ kernel def waveObjective[N](modes: Buf[Mode, N], scale: F64): F64 = {
 			t.Fatalf("expected injective C99 symbol lam_hydro__demo__waveObjective__vjp in kernel.h, got:\n%s", string(cHeader))
 		}
 
-		// 5. `lam compile -target web -out <webDir> <layPath>`
+		// 5. `lam compile -target web -out <webDir> <layPath>` (source-only C-ABI bundle, no JS/TS)
 		webDir := filepath.Join(tmpDir, "build_web")
 		if err := cmdCompile([]string{"-target", "web", "-out", webDir, layPath}); err != nil {
 			t.Fatalf("cmdCompile -target web failed: %v", err)
 		}
-		for _, f := range []string{"manifest.json", "kernels.d.ts", "kernels.js", "kernels.metal", "lam_bundle_abi.h", "lam_bundle_registry.m", "c_k0.c"} {
+		for _, f := range []string{"manifest.json", "kernels.metal", "lam_bundle_abi.h", "lam_bundle_registry.m", "c_k0.c"} {
 			if _, err := os.Stat(filepath.Join(webDir, f)); err != nil {
 				t.Fatalf("expected %s in -target web output: %v", f, err)
+			}
+		}
+		for _, gone := range []string{"kernels.d.ts", "kernels.js"} {
+			if _, err := os.Stat(filepath.Join(webDir, gone)); err == nil {
+				t.Fatalf("did not expect %s in -target web output", gone)
+			}
+		}
+
+		// 6. `lam compile -target lamp -out <lampDir> <layPath>` (clean 3-file .lamp plugin bundle on macOS)
+		if runtime.GOOS == "darwin" {
+			lampDir := filepath.Join(tmpDir, "demo.lamp")
+			if err := cmdCompile([]string{"-target", "lamp", "-out", lampDir, layPath}); err != nil {
+				t.Fatalf("cmdCompile -target lamp failed: %v", err)
+			}
+			for _, f := range []string{"manifest.json", "kernels.metal", "libkernels.dylib"} {
+				if _, err := os.Stat(filepath.Join(lampDir, f)); err != nil {
+					t.Fatalf("expected %s in .lamp output: %v", f, err)
+				}
+			}
+			for _, gone := range []string{"kernels.d.ts", "kernels.js", "lam_bundle_abi.h", "lam_bundle_registry.m", "c_k0.c"} {
+				if _, err := os.Stat(filepath.Join(lampDir, gone)); err == nil {
+					t.Fatalf("did not expect intermediate file %s in .lamp output", gone)
+				}
 			}
 		}
 	}

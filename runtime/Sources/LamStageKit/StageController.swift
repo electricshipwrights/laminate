@@ -258,9 +258,9 @@ public final class StageController: @unchecked Sendable {
             throw LamHostError.notFound("File not found: \(canon)")
         }
 
-        // Handle .lamplugin directory bundles directly
+        // Handle .lamp (and legacy .lamplugin) directory bundles directly
         if isDir.boolValue {
-            if ext == "lamplugin" {
+            if ext == "lamp" || ext == "lamplugin" {
                 let loaded = try loader.loadPlugin(directory: canon)
                 refreshEnvironmentDiscovery()
                 let entry = StageOpenedFile(
@@ -586,15 +586,15 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "load_plugin",
-                description: "Load (or hot-reload) a compiled .lamplugin bundle directory.",
+                description: "Load (or hot-reload) a compiled .lamp plugin bundle directory.",
                 properties: [
-                    "path": ["type": "string", "description": "Path to .lamplugin directory containing libkernels.dylib and kernels.metal."],
+                    "path": ["type": "string", "description": "Path to .lamp directory containing libkernels.dylib and kernels.metal."],
                 ],
                 required: ["path"]
             ),
             toolDef(
                 name: "compile_lay",
-                description: "Compile a Laminate .lay file (or inline .lay source) via `lam compile -target web -plugin` into the stage cache and hot-load it immediately.",
+                description: "Compile a Laminate .lay file (or inline .lay source) via `lam compile -target lamp` into a .lamp bundle and hot-load it immediately.",
                 properties: [
                     "bundle": ["type": "string", "description": "Bundle name (e.g. 'sdf_raymarch' or 'custom_sim')."],
                     "path": ["type": "string", "description": "Path to an existing .lay file (mutually exclusive with source)."],
@@ -1026,7 +1026,7 @@ public final class StageController: @unchecked Sendable {
 
         let outDir = config.cacheDir
             .appendingPathComponent("plugins", isDirectory: true)
-            .appendingPathComponent("\(bundleName)_\(UUID().uuidString.prefix(8)).lamplugin")
+            .appendingPathComponent("\(bundleName)_\(UUID().uuidString.prefix(8)).lamp")
         try FileManager.default.createDirectory(at: outDir.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         let lamExec = resolveLamExecutable()
@@ -1034,7 +1034,7 @@ public final class StageController: @unchecked Sendable {
         let (exitCode, stdout, stderr) = try await runSubprocess(
             executable: lamExec.executable,
             arguments: lamExec.prefixArgs + [
-                "compile", "-target", "web", "-plugin",
+                "compile", "-target", "lamp",
                 "-bundle", bundleName,
                 "-out", outDir.path,
                 layPath,

@@ -77,12 +77,18 @@ kernel def quad_energy[N](xs: Buf[F64, N], scale: F64): F64 = {
 		t.Fatalf("expected grad metadata on quad_energy")
 	}
 
-	// Check generated TypeScript & JS contain expected exports
-	if !strings.Contains(wb.DTS, "export interface RenderCfg") || !strings.Contains(wb.DTS, "fwd(") || !strings.Contains(wb.DTS, "bwd(") {
-		t.Fatalf("generated kernels.d.ts missing expected declarations:\n%s", wb.DTS)
-	}
-	if !strings.Contains(wb.JS, "bindWebM1Bundle") {
-		t.Fatalf("generated kernels.js missing binder:\n%s", wb.JS)
+	// Verify clean .lamp runtime output (no JS/TS or intermediate C/ObjC sources when BuildPlugin is true)
+	if buildPlugin {
+		for _, mustExist := range []string{"manifest.json", "kernels.metal", "libkernels.dylib"} {
+			if _, err := os.Stat(filepath.Join(outDir, mustExist)); err != nil {
+				t.Fatalf("expected %s in .lamp bundle: %v", mustExist, err)
+			}
+		}
+		for _, mustNotExist := range []string{"kernels.d.ts", "kernels.js", "lam_bundle_abi.h", "lam_bundle_registry.m", "c_k0.c"} {
+			if _, err := os.Stat(filepath.Join(outDir, mustNotExist)); err == nil {
+				t.Fatalf("did not expect intermediate/JS file %s in .lamp bundle", mustNotExist)
+			}
+		}
 	}
 
 	if runtime.GOOS != "darwin" {
@@ -104,8 +110,12 @@ kernel def quad_energy[N](xs: Buf[F64, N], scale: F64): F64 = {
 	quadDScaleOff := int(quadGradOuts[1].(map[string]any)["hostOffset"].(float64))
 
 	// Write and compile native Objective-C test harness that dlopens libkernels.dylib
-	harnessPath := filepath.Join(outDir, "harness.m")
-	harnessBin := filepath.Join(outDir, "harness")
+	harnessDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(harnessDir, "lam_bundle_abi.h"), []byte(wb.HeaderABI), 0o644); err != nil {
+		t.Fatalf("write harness ABI header: %v", err)
+	}
+	harnessPath := filepath.Join(harnessDir, "harness.m")
+	harnessBin := filepath.Join(harnessDir, "harness")
 	harnessSrc := `
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -395,7 +405,7 @@ int main(int argc, char** argv) {
 			cargs = append(cargs, "-isysroot", sdk)
 		}
 	}
-	cargs = append(cargs, "-O2", "-fobjc-arc", "-I", outDir, harnessPath, "-framework", "Foundation", "-framework", "Metal", "-lm", "-o", harnessBin)
+	cargs = append(cargs, "-O2", "-fobjc-arc", "-I", harnessDir, harnessPath, "-framework", "Foundation", "-framework", "Metal", "-lm", "-o", harnessBin)
 	if out, err := exec.Command(clang, cargs...).CombinedOutput(); err != nil {
 		t.Fatalf("compile harness failed: %v\n%s", err, string(out))
 	}

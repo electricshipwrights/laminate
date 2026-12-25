@@ -20,7 +20,7 @@ public final class LamScratchContext: @unchecked Sendable {
     }
 }
 
-/// Holds a loaded Laminate kernel bundle (either dynamically `dlopen`'d `.lamplugin` or statically registered)
+/// Holds a loaded Laminate kernel bundle (either dynamically `dlopen`'d `.lamp` or statically registered)
 /// along with its compiled Metal compute pipelines. Each execution context (`LamExecutor`, each in-flight
 /// `StageViewRenderer` slot, and offscreen `snapshot()`) allocates its own isolated `LamScratchContext` via `makeScratchContext()`.
 public final class LamLoadedBundle: @unchecked Sendable {
@@ -99,7 +99,7 @@ public final class LamPluginLoader: @unchecked Sendable {
         return Array(bundles.values)
     }
 
-    /// Loads a `.lamplugin` directory containing `libkernels.dylib` and `kernels.metal`.
+    /// Loads a `.lamp` bundle directory containing `libkernels.dylib` and `kernels.metal`.
     /// Copies `libkernels.dylib` to a unique temporary path before `dlopen` so `--watch` reloads never collide
     /// with previously loaded Objective-C images.
     @discardableResult
