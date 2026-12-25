@@ -71,25 +71,30 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
         let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let winW: CGFloat = 460
-        let winH: CGFloat = min(840, max(680, screen.height - 50))
-        let frame = NSRect(
-            x: screen.maxX - winW - 18,
-            y: screen.maxY - winH - 18,
-            width: winW,
-            height: winH
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable]
+        let margin: CGFloat = 12
+        let maxAvailH = max(320, screen.height - margin * 2)
+        let outerW: CGFloat = min(460, max(360, screen.width - margin * 2))
+        let outerH: CGFloat = min(840, maxAvailH)
+        let outerFrame = NSRect(
+            x: max(screen.minX + margin, screen.maxX - outerW - margin),
+            y: max(screen.minY + margin, screen.maxY - outerH - margin),
+            width: outerW,
+            height: outerH
         )
+        let contentRect = NSWindow.contentRect(forFrameRect: outerFrame, styleMask: styleMask)
 
         self.window = NSWindow(
-            contentRect: frame,
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            contentRect: contentRect,
+            styleMask: styleMask,
             backing: .buffered,
             defer: false
         )
         window.title = "Laminate Stage"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0)
-        window.minSize = NSSize(width: 400, height: 600)
+        window.minSize = NSSize(width: min(400, outerW), height: min(600, maxAvailH))
+        window.setFrame(outerFrame, display: false)
         window.isReleasedWhenClosed = false
 
         super.init()

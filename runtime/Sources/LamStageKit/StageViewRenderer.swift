@@ -591,6 +591,9 @@ public final class StageViewRenderer: @unchecked Sendable {
     private var lastRenderH: Int = 0
     private var lastDisplayW: Int = 800
     private var lastDisplayH: Int = 600
+    private var lastDrawableW: Int = 800
+    private var lastDrawableH: Int = 600
+    private var lastBackingScale: Double = 1.0
     private var lastGpuMs: Double = 0
     private var lastBufferVersions: [String: UInt64] = [:]
     private var needsRender: Bool = true
@@ -640,6 +643,8 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.pipelines = pipelines
         self.lastDisplayW = initialWidth
         self.lastDisplayH = initialHeight
+        self.lastDrawableW = initialWidth
+        self.lastDrawableH = initialHeight
         self.renderQueue = DispatchQueue(label: "lam.stage.view.\(id)", qos: .userInteractive)
         self.snapshotQueue = DispatchQueue(label: "lam.stage.snap.\(id)", qos: .userInitiated)
         self.frameSlots = try (0..<Self.maxInFlightFrames).map { _ in try FrameSlot(device: device) }
@@ -1388,8 +1393,12 @@ public final class StageViewRenderer: @unchecked Sendable {
         }
 
         lock.lock()
-        lastDisplayW = max(1, Int(Double(drawW) / max(1.0, scale)))
-        lastDisplayH = max(1, Int(Double(drawH) / max(1.0, scale)))
+        let effScale = max(1.0, scale)
+        lastDrawableW = drawW
+        lastDrawableH = drawH
+        lastBackingScale = effScale
+        lastDisplayW = max(1, Int(Double(drawW) / effScale))
+        lastDisplayH = max(1, Int(Double(drawH) / effScale))
         let needR = needsRenderLocked(targetW: drawW, targetH: drawH)
         let nowTick = CFAbsoluteTimeGetCurrent()
         let needRecFrame: Bool
@@ -1848,8 +1857,9 @@ public final class StageViewRenderer: @unchecked Sendable {
 
     private func renderSnapshotSync(width: Int?, height: Int?, ssaa: Int) throws -> (data: Data, width: Int, height: Int) {
         lock.lock()
-        let defW = lastDisplayW
-        let defH = lastDisplayH
+        let defW = lastDrawableW
+        let defH = lastDrawableH
+        let defScale = lastBackingScale
         let cam = camera
         let fNum = frameCounter
         let nowT = Float(playbackTime)
@@ -1857,6 +1867,7 @@ public final class StageViewRenderer: @unchecked Sendable {
 
         let outW = max(16, min(4096, width ?? defW))
         let outH = max(16, min(4096, height ?? defH))
+        let overlayScale: Double = (width == nil && height == nil) ? defScale : 1.0
         let samples = max(1, min(32, ssaa))
         let snapSlot = try FrameSlot(device: device)
         let snapTargets = GPUTargets()
@@ -1870,6 +1881,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         let bgra = try renderFrameBGRASync(
             outW: outW,
             outH: outH,
+            overlayScale: overlayScale,
             samples: samples,
             timeOverride: nowT,
             cameraOverride: cam,
@@ -1914,6 +1926,7 @@ public final class StageViewRenderer: @unchecked Sendable {
     private func renderFrameBGRASync(
         outW: Int,
         outH: Int,
+        overlayScale: Double = 1.0,
         samples: Int,
         timeOverride: Float,
         cameraOverride: StageOrbitCamera,
@@ -2017,7 +2030,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             statusLine = "\(m.triangleCount) tris (\(statusSuffix))"
         case .plot(let spec):
             isEmpty = false
-            if let rendered = StagePlotRenderer.render(spec: spec, device: device, widthPx: outW, heightPx: outH, scale: 1.0) {
+            if let rendered = StagePlotRenderer.render(spec: spec, device: device, widthPx: outW, heightPx: outH, scale: overlayScale) {
                 targets.displayTex = rendered.texture
                 lock.lock()
                 lastPlotBounds = rendered.bounds
@@ -2044,7 +2057,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             badge: id,
             widthPx: outW,
             heightPx: outH,
-            scale: 1.0,
+            scale: overlayScale,
             hud: curHud,
             statusLine: statusLine,
             isEmpty: isEmpty,
