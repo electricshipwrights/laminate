@@ -1508,6 +1508,36 @@ func (l *anfLowerer) lowerShapeMake(fn *anfFunc, shapeName string, args []anfEnv
 }
 
 func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal, hasSelf bool, selfEv anfEnvVal) (anfEnvVal, error) {
+	if e.EffectiveOp() == ast.OpSelectPrec {
+		if len(e.Args) != 2 {
+			return anfEnvVal{}, fmt.Errorf("grad: selectPrec expects 2 arguments, got %d", len(e.Args))
+		}
+		var shapes []Shape
+		if hasSelf && !selfEv.isQuot {
+			shapes = append(shapes, selfEv.shape)
+		}
+		for _, av := range env {
+			if !av.isQuot {
+				shapes = append(shapes, av.shape)
+			}
+		}
+		for _, p := range fn.Params {
+			shapes = append(shapes, p.Shape)
+		}
+		fk, ok := ambientConcreteFloatKind(shapes...)
+		armIdx := 0
+		if ok && fk == KindFloat64 {
+			armIdx = 1
+		}
+		v, err := l.lowerExpr(fn, e.Args[armIdx], env, hasSelf, selfEv)
+		if err != nil {
+			return anfEnvVal{}, err
+		}
+		if ok && shapeHasFloatLit(v.shape) {
+			return l.coerceANFVal(fn, v, specializeShapeFloatLitsToKind(v.shape, fk))
+		}
+		return v, nil
+	}
 	args := make([]anfEnvVal, len(e.Args))
 	for i, ae := range e.Args {
 		av, err := l.lowerExpr(fn, ae, env, hasSelf, selfEv)
@@ -1894,9 +1924,46 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, op ast.PrimO
 			ev.constFloat = cFlt
 			return true, ev, nil
 
-		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt:
+		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt, ast.OpLn, ast.OpRsqrt:
 			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
 			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opUnary, Prim: op, Args: []string{recv.varName}}), nil
+
+		case ast.OpFloorI32, ast.OpToI32:
+			if recv.shape.Kind == KindInt {
+				return true, recv, nil
+			}
+			return true, l.emitStmt(fn, "i", ScalarShape(KindInt), nil, anfStmt{Op: opUnary, Prim: op, Args: []string{recv.varName}}), nil
+
+		case ast.OpAtan2:
+			b := args[0]
+			if b.isQuot || (!IsFloatKind(b.shape.Kind) && b.shape.Kind != KindInt) {
+				return true, anfEnvVal{}, fmt.Errorf("atan2 expects numeric right-hand operand")
+			}
+			fk := KindFloatLit
+			if recv.shape.Kind != KindInt || b.shape.Kind != KindInt {
+				var err error
+				_, fk, _, _, err = resolveBinaryNumericKind(dialect, recv.shape.Kind, b.shape.Kind, ast.OpAtan2)
+				if err != nil {
+					return true, anfEnvVal{}, err
+				}
+			}
+			aEv, bEv := recv, b
+			if fk != KindFloatLit {
+				var err error
+				if aEv.shape.Kind == KindFloatLit {
+					aEv, err = l.coerceANFVal(fn, aEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+				if bEv.shape.Kind == KindFloatLit {
+					bEv, err = l.coerceANFVal(fn, bEv, ScalarShape(fk))
+					if err != nil {
+						return true, anfEnvVal{}, err
+					}
+				}
+			}
+			return true, l.emitStmt(fn, "v", ScalarShape(fk), nil, anfStmt{Op: opBinary, Prim: ast.OpAtan2, Args: []string{aEv.varName, bEv.varName}}), nil
 
 		case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
 			b := args[0]
@@ -3284,11 +3351,11 @@ func computeActivity(fn *anfFunc) map[string]bool {
 				act[st.Dst] = true
 			}
 		case opUnary:
-			if (st.Prim == ast.OpNeg || st.Prim == ast.OpSin || st.Prim == ast.OpCos || st.Prim == ast.OpExp || st.Prim == ast.OpSqrt || st.Prim == ast.OpToF32 || st.Prim == ast.OpToF64) && act[st.Args[0]] {
+			if (st.Prim == ast.OpNeg || st.Prim == ast.OpSin || st.Prim == ast.OpCos || st.Prim == ast.OpExp || st.Prim == ast.OpSqrt || st.Prim == ast.OpLn || st.Prim == ast.OpRsqrt || st.Prim == ast.OpToF32 || st.Prim == ast.OpToF64) && act[st.Args[0]] {
 				act[st.Dst] = true
 			}
 		case opBinary:
-			if (st.Prim == ast.OpAdd || st.Prim == ast.OpSub || st.Prim == ast.OpMul || st.Prim == ast.OpDiv) && (act[st.Args[0]] || act[st.Args[1]]) {
+			if (st.Prim == ast.OpAdd || st.Prim == ast.OpSub || st.Prim == ast.OpMul || st.Prim == ast.OpDiv || st.Prim == ast.OpAtan2) && (act[st.Args[0]] || act[st.Args[1]]) {
 				act[st.Dst] = true
 			}
 		case opSelect:
@@ -3615,10 +3682,10 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 				continue
 			}
 			switch st.Prim {
-			case ast.OpSin, ast.OpCos:
+			case ast.OpSin, ast.OpCos, ast.OpLn:
 				plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[st.Args[0]]) // save x
-			case ast.OpExp, ast.OpSqrt:
-				plans[i].tapeStart, plans[i].tapeCount = allocTape(st.DstShape) // save y = exp(x) or sqrt(x)
+			case ast.OpExp, ast.OpSqrt, ast.OpRsqrt:
+				plans[i].tapeStart, plans[i].tapeCount = allocTape(st.DstShape) // save y = exp(x), sqrt(x), or rsqrt(x)
 			}
 
 		case opBinary:
@@ -3645,6 +3712,12 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a], fn.VarShapes[b])
 				} else {
 					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[b])
+				}
+			case ast.OpAtan2:
+				if a == b {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a])
+				} else {
+					plans[i].tapeStart, plans[i].tapeCount = allocTape(fn.VarShapes[a], fn.VarShapes[b])
 				}
 			}
 
@@ -3985,7 +4058,7 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 					dstExpr = g.bind("u", g.prim(st.Prim, env[st.Args[0]]))
 				}
 				if pl.tapeCount == 1 {
-					if st.Prim == ast.OpSin || st.Prim == ast.OpCos {
+					if st.Prim == ast.OpSin || st.Prim == ast.OpCos || st.Prim == ast.OpLn {
 						tapeOut[pl.tapeStart] = env[st.Args[0]]
 					} else {
 						tapeOut[pl.tapeStart] = dstExpr
@@ -4016,6 +4089,13 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 							tapeOut[pl.tapeStart+1] = env[b]
 						} else {
 							tapeOut[pl.tapeStart] = env[b]
+						}
+					case ast.OpAtan2:
+						if a == b {
+							tapeOut[pl.tapeStart] = env[a]
+						} else {
+							tapeOut[pl.tapeStart] = env[a]
+							tapeOut[pl.tapeStart+1] = env[b]
 						}
 					}
 				}
@@ -4637,6 +4717,18 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 								eg.prim(ast.OpDiv, dv, safeDen),
 								zLit,
 							))
+						case ast.OpLn:
+							xVal := tapeExprs[pl.tapeStart]
+							zLit := eg.floatLit(dstCotSh.Kind, 0.0)
+							emitAdd(x, eg.prim(ast.OpIf, eg.prim(ast.OpGt, xVal, zLit),
+								astBlock(nil, ast.Body{Result: eg.prim(ast.OpDiv, dv, xVal)}),
+								astBlock(nil, ast.Body{Result: eg.prim(ast.OpLn, xVal)}),
+							))
+						case ast.OpRsqrt:
+							rVal := tapeExprs[pl.tapeStart]
+							negHalf := eg.floatLit(dstCotSh.Kind, -0.5)
+							r2 := eg.bind("rsq", eg.prim(ast.OpMul, rVal, rVal))
+							emitAdd(x, eg.prim(ast.OpMul, eg.prim(ast.OpMul, negHalf, dv), eg.prim(ast.OpMul, r2, rVal)))
 						}
 						return nil
 					})
@@ -4703,6 +4795,39 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 							} else if act[a] {
 								bVal := tapeExprs[pl.tapeStart]
 								emitAdd(a, eg.prim(ast.OpDiv, dv, bVal))
+							}
+						case ast.OpAtan2:
+							yVal := tapeExprs[pl.tapeStart]
+							xVal := yVal
+							if a != b {
+								xVal = tapeExprs[pl.tapeStart+1]
+							}
+							zLit := eg.floatLit(dstCotSh.Kind, 0.0)
+							oneLit := eg.floatLit(dstCotSh.Kind, 1.0)
+							ay := eg.bind("ay", eg.prim(ast.OpSelect, eg.prim(ast.OpLt, yVal, zLit), eg.prim(ast.OpNeg, yVal), yVal))
+							ax := eg.bind("ax", eg.prim(ast.OpSelect, eg.prim(ast.OpLt, xVal, zLit), eg.prim(ast.OpNeg, xVal), xVal))
+							mVal := eg.bind("am", eg.prim(ast.OpSelect, eg.prim(ast.OpGt, ax, ay), ax, ay))
+							nz := eg.bind("anz", eg.prim(ast.OpGt, mVal, zLit))
+							safeM := eg.bind("asm", eg.prim(ast.OpSelect, nz, mVal, oneLit))
+							sx := eg.bind("asx", eg.prim(ast.OpDiv, xVal, safeM))
+							sy := eg.bind("asy", eg.prim(ast.OpDiv, yVal, safeM))
+							sr2 := eg.bind("asr", eg.prim(ast.OpSelect, nz,
+								eg.prim(ast.OpAdd, eg.prim(ast.OpMul, sx, sx), eg.prim(ast.OpMul, sy, sy)),
+								oneLit,
+							))
+							if act[a] {
+								dy := eg.prim(ast.OpSelect, nz,
+									eg.prim(ast.OpDiv, eg.prim(ast.OpMul, eg.prim(ast.OpDiv, sx, sr2), dv), safeM),
+									zLit,
+								)
+								emitAdd(a, dy)
+							}
+							if act[b] {
+								dx := eg.prim(ast.OpSelect, nz,
+									eg.prim(ast.OpDiv, eg.prim(ast.OpMul, eg.prim(ast.OpDiv, eg.prim(ast.OpNeg, sy), sr2), dv), safeM),
+									zLit,
+								)
+								emitAdd(b, dx)
 							}
 						}
 						return nil

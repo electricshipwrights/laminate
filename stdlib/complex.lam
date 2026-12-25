@@ -7,6 +7,7 @@ case class Complex(re, im) {
   def +(other) = Complex(re + other.re, im + other.im)
   def -(other) = Complex(re - other.re, im - other.im)
   def *(other) = Complex(re * other.re - im * other.im, re * other.im + im * other.re)
+  def /(s) = { val inv = 1.0 / s; Complex(re * inv, im * inv) }
   def unary_- = Complex(-re, -im)
   def normSq = re.sq + im.sq
   def cross(other) = re * other.im - im * other.re

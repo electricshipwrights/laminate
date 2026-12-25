@@ -1053,24 +1053,27 @@ func (c *Corpus) ValidateAndSortDAG() error {
 	// Precompute slot return types across shapes so slot reads on unannotated parameters (`o a`, `o re`)
 	// resolve to their exact slot type (when unique) or narrow candidate set instead of unknown `""`.
 	slotPossibleTypes := map[string][]string{}
+	addSlotPossibleType := func(slotName, st string) {
+		for _, ex := range slotPossibleTypes[slotName] {
+			if ex == st {
+				return
+			}
+		}
+		slotPossibleTypes[slotName] = append(slotPossibleTypes[slotName], st)
+	}
 	for _, s := range c.Shapes {
 		if s.Untyped {
+			for _, sl := range s.Slots {
+				addSlotPossibleType(sl.Name, "?")
+			}
 			continue
 		}
 		for _, sl := range s.Slots {
 			st := typeExprTag(sl.Type)
-			if st != "" {
-				dup := false
-				for _, ex := range slotPossibleTypes[sl.Name] {
-					if ex == st {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					slotPossibleTypes[sl.Name] = append(slotPossibleTypes[sl.Name], st)
-				}
+			if st == "" {
+				st = "?"
 			}
+			addSlotPossibleType(sl.Name, st)
 		}
 	}
 	knownMethodRet := map[string]string{}
@@ -1240,14 +1243,16 @@ func (c *Corpus) ValidateAndSortDAG() error {
 			switch baseRT {
 			case "Float":
 				switch sel {
-				case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "f32", "f64":
+				case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "ln", "atan2:", "rsqrt", "f32", "f64":
 					return "Float", true
+				case "toI32", "floorI32":
+					return "Int", true
 				case "=", "~=", "<", ">", "<=", ">=":
 					return "Bool", true
 				}
 			case "Int":
 				switch sel {
-				case "negated", "%":
+				case "negated", "%", "toI32", "floorI32":
 					return "Int", true
 				case "+", "-", "*", "/":
 					if len(argTags) == 1 && argTags[0] == "Float" {
@@ -1257,7 +1262,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						return "Int", true
 					}
 					return "", true
-				case "f32", "f64":
+				case "f32", "f64", "sin", "cos", "exp", "sqrt", "ln", "atan2:", "rsqrt":
 					return "Float", true
 				case "=", "~=", "<", ">", "<=", ">=":
 					return "Bool", true
@@ -1266,8 +1271,10 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				}
 			case "Number":
 				switch sel {
-				case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "f32", "f64":
+				case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "ln", "atan2:", "rsqrt", "f32", "f64":
 					return "Number", true
+				case "toI32", "floorI32":
+					return "Int", true
 				case "=", "~=", "<", ">", "<=", ">=":
 					return "Bool", true
 				}
@@ -1414,6 +1421,23 @@ func (c *Corpus) ValidateAndSortDAG() error {
 				default:
 					if !callerIsLay && (e.Op.IsLayOnly() || IsLayOnlySelector(e.Selector)) {
 						return "", fmt.Errorf("selector %q is a .lay stage primitive and cannot be used inside a .lam ply", FormatSendLabel(c.Dialect, e))
+					}
+					if e.Op == OpSelectPrec && len(e.Args) == 2 {
+						t0, err := infer(e.Args[0])
+						if err != nil {
+							return "", err
+						}
+						t1, err := infer(e.Args[1])
+						if err != nil {
+							return "", err
+						}
+						if isSpeculative && (t0 == "Invalid" || t1 == "Invalid") {
+							return "Invalid", nil
+						}
+						if t0 != "" && t0 == t1 {
+							return t0, nil
+						}
+						return "", nil
 					}
 					if e.Op == OpArrLit {
 						var elemTag string
@@ -1816,6 +1840,9 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					if effSel != "" && allSlotSels[effSel] && len(allInstSels[effSel]) == 0 && e.Op == OpNone {
 						pts := slotPossibleTypes[effSel]
 						if len(pts) == 1 {
+							if pts[0] == "?" {
+								return "", nil
+							}
 							return pts[0], nil
 						}
 						if len(pts) > 1 {

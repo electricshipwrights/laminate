@@ -1086,6 +1086,23 @@ func AnalyzeLayAssociativeFold(
 					foldName, ast.FormatSendLabel(dialect, ex))
 			}
 
+			if op == ast.OpSelectPrec && len(ex.Args) == 2 {
+				var shapes []Shape
+				shapes = append(shapes, accConcrete, elemConcrete)
+				if e.hasSelf {
+					shapes = append(shapes, e.self.shape)
+				}
+				for _, bv := range e.vars {
+					shapes = append(shapes, bv.shape)
+				}
+				fk, _ := ambientConcreteFloatKind(shapes...)
+				armIdx := 0
+				if fk == KindFloat64 {
+					armIdx = 1
+				}
+				return evalExpr(ex.Args[armIdx], e)
+			}
+
 			if op == ast.OpArrLit {
 				if len(ex.Args) == 0 {
 					return layAssocVal{}, fmt.Errorf("%s: array literal requires at least 1 element", op.Format(dialect))
@@ -1759,7 +1776,7 @@ func evalAssocScalarPrim(dialect ast.SyntaxDialect, recv layAssocVal, ex ast.Exp
 				return out, nil
 			}
 			return layAssocVal{shape: ScalarShape(KindBool), tag: assocTainted, taintReason: fmt.Sprintf("%q on accumulator boolean is not associative", opLabel)}, nil
-		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt:
+		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt, ast.OpLn, ast.OpRsqrt:
 			outK := recv.shape.Kind
 			if outK == KindInt {
 				outK = KindFloat
@@ -1768,12 +1785,24 @@ func evalAssocScalarPrim(dialect ast.SyntaxDialect, recv layAssocVal, ex ast.Exp
 				return layAssocVal{shape: ScalarShape(outK), tag: assocElemOnly, expr: astPrimD(dialect, op, recv.expr)}, nil
 			}
 			return layAssocVal{shape: ScalarShape(outK), tag: assocTainted, taintReason: fmt.Sprintf("nonlinear %q on accumulator", opLabel)}, nil
+		case ast.OpFloorI32, ast.OpToI32:
+			if recv.tag == assocElemOnly {
+				return layAssocVal{shape: ScalarShape(KindInt), tag: assocElemOnly, expr: astPrimD(dialect, op, recv.expr)}, nil
+			}
+			return layAssocVal{shape: ScalarShape(KindInt), tag: assocTainted, taintReason: fmt.Sprintf("nonlinear %q on accumulator", opLabel)}, nil
 		}
 	}
 
 	if len(args) == 1 {
 		rhs := args[0]
 		switch op {
+		case ast.OpAtan2:
+			outK := resolveScalarArithKind(recv.shape.Kind, rhs.shape.Kind, true)
+			outSh := ScalarShape(outK)
+			if recv.tag == assocElemOnly && rhs.tag == assocElemOnly {
+				return layAssocVal{shape: outSh, tag: assocElemOnly, expr: astPrimD(dialect, ast.OpAtan2, recv.expr, rhs.expr)}, nil
+			}
+			return layAssocVal{shape: outSh, tag: assocTainted, taintReason: fmt.Sprintf("nonlinear %q on accumulator", opLabel)}, nil
 		case ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv, ast.OpMod:
 			outK := resolveScalarArithKind(recv.shape.Kind, rhs.shape.Kind, false)
 			outSh := ScalarShape(outK)

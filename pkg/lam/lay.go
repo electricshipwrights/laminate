@@ -1886,6 +1886,43 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 
 	dialect := l.dialect()
 	op := e.EffectiveOp()
+	if op == ast.OpSelectPrec && len(e.Args) == 2 {
+		var shapes []Shape
+		var addLV func(v LayVal)
+		addLV = func(v LayVal) {
+			switch v.Kind {
+			case LayValHost:
+				shapes = append(shapes, v.HostShape)
+			case LayValBuf:
+				if v.View != nil {
+					shapes = append(shapes, v.View.ElemShape)
+				}
+			case LayValPair:
+				if v.Left != nil {
+					addLV(*v.Left)
+				}
+				if v.Right != nil {
+					addLV(*v.Right)
+				}
+			case LayValContainer:
+				for _, f := range v.Fields {
+					addLV(f)
+				}
+			}
+		}
+		if env.hasSelf {
+			addLV(env.self)
+		}
+		for _, lv := range env.vars {
+			addLV(lv)
+		}
+		fk, _ := ambientConcreteFloatKind(shapes...)
+		armIdx := 0
+		if fk == KindFloat64 {
+			armIdx = 1
+		}
+		return l.evalExpr(e.Args[armIdx], env)
+	}
 	if op == ast.OpArrLit {
 		if len(e.Args) == 0 {
 			return LayVal{}, fmt.Errorf("%s: array literal requires at least 1 element", op.Format(dialect))
@@ -2802,7 +2839,8 @@ func (l *layLowerer) evalBufferStageSend(recv LayVal, e ast.Expr, op ast.PrimOp,
 		return l.lowerLayReduce2D(view, innerView, args[1], args[2])
 
 	case ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv, ast.OpMod, ast.OpNeg,
-		ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt, ast.OpToF32, ast.OpToF64,
+		ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt, ast.OpLn, ast.OpAtan2, ast.OpRsqrt,
+		ast.OpToF32, ast.OpToF64, ast.OpToI32, ast.OpFloorI32,
 		ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe, ast.OpNot, ast.OpAnd, ast.OpOr:
 		return LayVal{}, fmt.Errorf("direct elementwise %q on a .lay Buffer (%s) is disallowed so temporary buffers are never hidden; fuse math inside %q",
 			label, recv.TypeString(), ast.OpMap.Format(dialect))
@@ -3470,7 +3508,7 @@ func (l *layLowerer) lowerLayReduce2D(outerView, innerView *LayBufView, initVal 
 	redOpName := ast.OpReduce2D.Format(l.dialect())
 	initHost, err := l.packHostVal(initVal)
 	if err != nil {
-		return LayVal{}, fmt.Errorf("%s init value must be a float scalar or float-only value shape, got %s", redOpName, initVal.TypeString())
+		return LayVal{}, fmt.Errorf("%s init value must be a per-thread value shape, got %s", redOpName, initVal.TypeString())
 	}
 	plyBody, hostCaps, hostCapShapes, bufCaps, err := l.extractPlyBlockCaptures(q, q.BlockPars)
 	if err != nil {
@@ -3493,8 +3531,8 @@ func (l *layLowerer) lowerLayReduce2D(outerView, innerView *LayBufView, initVal 
 			redOpName, initHost.HostShape.String(), peRes.OutShape.String())
 	}
 	accConcrete := DefaultConcreteShape(uAcc)
-	if !IsLayFloatOnlyValueShape(l.shapeMap, accConcrete) {
-		return LayVal{}, fmt.Errorf("%s accumulator must be a float scalar or value shape/tuple with float-only leaves (got %s)",
+	if !IsLayValueShape(l.shapeMap, accConcrete) {
+		return LayVal{}, fmt.Errorf("%s accumulator must be a per-thread value scalar, struct, tuple, or Arr (got %s)",
 			redOpName, accConcrete.String())
 	}
 	initCoerced, err := l.coerceHostToConcrete(initHost, accConcrete)

@@ -32,7 +32,7 @@ func describeFaultMask(m FaultMask) string {
 		parts = append(parts, "division by zero / modulo by zero")
 	}
 	if m&FaultDomain != 0 {
-		parts = append(parts, "sqrt: negative argument < -1e-6 or sin/cos outside [-2^33, 2^33] radian domain")
+		parts = append(parts, "domain error: sqrt: negative (< -1e-6), ln/rsqrt <= 0, sin/cos radian domain [-2^33, 2^33], or floorI32/toI32 outside [-2^31, 2^31-1]")
 	}
 	if m&FaultNonFinite != 0 {
 		parts = append(parts, "non-finite NaN or Inf value")

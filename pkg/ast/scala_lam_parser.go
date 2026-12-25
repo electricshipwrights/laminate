@@ -1904,6 +1904,26 @@ func (p *scalaLamParser) buildDirectCall(tok scalaToken, callee Expr, clauses []
 			sel := MakePrimSend(DialectScala, OpSelect, &exprs[0], exprs[1], exprs[2])
 			sel.NamedArgCount = namedCnt
 			return p.applySubsequentClausesAsIndexing(sel, clauses[1:], tok)
+
+		case "selectPrec":
+			cl0 := clauses[0]
+			exprs, names, namedCnt := extractArgExprsAndNames(cl0)
+			if len(exprs) != 2 {
+				return Expr{}, p.errAt(tok, "selectPrec(onF32, onF64) expects 2 arguments, got %d", len(exprs))
+			}
+			if len(names) > 0 {
+				var err error
+				exprs, err = ReorderNamedArgs([]string{"onF32", "onF64"}, exprs, names, "selectPrec")
+				if err != nil {
+					return Expr{}, p.errAt(tok, "%s", err.Error())
+				}
+			}
+			sp := MakeSelectPrec(exprs[0], exprs[1])
+			sp.File = p.label
+			sp.Line = tok.Line
+			sp.Col = tok.Col
+			sp.NamedArgCount = namedCnt
+			return p.applySubsequentClausesAsIndexing(sp, clauses[1:], tok)
 		}
 
 		// Inside a `case class`, an unqualified call to one of the class's own methods resolves on `this`!
@@ -1980,6 +2000,10 @@ func (p *scalaLamParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 			return MakePrimSend(DialectScala, OpToF32, &recv), nil
 		case "toF64":
 			return MakePrimSend(DialectScala, OpToF64, &recv), nil
+		case "toI32":
+			return MakePrimSend(DialectScala, OpToI32, &recv), nil
+		case "floorI32":
+			return MakePrimSend(DialectScala, OpFloorI32, &recv), nil
 		case "sin":
 			return MakePrimSend(DialectScala, OpSin, &recv), nil
 		case "cos":
@@ -1988,6 +2012,10 @@ func (p *scalaLamParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 			return MakePrimSend(DialectScala, OpExp, &recv), nil
 		case "sqrt":
 			return MakePrimSend(DialectScala, OpSqrt, &recv), nil
+		case "ln":
+			return MakePrimSend(DialectScala, OpLn, &recv), nil
+		case "rsqrt":
+			return MakePrimSend(DialectScala, OpRsqrt, &recv), nil
 		case "size":
 			return MakePrimSend(DialectScala, OpSize, &recv), nil
 		case "copy":
@@ -2062,6 +2090,20 @@ func (p *scalaLamParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 				}
 			}
 			res := MakePrimSend(DialectScala, OpZip, &recv, exprs[0])
+			res.NamedArgCount = namedCnt
+			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
+		case "atan2":
+			cl0 := clauses[0]
+			exprs, names, namedCnt := extractArgExprsAndNames(cl0)
+			if len(exprs) != 1 {
+				return Expr{}, p.errAt(tok, "'.atan2(x)' expects 1 argument, got %d", len(exprs))
+			}
+			if len(names) > 0 && names[0] == "x" {
+				names = nil
+			}
+			res := MakePrimSend(DialectScala, OpAtan2, &recv, exprs[0])
+			res.ArgNames = names
 			res.NamedArgCount = namedCnt
 			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
 

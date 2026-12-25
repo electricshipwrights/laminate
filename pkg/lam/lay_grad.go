@@ -3268,10 +3268,14 @@ func (s *layADScope) emitBwdReduce2D(g *astGen, st LayStmt) error {
 		return err
 	}
 	accSh := DefaultConcreteShape(st.AccShape)
+	accCotSh := CotShape(accSh)
+	if accCotSh.Kind == KindZeroCot {
+		return nil
+	}
 
 	// 1. `dInit = sum_{m=0}^{M-1} dOut[m]` via 1D fold:
-	if s.actHost[st.InitHostVar] && shapeHasFloat(accSh) {
-		zAcc, err := buildZeroExpr(g, accSh, nil)
+	if s.actHost[st.InitHostVar] && accCotSh.Kind != KindZeroCot {
+		zAcc, err := buildZeroExpr(g, accCotSh, nil)
 		if err != nil {
 			return err
 		}
@@ -3280,7 +3284,7 @@ func (s *layADScope) emitBwdReduce2D(g *astGen, st LayStmt) error {
 		rg := g.subGen()
 		dInit := g.bind("drinit", g.layFold(dOutBuf,
 			zAcc,
-			astBlock([]string{pA, pY}, rg.finish(buildAddCotExpr(rg, accSh, astIdent(pA), astIdent(pY)))),
+			astBlock([]string{pA, pY}, rg.finish(buildAddCotExpr(rg, accCotSh, astIdent(pA), astIdent(pY)))),
 		))
 		s.addHostCot(st.InitHostVar, dInit)
 	}

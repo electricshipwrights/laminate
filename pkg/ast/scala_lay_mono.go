@@ -247,16 +247,17 @@ func (bc *layBodyChecker) verifyAdditiveSumType(t LayType, site Expr) error {
 // =============================================================================
 
 type lamInferVal struct {
-	ty            LayType
-	constInt      *int
-	isQuot        bool
-	quotPars      []string
-	quotBody      *Body
-	quotEnv       *lamInferEnv
-	quotStack     map[string]bool
-	quotSpecLits  map[*Expr]*layFloatMeta
-	quotSpecConst map[*Expr]LayType
-	quotSpecCalls map[*Expr]lamCallSpecRecord
+	ty                LayType
+	constInt          *int
+	isQuot            bool
+	quotPars          []string
+	quotBody          *Body
+	quotEnv           *lamInferEnv
+	quotStack         map[string]bool
+	quotSpecLits      map[*Expr]*layFloatMeta
+	quotSpecSelPrec   map[*Expr]*layFloatMeta
+	quotSpecConst     map[*Expr]LayType
+	quotSpecCalls     map[*Expr]lamCallSpecRecord
 }
 
 type lamInferEnv struct {
@@ -437,10 +438,10 @@ func (bc *layBodyChecker) evalQuotBodyAbstract(q lamInferVal, qe *lamInferEnv, s
 		bc.lamCallStack = next
 		defer func() { bc.lamCallStack = prev }()
 	}
-	prevLits, prevConsts, prevCalls := bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls
-	bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = q.quotSpecLits, q.quotSpecConst, q.quotSpecCalls
+	prevLits, prevSelPrec, prevConsts, prevCalls := bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls
+	bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls = q.quotSpecLits, q.quotSpecSelPrec, q.quotSpecConst, q.quotSpecCalls
 	defer func() {
-		bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = prevLits, prevConsts, prevCalls
+		bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls = prevLits, prevSelPrec, prevConsts, prevCalls
 	}()
 	return bc.evalLamBodyAbstract(q.quotBody, qe, site)
 }
@@ -686,11 +687,16 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 		m.callFile = callF
 		m.callLine = site.Line
 		m.callCol = site.Col
+		var gCopy []laySelectPrecGuard
+		if len(bc.curPrecGuards) > 0 {
+			gCopy = append([]laySelectPrecGuard(nil), bc.curPrecGuards...)
+		}
 		m.lamSpans = []layLamLitSpan{{
-			Val:  e.FloatVal,
-			File: e.File,
-			Line: e.Line,
-			Col:  e.Col,
+			Val:    e.FloatVal,
+			File:   e.File,
+			Line:   e.Line,
+			Col:    e.Col,
+			Guards: gCopy,
 		}}
 		if bc.lamSpecLits != nil {
 			bc.lamSpecLits[ep] = m
@@ -713,10 +719,10 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 				return lamInferVal{}, fmt.Errorf("unknown .lam constant %q", e.Sym)
 			}
 			valCopy := cd.Value.Clone()
-			savedLits, savedConsts, savedCalls := bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls
-			bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = nil, nil, nil
+			savedLits, savedSel, savedConsts, savedCalls := bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls
+			bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls = nil, nil, nil, nil
 			cv, err := bc.evalLamExprAbstract(&valCopy, &lamInferEnv{vars: map[string]lamInferVal{}}, site)
-			bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = savedLits, savedConsts, savedCalls
+			bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls = savedLits, savedSel, savedConsts, savedCalls
 			if err != nil {
 				return lamInferVal{}, err
 			}
@@ -751,14 +757,15 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			bp = &empty
 		}
 		return lamInferVal{
-			isQuot:        true,
-			quotPars:      ep.BlockPars,
-			quotBody:      bp,
-			quotEnv:       env.clone(),
-			quotStack:     bc.cloneLamCallStack(),
-			quotSpecLits:  bc.lamSpecLits,
-			quotSpecConst: bc.lamSpecConsts,
-			quotSpecCalls: bc.lamSpecCalls,
+			isQuot:          true,
+			quotPars:        ep.BlockPars,
+			quotBody:        bp,
+			quotEnv:         env.clone(),
+			quotStack:       bc.cloneLamCallStack(),
+			quotSpecLits:    bc.lamSpecLits,
+			quotSpecSelPrec: bc.lamSpecSelectPrec,
+			quotSpecConst:   bc.lamSpecConsts,
+			quotSpecCalls:   bc.lamSpecCalls,
 		}, nil
 
 	case ExprSend:
@@ -795,10 +802,10 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			if err != nil {
 				return lamInferVal{}, err
 			}
-			savedLits, savedConsts, savedCalls := bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls
-			bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = nil, nil, nil
+			savedLits, savedSel, savedConsts, savedCalls := bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls
+			bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls = nil, nil, nil, nil
 			retTy, err := bc.inferLamMethodValsAtSite(pkg, md, false, LayType{}, callArgs, nil, site)
-			bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = savedLits, savedConsts, savedCalls
+			bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls = savedLits, savedSel, savedConsts, savedCalls
 			if err != nil {
 				return lamInferVal{}, err
 			}
@@ -819,6 +826,37 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 		}
 
 		op := ep.EffectiveOp()
+		if op == OpSelectPrec {
+			callF := site.File
+			if callF == "" {
+				callF = bc.defaultFile
+			}
+			precMeta := bc.freshFloatMeta(callF, site.Line, site.Col)
+			precMeta.callFile = callF
+			precMeta.callLine = site.Line
+			precMeta.callCol = site.Col
+			precTy := LayType{Kind: LayFloatLit, Meta: precMeta}
+			if bc.lamSpecSelectPrec != nil {
+				bc.lamSpecSelectPrec[ep] = precMeta
+			}
+			prevGuards := bc.curPrecGuards
+			bc.curPrecGuards = append(append([]laySelectPrecGuard(nil), prevGuards...), laySelectPrecGuard{Meta: precMeta, Arm: 32})
+			v0, err0 := bc.evalLamExprAbstract(&ep.Args[0], env, site)
+			bc.curPrecGuards = append(append([]laySelectPrecGuard(nil), prevGuards...), laySelectPrecGuard{Meta: precMeta, Arm: 64})
+			v1, err1 := bc.evalLamExprAbstract(&ep.Args[1], env, site)
+			bc.curPrecGuards = prevGuards
+			if err0 != nil {
+				return lamInferVal{}, err0
+			}
+			if err1 != nil {
+				return lamInferVal{}, err1
+			}
+			outTy, err := bc.liftSelectPrecArmTypes(v0.ty, v1.ty, precTy)
+			if err != nil {
+				return lamInferVal{}, err
+			}
+			return lamInferVal{ty: outTy}, nil
+		}
 		if op == OpArrLit {
 			var common LayType
 			for i := range ep.Args {
@@ -949,10 +987,10 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 					return lamInferVal{}, err
 				}
 				ownerPkg := bc.chk.findPkgByModName(md.Module)
-				savedLits, savedConsts, savedCalls := bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls
-				bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = nil, nil, nil
+				savedLits, savedSel, savedConsts, savedCalls := bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls
+				bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls = nil, nil, nil, nil
 				retTy, err := bc.inferLamMethodValsAtSite(ownerPkg, md, true, rt, callArgs, nil, site)
-				bc.lamSpecLits, bc.lamSpecConsts, bc.lamSpecCalls = savedLits, savedConsts, savedCalls
+				bc.lamSpecLits, bc.lamSpecSelectPrec, bc.lamSpecConsts, bc.lamSpecCalls = savedLits, savedSel, savedConsts, savedCalls
 				if err != nil {
 					return lamInferVal{}, err
 				}
@@ -982,7 +1020,13 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			ct, err := castLayTypePrecision(rt, target)
 			return lamInferVal{ty: ct}, err
 
-		case OpSin, OpCos, OpExp, OpSqrt:
+		case OpToI32, OpFloorI32:
+			if rt.Kind == LayI32 || rt.IsFloatScalar() {
+				return lamInferVal{ty: LayType{Kind: LayI32}}, nil
+			}
+			return lamInferVal{}, fmt.Errorf("'%s' expects float or I32 scalar, got '%s'", op.Format(DialectScala), rt.String())
+
+		case OpSin, OpCos, OpExp, OpSqrt, OpLn, OpRsqrt:
 			if rt.Kind == LayI32 {
 				m := bc.freshFloatMeta(site.File, site.Line, site.Col)
 				return lamInferVal{ty: LayType{Kind: LayFloatLit, Meta: m}}, nil
@@ -991,6 +1035,26 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 				return lamInferVal{}, fmt.Errorf("'%s' expects float scalar, got '%s'", op.Format(DialectScala), rt.String())
 			}
 			return lamInferVal{ty: rt}, nil
+
+		case OpAtan2:
+			if len(ep.ArgNames) > 0 && ep.ArgNames[0] != "" && ep.ArgNames[0] != "x" {
+				return lamInferVal{}, fmt.Errorf("'atan2' unknown named argument %q (expected 'x')", ep.ArgNames[0])
+			}
+			lhs := rt
+			rhs := args[0].ty.Deref()
+			if lhs.Kind == LayI32 {
+				m := bc.freshFloatMeta(site.File, site.Line, site.Col)
+				lhs = LayType{Kind: LayFloatLit, Meta: m}
+			}
+			if rhs.Kind == LayI32 {
+				m := bc.freshFloatMeta(site.File, site.Line, site.Col)
+				rhs = LayType{Kind: LayFloatLit, Meta: m}
+			}
+			if !lhs.IsFloatScalar() || !rhs.IsFloatScalar() {
+				return lamInferVal{}, fmt.Errorf("'atan2' expects float scalars, got '%s' and '%s'", rt.String(), args[0].ty.String())
+			}
+			u, err := unifyLayTypes(lhs, rhs)
+			return lamInferVal{ty: u}, err
 
 		case OpNeg:
 			if rt.Kind == LayI32 || rt.IsFloatScalar() {
@@ -1582,6 +1646,7 @@ func (bc *layBodyChecker) cloneBodyAndRecords(orig *Body, checkedDefs map[*scala
 		defaultFile:     bc.defaultFile,
 		metas:           bc.metas,
 		litMetaByExpr:   map[*Expr]*layFloatMeta{},
+		selectPrecMetas: map[*Expr]*layFloatMeta{},
 		genericCalls:    map[*Expr]*layGenericCallRecord{},
 		sumElemTypes:    map[*Expr]LayType{},
 		lamConstSites:   map[*Expr]LayType{},
@@ -1608,6 +1673,9 @@ func (bc *layBodyChecker) cloneBodyAndRecords(orig *Body, checkedDefs map[*scala
 		*dst = *src
 		if m, ok := bc.litMetaByExpr[src]; ok {
 			nextBC.litMetaByExpr[dst] = m
+		}
+		if pm, ok := bc.selectPrecMetas[src]; ok {
+			nextBC.selectPrecMetas[dst] = pm
 		}
 		if rec, ok := bc.genericCalls[src]; ok {
 			nextBC.genericCalls[dst] = rec
@@ -1784,6 +1852,25 @@ func (bc *layBodyChecker) rewriteConcreteExpr(e *Expr, outerTypeSubst map[string
 
 	case ExprSend:
 		e.CallTypeArgs = nil
+		if e.EffectiveOp() == OpSelectPrec && len(e.Args) == 2 {
+			isF64 := false
+			if pm, ok := bc.selectPrecMetas[e]; ok && pm != nil {
+				root := pm.find()
+				if root.resolved != nil {
+					rt := substituteLayType(*root.resolved, outerTypeSubst, nil).Deref()
+					isF64 = rt.Kind == LayF64
+				}
+			}
+			armIdx := 0
+			if isF64 {
+				armIdx = 1
+			}
+			if err := bc.rewriteConcreteExpr(&e.Args[armIdx], outerTypeSubst); err != nil {
+				return err
+			}
+			*e = e.Args[armIdx]
+			return nil
+		}
 		if castTy, ok := bc.castResultTypes[e]; ok {
 			bc.chk.registerConcreteStructsInType(substituteLayType(castTy, outerTypeSubst, nil))
 		}
@@ -2219,6 +2306,22 @@ func (c *scalaLayChecker) rewriteSpecializedLamExpr(ep *Expr, sbc *layBodyChecke
 			}
 		case ExprSend:
 			op := e.EffectiveOp()
+			if op == OpSelectPrec && len(e.Args) == 2 {
+				if pm, ok := sbc.lamSpecSelectPrec[e]; ok && pm != nil {
+					root := pm.find()
+					if root.resolved != nil {
+						isF64 := root.resolved.Deref().Kind == LayF64
+						armIdx := 0
+						if isF64 {
+							armIdx = 1
+						}
+						walkE(&e.Args[armIdx])
+						*e = e.Args[armIdx]
+						changed = true
+						return
+					}
+				}
+			}
 			if (op == OpToF32 || op == OpToF64) && len(e.Args) == 0 && e.Receiver != nil && e.Receiver.Kind == ExprFloat {
 				return
 			}
@@ -2295,6 +2398,7 @@ func (c *scalaLayChecker) ensureF64SpecializedLamConst(constSym string) string {
 
 	sbc := c.newBodyChecker(foundPkg, nil, nil, found.Value.File)
 	sbc.lamSpecLits = map[*Expr]*layFloatMeta{}
+	sbc.lamSpecSelectPrec = map[*Expr]*layFloatMeta{}
 	sbc.lamSpecConsts = map[*Expr]LayType{}
 	sbc.lamSpecCalls = map[*Expr]lamCallSpecRecord{}
 
@@ -2357,6 +2461,7 @@ func (c *scalaLayChecker) specializeLamMethodForConcreteCall(
 	ownerPkg := c.findPkgByModName(md.Module)
 	sbc := c.newBodyChecker(ownerPkg, nil, nil, "")
 	sbc.lamSpecLits = map[*Expr]*layFloatMeta{}
+	sbc.lamSpecSelectPrec = map[*Expr]*layFloatMeta{}
 	sbc.lamSpecConsts = map[*Expr]LayType{}
 	sbc.lamSpecCalls = map[*Expr]lamCallSpecRecord{}
 
@@ -2879,6 +2984,107 @@ func bodyUsesLayStageOps(b Body) bool {
 		return false
 	}
 	return walkBody(b)
+}
+
+// liftSelectPrecArmTypes checks structural value compatibility between `onF32` (`t0`) and `onF64` (`t1`)
+// and returns the resulting type parameterized by `precTy`.
+func (bc *layBodyChecker) liftSelectPrecArmTypes(t0, t1, precTy LayType) (LayType, error) {
+	t0 = t0.Deref()
+	t1 = t1.Deref()
+	if !t0.IsValueType() || !t1.IsValueType() || t0.Kind == LayOpaqueTape || t1.Kind == LayOpaqueTape {
+		return LayType{}, fmt.Errorf("'selectPrec(onF32, onF64)' requires per-thread value types, got '%s' and '%s'", t0.String(), t1.String())
+	}
+	if t0.Kind == LayI32 && t1.IsFloatScalar() {
+		t0 = LayType{Kind: LayF32}
+	}
+	if t1.Kind == LayI32 && t0.IsFloatScalar() {
+		t1 = LayType{Kind: LayF64}
+	}
+	if t0.IsFloatScalar() && t1.IsFloatScalar() {
+		if t0.Kind == LayTypeVar && t1.Kind == LayTypeVar && t0.VarName == t1.VarName {
+			_, _ = unifyLayTypes(precTy, t0)
+			return t0, nil
+		}
+		if t0.Kind == LayFloatLit {
+			_, _ = unifyLayTypes(t0, LayType{Kind: LayF32})
+			t0 = t0.Deref()
+		}
+		if t1.Kind == LayFloatLit {
+			_, _ = unifyLayTypes(t1, LayType{Kind: LayF64})
+			t1 = t1.Deref()
+		}
+		if t0.Kind == LayF64 && t1.Kind == LayF32 {
+			return LayType{}, fmt.Errorf("'selectPrec(onF32, onF64)' first argument has type F64 and second has F32 (expected F32 first, F64 second)")
+		}
+		if t0.Kind == LayF32 && t1.Kind == LayF32 {
+			_, _ = unifyLayTypes(precTy, LayType{Kind: LayF32})
+			return LayType{Kind: LayF32}, nil
+		}
+		if t0.Kind == LayF64 && t1.Kind == LayF64 {
+			_, _ = unifyLayTypes(precTy, LayType{Kind: LayF64})
+			return LayType{Kind: LayF64}, nil
+		}
+		if t0.Kind == LayTypeVar {
+			_, _ = unifyLayTypes(precTy, t0)
+			return t0, nil
+		}
+		if t1.Kind == LayTypeVar {
+			_, _ = unifyLayTypes(precTy, t1)
+			return t1, nil
+		}
+		return precTy.Deref(), nil
+	}
+	if t0.Kind == LayI32 && t1.Kind == LayI32 {
+		return LayType{Kind: LayI32}, nil
+	}
+	if t0.Kind == LayBool && t1.Kind == LayBool {
+		return LayType{Kind: LayBool}, nil
+	}
+	if t0.Kind == LayTuple && t1.Kind == LayTuple && len(t0.Elems) == len(t1.Elems) {
+		els := make([]LayType, len(t0.Elems))
+		for i := range t0.Elems {
+			el, err := bc.liftSelectPrecArmTypes(t0.Elems[i], t1.Elems[i], precTy)
+			if err != nil {
+				return LayType{}, err
+			}
+			els[i] = el
+		}
+		return LayType{Kind: LayTuple, Elems: els}, nil
+	}
+	if t0.Kind == LayArr && t1.Kind == LayArr && t0.ArrLen == t1.ArrLen {
+		el, err := bc.liftSelectPrecArmTypes(*t0.Elem, *t1.Elem, precTy)
+		if err != nil {
+			return LayType{}, err
+		}
+		return LayType{Kind: LayArr, Elem: &el, ArrLen: t0.ArrLen}, nil
+	}
+	if t0.Kind == LayStruct && t1.Kind == LayStruct && t0.StructName == t1.StructName && len(t0.Fields) == len(t1.Fields) && len(t0.TypeArgs) == len(t1.TypeArgs) {
+		targs := make([]LayType, len(t0.TypeArgs))
+		for i := range t0.TypeArgs {
+			ta, err := bc.liftSelectPrecArmTypes(t0.TypeArgs[i], t1.TypeArgs[i], precTy)
+			if err != nil {
+				return LayType{}, err
+			}
+			targs[i] = ta
+		}
+		flds := make([]LayStructField, len(t0.Fields))
+		for i := range t0.Fields {
+			ft, err := bc.liftSelectPrecArmTypes(t0.Fields[i].Type, t1.Fields[i].Type, precTy)
+			if err != nil {
+				return LayType{}, err
+			}
+			flds[i] = LayStructField{Name: t0.Fields[i].Name, Type: ft}
+		}
+		out := t0
+		out.TypeArgs = targs
+		out.Fields = flds
+		return out, nil
+	}
+	u, err := unifyLayTypes(t0, t1)
+	if err != nil {
+		return LayType{}, fmt.Errorf("'selectPrec(onF32, onF64)' arm types '%s' and '%s' are incompatible: %v", t0.String(), t1.String(), err)
+	}
+	return u, nil
 }
 
 func (c *scalaLayChecker) propagateMonoLayStageFlag() {

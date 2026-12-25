@@ -516,6 +516,11 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		}
 		return fmt.Sprintf("Arr(%s)", strings.Join(args, ", "))
 	}
+	if op == ast.OpSelectPrec && len(e.Args) == 2 {
+		return fmt.Sprintf("selectPrec(%s, %s)",
+			formatScalaExpr(e.Args[0], indent, curGradName, curTapeName),
+			formatScalaExpr(e.Args[1], indent, curGradName, curTapeName))
+	}
 
 	recvStr := ""
 	if e.Receiver != nil {
@@ -538,6 +543,10 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		return recvStr + ".toF32"
 	case ast.OpToF64:
 		return recvStr + ".toF64"
+	case ast.OpToI32:
+		return recvStr + ".toI32"
+	case ast.OpFloorI32:
+		return recvStr + ".floorI32"
 	case ast.OpSin:
 		return recvStr + ".sin"
 	case ast.OpCos:
@@ -546,6 +555,12 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		return recvStr + ".exp"
 	case ast.OpSqrt:
 		return recvStr + ".sqrt"
+	case ast.OpLn:
+		return recvStr + ".ln"
+	case ast.OpRsqrt:
+		return recvStr + ".rsqrt"
+	case ast.OpAtan2:
+		return fmt.Sprintf("%s.atan2(%s)", recvStr, formatScalaExpr(e.Args[0], indent, curGradName, curTapeName))
 	case ast.OpSize:
 		return recvStr + ".size"
 	case ast.OpRows:

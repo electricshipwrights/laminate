@@ -1701,6 +1701,9 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				}
 				comp.emit("%s _el = {};", stateTy)
 				for k, lk := range leafKinds {
+					if lk == KindZeroCot {
+						continue
+					}
 					lv := pairLeaves[k]
 					if lv.FaultExpr != "" {
 						pairFaults = append(pairFaults, lv.FaultExpr)
@@ -1711,7 +1714,11 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 						b.usesDF64 = true
 						pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
 					}
-					comp.emit("_el.v%d = %s;", k, lv.Expr)
+					if lk == KindBool {
+						comp.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
+					} else {
+						comp.emit("_el.v%d = %s;", k, lv.Expr)
+					}
 				}
 				if pfExpr := comp.orFaultExprs(pairFaults...); pfExpr != "" {
 					comp.emit("_tf |= %s;", pfExpr)
@@ -1729,8 +1736,15 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 					return err
 				}
 				compP2.emit("%s _init_st = {};", stateTy)
-				for k := range leafKinds {
-					compP2.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
+				for k, lk := range leafKinds {
+					if lk == KindZeroCot {
+						continue
+					}
+					if lk == KindBool {
+						compP2.emit("_init_st.v%d = (%s) ? 1u : 0u;", k, initLeaves[k].Expr)
+					} else {
+						compP2.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
+					}
 				}
 				if maxSplitK == 1 {
 					compP2.emit("%s _row_st = (_rargs.y > 0 && part_act[gid_g] != 0u) ? %s(_init_st, part_acc[gid_g]) : _init_st;", stateTy, addFn)
@@ -1739,7 +1753,13 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				}
 				rowSyms := make([]SymVal, len(leafKinds))
 				for k, lk := range leafKinds {
-					rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
+					if lk == KindZeroCot {
+						rowSyms[k] = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
+					} else if lk == KindBool {
+						rowSyms[k] = SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("(_row_st.v%d != 0u)", k)}
+					} else {
+						rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
+					}
 				}
 				rIdx := 0
 				rowVal := rebuildSymFromFlatScalars(rowSyms, &rIdx, st.AccShape)

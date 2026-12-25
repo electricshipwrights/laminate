@@ -9,4 +9,5 @@ extension (x: Float) {
   def max(other) = select(x > other, x, other)
   def min(other) = select(x < other, x, other)
   def nonZero = select(x == 0.0, 1.0, x)
+  def eps = selectPrec(1.1920929e-7, 2.220446049250313e-16)
 }
