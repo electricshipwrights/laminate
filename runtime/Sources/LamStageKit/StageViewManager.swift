@@ -24,13 +24,16 @@ public final class StageMetalView: NSView {
         self.renderer = renderer
         self.metalLayer = CAMetalLayer()
         super.init(frame: frame)
-        wantsLayer = true
         metalLayer.device = renderer.device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.displaySyncEnabled = true
         metalLayer.isOpaque = true
-        layer = metalLayer
+        wantsLayer = true
+    }
+
+    public override func makeBackingLayer() -> CALayer {
+        metalLayer
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
@@ -70,7 +73,6 @@ public final class StageMetalView: NSView {
         let scale = window?.backingScaleFactor ?? 2.0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.frame = bounds
         metalLayer.contentsScale = scale
         CATransaction.commit()
         let newSize = CGSize(
@@ -259,25 +261,22 @@ private final class StageViewBottomBar: NSView {
         self.renderer = renderer
         super.init(frame: .zero)
         wantsLayer = true
+        clipsToBounds = true
         layer?.backgroundColor = NSColor(calibratedRed: 0.085, green: 0.098, blue: 0.125, alpha: 1.0).cgColor
 
         outerStack.orientation = .vertical
         outerStack.alignment = .leading
         outerStack.spacing = 6
         outerStack.translatesAutoresizingMaskIntoConstraints = false
+        outerStack.setHuggingPriority(.required, for: .vertical)
+        outerStack.setContentCompressionResistancePriority(.required, for: .vertical)
         addSubview(outerStack)
         stackTopConstraint = outerStack.topAnchor.constraint(equalTo: topAnchor, constant: 8)
         stackBottomConstraint = outerStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8)
-        stackTopConstraint.priority = .defaultHigh
-        stackBottomConstraint.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            stackTopConstraint,
-            stackBottomConstraint,
             outerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             outerStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
         ])
-        setContentHuggingPriority(.required, for: .vertical)
-        setContentCompressionResistancePriority(.required, for: .vertical)
     }
 
     private func makeRowSpacer() -> NSView {
@@ -312,6 +311,8 @@ private final class StageViewBottomBar: NSView {
         let pb = renderer.playbackState()
         let shouldShow = !ctrls.isEmpty || pb.showBar
         isHidden = !shouldShow
+        stackTopConstraint.isActive = shouldShow
+        stackBottomConstraint.isActive = shouldShow
         guard shouldShow else { return false }
 
         if pb.showBar {
