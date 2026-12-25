@@ -56,11 +56,23 @@ public final class StageMetalView: NSView {
         layout()
     }
 
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncMetalLayerGeometry()
+    }
+
     public override func layout() {
         super.layout()
+        syncMetalLayerGeometry()
+    }
+
+    private func syncMetalLayerGeometry() {
         let scale = window?.backingScaleFactor ?? 2.0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         metalLayer.frame = bounds
         metalLayer.contentsScale = scale
+        CATransaction.commit()
         let newSize = CGSize(
             width: max(1, bounds.width * scale),
             height: max(1, bounds.height * scale)
@@ -236,6 +248,8 @@ public final class StageMetalView: NSView {
 private final class StageViewBottomBar: NSView {
     private let renderer: StageViewRenderer
     private let outerStack = NSStackView()
+    private var stackTopConstraint: NSLayoutConstraint!
+    private var stackBottomConstraint: NSLayoutConstraint!
     private var valueLabels: [String: NSTextField] = [:]
     private var timeLabel: NSTextField?
     private var playBtn: NSButton?
@@ -252,12 +266,27 @@ private final class StageViewBottomBar: NSView {
         outerStack.spacing = 6
         outerStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(outerStack)
+        stackTopConstraint = outerStack.topAnchor.constraint(equalTo: topAnchor, constant: 8)
+        stackBottomConstraint = outerStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8)
+        stackTopConstraint.priority = .defaultHigh
+        stackBottomConstraint.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            outerStack.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            outerStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            stackTopConstraint,
+            stackBottomConstraint,
             outerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             outerStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
         ])
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+    }
+
+    private func makeRowSpacer() -> NSView {
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return spacer
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
@@ -326,7 +355,7 @@ private final class StageViewBottomBar: NSView {
             row.addArrangedSubview(stepFwd)
             row.addArrangedSubview(rst)
             row.addArrangedSubview(tLbl)
-            row.addArrangedSubview(NSView())
+            row.addArrangedSubview(makeRowSpacer())
             row.addArrangedSubview(speedPopup)
             outerStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: outerStack.widthAnchor).isActive = true
@@ -358,7 +387,7 @@ private final class StageViewBottomBar: NSView {
                 let sw = TaggedCheckbox(controlId: c.id, title: "", target: self, action: #selector(toggleChanged(_:)))
                 sw.state = c.value >= 0.5 ? .on : .off
                 row.addArrangedSubview(sw)
-                row.addArrangedSubview(NSView())
+                row.addArrangedSubview(makeRowSpacer())
             } else if c.kind == "select" && !c.options.isEmpty {
                 let pop = TaggedPopup(controlId: c.id, target: self, action: #selector(selectChanged(_:)))
                 pop.controlSize = .small
@@ -367,7 +396,7 @@ private final class StageViewBottomBar: NSView {
                 let idx = max(0, min(c.options.count - 1, rawIdx))
                 pop.selectItem(at: idx)
                 row.addArrangedSubview(pop)
-                row.addArrangedSubview(NSView())
+                row.addArrangedSubview(makeRowSpacer())
             } else {
                 let slider = TaggedSlider(controlId: c.id, min: c.minValue, max: c.maxValue, value: c.value, target: self, action: #selector(sliderChanged(_:)))
                 slider.isContinuous = true
@@ -460,6 +489,7 @@ final class StageViewWindowController: NSObject, NSWindowDelegate {
     let window: NSWindow
     let metalView: StageMetalView
     private let bottomBar: StageViewBottomBar
+    private let bottomBarHiddenHeight: NSLayoutConstraint
     private let onClosed: @MainActor (String) -> Void
 
     init(
@@ -488,35 +518,44 @@ final class StageViewWindowController: NSObject, NSWindowDelegate {
         self.metalView.translatesAutoresizingMaskIntoConstraints = false
         self.bottomBar = StageViewBottomBar(renderer: renderer)
         self.bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        self.bottomBarHiddenHeight = bottomBar.heightAnchor.constraint(equalToConstant: 0)
 
         super.init()
         window.delegate = self
 
-        let container = NSStackView(views: [metalView, bottomBar])
-        container.orientation = .vertical
-        container.spacing = 0
-        container.alignment = .leading
-        container.translatesAutoresizingMaskIntoConstraints = false
-
         let root = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        root.addSubview(container)
+        root.addSubview(metalView)
+        root.addSubview(bottomBar)
+        let minMetalHeight = metalView.heightAnchor.constraint(greaterThanOrEqualToConstant: 120)
+        minMetalHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            container.topAnchor.constraint(equalTo: root.topAnchor),
-            container.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            container.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            container.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            metalView.widthAnchor.constraint(equalTo: container.widthAnchor),
-            bottomBar.widthAnchor.constraint(equalTo: container.widthAnchor),
+            metalView.topAnchor.constraint(equalTo: root.topAnchor),
+            metalView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            metalView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            metalView.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+            minMetalHeight,
+            bottomBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
         metalView.setContentHuggingPriority(.defaultLow, for: .vertical)
-        bottomBar.setContentHuggingPriority(.required, for: .vertical)
+        metalView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
         window.contentView = root
-        bottomBar.rebuild()
+        syncBottomBarLayout()
         renderer.onControlsOrTimelineChanged = { [weak self] in
-            self?.bottomBar.rebuild()
+            self?.syncBottomBarLayout()
         }
         metalView.startDisplayLink()
+    }
+
+    private func syncBottomBarLayout() {
+        let visible = bottomBar.rebuild()
+        bottomBarHiddenHeight.isActive = !visible
+        window.contentView?.layoutSubtreeIfNeeded()
+        metalView.needsLayout = true
+        metalView.layout()
+        metalView.renderer.markNeedsComposite()
     }
 
     func show(stealFocus: Bool) {
