@@ -13,8 +13,9 @@ import (
 
 type layTypedVal struct {
 	ty         LayType
-	dimWitness *LayDimArg // non-nil on `I32` values statically witnessing a dimension (`N`, `.size`, `.rows`, `.cols`, positive `IntLit`)
-	constInt   *int       // non-nil on compile-time integer literals
+	dimWitness *LayDimArg       // non-nil on `I32` values statically witnessing a dimension (`N`, `.size`, `.rows`, `.cols`, positive `IntLit`)
+	constInt   *int             // non-nil on compile-time integer literals
+	subULPLit  *subULPLitOrigin // non-nil when backed by a positive float literal `0 < val < 1e-7`
 }
 
 type layVarEnv struct {
@@ -78,6 +79,17 @@ type layBodyChecker struct {
 	lamSpecLits      map[*Expr]*layFloatMeta
 	lamSpecConsts    map[*Expr]LayType
 	lamSpecCalls     map[*Expr]lamCallSpecRecord
+
+	// Performance lint metadata (`PERF_F32_SUB_ULP_TOL`):
+	sig             *scalaLayDefSig
+	declLabel       string
+	declKey         string
+	declIsKernel    bool
+	skipPerfHints   bool
+	lamMethodOrder  []string
+	activeLocalVals map[string]Expr
+	safeSubULPCmps  map[*Expr]bool
+	subULPCands     []subULPCandidate
 }
 
 func (c *scalaLayChecker) newBodyChecker(pkg *scalaLayPkg, sc *scalaLayFileScope, tps []ScalaTypeParam, file string) *layBodyChecker {
@@ -150,6 +162,7 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 	checkOneSig := func(sig *scalaLayDefSig) error {
 		sc := c.fileScopes[sig.decl.File]
 		bc := c.newBodyChecker(sig.pkg, sc, sig.typeParams, sig.decl.File)
+		bc.initSigPerfContext(sig, nil)
 		env := &layVarEnv{vars: map[string]layTypedVal{}}
 		// Bind bare `[M, N]` symbolic runtime dimensions as `I32` witnesses!
 		for _, tp := range sig.typeParams {
@@ -536,6 +549,7 @@ func (c *scalaLayChecker) checkLayConst(lp *scalaLayPkg, sc *scalaLayFileScope, 
 		return nil, err
 	}
 	ci.valType = got.ty.Deref()
+	ci.subULPLit = got.subULPLit
 	ci.checked = true
 	return bc, nil
 }
@@ -596,10 +610,57 @@ func (bc *layBodyChecker) verifyFloatMetasResolvedAndInRange(typeSubst map[strin
 			}
 		}
 	}
+	bc.promoteResolvedSubULPCandidates(typeSubst)
 	return nil
 }
 
+func (bc *layBodyChecker) initSigPerfContext(sig *scalaLayDefSig, typeSubst map[string]LayType) {
+	if sig == nil {
+		return
+	}
+	bc.sig = sig
+	if sig.isSynthesized || sig.isGradMember {
+		bc.skipPerfHints = true
+		return
+	}
+	if sig.decl.IsKernel {
+		bc.declLabel = sig.decl.Name
+		bc.declKey = sig.decl.Name
+		bc.declIsKernel = true
+		return
+	}
+	if sig.isInstance {
+		bc.declLabel = sig.recvHead + "." + sig.decl.Name
+	} else {
+		bc.declLabel = sig.decl.Name
+	}
+	hasUnboundTP := false
+	for _, tp := range sig.typeParams {
+		if tp.Bound != ScalaBoundDim {
+			if _, ok := typeSubst[tp.Name]; !ok {
+				hasUnboundTP = true
+				break
+			}
+		}
+	}
+	if !hasUnboundTP {
+		selName, _ := bc.chk.computeMonoSelectorForSig(sig, typeSubst)
+		if sig.isInstance {
+			recv := bc.chk.mapLayReceiverToCorpusReceiver(substituteLayType(sig.recvType, typeSubst, nil))
+			bc.declKey = recv + ">>" + selName
+		} else {
+			bc.declKey = sig.pkg.modName + "." + selName
+		}
+	}
+}
+
 func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, inClosure bool) (layTypedVal, error) {
+	prevLocals, prevSafe := bc.activeLocalVals, bc.safeSubULPCmps
+	bc.activeLocalVals, bc.safeSubULPCmps = markSafeSubULPComparisons(b, prevLocals)
+	defer func() {
+		bc.activeLocalVals, bc.safeSubULPCmps = prevLocals, prevSafe
+	}()
+
 	scope := env.clone()
 	for i := range b.Assigns {
 		a := &b.Assigns[i]
@@ -662,6 +723,14 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 		return layTypedVal{ty: LayType{Kind: LayI32}, dimWitness: dw, constInt: &iv}, nil
 
 	case ExprFloat:
+		var litOrig *subULPLitOrigin
+		if isSubULPF32LitValue(e.FloatVal) {
+			f := e.File
+			if f == "" {
+				f = bc.defaultFile
+			}
+			litOrig = &subULPLitOrigin{Val: e.FloatVal, File: f, Line: e.Line, Col: e.Col}
+		}
 		switch e.FloatSuffix {
 		case 'f':
 			if err := CheckScalaFloatLiteralRange(e.FloatVal, false); err != nil {
@@ -673,7 +742,7 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 					return layTypedVal{}, bc.errAtExpr(*e, "float literal %gf has type F32, expected %s", e.FloatVal, expected.String())
 				}
 			}
-			return layTypedVal{ty: ty}, nil
+			return layTypedVal{ty: ty, subULPLit: litOrig}, nil
 
 		case 'd':
 			if err := CheckScalaFloatLiteralRange(e.FloatVal, true); err != nil {
@@ -685,7 +754,7 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 					return layTypedVal{}, bc.errAtExpr(*e, "float literal %gd has type F64, expected %s", e.FloatVal, expected.String())
 				}
 			}
-			return layTypedVal{ty: ty}, nil
+			return layTypedVal{ty: ty, subULPLit: litOrig}, nil
 
 		default:
 			m := bc.freshFloatMeta(e.File, e.Line, e.Col)
@@ -698,9 +767,9 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 				if err != nil {
 					return layTypedVal{}, bc.errAtExpr(*e, "%w", err)
 				}
-				return layTypedVal{ty: u}, nil
+				return layTypedVal{ty: u, subULPLit: litOrig}, nil
 			}
-			return layTypedVal{ty: ty}, nil
+			return layTypedVal{ty: ty, subULPLit: litOrig}, nil
 		}
 
 	case ExprBool:
@@ -805,7 +874,7 @@ func (bc *layBodyChecker) resolveUnboundIdentExpr(e *Expr, ub string, expected *
 			}
 		}
 		*e = Expr{Kind: ExprIdent, Sym: bc.layConstSymbolName(sym.cnst), IsConst: true, File: e.File, Line: e.Line, Col: e.Col}
-		return layTypedVal{ty: sym.cnst.valType}, nil
+		return layTypedVal{ty: sym.cnst.valType, subULPLit: sym.cnst.subULPLit}, nil
 
 	case laySymLamDef:
 		if len(sym.lamDef.ParamClauses) > 0 {
@@ -1219,6 +1288,7 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			totalNamed += cl.namedCount
 		}
 		argTypes := make([]LayType, len(allArgs))
+		argVals := make([]lamInferVal, len(allArgs))
 		for i := range allArgs {
 			av, err := bc.checkExpr(&allArgs[i], env, nil, inClosure)
 			if err != nil {
@@ -1229,6 +1299,7 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 					i+1, md.Selector, av.ty.String())
 			}
 			argTypes[i] = av.ty
+			argVals[i] = lamInferVal{ty: av.ty, constInt: av.constInt, subULPLit: av.subULPLit}
 		}
 		var callExp *LayType
 		if len(clauses) == needClauses {
@@ -1248,7 +1319,7 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			Line:          base.Line,
 			Col:           base.Col,
 		}
-		retTy, err := bc.inferLamMethodAtSite(sym.pkg, md, false, LayType{}, argTypes, callExp, *callPtr)
+		retTy, err := bc.inferLamMethodValsAtSite(sym.pkg, md, false, LayType{}, argVals, callExp, *callPtr)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -2016,6 +2087,7 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 			totalNamed += cl.namedCount
 		}
 		argTypes := make([]LayType, len(allArgs))
+		argVals := make([]lamInferVal, len(allArgs))
 		for i := range allArgs {
 			av, err := bc.checkExpr(&allArgs[i], env, nil, inClosure)
 			if err != nil {
@@ -2026,6 +2098,7 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 					i+1, rt.String(), mName, av.ty.String())
 			}
 			argTypes[i] = av.ty
+			argVals[i] = lamInferVal{ty: av.ty, constInt: av.constInt, subULPLit: av.subULPLit}
 		}
 		var callExp *LayType
 		if len(allClauses) == len(md.ParamClauses) {
@@ -2044,7 +2117,7 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 			Col:           base.Col,
 		}
 		ownerPkg := bc.chk.findPkgByModName(md.Module)
-		retTy, err := bc.inferLamMethodAtSite(ownerPkg, md, true, rt, argTypes, callExp, *callPtr)
+		retTy, err := bc.inferLamMethodValsAtSite(ownerPkg, md, true, rt, argVals, callExp, *callPtr)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -2803,6 +2876,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		if _, err := unifyLayTypes(tv.ty, leafPrec); err != nil {
 			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'.solves' resTol must match receiver float precision '%s', got '%s'", leafPrec.String(), tv.ty.String())
 		}
+		bc.maybeRecordSubULPSolves(e, tv.subULPLit, leafPrec, false, *e)
 		rTy, err := bc.checkLambdaExpr(&e.Args[1], []LayType{xt}, env, &xt, true)
 		if err != nil {
 			return layTypedVal{}, err
@@ -3276,9 +3350,11 @@ func (bc *layBodyChecker) checkPrimSend(
 			return layTypedVal{}, err
 		}
 		rt := rv.ty.Deref()
-		if _, err := unifyBinaryNumericOp(OpAdd, lt, rt); err != nil {
+		numTy, err := unifyBinaryNumericOp(OpAdd, lt, rt)
+		if err != nil {
 			return layTypedVal{}, bc.errAtExpr(*e, "in '%s': %s", op.Format(DialectScala), err.Error())
 		}
+		bc.maybeRecordSubULPComparison(e, op, lv.subULPLit, rv.subULPLit, numTy, false, *e)
 		return layTypedVal{ty: LayType{Kind: LayBool}}, nil
 
 	case OpEq, OpNe:

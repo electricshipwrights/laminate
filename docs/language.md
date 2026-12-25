@@ -580,6 +580,13 @@ grad quad1Img {
   - Framing: `+2.00` per `def` (function or `extension` method), `+1.00` per `kernel def`.
 - **`W_dyn` (`.lam` / per-thread closure body):** Counts exact executed `F32` ALU (`1.0`), random-access gather (`1.5`), `F32` SFU (`4.0`), `F64` ALU (`6.0`), and `F64` SFU (`28.0`) ops (`max(armA, armB)` across per-thread `if/else`; for `x.solves(resTol)(r)`, `W_dyn(x)` plus `1` residual evaluation of `r(x)` and $K$ threshold comparisons; `0` for compiler-synthesized `fault_bits` tainting and `Known`-folded constants).
 - **`.lay` Stage Ledger:** Reports GPU dispatch count (`min..max` plus host branch count when stage `if/else` conditionals are present), exact DRAM bytes read and written across materialized `Buf` / `Buf2D` allocations (`View` chains guaranteed `0` DRAM bytes), and peak intermediate + `Tape` / Revolve-ring buffer RAM.
+- **Static Performance Hints (`PERF_*`):** `lam stats` and `lam check` run a static performance lint pass (`0` output when clean; pass `-strict-perf` to `lam check` to fail CI on any warning, or `-no-perf-hints` to silence):
+  - `PERF_EAGER_SELECT`: heavy per-thread `select(cond, onTrue, onFalse)` arm (including exclusive single-use `val` bindings) with `>= 12.0` estimated `W_dyn`, `>= 1` SFU op (`sin`/`cos`/`exp`/`sqrt`), `>= 2` divisions, or a buffer gather `buf(i)`—highlighting thread-uniform `HostCaps` conditions where `if/else` skips untaken work with zero warp divergence.
+  - `PERF_AFFINE_GATHER`: closure over `0 until N` (or `zip` with `0 until N`) manually gathering `buf(idx)` or `buf(idx ± offset)` from a same-dimension 1D `Buf[_, N]` instead of `buf.view` or `buf.view.shift3d(dims, delta, Halo.*)` (noting the extra `@grad` `scatterAdd` adjoint penalty).
+  - `PERF_LOOP_INVARIANT_STAGE`: `.lay` stage inside `Solver.converge` or `Solver.evolve` with zero dependency on loop state slots.
+  - `PERF_UNUSED_STAGE`: `.lay` stage or solver output discarded without contributing to the kernel's return value.
+  - `PERF_F32_SUB_ULP_TOL`: positive residual/convergence comparison tolerance `0 < lit < 1e-7` (below `F32` machine epsilon `~1.19e-7`) specialized to `F32`.
+  - `PERF_UNFUSED_SIBLING_STAGES`: two or more independent 1D `.toBuf`/`map` stages over the same dimension `N` reading overlapping physical buffers instead of fusing into `.unzipToBuf`.
 
 ### 8.3 Threads in Generated C99
 
@@ -631,6 +638,8 @@ These packages are bundled into `lam`. Import a package to use its types and met
 | `tests` | List of test cases (required). |
 | `tol` | Comparison tolerance, `1e-6` by default. |
 | `g3_budget` | Justification, required when `tol` exceeds `1e-6` (**G3**). |
+| `max_dispatches` | Optional maximum allowed dispatches per call (`> 0`); `lam check` fails if exceeded. |
+| `max_w_dyn` | Optional maximum allowed dynamic `W_dyn` per primary work item (`> 0`); `lam check` fails if exceeded. |
 | `grad_active` | One Boolean per input, choosing which inputs `-grad` checks. All are checked by default. |
 | `grad_skip`, `grad_skip_reason` | Skip gradient checks for this kernel, and why. |
 | `title`, `description` | Optional notes. |

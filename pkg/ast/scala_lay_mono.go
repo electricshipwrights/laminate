@@ -249,6 +249,7 @@ func (bc *layBodyChecker) verifyAdditiveSumType(t LayType, site Expr) error {
 type lamInferVal struct {
 	ty            LayType
 	constInt      *int
+	subULPLit     *subULPLitOrigin
 	isQuot        bool
 	quotPars      []string
 	quotBody      *Body
@@ -478,7 +479,15 @@ func (bc *layBodyChecker) inferLamMethodValsAtSite(
 		return LayType{}, bc.errAtExpr(site, ".lam function %q expects %d arguments, got %d", md.Selector, len(md.Params), len(argVals))
 	}
 	bc.lamCallStack[key] = true
-	defer func() { bc.lamCallStack[key] = false }()
+	mLabel := md.Selector
+	if md.IsInstance && md.Receiver != "" {
+		mLabel = md.Receiver + "." + md.Selector
+	}
+	bc.lamMethodOrder = append(bc.lamMethodOrder, mLabel)
+	defer func() {
+		bc.lamCallStack[key] = false
+		bc.lamMethodOrder = bc.lamMethodOrder[:len(bc.lamMethodOrder)-1]
+	}()
 
 	metaStart := len(bc.metas)
 	env := &lamInferEnv{vars: make(map[string]lamInferVal, len(md.Params))}
@@ -530,6 +539,12 @@ func (bc *layBodyChecker) evalLamBodyAbstract(b *Body, env *lamInferEnv, site Ex
 	}
 	bc.lamAbstractDepth++
 	defer func() { bc.lamAbstractDepth-- }()
+
+	prevLocals, prevSafe := bc.activeLocalVals, bc.safeSubULPCmps
+	bc.activeLocalVals, bc.safeSubULPCmps = markSafeSubULPComparisons(b, prevLocals)
+	defer func() {
+		bc.activeLocalVals, bc.safeSubULPCmps = prevLocals, prevSafe
+	}()
 
 	scope := env.clone()
 	for i := range b.Assigns {
@@ -672,11 +687,22 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 		return lamInferVal{ty: LayType{Kind: LayI32}, constInt: &iv}, nil
 
 	case ExprFloat:
+		var litOrig *subULPLitOrigin
+		if isSubULPF32LitValue(e.FloatVal) {
+			litOrig = &subULPLitOrigin{
+				Val:       e.FloatVal,
+				File:      e.File,
+				Line:      e.Line,
+				Col:       e.Col,
+				FromLam:   true,
+				LamMethod: bc.currentLamMethodLabel(),
+			}
+		}
 		if e.FloatSuffix == 'f' {
-			return lamInferVal{ty: LayType{Kind: LayF32}}, nil
+			return lamInferVal{ty: LayType{Kind: LayF32}, subULPLit: litOrig}, nil
 		}
 		if e.FloatSuffix == 'd' {
-			return lamInferVal{ty: LayType{Kind: LayF64}}, nil
+			return lamInferVal{ty: LayType{Kind: LayF64}, subULPLit: litOrig}, nil
 		}
 		callF := site.File
 		if callF == "" {
@@ -695,7 +721,7 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 		if bc.lamSpecLits != nil {
 			bc.lamSpecLits[ep] = m
 		}
-		return lamInferVal{ty: LayType{Kind: LayFloatLit, Meta: m}}, nil
+		return lamInferVal{ty: LayType{Kind: LayFloatLit, Meta: m}, subULPLit: litOrig}, nil
 
 	case ExprBool:
 		return lamInferVal{ty: LayType{Kind: LayBool}}, nil
@@ -1033,9 +1059,11 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			return lamInferVal{ty: u}, err
 
 		case OpLt, OpLe, OpGt, OpGe:
-			if _, err := unifyBinaryNumericOp(OpAdd, rt, args[0].ty); err != nil {
+			numTy, err := unifyBinaryNumericOp(OpAdd, rt, args[0].ty)
+			if err != nil {
 				return lamInferVal{}, err
 			}
+			bc.maybeRecordSubULPComparison(ep, op, recv.subULPLit, args[0].subULPLit, numTy, true, site)
 			return lamInferVal{ty: LayType{Kind: LayBool}}, nil
 
 		case OpEq, OpNe:
@@ -1138,6 +1166,7 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			if err != nil {
 				return lamInferVal{}, err
 			}
+			bc.maybeRecordSubULPSolves(ep, args[0].subULPLit, uPrec, true, site)
 			rt = specializeUnconstrainedLamFloatLits(rt, uPrec)
 			qe := args[1].quotEnv.clone()
 			qe.vars[args[1].quotPars[0]] = lamInferVal{ty: rt}
@@ -2454,6 +2483,7 @@ func (bc *layBodyChecker) enqueueMonoJob(sig *scalaLayDefSig, concTypeSubst map[
 			}
 		}
 		freshBC := bc.chk.newBodyChecker(sig.pkg, sc, dimOnlyTP, sig.decl.File)
+		freshBC.initSigPerfContext(sig, subCopy)
 		env := &layVarEnv{vars: map[string]layTypedVal{}}
 		for _, tp := range sig.typeParams {
 			if tp.Bound == ScalaBoundDim {
@@ -2669,16 +2699,17 @@ func (c *scalaLayChecker) assembleCorpus() (*Corpus, error) {
 	}
 
 	corpus := &Corpus{
-		Dialect:  DialectScala,
-		Package:  c.rootPkg.pkgName,
-		Module:   c.rootPkg.modName,
-		IsLay:    true,
-		Imports:  corpusImports,
-		Shapes:   allShapes,
-		Consts:   allConsts,
-		Methods:  allMethods,
-		Kernels:  allKernels,
-		AliasMap: aliasMap,
+		Dialect:           DialectScala,
+		Package:           c.rootPkg.pkgName,
+		Module:            c.rootPkg.modName,
+		IsLay:             true,
+		Imports:           corpusImports,
+		Shapes:            allShapes,
+		Consts:            allConsts,
+		Methods:           allMethods,
+		Kernels:           allKernels,
+		AliasMap:          aliasMap,
+		SubULPF32TolSites: normalizeSubULPTolSites(c.subULPTolSites),
 	}
 	corpus.ScalaGradSpecs = sortScalaGradSpecsBottomUp(corpus, c.gradSpecs)
 	if len(corpus.ScalaGradSpecs) > 0 {

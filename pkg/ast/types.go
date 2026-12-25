@@ -1014,6 +1014,9 @@ type Corpus struct {
 	ScalaGradSpecs      []ScalaGradSpec
 	ScalaSynthesizedAux []MethodDecl // internal `__`-prefixed helper adjoints recorded for `@synthesized` dumps
 
+	// Static performance lint sites recorded during `.lam`->`.lay` float literal specialization.
+	SubULPF32TolSites []SubULPTolSite
+
 	// Full unpruned declaration snapshots populated by LoadCorpusFileForGrad so collision checks see all sibling declarations.
 	AllRawShapes  []ShapeDecl
 	AllRawMethods []MethodDecl
@@ -1028,6 +1031,7 @@ func (c *Corpus) Clone() *Corpus {
 		IsLay:               c.IsLay,
 		Imports:             append([]ImportDecl(nil), c.Imports...),
 		SourceFiles:         append([]SourceFileEntry(nil), c.SourceFiles...),
+		SubULPF32TolSites:   append([]SubULPTolSite(nil), c.SubULPF32TolSites...),
 		Shapes:              make([]ShapeDecl, len(c.Shapes)),
 		Consts:              make([]ConstDecl, len(c.Consts)),
 		Methods:             make([]MethodDecl, len(c.Methods)),

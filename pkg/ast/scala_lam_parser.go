@@ -1562,6 +1562,13 @@ func (p *scalaLamParser) parseEqExpr(scope map[string]string, used map[string]bo
 	return lhs, nil
 }
 
+func (p *scalaLamParser) withSpan(e Expr, tok scalaToken) Expr {
+	e.File = p.label
+	e.Line = tok.Line
+	e.Col = tok.Col
+	return e
+}
+
 // Tier 6: `<`, `<=`, `>`, `>=` (non-associative, §3.3)
 func (p *scalaLamParser) parseRelExpr(scope map[string]string, used map[string]bool, sink *Body) (Expr, error) {
 	lhs, err := p.parseRangeExpr(scope, used, sink)
@@ -1569,7 +1576,7 @@ func (p *scalaLamParser) parseRelExpr(scope map[string]string, used map[string]b
 		return Expr{}, err
 	}
 	if op, ok := scalaRelOp(p.cur().Kind); ok {
-		p.next()
+		opTok := p.next()
 		rhs, err := p.parseRangeExpr(scope, used, sink)
 		if err != nil {
 			return Expr{}, err
@@ -1577,7 +1584,7 @@ func (p *scalaLamParser) parseRelExpr(scope map[string]string, used map[string]b
 		if _, chained := scalaRelOp(p.cur().Kind); chained {
 			return Expr{}, p.errAt(p.cur(), "relational comparisons ('<', '<=', '>', '>=') cannot be chained (write 'a < b && b < c')")
 		}
-		return MakePrimSend(DialectScala, op, &lhs, rhs), nil
+		return p.withSpan(MakePrimSend(DialectScala, op, &lhs, rhs), opTok), nil
 	}
 	return lhs, nil
 }
@@ -1861,12 +1868,11 @@ func (p *scalaLamParser) applySubsequentClausesAsIndexing(base Expr, extra [][]s
 		if len(exprs) == 0 {
 			op = OpApplyQuot
 		}
-		send := MakePrimSend(DialectScala, op, &cur, exprs...)
+		send := p.withSpan(MakePrimSend(DialectScala, op, &cur, exprs...), tok)
 		send.ArgNames = names
 		send.NamedArgCount = namedCnt
 		cur = send
 	}
-	_ = tok
 	return cur, nil
 }
 
@@ -1901,7 +1907,7 @@ func (p *scalaLamParser) buildDirectCall(tok scalaToken, callee Expr, clauses []
 					return Expr{}, p.errAt(tok, "%s", err.Error())
 				}
 			}
-			sel := MakePrimSend(DialectScala, OpSelect, &exprs[0], exprs[1], exprs[2])
+			sel := p.withSpan(MakePrimSend(DialectScala, OpSelect, &exprs[0], exprs[1], exprs[2]), tok)
 			sel.NamedArgCount = namedCnt
 			return p.applySubsequentClausesAsIndexing(sel, clauses[1:], tok)
 		}
@@ -2140,7 +2146,7 @@ func (p *scalaLamParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 				}
 			}
 			fnArg := p.untupleLambdaForUnaryCombinator(fnExprs[0])
-			res := MakePrimSend(DialectScala, OpSolves, &recv, tolExprs[0], fnArg)
+			res := p.withSpan(MakePrimSend(DialectScala, OpSolves, &recv, tolExprs[0], fnArg), tok)
 			res.NamedArgCount = namedCnt0 + namedCnt1
 			return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)
 		}

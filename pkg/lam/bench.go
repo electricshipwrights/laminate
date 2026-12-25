@@ -229,6 +229,8 @@ type LamProblem struct {
 	Description    string        `json:"description"`
 	Tol            float64       `json:"tol,omitempty"`
 	G3Budget       string        `json:"g3_budget,omitempty"`
+	MaxDispatches  int           `json:"max_dispatches,omitempty"`
+	MaxWDyn        float64       `json:"max_w_dyn,omitempty"`
 	GradActive     []bool        `json:"grad_active,omitempty"`
 	GradSkip       bool          `json:"grad_skip,omitempty"`
 	GradSkipReason string        `json:"grad_skip_reason,omitempty"`
@@ -236,14 +238,19 @@ type LamProblem struct {
 }
 
 type LamResult struct {
-	ProblemID string
-	Passed    int
-	Total     int
-	LStatic   float64
-	Tol       float64
-	IsG3      bool
-	G3Budget  string
-	Error     string
+	ProblemID      string
+	Passed         int
+	Total          int
+	LStatic        float64
+	Tol            float64
+	IsG3           bool
+	G3Budget       string
+	HasPerfGate    bool
+	MaxDispatches  int
+	MaxWDyn        float64
+	MeanDispatches float64
+	WDyn           float64
+	Error          string
 }
 
 func LoadLamProblems(path string) ([]LamProblem, error) {
@@ -367,6 +374,12 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 		if p.Tol < 0 || math.IsNaN(p.Tol) || math.IsInf(p.Tol, 0) {
 			return nil, fmt.Errorf("problem %s: invalid tol %v", p.ID, p.Tol)
 		}
+		if p.MaxDispatches < 0 {
+			return nil, fmt.Errorf("problem %s: invalid max_dispatches %d (must be >= 0)", p.ID, p.MaxDispatches)
+		}
+		if p.MaxWDyn < 0 || math.IsNaN(p.MaxWDyn) || math.IsInf(p.MaxWDyn, 0) {
+			return nil, fmt.Errorf("problem %s: invalid max_w_dyn %v (must be finite and >= 0)", p.ID, p.MaxWDyn)
+		}
 		tol := p.Tol
 		if tol == 0 {
 			tol = DefaultG2Tol
@@ -409,6 +422,9 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 		if c.IsLay {
 			if fatalErr := verifyLayProblem(c, kd, p, tol, runVM, runC, runCEmu, runMetal, &res); fatalErr != nil {
 				return nil, fatalErr
+			}
+			if res.Error == "" && (p.MaxDispatches > 0 || p.MaxWDyn > 0) {
+				checkProblemPerfBudgets(c, kd, p, &res)
 			}
 			if res.Error != "" && firstErr == nil {
 				firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
@@ -694,6 +710,12 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 			}
 			res.Passed++
 		}
+		if res.Error == "" && (p.MaxDispatches > 0 || p.MaxWDyn > 0) {
+			checkProblemPerfBudgets(c, kd, p, &res)
+			if res.Error != "" && firstErr == nil {
+				firstErr = fmt.Errorf("kernel %s %s", p.ID, res.Error)
+			}
+		}
 		results = append(results, res)
 	}
 	if requireAll || (matchedProblems == 0 && len(c.Kernels) > 0) {
@@ -711,6 +733,52 @@ func VerifyLamCorpus(c *ast.Corpus, probs []LamProblem, requireAll bool, backend
 
 // CheckUntestedCorpusKernels reports every non-AD `kernel` in `c` that has no matching problem entry in `probs`
 // (exempting `lam grad`-generated VJP, Fwd, and Bwd kernels).
+func checkProblemPerfBudgets(c *ast.Corpus, kd ast.KernelDecl, p LamProblem, res *LamResult) {
+	res.HasPerfGate = true
+	res.MaxDispatches = p.MaxDispatches
+	res.MaxWDyn = p.MaxWDyn
+
+	dynRep, dynErr := ComputeDynamicCosts(c, []LamProblem{p})
+	if dynErr != nil {
+		res.Error = fmt.Sprintf("performance budget evaluation failed: %v", dynErr)
+		return
+	}
+	if dynRep != nil {
+		if ed, ok := dynRep.ByProblem[p.ID]; ok {
+			res.WDyn = ed.WDyn
+			res.MeanDispatches = ed.MeanDispatches
+			var fails []string
+			if p.MaxDispatches > 0 {
+				dispEps := 1e-9 * math.Max(1.0, float64(p.MaxDispatches))
+				if ed.MeanDispatches > float64(p.MaxDispatches)+dispEps {
+					fails = append(fails, fmt.Sprintf("dispatches/call = %.1f exceeds max_dispatches = %d", ed.MeanDispatches, p.MaxDispatches))
+				}
+			}
+			if p.MaxWDyn > 0 {
+				wEps := 1e-9 * math.Max(1.0, p.MaxWDyn)
+				if ed.WDyn > p.MaxWDyn+wEps {
+					fails = append(fails, fmt.Sprintf("W_dyn = %.2f exceeds max_w_dyn = %g", ed.WDyn, p.MaxWDyn))
+				}
+			}
+			if len(fails) > 0 {
+				res.Error = "performance budget exceeded: " + strings.Join(fails, "; ")
+			}
+			return
+		}
+	}
+	// Fallback when all test fixtures in `p.Tests` were fault-only probes (`validTests == 0`):
+	if c.IsLay && p.MaxDispatches > 0 {
+		if plan, err := LowerLayKernel(c, kd); err == nil {
+			st := ComputeLayStaticKernelStats(plan)
+			res.MeanDispatches = float64(st.MaxDispatches)
+			if st.MaxDispatches > p.MaxDispatches {
+				res.Error = fmt.Sprintf("performance budget exceeded: static max_dispatches = %d exceeds max_dispatches = %d",
+					st.MaxDispatches, p.MaxDispatches)
+			}
+		}
+	}
+}
+
 func CheckUntestedCorpusKernels(c *ast.Corpus, probs []LamProblem) ([]LamResult, error) {
 	probSet := make(map[string]bool, len(probs))
 	for _, p := range probs {
