@@ -2,7 +2,7 @@ import AVFoundation
 import AppKit
 import Foundation
 import LamCore
-import LamStageKit
+@testable import LamStageKit
 import Metal
 import XCTest
 
@@ -999,6 +999,67 @@ final class LamStageKitTests: XCTestCase {
         """.write(toFile: stlPath, atomically: true, encoding: .utf8)
         let meshStl = try StageMeshLoader.load(path: stlPath, into: controller.buffers)
         XCTAssertEqual(meshStl.triangleCount, 1)
+    }
+
+    @MainActor
+    func testViewWindowMetalLayerGeometryWithBottomBarToggle() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("lam_layout_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let loader = LamPluginLoader(device: device)
+        let buffers = LamBufferTable(device: device, allowRoots: [tmp.path])
+        let pipelines = try StageSharedPipelines(device: device)
+        let renderer = try StageViewRenderer(
+            id: "layout_test",
+            device: device,
+            commandQueue: queue,
+            loader: loader,
+            buffers: buffers,
+            pipelines: pipelines
+        )
+
+        let wc = StageViewWindowController(
+            renderer: renderer,
+            title: "Layout Test",
+            frame: NSRect(x: 100, y: 100, width: 640, height: 480),
+            onCameraChanged: { _, _, _ in },
+            onClosed: { _ in }
+        )
+        defer { wc.closeProgrammatically() }
+        let root = try XCTUnwrap(wc.window.contentView)
+
+        // Initially hidden bottom bar: metalView fills full root height at y == 0
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(wc.metalView.frame.origin.y, 0, accuracy: 0.5)
+        XCTAssertEqual(wc.metalView.frame.maxY, root.bounds.height, accuracy: 0.5)
+        XCTAssertEqual(wc.metalView.metalLayer.frame, wc.metalView.frame)
+
+        // Show controls + playback bar: metalView shifts above bottomBar, metalLayer stays aligned with frame
+        renderer.setControls([
+            StageControlSpec(id: "amp", label: "Amp", kind: "slider", value: 0.2, minValue: 0, maxValue: 1, step: 0.01, uniformIndex: 0),
+            StageControlSpec(id: "mode", label: "Mode", kind: "select", value: 0, options: ["A", "B"], uniformIndex: 1),
+            StageControlSpec(id: "flag", label: "Flag", kind: "toggle", value: 1, uniformIndex: 2),
+        ])
+        renderer.setPlayback(playing: false, showTimeline: true)
+        await Task.yield()
+        root.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(wc.metalView.frame.origin.y, 60)
+        XCTAssertEqual(wc.metalView.frame.maxY, root.bounds.height, accuracy: 0.5)
+        XCTAssertEqual(wc.metalView.metalLayer.frame, wc.metalView.frame)
+
+        // Hide controls + playback bar again: metalView returns to full root height
+        renderer.setControls([])
+        renderer.setPlayback(playing: false, showTimeline: false)
+        await Task.yield()
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(wc.metalView.frame.origin.y, 0, accuracy: 0.5)
+        XCTAssertEqual(wc.metalView.frame.maxY, root.bounds.height, accuracy: 0.5)
+        XCTAssertEqual(wc.metalView.metalLayer.frame, wc.metalView.frame)
     }
 
     private func parseJSONText(_ res: StageToolResult) throws -> [String: Any] {
