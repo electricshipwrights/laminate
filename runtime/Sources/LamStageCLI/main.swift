@@ -101,12 +101,23 @@ let stageCfg = StageConfig(
     initialLayout: layoutMode
 )
 
+// Keep this file free of top-level `await`. It would make main async, so NSApplication.run() would
+// execute inside a main-queue job, and that queue is not reentrant: SwiftTerm's output callbacks and
+// every `Task { @MainActor }` would then never run, leaving the embedded terminal blank.
+func serveStdio(_ server: StageMCPServer) -> Never {
+    Task {
+        await server.runStdio()
+        exit(0)
+    }
+    dispatchMain()
+}
+
 if mode == "mcp" {
     if headless {
         do {
             let controller = try StageController(config: stageCfg)
             let server = StageMCPServer(backend: InProcessStageBackend(controller: controller))
-            await server.runStdio()
+            serveStdio(server)
         } catch {
             fputs("lam-stage mcp --headless error: \(error)\n", stderr)
             exit(1)
@@ -122,7 +133,7 @@ if mode == "mcp" {
         let client = StageSocketClient(socketPath: socketPath)
         let backend = SocketStageBackend(client: client, autoLaunchArgs: launchArgs)
         let server = StageMCPServer(backend: backend)
-        await server.runStdio()
+        serveStdio(server)
     }
 } else {
     do {
@@ -132,23 +143,21 @@ if mode == "mcp" {
         fputs("[lam-stage] listening on \(socketPath)\n", stderr)
 
         let cwd = FileManager.default.currentDirectoryPath
-        await MainActor.run {
-            let winCtrl = StageWindowController(
-                title: title,
-                width: width,
-                height: height,
-                compositor: controller.compositor,
-                socketPath: socketPath,
-                workingDirectory: cwd,
-                showTerminal: showTerminal,
-                terminalCommand: terminalCmd
-            )
-            // Keep winCtrl alive for the duration of NSApplication.run()
-            withExtendedLifetime((winCtrl, sockServer)) {
-                winCtrl.showAndRun()
-            }
-            sockServer.stop()
+        let winCtrl = StageWindowController(
+            title: title,
+            width: width,
+            height: height,
+            compositor: controller.compositor,
+            socketPath: socketPath,
+            workingDirectory: cwd,
+            showTerminal: showTerminal,
+            terminalCommand: terminalCmd
+        )
+        // Keep winCtrl alive for the duration of NSApplication.run()
+        withExtendedLifetime((winCtrl, sockServer)) {
+            winCtrl.showAndRun()
         }
+        sockServer.stop()
     } catch {
         fputs("lam-stage gui error: \(error)\n", stderr)
         exit(1)
