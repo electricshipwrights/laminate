@@ -1,7 +1,7 @@
 import Foundation
 
-/// Auto-discovered local Laminate toolchain & workspace context shared with both
-/// the embedded terminal (`PATH`, `LAM_BIN`, `LAM_STAGE_CONTEXT_FILE`) and MCP `initialize` instructions.
+/// Auto-discovered local Laminate toolchain & workspace context shared via MCP `initialize` instructions
+/// and `~/.cache/lam-stage/session-context.md`.
 public struct StageEnvironmentInfo: Sendable {
     public let lamBinary: String?
     public let laminateRepo: String?
@@ -215,7 +215,7 @@ public enum StageEnvironment {
             "- File access: " + (allowAllFiles ? "unrestricted (--allow-all-files)" : allowRoots.joined(separator: ", ")),
         ]
         if let lamBinary {
-            lines.append("- `lam` compiler: `\(lamBinary)` (already built and on `PATH` / `$LAM_BIN` — do NOT install Go or rebuild `lam`)")
+            lines.append("- `lam` compiler: `\(lamBinary)` (already built — do NOT install Go or rebuild `lam`)")
         }
         if let laminateRepo {
             lines.append("- `laminate` repo: `\(laminateRepo)`")
@@ -230,7 +230,7 @@ public enum StageEnvironment {
             lines.append("- Pre-loaded `.lamplugin` bundles: " + loadedBundles.joined(separator: ", "))
         }
         lines.append("")
-        lines.append("Use the `lam-stage` MCP tools (`compile_lay`, `load_plugin`, `load_sdf_brick`, `run_kernel`, `set_pane_kernel`, `set_pane_shader`, `set_layout`, `snapshot`) to run physics and render into panes 0..3.")
+        lines.append("Use the `lam-stage` MCP tools (`compile_lay`, `load_plugin`, `load_sdf_brick`, `run_kernel`, `open_view_kernel`, `open_view_shader`, `list_views`, `tile_views`, `close_view`, `snapshot`) to run physics and open native macOS Metal view windows.")
         let text = lines.joined(separator: "\n") + "\n"
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)

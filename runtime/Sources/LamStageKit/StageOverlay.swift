@@ -46,7 +46,7 @@ public struct StageHudSpec: Sendable, Equatable {
 public enum StageOverlayRenderer {
     public static func renderTexture(
         device: MTLDevice,
-        paneIndex: Int,
+        badge: String,
         widthPx: Int,
         heightPx: Int,
         scale: Double,
@@ -98,7 +98,7 @@ public enum StageOverlayRenderer {
             let subFont = CTFontCreateWithName("Menlo-Regular" as CFString, 10.5 * s, nil)
             let badgeFont = CTFontCreateWithName("Menlo-Bold" as CFString, 10.5 * s, nil)
 
-            let titleText = hud.title.isEmpty ? "Pane \(paneIndex)" : hud.title
+            let titleText = hud.title.isEmpty ? badge : hud.title
             let subParts = [hud.subtitle, hud.showStats ? statusLine : ""].filter { !$0.isEmpty }
             let subText = subParts.joined(separator: "  ·  ")
 
@@ -106,7 +106,7 @@ public enum StageOverlayRenderer {
             let padX = 10.0 * s
             let padY = 6.0 * s
             let margin = 10.0 * s
-            let badgeStr = "P\(paneIndex)"
+            let badgeStr = badge.isEmpty ? "LAM" : badge
             let badgeW = measureWidth(badgeStr, font: badgeFont) + 10.0 * s
             let titleW = measureWidth(titleText, font: titleFont)
             let subW = subText.isEmpty ? 0 : measureWidth(subText, font: subFont)
@@ -242,9 +242,9 @@ public enum StageOverlayRenderer {
                 }
             }
 
-            // Subtle centered watermark on empty panes
+            // Subtle centered watermark on empty views
             if isEmpty && wf > 180 * s && hf > 80 * s {
-                let msg = "Pane \(paneIndex) — ready for MCP shader or kernel"
+                let msg = "Ready for MCP shader or kernel"
                 let mw = measureWidth(msg, font: subFont)
                 drawText(
                     ctx: ctx,

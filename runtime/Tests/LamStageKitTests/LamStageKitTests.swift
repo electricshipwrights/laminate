@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LamHostKit
 import LamStageKit
@@ -93,8 +94,9 @@ final class LamStageKitTests: XCTestCase {
         }
         """
 
-        let injRes = await controller.callTool(name: "set_pane_shader", arguments: [
-            "pane": 0,
+        let injRes = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "field_main",
+            "title": "Live MSL Field",
             "msl": shaderSrc,
             "buffers": [bufID],
             "uniforms": [0.35],
@@ -107,20 +109,29 @@ final class LamStageKitTests: XCTestCase {
         ])
         XCTAssertFalse(injRes.isError, injRes.content.first?.text ?? "")
         let injObj = try parseJSONText(injRes)
+        XCTAssertEqual(injObj["id"] as? String, "field_main")
+        XCTAssertEqual(injObj["created"] as? Bool, true)
         XCTAssertEqual(injObj["entry"] as? String, "shade")
 
-        // Injecting an invalid shader returns Metal compiler diagnostics without clobbering pane 0
-        let badShaderRes = await controller.callTool(name: "set_pane_shader", arguments: [
-            "pane": 0,
+        // Injecting an invalid shader returns Metal compiler diagnostics without clobbering existing view or spawning a broken view
+        let badShaderRes = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "field_main",
             "msl": "kernel void shade(uint2 gid [[thread_position_in_grid]]) { THIS_IS_NOT_VALID_MSL; }",
         ])
         XCTAssertTrue(badShaderRes.isError)
         XCTAssertTrue((badShaderRes.content.first?.text ?? "").contains("Metal shader compile failed"))
 
-        // Snapshot pane 0 -> returns both JSON metadata text and PNG image block + saves PNG
-        let pngPath = tmp.appendingPathComponent("pane0.png").path
+        let badNewRes = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "never_created",
+            "msl": "kernel void shade(uint2 gid [[thread_position_in_grid]]) { BROKEN; }",
+        ])
+        XCTAssertTrue(badNewRes.isError)
+        XCTAssertEqual(controller.views.listSummaries().map(\.id), ["field_main"])
+
+        // Snapshot view "field_main" -> returns both JSON metadata text and PNG image block + saves PNG
+        let pngPath = tmp.appendingPathComponent("field_main.png").path
         let snapRes = await controller.callTool(name: "snapshot", arguments: [
-            "pane": 0,
+            "id": "field_main",
             "width": 256,
             "height": 192,
             "ssaa": 2,
@@ -131,21 +142,11 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertEqual(snapRes.content[1].type, "image")
         XCTAssertEqual(snapRes.content[1].mimeType, "image/png")
         let pngBytes = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snapRes.content[1].data)))
-        // Verify PNG magic signature
         XCTAssertEqual(Array(pngBytes.prefix(8)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
         XCTAssertTrue(FileManager.default.fileExists(atPath: pngPath))
-
-        // Full 2x2 multi-pane snapshot also succeeds
-        let fullSnap = await controller.callTool(name: "snapshot", arguments: [
-            "width": 320,
-            "height": 200,
-            "ssaa": 1,
-        ])
-        XCTAssertFalse(fullSnap.isError)
-        XCTAssertEqual(fullSnap.content.count, 2)
     }
 
-    func testMultiPaneLayoutSwitchRendersDistinctPanesSimultaneously() async throws {
+    func testMultiWindowLifecycleUpsertAndDistinctSnapshots() async throws {
         let controller = try StageController(config: StageConfig())
 
         let solidMsl = """
@@ -159,30 +160,56 @@ final class LamStageKitTests: XCTestCase {
             outTex.write(float4(u[0], u[1], u[2], 1.0f), gid);
         }
         """
-        // Pane 0 = pure red, Pane 1 = pure green
-        let r0 = await controller.callTool(name: "set_pane_shader", arguments: [
-            "pane": 0, "msl": solidMsl, "uniforms": [1.0, 0.0, 0.0], "tone_map": "none",
+
+        // Open two independent views: red_view and green_view
+        let r0 = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "red_view", "title": "Red", "msl": solidMsl, "uniforms": [1.0, 0.0, 0.0], "tone_map": "none",
         ])
-        let r1 = await controller.callTool(name: "set_pane_shader", arguments: [
-            "pane": 1, "msl": solidMsl, "uniforms": [0.0, 1.0, 0.0], "tone_map": "none",
+        let r1 = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "green_view", "title": "Green", "msl": solidMsl, "uniforms": [0.0, 1.0, 0.0], "tone_map": "none",
         ])
         XCTAssertFalse(r0.isError)
         XCTAssertFalse(r1.isError)
+        XCTAssertEqual(controller.views.listSummaries().map(\.id), ["red_view", "green_view"])
 
-        // Switch from 1 -> 2h and immediately render a combined snapshot
-        _ = await controller.callTool(name: "set_layout", arguments: ["mode": "1", "pane": 0])
-        _ = await controller.callTool(name: "set_layout", arguments: ["mode": "2h"])
-        let snap = await controller.callTool(name: "snapshot", arguments: ["width": 200, "height": 100, "ssaa": 1])
-        XCTAssertFalse(snap.isError)
-        let pngData = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snap.content[1].data)))
-        let rep = try XCTUnwrap(NSBitmapImageRep(data: pngData))
-        // Sample center of left pane (x=50, y=50) vs center of right pane (x=150, y=50)
-        let leftCol = try XCTUnwrap(rep.colorAt(x: 50, y: 50))
-        let rightCol = try XCTUnwrap(rep.colorAt(x: 150, y: 50))
-        XCTAssertGreaterThan(leftCol.redComponent, 0.8)
-        XCTAssertLessThan(leftCol.greenComponent, 0.2)
-        XCTAssertGreaterThan(rightCol.greenComponent, 0.8)
-        XCTAssertLessThan(rightCol.redComponent, 0.2)
+        // Snapshot both views independently and confirm distinct pixels (sample bottom-right outside top-left HUD pill)
+        let snapRed = await controller.callTool(name: "snapshot", arguments: ["id": "red_view", "width": 240, "height": 180, "ssaa": 1])
+        let snapGreen = await controller.callTool(name: "snapshot", arguments: ["id": "green_view", "width": 240, "height": 180, "ssaa": 1])
+        XCTAssertFalse(snapRed.isError)
+        XCTAssertFalse(snapGreen.isError)
+
+        let redRep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snapRed.content[1].data)))))
+        let greenRep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snapGreen.content[1].data)))))
+        let redCol = try XCTUnwrap(redRep.colorAt(x: 180, y: 140))
+        let greenCol = try XCTUnwrap(greenRep.colorAt(x: 180, y: 140))
+        XCTAssertGreaterThan(redCol.redComponent, 0.8)
+        XCTAssertLessThan(redCol.greenComponent, 0.2)
+        XCTAssertGreaterThan(greenCol.greenComponent, 0.8)
+        XCTAssertLessThan(greenCol.redComponent, 0.2)
+
+        // Upsert red_view to blue in place (created == false, still 2 open views)
+        let rUp = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "red_view", "msl": solidMsl, "uniforms": [0.0, 0.0, 1.0], "tone_map": "none",
+        ])
+        XCTAssertFalse(rUp.isError)
+        XCTAssertEqual(try parseJSONText(rUp)["created"] as? Bool, false)
+        XCTAssertEqual(controller.views.listSummaries().count, 2)
+
+        let snapBlue = await controller.callTool(name: "snapshot", arguments: ["id": "red_view", "width": 240, "height": 180, "ssaa": 1])
+        let blueRep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(snapBlue.content[1].data)))))
+        let blueCol = try XCTUnwrap(blueRep.colorAt(x: 180, y: 140))
+        XCTAssertGreaterThan(blueCol.blueComponent, 0.8)
+        XCTAssertLessThan(blueCol.redComponent, 0.2)
+
+        // Close one view, then close all views
+        let closeOne = await controller.callTool(name: "close_view", arguments: ["id": "red_view"])
+        XCTAssertFalse(closeOne.isError)
+        XCTAssertEqual(controller.views.listSummaries().map(\.id), ["green_view"])
+
+        let closeAll = await controller.callTool(name: "close_all_views", arguments: [:])
+        XCTAssertFalse(closeAll.isError)
+        XCTAssertEqual(try parseJSONText(closeAll)["closed"] as? Int, 1)
+        XCTAssertTrue(controller.views.listSummaries().isEmpty)
     }
 
     func testMcpJsonRpcAndUnixSocketRoundTrip() async throws {
@@ -215,44 +242,56 @@ final class LamStageKitTests: XCTestCase {
         let listReply = await mcp.handleMessage(["jsonrpc": "2.0", "id": 2, "method": "tools/list"])
         let tools = try XCTUnwrap((listReply?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         let toolNames = Set(tools.compactMap { $0["name"] as? String })
-        XCTAssertTrue(toolNames.contains("set_pane_shader"))
-        XCTAssertTrue(toolNames.contains("set_pane_kernel"))
+        XCTAssertTrue(toolNames.contains("open_view_shader"))
+        XCTAssertTrue(toolNames.contains("open_view_kernel"))
+        XCTAssertTrue(toolNames.contains("list_views"))
+        XCTAssertTrue(toolNames.contains("tile_views"))
+        XCTAssertTrue(toolNames.contains("close_view"))
+        XCTAssertTrue(toolNames.contains("close_all_views"))
         XCTAssertTrue(toolNames.contains("load_sdf_brick"))
         XCTAssertTrue(toolNames.contains("snapshot"))
 
-        // 3. tools/call over Unix socket
-        let callReply = await mcp.handleMessage([
+        // 3. tools/call over Unix socket: open a view, list views, tile views, close view
+        let openReply = await mcp.handleMessage([
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
             "params": [
-                "name": "set_layout",
-                "arguments": ["mode": "1+2", "split_x": 0.6],
+                "name": "open_view_shader",
+                "arguments": [
+                    "id": "sock_view",
+                    "title": "Socket View",
+                    "msl": """
+                    kernel void shade(constant LamPaneFrame& frame [[buffer(0)]], texture2d<float, access::write> outTex [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {
+                        if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;
+                        outTex.write(float4(0.1f, 0.5f, 0.9f, 1.0f), gid);
+                    }
+                    """,
+                ],
             ],
         ])
-        let callResult = try XCTUnwrap(callReply?["result"] as? [String: Any])
-        XCTAssertEqual(callResult["isError"] as? Bool, false)
-        let curLayout = controller.compositor.currentLayout()
-        XCTAssertEqual(curLayout.mode, .onePlusTwo)
-        XCTAssertEqual(curLayout.splitX, 0.6, accuracy: 1e-6)
+        let openResult = try XCTUnwrap(openReply?["result"] as? [String: Any])
+        XCTAssertEqual(openResult["isError"] as? Bool, false)
+        XCTAssertEqual(controller.views.listSummaries().map(\.id), ["sock_view"])
 
-        // 4. Solo pane 2 via MCP set_layout and toggle back via toggleSoloPane
-        let soloReply = await mcp.handleMessage([
+        let tileReply = await mcp.handleMessage([
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": [
-                "name": "set_layout",
-                "arguments": ["mode": "1", "pane": 2],
-            ],
+            "params": ["name": "tile_views", "arguments": [:]],
         ])
-        let soloResult = try XCTUnwrap(soloReply?["result"] as? [String: Any])
-        XCTAssertEqual(soloResult["isError"] as? Bool, false)
-        let soloRects = controller.compositor.visiblePaneRects()
-        XCTAssertEqual(soloRects.count, 1)
-        XCTAssertEqual(soloRects[0].paneIndex, 2)
-        controller.compositor.toggleSoloPane(2)
-        XCTAssertEqual(controller.compositor.currentLayout().mode, .onePlusTwo)
+        let tileResult = try XCTUnwrap(tileReply?["result"] as? [String: Any])
+        XCTAssertEqual(tileResult["isError"] as? Bool, false)
+
+        let closeReply = await mcp.handleMessage([
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": ["name": "close_view", "arguments": ["id": "sock_view"]],
+        ])
+        let closeResult = try XCTUnwrap(closeReply?["result"] as? [String: Any])
+        XCTAssertEqual(closeResult["isError"] as? Bool, false)
+        XCTAssertTrue(controller.views.listSummaries().isEmpty)
     }
 
     func testDynamicMcpInstructionsAndLamDiscovery() async throws {
@@ -326,53 +365,6 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertNotNil(bufs["pool"])
         XCTAssertNotNil(bufs["slots"])
         XCTAssertNotNil(bufs["coarse"])
-    }
-
-    @MainActor
-    func testEmbeddedSwiftTermLaunchesAndRenders() throws {
-        let controller = try StageController(config: StageConfig())
-        let winCtrl = StageWindowController(
-            title: "Test Stage",
-            width: 1200,
-            height: 700,
-            compositor: controller.compositor,
-            socketPath: "/tmp/lam_stage_term_test.sock",
-            workingDirectory: "/tmp",
-            showTerminal: true,
-            terminalCommand: "echo LAM_TERM_OK"
-        )
-        winCtrl.window.layoutIfNeeded()
-        winCtrl.terminalContainer.startShellIfNeeded()
-
-        // Pump main runloop for up to 2.5s waiting for shell output
-        let deadline = Date().addingTimeInterval(2.5)
-        var text = ""
-        while Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-            let tv = winCtrl.terminalContainer.terminalView
-            text = String(data: tv.getTerminal().getBufferAsData(), encoding: .utf8) ?? ""
-            if text.contains("LAM_TERM_OK") { break }
-        }
-        let tv = winCtrl.terminalContainer.terminalView
-        let tvF = tv.frame
-        // Verify CoreGraphics renders crisp glyphs onto the terminal container
-        let cont = winCtrl.terminalContainer
-        let rep = try XCTUnwrap(cont.bitmapImageRepForCachingDisplay(in: cont.bounds))
-        cont.cacheDisplay(in: cont.bounds, to: rep)
-        var brightPixels = 0
-        if let ptr = rep.bitmapData {
-            let totalBytes = rep.bytesPerRow * rep.pixelsHigh
-            for off in stride(from: 0, to: totalBytes, by: 4) {
-                if ptr[off] > 120 || ptr[off + 1] > 120 || ptr[off + 2] > 120 {
-                    brightPixels += 1
-                }
-            }
-        }
-        winCtrl.terminalContainer.terminalView.terminate()
-        XCTAssertGreaterThan(brightPixels, 50, "Expected rendered terminal glyphs, found only \(brightPixels) bright pixels")
-        XCTAssertGreaterThan(tvF.width, 100, "terminalView width collapsed: \(tvF)")
-        XCTAssertGreaterThan(tvF.height, 100, "terminalView height collapsed: \(tvF)")
-        XCTAssertTrue(text.contains("LAM_TERM_OK"), "Expected shell output, got: \(text)")
     }
 
     private func parseJSONText(_ res: StageToolResult) throws -> [String: Any] {

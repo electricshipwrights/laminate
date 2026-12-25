@@ -8,9 +8,10 @@ func printUsage() {
     Usage: lam-stage [gui | mcp] [options]
 
     Modes:
-      gui (default)              Open the native 4-pane Metal stage (+ collapsible SwiftTerm terminal)
-                                 and listen for MCP clients on a user-only Unix socket.
-      mcp                        Run the stdio MCP server (connects to the running GUI window,
+      gui (default)              Start the multi-window Metal stage daemon and listen for MCP clients
+                                 on a user-only Unix socket. Each agent visualization opens in its own
+                                 native macOS window that you can rearrange, tile, full-screen, or close.
+      mcp                        Run the stdio MCP server (connects to the running GUI daemon,
                                  auto-launching it unless --headless is set).
 
     Options:
@@ -19,14 +20,8 @@ func printUsage() {
       --allow-all-files          Allow reading/writing any local file accessible to the current user
       --plugin <dir.lamplugin>   Pre-load a compiled .lamplugin bundle (repeatable)
       --lam-bin <path>           Path to `lam` compiler binary (auto-discovered or auto-built if omitted)
-      --context <file-or-text>   Pre-load extra context into MCP instructions & $LAM_STAGE_CONTEXT_FILE (repeatable)
-      --layout <mode>            Initial pane layout: 1, 2h, 2v, 1+2, 2x2 (default: 2x2)
-      --title <text>             Window title (default: "Laminate Stage")
-      --width <px>               Initial window width (default: 1500)
-      --height <px>              Initial window height (default: 920)
-      --no-terminal              Start with the embedded SwiftTerm pane hidden (toggle with Cmd+T)
-      --cmd <command>            Command to run automatically inside the embedded terminal (e.g. "claude" or "agy")
-      --headless                 (mcp mode) Run in-process headless Metal without launching a GUI window
+      --context <file-or-text>   Pre-load extra context into MCP instructions & session-context.md (repeatable)
+      --headless                 (mcp mode) Run in-process headless Metal without launching any GUI windows
       -h, --help                 Show this help
     """
     fputs(msg + "\n", stderr)
@@ -46,12 +41,6 @@ var plugins: [String] = []
 var lamBin: String? = nil
 var contextRawArgs: [String] = []
 var contextParts: [String] = []
-var layoutMode: StageLayoutMode = .grid2x2
-var title = "Laminate Stage"
-var width = 1500
-var height = 920
-var showTerminal = true
-var terminalCmd: String? = nil
 var headless = false
 
 var i = 0
@@ -80,21 +69,6 @@ while i < rawArgs.count {
                 contextParts.append(val)
             }
         }
-    case "--layout":
-        i += 1
-        if i < rawArgs.count, let parsed = StageLayoutMode(rawValue: rawArgs[i]) {
-            layoutMode = parsed
-        }
-    case "--title":
-        i += 1; if i < rawArgs.count { title = rawArgs[i] }
-    case "--width":
-        i += 1; if i < rawArgs.count { width = Int(rawArgs[i]) ?? 1500 }
-    case "--height":
-        i += 1; if i < rawArgs.count { height = Int(rawArgs[i]) ?? 920 }
-    case "--no-terminal":
-        showTerminal = false
-    case "--cmd":
-        i += 1; if i < rawArgs.count { terminalCmd = rawArgs[i] }
     case "--headless":
         headless = true
     case "-h", "--help":
@@ -113,14 +87,13 @@ let stageCfg = StageConfig(
     allowAllFiles: allowAllFiles,
     pluginPaths: plugins,
     lamBinary: lamBin,
-    initialLayout: layoutMode,
     socketPath: socketPath,
-    extraContext: contextParts.isEmpty ? nil : contextParts.joined(separator: "\n\n")
+    extraContext: contextParts.isEmpty ? nil : contextParts.joined(separator: "\n\n"),
+    guiEnabled: (mode != "mcp" && !headless)
 )
 
-// Keep this file free of top-level `await`. It would make main async, so NSApplication.run() would
-// execute inside a main-queue job, and that queue is not reentrant: SwiftTerm's output callbacks and
-// every `Task { @MainActor }` would then never run, leaving the embedded terminal blank.
+// Keep this file free of top-level `await` so `NSApplication.run()` runs directly on the main thread
+// without blocking main-queue GCD/MainActor deliveries.
 func serveStdio(_ server: StageMCPServer) -> Never {
     Task {
         await server.runStdio()
@@ -140,8 +113,8 @@ if mode == "mcp" {
             exit(1)
         }
     } else {
-        // Connect to running GUI window over Unix socket; auto-launch GUI if not yet running.
-        var launchArgs = ["gui", "--socket", socketPath, "--layout", layoutMode.rawValue, "--no-terminal"]
+        // Connect to running GUI daemon over Unix socket; auto-launch daemon if not running.
+        var launchArgs = ["gui", "--socket", socketPath]
         for r in allowRoots { launchArgs += ["--allow-root", r] }
         if allowAllFiles { launchArgs.append("--allow-all-files") }
         for p in plugins { launchArgs += ["--plugin", p] }
@@ -160,21 +133,9 @@ if mode == "mcp" {
         try sockServer.start()
         fputs("[lam-stage] listening on \(socketPath)\n", stderr)
 
-        let cwd = FileManager.default.currentDirectoryPath
-        let winCtrl = StageWindowController(
-            title: title,
-            width: width,
-            height: height,
-            compositor: controller.compositor,
-            socketPath: socketPath,
-            workingDirectory: cwd,
-            showTerminal: showTerminal,
-            terminalCommand: terminalCmd,
-            envInfo: controller.envInfo
-        )
-        // Keep winCtrl alive for the duration of NSApplication.run()
-        withExtendedLifetime((winCtrl, sockServer)) {
-            winCtrl.showAndRun()
+        let appDelegate = StageAppDelegate(viewManager: controller.views)
+        withExtendedLifetime((appDelegate, sockServer, controller)) {
+            appDelegate.runApp()
         }
         sockServer.stop()
     } catch {

@@ -62,9 +62,9 @@ public struct StageConfig: Sendable {
     public var pluginPaths: [String]
     public var lamBinary: String?
     public var cacheDir: URL
-    public var initialLayout: StageLayoutMode
     public var socketPath: String
     public var extraContext: String?
+    public var guiEnabled: Bool
 
     public init(
         allowRoots: [String] = [],
@@ -72,9 +72,9 @@ public struct StageConfig: Sendable {
         pluginPaths: [String] = [],
         lamBinary: String? = nil,
         cacheDir: URL? = nil,
-        initialLayout: StageLayoutMode = .grid2x2,
         socketPath: String = defaultStageSocketPath(),
-        extraContext: String? = nil
+        extraContext: String? = nil,
+        guiEnabled: Bool = false
     ) {
         let baseCache = cacheDir ?? (
             FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -93,14 +93,14 @@ public struct StageConfig: Sendable {
         self.allowAllFiles = allowAllFiles
         self.pluginPaths = pluginPaths
         self.lamBinary = lamBinary
-        self.initialLayout = initialLayout
         self.socketPath = socketPath
         self.extraContext = extraContext
+        self.guiEnabled = guiEnabled
     }
 }
 
 /// Central controller executing MCP tools against `LamBufferTable`, `LamPluginLoader`,
-/// `LamExecutor`, `StageShaderEngine`, and `StageCompositor`.
+/// `LamExecutor`, and `StageViewManager` (dynamic multi-window Metal views).
 public final class StageController: @unchecked Sendable {
     private static let maxInlineBytes = 64 * 1024
 
@@ -111,7 +111,7 @@ public final class StageController: @unchecked Sendable {
     public let loader: LamPluginLoader
     public let buffers: LamBufferTable
     public let executor: LamExecutor
-    public let compositor: StageCompositor
+    public let views: StageViewManager
 
     public init(config: StageConfig = StageConfig()) throws {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -132,8 +132,13 @@ public final class StageController: @unchecked Sendable {
             allowAllFiles: config.allowAllFiles
         )
         self.executor = try LamExecutor(device: dev, commandQueue: queue, loader: loader, buffers: buffers)
-        self.compositor = try StageCompositor(device: dev, commandQueue: queue, loader: loader, buffers: buffers)
-        self.compositor.setLayout(mode: config.initialLayout)
+        self.views = try StageViewManager(
+            device: dev,
+            commandQueue: queue,
+            loader: loader,
+            buffers: buffers,
+            guiEnabled: config.guiEnabled
+        )
 
         for p in config.pluginPaths {
             try loader.loadPlugin(directory: p)
@@ -147,6 +152,28 @@ public final class StageController: @unchecked Sendable {
             loadedBundles: self.loader.allBundles().map { $0.name }.sorted()
         )
     }
+
+    // MARK: - MCP Instructions & Tool Catalog
+
+    public static let mcpInstructions = """
+    lam-stage is a native macOS multi-window Metal physics & shader stage.
+    Each visualization opens in its own native macOS window (which the user can move across monitors, resize, full-screen with ^⌘F, keep around for comparison, or close with ⌘W).
+
+    Window management best practices:
+    - Call `open_view_kernel` or `open_view_shader` with a descriptive `id` (or omit `id` to spawn a fresh window).
+    - Passing a new `id` (or omitting `id`) opens a new cascaded window without stealing keyboard focus from the user's terminal.
+    - Passing an existing `id` updates that window live in place (great when iterating on a shader or updating a simulation).
+    - Call `tile_views` to arrange open windows into a clean grid, `list_views` to see which windows the user kept open, and `snapshot(id)` to visually inspect any view as a PNG image.
+
+    On-the-fly MSL shader contract for `open_view_shader`:
+    - The host auto-prepends `struct LamPaneFrame`, `lam_ray_dir(frame, gid)`, `lam_viridis(t)`, `lam_coolwarm(t)`, and `lam_turbo(t)`.
+    - Bindings:
+      - `constant LamPaneFrame& frame [[buffer(0)]]` (auto-updated with per-window orbit/pan/zoom camera, dims, jitter, time)
+      - Your listed `buffers` in order at `[[buffer(1)]]`, `[[buffer(2)]]`, ...
+      - Your optional flat `uniforms` float array at `[[buffer(buffers.count + 1)]]`
+      - Output linear HDR texture `texture2d<float, access::write> outTex [[texture(0)]]`
+    - Write `kernel void shade(...)` (or set `entry`), guard `if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;`, and write `outTex.write(float4(rgb, 1.0f), gid)`.
+    """
 
     public func dynamicMcpInstructions() -> String {
         var sections: [String] = [Self.mcpInstructions]
@@ -177,29 +204,11 @@ public final class StageController: @unchecked Sendable {
         return sections.joined(separator: "\n\n")
     }
 
-    // MARK: - MCP Tool Catalog
-
-    public static let mcpInstructions = """
-    lam-stage is a native macOS 4-pane Metal physics & visualization stage.
-    You control GPU buffers, run compiled Laminate Metal/C99 physics kernels (.lamplugin or hot-compiled .lay),
-    and bind any of the 4 panes (0..3) to either a Laminate @render kernel or a live-injected Metal compute shader (MSL).
-
-    On-the-fly MSL shader contract for `set_pane_shader`:
-    - The host auto-prepends `struct LamPaneFrame`, `lam_ray_dir(frame, gid)`, `lam_viridis(t)`, `lam_coolwarm(t)`, and `lam_turbo(t)`.
-    - Bindings:
-      - `constant LamPaneFrame& frame [[buffer(0)]]` (auto-updated with per-pane mouse orbit/pan/zoom camera, dims, jitter, time)
-      - Your listed `buffers` in order at `[[buffer(1)]]`, `[[buffer(2)]]`, ...
-      - Your optional flat `uniforms` float array at `[[buffer(buffers.count + 1)]]`
-      - Output linear HDR texture `texture2d<float, access::write> outTex [[texture(0)]]`
-    - Write `kernel void shade(...)` (or set `entry`), guard `if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;`, and write `outTex.write(float4(rgb, 1.0f), gid)`.
-    - Call `snapshot` to see the rendered PNG image directly and iterate on your shaders or physics.
-    """
-
     public static func toolDefinitions() -> [[String: Any]] {
         [
             toolDef(
                 name: "stage_info",
-                description: "Inspect GPU device, active 4-pane layout, pane states, loaded bundles, live buffer count, and approved file roots.",
+                description: "Inspect GPU device, currently open view windows, loaded bundles, live buffer count, lam compiler path, and approved file roots.",
                 properties: [:],
                 required: []
             ),
@@ -325,21 +334,14 @@ public final class StageController: @unchecked Sendable {
                 required: ["bundle", "kernel"]
             ),
             toolDef(
-                name: "set_layout",
-                description: "Configure the 4-pane window layout ('1', '2h', '2v', '1+2', '2x2'), optional solo pane index (0..3) when mode='1', and optional divider positions.",
+                name: "open_view_kernel",
+                description: "Open a new Metal output window (or update an existing window with the same `id`) bound to a Laminate @render kernel (e.g. geom.sdf_raymarch.render_two_level_sdf) with progressive R2 SSAA and interactive orbit/pan/zoom.",
                 properties: [
-                    "mode": ["type": "string", "enum": ["1", "2h", "2v", "1+2", "2x2"]],
-                    "pane": ["type": "integer", "minimum": 0, "maximum": 3, "description": "Pane index 0..3 to solo when mode is '1'."],
-                    "split_x": ["type": "number", "description": "Horizontal split ratio in [0.15, 0.85]."],
-                    "split_y": ["type": "number", "description": "Vertical split ratio in [0.15, 0.85]."],
-                ],
-                required: ["mode"]
-            ),
-            toolDef(
-                name: "set_pane_kernel",
-                description: "Bind pane 0..3 to a Laminate @render kernel (e.g. geom.sdf_raymarch.render_two_level_sdf) with progressive R2 SSAA and interactive orbit/pan/zoom camera.",
-                properties: [
-                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "id": ["type": "string", "description": "Optional view window ID. Omit to spawn a new window; pass an existing ID to update that window in place."],
+                    "title": ["type": "string", "description": "Window title (also used as HUD title if hud.title is omitted)."],
+                    "width": ["type": "integer", "description": "Initial window width in points (default 820)."],
+                    "height": ["type": "integer", "description": "Initial window height in points (default 620)."],
+                    "focus": ["type": "boolean", "description": "Bring window to keyboard focus (default false so your terminal stays focused)."],
                     "bundle": ["type": "string"],
                     "kernel": ["type": "string"],
                     "buffers": ["type": "object", "additionalProperties": ["type": "string"]],
@@ -351,13 +353,17 @@ public final class StageController: @unchecked Sendable {
                     "quality": ["type": "object", "additionalProperties": true, "description": "Optional interactiveScale, idleSamples."],
                     "hud": ["type": "object", "additionalProperties": true, "description": "Optional CoreText overlay: title, subtitle, metrics (string[]), colorbar {label, min, max, colormap}."],
                 ],
-                required: ["pane", "bundle", "kernel"]
+                required: ["bundle", "kernel"]
             ),
             toolDef(
-                name: "set_pane_shader",
-                description: "Compile and hot-inject an MSL compute shader on pane 0..3 in ~10 ms. Binds LamPaneFrame at buffer(0), listed `buffers` at buffer(1..N), optional float `uniforms` at buffer(N+1), and linear HDR output texture at texture(0). On compile error, keeps previous working shader and returns exact Metal compiler diagnostics.",
+                name: "open_view_shader",
+                description: "Compile an MSL compute shader in ~10 ms and open a new Metal output window (or hot-swap an existing window with the same `id`). On compile error, keeps any existing window intact and returns exact Metal compiler diagnostics.",
                 properties: [
-                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "id": ["type": "string", "description": "Optional view window ID. Omit to spawn a new window; pass an existing ID to hot-swap that window in place."],
+                    "title": ["type": "string", "description": "Window title (also used as HUD title if hud.title is omitted)."],
+                    "width": ["type": "integer", "description": "Initial window width in points (default 820)."],
+                    "height": ["type": "integer", "description": "Initial window height in points (default 620)."],
+                    "focus": ["type": "boolean", "description": "Bring window to keyboard focus (default false)."],
                     "msl": ["type": "string", "description": "Metal Shading Language compute shader source. Prelude with LamPaneFrame, lam_ray_dir, lam_viridis, lam_coolwarm, lam_turbo is auto-prepended unless raw=true."],
                     "entry": ["type": "string", "description": "Compute kernel entry function name (default 'shade')."],
                     "raw": ["type": "boolean", "description": "If true, do not prepend standard LamPaneFrame prelude."],
@@ -370,57 +376,75 @@ public final class StageController: @unchecked Sendable {
                     "camera": ["type": "object", "additionalProperties": true],
                     "hud": ["type": "object", "additionalProperties": true],
                 ],
-                required: ["pane", "msl"]
+                required: ["msl"]
             ),
             toolDef(
-                name: "set_pane_uniforms",
-                description: "Update an already-injected MSL shader pane's float uniforms and/or bound buffer IDs without recompiling.",
+                name: "update_view_uniforms",
+                description: "Update an open MSL shader view window's float uniforms and/or bound buffer IDs without recompiling.",
                 properties: [
-                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "id": ["type": "string", "description": "Open view window ID."],
                     "uniforms": ["type": "array", "items": ["type": "number"]],
                     "buffers": ["type": "array", "items": ["type": "string"]],
                 ],
-                required: ["pane"]
+                required: ["id"]
             ),
             toolDef(
-                name: "set_pane_camera",
-                description: "Set a pane's Z-up spherical orbit camera (target, azimuth, elevation, distance, tanHalfFov).",
+                name: "set_view_camera",
+                description: "Set an open view window's Z-up spherical orbit camera (target, azimuth, elevation, distance, tanHalfFov).",
                 properties: [
-                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "id": ["type": "string", "description": "Open view window ID."],
                     "target": ["type": "array", "items": ["type": "number"]],
                     "azimuth": ["type": "number"],
                     "elevation": ["type": "number"],
                     "distance": ["type": "number"],
                     "tan_half_fov": ["type": "number"],
                 ],
-                required: ["pane"]
+                required: ["id"]
             ),
             toolDef(
-                name: "set_pane_hud",
-                description: "Update a pane's CoreText HUD overlay (title, subtitle, metrics lines, colorbar legend).",
+                name: "set_view_hud",
+                description: "Update an open view window's CoreText HUD overlay (title, subtitle, metrics lines, colorbar legend) and window title.",
                 properties: [
-                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "id": ["type": "string", "description": "Open view window ID."],
                     "title": ["type": "string"],
                     "subtitle": ["type": "string"],
                     "metrics": ["type": "array", "items": ["type": "string"]],
                     "colorbar": ["type": "object", "additionalProperties": true],
                     "show_stats": ["type": "boolean"],
                 ],
-                required: ["pane"]
+                required: ["id"]
             ),
             toolDef(
-                name: "clear_pane",
-                description: "Clear pane 0..3 back to empty grid state.",
+                name: "list_views",
+                description: "List all currently open Metal view windows (reflects windows the user kept open or closed).",
+                properties: [:],
+                required: []
+            ),
+            toolDef(
+                name: "close_view",
+                description: "Close an open view window by ID and free its GPU render targets.",
                 properties: [
-                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "id": ["type": "string", "description": "Open view window ID."],
                 ],
-                required: ["pane"]
+                required: ["id"]
+            ),
+            toolDef(
+                name: "close_all_views",
+                description: "Close all currently open Metal view windows.",
+                properties: [:],
+                required: []
+            ),
+            toolDef(
+                name: "tile_views",
+                description: "Arrange all currently open Metal view windows into a clean non-overlapping grid on screen.",
+                properties: [:],
+                required: []
             ),
             toolDef(
                 name: "snapshot",
-                description: "Render a single pane (0..3) or the full active multi-pane layout ('all' / omitted) including CoreText overlays to PNG. Returns an MCP image block directly so you can inspect it visually, and optionally writes to out_path.",
+                description: "Render an open view window (including its CoreText HUD) to PNG. Returns an MCP image block directly so you can inspect it visually, and optionally writes to out_path.",
                 properties: [
-                    "pane": ["type": "integer", "minimum": 0, "maximum": 3, "description": "Pane index 0..3, or omit for full multi-pane composite."],
+                    "id": ["type": "string", "description": "Open view window ID (defaults to the most recently opened view if omitted)."],
                     "width": ["type": "integer", "description": "Output width in pixels."],
                     "height": ["type": "integer", "description": "Output height in pixels."],
                     "ssaa": ["type": "integer", "description": "SSAA sample count (default 4)."],
@@ -449,52 +473,31 @@ public final class StageController: @unchecked Sendable {
     public func callTool(name: String, arguments args: [String: Any]) async -> StageToolResult {
         do {
             switch name {
-            case "stage_info":
-                return handleStageInfo()
-            case "load_file":
-                return try handleLoadFile(args)
-            case "load_sdf_brick":
-                return try handleLoadSdfBrick(args)
-            case "alloc_buffer":
-                return try handleAllocBuffer(args)
-            case "write_buffer":
-                return try handleWriteBuffer(args)
-            case "read_buffer":
-                return try handleReadBuffer(args)
-            case "buffer_stats":
-                return try handleBufferStats(args)
-            case "save_buffer":
-                return try handleSaveBuffer(args)
-            case "list_buffers":
-                return handleListBuffers()
-            case "dispose_buffer":
-                return try handleDisposeBuffer(args)
-            case "load_plugin":
-                return try handleLoadPlugin(args)
-            case "compile_lay":
-                return try await handleCompileLay(args)
-            case "list_kernels":
-                return handleListKernels(args)
-            case "run_kernel":
-                return try await handleRunKernel(args)
-            case "set_layout":
-                return try handleSetLayout(args)
-            case "set_pane_kernel":
-                return try handleSetPaneKernel(args)
-            case "set_pane_shader":
-                return try handleSetPaneShader(args)
-            case "set_pane_uniforms":
-                return try handleSetPaneUniforms(args)
-            case "set_pane_camera":
-                return try handleSetPaneCamera(args)
-            case "set_pane_hud":
-                return try handleSetPaneHud(args)
-            case "clear_pane":
-                return try handleClearPane(args)
-            case "snapshot":
-                return try await handleSnapshot(args)
-            default:
-                return .error("Unknown tool '\(name)'")
+            case "stage_info": return handleStageInfo()
+            case "load_file": return try handleLoadFile(args)
+            case "load_sdf_brick": return try handleLoadSdfBrick(args)
+            case "alloc_buffer": return try handleAllocBuffer(args)
+            case "write_buffer": return try handleWriteBuffer(args)
+            case "read_buffer": return try handleReadBuffer(args)
+            case "buffer_stats": return try handleBufferStats(args)
+            case "save_buffer": return try handleSaveBuffer(args)
+            case "list_buffers": return handleListBuffers()
+            case "dispose_buffer": return try handleDisposeBuffer(args)
+            case "load_plugin": return try handleLoadPlugin(args)
+            case "compile_lay": return try await handleCompileLay(args)
+            case "list_kernels": return handleListKernels(args)
+            case "run_kernel": return try await handleRunKernel(args)
+            case "open_view_kernel": return try handleOpenViewKernel(args)
+            case "open_view_shader": return try handleOpenViewShader(args)
+            case "update_view_uniforms": return try handleUpdateViewUniforms(args)
+            case "set_view_camera": return try handleSetViewCamera(args)
+            case "set_view_hud": return try handleSetViewHud(args)
+            case "list_views": return handleListViews()
+            case "close_view": return try handleCloseView(args)
+            case "close_all_views": return .json(["closed": views.closeAllViews()])
+            case "tile_views": return .json(["tiled": views.tileViews()])
+            case "snapshot": return try await handleSnapshot(args)
+            default: return .error("Unknown tool '\(name)'")
             }
         } catch {
             return .error(error.localizedDescription)
@@ -504,23 +507,9 @@ public final class StageController: @unchecked Sendable {
     // MARK: - Handlers
 
     private func handleStageInfo() -> StageToolResult {
-        let (mode, sx, sy, fp) = compositor.currentLayout()
-        let panes = compositor.summaries().map { s -> [String: Any] in
-            [
-                "pane": s.pane,
-                "mode": s.mode,
-                "detail": s.detail,
-                "title": s.title,
-                "subtitle": s.subtitle,
-                "sampleCount": s.sampleCount,
-                "lastGpuMs": s.lastGpuMs,
-                "camera": s.camera.toDictionary(),
-            ]
-        }
-        return .json([
+        .json([
             "gpuName": device.name,
-            "layout": ["mode": mode.rawValue, "splitX": sx, "splitY": sy, "focusedPane": fp],
-            "panes": panes,
+            "views": views.listSummaries().map { $0.toDictionary() },
             "bundles": loader.allBundles().map { $0.name }.sorted(),
             "liveBuffers": buffers.liveCount,
             "allowAllFiles": buffers.isAllowAllFiles(),
@@ -576,8 +565,7 @@ public final class StageController: @unchecked Sendable {
         guard let basePath = args["base_path"] as? String else {
             throw LamHostError.invalidRequest("load_sdf_brick requires 'base_path'")
         }
-        let res = try StageBrickLoader.loadTwoLevelBrick(basePath: basePath, buffers: buffers)
-        return .json(res)
+        return .json(try StageBrickLoader.loadTwoLevelBrick(basePath: basePath, buffers: buffers))
     }
 
     private func handleAllocBuffer(_ args: [String: Any]) throws -> StageToolResult {
@@ -603,7 +591,7 @@ public final class StageController: @unchecked Sendable {
         }
         let data = try packScalarArray(values: values, dtype: info.dtype)
         let version = try buffers.writeBytes(id: id, offset: elemOff * info.elemBytes, data: data)
-        compositor.markNeedsComposite()
+        views.markAllNeedsComposite()
         return .json(["id": id, "version": version, "bytesWritten": data.count])
     }
 
@@ -651,12 +639,7 @@ public final class StageController: @unchecked Sendable {
         let outURL = URL(fileURLWithPath: resolved)
         try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try outData.write(to: outURL, options: .atomic)
-        return .json([
-            "id": id,
-            "path": resolved,
-            "format": fmt,
-            "byteLength": outData.count,
-        ])
+        return .json(["id": id, "path": resolved, "format": fmt, "byteLength": outData.count])
     }
 
     private func handleListBuffers() -> StageToolResult {
@@ -676,7 +659,7 @@ public final class StageController: @unchecked Sendable {
         }
         let resolved = try buffers.resolveApprovedPath(path)
         let bundle = try loader.loadPlugin(directory: resolved)
-        compositor.invalidateAll()
+        views.invalidateAll()
         return .json([
             "bundle": bundle.name,
             "kernels": bundle.manifest.kernelOrder,
@@ -725,7 +708,7 @@ public final class StageController: @unchecked Sendable {
         }
 
         let loaded = try loader.loadPlugin(directory: outDir.path)
-        compositor.invalidateAll()
+        views.invalidateAll()
         return .json([
             "bundle": loaded.name,
             "pluginDir": outDir.path,
@@ -762,7 +745,7 @@ public final class StageController: @unchecked Sendable {
         let outBufs = args["out"] as? [String: String] ?? [:]
         let req = LamCallRequest(bundle: bundle, kernel: kernel, backend: backend, dims: dims, inputs: inputs, outBuffers: outBufs)
         let res = try await executor.call(req)
-        compositor.markNeedsComposite()
+        views.markAllNeedsComposite()
         var bufInfos: [String: Any] = [:]
         for (k, v) in res.outputBufs { bufInfos[k] = encodeBufferInfo(v) }
         return .json([
@@ -773,25 +756,19 @@ public final class StageController: @unchecked Sendable {
         ])
     }
 
-    private func handleSetLayout(_ args: [String: Any]) throws -> StageToolResult {
-        guard let rawMode = args["mode"] as? String,
-              let mode = StageLayoutMode(rawValue: rawMode) else {
-            throw LamHostError.invalidRequest("set_layout requires 'mode' in [1, 2h, 2v, 1+2, 2x2]")
-        }
-        let pane = (args["pane"] as? NSNumber)?.intValue
-        let sx = (args["split_x"] as? NSNumber)?.doubleValue
-        let sy = (args["split_y"] as? NSNumber)?.doubleValue
-        compositor.setLayout(mode: mode, splitX: sx, splitY: sy, focusedPane: pane)
-        let cur = compositor.currentLayout()
-        return .json(["mode": cur.mode.rawValue, "splitX": cur.splitX, "splitY": cur.splitY, "focusedPane": cur.focusedPane])
-    }
-
-    private func handleSetPaneKernel(_ args: [String: Any]) throws -> StageToolResult {
-        guard let pane = (args["pane"] as? NSNumber)?.intValue,
-              let bundle = args["bundle"] as? String,
+    private func handleOpenViewKernel(_ args: [String: Any]) throws -> StageToolResult {
+        guard let bundle = args["bundle"] as? String,
               let kernel = args["kernel"] as? String else {
-            throw LamHostError.invalidRequest("set_pane_kernel requires 'pane', 'bundle', and 'kernel'")
+            throw LamHostError.invalidRequest("open_view_kernel requires 'bundle' and 'kernel'")
         }
+        // Validate bundle & kernel before opening a window
+        guard let b = loader.bundle(named: bundle) else {
+            throw LamHostError.notFound("Bundle '\(bundle)' not loaded")
+        }
+        guard let kMeta = StageViewRenderer.lookupKernel(in: b.manifest, named: kernel) else {
+            throw LamHostError.notFound("Kernel '\(kernel)' not found in bundle '\(bundle)'")
+        }
+
         let bufs = args["buffers"] as? [String: String] ?? [:]
         let params = args["params"] as? [String: Any] ?? [:]
         var dims: [String: Int32] = [:]
@@ -823,35 +800,64 @@ public final class StageController: @unchecked Sendable {
                 toneMapExposure: (ro["toneMapExposure"] as? NSNumber)?.floatValue ?? 1.12
             )
         }
-        let cam = parseCamera(args["camera"] as? [String: Any])
-        let camPaths = parseCameraPaths(args["camera_paths"] as? [String: Any])
-        let hud = parseHud(args["hud"] as? [String: Any])
+        guard renderOverride != nil || kMeta.render != nil else {
+            throw LamHostError.invalidRequest("Kernel '\(kernel)' has no @render metadata; pass 'render' override")
+        }
+
+        let requestedId = args["id"] as? String
+        var hud = parseHud(args["hud"] as? [String: Any])
+        let explicitTitle = (args["title"] as? String) ?? hud?.title
+        if let explicitTitle, !explicitTitle.isEmpty {
+            if hud == nil { hud = StageHudSpec(title: explicitTitle) }
+            else if hud!.title.isEmpty { hud!.title = explicitTitle }
+        }
+        let winTitle = explicitTitle ?? kernel
+        let width = (args["width"] as? NSNumber)?.intValue
+        let height = (args["height"] as? NSNumber)?.intValue
+        let focus = (args["focus"] as? Bool) ?? false
+
+        let (renderer, created) = try views.openOrGetView(
+            id: requestedId,
+            title: winTitle,
+            width: width,
+            height: height,
+            stealFocus: focus
+        )
         let binding = LamViewportBinding(
             bundle: bundle, kernel: kernel, buffers: bufs, params: params, dims: dims,
             renderOverride: renderOverride, quality: quality
         )
-        try compositor.setPaneKernel(pane: pane, binding: binding, camera: cam, cameraPaths: camPaths, hud: hud)
-        return .json(["pane": pane, "bundle": bundle, "kernel": kernel, "status": "bound"])
+        try renderer.setKernel(
+            binding: binding,
+            camera: parseCamera(args["camera"] as? [String: Any]),
+            cameraPaths: parseCameraPaths(args["camera_paths"] as? [String: Any]),
+            hud: hud
+        )
+        return .json([
+            "id": renderer.id,
+            "created": created,
+            "title": winTitle,
+            "bundle": bundle,
+            "kernel": kernel,
+        ])
     }
 
-    private func handleSetPaneShader(_ args: [String: Any]) throws -> StageToolResult {
-        guard let pane = (args["pane"] as? NSNumber)?.intValue,
-              let msl = args["msl"] as? String else {
-            throw LamHostError.invalidRequest("set_pane_shader requires 'pane' and 'msl'")
+    private func handleOpenViewShader(_ args: [String: Any]) throws -> StageToolResult {
+        guard let msl = args["msl"] as? String else {
+            throw LamHostError.invalidRequest("open_view_shader requires 'msl'")
         }
         let entry = (args["entry"] as? String) ?? "shade"
         let raw = (args["raw"] as? Bool) ?? false
         let bufferIDs = (args["buffers"] as? [String]) ?? []
-        for bid in bufferIDs {
-            _ = try buffers.info(id: bid)
-        }
+        for bid in bufferIDs { _ = try buffers.info(id: bid) }
         let uniforms = ((args["uniforms"] as? [NSNumber]) ?? []).map { $0.floatValue }
         let toneMap = (args["tone_map"] as? String).flatMap(StageToneMapMode.init(rawValue:)) ?? .aces
         let exposure = (args["exposure"] as? NSNumber)?.floatValue ?? 1.0
         let animate = (args["animate"] as? Bool) ?? false
         let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
 
-        let compiled = try compositor.shaderEngine.compile(
+        // Compile BEFORE opening/modifying any window so errors never spawn empty windows or clobber working ones
+        let compiled = try views.shaderEngine.compile(
             source: msl,
             entry: entry,
             raw: raw,
@@ -862,11 +868,35 @@ public final class StageController: @unchecked Sendable {
             animate: animate,
             idleSamples: idleSamples
         )
-        let cam = parseCamera(args["camera"] as? [String: Any])
-        let hud = parseHud(args["hud"] as? [String: Any])
-        try compositor.setPaneShader(pane: pane, shader: compiled, camera: cam, hud: hud)
+
+        let requestedId = args["id"] as? String
+        var hud = parseHud(args["hud"] as? [String: Any])
+        let explicitTitle = (args["title"] as? String) ?? hud?.title
+        if let explicitTitle, !explicitTitle.isEmpty {
+            if hud == nil { hud = StageHudSpec(title: explicitTitle) }
+            else if hud!.title.isEmpty { hud!.title = explicitTitle }
+        }
+        let winTitle = explicitTitle ?? "MSL: \(entry)"
+        let width = (args["width"] as? NSNumber)?.intValue
+        let height = (args["height"] as? NSNumber)?.intValue
+        let focus = (args["focus"] as? Bool) ?? false
+
+        let (renderer, created) = try views.openOrGetView(
+            id: requestedId,
+            title: winTitle,
+            width: width,
+            height: height,
+            stealFocus: focus
+        )
+        renderer.setShader(
+            compiled,
+            camera: parseCamera(args["camera"] as? [String: Any]),
+            hud: hud
+        )
         return .json([
-            "pane": pane,
+            "id": renderer.id,
+            "created": created,
+            "title": winTitle,
             "entry": compiled.entry,
             "compileMs": compiled.compileMs,
             "animate": compiled.animate,
@@ -875,58 +905,74 @@ public final class StageController: @unchecked Sendable {
         ])
     }
 
-    private func handleSetPaneUniforms(_ args: [String: Any]) throws -> StageToolResult {
-        guard let pane = (args["pane"] as? NSNumber)?.intValue else {
-            throw LamHostError.invalidRequest("set_pane_uniforms requires 'pane'")
+    private func handleUpdateViewUniforms(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("update_view_uniforms requires 'id'")
         }
+        let renderer = try views.renderer(id: id)
         let uniforms = (args["uniforms"] as? [NSNumber])?.map { $0.floatValue }
         let bufIDs = args["buffers"] as? [String]
         if let bids = bufIDs {
             for bid in bids { _ = try buffers.info(id: bid) }
         }
-        try compositor.updateShaderUniforms(pane: pane, uniforms: uniforms, bufferIDs: bufIDs)
-        return .json(["pane": pane, "ok": true])
+        try renderer.updateShaderUniforms(uniforms: uniforms, bufferIDs: bufIDs)
+        return .json(["id": id, "ok": true])
     }
 
-    private func handleSetPaneCamera(_ args: [String: Any]) throws -> StageToolResult {
-        guard let pane = (args["pane"] as? NSNumber)?.intValue else {
-            throw LamHostError.invalidRequest("set_pane_camera requires 'pane'")
+    private func handleSetViewCamera(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("set_view_camera requires 'id'")
         }
-        let existing = compositor.summaries().first(where: { $0.pane == pane })?.camera ?? StageOrbitCamera()
-        let cam = parseCamera(args, base: existing) ?? existing
-        try compositor.setPaneCamera(pane: pane, camera: cam, setAsDefault: true)
-        return .json(["pane": pane, "camera": cam.toDictionary()])
+        let renderer = try views.renderer(id: id)
+        let cam = parseCamera(args, base: renderer.currentCamera()) ?? renderer.currentCamera()
+        renderer.setCamera(cam, setAsDefault: true)
+        return .json(["id": id, "camera": cam.toDictionary()])
     }
 
-    private func handleSetPaneHud(_ args: [String: Any]) throws -> StageToolResult {
-        guard let pane = (args["pane"] as? NSNumber)?.intValue else {
-            throw LamHostError.invalidRequest("set_pane_hud requires 'pane'")
+    private func handleSetViewHud(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("set_view_hud requires 'id'")
         }
+        let renderer = try views.renderer(id: id)
         let hud = parseHud(args) ?? StageHudSpec()
-        try compositor.setPaneHud(pane: pane, hud: hud)
-        return .json(["pane": pane, "title": hud.title, "subtitle": hud.subtitle])
+        renderer.setHud(hud)
+        if !hud.title.isEmpty {
+            views.updateWindowTitle(id: id, title: hud.title)
+        }
+        return .json(["id": id, "title": hud.title, "subtitle": hud.subtitle])
     }
 
-    private func handleClearPane(_ args: [String: Any]) throws -> StageToolResult {
-        guard let pane = (args["pane"] as? NSNumber)?.intValue else {
-            throw LamHostError.invalidRequest("clear_pane requires 'pane'")
+    private func handleListViews() -> StageToolResult {
+        .json(["views": views.listSummaries().map { $0.toDictionary() }])
+    }
+
+    private func handleCloseView(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("close_view requires 'id'")
         }
-        try compositor.clearPane(pane)
-        return .json(["pane": pane, "cleared": true])
+        return .json(["id": id, "closed": views.closeView(id: id)])
     }
 
     private func handleSnapshot(_ args: [String: Any]) async throws -> StageToolResult {
-        let pane = (args["pane"] as? NSNumber)?.intValue
+        let targetId: String
+        if let explicit = args["id"] as? String, !explicit.isEmpty {
+            targetId = explicit
+        } else if let last = views.listSummaries().last?.id {
+            targetId = last
+        } else {
+            throw LamHostError.notFound("No open views to snapshot; call open_view_shader or open_view_kernel first")
+        }
+        let renderer = try views.renderer(id: targetId)
         let width = (args["width"] as? NSNumber)?.intValue
         let height = (args["height"] as? NSNumber)?.intValue
         let ssaa = (args["ssaa"] as? NSNumber)?.intValue ?? 4
-        let snap = try await compositor.snapshotPNG(pane: pane, width: width, height: height, ssaa: ssaa)
+        let snap = try await renderer.snapshotPNG(width: width, height: height, ssaa: ssaa)
 
         var meta: [String: Any] = [
+            "id": targetId,
             "width": snap.width,
             "height": snap.height,
             "byteLength": snap.data.count,
-            "pane": pane.map { "\($0)" } ?? "all",
         ]
         if let outPath = args["out_path"] as? String {
             let resolved = try buffers.resolveApprovedPath(outPath)
@@ -1024,24 +1070,11 @@ public final class StageController: @unchecked Sendable {
 
     private func unpackScalarArray(data: Data, dtype: String) throws -> [Double] {
         switch dtype {
-        case "f32":
-            return data.withUnsafeBytes { raw in
-                Array(raw.bindMemory(to: Float.self)).map(Double.init)
-            }
-        case "f64":
-            return data.withUnsafeBytes { raw in
-                Array(raw.bindMemory(to: Double.self))
-            }
-        case "i32":
-            return data.withUnsafeBytes { raw in
-                Array(raw.bindMemory(to: Int32.self)).map(Double.init)
-            }
-        case "u32":
-            return data.withUnsafeBytes { raw in
-                Array(raw.bindMemory(to: UInt32.self)).map(Double.init)
-            }
-        case "u8", "bool":
-            return data.map(Double.init)
+        case "f32": return data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)).map(Double.init) }
+        case "f64": return data.withUnsafeBytes { Array($0.bindMemory(to: Double.self)) }
+        case "i32": return data.withUnsafeBytes { Array($0.bindMemory(to: Int32.self)).map(Double.init) }
+        case "u32": return data.withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)).map(Double.init) }
+        case "u8", "bool": return data.map(Double.init)
         default:
             throw LamHostError.invalidRequest("read_buffer does not support inline unpacking for dtype '\(dtype)'")
         }
@@ -1057,7 +1090,6 @@ public final class StageController: @unchecked Sendable {
         if let envBin = ProcessInfo.processInfo.environment["LAM_BIN"], !envBin.isEmpty {
             return (envBin, [], nil)
         }
-        // Check PATH for `lam`
         if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
             for dir in pathEnv.split(separator: ":") {
                 let candidate = String(dir) + "/lam"
@@ -1066,7 +1098,6 @@ public final class StageController: @unchecked Sendable {
                 }
             }
         }
-        // Fallback: if running from inside laminate repo, use `go run ./cmd/lam`
         var probe = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         for _ in 0..<5 {
             if FileManager.default.fileExists(atPath: probe.appendingPathComponent("cmd/lam/main.go").path) {

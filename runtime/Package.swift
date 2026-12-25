@@ -11,9 +11,6 @@ let package = Package(
         .executable(name: "lam-app", targets: ["LamAppCLI"]),
         .executable(name: "lam-stage", targets: ["LamStageCLI"]),
     ],
-    dependencies: [
-        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", "1.21.0"..<"1.99.0"),
-    ],
     targets: [
         .target(
             name: "CLamABI",
@@ -36,7 +33,6 @@ let package = Package(
             dependencies: [
                 "LamHostKit",
                 "CLamABI",
-                .product(name: "SwiftTerm", package: "SwiftTerm"),
             ],
             path: "Sources/LamStageKit",
             linkerSettings: [
