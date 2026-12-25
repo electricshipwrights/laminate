@@ -1012,6 +1012,7 @@ func prependPipelineToBody(parToReplace string, newPar string, pipeBody ast.Body
 func normalizeScalaLayPlanViews(c *ast.Corpus, plan *LayKernelPlan) error {
 	seq := 0
 	var preStmts []LayStmt
+	var matShiftBase map[*LayBufView]*LayBufView
 
 	allocTempBuf := func(elem Shape, dim LayDim) string {
 		elem = DefaultConcreteShape(elem)
@@ -1035,6 +1036,13 @@ func normalizeScalaLayPlanViews(c *ast.Corpus, plan *LayKernelPlan) error {
 			return extractedViewPipeline{baseView: vw}
 
 		case LayViewShift3D:
+			if matShiftBase != nil {
+				if cachedPhys, ok := matShiftBase[vw.Base]; ok {
+					cp := *vw
+					cp.Base = cachedPhys
+					return extractedViewPipeline{baseView: &cp}
+				}
+			}
 			inner := extractView(vw.Base)
 			if !inner.hasMap {
 				cp := *vw
@@ -1055,13 +1063,17 @@ func normalizeScalaLayPlanViews(c *ast.Corpus, plan *LayKernelPlan) error {
 				OutElemShape:  DefaultConcreteShape(vw.Base.ElemShape),
 				OutDim:        vw.Base.Dim,
 			})
-			cp := *vw
-			cp.Base = &LayBufView{
+			physBase := &LayBufView{
 				Kind:      LayViewPhysical,
 				ElemShape: DefaultConcreteShape(vw.Base.ElemShape),
 				Dim:       vw.Base.Dim,
 				BufID:     outID,
 			}
+			if matShiftBase != nil {
+				matShiftBase[vw.Base] = physBase
+			}
+			cp := *vw
+			cp.Base = physBase
 			return extractedViewPipeline{baseView: &cp}
 
 		case LayViewMap:
@@ -1096,42 +1108,54 @@ func normalizeScalaLayPlanViews(c *ast.Corpus, plan *LayKernelPlan) error {
 			}
 
 		case LayViewZip:
-			leftP := extractView(vw.Left)
-			rightP := extractView(vw.Right)
-			cleanZip := &LayBufView{
-				Kind:      LayViewZip,
-				ElemShape: TupleShape([]Shape{leftP.baseView.ElemShape, rightP.baseView.ElemShape}),
-				Dim:       vw.Dim,
-				Left:      leftP.baseView,
-				Right:     rightP.baseView,
+			arity := vw.ElemShape.TupleArity
+			if arity < 2 {
+				arity = 2
 			}
-			if !leftP.hasMap && !rightP.hasMap {
+			children := make([]*LayBufView, 0, arity)
+			cur := vw
+			for i := 0; i < arity-1 && cur != nil && cur.Kind == LayViewZip; i++ {
+				children = append(children, cur.Left)
+				cur = cur.Right
+			}
+			children = append(children, cur)
+
+			pipes := make([]extractedViewPipeline, len(children))
+			baseViews := make([]*LayBufView, len(children))
+			anyMap := false
+			var hc []string
+			var hs []Shape
+			var bc []LayCapturedBuf
+			for i, ch := range children {
+				pipes[i] = extractView(ch)
+				baseViews[i] = pipes[i].baseView
+				if pipes[i].hasMap {
+					anyMap = true
+					hc, hs, bc = mergeViewCaptures(hc, hs, bc, pipes[i].hostCaps, pipes[i].hostCapShapes, pipes[i].bufCaps)
+				}
+			}
+			cleanZip, _ := zipLayBufViews(baseViews)
+			if !anyMap {
 				return extractedViewPipeline{baseView: cleanZip}
 			}
-			hc, hs, bc := mergeViewCaptures(
-				leftP.hostCaps, leftP.hostCapShapes, leftP.bufCaps,
-				rightP.hostCaps, rightP.hostCapShapes, rightP.bufCaps,
-			)
 			seq++
 			zPar := fmt.Sprintf("_vzp_%d", seq)
-			lVar := fmt.Sprintf("_vzl_%d", seq)
-			rVar := fmt.Sprintf("_vzr_%d", seq)
-			temps := []string{lVar, rVar}
-			asgns := []ast.AssignStmt{{TuplePat: []string{lVar, rVar}, Value: astIdent(zPar)}}
-
-			lRes := astIdent(lVar)
-			if leftP.hasMap {
-				lb := substIdentsInBody(leftP.body, map[string]ast.Expr{leftP.parName: astIdent(lVar)}, nil)
-				temps = append(temps, lb.Temps...)
-				asgns = append(asgns, lb.Assigns...)
-				lRes = lb.Result
+			slotVars := make([]string, len(children))
+			for i := range children {
+				slotVars[i] = fmt.Sprintf("_vzs_%d_%d", seq, i)
 			}
-			rRes := astIdent(rVar)
-			if rightP.hasMap {
-				rb := substIdentsInBody(rightP.body, map[string]ast.Expr{rightP.parName: astIdent(rVar)}, nil)
-				temps = append(temps, rb.Temps...)
-				asgns = append(asgns, rb.Assigns...)
-				rRes = rb.Result
+			temps := append([]string(nil), slotVars...)
+			asgns := []ast.AssignStmt{{TuplePat: slotVars, StrictTupleArity: true, Value: astIdent(zPar)}}
+			resElems := make([]ast.Expr, len(children))
+			for i, p := range pipes {
+				if p.hasMap {
+					pb := substIdentsInBody(p.body, map[string]ast.Expr{p.parName: astIdent(slotVars[i])}, nil)
+					temps = append(temps, pb.Temps...)
+					asgns = append(asgns, pb.Assigns...)
+					resElems[i] = pb.Result
+				} else {
+					resElems[i] = astIdent(slotVars[i])
+				}
 			}
 			return extractedViewPipeline{
 				baseView: cleanZip,
@@ -1140,7 +1164,7 @@ func normalizeScalaLayPlanViews(c *ast.Corpus, plan *LayKernelPlan) error {
 				body: ast.Body{
 					Temps:   temps,
 					Assigns: asgns,
-					Result:  astTuple2(lRes, rRes),
+					Result:  ast.Expr{Kind: ast.ExprTuple, Tuple: resElems},
 				},
 				hostCaps:      hc,
 				hostCapShapes: hs,
@@ -1152,6 +1176,9 @@ func normalizeScalaLayPlanViews(c *ast.Corpus, plan *LayKernelPlan) error {
 
 	var normList func(stmts []LayStmt) ([]LayStmt, error)
 	normList = func(stmts []LayStmt) ([]LayStmt, error) {
+		savedMatShift := matShiftBase
+		matShiftBase = map[*LayBufView]*LayBufView{}
+		defer func() { matShiftBase = savedMatShift }()
 		var out []LayStmt
 		for _, st := range stmts {
 			preStmts = nil
@@ -2453,9 +2480,17 @@ func emitScalaLayStmtsPrimal(
 			subst := buildPlyCaptureSubst(st.HostCaps, st.BufCaps, ssaName)
 			body := substIdentsInBody(st.PlyBody, subst, st.BlockPars)
 			v0 := layBufViewToExpr(g.dialect, st.Views[0], ssaName)
-			vw := g.prim(ast.OpView, v0)
-			mapped := g.prim(ast.OpMap, vw, astBlock(st.BlockPars, body))
-			unzipExpr := g.prim(ast.OpUnzipToBuf, mapped)
+			vw := v0
+			if st.Views[0].Kind == LayViewPhysical {
+				vw = g.prim(ast.OpView, v0)
+			}
+			var unzipExpr ast.Expr
+			if len(st.BlockPars) == 1 && len(body.Assigns) == 0 && body.Result.Kind == ast.ExprIdent && body.Result.Sym == st.BlockPars[0] {
+				unzipExpr = g.prim(ast.OpUnzipToBuf, vw)
+			} else {
+				mapped := g.prim(ast.OpMap, vw, astBlock(st.BlockPars, body))
+				unzipExpr = g.prim(ast.OpUnzipToBuf, mapped)
+			}
 			pat := make([]string, len(st.UnzipBufIDs))
 			for i, bid := range st.UnzipBufIDs {
 				pat[i] = ssaName(bid)

@@ -1279,6 +1279,9 @@ func (c *scalaLayChecker) registerConcreteStructsInType(t LayType) {
 			c.registerConcreteStructsInType(*t.Elem)
 		}
 	case LayStruct, LayContainer:
+		if t.StructName == "Stencil6" {
+			c.usedStencil6 = true
+		}
 		for _, ta := range t.TypeArgs {
 			c.registerConcreteStructsInType(ta)
 		}
@@ -2490,6 +2493,10 @@ func (c *scalaLayChecker) assembleCorpus() (*Corpus, error) {
 	var allConsts []ConstDecl
 	var allMethods []MethodDecl
 	var allKernels []KernelDecl
+
+	if c.usedStencil6 {
+		allShapes = append(allShapes, builtinStencil6ShapeDecl())
+	}
 
 	for _, lp := range c.allPkgs {
 		impFrom := lp.pkgName

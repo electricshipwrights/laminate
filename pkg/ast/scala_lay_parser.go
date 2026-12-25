@@ -2572,6 +2572,11 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 
 		case "Solver":
 			return p.buildSolverSend(tok, mName, callTArgs, clauses)
+
+		case "View":
+			if !p.pkgAliases[ub] {
+				return p.buildViewModuleSend(tok, mName, callTArgs, clauses)
+			}
 		}
 	}
 
@@ -2614,6 +2619,8 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 				return p.withSpan(MakePrimSend(DialectScala, OpView, &recv), tok), nil
 			case "toBuf":
 				return p.withSpan(MakePrimSend(DialectScala, OpToBuf, &recv), tok), nil
+			case "toBufs":
+				return p.withSpan(MakePrimSend(DialectScala, OpToBufs, &recv), tok), nil
 			case "unzipToBuf":
 				return p.withSpan(MakePrimSend(DialectScala, OpUnzipToBuf, &recv), tok), nil
 			case "sum":
@@ -2643,7 +2650,7 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 
 	if !isCandPkgAlias {
 		switch mName {
-		case "toF32", "toF64", "sin", "cos", "exp", "sqrt", "size", "rows", "cols", "view", "toBuf", "unzipToBuf", "sum":
+		case "toF32", "toF64", "sin", "cos", "exp", "sqrt", "size", "rows", "cols", "view", "toBuf", "toBufs", "unzipToBuf", "sum":
 			return Expr{}, p.errAt(tok, "'.%s' is a zero-argument property in Laminate (write 'x.%s', without '()')", mName, mName)
 
 		case "copy":
@@ -2712,6 +2719,26 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 				}
 			}
 			res := p.withSpan(MakePrimSend(DialectScala, OpShift3DHalo, &recv, exprs[0], exprs[1], exprs[2]), tok)
+			res.NamedArgCount = namedCnt
+			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
+		case "stencil6":
+			cl0 := clauses[0]
+			exprs, names, namedCnt := extractArgExprsAndNames(cl0)
+			if len(exprs) == 1 {
+				return Expr{}, p.errAt(tok, "'.stencil6(dims, halo)' in .lay requires an explicit 2nd halo argument ('Halo.Periodic' or 'Halo.Zero')")
+			}
+			if len(exprs) != 2 {
+				return Expr{}, p.errAt(tok, "'.stencil6(dims, halo)' expects 2 arguments, got %d", len(exprs))
+			}
+			if len(names) > 0 {
+				var err error
+				exprs, err = ReorderNamedArgs([]string{"dims", "halo"}, exprs, names, "stencil6")
+				if err != nil {
+					return Expr{}, p.errAt(tok, "%s", err.Error())
+				}
+			}
+			res := p.withSpan(MakePrimSend(DialectScala, OpStencil6, &recv, exprs[0], exprs[1]), tok)
 			res.NamedArgCount = namedCnt
 			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
 
@@ -3039,6 +3066,71 @@ func (p *scalaLayParser) buildSolverSend(tok scalaToken, mName string, callTArgs
 
 	default:
 		return Expr{}, p.errAt(tok, "unknown Solver method 'Solver.%s' (expected 'luSolve', 'pcg', 'bicgstab', 'converge', or 'evolve')", mName)
+	}
+}
+
+func (p *scalaLayParser) buildViewModuleSend(tok scalaToken, mName string, callTArgs []ScalaTypeArg, clauses [][]scalaCallArg) (Expr, error) {
+	if len(callTArgs) > 0 {
+		return Expr{}, p.errAt(tok, "'View.%s' does not take explicit '[...]' type arguments", mName)
+	}
+	switch mName {
+	case "zip":
+		if len(clauses) < 1 {
+			return Expr{}, p.errAt(tok, "'View.zip(v1, ..., vk)' expects between 2 and 16 View/Buf arguments")
+		}
+		exprs, names, _ := extractArgExprsAndNames(clauses[0])
+		if len(names) > 0 {
+			return Expr{}, p.errAt(tok, "'View.zip' takes positional View/Buf arguments, not named arguments")
+		}
+		if len(exprs) < 2 || len(exprs) > 16 {
+			return Expr{}, p.errAt(tok, "'View.zip(v1, ..., vk)' expects between 2 and 16 View/Buf arguments, got %d", len(exprs))
+		}
+		res := p.withSpan(MakePrimSend(DialectScala, OpViewZip, &exprs[0], exprs[1:]...), tok)
+		return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
+	case "map":
+		if len(clauses) < 2 {
+			return Expr{}, p.errAt(tok, "'View.map(v1, ..., vk) { (x1, ..., xk) => ... }' expects '(v1, ..., vk)' followed by a mapping closure")
+		}
+		vExprs, vNames, _ := extractArgExprsAndNames(clauses[0])
+		if len(vNames) > 0 {
+			return Expr{}, p.errAt(tok, "'View.map' first clause takes positional View/Buf arguments, not named arguments")
+		}
+		if len(vExprs) < 2 || len(vExprs) > 16 {
+			return Expr{}, p.errAt(tok, "'View.map(v1, ..., vk) { ... }' expects between 2 and 16 View/Buf arguments, got %d", len(vExprs))
+		}
+		fnExprs, fnNames, _ := extractArgExprsAndNames(clauses[1])
+		if len(fnNames) > 0 || len(fnExprs) != 1 {
+			return Expr{}, p.errAt(tok, "'View.map' second clause expects 1 mapping closure '{ (x1, ..., xk) => ... }'")
+		}
+		rawLam := fnExprs[0]
+		if rawLam.Kind == ExprBlock && len(rawLam.BlockPars) > 1 && len(rawLam.BlockPars) != len(vExprs) {
+			return Expr{}, p.errAt(tok, "'View.map' over %d inputs expects %d lambda parameters (or 1 tuple parameter), got %d",
+				len(vExprs), len(vExprs), len(rawLam.BlockPars))
+		}
+		fnArg := p.untupleLambdaForUnaryCombinator(rawLam)
+		allArgs := make([]Expr, 0, len(vExprs))
+		allArgs = append(allArgs, vExprs[1:]...)
+		allArgs = append(allArgs, fnArg)
+		res := p.withSpan(MakePrimSend(DialectScala, OpViewMap, &vExprs[0], allArgs...), tok)
+		return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)
+
+	case "toBufs":
+		if len(clauses) < 1 {
+			return Expr{}, p.errAt(tok, "'View.toBufs(v1, ..., vk)' expects 2..8 View/Buf arguments (or 1 tuple/Arr-View argument)")
+		}
+		exprs, names, _ := extractArgExprsAndNames(clauses[0])
+		if len(names) > 0 {
+			return Expr{}, p.errAt(tok, "'View.toBufs' takes positional View/Buf arguments, not named arguments")
+		}
+		if len(exprs) < 1 || len(exprs) > 8 {
+			return Expr{}, p.errAt(tok, "'View.toBufs' expects 2..8 View/Buf arguments (or 1 tuple/Arr-View argument), got %d", len(exprs))
+		}
+		res := p.withSpan(MakePrimSend(DialectScala, OpToBufs, &exprs[0], exprs[1:]...), tok)
+		return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
+	default:
+		return Expr{}, p.errAt(tok, "unknown View method 'View.%s' (expected 'View.zip', 'View.map', or 'View.toBufs')", mName)
 	}
 }
 

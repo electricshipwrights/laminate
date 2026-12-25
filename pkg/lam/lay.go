@@ -1992,6 +1992,14 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 		return l.lowerLayEvolve(recv, args, e, true)
 	case ast.OpEvolveBwd:
 		return l.lowerLayEvolveBwd(recv, args, e)
+	case ast.OpViewZip:
+		return l.lowerLayViewZip(recv, args, e)
+	case ast.OpViewMap:
+		return l.lowerLayMultiViewMap(recv, args, e)
+	case ast.OpStencil6:
+		return l.lowerLayStencil6(recv, args, e)
+	case ast.OpToBufs:
+		return l.lowerLayToBufs(recv, args, e)
 	}
 
 	effSel := e.EffectiveSelector(dialect)
@@ -3219,6 +3227,254 @@ func buildPlyParamList(
 		}
 	}
 	return names, shapes
+}
+
+func zipLayBufViews(views []*LayBufView) (*LayBufView, error) {
+	if len(views) < 2 {
+		return nil, fmt.Errorf("View.zip requires at least 2 views, got %d", len(views))
+	}
+	dim := views[0].Dim
+	for i := 1; i < len(views); i++ {
+		if !views[i].Dim.Equal(dim) {
+			return nil, fmt.Errorf("View.zip dimension mismatch (%s vs %s)", dim.Display(), views[i].Dim.Display())
+		}
+	}
+	cur := views[len(views)-1]
+	for i := len(views) - 2; i >= 0; i-- {
+		elSh := PairShape(views[i].ElemShape, cur.ElemShape)
+		elSh.TupleArity = len(views) - i
+		cur = &LayBufView{
+			Kind:      LayViewZip,
+			ElemShape: elSh,
+			Dim:       dim,
+			Left:      views[i],
+			Right:     cur,
+		}
+	}
+	return cur, nil
+}
+
+func (l *layLowerer) lowerLayViewZip(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	_ = e
+	k := 1 + len(args)
+	if k < 2 || k > 16 {
+		return LayVal{}, fmt.Errorf("View.zip requires between 2 and 16 1D Buffer/View arguments, got %d", k)
+	}
+	views := make([]*LayBufView, k)
+	v0, err := recv.AsBufView()
+	if err != nil || v0.Is2D {
+		return LayVal{}, fmt.Errorf("View.zip argument 1 must be a 1D Buffer/View, got %s", recv.TypeString())
+	}
+	views[0] = v0
+	for i, av := range args {
+		vi, err := av.AsBufView()
+		if err != nil || vi.Is2D {
+			return LayVal{}, fmt.Errorf("View.zip argument %d must be a 1D Buffer/View, got %s", i+2, av.TypeString())
+		}
+		views[1+i] = vi
+	}
+	zipped, err := zipLayBufViews(views)
+	if err != nil {
+		return LayVal{}, err
+	}
+	return LayVal{
+		Kind:       LayValBuf,
+		IsLazyView: true,
+		View:       zipped,
+	}, nil
+}
+
+func (l *layLowerer) lowerLayMultiViewMap(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	_ = e
+	k := len(args)
+	if k < 2 || k > 16 {
+		return LayVal{}, fmt.Errorf("View.map requires between 2 and 16 1D Buffer/View arguments and 1 closure, got %d views", k)
+	}
+	q := args[k-1]
+	if q.Kind != LayValQuot || len(q.BlockPars) != 1 {
+		return LayVal{}, fmt.Errorf("View.map expects a 1-parameter (untupled) closure")
+	}
+	views := make([]*LayBufView, k)
+	v0, err := recv.AsBufView()
+	if err != nil || v0.Is2D {
+		return LayVal{}, fmt.Errorf("View.map argument 1 must be a 1D Buffer/View, got %s", recv.TypeString())
+	}
+	views[0] = v0
+	for i := 0; i < k-1; i++ {
+		vi, err := args[i].AsBufView()
+		if err != nil || vi.Is2D {
+			return LayVal{}, fmt.Errorf("View.map argument %d must be a 1D Buffer/View, got %s", i+2, args[i].TypeString())
+		}
+		views[1+i] = vi
+	}
+	zipped, err := zipLayBufViews(views)
+	if err != nil {
+		return LayVal{}, err
+	}
+	return l.lowerLayViewMap(zipped, q)
+}
+
+func (l *layLowerer) lowerLayStencil6(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	_ = e
+	if len(args) != 2 {
+		return LayVal{}, fmt.Errorf("stencil6 expects 2 arguments (dims, halo), got %d", len(args))
+	}
+	view, err := recv.AsBufView()
+	if err != nil || view.Is2D {
+		return LayVal{}, fmt.Errorf("stencil6 requires a 1D Buffer/View receiver, got %s", recv.TypeString())
+	}
+	wantI3 := TupleShape([]Shape{ScalarShape(KindInt), ScalarShape(KindInt), ScalarShape(KindInt)})
+	dimsH, err := l.packHostVal(args[0])
+	if err != nil || !dimsH.HostShape.Equal(wantI3) {
+		return LayVal{}, fmt.Errorf("stencil6: dims must be (I32, I32, I32), got %s", args[0].TypeString())
+	}
+	if args[1].Kind != LayValSymbol || (args[1].Sym != "periodic" && args[1].Sym != "zero") {
+		return LayVal{}, fmt.Errorf("stencil6: halo mode must be Halo.Periodic or Halo.Zero, got %s", args[1].TypeString())
+	}
+	deltas := [6][3]int{
+		{-1, 0, 0},
+		{1, 0, 0},
+		{0, -1, 0},
+		{0, 1, 0},
+		{0, 0, -1},
+		{0, 0, 1},
+	}
+	views := make([]*LayBufView, 7)
+	views[0] = view
+	for i, d := range deltas {
+		dh := l.emitHostExpr(
+			ast.Expr{Kind: ast.ExprTuple, Tuple: []ast.Expr{astInt(d[0]), astInt(d[1]), astInt(d[2])}},
+			nil, nil, nil, wantI3,
+		)
+		views[1+i] = &LayBufView{
+			Kind:         LayViewShift3D,
+			ElemShape:    view.ElemShape,
+			Dim:          view.Dim,
+			Base:         view,
+			DimsHostVar:  dimsH.HostVar,
+			DeltaHostVar: dh.HostVar,
+			HaloMode:     args[1].Sym,
+		}
+	}
+	zipped, err := zipLayBufViews(views)
+	if err != nil {
+		return LayVal{}, err
+	}
+	pat := []string{"_st6_c", "_st6_xm", "_st6_xp", "_st6_ym", "_st6_yp", "_st6_zm", "_st6_zp"}
+	var ctorSel strings.Builder
+	var ctorKws []string
+	ctorArgs := make([]ast.Expr, 7)
+	for i, fn := range ast.BuiltinStencil6FieldNames {
+		kw := fn + ":"
+		ctorSel.WriteString(kw)
+		ctorKws = append(ctorKws, kw)
+		ctorArgs[i] = astIdent(pat[i])
+	}
+	st6R := astIdent("Stencil6")
+	ctorExpr := ast.Expr{
+		Kind:        ast.ExprSend,
+		Receiver:    &st6R,
+		Selector:    ctorSel.String(),
+		Keywords:    ctorKws,
+		Args:        ctorArgs,
+		SendKind:    ast.SendShapeCtor,
+		TargetShape: "Stencil6",
+	}
+	mapBody := ast.Body{
+		Temps:   append([]string(nil), pat...),
+		Assigns: []ast.AssignStmt{{TuplePat: pat, StrictTupleArity: true, Value: astIdent("_st6_tup")}},
+		Result:  ctorExpr,
+	}
+	q := LayVal{
+		Kind:      LayValQuot,
+		BlockPars: []string{"_st6_tup"},
+		BlockBody: &mapBody,
+		BlockEnv:  &layEnv{vars: map[string]LayVal{}},
+	}
+	return l.lowerLayViewMap(zipped, q)
+}
+
+func (l *layLowerer) lowerLayToBufs(recv LayVal, args []LayVal, e ast.Expr) (LayVal, error) {
+	_ = e
+	if len(args) >= 1 {
+		k := 1 + len(args)
+		if k < 2 || k > 8 {
+			return LayVal{}, fmt.Errorf("View.toBufs requires between 2 and 8 1D Buffer/View arguments, got %d", k)
+		}
+		views := make([]*LayBufView, k)
+		v0, err := recv.AsBufView()
+		if err != nil || v0.Is2D {
+			return LayVal{}, fmt.Errorf("View.toBufs argument 1 must be a 1D Buffer/View, got %s", recv.TypeString())
+		}
+		views[0] = v0
+		for i, av := range args {
+			vi, err := av.AsBufView()
+			if err != nil || vi.Is2D {
+				return LayVal{}, fmt.Errorf("View.toBufs argument %d must be a 1D Buffer/View, got %s", i+2, av.TypeString())
+			}
+			views[1+i] = vi
+		}
+		zipped, err := zipLayBufViews(views)
+		if err != nil {
+			return LayVal{}, err
+		}
+		return l.lowerLayUnzip(zipped)
+	}
+
+	if recv.Kind == LayValPair {
+		arity := layPairTupleArity(recv)
+		if arity < 2 || arity > 8 {
+			return LayVal{}, fmt.Errorf("toBufs requires tuple arity 2..8, got %d", arity)
+		}
+		cur := recv
+		for step := 0; step < arity; step++ {
+			var leaf LayVal
+			if step < arity-1 && cur.Kind == LayValPair {
+				leaf = *cur.Left
+				cur = *cur.Right
+			} else {
+				leaf = cur
+			}
+			bv, err := leaf.AsBufView()
+			if err != nil || bv.Is2D {
+				return LayVal{}, fmt.Errorf("toBufs tuple element %d must be a 1D Buffer/View, got %s", step+1, leaf.TypeString())
+			}
+		}
+		zipped, err := recv.AsBufView()
+		if err != nil {
+			return LayVal{}, err
+		}
+		return l.lowerLayUnzip(zipped)
+	}
+
+	if recv.Kind == LayValBuf && recv.View != nil && !recv.View.Is2D {
+		el := DefaultConcreteShape(recv.View.ElemShape)
+		if el.Kind == KindArray && el.ArrayLen >= 2 && el.ArrayLen <= 8 {
+			elems := make([]ast.Expr, el.ArrayLen)
+			for i := 0; i < el.ArrayLen; i++ {
+				elems[i] = l.prim(ast.OpAt, astIdent("_tb_arr"), astInt(i))
+			}
+			mapBody := ast.Body{
+				Result: ast.Expr{Kind: ast.ExprTuple, Tuple: elems},
+			}
+			q := LayVal{
+				Kind:      LayValQuot,
+				BlockPars: []string{"_tb_arr"},
+				BlockBody: &mapBody,
+				BlockEnv:  &layEnv{vars: map[string]LayVal{}},
+			}
+			mapped, err := l.lowerLayViewMap(recv.View, q)
+			if err != nil {
+				return LayVal{}, err
+			}
+			return l.lowerLayUnzip(mapped.View)
+		}
+		if el.Kind == KindPair {
+			return l.lowerLayUnzip(recv.View)
+		}
+	}
+
+	return LayVal{}, fmt.Errorf("toBufs requires a 2..8-tuple of 1D Views/Bufs, View[Arr[T, K], N] (2 <= K <= 8), or View[(T1..Tk), N], got %s", recv.TypeString())
 }
 
 func (l *layLowerer) lowerLayViewMap(view *LayBufView, q LayVal) (LayVal, error) {
