@@ -1188,7 +1188,7 @@ final class LamStageKitTests: XCTestCase {
         // 4. End-to-end ditto zip extraction & bundle Info.plist validation
         let tmp = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let srcApp = tmp.appendingPathComponent("Laminate Stage.app", isDirectory: true)
+        let srcApp = tmp.appendingPathComponent("Lam Studio.app", isDirectory: true)
         try FileManager.default.createDirectory(at: srcApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
         let execFile = srcApp.appendingPathComponent("Contents/MacOS/lam-stage")
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: execFile)
@@ -1202,7 +1202,7 @@ final class LamStageKitTests: XCTestCase {
         let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try plistData.write(to: srcApp.appendingPathComponent("Contents/Info.plist"))
 
-        let zipURL = tmp.appendingPathComponent("LaminateStage.zip")
+        let zipURL = tmp.appendingPathComponent("LamStudio.zip")
         let zipProc = Process()
         zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         zipProc.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", srcApp.path, zipURL.path]
@@ -1214,7 +1214,7 @@ final class LamStageKitTests: XCTestCase {
         let extracted = try StageAppUpdater.extractAndValidateApp(
             zipURL: zipURL, stagingDir: stageDir1, expectedBundleID: StageAppUpdater.expectedBundleIdentifier, minBuild: 42
         )
-        XCTAssertEqual(extracted.lastPathComponent, "Laminate Stage.app")
+        XCTAssertEqual(extracted.lastPathComponent, "Lam Studio.app")
 
         // Reject wrong bundle ID and downgrade
         let stageDir2 = tmp.appendingPathComponent("stage2", isDirectory: true)
@@ -1225,5 +1225,52 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertThrowsError(try StageAppUpdater.extractAndValidateApp(
             zipURL: zipURL, stagingDir: stageDir3, expectedBundleID: StageAppUpdater.expectedBundleIdentifier, minBuild: 43
         ))
+    }
+
+    func testLazyPsoCompilationAndPluginSearchDirAutoDiscovery() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let pluginsDir = tmp.appendingPathComponent("Plugins", isDirectory: true)
+        try FileManager.default.createDirectory(at: pluginsDir, withIntermediateDirectories: true)
+
+        // Build a real .lamp bundle via compile_lay in controller1 and copy it into pluginsDir
+        let c1 = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp.appendingPathComponent("c1")))
+        let laySrc = """
+        package test.lazy
+        kernel def scale_it[N](xs: Buf[F64, N], gain: F64): Buf[F64, N] = {
+          xs.view.map { x => x * gain }.toBuf
+        }
+        """
+        let compRes = await c1.callTool(name: "compile_lay", arguments: ["bundle": "lazy_mod", "source": laySrc])
+        XCTAssertFalse(compRes.isError, compRes.content.first?.text ?? "")
+        let compObj = try parseJSONText(compRes)
+        let builtDir = try XCTUnwrap(compObj["pluginDir"] as? String)
+        let destLamp = pluginsDir.appendingPathComponent("lazy_mod.lamp")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: builtDir), to: destLamp)
+
+        // Start a brand-new StageController pointing pluginSearchDirs at pluginsDir
+        let c2 = try StageController(config: StageConfig(
+            allowRoots: [tmp.path],
+            pluginSearchDirs: [pluginsDir.path],
+            autoDiscoverBundledPlugins: false,
+            cacheDir: tmp.appendingPathComponent("c2")
+        ))
+        // 1. Plugin is auto-discovered & listed immediately WITHOUT compiling Metal PSOs yet!
+        let loaded = try XCTUnwrap(c2.loader.bundle(named: "lazy_mod"))
+        XCTAssertFalse(loaded.arePipelinesCompiled, "Metal PSOs should remain uncompiled until first kernel run")
+        XCTAssertTrue(c2.listLoadedLamps().contains { $0.name == "lazy_mod" && $0.stageCount > 0 })
+        XCTAssertFalse(loaded.arePipelinesCompiled, "Listing loaded .lamp plugins must not trigger Metal PSO compilation")
+
+        // 2. First run_kernel compiles PSOs lazily and computes the exact answer
+        let allocRes = await c2.callTool(name: "alloc_buffer", arguments: ["dtype": "f64", "length": 4])
+        let xsId = try XCTUnwrap(try parseJSONText(allocRes)["id"] as? String)
+        _ = await c2.callTool(name: "write_buffer", arguments: ["id": xsId, "values": [2, 4, 6, 8]])
+        let runRes = await c2.callTool(name: "run_kernel", arguments: [
+            "bundle": "lazy_mod",
+            "kernel": "scale_it",
+            "inputs": ["xs": xsId, "gain": 2.5],
+        ])
+        XCTAssertFalse(runRes.isError, runRes.content.first?.text ?? "")
+        XCTAssertTrue(loaded.arePipelinesCompiled, "Metal PSOs should be compiled after first kernel execution")
     }
 }

@@ -2531,7 +2531,8 @@ public final class StageViewRenderer: @unchecked Sendable {
         }
 
         let dimVals: [Int32] = kMeta.dims.map { dims[$0] ?? 0 }
-        guard let scratchPtr = try? slot.scratch(for: bundle) else {
+        guard let scratchPtr = try? slot.scratch(for: bundle),
+              let psoPtrs = try? bundle.ensurePsoPointers() else {
             for id in acquired { buffers.releaseReader(id: id) }
             return nil
         }
@@ -2552,7 +2553,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             dimVals.withUnsafeBufferPointer { dimBP in
                 inBufPtrs.withUnsafeBufferPointer { inBP in
                     outBufPtrs.withUnsafeMutableBufferPointer { outBP in
-                        bundle.psoPointers.withUnsafeBufferPointer { psoBP in
+                        psoPtrs.withUnsafeBufferPointer { psoBP in
                             encodeMetal(
                                 kIdx, devPtr, qPtr, &cbPtr, &encPtr,
                                 slabPtr, 0, faultPtr, scratchPtr,

@@ -544,8 +544,10 @@ public final class LamExecutor: @unchecked Sendable {
                 throw LamHostError.abiMismatch("Bundle missing encode_metal")
             }
             let scratchPtr: UnsafeMutableRawPointer
+            let psoPtrs: [UnsafeRawPointer?]
             do {
                 scratchPtr = try scratchFor(bundle)
+                psoPtrs = try bundle.ensurePsoPointers()
             } catch {
                 for w in outWrites { buffers.abortWriter(id: w.id) }
                 for id in autoAllocIds { _ = buffers.dispose(id: id) }
@@ -557,7 +559,7 @@ public final class LamExecutor: @unchecked Sendable {
                 dimArr.withUnsafeBufferPointer { dimBP in
                     inBufPtrs.withUnsafeBufferPointer { inBBP in
                         outBufPtrs.withUnsafeBufferPointer { outBBP in
-                            bundle.psoPointers.withUnsafeBufferPointer { psoBP in
+                            psoPtrs.withUnsafeBufferPointer { psoBP in
                                 encodeMetal(
                                     UInt32(meta.index),
                                     Unmanaged.passUnretained(device as AnyObject).toOpaque(),
@@ -816,13 +818,14 @@ public final class LamExecutor: @unchecked Sendable {
             throw LamHostError.metalFailure("Failed to allocate fwdHostBuf")
         }
         let scratchPtr = try scratchFor(bundle)
+        let psoPtrs = try bundle.ensurePsoPointers()
         memset(faultBuf.contents(), 0, 4)
 
         let status: Int32 = withPackedValPointers(inValDatas) { inValPtrs in
             dimArr.withUnsafeBufferPointer { dimBP in
                 inBufPtrs.withUnsafeBufferPointer { inBBP in
                     outBufPtrs.withUnsafeBufferPointer { outBBP in
-                        bundle.psoPointers.withUnsafeBufferPointer { psoBP in
+                        psoPtrs.withUnsafeBufferPointer { psoBP in
                             encodeFwd(
                                 UInt32(meta.index),
                                 Unmanaged.passUnretained(device as AnyObject).toOpaque(),
@@ -964,12 +967,13 @@ public final class LamExecutor: @unchecked Sendable {
 
         try ensureHostSlab(bytes: max(16, gradMeta.bwdHostBytes))
         let scratchPtr = try scratchFor(bundle)
+        let psoPtrs = try bundle.ensurePsoPointers()
         memset(faultBuf.contents(), 0, 4)
 
         let status: Int32 = withPackedValPointers(cotValDatas) { cotValPtrs in
             cotBufPtrs.withUnsafeBufferPointer { cotBBP in
                 gradBufPtrs.withUnsafeBufferPointer { gradBBP in
-                    bundle.psoPointers.withUnsafeBufferPointer { psoBP in
+                    psoPtrs.withUnsafeBufferPointer { psoBP in
                         encodeBwd(
                             rec.kernelIndex,
                             Unmanaged.passUnretained(device as AnyObject).toOpaque(),

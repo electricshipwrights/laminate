@@ -50,8 +50,8 @@ public enum StageUpdateState: Sendable, Equatable {
 
 @MainActor
 public final class StageAppUpdater {
-    public static let defaultFeedURLString = "https://github.com/electricshipwrights/laminate/releases/download/stage-latest/update.json"
-    public static let expectedBundleIdentifier = "com.electricshipwrights.laminate.stage"
+    public static let defaultFeedURLString = "https://github.com/electricshipwrights/laminate/releases/download/studio-latest/update.json"
+    public static let expectedBundleIdentifier = "com.electricshipwrights.laminate.studio"
 
     public let appBundleURL: URL?
     public let currentVersion: String
@@ -164,12 +164,12 @@ public final class StageAppUpdater {
 
     public func downloadAndInstall(_ manifest: StageUpdateManifest) async {
         guard let currentAppURL = appBundleURL else {
-            state = .error("Self-update is only available when running from Laminate Stage.app")
+            state = .error("Self-update is only available when running from Lam Studio.app")
             return
         }
         // Detect App Translocation or read-only volume (e.g. launched straight from a mounted DMG)
         if currentAppURL.path.contains("/AppTranslocation/") || !Self.isWritableInstallLocation(currentAppURL) {
-            state = .error("Move Laminate Stage.app into /Applications before updating.")
+            state = .error("Move Lam Studio.app into /Applications before updating.")
             return
         }
         guard let downloadURL = URL(string: manifest.url),
@@ -200,7 +200,7 @@ public final class StageAppUpdater {
                 maxBytes: Self.maxArchiveBytes
             ) { [weak self] frac in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, case .downloading = self.state else { return }
                     let pct = Int((frac * 100.0).rounded())
                     self.state = .downloading(progress: frac, manifest: manifest)
                     self.onProgressUpdate?(tid, "Downloading v\(manifest.version) (\(pct)%)", frac)

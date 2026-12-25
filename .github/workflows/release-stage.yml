@@ -1,4 +1,4 @@
-name: release-stage
+name: release-studio
 
 on:
   push:
@@ -10,87 +10,100 @@ on:
       - 'scripts/build_stage_app.sh'
       - 'scripts/make_stage_icon.swift'
       - '.github/workflows/release-stage.yml'
+  repository_dispatch:
+    types: [laminate-physics-updated]
   workflow_dispatch:
 
 concurrency:
-  group: release-stage-${{ github.ref }}
+  group: release-studio-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  build-stage-app:
-    name: Build & Publish Laminate Stage.app (macOS arm64)
+  build-studio-app:
+    name: Build & Publish Lam Studio.app (macOS arm64)
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: laminate
+
+      - uses: actions/checkout@v4
+        with:
+          repository: electricshipwrights/laminate-physics
+          path: laminate-physics
+
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: laminate/go.mod
 
-      - name: Build & package Laminate Stage.app
+      - name: Build & package Lam Studio.app (with bundled laminate-physics .lamp plugins)
         env:
-          OUT_DIR: ${{ runner.temp }}/stage-dist
+          OUT_DIR: ${{ runner.temp }}/studio-dist
           VERSION: 0.1.${{ github.run_number }}
           BUILD_NUMBER: ${{ github.run_number }}
           COMMIT_SHA: ${{ github.sha }}
+          LAMINATE_PHYSICS_DIR: ${{ github.workspace }}/laminate-physics
           PACKAGE_RELEASE_ASSETS: "1"
           UPDATE_PUBLIC_KEY: ${{ secrets.STAGE_UPDATE_ED25519_PUBKEY }}
           UPDATE_PRIVATE_KEY: ${{ secrets.STAGE_UPDATE_ED25519_KEY }}
-          DOWNLOAD_BASE_URL: https://github.com/${{ github.repository }}/releases/download/stage-latest
-          FEED_URL: https://github.com/${{ github.repository }}/releases/download/stage-latest/update.json
+          DOWNLOAD_BASE_URL: https://github.com/${{ github.repository }}/releases/download/studio-latest
+          FEED_URL: https://github.com/${{ github.repository }}/releases/download/studio-latest/update.json
         run: |
-          chmod +x scripts/build_stage_app.sh
-          ./scripts/build_stage_app.sh
+          chmod +x laminate/scripts/build_stage_app.sh
+          ./laminate/scripts/build_stage_app.sh
 
-      - name: Publish rolling stage-latest GitHub Release
+      - name: Publish rolling studio-latest GitHub Release
+        working-directory: laminate
         env:
           GH_TOKEN: ${{ github.token }}
-          OUT_DIR: ${{ runner.temp }}/stage-dist
+          OUT_DIR: ${{ runner.temp }}/studio-dist
           VERSION: 0.1.${{ github.run_number }}
           SHORT_SHA: ${{ github.sha }}
         run: |
           SHORT="${SHORT_SHA:0:8}"
-          ZIP_FILE="$(ls "$OUT_DIR"/LaminateStage-*.zip | head -n 1)"
+          PHYS_SHORT="$(git -C ../laminate-physics rev-parse --short HEAD)"
+          ZIP_FILE="$(ls "$OUT_DIR"/LamStudio-*.zip | head -n 1)"
           NOTES_FILE="$OUT_DIR/release-notes.md"
           cat > "$NOTES_FILE" <<EOF
-          ## Laminate Stage v${VERSION} (\`${SHORT}\`)
+          ## Lam Studio v${VERSION} (\`laminate@${SHORT}\`, \`laminate-physics@${PHYS_SHORT}\`)
 
-          Automated macOS arm64 build from \`main\` (includes bundled \`lam\` compiler + built-in auto-updater).
+          Automated macOS arm64 build from \`main\` — includes bundled \`lam\` compiler, built-in auto-updater, and precompiled \`laminate-physics\` \`.lamp\` solver plugins (\`sdf_raymarch\`, \`kochin\`, \`kochin_ad\`, \`froude\`, \`hullwave_coupled\`, \`hullwave_steady\`, \`hullwave_rk4\`, \`hullwave_surface\`, \`hullwave_vlm\`, \`les\`, \`urans\`).
 
           ### Quick Install (recommended — avoids macOS quarantine prompt)
           \`\`\`bash
-          curl -fsSL https://github.com/${{ github.repository }}/releases/download/stage-latest/install.sh | bash
-          open -a "Laminate Stage"
+          curl -fsSL https://github.com/${{ github.repository }}/releases/download/studio-latest/install.sh | bash
+          open -a "Lam Studio"
           \`\`\`
 
           ### Manual Install
-          1. Download \`$(basename "$ZIP_FILE")\` and unzip **Laminate Stage.app** into \`/Applications\`.
-          2. First launch only (ad-hoc signed): \`xattr -dr com.apple.quarantine "/Applications/Laminate Stage.app"\`.
-          3. Future updates are delivered automatically inside the app (**Laminate Stage → Check for Updates…**).
+          1. Download \`$(basename "$ZIP_FILE")\` and unzip **Lam Studio.app** into \`/Applications\`.
+          2. First launch only (ad-hoc signed): \`xattr -dr com.apple.quarantine "/Applications/Lam Studio.app"\`.
+          3. Future updates are delivered automatically inside the app (**Lam Studio → Check for Updates…**).
           EOF
 
           NEW_ZIP_NAME="$(basename "$ZIP_FILE")"
-          if gh release view stage-latest >/dev/null 2>&1; then
+          if gh release view studio-latest >/dev/null 2>&1; then
             # Upload the new zip first so update.json never points at a missing asset,
             # then publish update.json + install.sh, and prune older zip assets last.
-            gh release upload stage-latest "$ZIP_FILE" --clobber
-            gh release upload stage-latest "$OUT_DIR/update.json" "$OUT_DIR/install.sh" --clobber
-            gh release edit stage-latest \
-              --title "Laminate Stage v${VERSION}" \
+            gh release upload studio-latest "$ZIP_FILE" --clobber
+            gh release upload studio-latest "$OUT_DIR/update.json" "$OUT_DIR/install.sh" --clobber
+            gh release edit studio-latest \
+              --title "Lam Studio v${VERSION}" \
               --notes-file "$NOTES_FILE" \
               --target "$GITHUB_SHA"
-            for old in $(gh release view stage-latest --json assets --jq '.assets[].name' | grep '^LaminateStage-.*\.zip$' || true); do
+            for old in $(gh release view studio-latest --json assets --jq '.assets[].name' | grep '^LamStudio-.*\.zip$' || true); do
               if [ "$old" != "$NEW_ZIP_NAME" ]; then
-                gh release delete-asset stage-latest "$old" --yes || true
+                gh release delete-asset studio-latest "$old" --yes || true
               fi
             done
           else
-            gh release create stage-latest \
+            gh release create studio-latest \
               "$ZIP_FILE" "$OUT_DIR/update.json" "$OUT_DIR/install.sh" \
-              --title "Laminate Stage v${VERSION}" \
+              --title "Lam Studio v${VERSION}" \
               --notes-file "$NOTES_FILE" \
               --target "$GITHUB_SHA"
           fi

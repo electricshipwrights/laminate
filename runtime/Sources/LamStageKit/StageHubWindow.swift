@@ -99,7 +99,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Laminate Stage"
+        window.title = "Lam Studio"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0)
         window.minSize = NSSize(width: min(400, outerW), height: min(520, maxAvailH))
@@ -121,7 +121,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private func wireUpdaterCallbacks() {
         let prog = controller.progress
         updater.onProgressUpdate = { tid, detail, frac in
-            _ = prog.upsert(id: tid, title: "Updating Laminate Stage", detail: detail, progress: frac, status: "running")
+            _ = prog.upsert(id: tid, title: "Updating Lam Studio", detail: detail, progress: frac, status: "running")
         }
         updater.onProgressFinish = { tid, detail, isErr in
             prog.finish(id: tid, detail: detail, isError: isErr)
@@ -407,7 +407,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         titleStack.alignment = .leading
         titleStack.spacing = 1
 
-        let appTitle = NSTextField(labelWithString: "Laminate Stage")
+        let appTitle = NSTextField(labelWithString: "Lam Studio")
         appTitle.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
         appTitle.textColor = NSColor(calibratedWhite: 0.96, alpha: 1.0)
 
@@ -1466,7 +1466,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func copyPromptAction() {
-        let prompt = "Connect to my Laminate Stage window using the lam-stage MCP tool `connect_stage` with code \"\(sessionCode)\"."
+        let prompt = "Connect to my Lam Studio window using the lam-stage MCP tool `connect_stage` with code \"\(sessionCode)\"."
         copyToPasteboard(prompt, feedback: "Copied prompt!")
     }
 
