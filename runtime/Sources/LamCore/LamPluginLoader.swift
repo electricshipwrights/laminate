@@ -44,8 +44,10 @@ public final class LamLoadedBundle: @unchecked Sendable {
     private let tempDylibPath: String?
 
     private let psoLock = NSLock()
+    private let compileLock = NSLock()
     private var _pipelines: [MTLComputePipelineState]?
     private var _psoPointers: [UnsafeRawPointer?]?
+    private var _compileError: Error?
 
     public var arePipelinesCompiled: Bool {
         psoLock.lock()
@@ -79,33 +81,56 @@ public final class LamLoadedBundle: @unchecked Sendable {
         self.tempDylibPath = tempDylibPath
     }
 
-    /// Compiles or loads Metal compute pipeline states on first use (thread-safe, cached via `MTLBinaryArchive`).
+    /// Compiles or loads Metal compute pipeline states on first use (thread-safe, serialized per bundle,
+    /// cached via `MTLBinaryArchive`, and caches terminal compile failures so render loops never spin at 60 Hz).
     public func ensurePsoPointers() throws -> [UnsafeRawPointer?] {
         psoLock.lock()
         if let cached = _psoPointers {
             psoLock.unlock()
             return cached
         }
+        if let prevErr = _compileError {
+            psoLock.unlock()
+            throw prevErr
+        }
         psoLock.unlock()
 
-        let (compiled, _) = try LamPluginLoader.compileOrLoadPipelines(
-            device: device,
-            cacheDir: cacheDir,
-            libraryInput: libraryInput,
-            bundledArchiveURL: bundledArchiveURL,
-            stageNames: manifest.allStageNames
-        )
-        let ptrs = compiled.map { UnsafeRawPointer(Unmanaged.passUnretained($0 as AnyObject).toOpaque()) }
+        compileLock.lock()
+        defer { compileLock.unlock() }
 
         psoLock.lock()
-        if let already = _psoPointers {
+        if let cached = _psoPointers {
             psoLock.unlock()
-            return already
+            return cached
         }
-        _pipelines = compiled
-        _psoPointers = ptrs
+        if let prevErr = _compileError {
+            psoLock.unlock()
+            throw prevErr
+        }
         psoLock.unlock()
-        return ptrs
+
+        do {
+            let (compiled, _) = try LamPluginLoader.compileOrLoadPipelines(
+                device: device,
+                cacheDir: cacheDir,
+                libraryInput: libraryInput,
+                bundledArchiveURL: bundledArchiveURL,
+                stageNames: manifest.allStageNames
+            )
+            let ptrs = compiled.map { UnsafeRawPointer(Unmanaged.passUnretained($0 as AnyObject).toOpaque()) }
+
+            psoLock.lock()
+            _pipelines = compiled
+            _psoPointers = ptrs
+            psoLock.unlock()
+            return ptrs
+        } catch {
+            psoLock.lock()
+            _compileError = error
+            psoLock.unlock()
+            fputs("[lam-studio] Metal PSO compile failed for bundle '\(name)': \(error.localizedDescription)\n", stderr)
+            throw error
+        }
     }
 
     public func makeScratchContext() throws -> LamScratchContext {

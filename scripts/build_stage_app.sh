@@ -31,10 +31,11 @@ CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 PACKAGE_RELEASE_ASSETS="${PACKAGE_RELEASE_ASSETS:-0}"
 
 APP_NAME="Lam Studio"
-APP_BUNDLE="$OUT_DIR/${APP_NAME}.app"
 BUNDLE_ID="com.electricshipwrights.laminate.studio"
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+APP_BUNDLE="$OUT_DIR/${APP_NAME}.app"
 
 echo "==> Building lam-stage (release)..."
 swift build --package-path "$ROOT_DIR/runtime" -c release --product lam-stage
@@ -79,6 +80,7 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
     PLUGINS_DIR="$APP_BUNDLE/Contents/Resources/Plugins"
     MAX_JOBS="${LAM_BUNDLE_JOBS:-4}"
     PIDS=()
+    FAILED=0
     for spec in "${PHYSICS_SPECS[@]}"; do
         name="${spec%%:*}"
         rel="${spec#*:}"
@@ -94,14 +96,22 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
         PIDS+=($!)
         BUNDLED_PLUGINS+=("$name")
         if [ "${#PIDS[@]}" -ge "$MAX_JOBS" ]; then
-            wait "${PIDS[0]}"
+            if ! wait "${PIDS[0]}"; then
+                FAILED=1
+            fi
             PIDS=("${PIDS[@]:1}")
         fi
     done
     if [ "${#PIDS[@]}" -gt 0 ]; then
         for pid in "${PIDS[@]}"; do
-            wait "$pid"
+            if ! wait "$pid"; then
+                FAILED=1
+            fi
         done
+    fi
+    if [ "$FAILED" -ne 0 ]; then
+        echo "ERROR: One or more laminate-physics .lamp plugin builds failed." >&2
+        exit 1
     fi
     if [ "${#BUNDLED_PLUGINS[@]}" -gt 0 ]; then
         echo "==> Bundled ${#BUNDLED_PLUGINS[@]} laminate-physics .lamp plugins: ${BUNDLED_PLUGINS[*]}"
