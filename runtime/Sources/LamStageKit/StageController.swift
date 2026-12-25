@@ -1,0 +1,1059 @@
+import CryptoKit
+import Foundation
+import LamHostKit
+import Metal
+import simd
+
+public struct StageToolContent: Sendable {
+    public let type: String     // "text" | "image"
+    public let text: String?
+    public let data: String?    // base64 for image
+    public let mimeType: String?
+
+    public static func text(_ s: String) -> StageToolContent {
+        StageToolContent(type: "text", text: s, data: nil, mimeType: nil)
+    }
+
+    public static func png(_ data: Data) -> StageToolContent {
+        StageToolContent(type: "image", text: nil, data: data.base64EncodedString(), mimeType: "image/png")
+    }
+
+    public func toDictionary() -> [String: Any] {
+        var d: [String: Any] = ["type": type]
+        if let text { d["text"] = text }
+        if let data { d["data"] = data }
+        if let mimeType { d["mimeType"] = mimeType }
+        return d
+    }
+}
+
+public struct StageToolResult: Sendable {
+    public let content: [StageToolContent]
+    public let isError: Bool
+
+    public init(content: [StageToolContent], isError: Bool = false) {
+        self.content = content
+        self.isError = isError
+    }
+
+    public static func json(_ obj: Any) -> StageToolResult {
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            return StageToolResult(content: [.text(str)], isError: false)
+        }
+        return StageToolResult(content: [.text(String(describing: obj))], isError: false)
+    }
+
+    public static func error(_ message: String) -> StageToolResult {
+        StageToolResult(content: [.text(message)], isError: true)
+    }
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "content": content.map { $0.toDictionary() },
+            "isError": isError,
+        ]
+    }
+}
+
+public struct StageConfig: Sendable {
+    public var allowRoots: [String]
+    public var allowAllFiles: Bool
+    public var pluginPaths: [String]
+    public var lamBinary: String?
+    public var cacheDir: URL
+    public var initialLayout: StageLayoutMode
+
+    public init(
+        allowRoots: [String] = [],
+        allowAllFiles: Bool = false,
+        pluginPaths: [String] = [],
+        lamBinary: String? = nil,
+        cacheDir: URL? = nil,
+        initialLayout: StageLayoutMode = .grid2x2
+    ) {
+        let baseCache = cacheDir ?? (
+            FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        ).appendingPathComponent("lam-stage", isDirectory: true)
+        self.cacheDir = baseCache
+
+        var roots = allowRoots
+        if roots.isEmpty && !allowAllFiles {
+            roots.append(FileManager.default.currentDirectoryPath)
+        }
+        roots.append("/tmp")
+        roots.append(NSTemporaryDirectory())
+        roots.append(baseCache.path)
+        self.allowRoots = roots
+        self.allowAllFiles = allowAllFiles
+        self.pluginPaths = pluginPaths
+        self.lamBinary = lamBinary
+        self.initialLayout = initialLayout
+    }
+}
+
+/// Central controller executing MCP tools against `LamBufferTable`, `LamPluginLoader`,
+/// `LamExecutor`, `StageShaderEngine`, and `StageCompositor`.
+public final class StageController: @unchecked Sendable {
+    private static let maxInlineBytes = 64 * 1024
+
+    public let config: StageConfig
+    public let device: MTLDevice
+    public let commandQueue: MTLCommandQueue
+    public let loader: LamPluginLoader
+    public let buffers: LamBufferTable
+    public let executor: LamExecutor
+    public let compositor: StageCompositor
+
+    public init(config: StageConfig = StageConfig()) throws {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue() else {
+            throw LamHostError.metalFailure("MTLCreateSystemDefaultDevice failed")
+        }
+        try? FileManager.default.createDirectory(at: config.cacheDir, withIntermediateDirectories: true)
+        self.config = config
+        self.device = dev
+        self.commandQueue = queue
+        self.loader = LamPluginLoader(
+            device: dev,
+            cacheDir: config.cacheDir.appendingPathComponent("pso-cache", isDirectory: true)
+        )
+        self.buffers = LamBufferTable(
+            device: dev,
+            allowRoots: config.allowRoots,
+            allowAllFiles: config.allowAllFiles
+        )
+        self.executor = try LamExecutor(device: dev, commandQueue: queue, loader: loader, buffers: buffers)
+        self.compositor = try StageCompositor(device: dev, commandQueue: queue, loader: loader, buffers: buffers)
+        self.compositor.setLayout(mode: config.initialLayout)
+
+        for p in config.pluginPaths {
+            try loader.loadPlugin(directory: p)
+        }
+    }
+
+    // MARK: - MCP Tool Catalog
+
+    public static let mcpInstructions = """
+    lam-stage is a native macOS 4-pane Metal physics & visualization stage.
+    You control GPU buffers, run compiled Laminate Metal/C99 physics kernels (.lamplugin or hot-compiled .lay),
+    and bind any of the 4 panes (0..3) to either a Laminate @render kernel or a live-injected Metal compute shader (MSL).
+
+    On-the-fly MSL shader contract for `set_pane_shader`:
+    - The host auto-prepends `struct LamPaneFrame`, `lam_ray_dir(frame, gid)`, `lam_viridis(t)`, `lam_coolwarm(t)`, and `lam_turbo(t)`.
+    - Bindings:
+      - `constant LamPaneFrame& frame [[buffer(0)]]` (auto-updated with per-pane mouse orbit/pan/zoom camera, dims, jitter, time)
+      - Your listed `buffers` in order at `[[buffer(1)]]`, `[[buffer(2)]]`, ...
+      - Your optional flat `uniforms` float array at `[[buffer(buffers.count + 1)]]`
+      - Output linear HDR texture `texture2d<float, access::write> outTex [[texture(0)]]`
+    - Write `kernel void shade(...)` (or set `entry`), guard `if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;`, and write `outTex.write(float4(rgb, 1.0f), gid)`.
+    - Call `snapshot` to see the rendered PNG image directly and iterate on your shaders or physics.
+    """
+
+    public static func toolDefinitions() -> [[String: Any]] {
+        [
+            toolDef(
+                name: "stage_info",
+                description: "Inspect GPU device, active 4-pane layout, pane states, loaded bundles, live buffer count, and approved file roots.",
+                properties: [:],
+                required: []
+            ),
+            toolDef(
+                name: "load_file",
+                description: "Load a raw little-endian binary (.bin) or NumPy (.npy) file directly from disk into a GPU MTLBuffer. For .npy files dtype and shape are auto-detected.",
+                properties: [
+                    "path": ["type": "string", "description": "Path to .bin or .npy file within approved roots."],
+                    "dtype": ["type": "string", "description": "Element dtype for raw .bin (f32, f64, i32, u32, u8, vec3f32, ...). Optional for .npy."],
+                    "offset": ["type": "integer", "description": "Optional byte offset for raw .bin."],
+                    "length": ["type": "integer", "description": "Optional byte length for raw .bin."],
+                ],
+                required: ["path"]
+            ),
+            toolDef(
+                name: "load_sdf_brick",
+                description: "Load a laminate-physics format-v2 two-level SDF brick (<base>.{json,pool.bin,blocks.bin,coarse.bin}) directly into Metal GPU buffers and return buffer IDs, dims, geom, bounds, and reference metadata.",
+                properties: [
+                    "base_path": ["type": "string", "description": "Path to brick base name or .json file (e.g. .../validation/bricks/hummingbird)."],
+                ],
+                required: ["base_path"]
+            ),
+            toolDef(
+                name: "alloc_buffer",
+                description: "Allocate a zero-initialized GPU MTLBuffer.",
+                properties: [
+                    "dtype": ["type": "string", "description": "f32, f64, i32, u32, i64, u64, u8, bool, vec3f32, vec4f32, vec3f64."],
+                    "length": ["type": "integer", "description": "Number of elements."],
+                    "elem_bytes": ["type": "integer", "description": "Optional override byte size per element."],
+                ],
+                required: ["dtype", "length"]
+            ),
+            toolDef(
+                name: "write_buffer",
+                description: "Write a small numeric array (<= 64 KB) into an existing GPU buffer. For large arrays, use load_file.",
+                properties: [
+                    "id": ["type": "string", "description": "Buffer ID."],
+                    "values": ["type": "array", "items": ["type": "number"], "description": "Numeric elements matching buffer dtype."],
+                    "element_offset": ["type": "integer", "description": "Optional starting element index (default 0)."],
+                ],
+                required: ["id", "values"]
+            ),
+            toolDef(
+                name: "read_buffer",
+                description: "Read a small slice of numeric elements (<= 64 KB) from a GPU buffer. For large buffers, use buffer_stats or save_buffer.",
+                properties: [
+                    "id": ["type": "string", "description": "Buffer ID."],
+                    "element_offset": ["type": "integer", "description": "Starting element index (default 0)."],
+                    "count": ["type": "integer", "description": "Number of elements to read."],
+                ],
+                required: ["id"]
+            ),
+            toolDef(
+                name: "buffer_stats",
+                description: "Compute fast summary statistics (min, max, mean, std, p5, p50, p95, finite/NaN/Inf/nonzero counts) directly on a GPU buffer.",
+                properties: [
+                    "id": ["type": "string", "description": "Buffer ID."],
+                ],
+                required: ["id"]
+            ),
+            toolDef(
+                name: "save_buffer",
+                description: "Save a GPU buffer directly to disk as raw binary (.bin) or NumPy (.npy) within approved roots.",
+                properties: [
+                    "id": ["type": "string", "description": "Buffer ID."],
+                    "path": ["type": "string", "description": "Output file path within approved roots."],
+                    "format": ["type": "string", "enum": ["bin", "npy"], "description": "Output format (auto-inferred from .npy extension if omitted)."],
+                    "shape": ["type": "array", "items": ["type": "integer"], "description": "Optional shape for .npy header."],
+                ],
+                required: ["id", "path"]
+            ),
+            toolDef(
+                name: "list_buffers",
+                description: "List all live GPU buffers (id, dtype, length, byteLength, version).",
+                properties: [:],
+                required: []
+            ),
+            toolDef(
+                name: "dispose_buffer",
+                description: "Dispose a GPU buffer when no longer needed.",
+                properties: [
+                    "id": ["type": "string", "description": "Buffer ID."],
+                ],
+                required: ["id"]
+            ),
+            toolDef(
+                name: "load_plugin",
+                description: "Load (or hot-reload) a compiled .lamplugin bundle directory.",
+                properties: [
+                    "path": ["type": "string", "description": "Path to .lamplugin directory containing libkernels.dylib and kernels.metal."],
+                ],
+                required: ["path"]
+            ),
+            toolDef(
+                name: "compile_lay",
+                description: "Compile a Laminate .lay file (or inline .lay source) via `lam compile -target web -plugin` into the stage cache and hot-load it immediately.",
+                properties: [
+                    "bundle": ["type": "string", "description": "Bundle name (e.g. 'sdf_raymarch' or 'custom_sim')."],
+                    "path": ["type": "string", "description": "Path to an existing .lay file (mutually exclusive with source)."],
+                    "source": ["type": "string", "description": "Inline .lay source code to compile (mutually exclusive with path)."],
+                ],
+                required: ["bundle"]
+            ),
+            toolDef(
+                name: "list_kernels",
+                description: "List loaded Laminate bundles, their kernels, input/output signatures, struct definitions, and @render contracts.",
+                properties: [
+                    "bundle": ["type": "string", "description": "Optional bundle name filter."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "run_kernel",
+                description: "Execute a Laminate Metal (default) or C99 physics kernel. Buffer inputs are passed by buffer ID; output buffers are allocated or reused via `out`.",
+                properties: [
+                    "bundle": ["type": "string"],
+                    "kernel": ["type": "string"],
+                    "inputs": ["type": "object", "additionalProperties": true],
+                    "dims": ["type": "object", "additionalProperties": ["type": "integer"]],
+                    "out": ["type": "object", "additionalProperties": ["type": "string"]],
+                    "backend": ["type": "string", "enum": ["metal", "c"]],
+                ],
+                required: ["bundle", "kernel"]
+            ),
+            toolDef(
+                name: "set_layout",
+                description: "Configure the 4-pane window layout ('1', '2h', '2v', '1+2', '2x2') and optional divider positions.",
+                properties: [
+                    "mode": ["type": "string", "enum": ["1", "2h", "2v", "1+2", "2x2"]],
+                    "split_x": ["type": "number", "description": "Horizontal split ratio in [0.15, 0.85]."],
+                    "split_y": ["type": "number", "description": "Vertical split ratio in [0.15, 0.85]."],
+                ],
+                required: ["mode"]
+            ),
+            toolDef(
+                name: "set_pane_kernel",
+                description: "Bind pane 0..3 to a Laminate @render kernel (e.g. geom.sdf_raymarch.render_two_level_sdf) with progressive R2 SSAA and interactive orbit/pan/zoom camera.",
+                properties: [
+                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "bundle": ["type": "string"],
+                    "kernel": ["type": "string"],
+                    "buffers": ["type": "object", "additionalProperties": ["type": "string"]],
+                    "params": ["type": "object", "additionalProperties": true],
+                    "dims": ["type": "object", "additionalProperties": ["type": "integer"]],
+                    "render": ["type": "object", "additionalProperties": true, "description": "Optional @render override: format, widthPath, heightPath, pixelDim, jitterXPath, jitterYPath, outputLinearPath, toneMapCurve, toneMapExposure."],
+                    "camera": ["type": "object", "additionalProperties": true, "description": "Optional Z-up orbit camera: target [x,y,z], azimuth, elevation, distance, tanHalfFov."],
+                    "camera_paths": ["type": "object", "additionalProperties": true, "description": "Dot-path mapping into params: prefix or eyeX/Y/Z, targetX/Y/Z, tanHalfFov."],
+                    "quality": ["type": "object", "additionalProperties": true, "description": "Optional interactiveScale, idleSamples."],
+                    "hud": ["type": "object", "additionalProperties": true, "description": "Optional CoreText overlay: title, subtitle, metrics (string[]), colorbar {label, min, max, colormap}."],
+                ],
+                required: ["pane", "bundle", "kernel"]
+            ),
+            toolDef(
+                name: "set_pane_shader",
+                description: "Compile and hot-inject an MSL compute shader on pane 0..3 in ~10 ms. Binds LamPaneFrame at buffer(0), listed `buffers` at buffer(1..N), optional float `uniforms` at buffer(N+1), and linear HDR output texture at texture(0). On compile error, keeps previous working shader and returns exact Metal compiler diagnostics.",
+                properties: [
+                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "msl": ["type": "string", "description": "Metal Shading Language compute shader source. Prelude with LamPaneFrame, lam_ray_dir, lam_viridis, lam_coolwarm, lam_turbo is auto-prepended unless raw=true."],
+                    "entry": ["type": "string", "description": "Compute kernel entry function name (default 'shade')."],
+                    "raw": ["type": "boolean", "description": "If true, do not prepend standard LamPaneFrame prelude."],
+                    "buffers": ["type": "array", "items": ["type": "string"], "description": "Ordered LamBuffer IDs bound to [[buffer(1)]], [[buffer(2)]], ..."],
+                    "uniforms": ["type": "array", "items": ["type": "number"], "description": "Flat float32 array bound at [[buffer(buffers.count + 1)]]."],
+                    "tone_map": ["type": "string", "enum": ["aces-narkowicz", "none"], "description": "Presentation tone mapping (default 'aces-narkowicz')."],
+                    "exposure": ["type": "number", "description": "ACES exposure multiplier (default 1.0)."],
+                    "animate": ["type": "boolean", "description": "If true, re-render continuously every display tick updating frame.right.w (time)."],
+                    "idle_samples": ["type": "integer", "description": "Progressive R2 SSAA sample count when static (default 8)."],
+                    "camera": ["type": "object", "additionalProperties": true],
+                    "hud": ["type": "object", "additionalProperties": true],
+                ],
+                required: ["pane", "msl"]
+            ),
+            toolDef(
+                name: "set_pane_uniforms",
+                description: "Update an already-injected MSL shader pane's float uniforms and/or bound buffer IDs without recompiling.",
+                properties: [
+                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "uniforms": ["type": "array", "items": ["type": "number"]],
+                    "buffers": ["type": "array", "items": ["type": "string"]],
+                ],
+                required: ["pane"]
+            ),
+            toolDef(
+                name: "set_pane_camera",
+                description: "Set a pane's Z-up spherical orbit camera (target, azimuth, elevation, distance, tanHalfFov).",
+                properties: [
+                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "target": ["type": "array", "items": ["type": "number"]],
+                    "azimuth": ["type": "number"],
+                    "elevation": ["type": "number"],
+                    "distance": ["type": "number"],
+                    "tan_half_fov": ["type": "number"],
+                ],
+                required: ["pane"]
+            ),
+            toolDef(
+                name: "set_pane_hud",
+                description: "Update a pane's CoreText HUD overlay (title, subtitle, metrics lines, colorbar legend).",
+                properties: [
+                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                    "title": ["type": "string"],
+                    "subtitle": ["type": "string"],
+                    "metrics": ["type": "array", "items": ["type": "string"]],
+                    "colorbar": ["type": "object", "additionalProperties": true],
+                    "show_stats": ["type": "boolean"],
+                ],
+                required: ["pane"]
+            ),
+            toolDef(
+                name: "clear_pane",
+                description: "Clear pane 0..3 back to empty grid state.",
+                properties: [
+                    "pane": ["type": "integer", "minimum": 0, "maximum": 3],
+                ],
+                required: ["pane"]
+            ),
+            toolDef(
+                name: "snapshot",
+                description: "Render a single pane (0..3) or the full active multi-pane layout ('all' / omitted) including CoreText overlays to PNG. Returns an MCP image block directly so you can inspect it visually, and optionally writes to out_path.",
+                properties: [
+                    "pane": ["type": "integer", "minimum": 0, "maximum": 3, "description": "Pane index 0..3, or omit for full multi-pane composite."],
+                    "width": ["type": "integer", "description": "Output width in pixels."],
+                    "height": ["type": "integer", "description": "Output height in pixels."],
+                    "ssaa": ["type": "integer", "description": "SSAA sample count (default 4)."],
+                    "out_path": ["type": "string", "description": "Optional PNG output path within approved roots."],
+                ],
+                required: []
+            ),
+        ]
+    }
+
+    private static func toolDef(name: String, description: String, properties: [String: Any], required: [String]) -> [String: Any] {
+        [
+            "name": name,
+            "description": description,
+            "inputSchema": [
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            ] as [String: Any],
+        ]
+    }
+
+    // MARK: - Tool Dispatch
+
+    public func callTool(name: String, arguments args: [String: Any]) async -> StageToolResult {
+        do {
+            switch name {
+            case "stage_info":
+                return handleStageInfo()
+            case "load_file":
+                return try handleLoadFile(args)
+            case "load_sdf_brick":
+                return try handleLoadSdfBrick(args)
+            case "alloc_buffer":
+                return try handleAllocBuffer(args)
+            case "write_buffer":
+                return try handleWriteBuffer(args)
+            case "read_buffer":
+                return try handleReadBuffer(args)
+            case "buffer_stats":
+                return try handleBufferStats(args)
+            case "save_buffer":
+                return try handleSaveBuffer(args)
+            case "list_buffers":
+                return handleListBuffers()
+            case "dispose_buffer":
+                return try handleDisposeBuffer(args)
+            case "load_plugin":
+                return try handleLoadPlugin(args)
+            case "compile_lay":
+                return try await handleCompileLay(args)
+            case "list_kernels":
+                return handleListKernels(args)
+            case "run_kernel":
+                return try await handleRunKernel(args)
+            case "set_layout":
+                return try handleSetLayout(args)
+            case "set_pane_kernel":
+                return try handleSetPaneKernel(args)
+            case "set_pane_shader":
+                return try handleSetPaneShader(args)
+            case "set_pane_uniforms":
+                return try handleSetPaneUniforms(args)
+            case "set_pane_camera":
+                return try handleSetPaneCamera(args)
+            case "set_pane_hud":
+                return try handleSetPaneHud(args)
+            case "clear_pane":
+                return try handleClearPane(args)
+            case "snapshot":
+                return try await handleSnapshot(args)
+            default:
+                return .error("Unknown tool '\(name)'")
+            }
+        } catch {
+            return .error(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Handlers
+
+    private func handleStageInfo() -> StageToolResult {
+        let (mode, sx, sy) = compositor.currentLayout()
+        let panes = compositor.summaries().map { s -> [String: Any] in
+            [
+                "pane": s.pane,
+                "mode": s.mode,
+                "detail": s.detail,
+                "title": s.title,
+                "subtitle": s.subtitle,
+                "sampleCount": s.sampleCount,
+                "lastGpuMs": s.lastGpuMs,
+                "camera": s.camera.toDictionary(),
+            ]
+        }
+        return .json([
+            "gpuName": device.name,
+            "layout": ["mode": mode.rawValue, "splitX": sx, "splitY": sy],
+            "panes": panes,
+            "bundles": loader.allBundles().map { $0.name }.sorted(),
+            "liveBuffers": buffers.liveCount,
+            "allowAllFiles": buffers.isAllowAllFiles(),
+            "approvedRoots": buffers.currentApprovedRoots(),
+        ])
+    }
+
+    private func handleLoadFile(_ args: [String: Any]) throws -> StageToolResult {
+        guard let path = args["path"] as? String else {
+            throw LamHostError.invalidRequest("load_file requires 'path'")
+        }
+        let resolved = try buffers.resolveApprovedPath(path)
+        guard let data = FileManager.default.contents(atPath: resolved) else {
+            throw LamHostError.notFound("Could not read file at '\(resolved)'")
+        }
+        if StageNpy.isNpy(data) || resolved.hasSuffix(".npy") {
+            let hdr = try StageNpy.parseHeader(data)
+            let payloadLen = try hdr.elementCount * LamBufferTable.elemBytesForDtype(hdr.dtype)
+            let info = try buffers.loadFile(
+                pathOrToken: resolved,
+                dtype: hdr.dtype,
+                byteOffset: hdr.dataOffset,
+                byteLength: payloadLen
+            )
+            return .json([
+                "id": info.id,
+                "dtype": info.dtype,
+                "shape": hdr.shape,
+                "length": info.length,
+                "byteLength": info.byteLength,
+                "format": "npy",
+                "path": resolved,
+            ])
+        }
+        guard let dtype = args["dtype"] as? String else {
+            throw LamHostError.invalidRequest("load_file requires 'dtype' for non-.npy binary files")
+        }
+        let offset = (args["offset"] as? NSNumber)?.intValue ?? 0
+        let length = (args["length"] as? NSNumber)?.intValue
+        let info = try buffers.loadFile(pathOrToken: resolved, dtype: dtype, byteOffset: offset, byteLength: length)
+        return .json([
+            "id": info.id,
+            "dtype": info.dtype,
+            "length": info.length,
+            "byteLength": info.byteLength,
+            "format": "bin",
+            "path": resolved,
+        ])
+    }
+
+    private func handleLoadSdfBrick(_ args: [String: Any]) throws -> StageToolResult {
+        guard let basePath = args["base_path"] as? String else {
+            throw LamHostError.invalidRequest("load_sdf_brick requires 'base_path'")
+        }
+        let res = try StageBrickLoader.loadTwoLevelBrick(basePath: basePath, buffers: buffers)
+        return .json(res)
+    }
+
+    private func handleAllocBuffer(_ args: [String: Any]) throws -> StageToolResult {
+        guard let dtype = args["dtype"] as? String,
+              let length = (args["length"] as? NSNumber)?.intValue else {
+            throw LamHostError.invalidRequest("alloc_buffer requires 'dtype' and 'length'")
+        }
+        let elemBytes = (args["elem_bytes"] as? NSNumber)?.intValue
+        let info = try buffers.alloc(dtype: dtype, length: length, elemBytes: elemBytes)
+        return .json(encodeBufferInfo(info))
+    }
+
+    private func handleWriteBuffer(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String,
+              let values = args["values"] as? [NSNumber] else {
+            throw LamHostError.invalidRequest("write_buffer requires 'id' and numeric array 'values'")
+        }
+        let info = try buffers.info(id: id)
+        let elemOff = (args["element_offset"] as? NSNumber)?.intValue ?? 0
+        let byteCount = values.count * info.elemBytes
+        guard byteCount <= Self.maxInlineBytes else {
+            throw LamHostError.invalidRequest("write_buffer exceeds 64 KB inline cap (\(byteCount) bytes); write a file and use load_file instead")
+        }
+        let data = try packScalarArray(values: values, dtype: info.dtype)
+        let version = try buffers.writeBytes(id: id, offset: elemOff * info.elemBytes, data: data)
+        compositor.markNeedsComposite()
+        return .json(["id": id, "version": version, "bytesWritten": data.count])
+    }
+
+    private func handleReadBuffer(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("read_buffer requires 'id'")
+        }
+        let info = try buffers.info(id: id)
+        let elemOff = (args["element_offset"] as? NSNumber)?.intValue ?? 0
+        let maxElems = max(1, Self.maxInlineBytes / max(1, info.elemBytes))
+        let reqCount = (args["count"] as? NSNumber)?.intValue ?? min(info.length - elemOff, maxElems)
+        let byteLen = reqCount * info.elemBytes
+        guard byteLen <= Self.maxInlineBytes else {
+            throw LamHostError.invalidRequest("read_buffer exceeds 64 KB inline cap; pass a smaller 'count' or use buffer_stats / save_buffer")
+        }
+        let data = try buffers.readBytes(id: id, offset: elemOff * info.elemBytes, length: byteLen)
+        let values = try unpackScalarArray(data: data, dtype: info.dtype)
+        return .json(["id": id, "dtype": info.dtype, "offset": elemOff, "values": values])
+    }
+
+    private func handleBufferStats(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("buffer_stats requires 'id'")
+        }
+        let stats = try StageBufferInspector.computeStats(buffers: buffers, id: id)
+        return .json(stats.toDictionary())
+    }
+
+    private func handleSaveBuffer(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String,
+              let path = args["path"] as? String else {
+            throw LamHostError.invalidRequest("save_buffer requires 'id' and 'path'")
+        }
+        let resolved = try buffers.resolveApprovedPath(path)
+        let info = try buffers.info(id: id)
+        let raw = try buffers.readBytes(id: id, offset: 0, length: nil)
+        let fmt = (args["format"] as? String) ?? (resolved.hasSuffix(".npy") ? "npy" : "bin")
+        let outData: Data
+        if fmt == "npy" {
+            let shape = (args["shape"] as? [NSNumber])?.map { $0.intValue }
+            outData = try StageNpy.encode(bytes: raw, dtype: info.dtype, shape: shape)
+        } else {
+            outData = raw
+        }
+        let outURL = URL(fileURLWithPath: resolved)
+        try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try outData.write(to: outURL, options: .atomic)
+        return .json([
+            "id": id,
+            "path": resolved,
+            "format": fmt,
+            "byteLength": outData.count,
+        ])
+    }
+
+    private func handleListBuffers() -> StageToolResult {
+        .json(["buffers": buffers.listInfos().map { encodeBufferInfo($0) }])
+    }
+
+    private func handleDisposeBuffer(_ args: [String: Any]) throws -> StageToolResult {
+        guard let id = args["id"] as? String else {
+            throw LamHostError.invalidRequest("dispose_buffer requires 'id'")
+        }
+        return .json(["id": id, "disposed": buffers.dispose(id: id)])
+    }
+
+    private func handleLoadPlugin(_ args: [String: Any]) throws -> StageToolResult {
+        guard let path = args["path"] as? String else {
+            throw LamHostError.invalidRequest("load_plugin requires 'path'")
+        }
+        let resolved = try buffers.resolveApprovedPath(path)
+        let bundle = try loader.loadPlugin(directory: resolved)
+        compositor.invalidateAll()
+        return .json([
+            "bundle": bundle.name,
+            "kernels": bundle.manifest.kernelOrder,
+            "stageCount": bundle.pipelines.count,
+        ])
+    }
+
+    private func handleCompileLay(_ args: [String: Any]) async throws -> StageToolResult {
+        guard let bundleName = args["bundle"] as? String, !bundleName.isEmpty else {
+            throw LamHostError.invalidRequest("compile_lay requires 'bundle'")
+        }
+        let layPath: String
+        if let p = args["path"] as? String {
+            layPath = try buffers.resolveApprovedPath(p)
+        } else if let src = args["source"] as? String {
+            let srcDir = config.cacheDir.appendingPathComponent("sources", isDirectory: true)
+            try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+            let digest = SHA256.hash(data: Data(src.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+            let fileURL = srcDir.appendingPathComponent("\(bundleName)_\(digest).lay")
+            try src.write(to: fileURL, atomically: true, encoding: .utf8)
+            layPath = fileURL.path
+        } else {
+            throw LamHostError.invalidRequest("compile_lay requires either 'path' or 'source'")
+        }
+
+        let outDir = config.cacheDir
+            .appendingPathComponent("plugins", isDirectory: true)
+            .appendingPathComponent("\(bundleName)_\(UUID().uuidString.prefix(8)).lamplugin")
+        try FileManager.default.createDirectory(at: outDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let lamExec = resolveLamExecutable()
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let (exitCode, stdout, stderr) = try await runSubprocess(
+            executable: lamExec.executable,
+            arguments: lamExec.prefixArgs + [
+                "compile", "-target", "web", "-plugin",
+                "-bundle", bundleName,
+                "-out", outDir.path,
+                layPath,
+            ],
+            currentDirectory: lamExec.workingDir
+        )
+        let compileMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        guard exitCode == 0 else {
+            throw LamHostError.metalFailure("lam compile failed (exit \(exitCode)):\n\(stderr)\n\(stdout)")
+        }
+
+        let loaded = try loader.loadPlugin(directory: outDir.path)
+        compositor.invalidateAll()
+        return .json([
+            "bundle": loaded.name,
+            "pluginDir": outDir.path,
+            "kernels": loaded.manifest.kernelOrder,
+            "stageCount": loaded.pipelines.count,
+            "compileMs": compileMs,
+        ])
+    }
+
+    private func handleListKernels(_ args: [String: Any]) -> StageToolResult {
+        let filter = args["bundle"] as? String
+        var out: [String: Any] = [:]
+        for b in loader.allBundles() {
+            if let f = filter, b.name != f { continue }
+            if let data = try? JSONEncoder().encode(b.manifest),
+               let obj = try? JSONSerialization.jsonObject(with: data) {
+                out[b.name] = obj
+            }
+        }
+        return .json(["bundles": out])
+    }
+
+    private func handleRunKernel(_ args: [String: Any]) async throws -> StageToolResult {
+        guard let bundle = args["bundle"] as? String,
+              let kernel = args["kernel"] as? String else {
+            throw LamHostError.invalidRequest("run_kernel requires 'bundle' and 'kernel'")
+        }
+        let backend = (args["backend"] as? String).flatMap(LamBackend.init(rawValue:)) ?? .metal
+        var dims: [String: Int32] = [:]
+        if let rawDims = args["dims"] as? [String: NSNumber] {
+            for (k, v) in rawDims { dims[k] = v.int32Value }
+        }
+        let inputs = args["inputs"] as? [String: Any] ?? [:]
+        let outBufs = args["out"] as? [String: String] ?? [:]
+        let req = LamCallRequest(bundle: bundle, kernel: kernel, backend: backend, dims: dims, inputs: inputs, outBuffers: outBufs)
+        let res = try await executor.call(req)
+        compositor.markNeedsComposite()
+        var bufInfos: [String: Any] = [:]
+        for (k, v) in res.outputBufs { bufInfos[k] = encodeBufferInfo(v) }
+        return .json([
+            "outputs": res.outputs,
+            "outputBufs": bufInfos,
+            "gpuMs": res.gpuMs,
+            "faultBits": Int(res.faultBits),
+        ])
+    }
+
+    private func handleSetLayout(_ args: [String: Any]) throws -> StageToolResult {
+        guard let rawMode = args["mode"] as? String,
+              let mode = StageLayoutMode(rawValue: rawMode) else {
+            throw LamHostError.invalidRequest("set_layout requires 'mode' in [1, 2h, 2v, 1+2, 2x2]")
+        }
+        let sx = (args["split_x"] as? NSNumber)?.doubleValue
+        let sy = (args["split_y"] as? NSNumber)?.doubleValue
+        compositor.setLayout(mode: mode, splitX: sx, splitY: sy)
+        let cur = compositor.currentLayout()
+        return .json(["mode": cur.mode.rawValue, "splitX": cur.splitX, "splitY": cur.splitY])
+    }
+
+    private func handleSetPaneKernel(_ args: [String: Any]) throws -> StageToolResult {
+        guard let pane = (args["pane"] as? NSNumber)?.intValue,
+              let bundle = args["bundle"] as? String,
+              let kernel = args["kernel"] as? String else {
+            throw LamHostError.invalidRequest("set_pane_kernel requires 'pane', 'bundle', and 'kernel'")
+        }
+        let bufs = args["buffers"] as? [String: String] ?? [:]
+        let params = args["params"] as? [String: Any] ?? [:]
+        var dims: [String: Int32] = [:]
+        if let rawDims = args["dims"] as? [String: NSNumber] {
+            for (k, v) in rawDims { dims[k] = v.int32Value }
+        }
+        var quality = LamViewportQuality()
+        if let q = args["quality"] as? [String: Any] {
+            quality = LamViewportQuality(
+                interactiveScale: (q["interactiveScale"] as? NSNumber)?.doubleValue ?? 0.75,
+                idleSamples: (q["idleSamples"] as? NSNumber)?.intValue ?? 8
+            )
+        }
+        var renderOverride: LamViewportRenderConfig?
+        if let ro = args["render"] as? [String: Any],
+           let wp = ro["widthPath"] as? String,
+           let hp = ro["heightPath"] as? String,
+           let pd = ro["pixelDim"] as? String {
+            renderOverride = LamViewportRenderConfig(
+                format: (ro["format"] as? String) ?? "rgb32f",
+                widthPath: wp,
+                heightPath: hp,
+                pixelDim: pd,
+                jitterXPath: ro["jitterXPath"] as? String,
+                jitterYPath: ro["jitterYPath"] as? String,
+                outputLinearPath: ro["outputLinearPath"] as? String,
+                fovPath: ro["fovPath"] as? String,
+                toneMapCurve: (ro["toneMapCurve"] as? String) ?? "aces-narkowicz",
+                toneMapExposure: (ro["toneMapExposure"] as? NSNumber)?.floatValue ?? 1.12
+            )
+        }
+        let cam = parseCamera(args["camera"] as? [String: Any])
+        let camPaths = parseCameraPaths(args["camera_paths"] as? [String: Any])
+        let hud = parseHud(args["hud"] as? [String: Any])
+        let binding = LamViewportBinding(
+            bundle: bundle, kernel: kernel, buffers: bufs, params: params, dims: dims,
+            renderOverride: renderOverride, quality: quality
+        )
+        try compositor.setPaneKernel(pane: pane, binding: binding, camera: cam, cameraPaths: camPaths, hud: hud)
+        return .json(["pane": pane, "bundle": bundle, "kernel": kernel, "status": "bound"])
+    }
+
+    private func handleSetPaneShader(_ args: [String: Any]) throws -> StageToolResult {
+        guard let pane = (args["pane"] as? NSNumber)?.intValue,
+              let msl = args["msl"] as? String else {
+            throw LamHostError.invalidRequest("set_pane_shader requires 'pane' and 'msl'")
+        }
+        let entry = (args["entry"] as? String) ?? "shade"
+        let raw = (args["raw"] as? Bool) ?? false
+        let bufferIDs = (args["buffers"] as? [String]) ?? []
+        for bid in bufferIDs {
+            _ = try buffers.info(id: bid)
+        }
+        let uniforms = ((args["uniforms"] as? [NSNumber]) ?? []).map { $0.floatValue }
+        let toneMap = (args["tone_map"] as? String).flatMap(StageToneMapMode.init(rawValue:)) ?? .aces
+        let exposure = (args["exposure"] as? NSNumber)?.floatValue ?? 1.0
+        let animate = (args["animate"] as? Bool) ?? false
+        let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
+
+        let compiled = try compositor.shaderEngine.compile(
+            source: msl,
+            entry: entry,
+            raw: raw,
+            bufferIDs: bufferIDs,
+            uniforms: uniforms,
+            toneMap: toneMap,
+            exposure: exposure,
+            animate: animate,
+            idleSamples: idleSamples
+        )
+        let cam = parseCamera(args["camera"] as? [String: Any])
+        let hud = parseHud(args["hud"] as? [String: Any])
+        try compositor.setPaneShader(pane: pane, shader: compiled, camera: cam, hud: hud)
+        return .json([
+            "pane": pane,
+            "entry": compiled.entry,
+            "compileMs": compiled.compileMs,
+            "animate": compiled.animate,
+            "bufferCount": bufferIDs.count,
+            "uniformCount": uniforms.count,
+        ])
+    }
+
+    private func handleSetPaneUniforms(_ args: [String: Any]) throws -> StageToolResult {
+        guard let pane = (args["pane"] as? NSNumber)?.intValue else {
+            throw LamHostError.invalidRequest("set_pane_uniforms requires 'pane'")
+        }
+        let uniforms = (args["uniforms"] as? [NSNumber])?.map { $0.floatValue }
+        let bufIDs = args["buffers"] as? [String]
+        if let bids = bufIDs {
+            for bid in bids { _ = try buffers.info(id: bid) }
+        }
+        try compositor.updateShaderUniforms(pane: pane, uniforms: uniforms, bufferIDs: bufIDs)
+        return .json(["pane": pane, "ok": true])
+    }
+
+    private func handleSetPaneCamera(_ args: [String: Any]) throws -> StageToolResult {
+        guard let pane = (args["pane"] as? NSNumber)?.intValue else {
+            throw LamHostError.invalidRequest("set_pane_camera requires 'pane'")
+        }
+        let existing = compositor.summaries().first(where: { $0.pane == pane })?.camera ?? StageOrbitCamera()
+        let cam = parseCamera(args, base: existing) ?? existing
+        try compositor.setPaneCamera(pane: pane, camera: cam, setAsDefault: true)
+        return .json(["pane": pane, "camera": cam.toDictionary()])
+    }
+
+    private func handleSetPaneHud(_ args: [String: Any]) throws -> StageToolResult {
+        guard let pane = (args["pane"] as? NSNumber)?.intValue else {
+            throw LamHostError.invalidRequest("set_pane_hud requires 'pane'")
+        }
+        let hud = parseHud(args) ?? StageHudSpec()
+        try compositor.setPaneHud(pane: pane, hud: hud)
+        return .json(["pane": pane, "title": hud.title, "subtitle": hud.subtitle])
+    }
+
+    private func handleClearPane(_ args: [String: Any]) throws -> StageToolResult {
+        guard let pane = (args["pane"] as? NSNumber)?.intValue else {
+            throw LamHostError.invalidRequest("clear_pane requires 'pane'")
+        }
+        try compositor.clearPane(pane)
+        return .json(["pane": pane, "cleared": true])
+    }
+
+    private func handleSnapshot(_ args: [String: Any]) async throws -> StageToolResult {
+        let pane = (args["pane"] as? NSNumber)?.intValue
+        let width = (args["width"] as? NSNumber)?.intValue
+        let height = (args["height"] as? NSNumber)?.intValue
+        let ssaa = (args["ssaa"] as? NSNumber)?.intValue ?? 4
+        let snap = try await compositor.snapshotPNG(pane: pane, width: width, height: height, ssaa: ssaa)
+
+        var meta: [String: Any] = [
+            "width": snap.width,
+            "height": snap.height,
+            "byteLength": snap.data.count,
+            "pane": pane.map { "\($0)" } ?? "all",
+        ]
+        if let outPath = args["out_path"] as? String {
+            let resolved = try buffers.resolveApprovedPath(outPath)
+            let url = URL(fileURLWithPath: resolved)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try snap.data.write(to: url, options: .atomic)
+            meta["savedPath"] = resolved
+        }
+        let metaText = (try? JSONSerialization.data(withJSONObject: meta, options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return StageToolResult(content: [.text(metaText), .png(snap.data)], isError: false)
+    }
+
+    // MARK: - Helpers
+
+    private func encodeBufferInfo(_ info: LamBufferInfo) -> [String: Any] {
+        [
+            "id": info.id,
+            "dtype": info.dtype,
+            "elemBytes": info.elemBytes,
+            "length": info.length,
+            "byteLength": info.byteLength,
+            "version": info.version,
+        ]
+    }
+
+    private func parseCamera(_ dict: [String: Any]?, base: StageOrbitCamera = StageOrbitCamera()) -> StageOrbitCamera? {
+        guard let d = dict else { return nil }
+        var cam = base
+        if let arr = d["target"] as? [NSNumber], arr.count == 3 {
+            cam.target = SIMD3<Float>(arr[0].floatValue, arr[1].floatValue, arr[2].floatValue)
+        }
+        if let az = (d["azimuth"] as? NSNumber)?.floatValue { cam.azimuth = az }
+        if let el = (d["elevation"] as? NSNumber)?.floatValue { cam.elevation = StageOrbitCamera.clampElevation(el) }
+        if let dist = (d["distance"] as? NSNumber)?.floatValue { cam.distance = max(1e-3, dist) }
+        if let fov = ((d["tan_half_fov"] ?? d["tanHalfFov"]) as? NSNumber)?.floatValue { cam.tanHalfFov = max(1e-3, fov) }
+        return cam
+    }
+
+    private func parseCameraPaths(_ dict: [String: Any]?) -> StageCameraParamPaths? {
+        guard let d = dict else { return nil }
+        return StageCameraParamPaths(
+            prefix: d["prefix"] as? String,
+            eyeX: d["eyeX"] as? String,
+            eyeY: d["eyeY"] as? String,
+            eyeZ: d["eyeZ"] as? String,
+            targetX: d["targetX"] as? String,
+            targetY: d["targetY"] as? String,
+            targetZ: d["targetZ"] as? String,
+            tanHalfFov: d["tanHalfFov"] as? String
+        )
+    }
+
+    private func parseHud(_ dict: [String: Any]?) -> StageHudSpec? {
+        guard let d = dict else { return nil }
+        var cb: StageColorbarSpec?
+        if let rawCb = d["colorbar"] as? [String: Any] {
+            cb = StageColorbarSpec(
+                label: (rawCb["label"] as? String) ?? "",
+                minVal: (rawCb["min"] as? NSNumber)?.doubleValue ?? 0,
+                maxVal: (rawCb["max"] as? NSNumber)?.doubleValue ?? 1,
+                colormap: (rawCb["colormap"] as? String) ?? "viridis"
+            )
+        }
+        return StageHudSpec(
+            title: (d["title"] as? String) ?? "",
+            subtitle: (d["subtitle"] as? String) ?? "",
+            metrics: (d["metrics"] as? [String]) ?? [],
+            colorbar: cb,
+            showStats: (d["show_stats"] as? Bool) ?? (d["showStats"] as? Bool) ?? true
+        )
+    }
+
+    private func packScalarArray(values: [NSNumber], dtype: String) throws -> Data {
+        switch dtype {
+        case "f32":
+            var arr = values.map { $0.floatValue }
+            return Data(bytes: &arr, count: arr.count * 4)
+        case "f64":
+            var arr = values.map { $0.doubleValue }
+            return Data(bytes: &arr, count: arr.count * 8)
+        case "i32":
+            var arr = values.map { $0.int32Value }
+            return Data(bytes: &arr, count: arr.count * 4)
+        case "u32":
+            var arr = values.map { $0.uint32Value }
+            return Data(bytes: &arr, count: arr.count * 4)
+        case "u8", "bool":
+            var arr = values.map { $0.uint8Value }
+            return Data(bytes: &arr, count: arr.count)
+        default:
+            throw LamHostError.invalidRequest("write_buffer does not support inline packing for dtype '\(dtype)'")
+        }
+    }
+
+    private func unpackScalarArray(data: Data, dtype: String) throws -> [Double] {
+        switch dtype {
+        case "f32":
+            return data.withUnsafeBytes { raw in
+                Array(raw.bindMemory(to: Float.self)).map(Double.init)
+            }
+        case "f64":
+            return data.withUnsafeBytes { raw in
+                Array(raw.bindMemory(to: Double.self))
+            }
+        case "i32":
+            return data.withUnsafeBytes { raw in
+                Array(raw.bindMemory(to: Int32.self)).map(Double.init)
+            }
+        case "u32":
+            return data.withUnsafeBytes { raw in
+                Array(raw.bindMemory(to: UInt32.self)).map(Double.init)
+            }
+        case "u8", "bool":
+            return data.map(Double.init)
+        default:
+            throw LamHostError.invalidRequest("read_buffer does not support inline unpacking for dtype '\(dtype)'")
+        }
+    }
+
+    private func resolveLamExecutable() -> (executable: String, prefixArgs: [String], workingDir: String?) {
+        if let explicit = config.lamBinary, !explicit.isEmpty {
+            return (explicit, [], nil)
+        }
+        if let envBin = ProcessInfo.processInfo.environment["LAM_BIN"], !envBin.isEmpty {
+            return (envBin, [], nil)
+        }
+        // Check PATH for `lam`
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = String(dir) + "/lam"
+                if FileManager.default.isExecutableFile(atPath: candidate) {
+                    return (candidate, [], nil)
+                }
+            }
+        }
+        // Fallback: if running from inside laminate repo, use `go run ./cmd/lam`
+        var probe = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        for _ in 0..<5 {
+            if FileManager.default.fileExists(atPath: probe.appendingPathComponent("cmd/lam/main.go").path) {
+                return ("/usr/bin/env", ["go", "run", "./cmd/lam"], probe.path)
+            }
+            probe.deleteLastPathComponent()
+        }
+        return ("/usr/bin/env", ["lam"], nil)
+    }
+
+    private func runSubprocess(executable: String, arguments: [String], currentDirectory: String?) async throws -> (Int32, String, String) {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: executable)
+                proc.arguments = arguments
+                if let cwd = currentDirectory {
+                    proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
+                }
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    cont.resume(returning: (
+                        proc.terminationStatus,
+                        String(data: outData, encoding: .utf8) ?? "",
+                        String(data: errData, encoding: .utf8) ?? ""
+                    ))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+}

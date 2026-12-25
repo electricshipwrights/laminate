@@ -1,186 +1,147 @@
-# `lam-app` & `LamHostKit` (macOS Web UI Runtime)
+# Laminate macOS Runtime (`lam-stage` & `lam-app`)
 
-`lam-app` is a native macOS `WKWebView` + Metal host for web UIs backed by Laminate kernels. It
-embeds a single full-window `CAMetalLayer` underlay behind transparent `<lam-viewport>` cutouts,
-serves binary GPU buffer transfers over `lam-data://`, and dispatches compiled `.lamplugin`
-Metal/C99 kernel bundles with progressive R2 SSAA.
+This Swift package provides two native macOS Metal apps built on `LamHostKit`:
 
-This guide covers running `lam-app` on macOS together with the Morphable `laminate-physics` hull
-studio and connecting an external AI agent harness (Claude Code, Codex, Gemini CLI, etc.) over MCP
-so the agent can inspect and modify the live UI and documents.
+1. **`lam-stage`** — A native 4-pane Metal physics & shader stage with CoreText HUD overlays, an
+   embedded collapsible `SwiftTerm` terminal (for running `agy` / `claude` / `codex` in the same
+   window), and a built-in MCP server supporting live Metal shader injection (~10 ms compile via
+   `MTLDevice.makeLibrary(source:)`).
+2. **`lam-app`** — A `WKWebView` + single-layer `CAMetalLayer` underlay host for full web UIs such
+   as Morphable (`examples/laminate`).
 
 ---
 
 ## 1. Prerequisites (macOS)
 
-- **macOS 14+** on Apple Silicon (or Metal-capable Mac)
+- **macOS 15+** on Apple Silicon (or Metal-capable Mac)
 - **Xcode Command Line Tools** (`xcode-select --install`) — provides `swift`, `clang`, and Metal
 - **Go 1.22+** (`brew install go`) — for `lam compile -target web -plugin`
-- **Node.js 20+** (`brew install node`) — for Morphable + `morphable-connect` MCP bridge
-- **Python 3 + NumPy** (only if baking reference hull bricks in `laminate-physics`)
-
-Check out the three repositories as siblings (or override paths via `LAMINATE_DIR` and
-`LAMINATE_PHYSICS_DIR`):
-
-```bash
-mkdir -p ~/projects && cd ~/projects
-git clone https://github.com/electricshipwrights/laminate.git
-git clone https://github.com/electricshipwrights/laminate-physics.git
-git clone https://github.com/electricshipwrights/morphable-ui.git
-```
-
-Install dependencies and bake the reference SDF hull bricks (one-time, ~30–60 s):
-
-```bash
-cd ~/projects/laminate-physics
-python3 scripts/bake_reference_bricks.py
-
-cd ~/projects/morphable-ui
-git checkout feat/laminate-integration
-npm install
-```
+- **Node.js 20+** (`brew install node`) — only needed for `lam-app` + Morphable
+- **Python 3 + NumPy** — only needed if baking reference hull bricks in `laminate-physics`
 
 ---
 
-## 2. Running `lam-app`
+## 2. `lam-stage`: 4-Pane Metal Stage + Embedded Terminal + MCP
 
-### Option A: One-command launcher (Morphable + `laminate-physics`)
-
-From `~/projects/morphable-ui`:
+### Build
 
 ```bash
+cd ~/projects/laminate/runtime
+swift build --product lam-stage
+```
+
+### Launch the window (with embedded terminal)
+
+```bash
+.build/debug/lam-stage \
+  --allow-root ~/projects \
+  --title "Laminate Stage"
+```
+
+- **Left**: 4 Metal-rendered panes (`1`, `2`, `3`, `4` keys or `⌘1`–`⌘4` switch layouts; drag
+  splitters to resize; left-drag to orbit, right-drag / Shift+drag to pan, scroll to zoom,
+  double-click or `R` to reset camera).
+- **Right**: Collapsible `SwiftTerm` terminal (`⌘T` to toggle) with `LAM_STAGE_SOCKET`
+  automatically exported in its environment. Pass `--cmd claude` or `--cmd agy` to start your
+  agent automatically inside the window, or `--no-terminal` to hide the drawer on launch.
+
+### Register `lam-stage` as an MCP server in your agent harness
+
+`lam-stage mcp` speaks stdio MCP (JSON-RPC 2.0) and connects over the user-only Unix socket
+(`$LAM_STAGE_SOCKET`, default `~/Library/Caches/lam-stage/stage.sock`) to the open window (or
+auto-launches the GUI window if none is running; pass `--headless` for CI/SSH with no window).
+
+**Claude Code:**
+```bash
+claude mcp add --scope user lam-stage -- \
+  /Users/<you>/projects/laminate/runtime/.build/debug/lam-stage mcp \
+  --allow-root /Users/<you>/projects
+```
+
+**Codex CLI:**
+```bash
+codex mcp add lam-stage -- \
+  /Users/<you>/projects/laminate/runtime/.build/debug/lam-stage mcp \
+  --allow-root /Users/<you>/projects
+```
+
+**Generic MCP config** (`agy`, Gemini CLI, Cursor, etc.):
+```json
+{
+  "mcpServers": {
+    "lam-stage": {
+      "command": "/Users/<you>/projects/laminate/runtime/.build/debug/lam-stage",
+      "args": ["mcp", "--allow-root", "/Users/<you>/projects"]
+    }
+  }
+}
+```
+
+### MCP tools exposed by `lam-stage`
+
+- **File IO & GPU buffers** (root-scoped to `cwd` + `/tmp` + `~/.cache/lam-stage` + `--allow-root`,
+  or unrestricted with `--allow-all-files`):
+  - `load_file(path, dtype?)` — zero-copy load of `.bin` or NumPy `.npy` (auto dtype/shape) into `MTLBuffer`
+  - `load_sdf_brick(base_path)` — loads `laminate-physics` format-v2 `<base>.{json,pool.bin,blocks.bin,coarse.bin}` in one call
+  - `alloc_buffer`, `write_buffer`, `read_buffer`, `buffer_stats`, `save_buffer` (`.bin` / `.npy`), `list_buffers`, `dispose_buffer`
+- **Physics execution**:
+  - `load_plugin(path)` — load or hot-reload a `.lamplugin` bundle
+  - `compile_lay(bundle, path | source)` — invoke `lam compile -target web -plugin` and hot-load live
+  - `list_kernels`, `run_kernel` (Metal or C99)
+- **4-pane display & live shader injection**:
+  - `set_layout(mode: "1" | "2h" | "2v" | "1+2" | "2x2", split_x?, split_y?)`
+  - `set_pane_kernel(pane, bundle, kernel, buffers, params, render?, camera?, camera_paths?, quality?, hud?)`
+  - `set_pane_shader(pane, msl, entry?, buffers?, uniforms?, tone_map?, exposure?, animate?, idle_samples?, camera?, hud?)` — compiles raw MSL in ~10 ms via `MTLDevice.makeLibrary(source:)`, auto-prepending `LamPaneFrame` (camera/dims/jitter/time), `lam_ray_dir`, `lam_viridis`, `lam_coolwarm`, and `lam_turbo`. Compile errors preserve the previous working shader and return exact Metal diagnostics.
+  - `set_pane_uniforms`, `set_pane_camera`, `set_pane_hud` (CoreText title, subtitle, metrics lines, colorbar legend), `clear_pane`
+  - `snapshot(pane?, width?, height?, ssaa?, out_path?)` — renders a pane or full multi-pane grid to PNG and returns an MCP `image` block directly so multimodal agents can inspect their output and iterate.
+
+---
+
+## 3. `lam-app`: Web UI Host (Morphable + `laminate-physics`)
+
+### One-command launcher (Morphable + `laminate-physics`)
+
+Assuming `laminate`, `laminate-physics`, and `morphable-ui` (`feat/laminate-integration`) are
+sibling checkouts with bricks baked (`python3 scripts/bake_reference_bricks.py`):
+
+```bash
+cd ~/projects/morphable-ui
 npm --workspace=@morphable/example-laminate run lam-app
 ```
 
-This script (`examples/laminate/scripts/run-lam-app.sh`):
-1. Compiles `laminate-physics/lam_sdf_brick/sdf_raymarch.lay` into a Metal `.lamplugin` bundle
-   (`/tmp/morphable-laminate-plugins/sdf_raymarch.lamplugin`, cached across runs).
-2. Builds `lam-app` via `swift build --product lam-app` in `laminate/runtime`.
-3. Starts Vite on `http://127.0.0.1:5173` (serving `/bricks/*` from
-   `laminate-physics/validation/bricks`) and opens `lam-app`.
-
-### Option B: Manual build & launch (any web UI or custom `.lamplugin`)
-
-1. Compile a Laminate `.lay` file into a `.lamplugin` bundle:
+### Manual build & launch
 
 ```bash
 cd ~/projects/laminate
 go run ./cmd/lam compile -target web -plugin -bundle sdf_raymarch \
   -out /tmp/sdf_raymarch.lamplugin \
   ~/projects/laminate-physics/lam_sdf_brick/sdf_raymarch.lay
-```
 
-2. Build and launch `lam-app`:
-
-```bash
 cd ~/projects/laminate/runtime
 swift build --product lam-app
-
-# Against a dev server (Vite, etc.):
 .build/debug/lam-app \
   --url http://127.0.0.1:5173 \
   --plugin /tmp/sdf_raymarch.lamplugin \
   --watch \
   --title "Laminate Physics Studio" \
   --width 1400 --height 900
-
-# Or against a static production build (served over lam-app://app/):
-.build/debug/lam-app \
-  --web ~/projects/morphable-ui/examples/laminate/dist \
-  --plugin /tmp/sdf_raymarch.lamplugin
 ```
 
-Useful `lam-app` flags:
-- `--plugin <dir.lamplugin>` — load one or more compiled bundles (repeatable)
-- `--watch` — hot-reload `.lamplugin` dylibs automatically on rebuild
-- `--allow-root <dir>` — authorize directories for native zero-copy `buffer.loadFile`
-- `--headless` — run `WKWebView` without creating a window (useful for CI/smoke tests)
+### Connecting an agent harness to Morphable (`morphable-connect`)
 
----
-
-## 3. Connecting an Agent Harness via MCP (`morphable-connect`)
-
-Morphable includes a built-in stdio MCP server (`@morphable/connect`) that opens a local loopback
-WebSocket (`ws://127.0.0.1:19747/tab`) to the running app inside `lam-app`. Once paired, an
-external agent can inspect the workspace, edit documents, and author/update UI panels and plugins
-live (with full TypeScript typings for `laminateViewport`, `morph.ext.laminate`, and
-`morph.ext.hullBricks`).
-
-### Step 1: Build the local MCP connector (once)
+Build the local connector once in `~/projects/morphable-ui`:
 
 ```bash
-cd ~/projects/morphable-ui
 npm --workspace=@morphable/connect run build
 ```
 
-This produces `~/projects/morphable-ui/packages/connect/dist/connect.cjs`.
+Then add it to your harness (e.g. Claude Code):
 
-> **Tip:** You can also copy the ready-to-paste `npx` command directly from the app's **Chat**
-> panel (**External AI** mode); using the local `connect.cjs` path below works offline and starts
-> instantaneously.
-
-### Step 2: Register the MCP server in your agent harness
-
-Pick the harness you use (assuming Vite runs on `http://127.0.0.1:5173`):
-
-**Claude Code:**
 ```bash
 claude mcp add --scope user morphable-laminate -- \
   node ~/projects/morphable-ui/packages/connect/dist/connect.cjs \
   --origin http://127.0.0.1:5173
 ```
 
-**Codex CLI:**
-```bash
-codex mcp add morphable-laminate -- \
-  node ~/projects/morphable-ui/packages/connect/dist/connect.cjs \
-  --origin http://127.0.0.1:5173
-```
-
-**Generic MCP config** (Gemini CLI, Cursor, Windsurf, custom harnesses):
-```json
-{
-  "mcpServers": {
-    "morphable-laminate": {
-      "command": "node",
-      "args": [
-        "/Users/<you>/projects/morphable-ui/packages/connect/dist/connect.cjs",
-        "--origin",
-        "http://127.0.0.1:5173"
-      ]
-    }
-  }
-}
-```
-
-**Claude Desktop:** Open the app's **Chat** panel, switch to **External AI**, and download the
-`.mcpb` extension bundle for Claude Desktop directly from the setup UI.
-
-### Step 3: Pair and control the live app
-
-1. Launch `lam-app` (Section 2). The **Chat** panel is docked in the lower-right column (or open it
-   via **View → Chat**).
-2. In the **Chat** panel, choose **External AI** to display a one-time pairing code (e.g.
-   `ABCD-EFGH`).
-3. Start your agent harness and send the code, e.g.:
-   > Connect to Laminate Physics Studio with the Morphable code `ABCD-EFGH`, then switch to the
-   > `athena_5365` hull in Cutaway SDF Slice mode and add a quick-preset toolbar button for bow
-   > wave inspection.
-4. The agent calls `morphable_connect(code)` and then `morphable_call(session, tool, args)` using
-   Morphable's live tools (`inspect_workspace`, `inspect_document`, `inspect_plugin`, `read_guide`,
-   `check_plugin`, `propose_plugin`, `propose_document_edit`).
-5. Review and click **Apply** / **Install** on proposals in the app's **Chat** panel (or enable
-   **Auto** in the Chat panel for hands-free iteration).
-
-### Troubleshooting
-
-- **Origin mismatch:** `--origin` passed to `morphable-connect` must exactly match the URL origin
-  loaded in `lam-app` (default `http://127.0.0.1:5173`; pass multiple `--origin` flags if you use
-  multiple ports).
-- **Port conflict on `19747`:** Pass `--port <port>` to `morphable-connect` if another connector is
-  already listening on `127.0.0.1:19747`.
-- **Re-pairing after reload:** Reloading `lam-app` invalidates the previous session; copy the new
-  one-time code from the **Chat** panel.
-- **DevTools / Web Inspector:** `lam-app` enables Safari Web Inspector (`inspectable: true`). Right-click
-  any non-viewport UI area → **Inspect Element** to inspect console logs, WebSocket traffic, or
-  `<lam-viewport>` layout bounds.
+Open the **Chat** panel in `lam-app`, switch to **External AI**, and paste the one-time pairing
+code into your agent conversation.
