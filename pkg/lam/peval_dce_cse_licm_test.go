@@ -789,3 +789,273 @@ struct LicmSwiftMain {
 		}
 	}
 }
+
+func countLayHostStmtsAndCheckNoOrphans(t *testing.T, plan *LayKernelPlan) int {
+	t.Helper()
+	referencedHostVars := map[string]bool{}
+	var markView func(v *LayBufView)
+	markView = func(v *LayBufView) {
+		if v == nil {
+			return
+		}
+		for _, hc := range v.MapHostCaps {
+			referencedHostVars[hc] = true
+		}
+		markView(v.Base)
+		markView(v.Left)
+		markView(v.Right)
+	}
+	for _, st := range plan.Stmts {
+		for _, hc := range st.HostCaps {
+			referencedHostVars[hc] = true
+		}
+		for _, iv := range st.HostInVars {
+			referencedHostVars[iv] = true
+		}
+		markView(st.SrcView)
+		markView(st.OuterView)
+		markView(st.InnerView)
+		for _, vw := range st.Views {
+			markView(vw)
+		}
+	}
+	var markVal func(v LayVal)
+	markVal = func(v LayVal) {
+		if v.HostVar != "" {
+			referencedHostVars[v.HostVar] = true
+		}
+		if v.Left != nil {
+			markVal(*v.Left)
+		}
+		if v.Right != nil {
+			markVal(*v.Right)
+		}
+		for _, f := range v.Fields {
+			markVal(f)
+		}
+	}
+	markVal(plan.Result)
+
+	for _, d := range plan.DimHostVars {
+		referencedHostVars[d] = true
+	}
+	for _, id := range plan.AllInputLeafIDs {
+		referencedHostVars[id] = true
+	}
+
+	licmHostCount := 0
+	for i, st := range plan.Stmts {
+		if st.Kind == LayStmtHost {
+			if !referencedHostVars[st.OutHostVar] {
+				t.Fatalf("orphaned LayStmtHost[%d] OutHostVar=%s never referenced downstream", i, st.OutHostVar)
+			}
+			isABIInputMarshal := !licmExprHasComputeOp(st.HostExpr)
+			if !isABIInputMarshal {
+				licmHostCount++
+			}
+		}
+	}
+	for hv := range plan.HostShapes {
+		if strings.HasPrefix(hv, "h_") && !referencedHostVars[hv] {
+			t.Fatalf("orphaned HostVar %s leaked in plan.HostShapes without any live reference", hv)
+		}
+	}
+	return licmHostCount
+}
+
+func TestLICMReviewRegressionsShadowingOrphanHostStmtsAndPlainPair(t *testing.T) {
+	InitLamPrimitives()
+
+	const lamSrc = `
+package licmRegress
+`
+
+	const laySrc = `
+package licmRegress
+
+// 1. Nested ExprBlock (if/else) inside a foldLeft whose parameter shadows outer Arr.map's parameter:
+kernel def shadowedNestedIfInArrMap[N](
+  weights: Buf[Arr[F64, 4], N],
+  angles: Arr[F64, 4],
+  hostFlag: Bool,
+): Buf[F64, N] =
+  weights.map { w =>
+    val mapped = angles.map { a =>
+      val outerCos = a.cos
+      w.foldLeft(outerCos) { (acc, a) =>
+        acc + (if (hostFlag) a.sin else -a.sin)
+      }
+    }
+    mapped.foldLeft(0.0d) { (s, v) => s + v }
+  }
+
+// 2a. Aborted Arr.map fission after Step 1 hoists a non-CSE-keyable outer OpFoldLeft:
+kernel def abortedFissionNoOrphanHost[N](
+  xs: Buf[F64, N],
+  angles: Arr[F64, 4],
+  otherArr: Arr[F64, 6],
+): Buf[F64, N] =
+  xs.map { x =>
+    val shifted = angles.map { a =>
+      val outerFold = otherArr.foldLeft(0.0d) { (s, v) => s + v.sin }
+      a + x + outerFold
+    }
+    shifted.foldLeft(0.0d) { (s, v) => s + v }
+  }
+
+// 2b. Wildcard "_" in worth-hoisting host pair destructuring:
+kernel def wildcardHostPairDestructure[N](
+  xs: Buf[F64, N],
+  pairArr: Arr[(F64, F64), 4],
+  idx: I32,
+): Buf[F64, N] =
+  xs.map { x =>
+    val (onlyLeft, _) = pairArr(idx)
+    x + onlyLeft
+  }
+
+// 3a. Plain captured host pair parameter destructured in Buf.map with no host-only compute ops:
+kernel def plainCapturedHostPairNoHoist[N](
+  xs: Buf[F64, N],
+  hostPair: (F64, F64),
+): Buf[F64, N] =
+  xs.map { x =>
+    val (a, b) = hostPair
+    x * a + b
+  }
+
+// 3b. Plain captured host pair parameter where one element feeds a worth-hoisting SFU op:
+kernel def plainCapturedHostPairWithSin[N](
+  xs: Buf[F64, N],
+  hostPair: (F64, F64),
+): Buf[F64, N] =
+  xs.map { x =>
+    val (a, b) = hostPair
+    x * b + a.sin
+  }
+`
+
+	c := parseTestScalaCompanion(t, lamSrc, laySrc)
+	km := c.KernelMap()
+
+	// --- 1. Shadowed variable inside nested if/else inside foldLeft inside Arr.map inside Buf.map ---
+	planShadow, err := LowerLayKernel(c, km["shadowedNestedIfInArrMap"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(shadowedNestedIfInArrMap): %v", err)
+	}
+	_ = countLayHostStmtsAndCheckNoOrphans(t, planShadow)
+
+	angFloats := []float64{0.15, 0.45, -0.35, 0.85}
+	w0Floats := []float64{0.9, -0.7, 1.2, -0.2}
+	w1Floats := []float64{-0.4, 0.6, 0.3, 1.1}
+	mkArr := func(fs []float64) Value {
+		vs := make([]Value, len(fs))
+		for i, f := range fs {
+			vs[i] = Float64Val(f)
+		}
+		arr, _ := ArrayVal(vs)
+		return arr
+	}
+	angVal := mkArr(angFloats)
+	weightsBuf, _ := ArrayVal([]Value{mkArr(w0Floats), mkArr(w1Floats)})
+
+	var sumAngCos, sumW0Sin, sumW1Sin float64
+	for _, a := range angFloats {
+		sumAngCos += math.Cos(a)
+	}
+	for _, w := range w0Floats {
+		sumW0Sin += math.Sin(w)
+	}
+	for _, w := range w1Floats {
+		sumW1Sin += math.Sin(w)
+	}
+	wantPos0 := sumAngCos + 4.0*sumW0Sin
+	wantPos1 := sumAngCos + 4.0*sumW1Sin
+	wantNeg0 := sumAngCos - 4.0*sumW0Sin
+	wantNeg1 := sumAngCos - 4.0*sumW1Sin
+
+	shadowOuts := runScalaLay4Backends(t, planShadow, nil, [][]Value{
+		{weightsBuf, angVal, BoolVal(true)},
+		{weightsBuf, angVal, BoolVal(false)},
+	}, 1e-6, 1e-6)
+	if math.Abs(shadowOuts[0].Elems[0].AsF64()-wantPos0) > 1e-12 || math.Abs(shadowOuts[0].Elems[1].AsF64()-wantPos1) > 1e-12 {
+		t.Fatalf("shadowedNestedIfInArrMap(true) = [%v, %v], want [%.15g, %.15g] (inner shadowed 'a' was mis-bound!)",
+			shadowOuts[0].Elems[0].AsF64(), shadowOuts[0].Elems[1].AsF64(), wantPos0, wantPos1)
+	}
+	if math.Abs(shadowOuts[1].Elems[0].AsF64()-wantNeg0) > 1e-12 || math.Abs(shadowOuts[1].Elems[1].AsF64()-wantNeg1) > 1e-12 {
+		t.Fatalf("shadowedNestedIfInArrMap(false) = [%v, %v], want [%.15g, %.15g]",
+			shadowOuts[1].Elems[0].AsF64(), shadowOuts[1].Elems[1].AsF64(), wantNeg0, wantNeg1)
+	}
+
+	// --- 2a. Aborted Arr.map fission must rollback Step 1 LayStmtHost (0 orphans, no duplicate host W_dyn) ---
+	planAborted, err := LowerLayKernel(c, km["abortedFissionNoOrphanHost"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(abortedFissionNoOrphanHost): %v", err)
+	}
+	if gotHosts := countLayHostStmtsAndCheckNoOrphans(t, planAborted); gotHosts != 1 {
+		t.Fatalf("expected exactly 1 LayStmtHost after aborted Arr.map fission (no duplicate orphan), got %d", gotHosts)
+	}
+	xsVal, _ := ArrayVal([]Value{Float64Val(1.0), Float64Val(2.0), Float64Val(3.0)})
+	otherVal := mkArr([]float64{0.1, 0.2, 0.3, 0.4, 0.5, 0.6})
+	_, statsAborted, err := EvalLayKernelWithStats(planAborted, []Value{xsVal, angVal, otherVal})
+	if err != nil {
+		t.Fatalf("EvalLayKernelWithStats(abortedFissionNoOrphanHost): %v", err)
+	}
+	// Host `otherArr.foldLeft` executes 6 F64 sins (6*28=168) + 6 F64 adds (6*6=36) = 204 W_dyn ONCE!
+	// Per-element (3 elems): 4*2 adds (`a + x + outerFold`) + 4 adds (`foldLeft`) = 12*6 = 72 W_dyn/elem -> 216 + 204 = 420 total (< 460; duplicate would be > 620!).
+	if statsAborted.RawOps > 460.0 {
+		t.Fatalf("expected un-inflated RawOps <= 460 on abortedFissionNoOrphanHost (1 host foldLeft), got %v", statsAborted.RawOps)
+	}
+	runScalaLay4Backends(t, planAborted, nil, [][]Value{{xsVal, angVal, otherVal}}, 1e-6, 1e-6)
+
+	// --- 2b. Wildcard "_" in worth-hoisting host pair destructuring skips dead right projection (0 orphans) ---
+	planWild, err := LowerLayKernel(c, km["wildcardHostPairDestructure"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(wildcardHostPairDestructure): %v", err)
+	}
+	// 1 LayStmtHost for `pairArr(idx)` + 1 LayStmtHost for `onlyLeft` projection (0 dead right-projection LayStmtHost):
+	if gotHosts := countLayHostStmtsAndCheckNoOrphans(t, planWild); gotHosts != 2 {
+		t.Fatalf("expected 2 live LayStmtHost statements (pairArr(idx) + left proj, 0 dead right proj) for val (onlyLeft, _) = pairArr(idx), got %d", gotHosts)
+	}
+	mkPair := func(a, b float64) Value {
+		p, _ := PairVal(Float64Val(a), Float64Val(b))
+		return p
+	}
+	pairArrVal, _ := ArrayVal([]Value{
+		mkPair(10.0, 100.0),
+		mkPair(20.0, 200.0),
+		mkPair(30.0, 300.0),
+		mkPair(40.0, 400.0),
+	})
+	wildOuts := runScalaLay4Backends(t, planWild, nil, [][]Value{{xsVal, pairArrVal, IntVal(2)}}, 1e-6, 1e-6)
+	if math.Abs(wildOuts[0].Elems[0].AsF64()-31.0) > 1e-12 {
+		t.Fatalf("wildcardHostPairDestructure[0] = %v, want 31.0", wildOuts[0].Elems[0].AsF64())
+	}
+
+	// --- 3a & 3b. Plain captured host pair parameter emits 0 extra LayStmtHost unpacks ---
+	planPlain, err := LowerLayKernel(c, km["plainCapturedHostPairNoHoist"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(plainCapturedHostPairNoHoist): %v", err)
+	}
+	if gotHosts := countLayHostStmtsAndCheckNoOrphans(t, planPlain); gotHosts != 0 {
+		t.Fatalf("expected 0 LayStmtHost statements for plain val (a, b) = hostPair, got %d", gotHosts)
+	}
+	hp := mkPair(0.5, 1.25)
+	plainOuts := runScalaLay4Backends(t, planPlain, nil, [][]Value{{xsVal, hp}}, 1e-6, 1e-6)
+	if math.Abs(plainOuts[0].Elems[1].AsF64()-2.25) > 1e-12 {
+		t.Fatalf("plainCapturedHostPairNoHoist[1] = %v, want 2.25", plainOuts[0].Elems[1].AsF64())
+	}
+
+	planPlainSin, err := LowerLayKernel(c, km["plainCapturedHostPairWithSin"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(plainCapturedHostPairWithSin): %v", err)
+	}
+	if gotHosts := countLayHostStmtsAndCheckNoOrphans(t, planPlainSin); gotHosts != 1 {
+		t.Fatalf("expected 1 LayStmtHost (for a.sin only, 0 eager pair unpacks), got %d", gotHosts)
+	}
+	plainSinOuts := runScalaLay4Backends(t, planPlainSin, nil, [][]Value{{xsVal, hp}}, 1e-6, 1e-6)
+	wantPS0 := 1.0*1.25 + math.Sin(0.5)
+	if math.Abs(plainSinOuts[0].Elems[0].AsF64()-wantPS0) > 1e-12 {
+		t.Fatalf("plainCapturedHostPairWithSin[0] = %v, want %.15g", plainSinOuts[0].Elems[0].AsF64(), wantPS0)
+	}
+}

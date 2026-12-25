@@ -5663,11 +5663,66 @@ func licmExprRefsFreeVarOrLoop(e ast.Expr, shadowed map[string]bool) bool {
 	return false
 }
 
-func licmIsWorthHoisting(e ast.Expr) bool {
-	return licmExprHasComputeOp(e) && licmExprRefsFreeVarOrLoop(e, nil)
+func licmIsWorthHoisting(e ast.Expr, shadowed map[string]bool) bool {
+	return licmExprHasComputeOp(e) && licmExprRefsFreeVarOrLoop(e, shadowed)
 }
 
-func licmToHostInvariantExpr(e ast.Expr, invEnv map[string]ast.Expr, localBound map[string]bool) (ast.Expr, bool) {
+// licmExprRefsShadowed reports whether `e` has any free identifier reference to a symbol in `shadowed`,
+// accounting for nested `ExprBlock` parameters and local temps that re-bind the same name inner-lexically.
+func licmExprRefsShadowed(e ast.Expr, shadowed map[string]bool) bool {
+	if len(shadowed) == 0 {
+		return false
+	}
+	switch e.Kind {
+	case ast.ExprIdent:
+		return !e.IsConst && shadowed[e.Sym]
+	case ast.ExprTuple:
+		for _, el := range e.Tuple {
+			if licmExprRefsShadowed(el, shadowed) {
+				return true
+			}
+		}
+		return false
+	case ast.ExprBlock:
+		if e.BlockBody == nil {
+			return false
+		}
+		nextShadow := make(map[string]bool, len(shadowed))
+		for k, v := range shadowed {
+			if v {
+				nextShadow[k] = true
+			}
+		}
+		for _, bp := range e.BlockPars {
+			delete(nextShadow, bp)
+		}
+		for _, t := range e.BlockBody.Temps {
+			delete(nextShadow, t)
+		}
+		if len(nextShadow) == 0 {
+			return false
+		}
+		for _, as := range e.BlockBody.Assigns {
+			if licmExprRefsShadowed(as.Value, nextShadow) {
+				return true
+			}
+		}
+		return licmExprRefsShadowed(e.BlockBody.Result, nextShadow)
+	case ast.ExprSend:
+		if e.SendKind == ast.SendValue && e.Receiver != nil && licmExprRefsShadowed(*e.Receiver, shadowed) {
+			return true
+		}
+		for _, arg := range e.Args {
+			if licmExprRefsShadowed(arg, shadowed) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func licmToHostInvariantExpr(e ast.Expr, invEnv map[string]ast.Expr, localBound map[string]bool, outerShadowed map[string]bool) (ast.Expr, bool) {
 	switch e.Kind {
 	case ast.ExprInt, ast.ExprFloat, ast.ExprBool, ast.ExprZeroCot, ast.ExprSymbol:
 		return e, true
@@ -5677,6 +5732,9 @@ func licmToHostInvariantExpr(e ast.Expr, invEnv map[string]ast.Expr, localBound 
 		if e.IsConst || localBound[e.Sym] {
 			return e, true
 		}
+		if outerShadowed[e.Sym] {
+			return ast.Expr{}, false
+		}
 		if he, ok := invEnv[e.Sym]; ok {
 			return he, true
 		}
@@ -5684,7 +5742,7 @@ func licmToHostInvariantExpr(e ast.Expr, invEnv map[string]ast.Expr, localBound 
 	case ast.ExprTuple:
 		els := make([]ast.Expr, len(e.Tuple))
 		for i, el := range e.Tuple {
-			he, ok := licmToHostInvariantExpr(el, invEnv, localBound)
+			he, ok := licmToHostInvariantExpr(el, invEnv, localBound, outerShadowed)
 			if !ok {
 				return ast.Expr{}, false
 			}
@@ -5708,14 +5766,14 @@ func licmToHostInvariantExpr(e ast.Expr, invEnv map[string]ast.Expr, localBound 
 		}
 		asgns := make([]ast.AssignStmt, len(e.BlockBody.Assigns))
 		for i, a := range e.BlockBody.Assigns {
-			hv, ok := licmToHostInvariantExpr(a.Value, invEnv, inner)
+			hv, ok := licmToHostInvariantExpr(a.Value, invEnv, inner, outerShadowed)
 			if !ok {
 				return ast.Expr{}, false
 			}
 			a.Value = hv
 			asgns[i] = a
 		}
-		hRes, ok := licmToHostInvariantExpr(e.BlockBody.Result, invEnv, inner)
+		hRes, ok := licmToHostInvariantExpr(e.BlockBody.Result, invEnv, inner, outerShadowed)
 		if !ok {
 			return ast.Expr{}, false
 		}
@@ -5728,7 +5786,7 @@ func licmToHostInvariantExpr(e ast.Expr, invEnv map[string]ast.Expr, localBound 
 		return e, true
 	case ast.ExprSend:
 		if e.SendKind == ast.SendValue && e.Receiver != nil {
-			hr, ok := licmToHostInvariantExpr(*e.Receiver, invEnv, localBound)
+			hr, ok := licmToHostInvariantExpr(*e.Receiver, invEnv, localBound, outerShadowed)
 			if !ok {
 				return ast.Expr{}, false
 			}
@@ -5737,7 +5795,7 @@ func licmToHostInvariantExpr(e ast.Expr, invEnv map[string]ast.Expr, localBound 
 		if len(e.Args) > 0 {
 			args := make([]ast.Expr, len(e.Args))
 			for i, arg := range e.Args {
-				ha, ok := licmToHostInvariantExpr(arg, invEnv, localBound)
+				ha, ok := licmToHostInvariantExpr(arg, invEnv, localBound, outerShadowed)
 				if !ok {
 					return ast.Expr{}, false
 				}
@@ -5857,6 +5915,7 @@ func (l *layLowerer) hoistInvariantFromClosure(
 
 	var hoistedStmts []LayStmt
 	hostCSE := map[string]string{}
+	hoistedHostVars := map[string]bool{}
 
 	tryEmitHoistedHostExpr := func(hostExpr ast.Expr) (string, bool) {
 		if cseKey, okKey := peExprCSEKey(hostExpr); okKey {
@@ -5880,6 +5939,7 @@ func (l *layLowerer) hoistInvariantFromClosure(
 			return "", false
 		}
 		hv := l.freshHostVar(outSh)
+		hoistedHostVars[hv] = true
 		hoistedStmts = append(hoistedStmts, LayStmt{
 			Kind:         LayStmtHost,
 			HostExpr:     hostExpr,
@@ -5910,6 +5970,29 @@ func (l *layLowerer) hoistInvariantFromClosure(
 		if blk.Kind != ast.ExprBlock || blk.BlockBody == nil || len(blk.BlockPars) != 1 {
 			return ast.Expr{}, false
 		}
+		origHoistedLen := len(hoistedStmts)
+		origCapsLen := len(curHostCaps)
+		origNextHostID := l.nextHostID
+		rollbackFission := func() {
+			for i := origHoistedLen; i < len(hoistedStmts); i++ {
+				hv := hoistedStmts[i].OutHostVar
+				capParam := layHostCapParam(hv)
+				delete(l.hostShapes, hv)
+				delete(hoistedHostVars, hv)
+				delete(seenHostCap, hv)
+				delete(invHostExpr, capParam)
+				for k, v := range hostCSE {
+					if v == capParam {
+						delete(hostCSE, k)
+					}
+				}
+			}
+			hoistedStmts = hoistedStmts[:origHoistedLen]
+			curHostCaps = curHostCaps[:origCapsLen]
+			curHostCapShapes = curHostCapShapes[:origCapsLen]
+			l.nextHostID = origNextHostID
+		}
+
 		elPar := blk.BlockPars[0]
 		mb := blk.BlockBody.Clone()
 
@@ -5941,7 +6024,7 @@ func (l *layLowerer) hoistInvariantFromClosure(
 		localHasCompute := map[string]bool{}
 		for _, a := range mb.Assigns {
 			if a.Var != "" {
-				if hv, ok := licmToHostInvariantExpr(a.Value, mapInvEnv, nil); ok {
+				if hv, ok := licmToHostInvariantExpr(a.Value, mapInvEnv, nil, outerShadowed); ok {
 					mapInvEnv[a.Var] = astIdent(a.Var)
 					candHostTemps = append(candHostTemps, a.Var)
 					candHostAssigns = append(candHostAssigns, ast.AssignStmt{Var: a.Var, Value: hv})
@@ -6067,32 +6150,8 @@ func (l *layLowerer) hoistInvariantFromClosure(
 				return ex
 			}
 			// Check if entire `ex` is invariant in `(elPar + outer invHostExpr)`:
-			hasShadowRef := false
-			if len(sh) > 0 {
-				var chk func(c ast.Expr)
-				chk = func(c ast.Expr) {
-					switch c.Kind {
-					case ast.ExprIdent:
-						if !c.IsConst && sh[c.Sym] {
-							hasShadowRef = true
-						}
-					case ast.ExprTuple:
-						for _, el := range c.Tuple {
-							chk(el)
-						}
-					case ast.ExprSend:
-						if c.SendKind == ast.SendValue && c.Receiver != nil {
-							chk(*c.Receiver)
-						}
-						for _, arg := range c.Args {
-							chk(arg)
-						}
-					}
-				}
-				chk(ex)
-			}
-			if !hasShadowRef {
-				if hostSubE, ok := licmToHostInvariantExpr(ex, mapInvEnv, nil); ok {
+			if !licmExprRefsShadowed(ex, sh) {
+				if hostSubE, ok := licmToHostInvariantExpr(ex, mapInvEnv, nil, sh); ok {
 					refsEl, hasComp := exprRefsMapLocalOrEl(ex)
 					if !refsEl {
 						return ex
@@ -6165,6 +6224,7 @@ func (l *layLowerer) hoistInvariantFromClosure(
 		}
 		resExpr := extractFrontier(mb.Result, nil, true)
 		if aborted || !hasComputeSlot || len(slotHostExprs) == 0 || len(slotHostExprs) > 8 {
+			rollbackFission()
 			return ast.Expr{}, false
 		}
 
@@ -6182,6 +6242,7 @@ func (l *layLowerer) hoistInvariantFromClosure(
 		hostMapExpr := l.prim(ast.OpMap, recvHostE, astBlock([]string{elPar}, hostMapBody))
 		capParam, hoisted := tryEmitHoistedHostExpr(hostMapExpr)
 		if !hoisted {
+			rollbackFission()
 			return ast.Expr{}, false
 		}
 
@@ -6220,40 +6281,9 @@ func (l *layLowerer) hoistInvariantFromClosure(
 
 	rewriteExpr = func(e ast.Expr, shadowed map[string]bool) ast.Expr {
 		// Check if `e` references any shadowed block-local variable:
-		hasShadow := false
-		if len(shadowed) > 0 {
-			var chk func(cur ast.Expr)
-			chk = func(cur ast.Expr) {
-				switch cur.Kind {
-				case ast.ExprIdent:
-					if !cur.IsConst && shadowed[cur.Sym] {
-						hasShadow = true
-					}
-				case ast.ExprTuple:
-					for _, el := range cur.Tuple {
-						chk(el)
-					}
-				case ast.ExprBlock:
-					if cur.BlockBody != nil {
-						for _, as := range cur.BlockBody.Assigns {
-							chk(as.Value)
-						}
-						chk(cur.BlockBody.Result)
-					}
-				case ast.ExprSend:
-					if cur.SendKind == ast.SendValue && cur.Receiver != nil {
-						chk(*cur.Receiver)
-					}
-					for _, arg := range cur.Args {
-						chk(arg)
-					}
-				}
-			}
-			chk(e)
-		}
-		if !hasShadow {
-			if hostE, ok := licmToHostInvariantExpr(e, invHostExpr, nil); ok {
-				if !licmIsWorthHoisting(e) {
+		if !licmExprRefsShadowed(e, shadowed) {
+			if hostE, ok := licmToHostInvariantExpr(e, invHostExpr, nil, shadowed); ok {
+				if !licmIsWorthHoisting(e, shadowed) {
 					return e
 				}
 				if capParam, hoisted := tryEmitHoistedHostExpr(hostE); hoisted {
@@ -6279,7 +6309,7 @@ func (l *layLowerer) hoistInvariantFromClosure(
 			// Fixed-size `Arr.map` fission when receiver is stage-invariant:
 			if op == ast.OpMap && e.SendKind == ast.SendValue && e.Receiver != nil && len(e.Args) == 1 &&
 				e.Args[0].Kind == ast.ExprBlock && len(shadowed) == 0 {
-				if recvHostE, okR := licmToHostInvariantExpr(*e.Receiver, invHostExpr, nil); okR {
+				if recvHostE, okR := licmToHostInvariantExpr(*e.Receiver, invHostExpr, nil, shadowed); okR {
 					if fiss, okF := tryFissionHostArrMap(recvHostE, e.Args[0], shadowed); okF {
 						return fiss
 					}
@@ -6327,8 +6357,8 @@ func (l *layLowerer) hoistInvariantFromClosure(
 	for _, a := range body.Assigns {
 		a.Value = substIdentsInExpr(a.Value, invVarSubst)
 		if a.Var != "" {
-			if hostValE, ok := licmToHostInvariantExpr(a.Value, invHostExpr, nil); ok {
-				if !licmIsWorthHoisting(a.Value) {
+			if hostValE, ok := licmToHostInvariantExpr(a.Value, invHostExpr, nil, nil); ok {
+				if !licmIsWorthHoisting(a.Value, nil) {
 					invHostExpr[a.Var] = hostValE
 					keptAssigns = append(keptAssigns, a)
 					continue
@@ -6344,39 +6374,64 @@ func (l *layLowerer) hoistInvariantFromClosure(
 			continue
 		}
 		if len(a.TuplePat) == 2 {
-			if hostValE, ok := licmToHostInvariantExpr(a.Value, invHostExpr, nil); ok {
-				hostPairIdent := hostValE
-				okPair := hostPairIdent.Kind == ast.ExprIdent && !hostPairIdent.IsConst
-				if !okPair {
-					if cp, hOK := tryEmitHoistedHostExpr(hostValE); hOK {
-						hostPairIdent = invHostExpr[cp]
-						okPair = true
-					}
+			if hostValE, ok := licmToHostInvariantExpr(a.Value, invHostExpr, nil, nil); ok {
+				wantL := a.TuplePat[0] != "_"
+				wantR := a.TuplePat[1] != "_"
+				if !wantL && !wantR {
+					continue
 				}
-				if okPair {
-					lExpr := l.prim(ast.OpApplyQuot, astBlock(nil, ast.Body{
-						Temps:   []string{"layhl", "layhr"},
-						Assigns: []ast.AssignStmt{{TuplePat: []string{"layhl", "layhr"}, Value: hostPairIdent}},
-						Result:  astIdent("layhl"),
-					}))
-					rExpr := l.prim(ast.OpApplyQuot, astBlock(nil, ast.Body{
-						Temps:   []string{"layhl", "layhr"},
-						Assigns: []ast.AssignStmt{{TuplePat: []string{"layhl", "layhr"}, Value: hostPairIdent}},
-						Result:  astIdent("layhr"),
-					}))
-					capL, okL := tryEmitHoistedHostExpr(lExpr)
-					capR, okR := tryEmitHoistedHostExpr(rExpr)
-					if okL && okR {
-						if a.TuplePat[0] != "_" {
-							invHostExpr[a.TuplePat[0]] = invHostExpr[capL]
-							invVarSubst[a.TuplePat[0]] = astIdent(capL)
-						}
-						if a.TuplePat[1] != "_" {
-							invHostExpr[a.TuplePat[1]] = invHostExpr[capR]
-							invVarSubst[a.TuplePat[1]] = astIdent(capR)
-						}
-						continue
+				makePairProj := func(pairExpr ast.Expr, takeLeft bool) ast.Expr {
+					resSym := "layhr"
+					if takeLeft {
+						resSym = "layhl"
 					}
+					return l.prim(ast.OpApplyQuot, astBlock(nil, ast.Body{
+						Temps:   []string{"layhl", "layhr"},
+						Assigns: []ast.AssignStmt{{TuplePat: []string{"layhl", "layhr"}, Value: pairExpr}},
+						Result:  astIdent(resSym),
+					}))
+				}
+				isHoistedPairTemp := hostValE.Kind == ast.ExprIdent && !hostValE.IsConst && hoistedHostVars[hostValE.Sym]
+				if licmIsWorthHoisting(a.Value, nil) || isHoistedPairTemp {
+					hostPairExpr := hostValE
+					okPair := true
+					if wantL && wantR && !(hostPairExpr.Kind == ast.ExprIdent && !hostPairExpr.IsConst) {
+						if cp, hOK := tryEmitHoistedHostExpr(hostValE); hOK {
+							hostPairExpr = invHostExpr[cp]
+						} else {
+							okPair = false
+						}
+					}
+					if okPair {
+						var capL, capR string
+						okL, okR := true, true
+						if wantL {
+							capL, okL = tryEmitHoistedHostExpr(makePairProj(hostPairExpr, true))
+						}
+						if wantR {
+							capR, okR = tryEmitHoistedHostExpr(makePairProj(hostPairExpr, false))
+						}
+						if okL && okR {
+							if wantL {
+								invHostExpr[a.TuplePat[0]] = invHostExpr[capL]
+								invVarSubst[a.TuplePat[0]] = astIdent(capL)
+							}
+							if wantR {
+								invHostExpr[a.TuplePat[1]] = invHostExpr[capR]
+								invVarSubst[a.TuplePat[1]] = astIdent(capR)
+							}
+							continue
+						}
+					}
+				} else {
+					if wantL {
+						invHostExpr[a.TuplePat[0]] = makePairProj(hostValE, true)
+					}
+					if wantR {
+						invHostExpr[a.TuplePat[1]] = makePairProj(hostValE, false)
+					}
+					keptAssigns = append(keptAssigns, a)
+					continue
 				}
 			}
 		}
@@ -6401,11 +6456,35 @@ func (l *layLowerer) hoistInvariantFromClosure(
 
 	finalHC := make([]string, 0, len(curHostCaps))
 	finalHCS := make([]Shape, 0, len(curHostCapShapes))
+	liveHostVars := make(map[string]bool, len(curHostCaps))
 	for i, hc := range curHostCaps {
 		if liveSyms[layHostCapParam(hc)] {
 			finalHC = append(finalHC, hc)
 			finalHCS = append(finalHCS, curHostCapShapes[i])
+			liveHostVars[hc] = true
 		}
+	}
+
+	// Backward-prune any `LayStmtHost` in `hoistedStmts` whose `OutHostVar` is not
+	// transitively referenced by `finalHC`, and clean up unused `l.hostShapes` entries.
+	if len(hoistedStmts) > 0 {
+		keptRev := make([]LayStmt, 0, len(hoistedStmts))
+		for i := len(hoistedStmts) - 1; i >= 0; i-- {
+			st := hoistedStmts[i]
+			if !liveHostVars[st.OutHostVar] {
+				delete(l.hostShapes, st.OutHostVar)
+				continue
+			}
+			keptRev = append(keptRev, st)
+			for _, iv := range st.HostInVars {
+				liveHostVars[iv] = true
+			}
+		}
+		prunedHoisted := make([]LayStmt, len(keptRev))
+		for i := range keptRev {
+			prunedHoisted[i] = keptRev[len(keptRev)-1-i]
+		}
+		hoistedStmts = prunedHoisted
 	}
 
 	return prunedBody, finalHC, finalHCS, hoistedStmts, true
