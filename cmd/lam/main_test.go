@@ -125,10 +125,15 @@ kernel def waveObjective[N](modes: Buf[Mode, N], scale: F64): F64 = {
 			if err := cmdCompile([]string{"-target", "lamp", "-out", lampDir, layPath}); err != nil {
 				t.Fatalf("cmdCompile -target lamp failed: %v", err)
 			}
-			for _, f := range []string{"manifest.json", "kernels.metal", "libkernels.dylib"} {
+			for _, f := range []string{"manifest.json", "libkernels.dylib"} {
 				if _, err := os.Stat(filepath.Join(lampDir, f)); err != nil {
 					t.Fatalf("expected %s in .lamp output: %v", f, err)
 				}
+			}
+			_, errLib := os.Stat(filepath.Join(lampDir, "kernels.metallib"))
+			_, errSrc := os.Stat(filepath.Join(lampDir, "kernels.metal"))
+			if errLib != nil && errSrc != nil {
+				t.Fatalf("expected kernels.metallib or kernels.metal in .lamp output")
 			}
 			for _, gone := range []string{"kernels.d.ts", "kernels.js", "lam_bundle_abi.h", "lam_bundle_registry.m", "c_k0.c"} {
 				if _, err := os.Stat(filepath.Join(lampDir, gone)); err == nil {

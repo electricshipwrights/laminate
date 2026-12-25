@@ -835,7 +835,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         nameLbl.lineBreakMode = .byTruncatingTail
         nameLbl.toolTip = lamp.sourceDirectory
 
-        let subLbl = NSTextField(labelWithString: lamp.detail)
+        let subLbl = NSTextField(labelWithString: lamp.isPrecompiled ? "⚡ \(lamp.detail)" : lamp.detail)
         subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
         subLbl.lineBreakMode = .byTruncatingTail

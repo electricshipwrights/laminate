@@ -130,6 +130,7 @@ public struct StageLoadedShaderLamp: Sendable {
     public let manifest: StageShaderLampManifest
     public let sourceDirectory: String
     public let compiled: CompiledStageShader
+    public let isPrecompiled: Bool
 
     public func toDictionary() -> [String: Any] {
         [
@@ -137,6 +138,7 @@ public struct StageLoadedShaderLamp: Sendable {
             "kind": manifest.kind,
             "entry": manifest.entry,
             "pluginDir": sourceDirectory,
+            "precompiled": isPrecompiled,
             "toneMap": manifest.toneMap,
             "exposure": Double(manifest.exposure),
             "animate": manifest.animate,
@@ -214,6 +216,81 @@ public final class StageShaderEngine: @unchecked Sendable {
             idleSamples: max(1, min(64, idleSamples))
         )
     }
+
+    /// Loads a precompiled `.metallib` compute kernel directly via `MTLDevice.makeLibrary(URL:)`
+    /// (with optional `MTLBinaryArchive` for instant PSO creation).
+    public func loadPrecompiled(
+        metallibURL: URL,
+        binaryArchiveURL: URL? = nil,
+        entry: String = "shade",
+        bufferIDs: [String] = [],
+        uniforms: [Float] = [],
+        toneMap: StageToneMapMode = .aces,
+        exposure: Float = 1.0,
+        animate: Bool = false,
+        idleSamples: Int = 8,
+        bundleName: String? = nil,
+        sourceDirectory: String? = nil
+    ) throws -> CompiledStageShader {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let lib: MTLLibrary
+        do {
+            lib = try device.makeLibrary(URL: metallibURL)
+        } catch {
+            throw LamHostError.metalFailure("Failed to load precompiled metallib '\(metallibURL.path)': \(error.localizedDescription)")
+        }
+        guard let fn = lib.makeFunction(name: entry) else {
+            let names = lib.functionNames.sorted().joined(separator: ", ")
+            throw LamHostError.invalidRequest(
+                "Compute kernel function '\(entry)' not found in metallib (available: [\(names)])"
+            )
+        }
+        guard fn.functionType == .kernel else {
+            throw LamHostError.invalidRequest("Shader function '\(entry)' must be a `kernel` compute function")
+        }
+        let desc = MTLComputePipelineDescriptor()
+        desc.computeFunction = fn
+        if let archURL = binaryArchiveURL {
+            let ad = MTLBinaryArchiveDescriptor()
+            ad.url = archURL
+            if let arch = try? device.makeBinaryArchive(descriptor: ad) {
+                desc.binaryArchives = [arch]
+            }
+        }
+        let (pso, _) = try device.makeComputePipelineState(descriptor: desc, options: [])
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        return CompiledStageShader(
+            bundleName: bundleName,
+            sourceDirectory: sourceDirectory,
+            entry: entry,
+            source: "",
+            pipeline: pso,
+            compileMs: ms,
+            bufferIDs: bufferIDs,
+            uniforms: uniforms,
+            toneMap: toneMap,
+            exposure: exposure,
+            animate: animate,
+            idleSamples: max(1, min(64, idleSamples))
+        )
+    }
+
+    /// Serializes a GPU-compiled `MTLBinaryArchive` (`pso.metallib`) for `source` + `entry`.
+    public func writeBinaryArchive(source: String, entry: String, raw: Bool, to archiveURL: URL) throws {
+        let needsPrelude = !raw && !source.contains("struct LamPaneFrame")
+        let fullSource = needsPrelude ? (lamStageShaderPrelude + source) : source
+        let opts = MTLCompileOptions()
+        opts.mathMode = .fast
+        let lib = try device.makeLibrary(source: fullSource, options: opts)
+        guard let fn = lib.makeFunction(name: entry) else {
+            throw LamHostError.invalidRequest("Compute kernel function '\(entry)' not found")
+        }
+        let arch = try device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor())
+        let desc = MTLComputePipelineDescriptor()
+        desc.computeFunction = fn
+        try arch.addComputePipelineFunctions(descriptor: desc)
+        try arch.serialize(to: archiveURL)
+    }
 }
 
 /// Manages MSL shader `.lamp` bundles (`manifest.json` with `"kind": "msl_shader"` + `kernels.metal`),
@@ -250,7 +327,8 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
     }
 
     /// Compiles an MSL shader first (validating via Metal before touching disk), writes a `.lamp`
-    /// bundle (`manifest.json` + `kernels.metal`) to `outDir`, and loads it into the registry.
+    /// bundle (`manifest.json` + `kernels.metal`, plus optional precompiled `pso.metallib` binary archive)
+    /// to `outDir`, and loads it into the registry.
     @discardableResult
     public func compileAndLoadLamp(
         bundleName: String,
@@ -262,6 +340,7 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         animate: Bool = false,
         idleSamples: Int = 8,
         defaultUniforms: [Float] = [],
+        precompileArchive: Bool = true,
         outDir: URL
     ) throws -> StageLoadedShaderLamp {
         // Validate & compile first so errors never write a broken .lamp or clobber a working bundle.
@@ -291,17 +370,72 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         let mfData = try enc.encode(manifest)
         try mfData.write(to: outDir.appendingPathComponent("manifest.json"), options: .atomic)
         try source.write(to: outDir.appendingPathComponent("kernels.metal"), atomically: true, encoding: .utf8)
+        if precompileArchive {
+            try? engine.writeBinaryArchive(
+                source: source,
+                entry: entry,
+                raw: raw,
+                to: outDir.appendingPathComponent("pso.metallib")
+            )
+        }
 
         return try loadShaderLamp(directory: outDir.path)
     }
 
-    /// Loads (or hot-reloads) an MSL shader `.lamp` bundle from disk.
+    /// Packages an existing precompiled `.metallib` file into a `.lamp` bundle (`manifest.json` + `kernels.metallib`)
+    /// and loads it into the registry without needing MSL source.
+    @discardableResult
+    public func packagePrecompiledMetallibLamp(
+        bundleName: String,
+        metallibPath: String,
+        entry: String = "shade",
+        toneMap: StageToneMapMode = .aces,
+        exposure: Float = 1.0,
+        animate: Bool = false,
+        idleSamples: Int = 8,
+        defaultUniforms: [Float] = [],
+        outDir: URL
+    ) throws -> StageLoadedShaderLamp {
+        let srcURL = URL(fileURLWithPath: metallibPath)
+        // Validate entry point before writing .lamp
+        _ = try engine.loadPrecompiled(metallibURL: srcURL, entry: entry)
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let dstMetallib = outDir.appendingPathComponent("kernels.metallib")
+        if fm.fileExists(atPath: dstMetallib.path) {
+            try fm.removeItem(at: dstMetallib)
+        }
+        try fm.copyItem(at: srcURL, to: dstMetallib)
+
+        let manifest = StageShaderLampManifest(
+            bundleName: bundleName,
+            entry: entry,
+            raw: true,
+            toneMap: toneMap,
+            exposure: exposure,
+            animate: animate,
+            idleSamples: idleSamples,
+            defaultUniforms: defaultUniforms
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try enc.encode(manifest).write(to: outDir.appendingPathComponent("manifest.json"), options: .atomic)
+        return try loadShaderLamp(directory: outDir.path)
+    }
+
+    /// Loads (or hot-reloads) an MSL shader `.lamp` bundle from disk — preferring precompiled
+    /// `kernels.metallib` (plus optional `pso.metallib` binary archive) when present, falling back to `kernels.metal`.
     @discardableResult
     public func loadShaderLamp(directory: String) throws -> StageLoadedShaderLamp {
+        let fm = FileManager.default
         let canonDir = LamBufferTable.canonicalPath(directory)
         let dirURL = URL(fileURLWithPath: canonDir)
         let mfURL = dirURL.appendingPathComponent("manifest.json")
+        let metallibURL = dirURL.appendingPathComponent("kernels.metallib")
         let mslURL = dirURL.appendingPathComponent("kernels.metal")
+        let archiveURL = dirURL.appendingPathComponent("pso.metallib")
+
         guard let mfData = try? Data(contentsOf: mfURL) else {
             throw LamHostError.notFound("Missing manifest.json in shader .lamp '\(canonDir)'")
         }
@@ -309,27 +443,99 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         guard manifest.kind == "msl_shader" else {
             throw LamHostError.invalidRequest("'\(canonDir)' is not an msl_shader .lamp bundle")
         }
-        guard let source = try? String(contentsOf: mslURL, encoding: .utf8) else {
-            throw LamHostError.notFound("Missing kernels.metal in shader .lamp '\(canonDir)'")
-        }
+
         let toneMap = StageToneMapMode(rawValue: manifest.toneMap) ?? .aces
-        let compiled = try engine.compile(
-            source: source,
-            entry: manifest.entry,
-            raw: manifest.raw,
-            uniforms: manifest.defaultUniforms,
-            toneMap: toneMap,
-            exposure: manifest.exposure,
-            animate: manifest.animate,
-            idleSamples: manifest.idleSamples,
-            bundleName: manifest.bundleName,
-            sourceDirectory: canonDir
-        )
+        let hasArchive = fm.fileExists(atPath: archiveURL.path)
+        let compiled: CompiledStageShader
+        let isPrecompiled: Bool
+
+        if fm.fileExists(atPath: metallibURL.path) {
+            compiled = try engine.loadPrecompiled(
+                metallibURL: metallibURL,
+                binaryArchiveURL: hasArchive ? archiveURL : nil,
+                entry: manifest.entry,
+                uniforms: manifest.defaultUniforms,
+                toneMap: toneMap,
+                exposure: manifest.exposure,
+                animate: manifest.animate,
+                idleSamples: manifest.idleSamples,
+                bundleName: manifest.bundleName,
+                sourceDirectory: canonDir
+            )
+            isPrecompiled = true
+        } else if let source = try? String(contentsOf: mslURL, encoding: .utf8) {
+            // Fast-path with bundled MTLBinaryArchive when present
+            if hasArchive {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let needsPrelude = !manifest.raw && !source.contains("struct LamPaneFrame")
+                let fullSource = needsPrelude ? (lamStageShaderPrelude + source) : source
+                let opts = MTLCompileOptions()
+                opts.mathMode = .fast
+                let lib = try engine.device.makeLibrary(source: fullSource, options: opts)
+                if let fn = lib.makeFunction(name: manifest.entry), fn.functionType == .kernel {
+                    let desc = MTLComputePipelineDescriptor()
+                    desc.computeFunction = fn
+                    let ad = MTLBinaryArchiveDescriptor()
+                    ad.url = archiveURL
+                    if let arch = try? engine.device.makeBinaryArchive(descriptor: ad) {
+                        desc.binaryArchives = [arch]
+                    }
+                    let (pso, _) = try engine.device.makeComputePipelineState(descriptor: desc, options: [])
+                    compiled = CompiledStageShader(
+                        bundleName: manifest.bundleName,
+                        sourceDirectory: canonDir,
+                        entry: manifest.entry,
+                        source: source,
+                        pipeline: pso,
+                        compileMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
+                        bufferIDs: [],
+                        uniforms: manifest.defaultUniforms,
+                        toneMap: toneMap,
+                        exposure: manifest.exposure,
+                        animate: manifest.animate,
+                        idleSamples: manifest.idleSamples
+                    )
+                    isPrecompiled = true
+                } else {
+                    compiled = try engine.compile(
+                        source: source,
+                        entry: manifest.entry,
+                        raw: manifest.raw,
+                        uniforms: manifest.defaultUniforms,
+                        toneMap: toneMap,
+                        exposure: manifest.exposure,
+                        animate: manifest.animate,
+                        idleSamples: manifest.idleSamples,
+                        bundleName: manifest.bundleName,
+                        sourceDirectory: canonDir
+                    )
+                    isPrecompiled = false
+                }
+            } else {
+                compiled = try engine.compile(
+                    source: source,
+                    entry: manifest.entry,
+                    raw: manifest.raw,
+                    uniforms: manifest.defaultUniforms,
+                    toneMap: toneMap,
+                    exposure: manifest.exposure,
+                    animate: manifest.animate,
+                    idleSamples: manifest.idleSamples,
+                    bundleName: manifest.bundleName,
+                    sourceDirectory: canonDir
+                )
+                isPrecompiled = false
+            }
+        } else {
+            throw LamHostError.notFound("Missing kernels.metallib or kernels.metal in shader .lamp '\(canonDir)'")
+        }
+
         let loaded = StageLoadedShaderLamp(
             name: manifest.bundleName,
             manifest: manifest,
             sourceDirectory: canonDir,
-            compiled: compiled
+            compiled: compiled,
+            isPrecompiled: isPrecompiled
         )
         lock.lock()
         lamps[manifest.bundleName] = loaded

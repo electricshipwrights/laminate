@@ -369,7 +369,9 @@ func cmdCompile(args []string) error {
 	targetFlag := fs.String("target", "", "compilation target: \"\" / \"bench\" (C99 + Metal benchmark binaries), \"swift\" (typed Swift 6 Metal bindings, C8/G1/G7), \"lamp\" (.lamp dynamic plugin bundle), or \"web\" (C-ABI bundle sources)")
 	swiftType := fs.String("swift-type", "", "optional Swift module runner struct name for -target swift (defaults to <PascalPkg>Kernels)")
 	bundleName := fs.String("bundle", "", "optional bundle name for -target lamp / -target web (defaults to first package stem)")
-	buildPlugin := fs.Bool("plugin", false, "for -target web, emit a compiled .lamp bundle (libkernels.dylib + kernels.metal + manifest.json); automatic for -target lamp")
+	buildPlugin := fs.Bool("plugin", false, "for -target web, emit a compiled .lamp bundle (libkernels.dylib + kernels.metallib/kernels.metal + manifest.json); automatic for -target lamp")
+	metallibMode := fs.String("metallib", "auto", "for -target lamp: precompile kernels.metallib via xcrun metal (\"auto\" | \"require\" | \"off\")")
+	keepMetal := fs.Bool("keep-metal", false, "for -target lamp: also keep kernels.metal source alongside precompiled kernels.metallib")
 	entry := fs.String("entry", "", "kernel name (required for C99/Metal benchmark mode; optional filter for -target swift / -target lamp)")
 	dimsSpec := fs.String("dims", "", "optional symbolic dimension hint for synthetic benchmark input.bin, e.g. \"N=1024\" or \"1024\"")
 	outDir := fs.String("out", "/tmp/lam_build", "output directory for generated sources / binaries")
@@ -397,9 +399,11 @@ func cmdCompile(args []string) error {
 			corpora = append(corpora, c)
 		}
 		wb, err := lam.WriteWebBundle(corpora, lam.CompileWebOptions{
-			BundleName:  strings.TrimSpace(*bundleName),
-			EntryFilter: strings.TrimSpace(*entry),
-			BuildPlugin: emitPlugin,
+			BundleName:      strings.TrimSpace(*bundleName),
+			EntryFilter:     strings.TrimSpace(*entry),
+			BuildPlugin:     emitPlugin,
+			MetallibMode:    strings.TrimSpace(*metallibMode),
+			KeepMetalSource: *keepMetal,
 		}, *outDir)
 		if err != nil {
 			return err
@@ -413,7 +417,12 @@ func cmdCompile(args []string) error {
 		fmt.Printf("  Kernels:      [%s] (%d Metal stage shaders, %d C99 units)\n",
 			strings.Join(wb.KernelNames, ", "), len(wb.StageNames), len(wb.CFiles))
 		fmt.Printf("  Manifest:     %s/manifest.json\n", *outDir)
-		fmt.Printf("  Metal source: %s/kernels.metal (%d lines)\n", *outDir, strings.Count(wb.MetalSource, "\n"))
+		if wb.HasMetallib {
+			fmt.Printf("  Metallib:     %s/kernels.metallib (precompiled)\n", *outDir)
+		}
+		if !wb.HasMetallib || *keepMetal {
+			fmt.Printf("  Metal source: %s/kernels.metal (%d lines)\n", *outDir, strings.Count(wb.MetalSource, "\n"))
+		}
 		if emitPlugin {
 			fmt.Printf("  Plugin dylib: %s/libkernels.dylib\n", *outDir)
 		} else {

@@ -15,9 +15,11 @@ import (
 
 // CompileWebOptions configures `lam compile -target lamp` (or `-target web`) bundle generation.
 type CompileWebOptions struct {
-	BundleName  string // optional bundle name (defaults to sanitized package stem)
-	EntryFilter string // optional single primal kernel selector filter ("" => all user `kernel def`s)
-	BuildPlugin bool   // when true, WriteWebBundle emits a clean `.lamp` bundle (libkernels.dylib + kernels.metal + manifest.json)
+	BundleName      string // optional bundle name (defaults to sanitized package stem)
+	EntryFilter     string // optional single primal kernel selector filter ("" => all user `kernel def`s)
+	BuildPlugin     bool   // when true, WriteWebBundle emits a clean `.lamp` bundle (libkernels.dylib + kernels.metallib/kernels.metal + manifest.json)
+	MetallibMode    string // "", "auto" (precompile kernels.metallib when xcrun metal is available, else fallback to kernels.metal), "require", or "off"
+	KeepMetalSource bool   // when true, also keep kernels.metal alongside precompiled kernels.metallib
 }
 
 // CompiledWebBundle holds all artifacts emitted by `lam compile -target lamp` / `-target web`.
@@ -30,6 +32,7 @@ type CompiledWebBundle struct {
 	HeaderABI          string
 	KernelNames        []string
 	StageNames         []string
+	HasMetallib        bool
 	Provenance         ProvenanceInfo
 }
 
@@ -2209,12 +2212,31 @@ func WriteWebBundle(corpora []*ast.Corpus, opts CompileWebOptions, outDir string
 		if err := buildWebPluginDylib(tmpBuild, outDir, b); err != nil {
 			return nil, err
 		}
-		runtimeFiles := map[string]string{
-			"manifest.json": b.ManifestJSON,
-			"kernels.metal": b.MetalSource,
+
+		// Optionally precompile kernels.metallib via `xcrun -sdk macosx metal` + `metallib`
+		mlMode := strings.ToLower(strings.TrimSpace(opts.MetallibMode))
+		if mlMode == "" {
+			mlMode = "auto"
 		}
-		for name, content := range runtimeFiles {
-			if err := os.WriteFile(filepath.Join(outDir, name), []byte(content), 0o644); err != nil {
+		builtMetallib := false
+		if mlMode != "off" && mlMode != "false" {
+			metalInTmp := filepath.Join(tmpBuild, "kernels.metal")
+			if err := os.WriteFile(metalInTmp, []byte(b.MetalSource), 0o644); err != nil {
+				return nil, err
+			}
+			if err := buildWebPluginMetallib(tmpBuild, outDir); err == nil {
+				builtMetallib = true
+				b.HasMetallib = true
+			} else if mlMode == "require" || mlMode == "true" {
+				return nil, err
+			}
+		}
+
+		if err := os.WriteFile(filepath.Join(outDir, "manifest.json"), []byte(b.ManifestJSON), 0o644); err != nil {
+			return nil, err
+		}
+		if !builtMetallib || opts.KeepMetalSource {
+			if err := os.WriteFile(filepath.Join(outDir, "kernels.metal"), []byte(b.MetalSource), 0o644); err != nil {
 				return nil, err
 			}
 		}
@@ -2273,6 +2295,22 @@ func buildWebPluginDylib(srcDir string, outDir string, b *CompiledWebBundle) err
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("clang -dynamiclib failed: %w\n%s", err, string(out))
+	}
+	return nil
+}
+
+func buildWebPluginMetallib(srcDir string, outDir string) error {
+	metalPath := filepath.Join(srcDir, "kernels.metal")
+	airPath := filepath.Join(srcDir, "kernels.air")
+	libPath := filepath.Join(outDir, "kernels.metallib")
+
+	c1 := exec.Command("xcrun", "-sdk", "macosx", "metal", "-c", metalPath, "-o", airPath)
+	if out, err := c1.CombinedOutput(); err != nil {
+		return fmt.Errorf("xcrun metal failed (install Metal Toolchain via `xcodebuild -downloadComponent MetalToolchain` or pass -metallib=off): %w\n%s", err, string(out))
+	}
+	c2 := exec.Command("xcrun", "-sdk", "macosx", "metallib", airPath, "-o", libPath)
+	if out, err := c2.CombinedOutput(); err != nil {
+		return fmt.Errorf("xcrun metallib failed: %w\n%s", err, string(out))
 	}
 	return nil
 }

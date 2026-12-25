@@ -133,8 +133,8 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `alloc_buffer`, `write_buffer`, `read_buffer`, `buffer_stats`, `save_buffer` (`.bin` / `.npy`), `list_buffers`, `dispose_buffer`
 - **Physics & shader `.lamp` plugins**:
   - `load_plugin(path)` — load or hot-reload any `.lamp` plugin bundle (Laminate or MSL shader) and refresh open views
-  - `compile_lay(bundle, path | source)` — invoke `lam compile -target lamp` and hot-load the resulting `.lamp` bundle
-  - `compile_shader(bundle, msl, entry?, tone_map?, exposure?, animate?, idle_samples?, uniforms?, out_path?)` — compile raw MSL into a `.lamp` bundle (`manifest.json` + `kernels.metal`), load it into the Stage Hub, and hot-reload open views
+  - `compile_lay(bundle, path | source)` — invoke `lam compile -target lamp` (precompiling `kernels.metallib` when Xcode Metal Toolchain is installed, plus bundled `pso.metallib` binary archive) and hot-load the resulting `.lamp` bundle
+  - `compile_shader(bundle, msl | metallib_path, entry?, tone_map?, exposure?, animate?, idle_samples?, uniforms?, out_path?)` — compile raw MSL (or package an existing precompiled `.metallib`) into a `.lamp` bundle with bundled `pso.metallib`, load it into the Stage Hub, and hot-reload open views
   - `list_kernels`, `run_kernel` (Metal or C99)
 - **Multi-window display**:
   - `open_view_kernel(id?, title?, width?, height?, focus?, bundle, kernel, buffers, params, render?, camera?, camera_paths?, quality?, hud?)`

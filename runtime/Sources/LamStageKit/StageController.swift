@@ -106,6 +106,7 @@ public struct StageLoadedLampSummary: Sendable {
     public let sourceDirectory: String?
     public let kernels: [String]
     public let stageCount: Int
+    public let isPrecompiled: Bool
 
     public func toDictionary() -> [String: Any] {
         var d: [String: Any] = [
@@ -114,6 +115,7 @@ public struct StageLoadedLampSummary: Sendable {
             "detail": detail,
             "kernels": kernels,
             "stageCount": stageCount,
+            "precompiled": isPrecompiled,
         ]
         if let sourceDirectory { d["pluginDir"] = sourceDirectory }
         return d
@@ -250,7 +252,8 @@ public final class StageController: @unchecked Sendable {
                 detail: "\(ks.count) kernel\(ks.count == 1 ? "" : "s")\(preview.isEmpty ? "" : " · \(preview)")",
                 sourceDirectory: b.sourceDirectory,
                 kernels: ks,
-                stageCount: b.pipelines.count
+                stageCount: b.pipelines.count,
+                isPrecompiled: b.isPrecompiled
             ))
         }
         for s in shaderLamps.allShaderLamps() {
@@ -260,7 +263,8 @@ public final class StageController: @unchecked Sendable {
                 detail: "entry: \(s.manifest.entry)\(s.manifest.animate ? " · live" : "")",
                 sourceDirectory: s.sourceDirectory,
                 kernels: [s.manifest.entry],
-                stageCount: 1
+                stageCount: 1,
+                isPrecompiled: s.isPrecompiled
             ))
         }
         return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -279,7 +283,8 @@ public final class StageController: @unchecked Sendable {
                 detail: "entry: \(loaded.manifest.entry)\(loaded.manifest.animate ? " · live" : "")",
                 sourceDirectory: loaded.sourceDirectory,
                 kernels: [loaded.manifest.entry],
-                stageCount: 1
+                stageCount: 1,
+                isPrecompiled: loaded.isPrecompiled
             )
         } else {
             let loaded = try loader.loadPlugin(directory: canon)
@@ -293,7 +298,8 @@ public final class StageController: @unchecked Sendable {
                 detail: "\(ks.count) kernel\(ks.count == 1 ? "" : "s")\(preview.isEmpty ? "" : " · \(preview)")",
                 sourceDirectory: loaded.sourceDirectory,
                 kernels: ks,
-                stageCount: loaded.pipelines.count
+                stageCount: loaded.pipelines.count,
+                isPrecompiled: loaded.isPrecompiled
             )
         }
     }
@@ -819,10 +825,11 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "compile_shader",
-                description: "Compile an MSL compute shader into a .lamp plugin bundle (manifest.json + kernels.metal), load it into lam-stage, and hot-reload any open views using that bundle.",
+                description: "Compile an MSL compute shader (or package a precompiled .metallib) into a .lamp plugin bundle with bundled binary archive, load it into lam-stage, and hot-reload any open views using that bundle.",
                 properties: [
                     "bundle": ["type": "string", "description": "Plugin bundle name (e.g. 'wave_field' or 'hull_slice')."],
-                    "msl": ["type": "string", "description": "Metal Shading Language compute shader source. Prelude with LamPaneFrame, lam_ray_dir, lam_viridis, lam_coolwarm, lam_turbo is auto-prepended unless raw=true."],
+                    "msl": ["type": "string", "description": "Metal Shading Language compute shader source (mutually exclusive with metallib_path)."],
+                    "metallib_path": ["type": "string", "description": "Path to an existing precompiled .metallib binary (mutually exclusive with msl)."],
                     "entry": ["type": "string", "description": "Compute kernel entry function name (default 'shade')."],
                     "raw": ["type": "boolean", "description": "If true, do not prepend standard LamPaneFrame prelude."],
                     "uniforms": ["type": "array", "items": ["type": "number"], "description": "Optional default float32 uniforms stored in the .lamp manifest."],
@@ -832,7 +839,7 @@ public final class StageController: @unchecked Sendable {
                     "idle_samples": ["type": "integer", "description": "Progressive R2 SSAA sample count when static (default 8)."],
                     "out_path": ["type": "string", "description": "Optional output .lamp directory path within approved roots (defaults to stage cache plugins dir)."],
                 ],
-                required: ["bundle", "msl"]
+                required: ["bundle"]
             ),
             toolDef(
                 name: "list_kernels",
@@ -1335,9 +1342,6 @@ public final class StageController: @unchecked Sendable {
         guard let bundleName = args["bundle"] as? String, !bundleName.isEmpty else {
             throw LamHostError.invalidRequest("compile_shader requires 'bundle'")
         }
-        guard let msl = args["msl"] as? String else {
-            throw LamHostError.invalidRequest("compile_shader requires 'msl'")
-        }
         let entry = (args["entry"] as? String) ?? "shade"
         let raw = (args["raw"] as? Bool) ?? false
         let uniforms = ((args["uniforms"] as? [NSNumber]) ?? []).map { $0.floatValue }
@@ -1348,6 +1352,34 @@ public final class StageController: @unchecked Sendable {
         let outDir = try resolveShaderLampOutDir(bundleName: bundleName, explicitOutPath: args["out_path"] as? String)
 
         let tid = "shader_\(bundleName)"
+        if let metallibPath = args["metallib_path"] as? String, !metallibPath.isEmpty {
+            let resolved = try buffers.resolveApprovedPath(metallibPath)
+            _ = progress.start(id: tid, title: "Loading \(bundleName).lamp", detail: "precompiled metallib")
+            do {
+                let loaded = try shaderLamps.packagePrecompiledMetallibLamp(
+                    bundleName: bundleName,
+                    metallibPath: resolved,
+                    entry: entry,
+                    toneMap: toneMap,
+                    exposure: exposure,
+                    animate: animate,
+                    idleSamples: idleSamples,
+                    defaultUniforms: uniforms,
+                    outDir: outDir
+                )
+                views.reloadShaderLamp(loaded)
+                refreshEnvironmentDiscovery()
+                progress.finish(id: tid, detail: String(format: "precompiled · %.1f ms", loaded.compiled.compileMs))
+                return .json(loaded.toDictionary())
+            } catch {
+                progress.finish(id: tid, detail: "load error", isError: true)
+                throw error
+            }
+        }
+
+        guard let msl = args["msl"] as? String else {
+            throw LamHostError.invalidRequest("compile_shader requires 'msl' or 'metallib_path'")
+        }
         _ = progress.start(id: tid, title: "Compiling \(bundleName).lamp", detail: "Metal MSL (\(entry))")
         do {
             let loaded = try shaderLamps.compileAndLoadLamp(
@@ -1415,7 +1447,14 @@ public final class StageController: @unchecked Sendable {
             throw LamHostError.metalFailure("lam compile failed (exit \(exitCode)):\n\(stderr)\n\(stdout)")
         }
 
-        let loaded = try loadLamp(directory: outDir.path)
+        var loaded = try loadLamp(directory: outDir.path)
+        // Bundle GPU-compiled MTLBinaryArchive (`pso.metallib`) inside the `.lamp` so subsequent loads are instant
+        if let rawBundle = loader.bundle(named: loaded.name),
+           !FileManager.default.fileExists(atPath: outDir.appendingPathComponent("pso.metallib").path) {
+            if (try? loader.writeBundledBinaryArchive(for: outDir.path, stageNames: rawBundle.manifest.allStageNames)) != nil {
+                loaded = try loadLamp(directory: outDir.path)
+            }
+        }
         progress.finish(id: tid, detail: String(format: "%.0f ms · %d kernels", compileMs, loaded.kernels.count))
         var res = loaded.toDictionary()
         res["compileMs"] = compileMs

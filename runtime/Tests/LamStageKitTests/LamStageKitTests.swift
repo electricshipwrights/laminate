@@ -599,7 +599,9 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertEqual(compObj["kind"] as? String, "msl_shader")
         XCTAssertTrue(FileManager.default.fileExists(atPath: lampOut + "/manifest.json"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: lampOut + "/kernels.metal"))
-        XCTAssertTrue(controller.listLoadedLamps().contains { $0.name == "solid_color" })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lampOut + "/pso.metallib"))
+        XCTAssertEqual(compObj["precompiled"] as? Bool, true)
+        XCTAssertTrue(controller.listLoadedLamps().contains { $0.name == "solid_color" && $0.isPrecompiled })
 
         // 2. Open view directly from the loaded shader .lamp (no inline msl needed!)
         let openRes = await controller.callTool(name: "open_view_shader", arguments: [

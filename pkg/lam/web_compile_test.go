@@ -52,8 +52,9 @@ kernel def quad_energy[N](xs: Buf[F64, N], scale: F64): F64 = {
 	outDir := t.TempDir()
 	buildPlugin := runtime.GOOS == "darwin"
 	wb, err := WriteWebBundle([]*ast.Corpus{c}, CompileWebOptions{
-		BundleName:  "web_m1",
-		BuildPlugin: buildPlugin,
+		BundleName:      "web_m1",
+		BuildPlugin:     buildPlugin,
+		KeepMetalSource: true,
 	}, outDir)
 	if err != nil {
 		t.Fatalf("WriteWebBundle failed: %v", err)
