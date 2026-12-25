@@ -910,7 +910,7 @@ extension StageController {
     /// - Parameter trustWorkspaceFile: Must be `false` for untrusted MCP callers so a workspace JSON cannot
     ///   self-expand approved roots, load unapproved `.lamp` dylibs, or read unapproved meshes/watched files.
     ///   Interactive GUI file-picker loads pass `trustWorkspaceFile: true`.
-    public func loadWorkspace(from path: String, trustWorkspaceFile: Bool = false) async throws -> [String: Any] {
+    public func loadWorkspace(from path: String, trustWorkspaceFile: Bool = false) async throws -> StageWorkspaceLoadSummary {
         let canon = trustWorkspaceFile
             ? LamBufferTable.canonicalPath(path)
             : (try buffers.resolveApprovedPath(path))
@@ -1027,15 +1027,15 @@ extension StageController {
         }
 
         progress.finish(id: tid, detail: "\(restoredPlugins) plugins · \(restoredViews) views")
-        return [
-            "path": canon,
-            "projectRoots": restoredRoots,
-            "pluginsRestored": restoredPlugins,
-            "viewsRestored": restoredViews,
-            "cameraGroups": snap.cameraLinks.count,
-            "watchesRestored": restoredWatches,
-            "skippedUnapproved": skippedUnapproved,
-        ]
+        return StageWorkspaceLoadSummary(
+            path: canon,
+            projectRoots: restoredRoots,
+            pluginsRestored: restoredPlugins,
+            viewsRestored: restoredViews,
+            cameraGroups: snap.cameraLinks.count,
+            watchesRestored: restoredWatches,
+            skippedUnapproved: skippedUnapproved
+        )
     }
 
     private func handleSaveWorkspace(_ args: [String: Any]) throws -> StageToolResult {
@@ -1058,6 +1058,6 @@ extension StageController {
         }
         let resolved = try buffers.resolveApprovedPath(path)
         let summary = try await loadWorkspace(from: resolved, trustWorkspaceFile: false)
-        return .json(summary)
+        return .json(summary.toDictionary())
     }
 }

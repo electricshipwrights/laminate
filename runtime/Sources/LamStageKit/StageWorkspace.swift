@@ -109,3 +109,25 @@ public struct StageWorkspaceSnapshot: Codable, Sendable {
         self.watches = watches
     }
 }
+
+public struct StageWorkspaceLoadSummary: Sendable {
+    public let path: String
+    public let projectRoots: Int
+    public let pluginsRestored: Int
+    public let viewsRestored: Int
+    public let cameraGroups: Int
+    public let watchesRestored: Int
+    public let skippedUnapproved: Int
+
+    public func toDictionary() -> [String: Any] {
+        [
+            "path": path,
+            "projectRoots": projectRoots,
+            "pluginsRestored": pluginsRestored,
+            "viewsRestored": viewsRestored,
+            "cameraGroups": cameraGroups,
+            "watchesRestored": watchesRestored,
+            "skippedUnapproved": skippedUnapproved,
+        ]
+    }
+}
