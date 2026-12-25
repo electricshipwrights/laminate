@@ -1,0 +1,96 @@
+name: release-stage
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'runtime/**'
+      - 'cmd/lam/**'
+      - 'pkg/lam/**'
+      - 'scripts/build_stage_app.sh'
+      - 'scripts/make_stage_icon.swift'
+      - '.github/workflows/release-stage.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: release-stage-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-stage-app:
+    name: Build & Publish Laminate Stage.app (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build & package Laminate Stage.app
+        env:
+          OUT_DIR: ${{ runner.temp }}/stage-dist
+          VERSION: 0.1.${{ github.run_number }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          COMMIT_SHA: ${{ github.sha }}
+          PACKAGE_RELEASE_ASSETS: "1"
+          UPDATE_PUBLIC_KEY: ${{ secrets.STAGE_UPDATE_ED25519_PUBKEY }}
+          UPDATE_PRIVATE_KEY: ${{ secrets.STAGE_UPDATE_ED25519_KEY }}
+          DOWNLOAD_BASE_URL: https://github.com/${{ github.repository }}/releases/download/stage-latest
+          FEED_URL: https://github.com/${{ github.repository }}/releases/download/stage-latest/update.json
+        run: |
+          chmod +x scripts/build_stage_app.sh
+          ./scripts/build_stage_app.sh
+
+      - name: Publish rolling stage-latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT_DIR: ${{ runner.temp }}/stage-dist
+          VERSION: 0.1.${{ github.run_number }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          SHORT="${SHORT_SHA:0:8}"
+          ZIP_FILE="$(ls "$OUT_DIR"/LaminateStage-*.zip | head -n 1)"
+          NOTES_FILE="$OUT_DIR/release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## Laminate Stage v${VERSION} (\`${SHORT}\`)
+
+          Automated macOS arm64 build from \`main\` (includes bundled \`lam\` compiler + built-in auto-updater).
+
+          ### Quick Install (recommended — avoids macOS quarantine prompt)
+          \`\`\`bash
+          curl -fsSL https://github.com/${{ github.repository }}/releases/download/stage-latest/install.sh | bash
+          open -a "Laminate Stage"
+          \`\`\`
+
+          ### Manual Install
+          1. Download \`$(basename "$ZIP_FILE")\` and unzip **Laminate Stage.app** into \`/Applications\`.
+          2. First launch only (ad-hoc signed): \`xattr -dr com.apple.quarantine "/Applications/Laminate Stage.app"\`.
+          3. Future updates are delivered automatically inside the app (**Laminate Stage → Check for Updates…**).
+          EOF
+
+          NEW_ZIP_NAME="$(basename "$ZIP_FILE")"
+          if gh release view stage-latest >/dev/null 2>&1; then
+            # Upload the new zip first so update.json never points at a missing asset,
+            # then publish update.json + install.sh, and prune older zip assets last.
+            gh release upload stage-latest "$ZIP_FILE" --clobber
+            gh release upload stage-latest "$OUT_DIR/update.json" "$OUT_DIR/install.sh" --clobber
+            gh release edit stage-latest \
+              --title "Laminate Stage v${VERSION}" \
+              --notes-file "$NOTES_FILE" \
+              --target "$GITHUB_SHA"
+            for old in $(gh release view stage-latest --json assets --jq '.assets[].name' | grep '^LaminateStage-.*\.zip$' || true); do
+              if [ "$old" != "$NEW_ZIP_NAME" ]; then
+                gh release delete-asset stage-latest "$old" --yes || true
+              fi
+            done
+          else
+            gh release create stage-latest \
+              "$ZIP_FILE" "$OUT_DIR/update.json" "$OUT_DIR/install.sh" \
+              --title "Laminate Stage v${VERSION}" \
+              --notes-file "$NOTES_FILE" \
+              --target "$GITHUB_SHA"
+          fi
