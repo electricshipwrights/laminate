@@ -2982,6 +2982,63 @@ func (p *scalaLayParser) buildSolverSend(tok scalaToken, mName string, callTArgs
 		res.CallTypeArgs = callTArgs
 		return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)
 
+	case "solves":
+		if len(clauses) < 2 {
+			return Expr{}, p.errAt(tok, "'Solver.solves(xStar, resTol, maxIters) { x => ... }' expects '(xStar, resTol, maxIters)' followed by a residual closure")
+		}
+		c0Exprs, c0Names, namedCnt0 := extractArgExprsAndNames(clauses[0])
+		c1Exprs, c1Names, namedCnt1 := extractArgExprsAndNames(clauses[1])
+		if len(c0Exprs) != 3 || len(c1Exprs) != 1 || len(c1Names) > 0 {
+			return Expr{}, p.errAt(tok, "'Solver.solves(xStar, resTol, maxIters) { x => ... }' expects 3 arguments and 1 residual closure")
+		}
+		if len(c0Names) > 0 {
+			var err error
+			c0Exprs, err = ReorderNamedArgs([]string{"xStar", "resTol", "maxIters"}, c0Exprs, c0Names, "Solver.solves")
+			if err != nil {
+				return Expr{}, p.errAt(tok, "%s", err.Error())
+			}
+		}
+		fnArg := p.untupleLambdaForUnaryCombinator(c1Exprs[0])
+		res := p.withSpan(MakePrimSend(DialectScala, OpLaySolves, &c0Exprs[0], c0Exprs[1], c0Exprs[2], fnArg), tok)
+		res.NamedArgCount = namedCnt0 + namedCnt1
+		res.CallTypeArgs = callTArgs
+		return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)
+
+	case "loop":
+		if len(clauses) < 2 {
+			return Expr{}, p.errAt(tok, "'Solver.loop(state0, steps) { (st, k) => ... }' expects '(state0, steps)' followed by a step closure")
+		}
+		c0Exprs, c0Names, namedCnt0 := extractArgExprsAndNames(clauses[0])
+		c1Exprs, c1Names, namedCnt1 := extractArgExprsAndNames(clauses[1])
+		if (len(c0Exprs) != 2 && len(c0Exprs) != 3) || len(c1Exprs) != 1 || len(c1Names) > 0 {
+			return Expr{}, p.errAt(tok, "'Solver.loop(state0, steps[, checkpoints]) { (st, k) => ... }' expects 2 (or 3) arguments and 1 step closure")
+		}
+		if len(c0Names) > 0 {
+			var err error
+			if len(c0Exprs) == 2 {
+				c0Exprs, err = ReorderNamedArgs([]string{"state0", "steps"}, c0Exprs, c0Names, "Solver.loop")
+			} else {
+				c0Exprs, err = ReorderNamedArgs([]string{"state0", "steps", "checkpoints"}, c0Exprs, c0Names, "Solver.loop")
+			}
+			if err != nil {
+				return Expr{}, p.errAt(tok, "%s", err.Error())
+			}
+		}
+		var cpExpr Expr
+		if len(c0Exprs) == 3 {
+			cpExpr = c0Exprs[2]
+		} else {
+			cpInt := int64(16)
+			if c0Exprs[1].Kind == ExprInt && c0Exprs[1].IntVal >= 1 && c0Exprs[1].IntVal <= 16 {
+				cpInt = c0Exprs[1].IntVal
+			}
+			cpExpr = p.withSpan(Expr{Kind: ExprInt, IntVal: cpInt}, tok)
+		}
+		res := p.withSpan(MakePrimSend(DialectScala, OpLayLoop, &c0Exprs[0], c0Exprs[1], cpExpr, c1Exprs[0]), tok)
+		res.NamedArgCount = namedCnt0 + namedCnt1
+		res.CallTypeArgs = callTArgs
+		return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)
+
 	case "evolve", "evolveCheckpointed":
 		if len(clauses) < 2 {
 			return Expr{}, p.errAt(tok, "'Solver.%s(state0, steps, checkpoints) { s => ... }' expects '(state0, steps, checkpoints)' followed by a step closure", mName)
@@ -3038,7 +3095,7 @@ func (p *scalaLayParser) buildSolverSend(tok scalaToken, mName string, callTArgs
 		return p.applySubsequentClausesAsIndexing(res, clauses[2:], tok)
 
 	default:
-		return Expr{}, p.errAt(tok, "unknown Solver method 'Solver.%s' (expected 'luSolve', 'pcg', 'bicgstab', 'converge', or 'evolve')", mName)
+		return Expr{}, p.errAt(tok, "unknown Solver method 'Solver.%s' (expected 'luSolve', 'pcg', 'bicgstab', 'converge', 'solves', 'loop', or 'evolve')", mName)
 	}
 }
 

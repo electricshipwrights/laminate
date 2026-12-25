@@ -18,7 +18,7 @@ Constructs lower at compile time to flat scalar SSA registers, zero-copy pull vi
 | **Type annotations (`: T`, `[M, N]`)** | **Forbidden** (except nominal receiver tags on `extension (x: Tag)`) | **Required** on all `case class`, `def`, `kernel def`, and `extension` headers |
 | **`kernel def`, `@grad`, & `grad f`** | **Forbidden** (`.lam` never depends on `.lay`) | **Allowed** (adjoints synthesized in memory; `lam grad foo.lay` dumps `.lay` AD code; hand-written `grad f { ... }` overrides generation) |
 | **Values & collections** | Scalars, `(a, b)` tuples, `case class`es, fixed-size `Arr` & `(0 until K)` (`K` integer literal) | Value types + `Arr[T, K]`, `View[T, N]`, `Buf[T, N]`, `Buf2D[T, M, N]`, container `case class`es (`VOFState[C]`) |
-| **Looping & solvers** | Bounded register folds & implicit equation AD: `(0 until K).foldLeft(init) { ... }`, `scan(init)`, `x.solves(resTol) { s => ... }` | Recognized associative GPU tree reductions (`fold`, `sum`, `reduce2d`), `scatterAdd`, and `Solver.{luSolve, pcg, bicgstab, converge, evolve}` |
+| **Looping & solvers** | Bounded register folds & implicit equation AD: `(0 until K).foldLeft(init) { ... }`, `scan(init)`, `x.solves(resTol) { s => ... }` | Recognized associative GPU tree reductions (`fold`, `sum`, `reduce2d`), `scatterAdd`, and `Solver.{luSolve, pcg, bicgstab, converge, solves, loop, evolve}` |
 | **Precision** | Polymorphic per specialized `.lay` call site; explicit `.toF64` / `.toF32` conversions | Concrete `F32`, `F64`, `I32`, `Bool` (or bounded `[T: Float]`), with expected-type float literal inference |
 | **Synchronization & DRAM** | `0` DRAM allocations, `0` barriers (`O(1)` per-thread registers) | Explicit in types: `View` = `0` DRAM / `0` dispatches; `Buf` / `Buf2D` = materialized DRAM buffer |
 | **`lam stats` ledger** | `L_static` + `W_dyn` (per-thread ALU / SFU / `df64` ops) | Dispatches (`min..max` across stage `if/else`), DRAM bytes read/written, peak scratch & checkpoint RAM |
@@ -334,6 +334,8 @@ To prevent both hidden multi-dispatch DRAM blowups on stencils and accidental re
 | **Dense Linear Solve** | `Solver.luSolve(aMat, rhs): Buf[F64, N]` | Solves $A x = b$ for a dense `F64` matrix (§5.6). **yes**. |
 | **Krylov Linear Solves** | `Solver.pcg(rhs, x0, tol, maxIters)(operator = ..., precond = ...): Buf[T, N]`<br>`Solver.bicgstab(rhs, x0, tol, maxIters)(operator = ..., precond = ...): Buf[T, N]` | Matrix-free iterative linear solves (§5.6). **yes**. |
 | **Implicit Fixed Point** | `Solver.converge(x0, tol, maxIters) { x => ... }: X` | Iterates a step until it converges (§5.6). **yes**. |
+| **Decoupled Root IFT** | `Solver.solves(xStar, resTol, maxIters) { x => ... }: X` | Certifies $r(x^*) = 0$ and differentiates via single-tape IFT without taping the primal solver (§5.6). **yes** (`xStar`: **zero**). |
+| **Bounded Stage Loop** | `Solver.loop(state0, steps) { (st, k) => ... }: S` | Runs a runtime `for` loop (`0 <= k < steps`) with `1x` codegen and Revolve `@grad` (§5.6). **yes**. |
 | **Checkpointed Time Loop** | `Solver.evolve(state0, steps, checkpoints) { s => ... }: S` | Runs a fixed number of time steps with bounded gradient memory (§5.6). **yes**. |
 | **Stage Conditional** | `if (cond) branchA else branchB` | Host-dispatched conditional over scalar `cond: Bool` (non-`View` return type); `Tape` records `cond` bit + taken branch's tape, and `bwd` runs only the taken branch's adjoint. **yes**. |
 
@@ -376,6 +378,13 @@ All solvers raise `FAULT_NOCONVERGE` when they fail, and none of the iterative o
 - A failure to converge in either the primal or the adjoint solve faults.
 
 **`Solver.converge(x0, tol, maxIters) { x => (xNext, relRes) }`** repeats the step until its `F64` relative residual satisfies `relRes <= tol`. `Tape` keeps only $x^*$. `bwd` uses the Implicit Function Theorem, solving $(I - J_x^T)\lambda = \bar{x}^*$ with `bicgstab` at a tolerance no looser than `tol`.
+
+**`Solver.solves(xStar, resTol, maxIters) { x => residual(x) }`** decouples arbitrary primal root-finders from stage-level IFT differentiation over any pure-float state `X` (scalars, value `case class`es, `Buf`/`Buf2D`, pure-float container `case class`es, or tuples thereof).
+- The primal and `fwd` evaluate `r = residual(xStar)` once, verify the Euclidean L2 norm $\|r\|_2 = \sqrt{\sum_i r_i^2} \le \text{resTol}$ in `F64` (raising `FAULT_NOCONVERGE` if $\|r\|_2 > \text{resTol}$, non-finite, `resTol < 0`, or `maxIters <= 0`), and return `xStar` unchanged.
+- `Tape` stores only `xStar` and `residual`'s captured inputs (`dxStar = 0`), so any upstream helper that produced `xStar` (e.g. safeguarded multi-vector Anderson mixing with `I32` counters and history rings) is neither taped nor differentiated.
+- `bwd` evaluates `residual`'s forward tape once at `xStar` (caching local intermediates such as `luSolve` factors), solves $J_x(x^*)^T \lambda = -\bar{x}^*$ matrix-free via `Solver.bicgstab` within `maxIters` iterations, and propagates $+\lambda$ into `residual`'s active outer parameters.
+
+**`Solver.loop(state0, steps) { (st, k) => nextSt }`** (also accepting `{ st => nextSt }` and an optional 3rd compile-time `checkpoints` literal) executes a bounded runtime host `for` loop (`k: I32` in `0 .. steps - 1`) over any state `S` (including `I32`/`Bool` fields), emitting `1x` non-unrolled stage code. `steps == 0` returns `state0` (`0` dispatches, `0` faults); `steps < 0` raises `FAULT_OOB`. Under `@grad`, it uses `Solver.evolve`'s Revolve checkpoint replay while preserving exact `k` at every forward and replayed backward step.
 
 **`Solver.evolve(state0, steps, checkpoints) { s => ... }`** applies a step `S => S` a total of `steps: I32` times. `checkpoints` is an integer literal.
 - The primal alternates between two buffers and stores no snapshots.

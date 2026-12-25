@@ -359,6 +359,38 @@ func (t LayType) HasOnlyFloatLeaves() bool {
 	return false
 }
 
+// layTypeIsPureFloatSolvesState reports whether `t` is a valid `Solver.solves` root/residual state
+// (pure-float scalars, Arrs, value case classes, 1D/2D runtime buffers of pure-float value elements,
+// pure-float container case classes, or tuples thereof, with zero I32/Bool/opaque leaves).
+func layTypeIsPureFloatSolvesState(t LayType) bool {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32, LayF64, LayFloatLit:
+		return true
+	case LayTypeVar:
+		return t.VarBound == ScalaBoundFloat
+	case LayArr:
+		return t.Elem != nil && t.Elem.IsValueType() && t.Elem.HasOnlyFloatLeaves()
+	case LayBuf, LayBuf2D:
+		return t.Elem != nil && t.Elem.IsValueType() && t.Elem.HasOnlyFloatLeaves()
+	case LayTuple:
+		for _, el := range t.Elems {
+			if !layTypeIsPureFloatSolvesState(el) {
+				return false
+			}
+		}
+		return len(t.Elems) > 0
+	case LayStruct, LayContainer:
+		for _, f := range t.Fields {
+			if !layTypeIsPureFloatSolvesState(f.Type) {
+				return false
+			}
+		}
+		return len(t.Fields) > 0
+	}
+	return false
+}
+
 // ReceiverHead returns the nominal receiver tag used for `(ReceiverType, methodName)` extension coherence & lookup.
 func (t LayType) ReceiverHead() string {
 	t = t.Deref()

@@ -3198,8 +3198,9 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			sub := indent + "    "
 			fmt.Fprintf(sb, "%slet _tol = Double(bitPattern: _lamLoadHost(_hostBuf, offset: %d, as: UInt64.self))\n", sub, st.TolOff)
 			fmt.Fprintf(sb, "%slet _maxIt = Int(_lamLoadHost(_hostBuf, offset: %d, as: Int32.self))\n", sub, st.MaxItOff)
-			fmt.Fprintf(sb, "%svar _cflt: UInt32 = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self) | _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n",
+			fmt.Fprintf(sb, "%slet _paramFlt: UInt32 = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self) | _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n",
 				sub, st.TolFltOff, st.MaxItFltOff)
+			fmt.Fprintf(sb, "%svar _cflt: UInt32 = _paramFlt\n", sub)
 			emitCopyConvSlots := func(ind string, fromKind, toKind string, addFlt bool, extraFltExpr string) {
 				// Stage any slot In* that is read by a later slot's Next* so parallel updates never clobber aliased slots.
 				stagedBuf := map[string]string{}
@@ -3321,28 +3322,57 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			}
 			emitCopyConvSlots(sub, "init", "in", true, "")
 			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _cflt)\n", sub)
-			fmt.Fprintf(sb, "%svar _conv = false\n", sub)
-			fmt.Fprintf(sb, "%sif !_tol.isFinite || _tol < 0.0 || _maxIt < 0 {\n%s    _cflt |= LaminateFault.noConverge.rawValue\n", sub, sub)
-			fmt.Fprintf(sb, "%s} else if (_cflt & (LaminateFault.nonfinite.rawValue | LaminateFault.noConverge.rawValue)) == 0 {\n", sub)
-			sub2 := sub + "    "
-			fmt.Fprintf(sb, "%sfor _ in 0..<_maxIt {\n", sub2)
-			sub3 := sub2 + "    "
-			fmt.Fprintf(sb, "%slet _savedFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
-			fmt.Fprintf(sb, "%s_lamStoreHost(_faultBuf, offset: 0, value: UInt32(0))\n", sub3)
-			g.emitSwiftDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub3, true, dispSeq)
-			fmt.Fprintf(sb, "%stry _flushGPU()\n", sub3)
-			fmt.Fprintf(sb, "%slet _stepFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
-			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _savedFlt)\n", sub3)
-			fmt.Fprintf(sb, "%sif _stepFlt != 0 { _cflt |= _stepFlt; break }\n", sub3)
-			fmt.Fprintf(sb, "%slet _res = Double(bitPattern: _lamLoadHost(_hostBuf, offset: %d, as: UInt64.self))\n", sub3, st.ResOff)
-			fmt.Fprintf(sb, "%slet _resFlt = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", sub3, st.ResFltOff)
-			emitCopyConvSlots(sub3, "next", "in", true, "")
-			fmt.Fprintf(sb, "%s_cflt |= _resFlt\n", sub3)
-			fmt.Fprintf(sb, "%sif !_res.isFinite { _cflt |= LaminateFault.nonfinite.rawValue | LaminateFault.noConverge.rawValue; break }\n", sub3)
-			fmt.Fprintf(sb, "%sif _resFlt == 0 && _res <= _tol { _conv = true; break }\n", sub3)
-			fmt.Fprintf(sb, "%s}\n", sub2)
-			fmt.Fprintf(sb, "%sif !_conv { _cflt |= LaminateFault.noConverge.rawValue }\n", sub2)
-			fmt.Fprintf(sb, "%s}\n", sub)
+			if st.ConvIsSolves {
+				fmt.Fprintf(sb, "%sif _paramFlt == 0 {\n", sub)
+				sub2 := sub + "    "
+				fmt.Fprintf(sb, "%sif !_tol.isFinite || _tol < 0.0 || _maxIt <= 0 {\n%s    _cflt |= LaminateFault.noConverge.rawValue\n", sub2, sub2)
+				fmt.Fprintf(sb, "%s} else if (_cflt & (LaminateFault.nonfinite.rawValue | LaminateFault.noConverge.rawValue)) == 0 {\n", sub2)
+				sub3 := sub2 + "    "
+				fmt.Fprintf(sb, "%slet _savedFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+				fmt.Fprintf(sb, "%s_lamStoreHost(_faultBuf, offset: 0, value: UInt32(0))\n", sub3)
+				g.emitSwiftDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub3, true, dispSeq)
+				fmt.Fprintf(sb, "%stry _flushGPU()\n", sub3)
+				fmt.Fprintf(sb, "%svar _stepFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+				fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _savedFlt)\n", sub3)
+				for _, sl := range st.ConvSlots {
+					if !sl.IsBuf && sl.NextFltOff >= 0 {
+						fmt.Fprintf(sb, "%s_stepFlt |= _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", sub3, sl.NextFltOff)
+					}
+				}
+				fmt.Fprintf(sb, "%sif _stepFlt != 0 {\n%s    _cflt |= _stepFlt\n%s} else {\n", sub3, sub3, sub3)
+				sub4 := sub3 + "    "
+				fmt.Fprintf(sb, "%slet _res = Double(bitPattern: _lamLoadHost(_hostBuf, offset: %d, as: UInt64.self))\n", sub4, st.ResOff)
+				fmt.Fprintf(sb, "%slet _resFlt = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", sub4, st.ResFltOff)
+				fmt.Fprintf(sb, "%s_cflt |= _resFlt\n", sub4)
+				fmt.Fprintf(sb, "%sif !_res.isFinite { _cflt |= LaminateFault.nonfinite.rawValue | LaminateFault.noConverge.rawValue }\n", sub4)
+				fmt.Fprintf(sb, "%selse if _resFlt == 0 && !(_res <= _tol) { _cflt |= LaminateFault.noConverge.rawValue }\n", sub4)
+				fmt.Fprintf(sb, "%s}\n", sub3)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%s}\n", sub)
+			} else {
+				fmt.Fprintf(sb, "%svar _conv = false\n", sub)
+				fmt.Fprintf(sb, "%sif !_tol.isFinite || _tol < 0.0 || _maxIt < 0 {\n%s    _cflt |= LaminateFault.noConverge.rawValue\n", sub, sub)
+				fmt.Fprintf(sb, "%s} else if (_cflt & (LaminateFault.nonfinite.rawValue | LaminateFault.noConverge.rawValue)) == 0 {\n", sub)
+				sub2 := sub + "    "
+				fmt.Fprintf(sb, "%sfor _ in 0..<_maxIt {\n", sub2)
+				sub3 := sub2 + "    "
+				fmt.Fprintf(sb, "%slet _savedFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+				fmt.Fprintf(sb, "%s_lamStoreHost(_faultBuf, offset: 0, value: UInt32(0))\n", sub3)
+				g.emitSwiftDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureLazyBuf, dimI32Expr, sub3, true, dispSeq)
+				fmt.Fprintf(sb, "%stry _flushGPU()\n", sub3)
+				fmt.Fprintf(sb, "%slet _stepFlt = _lamLoadHost(_faultBuf, offset: 0, as: UInt32.self)\n", sub3)
+				fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _savedFlt)\n", sub3)
+				fmt.Fprintf(sb, "%sif _stepFlt != 0 { _cflt |= _stepFlt; break }\n", sub3)
+				fmt.Fprintf(sb, "%slet _res = Double(bitPattern: _lamLoadHost(_hostBuf, offset: %d, as: UInt64.self))\n", sub3, st.ResOff)
+				fmt.Fprintf(sb, "%slet _resFlt = _lamLoadHost(_hostBuf, offset: %d, as: UInt32.self)\n", sub3, st.ResFltOff)
+				emitCopyConvSlots(sub3, "next", "in", true, "")
+				fmt.Fprintf(sb, "%s_cflt |= _resFlt\n", sub3)
+				fmt.Fprintf(sb, "%sif !_res.isFinite { _cflt |= LaminateFault.nonfinite.rawValue | LaminateFault.noConverge.rawValue; break }\n", sub3)
+				fmt.Fprintf(sb, "%sif _resFlt == 0 && _res <= _tol { _conv = true; break }\n", sub3)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%sif !_conv { _cflt |= LaminateFault.noConverge.rawValue }\n", sub2)
+				fmt.Fprintf(sb, "%s}\n", sub)
+			}
 			fmt.Fprintf(sb, "%s_lamOrFault(_faultBuf, _cflt)\n", sub)
 			emitCopyConvSlots(sub, "in", "out", false, "_cflt")
 			fmt.Fprintf(sb, "%s}\n", indent)

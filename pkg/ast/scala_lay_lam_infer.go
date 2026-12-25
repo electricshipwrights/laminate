@@ -2966,6 +2966,91 @@ func (bc *layBodyChecker) checkPrimSend(
 		}
 		return layTypedVal{ty: xt}, nil
 
+	case OpLaySolves:
+		xv, err := bc.checkExpr(e.Receiver, env, expected, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		xt := xv.ty.Deref()
+		if xt.HasView() {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.solves' state cannot be an unmaterialized 'View' ('%s')", xt.String())
+		}
+		if !layTypeIsPureFloatSolvesState(xt) {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.solves' state must have pure-float leaves (buffers, tuples, scalars, or containers without I32/Bool fields), got '%s'", xt.String())
+		}
+		f64Ty := LayType{Kind: LayF64}
+		i32Ty := LayType{Kind: LayI32}
+		tolV, err := bc.checkExpr(&e.Args[0], env, &f64Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(tolV.ty, f64Ty); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'Solver.solves' resTol must have type F64, got '%s'", tolV.ty.String())
+		}
+		maxV, err := bc.checkExpr(&e.Args[1], env, &i32Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(maxV.ty, i32Ty); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'Solver.solves' maxIters must have type I32, got '%s'", maxV.ty.String())
+		}
+		resOut, err := bc.checkLambdaExpr(&e.Args[2], []LayType{xt}, env, &xt, false)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		u, err := unifyLayTypes(resOut, xt)
+		if err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'Solver.solves' residual closure must return '%s', got '%s'", xt.String(), resOut.String())
+		}
+		return layTypedVal{ty: u}, nil
+
+	case OpLayLoop:
+		s0v, err := bc.checkExpr(e.Receiver, env, expected, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		st := s0v.ty.Deref()
+		if st.HasView() {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.loop' state cannot be an unmaterialized 'View' ('%s')", st.String())
+		}
+		i32Ty := LayType{Kind: LayI32}
+		stepsV, err := bc.checkExpr(&e.Args[0], env, &i32Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(stepsV.ty, i32Ty); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'Solver.loop' steps must have type I32, got '%s'", stepsV.ty.String())
+		}
+		cpV, err := bc.checkExpr(&e.Args[1], env, &i32Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if cpV.constInt == nil || *cpV.constInt < 1 {
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'Solver.loop' checkpoints must be a compile-time integer literal >= 1")
+		}
+		lam := &e.Args[2]
+		if lam.Kind != ExprBlock || lam.BlockBody == nil {
+			return layTypedVal{}, bc.errAtExpr(*lam, "expected lambda block '{ st => ... }' or '{ (st, k) => ... }'")
+		}
+		var paramTys []LayType
+		switch len(lam.BlockPars) {
+		case 1:
+			paramTys = []LayType{st}
+		case 2:
+			paramTys = []LayType{st, i32Ty}
+		default:
+			return layTypedVal{}, bc.errAtExpr(*lam, "'Solver.loop' step closure expects 1 parameter '{ st => ... }' or 2 parameters '{ (st, k) => ... }', got %d", len(lam.BlockPars))
+		}
+		stepOut, err := bc.checkLambdaExpr(lam, paramTys, env, &st, false)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		u, err := unifyLayTypes(stepOut, st)
+		if err != nil {
+			return layTypedVal{}, bc.errAtExpr(*lam, "'Solver.loop' step closure must return '%s', got '%s'", st.String(), stepOut.String())
+		}
+		return layTypedVal{ty: u}, nil
+
 	case OpEvolve, OpEvolveCheckpointed:
 		var s0Exp *LayType
 		if op == OpEvolve {

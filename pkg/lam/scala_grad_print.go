@@ -654,6 +654,16 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		maxStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
 		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
 		return fmt.Sprintf("Solver.converge(%s, %s, %s) %s", recvStr, tolStr, maxStr, stepStr)
+	case ast.OpLaySolves:
+		tolStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		maxStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
+		return fmt.Sprintf("Solver.solves(%s, %s, %s) %s", recvStr, tolStr, maxStr, stepStr)
+	case ast.OpLayLoop:
+		stepsStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		cpStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
+		return fmt.Sprintf("Solver.loop(%s, %s, %s) %s", recvStr, stepsStr, cpStr, stepStr)
 	case ast.OpScatterAdd:
 		srcStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
 		fnStr := formatScalaClosure(e.Args[1], indent, curGradName, curTapeName)

@@ -88,8 +88,10 @@ const (
 	OpLuFactor        // cached-LU factorization `Solver.luFactor(aMat) -> (lu, piv)`
 	OpLuSolveFactored // O(N^2) solve `Solver.luSolveFactored(lu, piv, rhs, transpose)`
 	OpPcg        // `rhs pcgFrom:...` / `Solver.pcg(rhs, ...)`
-	OpBicgstab   // `rhs bicgstabFrom:...` / `Solver.bicgstab(rhs, ...)`
-	OpConverge   // `x0 convergeTol:...` / `Solver.converge(x0, ...)`
+	OpBicgstab           // `rhs bicgstabFrom:...` / `Solver.bicgstab(rhs, ...)`
+	OpConverge           // `x0 convergeTol:...` / `Solver.converge(x0, ...)`
+	OpLaySolves          // `Solver.solves(xStar, resTol, maxIters) { x => residual(x) }`
+	OpLayLoop            // `Solver.loop(state0, steps[, checkpoints]) { (st, k) => nextSt }`
 	OpEvolve             // `s0 evolveSteps:...` / `Solver.evolve(s0, ...)`
 	OpEvolveCheckpointed // `Solver.evolveCheckpointed(s0, steps, checkpoints) { s => sNext } -> (sFinal, anchors)`
 	OpEvolveBwd          // `Solver.evolveBwd(anchors, dOut, steps, checkpoints)(stepFwd = ..., stepBwd = ...) -> (dS0, dOuter)`
@@ -211,6 +213,8 @@ func (op PrimOp) IsLayOnly() bool {
 		OpPcg,
 		OpBicgstab,
 		OpConverge,
+		OpLaySolves,
+		OpLayLoop,
 		OpEvolve,
 		OpEvolveCheckpointed,
 		OpEvolveBwd:
@@ -480,6 +484,10 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 		return "Solver.bicgstab"
 	case OpConverge:
 		return "Solver.converge"
+	case OpLaySolves:
+		return "Solver.solves"
+	case OpLayLoop:
+		return "Solver.loop"
 	case OpEvolve:
 		return "Solver.evolve"
 	case OpEvolveCheckpointed:
@@ -822,6 +830,8 @@ var DefaultScalaLayPrimitives = []PrimitiveInfo{
 	{Name: "Solver.pcg", Category: "solver", Effect: "Solver.pcg(rhs, x0, tol, maxIters)(operator=..., precond=...) -> Buf[T, N]", Desc: "Matrix-free Preconditioned Conjugate Gradient (SPD) with zero-tape @grad"},
 	{Name: "Solver.bicgstab", Category: "solver", Effect: "Solver.bicgstab(rhs, x0, tol, maxIters)(operator=..., precond=...) -> Buf[T, N]", Desc: "Matrix-free preconditioned BiCGSTAB (nonsymmetric) with linear-transpose @grad"},
 	{Name: "Solver.converge", Category: "solver", Effect: "Solver.converge(x0, tol, maxIters) { x => (xNext, relRes) } -> S", Desc: "Implicit fixed-point convergence loop with Implicit-Function-Theorem (IFT) @grad"},
+	{Name: "Solver.solves", Category: "solver", Effect: "Solver.solves(xStar, resTol, maxIters) { x => residual(x) } -> S", Desc: "Decoupled root certification with single-tape Implicit-Function-Theorem (IFT) @grad"},
+	{Name: "Solver.loop", Category: "solver", Effect: "Solver.loop(state0, steps) { (st, k) => nextSt } -> S", Desc: "Bounded runtime host-level stage loop with step index k and checkpointed (Revolve) @grad"},
 	{Name: "Solver.evolve", Category: "solver", Effect: "Solver.evolve(state0, steps, checkpoints) { s => sNext } -> S", Desc: "Fixed-step time loop with checkpointed (Revolve) @grad"},
 }
 
@@ -832,7 +842,7 @@ func PrimOpCostUnits(op PrimOp) (int, int, bool) {
 		return 60, 0, true // 3.00
 	case OpMap, OpWithMap, OpTabulate2D, OpFoldLeft, OpFold, OpSum, OpScan, OpIf,
 		OpReduce2D, OpScatterAdd, OpSolves,
-		OpLuSolve, OpLuFactor, OpLuSolveFactored, OpPcg, OpBicgstab, OpConverge, OpEvolve, OpEvolveCheckpointed, OpEvolveBwd:
+		OpLuSolve, OpLuFactor, OpLuSolveFactored, OpPcg, OpBicgstab, OpConverge, OpLaySolves, OpLayLoop, OpEvolve, OpEvolveCheckpointed, OpEvolveBwd:
 		return 30, 0, true // 1.50
 	case OpAdd, OpSub, OpMul, OpNeg, OpToF32, OpToF64,
 		OpEq, OpNe, OpLt, OpGt, OpLe, OpGe, OpNot, OpAnd, OpOr,
