@@ -167,11 +167,8 @@ if mode == "mcp" {
     do {
         let controller = try StageController(config: stageCfg)
         let sockServer = StageSocketServer(socketPath: socketPath, controller: controller, sessionCode: sessionCode)
-        try sockServer.start()
-        _ = try? StageSessionRegistry.register(code: sessionCode, socketPath: socketPath)
-        fputs("[lam-stage] code: \(sessionCode)  socket: \(socketPath)\n", stderr)
 
-        let exePath = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+        let exePath = resolveCurrentExecutablePath()
         let hubController = StageHubWindowController(
             controller: controller,
             sessionCode: sessionCode,
@@ -191,16 +188,27 @@ if mode == "mcp" {
             }
         }
 
+        // Start listening and register the session only after all Hub callbacks are wired.
+        try sockServer.start()
+        _ = try? StageSessionRegistry.register(code: sessionCode, socketPath: socketPath)
+        fputs("[lam-stage] code: \(sessionCode)  socket: \(socketPath)\n", stderr)
+
+        let cleanup: () -> Void = {
+            controller.watcher.stop()
+            StageSessionRegistry.unregister(code: sessionCode)
+            sockServer.stop()
+        }
+
         let appDelegate = StageAppDelegate(
             viewManager: controller.views,
             hubController: hubController,
-            startInBackground: startInBackground
+            startInBackground: startInBackground,
+            onWillTerminate: cleanup
         )
         withExtendedLifetime((appDelegate, hubController, sockServer, controller)) {
             appDelegate.runApp()
         }
-        StageSessionRegistry.unregister(code: sessionCode)
-        sockServer.stop()
+        cleanup()
     } catch {
         StageSessionRegistry.unregister(code: sessionCode)
         fputs("lam-stage gui error: \(error)\n", stderr)

@@ -528,6 +528,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         var hostSlab: MTLBuffer
         let faultBuf: MTLBuffer
         var scratchByBundle: [String: LamScratchContext] = [:]
+        var captureTex: MTLTexture?
 
         init(device: MTLDevice) throws {
             guard let hs = device.makeBuffer(length: 256 * 1024, options: .storageModeShared),
@@ -598,7 +599,8 @@ public final class StageViewRenderer: @unchecked Sendable {
     private var activeRecorder: StageVideoRecorder?
     private var recordingStartedAt: Double = 0
     private var lastRecordedAt: Double = 0
-    private var captureTex: MTLTexture?
+    private let recordingGroup = DispatchGroup()
+    private var publishedDisplayTex: MTLTexture?
 
     // Playback timeline state (for animated shaders & step-by-step inspection)
     private var playbackPaused: Bool = false
@@ -672,6 +674,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             self.hud.title = binding.kernel
         }
         self.lastBufferVersions = [:]
+        self.lastPlotBounds = nil
         self.sampleCount = 0
         self.needsRender = true
         self.needsComposite = true
@@ -697,6 +700,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             self.hud.title = "MSL: \(shader.entry)"
         }
         self.lastBufferVersions = [:]
+        self.lastPlotBounds = nil
         self.sampleCount = 0
         self.needsRender = true
         self.needsComposite = true
@@ -735,6 +739,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             )
         }
         self.lastBufferVersions = [:]
+        self.lastPlotBounds = nil
         self.sampleCount = 0
         self.needsRender = true
         self.needsComposite = true
@@ -788,6 +793,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             self.hud = StageHudSpec(title: "Diff: \(pair)", subtitle: cfg.mode.rawValue)
         }
         self.lastBufferVersions = [:]
+        self.lastPlotBounds = nil
         self.sampleCount = 0
         self.needsRender = true
         self.needsComposite = true
@@ -814,7 +820,9 @@ public final class StageViewRenderer: @unchecked Sendable {
     }
 
     public func liveDisplayTexture() -> MTLTexture? {
-        liveTargets.displayTex
+        lock.lock()
+        defer { lock.unlock() }
+        return publishedDisplayTex
     }
 
     // MARK: - Controls, Playback & Probes
@@ -872,7 +880,7 @@ public final class StageViewRenderer: @unchecked Sendable {
     private func applyControlLocked(_ c: StageControlSpec) {
         switch content {
         case .shader(var sh):
-            if let uIdx = c.uniformIndex, uIdx >= 0 {
+            if let uIdx = c.uniformIndex, uIdx >= 0 && uIdx < 1024 {
                 if sh.uniforms.count <= uIdx {
                     sh.uniforms.append(contentsOf: repeatElement(Float(0), count: uIdx + 1 - sh.uniforms.count))
                 }
@@ -986,9 +994,9 @@ public final class StageViewRenderer: @unchecked Sendable {
             break
         }
 
-        // Sample pixel color if displayTex is shared (or via quick 1x1 blit when private)
+        // Sample pixel color if publishedDisplayTex is available
         var rgba: [Double]? = nil
-        if let disp = liveTargets.displayTex, disp.width > 0 && disp.height > 0 {
+        if let disp = liveDisplayTexture(), disp.width > 0 && disp.height > 0 {
             let sx = min(disp.width - 1, max(0, Int(nx * Double(disp.width))))
             let sy = min(disp.height - 1, max(0, Int(ny * Double(disp.height))))
             if disp.storageMode == .shared {
@@ -1002,8 +1010,10 @@ public final class StageViewRenderer: @unchecked Sendable {
                 blit.endEncoding()
                 cb.commit()
                 cb.waitUntilCompleted()
-                let ptr = tmpBuf.contents().assumingMemoryBound(to: UInt8.self)
-                rgba = [Double(ptr[2]) / 255.0, Double(ptr[1]) / 255.0, Double(ptr[0]) / 255.0, Double(ptr[3]) / 255.0]
+                if cb.status != .error {
+                    let ptr = tmpBuf.contents().assumingMemoryBound(to: UInt8.self)
+                    rgba = [Double(ptr[2]) / 255.0, Double(ptr[1]) / 255.0, Double(ptr[0]) / 255.0, Double(ptr[3]) / 255.0]
+                }
             }
         }
 
@@ -1292,8 +1302,14 @@ public final class StageViewRenderer: @unchecked Sendable {
 
     public func stopLiveRecording() async throws -> StageCaptureItem {
         let rec = try detachActiveRecorder()
-        // Drain any in-flight live render pass that might still be writing to `rec`
-        renderQueue.sync {}
+        // Drain any in-flight live render pass and GPU completion handlers still writing to `rec`
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            renderQueue.async { [recordingGroup] in
+                recordingGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                    cont.resume()
+                }
+            }
+        }
         let (dur, frames, bytes) = try await rec.finish()
         return StageCaptureItem(
             kind: "video",
@@ -1306,6 +1322,18 @@ public final class StageViewRenderer: @unchecked Sendable {
             frameCount: frames,
             byteLength: bytes
         )
+    }
+
+    public func cancelLiveRecording() {
+        lock.lock()
+        let rec = activeRecorder
+        activeRecorder = nil
+        needsComposite = true
+        lock.unlock()
+        guard let rec else { return }
+        renderQueue.sync {}
+        recordingGroup.wait()
+        rec.cancel()
     }
 
     public func summary() -> StageViewSummary {
@@ -1381,8 +1409,12 @@ public final class StageViewRenderer: @unchecked Sendable {
         lock.unlock()
 
         let box = SendableLayerBox(layer: layer)
+        let sem = inFlightSemaphore
         renderQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                sem.signal()
+                return
+            }
             self.renderFrame(layer: box.layer, drawW: drawW, drawH: drawH, scale: scale, slot: slot)
         }
     }
@@ -1640,14 +1672,15 @@ public final class StageViewRenderer: @unchecked Sendable {
         let ovTex = overlayTex
         var capTexToEncode: MTLTexture? = nil
         if let rec = recForFrame {
-            if captureTex == nil || captureTex?.width != rec.width || captureTex?.height != rec.height {
+            if slot.captureTex == nil || slot.captureTex?.width != rec.width || slot.captureTex?.height != rec.height {
                 let cd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: rec.width, height: rec.height, mipmapped: false)
                 cd.usage = [.renderTarget, .shaderRead]
                 cd.storageMode = .shared
-                captureTex = device.makeTexture(descriptor: cd)
+                slot.captureTex = device.makeTexture(descriptor: cd)
             }
-            capTexToEncode = captureTex
+            capTexToEncode = slot.captureTex
         }
+        publishedDisplayTex = isEmpty ? nil : liveTargets.displayTex
         lock.unlock()
 
         let dispTex = isEmpty ? nil : liveTargets.displayTex
@@ -1687,17 +1720,22 @@ public final class StageViewRenderer: @unchecked Sendable {
         let capturedRec = recForFrame
         let capturedTexBox = capTexToEncode.map { SendableTextureBox(texture: $0) }
         let capturedPts = recPts
-        cmdBuf.addCompletedHandler { [weak self] _ in
-            guard let self else { return }
-            if let rec = capturedRec, let tex = capturedTexBox?.texture {
+        let sem = inFlightSemaphore
+        let bufs = buffers
+        let recGrp = recordingGroup
+        let hasRecWork = (capturedRec != nil && capturedTexBox != nil)
+        if hasRecWork { recGrp.enter() }
+        cmdBuf.addCompletedHandler { cb in
+            if hasRecWork, cb.status != .error, let rec = capturedRec, let tex = capturedTexBox?.texture {
                 let w = tex.width
                 let h = tex.height
                 var bgra = [UInt8](repeating: 0, count: w * h * 4)
                 tex.getBytes(&bgra, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
                 rec.appendBGRA(bytes: bgra, srcWidth: w, srcHeight: h, ptsSeconds: capturedPts, waitUntilReady: false)
             }
-            for id in pinned { self.buffers.releaseReader(id: id) }
-            self.inFlightSemaphore.signal()
+            if hasRecWork { recGrp.leave() }
+            for id in pinned { bufs.releaseReader(id: id) }
+            sem.signal()
         }
         cmdBuf.present(drawable)
         cmdBuf.commit()
@@ -1745,48 +1783,53 @@ public final class StageViewRenderer: @unchecked Sendable {
         let recorder = try StageVideoRecorder(outputURL: outputURL, width: outW, height: outH, fps: clampedFps)
         try recorder.start()
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            snapshotQueue.async { [weak self] in
-                guard let self else {
-                    cont.resume(throwing: LamHostError.metalFailure("View renderer deallocated"))
-                    return
-                }
-                do {
-                    let slot = try FrameSlot(device: self.device)
-                    let targets = GPUTargets()
-                    let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
-                    outDesc.usage = [.renderTarget, .shaderRead]
-                    outDesc.storageMode = .shared
-                    guard let outTex = self.device.makeTexture(descriptor: outDesc) else {
-                        throw LamHostError.metalFailure("Failed to allocate video capture texture")
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                snapshotQueue.async { [weak self] in
+                    guard let self else {
+                        cont.resume(throwing: LamHostError.metalFailure("View renderer deallocated"))
+                        return
                     }
-                    for idx in 0..<totalFrames {
-                        let pts = Double(idx) / Double(clampedFps)
-                        let frac = Double(idx) / Double(max(1, totalFrames))
-                        var cam = baseCam
-                        if abs(orbitTurns) > 1e-6 {
-                            cam.azimuth += Float(2.0 * Double.pi * orbitTurns * frac)
+                    do {
+                        let slot = try FrameSlot(device: self.device)
+                        let targets = GPUTargets()
+                        let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
+                        outDesc.usage = [.renderTarget, .shaderRead]
+                        outDesc.storageMode = .shared
+                        guard let outTex = self.device.makeTexture(descriptor: outDesc) else {
+                            throw LamHostError.metalFailure("Failed to allocate video capture texture")
                         }
-                        let bgra = try self.renderFrameBGRASync(
-                            outW: outW,
-                            outH: outH,
-                            samples: samples,
-                            timeOverride: Float(pts),
-                            cameraOverride: cam,
-                            frameIndexOverride: UInt32(idx),
-                            statusSuffix: String(format: "video %.1fs", pts),
-                            slot: slot,
-                            targets: targets,
-                            outTex: outTex
-                        )
-                        recorder.appendBGRA(bytes: bgra, srcWidth: outW, srcHeight: outH, ptsSeconds: pts, waitUntilReady: true)
-                        onProgress?(idx + 1, totalFrames)
+                        for idx in 0..<totalFrames {
+                            let pts = Double(idx) / Double(clampedFps)
+                            let frac = Double(idx) / Double(max(1, totalFrames))
+                            var cam = baseCam
+                            if abs(orbitTurns) > 1e-6 {
+                                cam.azimuth += Float(2.0 * Double.pi * orbitTurns * frac)
+                            }
+                            let bgra = try self.renderFrameBGRASync(
+                                outW: outW,
+                                outH: outH,
+                                samples: samples,
+                                timeOverride: Float(pts),
+                                cameraOverride: cam,
+                                frameIndexOverride: UInt32(idx),
+                                statusSuffix: String(format: "video %.1fs", pts),
+                                slot: slot,
+                                targets: targets,
+                                outTex: outTex
+                            )
+                            recorder.appendBGRA(bytes: bgra, srcWidth: outW, srcHeight: outH, ptsSeconds: pts, waitUntilReady: true)
+                            onProgress?(idx + 1, totalFrames)
+                        }
+                        cont.resume()
+                    } catch {
+                        cont.resume(throwing: error)
                     }
-                    cont.resume()
-                } catch {
-                    cont.resume(throwing: error)
                 }
             }
+        } catch {
+            recorder.cancel()
+            throw error
         }
 
         let (dur, frames, bytes) = try await recorder.finish()
@@ -1809,6 +1852,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         let defH = lastDisplayH
         let cam = camera
         let fNum = frameCounter
+        let nowT = Float(playbackTime)
         lock.unlock()
 
         let outW = max(16, min(4096, width ?? defW))
@@ -1823,7 +1867,6 @@ public final class StageViewRenderer: @unchecked Sendable {
             throw LamHostError.metalFailure("Failed to allocate snapshot output texture")
         }
 
-        let nowT = Float(CFAbsoluteTimeGetCurrent() - startTime)
         let bgra = try renderFrameBGRASync(
             outW: outW,
             outH: outH,
@@ -1915,6 +1958,9 @@ public final class StageViewRenderer: @unchecked Sendable {
                 cmdBuf.commit()
                 cmdBuf.waitUntilCompleted()
                 for id in pinned { buffers.releaseReader(id: id) }
+                if cmdBuf.status == .error {
+                    throw cmdBuf.error ?? LamHostError.metalFailure("Kernel snapshot command buffer failed")
+                }
             }
             statusLine = "\(samples) spp (\(statusSuffix))"
         case .shader(let sh):
@@ -1942,6 +1988,9 @@ public final class StageViewRenderer: @unchecked Sendable {
                 cmdBuf.commit()
                 cmdBuf.waitUntilCompleted()
                 for id in pinned { buffers.releaseReader(id: id) }
+                if cmdBuf.status == .error {
+                    throw cmdBuf.error ?? LamHostError.metalFailure("Shader snapshot command buffer failed")
+                }
             }
             statusLine = sh.animate ? "live (\(statusSuffix))" : "\(nSamp) spp (\(statusSuffix))"
         case .mesh(let m):
@@ -1962,6 +2011,9 @@ public final class StageViewRenderer: @unchecked Sendable {
             cmdBuf.commit()
             cmdBuf.waitUntilCompleted()
             for id in pinned { buffers.releaseReader(id: id) }
+            if cmdBuf.status == .error {
+                throw cmdBuf.error ?? LamHostError.metalFailure("Mesh snapshot command buffer failed")
+            }
             statusLine = "\(m.triangleCount) tris (\(statusSuffix))"
         case .plot(let spec):
             isEmpty = false
@@ -1981,6 +2033,9 @@ public final class StageViewRenderer: @unchecked Sendable {
             _ = encodeDiff(targets: targets, cfg: cfg, w: outW, h: outH, cmdBuf: cmdBuf)
             cmdBuf.commit()
             cmdBuf.waitUntilCompleted()
+            if cmdBuf.status == .error {
+                throw cmdBuf.error ?? LamHostError.metalFailure("Diff snapshot command buffer failed")
+            }
             statusLine = cfg.mode.rawValue
         }
 
@@ -2018,6 +2073,9 @@ public final class StageViewRenderer: @unchecked Sendable {
         }
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
+        if cmdBuf.status == .error {
+            throw cmdBuf.error ?? LamHostError.metalFailure("Composite snapshot command buffer failed")
+        }
 
         let rowBytes = outW * 4
         var bgra = [UInt8](repeating: 0, count: rowBytes * outH)
@@ -2044,8 +2102,9 @@ public final class StageViewRenderer: @unchecked Sendable {
             texA = resolveViewTexture?(va)
             texB = resolveViewTexture?(vb)
         } else if let ba = cfg.bufferA, let bb = cfg.bufferB, cfg.bufWidth > 0 && cfg.bufHeight > 0 {
-            texA = makeScalarBufferTexture(bufferID: ba, width: cfg.bufWidth, height: cfg.bufHeight)
-            texB = makeScalarBufferTexture(bufferID: bb, width: cfg.bufWidth, height: cfg.bufHeight)
+            let (texPair) = makeSharedNormalizedBufferTextures(bufferA: ba, bufferB: bb, width: cfg.bufWidth, height: cfg.bufHeight)
+            texA = texPair?.0
+            texB = texPair?.1
         } else {
             return false
         }
@@ -2064,50 +2123,89 @@ public final class StageViewRenderer: @unchecked Sendable {
         return true
     }
 
-    private func makeScalarBufferTexture(bufferID: String, width: Int, height: Int) -> MTLTexture? {
+    private func readScalarFloatGrid(bufferID: String, count: Int) -> [Float]? {
         guard let info = try? buffers.info(id: bufferID),
               let data = try? buffers.readBytes(id: bufferID, offset: 0, length: nil) else {
             return nil
         }
-        let count = width * height
         var vals = [Float](repeating: 0, count: count)
-        if info.dtype == "f32" {
-            data.withUnsafeBytes { raw in
-                let p = raw.bindMemory(to: Float.self)
-                for i in 0..<min(count, p.count) { vals[i] = p[i] }
+        data.withUnsafeBytes { raw in
+            switch info.dtype {
+            case "f32":
+                let n = min(count, raw.count / 4)
+                for i in 0..<n { vals[i] = raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self) }
+            case "f64":
+                let n = min(count, raw.count / 8)
+                for i in 0..<n { vals[i] = Float(raw.loadUnaligned(fromByteOffset: i * 8, as: Double.self)) }
+            case "i32":
+                let n = min(count, raw.count / 4)
+                for i in 0..<n { vals[i] = Float(raw.loadUnaligned(fromByteOffset: i * 4, as: Int32.self)) }
+            case "u32":
+                let n = min(count, raw.count / 4)
+                for i in 0..<n { vals[i] = Float(raw.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)) }
+            case "u8", "bool":
+                let n = min(count, raw.count)
+                for i in 0..<n { vals[i] = Float(raw[i]) }
+            default:
+                break
             }
-        } else if info.dtype == "f64" {
-            data.withUnsafeBytes { raw in
-                let p = raw.bindMemory(to: Double.self)
-                for i in 0..<min(count, p.count) { vals[i] = Float(p[i]) }
-            }
+        }
+        return vals
+    }
+
+    /// Normalizes both buffers against their SHARED `[min(A,B), max(A,B)]` range so constant offsets
+    /// (`B = A + c`) and positive scales produce accurate non-zero diffs.
+    private func makeSharedNormalizedBufferTextures(
+        bufferA: String,
+        bufferB: String,
+        width: Int,
+        height: Int
+    ) -> (MTLTexture, MTLTexture)? {
+        guard width > 0 && height > 0 && width <= 4096 && height <= 4096 else { return nil }
+        let (count, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, count > 0, count <= 4096 * 4096 else { return nil }
+        guard let valsA = readScalarFloatGrid(bufferID: bufferA, count: count),
+              let valsB = readScalarFloatGrid(bufferID: bufferB, count: count) else {
+            return nil
         }
         var lo: Float = .greatestFiniteMagnitude
         var hi: Float = -.greatestFiniteMagnitude
-        for v in vals where v.isFinite {
+        for v in valsA where v.isFinite {
             if v < lo { lo = v }
             if v > hi { hi = v }
         }
+        for v in valsB where v.isFinite {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        if !lo.isFinite || !hi.isFinite || lo > hi {
+            lo = 0; hi = 1
+        }
         let span = max(1e-6, hi - lo)
-        var bgra = [UInt8](repeating: 255, count: count * 4)
-        for i in 0..<count {
-            let t = max(0, min(1, (vals[i] - lo) / span))
-            let c = UInt8((t * 255.0).rounded())
-            bgra[i * 4] = c
-            bgra[i * 4 + 1] = c
-            bgra[i * 4 + 2] = c
-            bgra[i * 4 + 3] = 255
-        }
-        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
-        td.usage = [.shaderRead]
-        td.storageMode = .shared
-        guard let tex = device.makeTexture(descriptor: td) else { return nil }
-        bgra.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: base, bytesPerRow: width * 4)
+        func buildTex(_ vals: [Float]) -> MTLTexture? {
+            var bgra = [UInt8](repeating: 255, count: count * 4)
+            for i in 0..<count {
+                let v = vals[i].isFinite ? vals[i] : lo
+                let t = max(0, min(1, (v - lo) / span))
+                let c = UInt8((t * 255.0).rounded())
+                bgra[i * 4] = c
+                bgra[i * 4 + 1] = c
+                bgra[i * 4 + 2] = c
+                bgra[i * 4 + 3] = 255
             }
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            td.usage = [.shaderRead]
+            td.storageMode = .shared
+            guard let tex = device.makeTexture(descriptor: td) else { return nil }
+            bgra.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: base, bytesPerRow: width * 4)
+                }
+            }
+            return tex
         }
-        return tex
+        guard let tA = buildTex(valsA), let tB = buildTex(valsB) else { return nil }
+        return (tA, tB)
     }
 
     private func ensureTargets(_ t: GPUTargets, w: Int, h: Int, needShaderOut: Bool, needDepth: Bool = false) -> Bool {
@@ -2160,14 +2258,21 @@ public final class StageViewRenderer: @unchecked Sendable {
         cmdBuf: MTLCommandBuffer,
         pinnedBufIDs: inout [String]
     ) -> [String: UInt64]? {
-        guard ensureTargets(targets, w: w, h: h, needShaderOut: false, needDepth: true),
+        guard mesh.vertexCount >= 3,
+              ensureTargets(targets, w: w, h: h, needShaderOut: false, needDepth: true),
               let dispTex = targets.displayTex,
               let depthTex = targets.depthTex,
-              let (posBuf, _, posVer) = try? buffers.acquireReader(id: mesh.positionsBufferID) else {
+              let (posBuf, posByteLen, posVer) = try? buffers.acquireReader(id: mesh.positionsBufferID) else {
             return nil
         }
-        guard let (nrmBuf, _, nrmVer) = try? buffers.acquireReader(id: mesh.normalsBufferID) else {
+        guard let (nrmBuf, nrmByteLen, nrmVer) = try? buffers.acquireReader(id: mesh.normalsBufferID) else {
             buffers.releaseReader(id: mesh.positionsBufferID)
+            return nil
+        }
+        let (reqBytes, ov) = mesh.vertexCount.multipliedReportingOverflow(by: 12)
+        guard !ov, posByteLen >= reqBytes, nrmByteLen >= reqBytes else {
+            buffers.releaseReader(id: mesh.positionsBufferID)
+            buffers.releaseReader(id: mesh.normalsBufferID)
             return nil
         }
         pinnedBufIDs.append(mesh.positionsBufferID)
@@ -2222,7 +2327,9 @@ public final class StageViewRenderer: @unchecked Sendable {
         cmdBuf: MTLCommandBuffer,
         pinnedBufIDs: inout [String]
     ) -> [String: UInt64]? {
-        guard ensureTargets(targets, w: w, h: h, needShaderOut: true),
+        guard shader.bufferIDs.count <= 28,
+              shader.uniforms.count <= 1024,
+              ensureTargets(targets, w: w, h: h, needShaderOut: true),
               let shOut = targets.shaderOutTex,
               let accumTex = targets.accumTex,
               let dispTex = targets.displayTex else {
@@ -2407,14 +2514,15 @@ public final class StageViewRenderer: @unchecked Sendable {
             openEnc.endEncoding()
             encPtr = nil
         }
-        if let cp = cbPtr {
-            let kernelCB = Unmanaged<AnyObject>.fromOpaque(cp).takeRetainedValue() as! MTLCommandBuffer
-            kernelCB.commit()
+        let kernelCB: MTLCommandBuffer? = cbPtr.map {
+            Unmanaged<AnyObject>.fromOpaque($0).takeRetainedValue() as! MTLCommandBuffer
         }
         guard status == 0 else {
+            // Do not commit a partially encoded/failed command buffer.
             for id in acquired { buffers.releaseReader(id: id) }
             return nil
         }
+        kernelCB?.commit()
         for id in acquired { pinnedBufIDs.append(id) }
 
         if let enc = cmdBuf.makeComputeCommandEncoder() {

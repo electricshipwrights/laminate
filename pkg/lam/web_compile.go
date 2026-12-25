@@ -2213,6 +2213,11 @@ func WriteWebBundle(corpora []*ast.Corpus, opts CompileWebOptions, outDir string
 			return nil, err
 		}
 
+		// Clear any stale precompiled shader artifacts from previous builds in the same .lamp dir
+		_ = os.Remove(filepath.Join(outDir, "kernels.metallib"))
+		_ = os.Remove(filepath.Join(outDir, "pso.metallib"))
+		_ = os.Remove(filepath.Join(outDir, "pso.sha256"))
+
 		// Optionally precompile kernels.metallib via `xcrun -sdk macosx metal` + `metallib`
 		mlMode := strings.ToLower(strings.TrimSpace(opts.MetallibMode))
 		if mlMode == "" {
@@ -2239,6 +2244,8 @@ func WriteWebBundle(corpora []*ast.Corpus, opts CompileWebOptions, outDir string
 			if err := os.WriteFile(filepath.Join(outDir, "kernels.metal"), []byte(b.MetalSource), 0o644); err != nil {
 				return nil, err
 			}
+		} else {
+			_ = os.Remove(filepath.Join(outDir, "kernels.metal"))
 		}
 		return b, nil
 	}
@@ -2304,7 +2311,8 @@ func buildWebPluginMetallib(srcDir string, outDir string) error {
 	airPath := filepath.Join(srcDir, "kernels.air")
 	libPath := filepath.Join(outDir, "kernels.metallib")
 
-	c1 := exec.Command("xcrun", "-sdk", "macosx", "metal", "-c", metalPath, "-o", airPath)
+	// Preserve strict IEEE-754 / df64 Dekker splits and fault parity (never compile with default fast-math).
+	c1 := exec.Command("xcrun", "-sdk", "macosx", "metal", "-fno-fast-math", "-c", metalPath, "-o", airPath)
 	if out, err := c1.CombinedOutput(); err != nil {
 		return fmt.Errorf("xcrun metal failed (install Metal Toolchain via `xcodebuild -downloadComponent MetalToolchain` or pass -metallib=off): %w\n%s", err, string(out))
 	}

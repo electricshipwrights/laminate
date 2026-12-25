@@ -178,8 +178,14 @@ public enum StagePlotRenderer {
 
         if !minX.isFinite || !maxX.isFinite || minX > maxX { minX = 0; maxX = 1 }
         if !minY.isFinite || !maxY.isFinite || minY > maxY { minY = 0; maxY = 1 }
-        if abs(maxX - minX) < 1e-12 { minX -= 0.5; maxX += 0.5 }
-        if abs(maxY - minY) < 1e-12 { minY -= 0.5; maxY += 0.5 }
+        if abs(maxX - minX) < max(1e-12, abs(minX) * 1e-12) {
+            let pad = max(0.5, abs(minX) * 0.05)
+            minX -= pad; maxX += pad
+        }
+        if abs(maxY - minY) < max(1e-12, abs(minY) * 1e-12) {
+            let pad = max(0.5, abs(minY) * 0.05)
+            minY -= pad; maxY += pad
+        }
         let padFrac = 0.04
         let dx = (maxX - minX) * padFrac
         let dy = (maxY - minY) * padFrac
@@ -290,7 +296,7 @@ public enum StagePlotRenderer {
 
                 switch ser.kind {
                 case "bar":
-                    let baseY = mapY(max(minY, min(maxY, 0.0)))
+                    let baseY = spec.logY ? plotRect.minY : mapY(max(minY, min(maxY, 0.0)))
                     let barW: CGFloat
                     if n >= 2, let x0 = tx(ser.x[0]), let x1 = tx(ser.x[1]) {
                         barW = max(2.0 * s, abs(mapX(x1) - mapX(x0)) * 0.82)

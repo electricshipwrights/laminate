@@ -1,5 +1,27 @@
+import Darwin
 import Foundation
 import LamCore
+
+/// Resolves the canonical filesystem path to the currently running executable,
+/// handling invocations via `$PATH` where `CommandLine.arguments[0]` is a bare command name.
+public func resolveCurrentExecutablePath() -> String {
+    var size: UInt32 = 0
+    _ = _NSGetExecutablePath(nil, &size)
+    if size > 0 {
+        var buf = [CChar](repeating: 0, count: Int(size))
+        if _NSGetExecutablePath(&buf, &size) == 0 {
+            let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            let raw = String(decoding: bytes, as: UTF8.self)
+            if !raw.isEmpty {
+                return URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
+            }
+        }
+    }
+    if let url = Bundle.main.executableURL {
+        return url.resolvingSymlinksInPath().path
+    }
+    return URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+}
 
 /// Backend that executes MCP `tools/call` — either in-process (`StageController`) or over Unix socket (`StageSocketClient`).
 public protocol StageMCPBackend: Sendable {
@@ -92,7 +114,7 @@ public final class SocketStageBackend: StageMCPBackend, @unchecked Sendable {
                 _ = try? c.callTool(name: "__hello__", arguments: currentClientHelloArgs())
             } else if let launchArgs = autoLaunchArgs {
                 do {
-                    try ensureDaemonRunning(launchArgs: launchArgs, target: c)
+                    try await ensureDaemonRunning(launchArgs: launchArgs, target: c)
                     _ = try? c.callTool(name: "__hello__", arguments: currentClientHelloArgs())
                 } catch {
                     return StageToolResult.error("Failed to auto-launch lam-stage GUI: \(error.localizedDescription)").toDictionary()
@@ -151,8 +173,8 @@ public final class SocketStageBackend: StageMCPBackend, @unchecked Sendable {
         return StageToolResult.json(payload).toDictionary()
     }
 
-    private func ensureDaemonRunning(launchArgs: [String], target: StageSocketClient) throws {
-        let exe = CommandLine.arguments[0]
+    private func ensureDaemonRunning(launchArgs: [String], target: StageSocketClient) async throws {
+        let exe = resolveCurrentExecutablePath()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: exe)
         proc.arguments = launchArgs
@@ -165,7 +187,7 @@ public final class SocketStageBackend: StageMCPBackend, @unchecked Sendable {
         let deadline = Date().addingTimeInterval(6.0)
         while Date() < deadline {
             if target.isReachable() { return }
-            Thread.sleep(forTimeInterval: 0.1)
+            try await Task.sleep(for: .milliseconds(100))
         }
         throw LamHostError.metalFailure("Timed out waiting for lam-stage socket \(target.socketPath)")
     }

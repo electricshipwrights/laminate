@@ -319,6 +319,11 @@ extension StageController {
         }
         let renderer = try views.renderer(id: id)
         let specs = rawList.compactMap { StageControlSpec.parse($0) }
+        for s in specs {
+            if let uIdx = s.uniformIndex, uIdx < 0 || uIdx >= 1024 {
+                throw LamHostError.invalidRequest("Control '\(s.id)' uniform_index \(uIdx) out of range [0, 1023]")
+            }
+        }
         renderer.setControls(specs)
         return .json([
             "id": id,
@@ -425,14 +430,62 @@ extension StageController {
     private func readBufferAsDoubles(id: String) throws -> [Double] {
         let info = try buffers.info(id: id)
         let data = try buffers.readBytes(id: id, offset: 0, length: nil)
-        switch info.dtype {
-        case "f32": return data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)).map(Double.init) }
-        case "f64": return data.withUnsafeBytes { Array($0.bindMemory(to: Double.self)) }
-        case "i32": return data.withUnsafeBytes { Array($0.bindMemory(to: Int32.self)).map(Double.init) }
-        case "u32": return data.withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)).map(Double.init) }
-        case "u8", "bool": return data.map(Double.init)
-        default:
-            throw LamHostError.invalidRequest("Cannot plot buffer dtype '\(info.dtype)' directly")
+        return try data.withUnsafeBytes { raw in
+            switch info.dtype {
+            case "f32":
+                let n = raw.count / 4
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 4, as: Float.self)) }
+            case "f64":
+                let n = raw.count / 8
+                return (0..<n).map { raw.loadUnaligned(fromByteOffset: $0 * 8, as: Double.self) }
+            case "i32":
+                let n = raw.count / 4
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 4, as: Int32.self)) }
+            case "u32":
+                let n = raw.count / 4
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self)) }
+            case "i64":
+                let n = raw.count / 8
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 8, as: Int64.self)) }
+            case "u64":
+                let n = raw.count / 8
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 8, as: UInt64.self)) }
+            case "u8", "bool":
+                return data.map(Double.init)
+            default:
+                throw LamHostError.invalidRequest("Cannot plot buffer dtype '\(info.dtype)' directly")
+            }
+        }
+    }
+
+    private func readBufferAsScalarElements(id: String) throws -> [Double] {
+        let info = try buffers.info(id: id)
+        let data = try buffers.readBytes(id: id, offset: 0, length: nil)
+        return try data.withUnsafeBytes { raw in
+            switch info.dtype {
+            case "f32", "vec3f32", "vec4f32":
+                let n = raw.count / 4
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 4, as: Float.self)) }
+            case "f64", "vec3f64":
+                let n = raw.count / 8
+                return (0..<n).map { raw.loadUnaligned(fromByteOffset: $0 * 8, as: Double.self) }
+            case "i32":
+                let n = raw.count / 4
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 4, as: Int32.self)) }
+            case "u32":
+                let n = raw.count / 4
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self)) }
+            case "i64":
+                let n = raw.count / 8
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 8, as: Int64.self)) }
+            case "u64":
+                let n = raw.count / 8
+                return (0..<n).map { Double(raw.loadUnaligned(fromByteOffset: $0 * 8, as: UInt64.self)) }
+            case "u8", "bool":
+                return data.map(Double.init)
+            default:
+                throw LamHostError.invalidRequest("Cannot compare buffer dtype '\(info.dtype)' for parity")
+            }
         }
     }
 
@@ -473,13 +526,18 @@ extension StageController {
             let bins = max(2, min(256, (args["bins"] as? NSNumber)?.intValue ?? 32))
             let lo = vals.min()!
             let hi = vals.max()!
-            let span = max(1e-12, hi - lo)
+            // Scale by 0.5 to avoid overflow on extreme finite spans (e.g. -1e308 ... +1e308)
+            let halfLo = lo * 0.5
+            let halfHi = hi * 0.5
+            let halfSpan = max(5e-13, halfHi - halfLo)
             var counts = [Double](repeating: 0, count: bins)
             for v in vals {
-                let bi = min(bins - 1, max(0, Int(((v - lo) / span) * Double(bins))))
-                counts[bi] += 1
+                let t = ((v * 0.5) - halfLo) / halfSpan
+                guard t.isFinite else { continue }
+                let clamped = min(Double(bins - 1), max(0.0, floor(t * Double(bins))))
+                counts[Int(clamped)] += 1
             }
-            let centers = (0..<bins).map { lo + (Double($0) + 0.5) * span / Double(bins) }
+            let centers = (0..<bins).map { lo + (Double($0) + 0.5) * (halfSpan / Double(bins)) * 2.0 }
             seriesList.append(StagePlotSeries(name: "histogram", kind: "bar", x: centers, y: counts))
         }
 
@@ -698,8 +756,8 @@ extension StageController {
                         maxAbs = max(maxAbs, ae)
                         maxRel = max(maxRel, re)
                     } else if let mBid = mVal as? String, let cBid = cRes.outputs[k] as? String,
-                              let mArr = try? readBufferAsDoubles(id: mBid),
-                              let cArr = try? readBufferAsDoubles(id: cBid) {
+                              let mArr = try? readBufferAsScalarElements(id: mBid),
+                              let cArr = try? readBufferAsScalarElements(id: cBid) {
                         for idx in 0..<min(mArr.count, cArr.count) {
                             let mv = mArr[idx], cv = cArr[idx]
                             if !mv.isFinite || !cv.isFinite { allFinite = false }
@@ -748,29 +806,35 @@ extension StageController {
         let tid = "watch_\(name)"
         _ = progress.start(id: tid, title: "Auto-reloading \(name)", detail: entry.kind)
         do {
+            // Re-verify sandbox approval on every reload (in case the user revoked a root/file).
+            let approvedPath = try buffers.resolveApprovedPath(entry.path)
             switch entry.kind {
             case "lay":
-                let bName = entry.bundleName ?? URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent
-                let res = await callTool(name: "compile_lay", arguments: ["bundle": bName, "path": entry.path])
+                let bName = entry.bundleName ?? URL(fileURLWithPath: approvedPath).deletingPathExtension().lastPathComponent
+                let res = await callTool(name: "compile_lay", arguments: ["bundle": bName, "path": approvedPath])
                 if res.isError {
                     progress.finish(id: tid, detail: res.content.first?.text ?? "compile error", isError: true)
                 } else {
                     progress.finish(id: tid, detail: "recompiled \(bName).lamp")
                 }
             case "lamp":
-                let loaded = try loadLamp(directory: entry.path)
+                let loaded = try loadLamp(directory: approvedPath)
                 progress.finish(id: tid, detail: "reloaded \(loaded.name).lamp")
             case "mesh":
-                let mesh = try StageMeshLoader.load(path: entry.path, into: buffers)
+                let mesh = try StageMeshLoader.load(path: approvedPath, into: buffers)
                 if let vid = entry.viewID, let r = try? views.renderer(id: vid) {
                     r.setMesh(mesh)
                 } else {
-                    _ = try openUserFile(entry.path)
+                    let stem = URL(fileURLWithPath: approvedPath).deletingPathExtension().lastPathComponent
+                    let cleanStem = stem.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }
+                    let viewId = "mesh_" + String(cleanStem.prefix(24))
+                    let (r, _) = try views.openOrGetView(id: viewId, title: name, width: 860, height: 640, stealFocus: false)
+                    r.setMesh(mesh)
                 }
                 progress.finish(id: tid, detail: "reloaded \(mesh.triangleCount) tris")
             case "buffer":
-                if let bid = entry.bufferID, let data = FileManager.default.contents(atPath: entry.path) {
-                    if StageNpy.isNpy(data) || entry.path.hasSuffix(".npy") {
+                if let bid = entry.bufferID, let data = FileManager.default.contents(atPath: approvedPath) {
+                    if StageNpy.isNpy(data) || approvedPath.hasSuffix(".npy") {
                         let hdr = try StageNpy.parseHeader(data)
                         let payload = data.subdata(in: hdr.dataOffset..<data.count)
                         _ = try buffers.writeBytes(id: bid, offset: 0, data: payload)
@@ -842,19 +906,45 @@ extension StageController {
         return snap
     }
 
-    public func loadWorkspace(from path: String) async throws -> [String: Any] {
-        let canon = LamBufferTable.canonicalPath(path)
+    /// Restores a `.lamstage.json` workspace.
+    /// - Parameter trustWorkspaceFile: Must be `false` for untrusted MCP callers so a workspace JSON cannot
+    ///   self-expand approved roots, load unapproved `.lamp` dylibs, or read unapproved meshes/watched files.
+    ///   Interactive GUI file-picker loads pass `trustWorkspaceFile: true`.
+    public func loadWorkspace(from path: String, trustWorkspaceFile: Bool = false) async throws -> [String: Any] {
+        let canon = trustWorkspaceFile
+            ? LamBufferTable.canonicalPath(path)
+            : (try buffers.resolveApprovedPath(path))
         let data = try Data(contentsOf: URL(fileURLWithPath: canon))
         let snap = try JSONDecoder().decode(StageWorkspaceSnapshot.self, from: data)
 
         let tid = "workspace_load"
         _ = progress.start(id: tid, title: "Restoring workspace", detail: URL(fileURLWithPath: canon).lastPathComponent, progress: 0.1)
 
-        for r in snap.projectRoots where FileManager.default.fileExists(atPath: r) {
-            addProjectRoot(r)
+        var restoredRoots = 0
+        var skippedUnapproved = 0
+        if trustWorkspaceFile {
+            for r in snap.projectRoots where FileManager.default.fileExists(atPath: r) {
+                addProjectRoot(r)
+                restoredRoots += 1
+            }
+        } else {
+            for r in snap.projectRoots {
+                if (try? buffers.resolveApprovedPath(r)) != nil {
+                    restoredRoots += 1
+                } else {
+                    skippedUnapproved += 1
+                }
+            }
         }
+
         var restoredPlugins = 0
         for p in snap.pluginPaths where FileManager.default.fileExists(atPath: p) {
+            if !trustWorkspaceFile {
+                guard (try? buffers.resolveApprovedPath(p)) != nil else {
+                    skippedUnapproved += 1
+                    continue
+                }
+            }
             if (try? loadLamp(directory: p)) != nil {
                 restoredPlugins += 1
             }
@@ -895,8 +985,17 @@ extension StageController {
                 }
             case "mesh":
                 if let mp = v.meshPath, FileManager.default.fileExists(atPath: mp) {
-                    buffers.approveFile(mp)
-                    if let mesh = try? StageMeshLoader.load(path: mp, into: buffers),
+                    let resolvedMesh: String
+                    if trustWorkspaceFile {
+                        buffers.approveFile(mp)
+                        resolvedMesh = mp
+                    } else if let okPath = try? buffers.resolveApprovedPath(mp) {
+                        resolvedMesh = okPath
+                    } else {
+                        skippedUnapproved += 1
+                        continue
+                    }
+                    if let mesh = try? StageMeshLoader.load(path: resolvedMesh, into: buffers),
                        let (r, _) = try? views.openOrGetView(id: v.id, title: v.title, width: v.width, height: v.height) {
                         r.setMesh(mesh, camera: v.camera.toCamera())
                         restoredViews += 1
@@ -915,18 +1014,27 @@ extension StageController {
         for (grp, ids) in snap.cameraLinks {
             _ = views.linkCameras(viewIds: ids, group: grp)
         }
+        var restoredWatches = 0
         for w in snap.watches where FileManager.default.fileExists(atPath: w.path) {
+            if !trustWorkspaceFile {
+                guard (try? buffers.resolveApprovedPath(w.path)) != nil else {
+                    skippedUnapproved += 1
+                    continue
+                }
+            }
             watcher.watch(w)
+            restoredWatches += 1
         }
 
         progress.finish(id: tid, detail: "\(restoredPlugins) plugins · \(restoredViews) views")
         return [
             "path": canon,
-            "projectRoots": snap.projectRoots.count,
+            "projectRoots": restoredRoots,
             "pluginsRestored": restoredPlugins,
             "viewsRestored": restoredViews,
             "cameraGroups": snap.cameraLinks.count,
-            "watchesRestored": snap.watches.count,
+            "watchesRestored": restoredWatches,
+            "skippedUnapproved": skippedUnapproved,
         ]
     }
 
@@ -949,7 +1057,7 @@ extension StageController {
             throw LamHostError.invalidRequest("load_workspace requires 'path'")
         }
         let resolved = try buffers.resolveApprovedPath(path)
-        let summary = try await loadWorkspace(from: resolved)
+        let summary = try await loadWorkspace(from: resolved, trustWorkspaceFile: false)
         return .json(summary)
     }
 }

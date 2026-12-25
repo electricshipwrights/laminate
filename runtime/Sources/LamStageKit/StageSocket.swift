@@ -212,6 +212,8 @@ private func writeAll(fd: Int32, data: Data) -> Bool {
     }
 }
 
+private let maxSocketLineBytes = 16 * 1024 * 1024 // 16 MB cap per RPC line
+
 private func readLineData(fd: Int32, buffer: inout Data) -> Data? {
     var chunk = [UInt8](repeating: 0, count: 8192)
     while true {
@@ -219,6 +221,10 @@ private func readLineData(fd: Int32, buffer: inout Data) -> Data? {
             let line = buffer.prefix(upTo: nl)
             buffer.removeSubrange(buffer.startIndex...nl)
             return Data(line)
+        }
+        if buffer.count >= maxSocketLineBytes {
+            buffer.removeAll()
+            return nil
         }
         let n = Darwin.read(fd, &chunk, chunk.count)
         if n < 0 {
@@ -233,6 +239,10 @@ private func readLineData(fd: Int32, buffer: inout Data) -> Data? {
             }
             return nil
         }
+        if buffer.count + n > maxSocketLineBytes {
+            buffer.removeAll()
+            return nil
+        }
         buffer.append(contentsOf: chunk[0..<n])
     }
 }
@@ -243,12 +253,23 @@ public final class StageSocketServer: @unchecked Sendable {
     public let socketPath: String
     public let controller: StageController
     public let sessionCode: String?
-    public var onClientConnected: (@Sendable (String?) -> Void)?
-    public var onActivity: (@Sendable (StageActivityEvent) -> Void)?
 
+    private let stateLock = NSLock()
+    private var _onClientConnected: (@Sendable (String?) -> Void)?
+    private var _onActivity: (@Sendable (StageActivityEvent) -> Void)?
     private var listenFd: Int32 = -1
-    private let acceptQueue = DispatchQueue(label: "lam.stage.socket.accept", qos: .userInitiated)
     private var stopped = false
+    private let acceptQueue = DispatchQueue(label: "lam.stage.socket.accept", qos: .userInitiated)
+
+    public var onClientConnected: (@Sendable (String?) -> Void)? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onClientConnected }
+        set { stateLock.lock(); _onClientConnected = newValue; stateLock.unlock() }
+    }
+
+    public var onActivity: (@Sendable (StageActivityEvent) -> Void)? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onActivity }
+        set { stateLock.lock(); _onActivity = newValue; stateLock.unlock() }
+    }
 
     public init(socketPath: String, controller: StageController, sessionCode: String? = nil) {
         self.socketPath = socketPath
@@ -266,24 +287,29 @@ public final class StageSocketServer: @unchecked Sendable {
             throw LamHostError.metalFailure("socket(AF_UNIX) failed: errno=\(errno)")
         }
         var (addr, len) = try makeSockAddrUn(socketPath)
+        // Create socket atomically with 0600 permissions (no chmod TOCTOU window).
+        let oldMask = Darwin.umask(0o077)
         let bindRes = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.bind(fd, sa, len)
             }
         }
+        let bindErr = errno
+        _ = Darwin.umask(oldMask)
         guard bindRes == 0 else {
-            let err = errno
             Darwin.close(fd)
-            throw LamHostError.metalFailure("bind(\(socketPath)) failed: errno=\(err)")
+            throw LamHostError.metalFailure("bind(\(socketPath)) failed: errno=\(bindErr)")
         }
-        // Restrict socket strictly to current user
         _ = Darwin.chmod(socketPath, 0o600)
         guard Darwin.listen(fd, 16) == 0 else {
             let err = errno
             Darwin.close(fd)
             throw LamHostError.metalFailure("listen(\(socketPath)) failed: errno=\(err)")
         }
+        stateLock.lock()
         self.listenFd = fd
+        self.stopped = false
+        stateLock.unlock()
 
         acceptQueue.async { [weak self] in
             self?.acceptLoop()
@@ -291,22 +317,34 @@ public final class StageSocketServer: @unchecked Sendable {
     }
 
     public func stop() {
+        stateLock.lock()
         stopped = true
-        if listenFd >= 0 {
-            Darwin.close(listenFd)
-            listenFd = -1
+        let fd = listenFd
+        listenFd = -1
+        stateLock.unlock()
+        if fd >= 0 {
+            Darwin.close(fd)
         }
         Darwin.unlink(socketPath)
     }
 
+    private func currentListenState() -> (stopped: Bool, fd: Int32) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (stopped, listenFd)
+    }
+
     private func acceptLoop() {
-        while !stopped && listenFd >= 0 {
-            let clientFd = Darwin.accept(listenFd, nil, nil)
+        while true {
+            let st = currentListenState()
+            if st.stopped || st.fd < 0 { break }
+            let clientFd = Darwin.accept(st.fd, nil, nil)
             if clientFd < 0 {
                 if errno == EINTR { continue }
                 break
             }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // Dedicated thread per client avoids blocking GCD cooperative/global worker threads.
+            Thread.detachNewThread { [weak self] in
                 self?.handleClient(fd: clientFd)
             }
         }

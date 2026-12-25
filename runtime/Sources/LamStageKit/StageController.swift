@@ -36,12 +36,38 @@ public struct StageToolResult: Sendable {
         self.isError = isError
     }
 
+    private static func sanitizeJSON(_ obj: Any) -> Any {
+        switch obj {
+        case let d as Double:
+            return d.isFinite ? d : NSNull()
+        case let f as Float:
+            return f.isFinite ? f : NSNull()
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n }
+            let d = n.doubleValue
+            return d.isFinite ? n : NSNull()
+        case let arr as [Any]:
+            return arr.map { sanitizeJSON($0) }
+        case let dict as [String: Any]:
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[k] = sanitizeJSON(v)
+            }
+            return out
+        default:
+            return obj
+        }
+    }
+
     public static func json(_ obj: Any) -> StageToolResult {
-        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+        let safe = sanitizeJSON(obj)
+        if JSONSerialization.isValidJSONObject(safe),
+           let data = try? JSONSerialization.data(withJSONObject: safe, options: [.sortedKeys]),
            let str = String(data: data, encoding: .utf8) {
             return StageToolResult(content: [.text(str)], isError: false)
         }
-        return StageToolResult(content: [.text(String(describing: obj))], isError: false)
+        return StageToolResult(content: [.text("{}")], isError: false)
     }
 
     public static func error(_ message: String) -> StageToolResult {
@@ -88,7 +114,9 @@ public struct StageConfig: Sendable {
         }
         roots.append("/tmp")
         roots.append(NSTemporaryDirectory())
-        roots.append(baseCache.path)
+        // Only approve dedicated captures & plugins subdirs under cacheDir (never sessions/ or sockets).
+        roots.append(baseCache.appendingPathComponent("captures", isDirectory: true).path)
+        roots.append(baseCache.appendingPathComponent("plugins", isDirectory: true).path)
         self.allowRoots = roots
         self.allowAllFiles = allowAllFiles
         self.pluginPaths = pluginPaths
@@ -229,6 +257,8 @@ public final class StageController: @unchecked Sendable {
             LamBufferTable.canonicalPath("/tmp"),
             LamBufferTable.canonicalPath(NSTemporaryDirectory()),
             LamBufferTable.canonicalPath(config.cacheDir.path),
+            LamBufferTable.canonicalPath(config.cacheDir.appendingPathComponent("captures", isDirectory: true).path),
+            LamBufferTable.canonicalPath(config.cacheDir.appendingPathComponent("plugins", isDirectory: true).path),
         ])
         self._userProjectRoots = config.allowRoots
             .map { LamBufferTable.canonicalPath($0) }
@@ -1244,12 +1274,19 @@ public final class StageController: @unchecked Sendable {
         }
         let info = try buffers.info(id: id)
         let elemOff = (args["element_offset"] as? NSNumber)?.intValue ?? 0
-        let byteCount = values.count * info.elemBytes
+        guard elemOff >= 0 else {
+            throw LamHostError.invalidRequest("write_buffer 'element_offset' must be >= 0")
+        }
+        let (byteOffset, offOverflow) = elemOff.multipliedReportingOverflow(by: info.elemBytes)
+        let (byteCount, cntOverflow) = values.count.multipliedReportingOverflow(by: info.elemBytes)
+        guard !offOverflow && !cntOverflow else {
+            throw LamHostError.invalidRequest("write_buffer offset or length overflow")
+        }
         guard byteCount <= Self.maxInlineBytes else {
             throw LamHostError.invalidRequest("write_buffer exceeds 64 KB inline cap (\(byteCount) bytes); write a file and use load_file instead")
         }
         let data = try packScalarArray(values: values, dtype: info.dtype)
-        let version = try buffers.writeBytes(id: id, offset: elemOff * info.elemBytes, data: data)
+        let version = try buffers.writeBytes(id: id, offset: byteOffset, data: data)
         views.markAllNeedsComposite()
         return .json(["id": id, "version": version, "bytesWritten": data.count])
     }
@@ -1260,13 +1297,23 @@ public final class StageController: @unchecked Sendable {
         }
         let info = try buffers.info(id: id)
         let elemOff = (args["element_offset"] as? NSNumber)?.intValue ?? 0
+        guard elemOff >= 0 && elemOff <= info.length else {
+            throw LamHostError.invalidRequest("read_buffer 'element_offset' out of range [0, \(info.length)]")
+        }
         let maxElems = max(1, Self.maxInlineBytes / max(1, info.elemBytes))
         let reqCount = (args["count"] as? NSNumber)?.intValue ?? min(info.length - elemOff, maxElems)
-        let byteLen = reqCount * info.elemBytes
+        guard reqCount >= 0 else {
+            throw LamHostError.invalidRequest("read_buffer 'count' must be >= 0")
+        }
+        let (byteOffset, offOverflow) = elemOff.multipliedReportingOverflow(by: info.elemBytes)
+        let (byteLen, cntOverflow) = reqCount.multipliedReportingOverflow(by: info.elemBytes)
+        guard !offOverflow && !cntOverflow else {
+            throw LamHostError.invalidRequest("read_buffer offset or count overflow")
+        }
         guard byteLen <= Self.maxInlineBytes else {
             throw LamHostError.invalidRequest("read_buffer exceeds 64 KB inline cap; pass a smaller 'count' or use buffer_stats / save_buffer")
         }
-        let data = try buffers.readBytes(id: id, offset: elemOff * info.elemBytes, length: byteLen)
+        let data = try buffers.readBytes(id: id, offset: byteOffset, length: byteLen)
         let values = try unpackScalarArray(data: data, dtype: info.dtype)
         return .json(["id": id, "dtype": info.dtype, "offset": elemOff, "values": values])
     }
@@ -1338,13 +1385,36 @@ public final class StageController: @unchecked Sendable {
             .appendingPathComponent("\(slug).lamp", isDirectory: true)
     }
 
+    private func validateBundleName(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= 64,
+              !trimmed.hasPrefix("-"),
+              !trimmed.hasPrefix("."),
+              !trimmed.contains(".."),
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            throw LamHostError.invalidRequest("Invalid bundle name '\(raw)': must be a safe identifier without path separators, '..', or leading '-'")
+        }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw LamHostError.invalidRequest("Invalid bundle name '\(raw)': only ASCII letters, digits, '.', '_', and '-' are allowed")
+        }
+        return trimmed
+    }
+
     private func handleCompileShader(_ args: [String: Any]) throws -> StageToolResult {
-        guard let bundleName = args["bundle"] as? String, !bundleName.isEmpty else {
+        guard let rawBundleName = args["bundle"] as? String, !rawBundleName.isEmpty else {
             throw LamHostError.invalidRequest("compile_shader requires 'bundle'")
         }
+        let bundleName = try validateBundleName(rawBundleName)
         let entry = (args["entry"] as? String) ?? "shade"
         let raw = (args["raw"] as? Bool) ?? false
         let uniforms = ((args["uniforms"] as? [NSNumber]) ?? []).map { $0.floatValue }
+        guard uniforms.count <= 1024 else {
+            throw LamHostError.invalidRequest("compile_shader 'uniforms' exceeds 1024-float (4 KB) Metal setBytes limit")
+        }
         let toneMap = (args["tone_map"] as? String).flatMap(StageToneMapMode.init(rawValue:)) ?? .aces
         let exposure = (args["exposure"] as? NSNumber)?.floatValue ?? 1.0
         let animate = (args["animate"] as? Bool) ?? false
@@ -1405,9 +1475,10 @@ public final class StageController: @unchecked Sendable {
     }
 
     private func handleCompileLay(_ args: [String: Any]) async throws -> StageToolResult {
-        guard let bundleName = args["bundle"] as? String, !bundleName.isEmpty else {
+        guard let rawBundleName = args["bundle"] as? String, !rawBundleName.isEmpty else {
             throw LamHostError.invalidRequest("compile_lay requires 'bundle'")
         }
+        let bundleName = try validateBundleName(rawBundleName)
         let layPath: String
         if let p = args["path"] as? String {
             layPath = try buffers.resolveApprovedPath(p)
@@ -1596,6 +1667,9 @@ public final class StageController: @unchecked Sendable {
 
     private func handleOpenViewShader(_ args: [String: Any]) throws -> StageToolResult {
         let bufferIDs = (args["buffers"] as? [String]) ?? []
+        guard bufferIDs.count <= 28 else {
+            throw LamHostError.invalidRequest("open_view_shader supports at most 28 bound buffers (got \(bufferIDs.count))")
+        }
         for bid in bufferIDs { _ = try buffers.info(id: bid) }
         let requestedId = args["id"] as? String
         let explicitBundle = args["bundle"] as? String
@@ -1608,15 +1682,19 @@ public final class StageController: @unchecked Sendable {
             let entry = (args["entry"] as? String) ?? "shade"
             let raw = (args["raw"] as? Bool) ?? false
             uniforms = ((args["uniforms"] as? [NSNumber]) ?? []).map { $0.floatValue }
+            guard uniforms.count <= 1024 else {
+                throw LamHostError.invalidRequest("open_view_shader 'uniforms' exceeds 1024-float (4 KB) Metal setBytes limit")
+            }
             let toneMap = (args["tone_map"] as? String).flatMap(StageToneMapMode.init(rawValue:)) ?? .aces
             let exposure = (args["exposure"] as? NSNumber)?.floatValue ?? 1.0
             let animate = (args["animate"] as? Bool) ?? false
             let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
 
-            let bundleName = explicitBundle
+            let rawBundleName = explicitBundle
                 ?? requestedId
                 ?? explicitTitle.map { sanitizeLampSlug($0) }
                 ?? "shader_\(entry)"
+            let bundleName = (try? validateBundleName(rawBundleName)) ?? sanitizeLampSlug(rawBundleName)
             let outDir = try resolveShaderLampOutDir(bundleName: bundleName, explicitOutPath: args["out_path"] as? String)
             let tid = "shader_\(bundleName)"
             _ = progress.start(id: tid, title: "Compiling \(bundleName).lamp", detail: "Metal MSL (\(entry))")
@@ -1634,6 +1712,7 @@ public final class StageController: @unchecked Sendable {
                     defaultUniforms: uniforms,
                     outDir: outDir
                 )
+                views.reloadShaderLamp(loadedLamp)
                 progress.finish(id: tid, detail: String(format: "%.1f ms", loadedLamp.compiled.compileMs))
             } catch {
                 progress.finish(id: tid, detail: "compile error", isError: true)
@@ -1649,6 +1728,9 @@ public final class StageController: @unchecked Sendable {
                 uniforms = rawU.map { $0.floatValue }
             } else {
                 uniforms = existing.manifest.defaultUniforms
+            }
+            guard uniforms.count <= 1024 else {
+                throw LamHostError.invalidRequest("open_view_shader 'uniforms' exceeds 1024-float (4 KB) Metal setBytes limit")
             }
         } else {
             throw LamHostError.invalidRequest("open_view_shader requires 'bundle' (loaded shader .lamp) or 'msl'")
@@ -1712,8 +1794,14 @@ public final class StageController: @unchecked Sendable {
         }
         let renderer = try views.renderer(id: id)
         let uniforms = (args["uniforms"] as? [NSNumber])?.map { $0.floatValue }
+        if let u = uniforms, u.count > 1024 {
+            throw LamHostError.invalidRequest("update_view_uniforms 'uniforms' exceeds 1024-float (4 KB) Metal setBytes limit")
+        }
         let bufIDs = args["buffers"] as? [String]
         if let bids = bufIDs {
+            guard bids.count <= 28 else {
+                throw LamHostError.invalidRequest("update_view_uniforms supports at most 28 bound buffers (got \(bids.count))")
+            }
             for bid in bids { _ = try buffers.info(id: bid) }
         }
         try renderer.updateShaderUniforms(uniforms: uniforms, bufferIDs: bufIDs)
@@ -1892,13 +1980,14 @@ public final class StageController: @unchecked Sendable {
         guard let item = captures.item(id: id) else {
             throw LamHostError.notFound("Capture '\(id)' not found")
         }
+        let opened = (onOpenCapture != nil)
         if let openCb = onOpenCapture {
             Task { @MainActor in
                 openCb(item)
             }
         }
         return .json([
-            "opened": true,
+            "opened": opened,
             "capture": item.toDictionary(),
         ])
     }
@@ -2027,6 +2116,10 @@ public final class StageController: @unchecked Sendable {
         return ("/usr/bin/env", ["lam"], nil)
     }
 
+    private final class DataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
     private func runSubprocess(executable: String, arguments: [String], currentDirectory: String?) async throws -> (Int32, String, String) {
         try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -2042,13 +2135,26 @@ public final class StageController: @unchecked Sendable {
                 proc.standardError = errPipe
                 do {
                     try proc.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks when >64 KB is emitted.
+                    let outBox = DataBox()
+                    let errBox = DataBox()
+                    let group = DispatchGroup()
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+                    group.wait()
                     proc.waitUntilExit()
                     cont.resume(returning: (
                         proc.terminationStatus,
-                        String(data: outData, encoding: .utf8) ?? "",
-                        String(data: errData, encoding: .utf8) ?? ""
+                        String(data: outBox.data, encoding: .utf8) ?? "",
+                        String(data: errBox.data, encoding: .utf8) ?? ""
                     ))
                 } catch {
                     cont.resume(throwing: error)

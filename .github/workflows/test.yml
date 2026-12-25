@@ -39,6 +39,12 @@ jobs:
           go test -count=1 -timeout 50m -v ./... > test.log 2>&1 || status=$?
           grep -E '^(ok|FAIL|panic)|--- FAIL' test.log || true
           exit $status
+      - name: swift test & build (macOS)
+        if: matrix.os == 'macos-15'
+        working-directory: runtime
+        run: |
+          swift test
+          swift build --product lam-stage
       - name: Skipped tests
         if: always()
         run: |

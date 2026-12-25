@@ -54,6 +54,18 @@ final class LamStageKitTests: XCTestCase {
         let parsedHdr = try StageNpy.parseHeader(savedData)
         XCTAssertEqual(parsedHdr.dtype, "f32")
         XCTAssertEqual(parsedHdr.shape, [2, 4])
+        let roundTrippedPayload = savedData.subdata(in: parsedHdr.dataOffset..<(parsedHdr.dataOffset + rawBytes.count))
+        XCTAssertEqual(roundTrippedPayload, rawBytes)
+
+        // Fortran-ordered .npy (even without spaces) is rejected
+        var fHeader = "{'descr': '<f4', 'fortran_order':True, 'shape': (2, 4), }\n"
+        while (10 + fHeader.utf8.count) % 64 != 0 { fHeader.insert(" ", at: fHeader.index(before: fHeader.endIndex)) }
+        var fortranNpy = Data([0x93, 0x4E, 0x55, 0x4D, 0x50, 0x59, 1, 0])
+        var fhLen = UInt16(fHeader.utf8.count).littleEndian
+        withUnsafeBytes(of: &fhLen) { fortranNpy.append(contentsOf: $0) }
+        fortranNpy.append(Data(fHeader.utf8))
+        fortranNpy.append(rawBytes)
+        XCTAssertThrowsError(try StageNpy.parseHeader(fortranNpy))
 
         // Unauthorized path outside approved roots is rejected
         let badRes = await controller.callTool(name: "load_file", arguments: [
@@ -842,9 +854,14 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertEqual(diffStats["rmse"] as? Double ?? -1, 0.5, accuracy: 1e-5)
         let diffSnap = await controller.callTool(name: "snapshot", arguments: ["id": "diff_v", "width": 200, "height": 150])
         XCTAssertFalse(diffSnap.isError)
+        // Shared normalization must show a vivid non-zero diff between constant 1.0 and 1.5 buffers (not Turbo 0 dark blue)
+        let diffRep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(diffSnap.content[1].data)))))
+        let diffCol = try XCTUnwrap(diffRep.colorAt(x: 160, y: 120))
+        XCTAssertGreaterThan(diffCol.redComponent, 0.4, "Expected vivid Turbo diff for constant offset B = A + 0.5")
 
         // 3. Benchmark kernel + Metal vs C99 parity (via compile_lay)
-        if controller.envInfo.lamBinary != nil {
+        XCTAssertNotNil(controller.envInfo.lamBinary, "Expected auto-discovered or auto-built lam binary")
+        do {
             let laySrc = """
             package test.bench
             kernel def double_it[N](xs: Buf[F64, N], gain: F64): (Buf[F64, N], F64) = {
@@ -890,6 +907,98 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertTrue(restoredIds.contains("sh_w"))
         XCTAssertTrue(controller2.listLoadedLamps().contains { $0.name == "watch_sh" })
         XCTAssertEqual(controller2.watcher.list().count, 1)
+    }
+
+    func testReviewSecurityAndEdgeCases() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let cache = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/lam_stage_sec_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: cache.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: cache) }
+
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: cache))
+
+        // 1. cacheDir/sessions/ must NOT be approved by default StageConfig
+        let sessSecret = cache.appendingPathComponent("sessions/ABC-123.json").path
+        try Data("{}".utf8).write(to: URL(fileURLWithPath: sessSecret))
+        let sessRes = await controller.callTool(name: "load_file", arguments: ["path": sessSecret, "dtype": "u8"])
+        XCTAssertTrue(sessRes.isError, "sessions/ inside cacheDir must not be accessible via MCP")
+
+        // 2. load_workspace via MCP must NOT self-expand approved roots or load unapproved paths
+        let maliciousWs = tmp.appendingPathComponent("evil.lamstage.json").path
+        let evilSnap: [String: Any] = [
+            "schemaVersion": 1,
+            "savedAt": 0.0,
+            "projectRoots": ["/etc", "/"],
+            "pluginPaths": ["/etc/fake.lamp"],
+            "openedFilePaths": [],
+            "views": [],
+            "cameraLinks": [:],
+            "watches": [["path": "/etc/hosts", "kind": "buffer"]],
+        ]
+        try JSONSerialization.data(withJSONObject: evilSnap).write(to: URL(fileURLWithPath: maliciousWs))
+        let evilRes = await controller.callTool(name: "load_workspace", arguments: ["path": maliciousWs])
+        XCTAssertFalse(evilRes.isError, evilRes.content.first?.text ?? "")
+        let evilObj = try parseJSONText(evilRes)
+        XCTAssertGreaterThan((evilObj["skippedUnapproved"] as? Int) ?? 0, 0)
+        XCTAssertTrue(controller.watcher.list().isEmpty)
+        let etcRes = await controller.callTool(name: "load_file", arguments: ["path": "/etc/hosts", "dtype": "u8"])
+        XCTAssertTrue(etcRes.isError, "load_workspace must not approve /etc")
+
+        // 3. compile_lay rejects path traversal and leading-dash bundle names
+        let travRes = await controller.callTool(name: "compile_lay", arguments: ["bundle": "../escape", "source": "package a"])
+        XCTAssertTrue(travRes.isError)
+        let flagRes = await controller.callTool(name: "compile_lay", arguments: ["bundle": "--out=/tmp/x", "source": "package a"])
+        XCTAssertTrue(flagRes.isError)
+
+        // 4. Tiny 16x16 overlay snapshot does not crash CoreGraphics roundedRect
+        let tinyMsl = "kernel void shade(constant LamPaneFrame& frame [[buffer(0)]], texture2d<float, access::write> outTex [[texture(0)]], uint2 gid [[thread_position_in_grid]]) { if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return; outTex.write(float4(0.2,0.4,0.8,1), gid); }"
+        _ = await controller.callTool(name: "open_view_shader", arguments: [
+            "id": "tiny_v", "msl": tinyMsl, "hud": ["title": "Very Long Title For Tiny Viewport", "metrics": ["a = 1", "b = 2"]],
+        ])
+        let tinySnap = await controller.callTool(name: "snapshot", arguments: ["id": "tiny_v", "width": 16, "height": 16, "ssaa": 1])
+        XCTAssertFalse(tinySnap.isError, tinySnap.content.first?.text ?? "")
+
+        // 5. write_buffer / read_buffer reject negative offsets & overflow; StageToolResult.json handles NaN/Inf safely
+        let bufRes = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f32", "length": 4])
+        let bufId = try XCTUnwrap(try parseJSONText(bufRes)["id"] as? String)
+        let negWrite = await controller.callTool(name: "write_buffer", arguments: ["id": bufId, "values": [1.0], "element_offset": -1])
+        XCTAssertTrue(negWrite.isError)
+        let negRead = await controller.callTool(name: "read_buffer", arguments: ["id": bufId, "element_offset": 0, "count": -2])
+        XCTAssertTrue(negRead.isError)
+
+        let nanJson = StageToolResult.json(["ok": true, "bad": Double.nan, "inf": Double.infinity, "nested": [1.0, Double.nan]])
+        let parsedNan = try parseJSONText(nanJson)
+        XCTAssertEqual(parsedNan["ok"] as? Bool, true)
+        XCTAssertTrue(parsedNan["bad"] is NSNull)
+        XCTAssertTrue(parsedNan["inf"] is NSNull)
+
+        // 6. OBJ inline comments & case-insensitive ASCII STL parse cleanly
+        let objPath = tmp.appendingPathComponent("commented.obj").path
+        try """
+        v 0 0 0 # origin
+        v 1 0 0 # x-axis
+        v 0 1 0 # y-axis
+        f 1 2 3 # tri
+        """.write(toFile: objPath, atomically: true, encoding: .utf8)
+        let meshObj = try StageMeshLoader.load(path: objPath, into: controller.buffers)
+        XCTAssertEqual(meshObj.triangleCount, 1)
+
+        let stlPath = tmp.appendingPathComponent("upper.stl").path
+        try """
+        SOLID upper
+          FACET NORMAL 0 0 1
+            OUTER LOOP
+              VERTEX 0 0 0
+              VERTEX 1 0 0
+              VERTEX 0 1 0
+            ENDLOOP
+          ENDFACET
+        ENDSOLID upper
+        """.write(toFile: stlPath, atomically: true, encoding: .utf8)
+        let meshStl = try StageMeshLoader.load(path: stlPath, into: controller.buffers)
+        XCTAssertEqual(meshStl.triangleCount, 1)
     }
 
     private func parseJSONText(_ res: StageToolResult) throws -> [String: Any] {

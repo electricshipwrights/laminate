@@ -188,13 +188,16 @@ public final class LamPluginLoader: @unchecked Sendable {
         let metallibURL = dirURL.appendingPathComponent("kernels.metallib")
         let metalSrcURL = dirURL.appendingPathComponent("kernels.metal")
         let lib: MTLLibrary
+        let payloadForHash: Data
         if FileManager.default.fileExists(atPath: metallibURL.path) {
             lib = try device.makeLibrary(URL: metallibURL)
+            payloadForHash = (try? Data(contentsOf: metallibURL)) ?? Data(metallibURL.path.utf8)
         } else if let src = try? String(contentsOf: metalSrcURL, encoding: .utf8) {
             let opts = MTLCompileOptions()
             opts.mathMode = .safe
             opts.mathFloatingPointFunctions = .precise
             lib = try device.makeLibrary(source: src, options: opts)
+            payloadForHash = Data(src.utf8)
         } else {
             throw LamHostError.notFound("Missing kernels.metallib or kernels.metal in \(directory)")
         }
@@ -210,6 +213,9 @@ public final class LamPluginLoader: @unchecked Sendable {
         }
         let outURL = dirURL.appendingPathComponent("pso.metallib")
         try arch.serialize(to: outURL)
+        let hashInput = Data((device.name + "\n").utf8) + payloadForHash
+        let digest = SHA256.hash(data: hashInput).map { String(format: "%02x", $0) }.joined()
+        try digest.write(to: dirURL.appendingPathComponent("pso.sha256"), atomically: true, encoding: .utf8)
         return outURL
     }
 
@@ -296,11 +302,16 @@ public final class LamPluginLoader: @unchecked Sendable {
 
         var loadedArchive: MTLBinaryArchive? = nil
         if let bundled = bundledArchiveURL {
-            let ad = MTLBinaryArchiveDescriptor()
-            ad.url = bundled
-            if let a = try? device.makeBinaryArchive(descriptor: ad) {
-                loadedArchive = a
-                usedPrecompiled = true
+            // Only accept bundled pso.metallib if its companion pso.sha256 matches the current library & GPU
+            let hashURL = bundled.deletingLastPathComponent().appendingPathComponent("pso.sha256")
+            let recordedDigest = (try? String(contentsOf: hashURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if recordedDigest == digest {
+                let ad = MTLBinaryArchiveDescriptor()
+                ad.url = bundled
+                if let a = try? device.makeBinaryArchive(descriptor: ad) {
+                    loadedArchive = a
+                    usedPrecompiled = true
+                }
             }
         }
         if loadedArchive == nil && FileManager.default.fileExists(atPath: archURL.path) {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Auto-discovered local Laminate toolchain & workspace context shared via MCP `initialize` instructions
@@ -32,7 +33,7 @@ public enum StageEnvironment {
         socketPath: String,
         loadedBundles: [String]
     ) -> StageEnvironmentInfo {
-        let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+        let exeDir = URL(fileURLWithPath: resolveCurrentExecutablePath()).deletingLastPathComponent()
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).resolvingSymlinksInPath()
 
         let laminateRepo = findLaminateRepo(startingFrom: [exeDir, cwd] + allowRoots.map { URL(fileURLWithPath: $0) })
@@ -146,26 +147,12 @@ public enum StageEnvironment {
             }
         }
 
-        // Check whether cachedBin is stale compared to local laminate repo sources
+        // Check whether cachedBin is stale compared to any Go source under cmd/lam or pkg/lam
         if let lr = laminateRepo, fm.isExecutableFile(atPath: cachedBin),
            let binMtime = (try? fm.attributesOfItem(atPath: cachedBin)[.modificationDate]) as? Date {
-            let watched = [lr + "/cmd/lam/main.go", lr + "/pkg/lam/web_compile.go"]
-            let isStale = watched.contains { p in
-                if let srcMtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate]) as? Date {
-                    return srcMtime > binMtime
-                }
-                return false
-            }
+            let isStale = hasNewerGoSource(in: [lr + "/cmd/lam", lr + "/pkg/lam"], than: binMtime)
             if isStale, let goExe = findGoBinary() {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: goExe)
-                proc.arguments = ["build", "-o", cachedBin, "./cmd/lam"]
-                proc.currentDirectoryURL = URL(fileURLWithPath: lr)
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
-                if (try? proc.run()) != nil {
-                    proc.waitUntilExit()
-                }
+                _ = buildLamBinaryAtomically(goExe: goExe, repoPath: lr, destPath: cachedBin)
             }
         }
 
@@ -179,21 +166,57 @@ public enum StageEnvironment {
         if let lr = laminateRepo, let goExe = findGoBinary() {
             let binDir = cacheDir.appendingPathComponent("bin", isDirectory: true)
             try? fm.createDirectory(at: binDir, withIntermediateDirectories: true)
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: goExe)
-            proc.arguments = ["build", "-o", cachedBin, "./cmd/lam"]
-            proc.currentDirectoryURL = URL(fileURLWithPath: lr)
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            if (try? proc.run()) != nil {
-                proc.waitUntilExit()
-                if proc.terminationStatus == 0 && fm.isExecutableFile(atPath: cachedBin) {
-                    fputs("[lam-stage] Built cached lam compiler at \(cachedBin)\n", stderr)
-                    return cachedBin
-                }
+            if buildLamBinaryAtomically(goExe: goExe, repoPath: lr, destPath: cachedBin) {
+                fputs("[lam-stage] Built cached lam compiler at \(cachedBin)\n", stderr)
+                return cachedBin
             }
         }
         return nil
+    }
+
+    private static func hasNewerGoSource(in dirs: [String], than binMtime: Date) -> Bool {
+        let fm = FileManager.default
+        for dir in dirs {
+            guard let enumerator = fm.enumerator(
+                at: URL(fileURLWithPath: dir),
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for case let url as URL in enumerator where url.pathExtension == "go" {
+                if let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+                   let mtime = vals.contentModificationDate,
+                   mtime > binMtime {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    private static func buildLamBinaryAtomically(goExe: String, repoPath: String, destPath: String) -> Bool {
+        let fm = FileManager.default
+        let tmpPath = destPath + ".tmp.\(UUID().uuidString)"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: goExe)
+        proc.arguments = ["build", "-o", tmpPath, "./cmd/lam"]
+        proc.currentDirectoryURL = URL(fileURLWithPath: repoPath)
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else {
+            try? fm.removeItem(atPath: tmpPath)
+            return false
+        }
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0, fm.isExecutableFile(atPath: tmpPath) else {
+            try? fm.removeItem(atPath: tmpPath)
+            return false
+        }
+        if Darwin.rename(tmpPath, destPath) == 0 {
+            return true
+        }
+        try? fm.removeItem(atPath: tmpPath)
+        return false
     }
 
     private static func findGoBinary() -> String? {

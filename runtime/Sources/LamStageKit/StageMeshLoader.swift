@@ -66,9 +66,16 @@ public enum StageMeshLoader {
         var bMin = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
         var bMax = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
         for i in stride(from: 0, to: positions.count, by: 3) {
-            let p = SIMD3<Float>(positions[i], positions[i + 1], positions[i + 2])
+            let x = positions[i], y = positions[i + 1], z = positions[i + 2]
+            guard x.isFinite && y.isFinite && z.isFinite else {
+                throw LamHostError.invalidRequest("Mesh '\(path)' contains non-finite vertex coordinates")
+            }
+            let p = SIMD3<Float>(x, y, z)
             bMin = simd_min(bMin, p)
             bMax = simd_max(bMax, p)
+        }
+        guard bMin.x.isFinite && bMax.x.isFinite else {
+            throw LamHostError.invalidRequest("Mesh '\(path)' has invalid bounding box")
         }
 
         let posInfo = try buffers.alloc(dtype: "vec3f32", length: vertexCount)
@@ -140,17 +147,18 @@ public enum StageMeshLoader {
 
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("facet normal") {
-                let parts = line.split(whereSeparator: \.isWhitespace)
-                if parts.count >= 5,
-                   let x = Float(parts[2]), let y = Float(parts[3]), let z = Float(parts[4]) {
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            guard !parts.isEmpty else { continue }
+            let kw = parts[0].lowercased()
+            if kw == "facet", parts.count >= 5, parts[1].lowercased() == "normal" {
+                if let x = Float(parts[2]), let y = Float(parts[3]), let z = Float(parts[4]),
+                   x.isFinite && y.isFinite && z.isFinite {
                     curNormal = SIMD3<Float>(x, y, z)
                 }
                 verts.removeAll(keepingCapacity: true)
-            } else if line.hasPrefix("vertex") {
-                let parts = line.split(whereSeparator: \.isWhitespace)
-                if parts.count >= 4,
-                   let x = Float(parts[1]), let y = Float(parts[2]), let z = Float(parts[3]) {
+            } else if kw == "vertex", parts.count >= 4 {
+                if let x = Float(parts[1]), let y = Float(parts[2]), let z = Float(parts[3]),
+                   x.isFinite && y.isFinite && z.isFinite {
                     verts.append(SIMD3<Float>(x, y, z))
                 }
                 if verts.count == 3 {
@@ -180,16 +188,19 @@ public enum StageMeshLoader {
         }
 
         for rawLine in text.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
+            let noComment = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let line = noComment.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
             if line.hasPrefix("v ") || line.hasPrefix("v\t") {
                 let p = line.split(whereSeparator: \.isWhitespace)
-                if p.count >= 4, let x = Float(p[1]), let y = Float(p[2]), let z = Float(p[3]) {
+                if p.count >= 4, let x = Float(p[1]), let y = Float(p[2]), let z = Float(p[3]),
+                   x.isFinite && y.isFinite && z.isFinite {
                     verts.append(SIMD3<Float>(x, y, z))
                 }
             } else if line.hasPrefix("vn ") || line.hasPrefix("vn\t") {
                 let p = line.split(whereSeparator: \.isWhitespace)
-                if p.count >= 4, let x = Float(p[1]), let y = Float(p[2]), let z = Float(p[3]) {
+                if p.count >= 4, let x = Float(p[1]), let y = Float(p[2]), let z = Float(p[3]),
+                   x.isFinite && y.isFinite && z.isFinite {
                     let v = SIMD3<Float>(x, y, z)
                     let l = simd_length(v)
                     norms.append(l > 1e-8 ? v / l : SIMD3<Float>(0, 0, 1))

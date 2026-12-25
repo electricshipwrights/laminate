@@ -116,59 +116,61 @@ public enum StageOverlayRenderer {
             let pillH = (subText.isEmpty ? 24.0 : 40.0) * s
             let pillRect = CGRect(x: margin, y: hf - margin - pillH, width: pillW, height: pillH)
 
-            drawRoundedRect(
-                ctx: ctx,
-                rect: pillRect,
-                radius: 6.0 * s,
-                fill: CGColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.78),
-                stroke: CGColor(red: 1, green: 1, blue: 1, alpha: 0.12),
-                lineWidth: 1.0 * s
-            )
+            if pillW > 8.0 * s && pillH > 8.0 * s && pillRect.minY >= 0 {
+                drawRoundedRect(
+                    ctx: ctx,
+                    rect: pillRect,
+                    radius: 6.0 * s,
+                    fill: CGColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.78),
+                    stroke: CGColor(red: 1, green: 1, blue: 1, alpha: 0.12),
+                    lineWidth: 1.0 * s
+                )
 
-            // Pane index badge
-            let badgeRect = CGRect(
-                x: pillRect.minX + padX,
-                y: pillRect.maxY - padY - 14.0 * s,
-                width: badgeW,
-                height: 15.0 * s
-            )
-            drawRoundedRect(
-                ctx: ctx,
-                rect: badgeRect,
-                radius: 3.5 * s,
-                fill: isHovered
-                    ? CGColor(red: 0.22, green: 0.48, blue: 0.88, alpha: 0.92)
-                    : CGColor(red: 0.20, green: 0.24, blue: 0.30, alpha: 0.92),
-                stroke: nil,
-                lineWidth: 0
-            )
-            drawText(
-                ctx: ctx,
-                text: badgeStr,
-                font: badgeFont,
-                color: CGColor(red: 0.96, green: 0.98, blue: 1.0, alpha: 1.0),
-                x: badgeRect.minX + 5.0 * s,
-                y: badgeRect.minY + 3.5 * s
-            )
-
-            // Title & subtitle
-            drawText(
-                ctx: ctx,
-                text: titleText,
-                font: titleFont,
-                color: CGColor(red: 0.94, green: 0.96, blue: 0.99, alpha: 1.0),
-                x: badgeRect.maxX + 7.0 * s,
-                y: badgeRect.minY + 3.0 * s
-            )
-            if !subText.isEmpty {
+                // Pane index badge
+                let badgeRect = CGRect(
+                    x: pillRect.minX + padX,
+                    y: pillRect.maxY - padY - 14.0 * s,
+                    width: min(badgeW, max(0, pillW - 2 * padX)),
+                    height: 15.0 * s
+                )
+                drawRoundedRect(
+                    ctx: ctx,
+                    rect: badgeRect,
+                    radius: 3.5 * s,
+                    fill: isHovered
+                        ? CGColor(red: 0.22, green: 0.48, blue: 0.88, alpha: 0.92)
+                        : CGColor(red: 0.20, green: 0.24, blue: 0.30, alpha: 0.92),
+                    stroke: nil,
+                    lineWidth: 0
+                )
                 drawText(
                     ctx: ctx,
-                    text: subText,
-                    font: subFont,
-                    color: CGColor(red: 0.68, green: 0.74, blue: 0.82, alpha: 0.95),
-                    x: pillRect.minX + padX,
-                    y: pillRect.minY + padY + 1.5 * s
+                    text: badgeStr,
+                    font: badgeFont,
+                    color: CGColor(red: 0.96, green: 0.98, blue: 1.0, alpha: 1.0),
+                    x: badgeRect.minX + 5.0 * s,
+                    y: badgeRect.minY + 3.5 * s
                 )
+
+                // Title & subtitle
+                drawText(
+                    ctx: ctx,
+                    text: titleText,
+                    font: titleFont,
+                    color: CGColor(red: 0.94, green: 0.96, blue: 0.99, alpha: 1.0),
+                    x: badgeRect.maxX + 7.0 * s,
+                    y: badgeRect.minY + 3.0 * s
+                )
+                if !subText.isEmpty {
+                    drawText(
+                        ctx: ctx,
+                        text: subText,
+                        font: subFont,
+                        color: CGColor(red: 0.68, green: 0.74, blue: 0.82, alpha: 0.95),
+                        x: pillRect.minX + padX,
+                        y: pillRect.minY + padY + 1.5 * s
+                    )
+                }
             }
 
             // Bottom-left metrics box (if provided)
@@ -177,25 +179,27 @@ public enum StageOverlayRenderer {
                 let maxW = hud.metrics.map { measureWidth($0, font: subFont) }.max() ?? 0
                 let boxW = min(wf - 2 * margin, maxW + 2 * padX)
                 let boxH = CGFloat(hud.metrics.count) * lineH + 2 * padY
-                let boxRect = CGRect(x: margin, y: margin, width: boxW, height: boxH)
-                drawRoundedRect(
-                    ctx: ctx,
-                    rect: boxRect,
-                    radius: 6.0 * s,
-                    fill: CGColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.78),
-                    stroke: CGColor(red: 1, green: 1, blue: 1, alpha: 0.12),
-                    lineWidth: 1.0 * s
-                )
-                for (idx, line) in hud.metrics.enumerated() {
-                    let y = boxRect.maxY - padY - CGFloat(idx + 1) * lineH + 3.5 * s
-                    drawText(
+                if boxW > 8.0 * s && boxH > 8.0 * s && boxH < hf - margin {
+                    let boxRect = CGRect(x: margin, y: margin, width: boxW, height: boxH)
+                    drawRoundedRect(
                         ctx: ctx,
-                        text: line,
-                        font: subFont,
-                        color: CGColor(red: 0.88, green: 0.92, blue: 0.97, alpha: 0.98),
-                        x: boxRect.minX + padX,
-                        y: y
+                        rect: boxRect,
+                        radius: 6.0 * s,
+                        fill: CGColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.78),
+                        stroke: CGColor(red: 1, green: 1, blue: 1, alpha: 0.12),
+                        lineWidth: 1.0 * s
                     )
+                    for (idx, line) in hud.metrics.enumerated() {
+                        let y = boxRect.maxY - padY - CGFloat(idx + 1) * lineH + 3.5 * s
+                        drawText(
+                            ctx: ctx,
+                            text: line,
+                            font: subFont,
+                            color: CGColor(red: 0.88, green: 0.92, blue: 0.97, alpha: 0.98),
+                            x: boxRect.minX + padX,
+                            y: y
+                        )
+                    }
                 }
             }
 
@@ -358,7 +362,9 @@ public enum StageOverlayRenderer {
         stroke: CGColor?,
         lineWidth: CGFloat
     ) {
-        let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        guard rect.width > 0 && rect.height > 0 && rect.width.isFinite && rect.height.isFinite else { return }
+        let r = max(0, min(radius, min(rect.width, rect.height) * 0.5))
+        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
         ctx.saveGState()
         ctx.addPath(path)
         ctx.setFillColor(fill)

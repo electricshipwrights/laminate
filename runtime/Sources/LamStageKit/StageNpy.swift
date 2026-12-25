@@ -54,12 +54,25 @@ public enum StageNpy {
         }
 
         let descr = try extractQuotedField("descr", from: headerStr)
-        let fortran = headerStr.contains("'fortran_order': True") || headerStr.contains("\"fortran_order\": True")
+        let fortran = isFortranOrdered(headerStr)
+        guard !fortran else {
+            throw LamHostError.invalidRequest("Fortran-ordered .npy arrays ('fortran_order': True) are not supported; save as C-contiguous")
+        }
         let shape = try extractShape(from: headerStr)
         let dtype = try lamDtype(forNumpyDescr: descr)
-        let count = shape.isEmpty ? 1 : shape.reduce(1, *)
+        var count = 1
+        for dim in shape {
+            let (next, ov) = count.multipliedReportingOverflow(by: dim)
+            guard !ov else {
+                throw LamHostError.invalidRequest("Overflow computing .npy element count for shape \(shape)")
+            }
+            count = next
+        }
         let elemBytes = try LamBufferTable.elemBytesForDtype(dtype)
-        let expectedBytes = count * elemBytes
+        let (expectedBytes, byteOv) = count.multipliedReportingOverflow(by: elemBytes)
+        guard !byteOv else {
+            throw LamHostError.invalidRequest("Overflow computing .npy byte length (\(count) * \(elemBytes))")
+        }
         guard data.count - dataOffset >= expectedBytes else {
             throw LamHostError.invalidRequest(
                 "Truncated .npy payload: expected \(expectedBytes) bytes, found \(data.count - dataOffset)"
@@ -89,16 +102,17 @@ public enum StageNpy {
         } else {
             shapeStr = "(" + effectiveShape.map(String.init).joined(separator: ", ") + ")"
         }
-        var dict = "{'descr': '\(descr)', 'fortran_order': False, 'shape': \(shapeStr), }"
-        // Pad header so (10 + headerBytes.count) is 64-byte aligned, ending in '\n'
-        let rawLen = dict.utf8.count + 1
-        let pad = (64 - ((10 + rawLen) % 64)) % 64
-        dict += String(repeating: " ", count: pad) + "\n"
+        let baseDict = "{'descr': '\(descr)', 'fortran_order': False, 'shape': \(shapeStr), }"
+        let rawLen = baseDict.utf8.count + 1
+        let useV2 = (rawLen + 64) > Int(UInt16.max)
+        let prefixLen = useV2 ? 12 : 10
+        let pad = (64 - ((prefixLen + rawLen) % 64)) % 64
+        let dict = baseDict + String(repeating: " ", count: pad) + "\n"
         let headerBytes = Data(dict.utf8)
 
         var out = Data()
         out.append(contentsOf: magic)
-        if headerBytes.count <= Int(UInt16.max) {
+        if !useV2 {
             out.append(contentsOf: [1, 0])
             let len = UInt16(headerBytes.count).littleEndian
             withUnsafeBytes(of: len) { out.append(contentsOf: $0) }
@@ -142,6 +156,12 @@ public enum StageNpy {
         default:
             throw LamHostError.invalidRequest("Cannot encode dtype '\(dtype)' as .npy")
         }
+    }
+
+    private static func isFortranOrdered(_ header: String) -> Bool {
+        let pat = "['\"]fortran_order['\"]\\s*:\\s*True\\b"
+        guard let rx = try? NSRegularExpression(pattern: pat) else { return false }
+        return rx.firstMatch(in: header, range: NSRange(header.startIndex..., in: header)) != nil
     }
 
     private static func extractQuotedField(_ key: String, from header: String) throws -> String {
@@ -223,7 +243,17 @@ public enum StageBufferInspector {
         defer { buffers.releaseReader(id: id) }
 
         let count = info.length
-        let ptr = mtlBuf.contents()
+        let rawBuf = UnsafeRawBufferPointer(start: mtlBuf.contents(), count: byteLen)
+        let totalScalars: Int
+        switch info.dtype {
+        case "f32", "vec3f32", "vec4f32": totalScalars = byteLen / 4
+        case "f64", "vec3f64": totalScalars = byteLen / 8
+        case "i32", "u32": totalScalars = min(count, byteLen / 4)
+        case "i64", "u64": totalScalars = min(count, byteLen / 8)
+        case "u8", "bool", "i8": totalScalars = min(count, byteLen)
+        default:
+            throw LamHostError.invalidRequest("buffer_stats does not support dtype '\(info.dtype)'")
+        }
 
         var finiteCount = 0
         var nanCount = 0
@@ -231,14 +261,15 @@ public enum StageBufferInspector {
         var nonzeroCount = 0
         var minVal = Double.greatestFiniteMagnitude
         var maxVal = -Double.greatestFiniteMagnitude
-        var sum = 0.0
-        var sumSq = 0.0
+        // Welford's online algorithm for numerically stable mean & variance
+        var mean = 0.0
+        var m2 = 0.0
 
         // Sample up to 65,536 elements uniformly for fast quantiles even on 10M-element bricks
         let sampleCap = 65_536
-        let stride = max(1, count / sampleCap)
+        let stride = max(1, totalScalars / sampleCap)
         var samples: [Double] = []
-        samples.reserveCapacity(min(count, sampleCap))
+        samples.reserveCapacity(min(totalScalars, sampleCap))
 
         func visit(_ v: Double, index: Int) {
             if v.isNaN {
@@ -253,8 +284,10 @@ public enum StageBufferInspector {
             if v != 0 { nonzeroCount += 1 }
             if v < minVal { minVal = v }
             if v > maxVal { maxVal = v }
-            sum += v
-            sumSq += v * v
+            let delta = v - mean
+            mean += delta / Double(finiteCount)
+            let delta2 = v - mean
+            m2 += delta * delta2
             if index % stride == 0 {
                 samples.append(v)
             }
@@ -262,37 +295,26 @@ public enum StageBufferInspector {
 
         switch info.dtype {
         case "f32", "vec3f32", "vec4f32":
-            let floats = byteLen / 4
-            let p = ptr.assumingMemoryBound(to: Float.self)
-            for i in 0..<floats { visit(Double(p[i]), index: i) }
+            for i in 0..<totalScalars { visit(Double(rawBuf.loadUnaligned(fromByteOffset: i * 4, as: Float.self)), index: i) }
         case "f64", "vec3f64":
-            let doubles = byteLen / 8
-            let p = ptr.assumingMemoryBound(to: Double.self)
-            for i in 0..<doubles { visit(p[i], index: i) }
+            for i in 0..<totalScalars { visit(rawBuf.loadUnaligned(fromByteOffset: i * 8, as: Double.self), index: i) }
         case "i32":
-            let p = ptr.assumingMemoryBound(to: Int32.self)
-            for i in 0..<count { visit(Double(p[i]), index: i) }
+            for i in 0..<totalScalars { visit(Double(rawBuf.loadUnaligned(fromByteOffset: i * 4, as: Int32.self)), index: i) }
         case "u32":
-            let p = ptr.assumingMemoryBound(to: UInt32.self)
-            for i in 0..<count { visit(Double(p[i]), index: i) }
+            for i in 0..<totalScalars { visit(Double(rawBuf.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)), index: i) }
         case "i64":
-            let p = ptr.assumingMemoryBound(to: Int64.self)
-            for i in 0..<count { visit(Double(p[i]), index: i) }
+            for i in 0..<totalScalars { visit(Double(rawBuf.loadUnaligned(fromByteOffset: i * 8, as: Int64.self)), index: i) }
         case "u64":
-            let p = ptr.assumingMemoryBound(to: UInt64.self)
-            for i in 0..<count { visit(Double(p[i]), index: i) }
+            for i in 0..<totalScalars { visit(Double(rawBuf.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self)), index: i) }
         case "u8", "bool":
-            let p = ptr.assumingMemoryBound(to: UInt8.self)
-            for i in 0..<count { visit(Double(p[i]), index: i) }
+            for i in 0..<totalScalars { visit(Double(rawBuf[i]), index: i) }
         case "i8":
-            let p = ptr.assumingMemoryBound(to: Int8.self)
-            for i in 0..<count { visit(Double(p[i]), index: i) }
+            for i in 0..<totalScalars { visit(Double(Int8(bitPattern: rawBuf[i])), index: i) }
         default:
-            throw LamHostError.invalidRequest("buffer_stats does not support dtype '\(info.dtype)'")
+            break
         }
 
-        let mean = finiteCount > 0 ? sum / Double(finiteCount) : 0
-        let variance = finiteCount > 0 ? max(0, (sumSq / Double(finiteCount)) - mean * mean) : 0
+        let variance = finiteCount > 0 ? max(0, m2 / Double(finiteCount)) : 0
         samples.sort()
         func quantile(_ q: Double) -> Double {
             guard !samples.isEmpty else { return 0 }

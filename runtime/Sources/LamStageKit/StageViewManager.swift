@@ -50,6 +50,12 @@ public final class StageMetalView: NSView {
         trackingArea = ta
     }
 
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+        layout()
+    }
+
     public override func layout() {
         super.layout()
         let scale = window?.backingScaleFactor ?? 2.0
@@ -357,7 +363,8 @@ private final class StageViewBottomBar: NSView {
                 let pop = TaggedPopup(controlId: c.id, target: self, action: #selector(selectChanged(_:)))
                 pop.controlSize = .small
                 pop.addItems(withTitles: c.options)
-                let idx = max(0, min(c.options.count - 1, Int(c.value.rounded())))
+                let rawIdx = c.value.isFinite ? Int(c.value.rounded()) : 0
+                let idx = max(0, min(c.options.count - 1, rawIdx))
                 pop.selectItem(at: idx)
                 row.addArrangedSubview(pop)
                 row.addArrangedSubview(NSView())
@@ -524,6 +531,7 @@ final class StageViewWindowController: NSObject, NSWindowDelegate {
     func closeProgrammatically() {
         metalView.stopDisplayLink()
         bottomBar.stopTimer()
+        metalView.renderer.cancelLiveRecording()
         window.delegate = nil
         window.close()
     }
@@ -531,6 +539,7 @@ final class StageViewWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         metalView.stopDisplayLink()
         bottomBar.stopTimer()
+        metalView.renderer.cancelLiveRecording()
         onClosed(id)
     }
 }
@@ -836,9 +845,13 @@ public final class StageViewManager: @unchecked Sendable {
         stealFocus: Bool
     ) {
         lock.lock()
-        let stillOpen = renderers[renderer.id] != nil
+        let stillOpen = (renderers[renderer.id] === renderer)
         lock.unlock()
         guard stillOpen else { return }
+
+        if let prev = windows.removeValue(forKey: renderer.id) {
+            prev.closeProgrammatically()
+        }
 
         let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -920,15 +933,18 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
     public let viewManager: StageViewManager
     public let hubController: StageHubWindowController
     private let startInBackground: Bool
+    private let onWillTerminate: (() -> Void)?
 
     public init(
         viewManager: StageViewManager,
         hubController: StageHubWindowController,
-        startInBackground: Bool = false
+        startInBackground: Bool = false,
+        onWillTerminate: (() -> Void)? = nil
     ) {
         self.viewManager = viewManager
         self.hubController = hubController
         self.startInBackground = startInBackground
+        self.onWillTerminate = onWillTerminate
         super.init()
         setupMenus()
     }
@@ -1027,6 +1043,10 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
     // Keep stage alive even if windows are closed with Cmd+W; re-open Hub via Dock icon or Cmd+0, quit with Cmd+Q.
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
+    }
 
     @objc private func openFileMenuAction() {
         hubController.show(stealFocus: true)

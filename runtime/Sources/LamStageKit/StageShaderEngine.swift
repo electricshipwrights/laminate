@@ -354,7 +354,16 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
             idleSamples: idleSamples
         )
 
-        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        // Clear any stale precompiled artifacts before writing fresh source + archive
+        let metallibURL = outDir.appendingPathComponent("kernels.metallib")
+        let archiveURL = outDir.appendingPathComponent("pso.metallib")
+        let hashURL = outDir.appendingPathComponent("pso.sha256")
+        try? fm.removeItem(at: metallibURL)
+        try? fm.removeItem(at: archiveURL)
+        try? fm.removeItem(at: hashURL)
+
         let manifest = StageShaderLampManifest(
             bundleName: bundleName,
             entry: entry,
@@ -371,12 +380,19 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         try mfData.write(to: outDir.appendingPathComponent("manifest.json"), options: .atomic)
         try source.write(to: outDir.appendingPathComponent("kernels.metal"), atomically: true, encoding: .utf8)
         if precompileArchive {
-            try? engine.writeBinaryArchive(
-                source: source,
-                entry: entry,
-                raw: raw,
-                to: outDir.appendingPathComponent("pso.metallib")
-            )
+            do {
+                try engine.writeBinaryArchive(
+                    source: source,
+                    entry: entry,
+                    raw: raw,
+                    to: archiveURL
+                )
+                let digest = Self.archiveDigest(deviceName: engine.device.name, entry: entry, raw: raw, payload: Data(source.utf8))
+                try digest.write(to: hashURL, atomically: true, encoding: .utf8)
+            } catch {
+                try? fm.removeItem(at: archiveURL)
+                try? fm.removeItem(at: hashURL)
+            }
         }
 
         return try loadShaderLamp(directory: outDir.path)
@@ -403,6 +419,10 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         let fm = FileManager.default
         try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
         let dstMetallib = outDir.appendingPathComponent("kernels.metallib")
+        // Remove stale source/archive so precompiled metallib is unambiguous
+        try? fm.removeItem(at: outDir.appendingPathComponent("kernels.metal"))
+        try? fm.removeItem(at: outDir.appendingPathComponent("pso.metallib"))
+        try? fm.removeItem(at: outDir.appendingPathComponent("pso.sha256"))
         if fm.fileExists(atPath: dstMetallib.path) {
             try fm.removeItem(at: dstMetallib)
         }
@@ -424,8 +444,19 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         return try loadShaderLamp(directory: outDir.path)
     }
 
+    private static func archiveDigest(deviceName: String, entry: String, raw: Bool, payload: Data) -> String {
+        var h = Data("\(deviceName)\n\(entry)\n\(raw)\n".utf8)
+        h.append(payload)
+        var acc: UInt64 = 14695981039346656037
+        for b in h {
+            acc ^= UInt64(b)
+            acc &*= 1099511628211
+        }
+        return String(format: "%016llx_%d", acc, h.count)
+    }
+
     /// Loads (or hot-reloads) an MSL shader `.lamp` bundle from disk — preferring precompiled
-    /// `kernels.metallib` (plus optional `pso.metallib` binary archive) when present, falling back to `kernels.metal`.
+    /// `kernels.metallib` (plus hash-verified `pso.metallib` binary archive) when present, falling back to `kernels.metal`.
     @discardableResult
     public func loadShaderLamp(directory: String) throws -> StageLoadedShaderLamp {
         let fm = FileManager.default
@@ -435,6 +466,7 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         let metallibURL = dirURL.appendingPathComponent("kernels.metallib")
         let mslURL = dirURL.appendingPathComponent("kernels.metal")
         let archiveURL = dirURL.appendingPathComponent("pso.metallib")
+        let hashURL = dirURL.appendingPathComponent("pso.sha256")
 
         guard let mfData = try? Data(contentsOf: mfURL) else {
             throw LamHostError.notFound("Missing manifest.json in shader .lamp '\(canonDir)'")
@@ -445,14 +477,17 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         }
 
         let toneMap = StageToneMapMode(rawValue: manifest.toneMap) ?? .aces
-        let hasArchive = fm.fileExists(atPath: archiveURL.path)
+        let recordedHash = (try? String(contentsOf: hashURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         let compiled: CompiledStageShader
         let isPrecompiled: Bool
 
         if fm.fileExists(atPath: metallibURL.path) {
+            let libData = (try? Data(contentsOf: metallibURL)) ?? Data()
+            let wantHash = Self.archiveDigest(deviceName: engine.device.name, entry: manifest.entry, raw: manifest.raw, payload: libData)
+            let validArchive = fm.fileExists(atPath: archiveURL.path) && recordedHash == wantHash
             compiled = try engine.loadPrecompiled(
                 metallibURL: metallibURL,
-                binaryArchiveURL: hasArchive ? archiveURL : nil,
+                binaryArchiveURL: validArchive ? archiveURL : nil,
                 entry: manifest.entry,
                 uniforms: manifest.defaultUniforms,
                 toneMap: toneMap,
@@ -464,8 +499,9 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
             )
             isPrecompiled = true
         } else if let source = try? String(contentsOf: mslURL, encoding: .utf8) {
-            // Fast-path with bundled MTLBinaryArchive when present
-            if hasArchive {
+            let wantHash = Self.archiveDigest(deviceName: engine.device.name, entry: manifest.entry, raw: manifest.raw, payload: Data(source.utf8))
+            let validArchive = fm.fileExists(atPath: archiveURL.path) && recordedHash == wantHash
+            if validArchive {
                 let t0 = CFAbsoluteTimeGetCurrent()
                 let needsPrelude = !manifest.raw && !source.contains("struct LamPaneFrame")
                 let fullSource = needsPrelude ? (lamStageShaderPrelude + source) : source

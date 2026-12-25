@@ -88,7 +88,9 @@ public final class StageCaptureStore: @unchecked Sendable {
         let cleanView = viewId.lowercased().map { ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") ? $0 : "_" }
         let stem = String(cleanView).trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
         let prefix = stem.isEmpty ? "view" : String(stem.prefix(24))
+        lock.lock()
         let ts = Self.filenameDateFormatter.string(from: Date())
+        lock.unlock()
         let suffix = UUID().uuidString.prefix(4).lowercased()
         return capturesDir.appendingPathComponent("\(prefix)_\(ts)_\(suffix).\(ext)")
     }
@@ -194,6 +196,7 @@ public final class StageVideoRecorder: @unchecked Sendable {
     private var frameCount = 0
     private var firstPts: Double?
     private var lastPts: Double = 0
+    private var lastTick: Int64 = -1
     private var lastError: Error?
 
     public init(outputURL: URL, width: Int, height: Int, fps: Int = 30) throws {
@@ -268,14 +271,23 @@ public final class StageVideoRecorder: @unchecked Sendable {
         waitUntilReady: Bool = false
     ) {
         queue.sync {
-            guard started && !finished && lastError == nil else { return }
+            guard started && !finished && lastError == nil && writer.status == .writing else { return }
+            guard srcWidth > 0 && srcHeight > 0 else { return }
+            let copyRows = min(height, srcHeight)
+            let copyRowBytes = min(width, srcWidth) * 4
+            let srcStride = srcWidth * 4
+            guard copyRows > 0 && copyRowBytes > 0,
+                  bytes.count >= (copyRows - 1) * srcStride + copyRowBytes else {
+                return
+            }
+
             if waitUntilReady {
                 let deadline = Date().addingTimeInterval(2.0)
-                while !input.isReadyForMoreMediaData && Date() < deadline {
+                while !input.isReadyForMoreMediaData && writer.status == .writing && Date() < deadline {
                     Thread.sleep(forTimeInterval: 0.002)
                 }
             }
-            guard input.isReadyForMoreMediaData else { return }
+            guard writer.status == .writing && input.isReadyForMoreMediaData else { return }
 
             var pbOut: CVPixelBuffer?
             if let pool = adaptor.pixelBufferPool {
@@ -296,9 +308,10 @@ public final class StageVideoRecorder: @unchecked Sendable {
             defer { CVPixelBufferUnlockBaseAddress(pb, []) }
             guard let dstBase = CVPixelBufferGetBaseAddress(pb) else { return }
             let dstStride = CVPixelBufferGetBytesPerRow(pb)
-            let srcStride = srcWidth * 4
-            let copyRows = min(height, srcHeight)
-            let copyRowBytes = min(width, srcWidth) * 4
+            guard copyRowBytes <= dstStride else { return }
+            if srcWidth < width || srcHeight < height {
+                memset(dstBase, 0, dstStride * height)
+            }
 
             bytes.withUnsafeBytes { raw in
                 guard let srcBase = raw.baseAddress else { return }
@@ -307,20 +320,35 @@ public final class StageVideoRecorder: @unchecked Sendable {
                 }
             }
 
-            let relPts: Double
+            let timescale: Int32 = 600
+            let tick: Int64
             if let f = firstPts {
-                relPts = max(lastPts + 0.001, ptsSeconds - f)
+                let relSec = max(0.0, ptsSeconds - f)
+                let targetTick = Int64((relSec * Double(timescale)).rounded())
+                tick = max(lastTick + 1, targetTick)
             } else {
                 firstPts = ptsSeconds
-                relPts = 0.0
+                tick = 0
             }
-            let cmTime = CMTime(seconds: relPts, preferredTimescale: 600)
+            let cmTime = CMTime(value: tick, timescale: timescale)
             if adaptor.append(pb, withPresentationTime: cmTime) {
                 frameCount += 1
-                lastPts = relPts
+                lastTick = tick
+                lastPts = Double(tick) / Double(timescale)
             } else if let err = writer.error {
                 lastError = err
             }
+        }
+    }
+
+    public func cancel() {
+        queue.sync {
+            guard !finished else { return }
+            finished = true
+            if started {
+                writer.cancelWriting()
+            }
+            try? FileManager.default.removeItem(at: outputURL)
         }
     }
 
@@ -335,6 +363,12 @@ public final class StageVideoRecorder: @unchecked Sendable {
                 if let err = lastError {
                     writer.cancelWriting()
                     cont.resume(throwing: err)
+                    return
+                }
+                if writer.status != .writing {
+                    let msg = writer.error?.localizedDescription ?? "AVAssetWriter is not writing (status \(writer.status.rawValue))"
+                    writer.cancelWriting()
+                    cont.resume(throwing: LamHostError.metalFailure(msg))
                     return
                 }
                 if frameCount == 0 {
@@ -406,7 +440,6 @@ public final class StageCapturePreviewManager: NSObject, NSWindowDelegate {
         win.delegate = self
 
         let root = NSView(frame: NSRect(origin: .zero, size: rect.size))
-        root.translatesAutoresizingMaskIntoConstraints = false
         win.contentView = root
 
         let mediaView: NSView

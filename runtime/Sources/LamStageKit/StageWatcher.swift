@@ -32,7 +32,12 @@ public final class StageFileWatcher: @unchecked Sendable {
     private var tracked: [String: Tracked] = [:]
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "lam.stage.watcher", qos: .utility)
-    public var onChange: (@Sendable (StageWatchEntry) -> Void)?
+    private var _onChange: (@Sendable (StageWatchEntry) -> Void)?
+
+    public var onChange: (@Sendable (StageWatchEntry) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onChange }
+        set { lock.lock(); _onChange = newValue; lock.unlock() }
+    }
 
     public init() {}
 
@@ -77,14 +82,24 @@ public final class StageFileWatcher: @unchecked Sendable {
     @discardableResult
     public func unwatch(path: String? = nil) -> Int {
         lock.lock()
-        defer { lock.unlock() }
+        let removed: Int
         if let path, !path.isEmpty {
             let canon = LamBufferTable.canonicalPath(path)
-            return tracked.removeValue(forKey: canon) != nil ? 1 : 0
+            removed = tracked.removeValue(forKey: canon) != nil ? 1 : 0
+        } else {
+            removed = tracked.count
+            tracked.removeAll()
         }
-        let n = tracked.count
-        tracked.removeAll()
-        return n
+        let timerToStop: DispatchSourceTimer?
+        if tracked.isEmpty {
+            timerToStop = timer
+            timer = nil
+        } else {
+            timerToStop = nil
+        }
+        lock.unlock()
+        timerToStop?.cancel()
+        return removed
     }
 
     public func list() -> [StageWatchEntry] {
@@ -96,7 +111,7 @@ public final class StageFileWatcher: @unchecked Sendable {
     public func pollOnce() {
         lock.lock()
         let snapshot = Array(tracked)
-        let cb = onChange
+        let cb = _onChange
         lock.unlock()
         guard let cb else { return }
 
@@ -125,7 +140,7 @@ public final class StageFileWatcher: @unchecked Sendable {
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return "" }
         if isDir.boolValue {
-            let watchedFiles = ["manifest.json", "kernels.metal", "libkernels.dylib"]
+            let watchedFiles = ["manifest.json", "kernels.metal", "kernels.metallib", "libkernels.dylib"]
             var parts: [String] = []
             for f in watchedFiles {
                 let p = path + "/" + f

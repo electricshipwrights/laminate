@@ -224,7 +224,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             guard resp == .OK, let url = panel.url, let self else { return }
             Task { @MainActor in
                 do {
-                    _ = try await self.controller.loadWorkspace(from: url.path)
+                    _ = try await self.controller.loadWorkspace(from: url.path, trustWorkspaceFile: true)
                     self.showFeedback("Restored \(url.lastPathComponent)")
                     self.refreshNow(force: true)
                 } catch {
@@ -1286,7 +1286,9 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     }
 
     private func shellQuote(_ s: String) -> String {
-        if s.rangeOfCharacter(from: CharacterSet(charactersIn: " \t\n\"'\\$`")) == nil { return s }
+        if s.isEmpty { return "''" }
+        let safe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:-")
+        if s.unicodeScalars.allSatisfy({ safe.contains($0) }) { return s }
         return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
