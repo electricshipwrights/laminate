@@ -288,6 +288,7 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
     private let initialCommand: String?
     private let initialDirectory: String
     private var started = false
+    private var pendingCommandTask: Task<Void, Never>?
 
     public init(frame: NSRect, socketPath: String, initialDirectory: String, initialCommand: String? = nil) {
         self.socketPath = socketPath
@@ -296,21 +297,45 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
         self.terminalView = LocalProcessTerminalView(frame: NSRect(origin: .zero, size: frame.size))
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(red: 0.06, green: 0.07, blue: 0.09, alpha: 1.0).cgColor
+        let bg = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.09, alpha: 1.0)
+        let fg = NSColor(calibratedRed: 0.90, green: 0.93, blue: 0.97, alpha: 1.0)
+        layer?.backgroundColor = bg.cgColor
 
         terminalView.autoresizingMask = [.width, .height]
         terminalView.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-        terminalView.nativeForegroundColor = NSColor(red: 0.90, green: 0.93, blue: 0.97, alpha: 1.0)
-        terminalView.nativeBackgroundColor = NSColor(red: 0.06, green: 0.07, blue: 0.09, alpha: 1.0)
+        terminalView.nativeForegroundColor = fg
+        terminalView.nativeBackgroundColor = bg
+        terminalView.layer?.backgroundColor = bg.cgColor
+        terminalView.caretColor = NSColor(calibratedRed: 0.35, green: 0.78, blue: 0.98, alpha: 1.0)
+        // Bare CLI macOS binaries can miss initial window occlusion notifications before app activation.
+        terminalView.suspendsRenderingWhenNotVisible = false
         terminalView.processDelegate = self
         addSubview(terminalView)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
+    public override func layout() {
+        super.layout()
+        if terminalView.frame != bounds {
+            terminalView.frame = bounds
+        }
+    }
+
+    public func enableMetalRendererIfAvailable() {
+        do {
+            try terminalView.setUseMetal(true)
+        } catch {
+            fputs("[lam-stage] SwiftTerm Metal renderer unavailable, using CoreGraphics: \(error)\n", stderr)
+        }
+    }
+
     public func startShellIfNeeded() {
         guard !started else { return }
         started = true
+        if terminalView.frame != bounds && bounds.width > 0 && bounds.height > 0 {
+            terminalView.frame = bounds
+        }
 
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         var env = ProcessInfo.processInfo.environment
@@ -322,18 +347,28 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
         let execName = "-" + URL(fileURLWithPath: shell).lastPathComponent
         terminalView.startProcess(
             executable: shell,
-            args: ["-l"],
+            args: [],
             environment: envList,
-            execName: execName
+            execName: execName,
+            currentDirectory: initialDirectory
         )
 
-        // Move into the launch working directory (and run optional startup command like `claude` / `agy`)
-        let escapedDir = initialDirectory.replacingOccurrences(of: "'", with: "'\\''")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self else { return }
-            self.terminalView.send(txt: "cd '\(escapedDir)'\n")
-            if let cmd = self.initialCommand, !cmd.isEmpty {
-                self.terminalView.send(txt: "\(cmd)\n")
+        // Wait until the login shell has printed its prompt (up to 1.5s) before sending `--cmd`.
+        if let cmd = initialCommand, !cmd.isEmpty {
+            pendingCommandTask?.cancel()
+            pendingCommandTask = Task { @MainActor [weak self] in
+                let deadline = Date().addingTimeInterval(1.5)
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    let buf = String(data: self.terminalView.getBufferAsData(), encoding: .utf8) ?? ""
+                    let hasOutput = !buf.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if hasOutput || Date() >= deadline {
+                        self.terminalView.send(txt: "\(cmd)\n")
+                        self.pendingCommandTask = nil
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
             }
         }
     }
@@ -341,9 +376,15 @@ public final class StageTerminalContainer: NSView, LocalProcessTerminalViewDeleg
     public nonisolated func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     public nonisolated func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
     public nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    public nonisolated func processFailedToStart(source: LocalProcessTerminalView, error: LocalProcessError) {
+        fputs("[lam-stage] Embedded terminal failed to start: \(error)\n", stderr)
+    }
     public nonisolated func processTerminated(source: TerminalView, exitCode: Int32?) {
+        fputs("[lam-stage] Embedded terminal exited (code=\(exitCode.map(String.init) ?? "nil"))\n", stderr)
         Task { @MainActor in
             self.started = false
+            self.pendingCommandTask?.cancel()
+            self.pendingCommandTask = nil
         }
     }
 }
@@ -378,7 +419,7 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
             defer: false
         )
         window.title = title
-        window.backgroundColor = NSColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
+        window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
 
         self.splitView = NSSplitView(frame: NSRect(origin: .zero, size: rect.size))
         splitView.isVertical = true
@@ -386,6 +427,7 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
         splitView.autoresizingMask = [.width, .height]
 
         let termW: CGFloat = showTerminal ? min(520, CGFloat(width) * 0.36) : 0
+        self.savedTerminalWidth = max(320, termW)
         self.metalView = StageMetalView(
             frame: NSRect(x: 0, y: 0, width: max(200, CGFloat(width) - termW), height: CGFloat(height)),
             compositor: compositor
@@ -456,14 +498,23 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         app.delegate = self
+        app.run()
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        if terminalVisible {
+            let totalW = splitView.bounds.width
+            splitView.setPosition(max(240, totalW - savedTerminalWidth), ofDividerAt: 0)
+        }
+        window.layoutIfNeeded()
         window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
         metalView.startDisplayLink()
         if terminalVisible {
+            terminalContainer.enableMetalRendererIfAvailable()
             terminalContainer.startShellIfNeeded()
             window.makeFirstResponder(terminalContainer.terminalView)
         }
-        app.activate(ignoringOtherApps: true)
-        app.run()
     }
 
     public func toggleTerminal() {
@@ -479,6 +530,8 @@ public final class StageWindowController: NSObject, NSApplicationDelegate, NSSpl
             let totalW = splitView.bounds.width
             let pos = max(240, totalW - savedTerminalWidth)
             splitView.setPosition(pos, ofDividerAt: 0)
+            window.layoutIfNeeded()
+            terminalContainer.enableMetalRendererIfAvailable()
             terminalContainer.startShellIfNeeded()
             window.makeFirstResponder(terminalContainer.terminalView)
         }

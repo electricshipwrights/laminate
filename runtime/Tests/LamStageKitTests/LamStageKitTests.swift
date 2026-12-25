@@ -245,6 +245,42 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertNotNil(bufs["coarse"])
     }
 
+    @MainActor
+    func testEmbeddedSwiftTermLaunchesAndRenders() throws {
+        let controller = try StageController(config: StageConfig())
+        let winCtrl = StageWindowController(
+            title: "Test Stage",
+            width: 1200,
+            height: 700,
+            compositor: controller.compositor,
+            socketPath: "/tmp/lam_stage_term_test.sock",
+            workingDirectory: "/tmp",
+            showTerminal: true,
+            terminalCommand: "echo LAM_TERM_OK"
+        )
+        winCtrl.window.layoutIfNeeded()
+        winCtrl.terminalContainer.enableMetalRendererIfAvailable()
+        winCtrl.terminalContainer.startShellIfNeeded()
+
+        // Pump main runloop for up to 2.5s waiting for shell output
+        let deadline = Date().addingTimeInterval(2.5)
+        var text = ""
+        while Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let tv = winCtrl.terminalContainer.terminalView
+            text = String(data: tv.getBufferAsData(), encoding: .utf8) ?? ""
+            if text.contains("LAM_TERM_OK") { break }
+        }
+        let tv = winCtrl.terminalContainer.terminalView
+        tv.drawMetalFrameNow()
+        let tvF = tv.frame
+        winCtrl.terminalContainer.terminalView.terminate()
+        XCTAssertTrue(tv.isUsingMetalRenderer)
+        XCTAssertGreaterThan(tvF.width, 100, "terminalView width collapsed: \(tvF)")
+        XCTAssertGreaterThan(tvF.height, 100, "terminalView height collapsed: \(tvF)")
+        XCTAssertTrue(text.contains("LAM_TERM_OK"), "Expected shell output, got: \(text)")
+    }
+
     private func parseJSONText(_ res: StageToolResult) throws -> [String: Any] {
         let text = try XCTUnwrap(res.content.first?.text)
         let obj = try JSONSerialization.jsonObject(with: Data(text.utf8))
