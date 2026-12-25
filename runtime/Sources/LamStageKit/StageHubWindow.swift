@@ -172,6 +172,11 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             updateInstallBtn?.isEnabled = false
             updateCard.isHidden = false
         case .error(let msg):
+            if let m = pendingUpdateManifest {
+                updateTitleLabel.stringValue = "Update available · v\(m.version) (retry)"
+                updateInstallBtn?.title = "Retry Install"
+                updateCard.isHidden = false
+            }
             updateInstallBtn?.isEnabled = true
             showFeedback(msg, isError: true)
         }

@@ -182,79 +182,221 @@ public final class StageAppUpdater {
         state = .downloading(progress: 0.0, manifest: manifest)
         onProgressUpdate?(tid, "Downloading v\(manifest.version)…", 0.0)
 
-        do {
-            var req = URLRequest(url: downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
-            req.setValue("lam-stage/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-            let (bytesStream, response) = try await URLSession.shared.bytes(for: req)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                throw LamHostError.metalFailure("Download failed with HTTP \(http.statusCode)")
-            }
-            let expectedLen = response.expectedContentLength
-            var archiveData = Data()
-            if expectedLen > 0 && expectedLen < 512 * 1024 * 1024 {
-                archiveData.reserveCapacity(Int(expectedLen))
-            }
+        var stagingDirToClean: URL? = nil
+        var helperSpawned = false
 
-            var lastReportedPct = -1
-            for try await chunk in bytesStream {
-                archiveData.append(chunk)
-                if expectedLen > 0 {
-                    let frac = min(1.0, Double(archiveData.count) / Double(expectedLen))
-                    let pct = Int(frac * 100.0)
-                    if pct >= lastReportedPct + 4 {
-                        lastReportedPct = pct
-                        state = .downloading(progress: frac, manifest: manifest)
-                        onProgressUpdate?(tid, "Downloading v\(manifest.version) (\(pct)%)", frac)
-                    }
+        do {
+            let stagingDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("lam_stage_update_\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            stagingDirToClean = stagingDir
+            let zipURL = stagingDir.appendingPathComponent("update.zip")
+
+            try await Self.streamDownloadToFile(
+                url: downloadURL,
+                feedURL: feedURL,
+                destinationURL: zipURL,
+                userAgent: "lam-stage/\(currentVersion)",
+                maxBytes: Self.maxArchiveBytes
+            ) { [weak self] frac in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let pct = Int((frac * 100.0).rounded())
+                    self.state = .downloading(progress: frac, manifest: manifest)
+                    self.onProgressUpdate?(tid, "Downloading v\(manifest.version) (\(pct)%)", frac)
                 }
             }
 
             state = .installing(manifest)
             onProgressUpdate?(tid, "Verifying & unpacking v\(manifest.version)…", nil)
 
-            try Self.verifyDownload(
-                data: archiveData,
-                expectedSha256Hex: manifest.sha256,
-                signatureBase64: manifest.signature,
-                publicKeyBase64: publicKeyBase64
-            )
+            let expectedBundleID = Bundle.main.bundleIdentifier ?? Self.expectedBundleIdentifier
+            let pubKey = self.publicKeyBase64
+            let extractedApp = try await Task.detached(priority: .userInitiated) {
+                let archiveData = try Data(contentsOf: zipURL, options: [.mappedIfSafe])
+                try StageAppUpdater.verifyDownload(
+                    data: archiveData,
+                    expectedSha256Hex: manifest.sha256,
+                    signatureBase64: manifest.signature,
+                    publicKeyBase64: pubKey
+                )
+                return try StageAppUpdater.extractAndValidateApp(
+                    zipURL: zipURL,
+                    stagingDir: stagingDir,
+                    expectedBundleID: expectedBundleID,
+                    minBuild: manifest.build
+                )
+            }.value
 
-            let stagingDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("lam_stage_update_\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-            let zipURL = stagingDir.appendingPathComponent("update.zip")
-            try archiveData.write(to: zipURL, options: .atomic)
-
-            let extractedApp = try Self.extractAndValidateApp(
-                zipURL: zipURL,
-                stagingDir: stagingDir,
-                expectedBundleID: Bundle.main.bundleIdentifier ?? Self.expectedBundleIdentifier,
-                minBuild: manifest.build
-            )
-
-            onProgressFinish?(tid, "Relaunching v\(manifest.version)…", false)
-            onBeforeRelaunch?()
-
+            // Spawn helper BEFORE tearing down socket/watcher so a spawn failure never leaves Hub disconnected.
             try Self.spawnSwapAndRelaunchHelper(
                 currentPID: ProcessInfo.processInfo.processIdentifier,
                 currentAppURL: currentAppURL,
                 stagedAppURL: extractedApp,
                 stagingDir: stagingDir
             )
+            helperSpawned = true
+
+            onProgressFinish?(tid, "Relaunching v\(manifest.version)…", false)
+            onBeforeRelaunch?()
             NSApplication.shared.terminate(nil)
         } catch {
+            if !helperSpawned, let dir = stagingDirToClean {
+                try? FileManager.default.removeItem(at: dir)
+            }
             onProgressFinish?(tid, error.localizedDescription, true)
             state = .error("Update failed: \(error.localizedDescription)")
         }
     }
 
+    // MARK: - Streaming Download Helper (Off Main Thread + Size Cap + Redirect Host Validation)
+
+    public static let maxArchiveBytes: Int64 = 512 * 1024 * 1024 // 512 MB hard cap
+
+    private final class StageDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let feedURL: URL
+        private let destinationURL: URL
+        private let maxBytes: Int64
+        private let onProgress: @Sendable (Double) -> Void
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var movedFile = false
+        private var lastPct = -1
+        private var failureError: Error?
+
+        init(
+            feedURL: URL,
+            destinationURL: URL,
+            maxBytes: Int64,
+            onProgress: @escaping @Sendable (Double) -> Void,
+            continuation: CheckedContinuation<Void, Error>
+        ) {
+            self.feedURL = feedURL
+            self.destinationURL = destinationURL
+            self.maxBytes = maxBytes
+            self.onProgress = onProgress
+            self.continuation = continuation
+        }
+
+        private func finish(with result: Result<Void, Error>, session: URLSession) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            session.finishTasksAndInvalidate()
+            guard let cont else { return }
+            switch result {
+            case .success: cont.resume()
+            case .failure(let err): cont.resume(throwing: err)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            if totalBytesWritten > maxBytes || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > maxBytes) {
+                lock.lock()
+                failureError = LamHostError.invalidRequest("Update archive exceeds \(maxBytes / (1024 * 1024)) MB size cap")
+                lock.unlock()
+                downloadTask.cancel()
+                return
+            }
+            guard totalBytesExpectedToWrite > 0 else { return }
+            let frac = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+            let pct = Int(frac * 100.0)
+            lock.lock()
+            let shouldEmit = pct >= lastPct + 4
+            if shouldEmit { lastPct = pct }
+            lock.unlock()
+            if shouldEmit {
+                onProgress(frac)
+            }
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+            do {
+                if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw LamHostError.metalFailure("Download failed with HTTP \(http.statusCode)")
+                }
+                if let finalURL = downloadTask.response?.url,
+                   !StageAppUpdater.isAllowedDownloadURL(finalURL, feedURL: feedURL) {
+                    throw LamHostError.invalidRequest("Refusing redirected update download from untrusted host: \(finalURL.host ?? finalURL.absoluteString)")
+                }
+                let attrs = try FileManager.default.attributesOfItem(atPath: location.path)
+                let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                guard fileSize > 0 && fileSize <= maxBytes else {
+                    throw LamHostError.invalidRequest("Downloaded archive size (\(fileSize) bytes) out of bounds")
+                }
+                let fm = FileManager.default
+                if fm.fileExists(atPath: destinationURL.path) {
+                    try fm.removeItem(at: destinationURL)
+                }
+                try fm.moveItem(at: location, to: destinationURL)
+                lock.lock()
+                movedFile = true
+                lock.unlock()
+            } catch {
+                lock.lock()
+                failureError = error
+                lock.unlock()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let savedErr = failureError
+            let ok = movedFile
+            lock.unlock()
+            if let savedErr {
+                finish(with: .failure(savedErr), session: session)
+            } else if let error {
+                finish(with: .failure(error), session: session)
+            } else if !ok {
+                finish(with: .failure(LamHostError.metalFailure("Download completed without producing an archive")), session: session)
+            } else {
+                finish(with: .success(()), session: session)
+            }
+        }
+    }
+
+    private static func streamDownloadToFile(
+        url: URL,
+        feedURL: URL,
+        destinationURL: URL,
+        userAgent: String,
+        maxBytes: Int64,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let delegate = StageDownloadDelegate(
+                feedURL: feedURL,
+                destinationURL: destinationURL,
+                maxBytes: maxBytes,
+                onProgress: onProgress,
+                continuation: cont
+            )
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 180
+            let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            let task = session.downloadTask(with: req)
+            task.resume()
+        }
+    }
+
     // MARK: - Verification & Pure Helpers (Unit-Tested)
 
-    public static func isNewer(manifest: StageUpdateManifest, currentBuild: Int) -> Bool {
+    public nonisolated static func isNewer(manifest: StageUpdateManifest, currentBuild: Int) -> Bool {
         manifest.build > 0 && manifest.build > currentBuild
     }
 
-    public static func verifyDownload(
+    public nonisolated static func verifyDownload(
         data: Data,
         expectedSha256Hex: String,
         signatureBase64: String?,
@@ -282,7 +424,7 @@ public final class StageAppUpdater {
         }
     }
 
-    public static func isAllowedDownloadURL(_ url: URL, feedURL: URL) -> Bool {
+    public nonisolated static func isAllowedDownloadURL(_ url: URL, feedURL: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
             return false
         }
@@ -297,6 +439,7 @@ public final class StageAppUpdater {
             "github-releases.githubusercontent.com",
         ]
         if allowedHosts.contains(host) { return true }
+        if host.hasSuffix(".githubusercontent.com") { return true }
         if let feedHost = feedURL.host?.lowercased(), host == feedHost { return true }
         return false
     }
@@ -306,7 +449,7 @@ public final class StageAppUpdater {
         return FileManager.default.isWritableFile(atPath: parent)
     }
 
-    public static func extractAndValidateApp(
+    public nonisolated static func extractAndValidateApp(
         zipURL: URL,
         stagingDir: URL,
         expectedBundleID: String,

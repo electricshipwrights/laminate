@@ -135,12 +135,16 @@ if [ "$PACKAGE_RELEASE_ASSETS" = "1" ]; then
 
     SIG_JSON="null"
     if [ -n "$UPDATE_PRIVATE_KEY" ]; then
-        SIG_B64="$(swift - "$UPDATE_PRIVATE_KEY" "$ZIP_PATH" <<'SWIFT'
+        SIG_B64="$(UPDATE_PRIVATE_KEY="$UPDATE_PRIVATE_KEY" swift - "$ZIP_PATH" <<'SWIFT'
 import CryptoKit
 import Foundation
-let keyData = Data(base64Encoded: CommandLine.arguments[1])!
+guard let keyB64 = ProcessInfo.processInfo.environment["UPDATE_PRIVATE_KEY"],
+      let keyData = Data(base64Encoded: keyB64) else {
+    fputs("Invalid UPDATE_PRIVATE_KEY\n", stderr)
+    exit(1)
+}
 let key = try Curve25519.Signing.PrivateKey(rawRepresentation: keyData)
-let payload = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+let payload = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
 let sig = try key.signature(for: payload)
 print(sig.base64EncodedString())
 SWIFT
@@ -170,6 +174,12 @@ FEED_URL="${LAM_STAGE_UPDATE_URL:-https://github.com/electricshipwrights/laminat
 INSTALL_DIR="${LAM_STAGE_INSTALL_DIR:-/Applications}"
 APP_PATH="$INSTALL_DIR/Laminate Stage.app"
 
+if [ ! -d "$INSTALL_DIR" ] || [ ! -w "$INSTALL_DIR" ]; then
+    echo "ERROR: Install directory '$INSTALL_DIR' does not exist or is not writable." >&2
+    echo "Set LAM_STAGE_INSTALL_DIR=~/Applications or fix permissions on '$INSTALL_DIR'." >&2
+    exit 1
+fi
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -182,6 +192,14 @@ m = json.load(open(sys.argv[1]))
 print(m["version"], m["url"], m["sha256"])
 ' "$TMP_DIR/update.json")
 
+case "$DL_URL" in
+    https://github.com/*|https://objects.githubusercontent.com/*|https://release-assets.githubusercontent.com/*|https://github-releases.githubusercontent.com/*) ;;
+    *)
+        echo "ERROR: Refusing untrusted download URL: $DL_URL" >&2
+        exit 1
+        ;;
+esac
+
 echo "Downloading Laminate Stage v${VERSION}..."
 curl -fsSL "$DL_URL" -o "$TMP_DIR/LaminateStage.zip"
 
@@ -189,6 +207,15 @@ ACTUAL_SHA="$(shasum -a 256 "$TMP_DIR/LaminateStage.zip" | awk '{print $1}')"
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
     echo "ERROR: SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA)" >&2
     exit 1
+fi
+
+if pgrep -x "lam-stage" >/dev/null 2>&1; then
+    echo "Asking running Laminate Stage to quit..."
+    osascript -e 'tell application "Laminate Stage" to quit' 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x "lam-stage" >/dev/null 2>&1 || break
+        sleep 0.5
+    done
 fi
 
 echo "Installing to ${APP_PATH}..."
