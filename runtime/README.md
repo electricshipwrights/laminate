@@ -13,7 +13,25 @@ A zero-dependency native macOS Metal runtime for Laminate:
 
 ---
 
-## 1. Prerequisites (macOS)
+## 1. Install `Laminate Stage.app` (Prebuilt + Auto-Updating)
+
+Every merge to `main` builds a native Apple Silicon **`Laminate Stage.app`** (bundling both
+`lam-stage` and the `lam` compiler) and publishes it to the rolling `stage-latest` GitHub Release.
+
+```bash
+curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/stage-latest/install.sh | bash
+open -a "Laminate Stage"
+```
+
+- **Auto-updates**: When running from `/Applications/Laminate Stage.app`, the app automatically
+  checks for new `main` builds on launch and every 4 hours (or via **Laminate Stage → Check for
+  Updates…**), verifies the SHA-256 (and optional Ed25519 signature), swaps the bundle, and
+  relaunches cleanly.
+- **Build `.app` locally**: `./scripts/build_stage_app.sh` writes `dist/Laminate Stage.app`.
+
+---
+
+## 2. Prerequisites (Building from Source)
 
 - **macOS 15+** on Apple Silicon (or Metal-capable Mac)
 - **Xcode Command Line Tools** (`xcode-select --install`) — provides `swift`, `clang`, and Metal

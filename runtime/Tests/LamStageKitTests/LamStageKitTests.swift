@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import CryptoKit
 import Foundation
 import LamCore
 @testable import LamStageKit
@@ -1154,5 +1155,75 @@ final class LamStageKitTests: XCTestCase {
         let rep = try XCTUnwrap(NSBitmapImageRep(data: snap.data))
         XCTAssertEqual(rep.pixelsWide, 640)
         XCTAssertEqual(rep.pixelsHigh, 480)
+    }
+
+    @MainActor
+    func testAutoUpdaterManifestVerificationAndArchiveValidation() throws {
+        // 1. Build version comparison
+        let m10 = StageUpdateManifest(version: "0.1.10", build: 10, url: "https://github.com/electricshipwrights/laminate/releases/download/stage-latest/a.zip", sha256: "abc")
+        XCTAssertTrue(StageAppUpdater.isNewer(manifest: m10, currentBuild: 9))
+        XCTAssertFalse(StageAppUpdater.isNewer(manifest: m10, currentBuild: 10))
+        XCTAssertFalse(StageAppUpdater.isNewer(manifest: m10, currentBuild: 11))
+
+        // 2. Allowed download URLs
+        let feed = URL(string: StageAppUpdater.defaultFeedURLString)!
+        XCTAssertTrue(StageAppUpdater.isAllowedDownloadURL(URL(string: "https://github.com/electricshipwrights/laminate/releases/download/stage-latest/app.zip")!, feedURL: feed))
+        XCTAssertTrue(StageAppUpdater.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/some/asset.zip")!, feedURL: feed))
+        XCTAssertFalse(StageAppUpdater.isAllowedDownloadURL(URL(string: "https://evil.example.com/app.zip")!, feedURL: feed))
+        XCTAssertFalse(StageAppUpdater.isAllowedDownloadURL(URL(string: "http://github.com/app.zip")!, feedURL: feed))
+
+        // 3. SHA-256 + Ed25519 verification
+        let payload = Data("laminate-stage-archive-bytes".utf8)
+        let shaHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        XCTAssertNoThrow(try StageAppUpdater.verifyDownload(data: payload, expectedSha256Hex: shaHex, signatureBase64: nil, publicKeyBase64: nil))
+        XCTAssertThrowsError(try StageAppUpdater.verifyDownload(data: payload, expectedSha256Hex: "0000", signatureBase64: nil, publicKeyBase64: nil))
+
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+        let sigB64 = try priv.signature(for: payload).base64EncodedString()
+        XCTAssertNoThrow(try StageAppUpdater.verifyDownload(data: payload, expectedSha256Hex: shaHex, signatureBase64: sigB64, publicKeyBase64: pubB64))
+        XCTAssertThrowsError(try StageAppUpdater.verifyDownload(data: payload, expectedSha256Hex: shaHex, signatureBase64: nil, publicKeyBase64: pubB64))
+        XCTAssertThrowsError(try StageAppUpdater.verifyDownload(data: Data("tampered".utf8), expectedSha256Hex: shaHex, signatureBase64: sigB64, publicKeyBase64: pubB64))
+
+        // 4. End-to-end ditto zip extraction & bundle Info.plist validation
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let srcApp = tmp.appendingPathComponent("Laminate Stage.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        let execFile = srcApp.appendingPathComponent("Contents/MacOS/lam-stage")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: execFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execFile.path)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": StageAppUpdater.expectedBundleIdentifier,
+            "CFBundleExecutable": "lam-stage",
+            "CFBundleShortVersionString": "0.1.42",
+            "CFBundleVersion": "42",
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: srcApp.appendingPathComponent("Contents/Info.plist"))
+
+        let zipURL = tmp.appendingPathComponent("LaminateStage.zip")
+        let zipProc = Process()
+        zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        zipProc.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", srcApp.path, zipURL.path]
+        try zipProc.run()
+        zipProc.waitUntilExit()
+        XCTAssertEqual(zipProc.terminationStatus, 0)
+
+        let stageDir1 = tmp.appendingPathComponent("stage1", isDirectory: true)
+        let extracted = try StageAppUpdater.extractAndValidateApp(
+            zipURL: zipURL, stagingDir: stageDir1, expectedBundleID: StageAppUpdater.expectedBundleIdentifier, minBuild: 42
+        )
+        XCTAssertEqual(extracted.lastPathComponent, "Laminate Stage.app")
+
+        // Reject wrong bundle ID and downgrade
+        let stageDir2 = tmp.appendingPathComponent("stage2", isDirectory: true)
+        XCTAssertThrowsError(try StageAppUpdater.extractAndValidateApp(
+            zipURL: zipURL, stagingDir: stageDir2, expectedBundleID: "com.other.app", minBuild: 42
+        ))
+        let stageDir3 = tmp.appendingPathComponent("stage3", isDirectory: true)
+        XCTAssertThrowsError(try StageAppUpdater.extractAndValidateApp(
+            zipURL: zipURL, stagingDir: stageDir3, expectedBundleID: StageAppUpdater.expectedBundleIdentifier, minBuild: 43
+        ))
     }
 }
