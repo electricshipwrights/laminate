@@ -22,6 +22,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private var lastRenderedViewSignature: String = ""
     private var lastRenderedWorkspaceSignature: String = ""
     private var lastRenderedPluginsSignature: String = ""
+    private var cachedFileProviderCounts: [String: Int] = [:]
+    private var cachedFileProviderPluginSig: String = ""
     private var lastRenderedCapturesSignature: String = ""
     private var lastRenderedProgressSignature: String = ""
     private let capturePreview = StageCapturePreviewManager()
@@ -933,8 +935,19 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let files = controller.listOpenedFiles()
         workspaceHeaderLabel.stringValue = "FILES (\(roots.count + files.count))"
 
-        let sig = roots.joined(separator: "|") + "::" + files.map { f in
-            let pCount = controller.listFileProviders(path: f.path).count
+        if force || cachedFileProviderPluginSig != lastRenderedPluginsSignature {
+            cachedFileProviderCounts.removeAll(keepingCapacity: true)
+            cachedFileProviderPluginSig = lastRenderedPluginsSignature
+        }
+        let sig = roots.joined(separator: "|") + "::" + lastRenderedPluginsSignature + "::" + files.map { f in
+            let pCount: Int
+            if let cached = cachedFileProviderCounts[f.path] {
+                pCount = cached
+            } else {
+                let n = controller.listFileProviders(path: f.path).count
+                cachedFileProviderCounts[f.path] = n
+                pCount = n
+            }
             return "\(f.id)|\(f.path)|\(f.summary)|\(f.viewId ?? "")|\(pCount)"
         }.joined(separator: ";")
         guard force || sig != lastRenderedWorkspaceSignature else { return }

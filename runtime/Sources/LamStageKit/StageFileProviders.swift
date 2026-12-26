@@ -72,8 +72,8 @@ public struct LampFileAssociation: Codable, Sendable, Equatable {
         return s
     }
 
-    /// Returns the matched normalized extension length (> 0) if `path` matches this association, or `nil` otherwise.
-    public func matchedExtensionLength(for path: String) -> Int? {
+    /// Returns the matched normalized extension if `path` matches `extensions`, or `nil` otherwise.
+    public func matchedExtension(for path: String) -> String? {
         let url = URL(fileURLWithPath: path)
         let lowerName = url.lastPathComponent.lowercased()
         var bestExt: String?
@@ -87,17 +87,37 @@ public struct LampFileAssociation: Codable, Sendable, Equatable {
                 }
             }
         }
-        guard let ext = bestExt else { return nil }
+        return bestExt
+    }
 
+    /// Resolves the sibling base path for `requiresSiblings` (checking both stripping just the last extension
+    /// e.g. `foo.sdf.json` -> `foo.sdf` and stripping the full matched compound extension `foo.sdf.json` -> `foo`).
+    /// Returns `nil` if `requiresSiblings` is non-empty and not all sibling files exist for either base.
+    public func resolvedSiblingBase(for path: String) -> String? {
+        guard let ext = matchedExtension(for: path) else { return nil }
+        let url = URL(fileURLWithPath: path)
+        let altBase = url.deletingPathExtension().path
+        let dropLen = ext.count + 1
+        let base = path.count > dropLen ? String(path.dropLast(dropLen)) : altBase
+
+        guard let siblings = requiresSiblings, !siblings.isEmpty else {
+            return altBase
+        }
+        let fm = FileManager.default
+        if siblings.allSatisfy({ fm.fileExists(atPath: altBase + $0) }) {
+            return altBase
+        }
+        if base != altBase, siblings.allSatisfy({ fm.fileExists(atPath: base + $0) }) {
+            return base
+        }
+        return nil
+    }
+
+    /// Returns the matched normalized extension length (> 0) if `path` matches this association (including `requiresSiblings`), or `nil` otherwise.
+    public func matchedExtensionLength(for path: String) -> Int? {
+        guard let ext = matchedExtension(for: path) else { return nil }
         if let siblings = requiresSiblings, !siblings.isEmpty {
-            let fm = FileManager.default
-            // Strip matched extension (or last extension) to find sibling base path.
-            let dropLen = ext.count + 1
-            let base = String(path.dropLast(dropLen))
-            let altBase = url.deletingPathExtension().path
-            let okBase = siblings.allSatisfy { fm.fileExists(atPath: base + $0) }
-            let okAlt = (altBase != base) && siblings.allSatisfy { fm.fileExists(atPath: altBase + $0) }
-            guard okBase || okAlt else { return nil }
+            guard resolvedSiblingBase(for: path) != nil else { return nil }
         }
         return ext.count
     }
@@ -222,12 +242,33 @@ public final class StageFileProviderRegistry: @unchecked Sendable {
         guard manifest.kind == "file_provider" else {
             throw LamHostError.invalidRequest("'\(canonDir)' is not a file_provider .lamp bundle")
         }
+        try Self.validateBundleName(manifest.bundleName)
         try validateAssociations(manifest.fileAssociations, bundleDir: canonDir)
         let loaded = StageLoadedFileProviderLamp(name: manifest.bundleName, manifest: manifest, sourceDirectory: canonDir)
         lock.lock()
         fileProviderLamps[manifest.bundleName] = loaded
         lock.unlock()
         return loaded
+    }
+
+    public static func validateBundleName(_ name: String) throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              trimmed.lowercased() != "builtin",
+              trimmed.count <= 128 else {
+            throw LamHostError.invalidRequest("Invalid file_provider .lamp bundleName '\(name)'")
+        }
+        let ok = trimmed.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x61 && s.value <= 0x7A)
+                || (s.value >= 0x41 && s.value <= 0x5A)
+                || (s.value >= 0x30 && s.value <= 0x39)
+                || s == "_" || s == "-" || s == "."
+        }
+        guard ok else {
+            throw LamHostError.invalidRequest("Invalid file_provider .lamp bundleName '\(name)' (allowed: A-Z, a-z, 0-9, _, -, .)")
+        }
     }
 
     public func allFileProviderLamps() -> [StageLoadedFileProviderLamp] {
@@ -274,6 +315,10 @@ public final class StageFileProviderRegistry: @unchecked Sendable {
     }
 
     public func validateAssociations(_ associations: [LampFileAssociation], bundleDir: String) throws {
+        try Self.validateAssociationsStatic(associations, bundleDir: bundleDir)
+    }
+
+    public static func validateAssociationsStatic(_ associations: [LampFileAssociation], bundleDir: String) throws {
         var seenIDs: Set<String> = []
         for a in associations {
             guard !a.id.isEmpty, !a.extensions.isEmpty, !a.provides.isEmpty else {
@@ -652,9 +697,8 @@ extension StageController {
         let baseName = URL(fileURLWithPath: inputPath).lastPathComponent
         _ = progress.start(id: taskId, title: "\(provider.association.label): \(baseName)", detail: "running \(provider.bundleName).lamp…")
 
-        let (exitCode, stdoutData, stderrText): (Int32, Data, String)
         do {
-            (exitCode, stdoutData, stderrText) = try await Self.runSubprocess(
+            let (exitCode, stdoutData, stderrText) = try await Self.runSubprocess(
                 executablePath: execPath,
                 arguments: [
                     "--input", inputPath,
@@ -672,207 +716,206 @@ extension StageController {
                 workingDirectory: bundleDir,
                 timeoutSec: timeoutSec
             )
-        } catch {
-            progress.finish(id: taskId, detail: error.localizedDescription, isError: true)
-            throw error
-        }
 
-        guard exitCode == 0 else {
-            let errMsg = stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let msg = "Adapter '\(provider.bundleName)/\(provider.association.id)' failed (exit \(exitCode))\(errMsg.isEmpty ? "" : ": \(errMsg)")"
-            progress.finish(id: taskId, detail: "exit \(exitCode)", isError: true)
-            throw LamHostError.metalFailure(msg)
-        }
-
-        guard let payload = try? JSONSerialization.jsonObject(with: stdoutData) as? [String: Any] else {
-            let preview = String(data: stdoutData.prefix(300), encoding: .utf8) ?? ""
-            progress.finish(id: taskId, detail: "invalid JSON output", isError: true)
-            throw LamHostError.invalidRequest("Adapter '\(provider.bundleName)/\(provider.association.id)' must print a JSON object to stdout (got: \(preview))")
-        }
-
-        let canonOutDir = outDir.standardizedFileURL.resolvingSymlinksInPath().path
-        func resolveEmittedPath(_ raw: String) throws -> String {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { throw LamHostError.invalidRequest("Adapter returned empty file path") }
-            let url = trimmed.hasPrefix("/")
-                ? URL(fileURLWithPath: trimmed)
-                : outDir.appendingPathComponent(trimmed)
-            let resolvedOut = url.standardizedFileURL.resolvingSymlinksInPath().path
-            if resolvedOut.hasPrefix(canonOutDir + "/") {
-                guard fm.fileExists(atPath: resolvedOut) else {
-                    throw LamHostError.notFound("Adapter output file not found: '\(raw)'")
-                }
-                buffers.approveFile(resolvedOut)
-                return resolvedOut
+            guard exitCode == 0 else {
+                let errMsg = stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw LamHostError.metalFailure("Adapter '\(provider.bundleName)/\(provider.association.id)' failed (exit \(exitCode))\(errMsg.isEmpty ? "" : ": \(errMsg)")")
             }
-            // Fallback: only allow pre-approved paths outside outDir
-            return try buffers.resolveApprovedPath(resolvedOut)
-        }
 
-        // Revoke temporary outDir approvals on exit (GPU buffers already copied into Metal memory)
-        var tempApprovedPaths: [String] = []
-        defer {
-            for p in tempApprovedPaths { buffers.removeApprovedFile(p) }
-        }
-        func resolveAndTrack(_ raw: String) throws -> String {
-            let p = try resolveEmittedPath(raw)
-            if p.hasPrefix(canonOutDir + "/") { tempApprovedPaths.append(p) }
-            return p
-        }
-
-        let outKind = ((payload["kind"] as? String) ?? targetKind).lowercased()
-        let title = (payload["title"] as? String) ?? "\(baseName) (\(provider.association.label))"
-        let stem = URL(fileURLWithPath: inputPath).deletingPathExtension().lastPathComponent
-        let cleanStem = String(stem.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }.prefix(24))
-        var outDict: [String: Any] = ["artifactKind": outKind]
-        if let meta = payload["meta"] { outDict["meta"] = meta }
-
-        switch outKind {
-        case "mesh":
-            let mesh: StageMeshAsset
-            if let meshPath = payload["path"] as? String, !meshPath.isEmpty {
-                let p = try resolveAndTrack(meshPath)
-                mesh = try StageMeshLoader.load(path: p, into: buffers)
-            } else if let posNpy = (payload["positions_npy"] as? String) ?? (payload["triangles_npy"] as? String) {
-                let p = try resolveAndTrack(posNpy)
-                let loadedPos = try loadNpyIntoBuffer(path: p)
-                var nrmId: String?
-                if let nrmNpy = payload["normals_npy"] as? String, !nrmNpy.isEmpty {
-                    let np = try resolveAndTrack(nrmNpy)
-                    nrmId = try loadNpyIntoBuffer(path: np).info.id
-                }
-                mesh = try StageMeshLoader.fromTriangleBuffer(bufferID: loadedPos.info.id, normalsBufferID: nrmId, label: title, buffers: buffers)
-            } else {
-                throw LamHostError.invalidRequest("Adapter mesh output requires 'path' (.stl/.obj) or 'positions_npy'")
+            guard let payload = try? JSONSerialization.jsonObject(with: stdoutData) as? [String: Any] else {
+                let preview = String(data: stdoutData.prefix(300), encoding: .utf8) ?? ""
+                throw LamHostError.invalidRequest("Adapter '\(provider.bundleName)/\(provider.association.id)' must print a JSON object to stdout (got: \(preview))")
             }
-            outDict["buffers"] = ["positions": mesh.positionsBufferID, "normals": mesh.normalsBufferID]
-            outDict["triangleCount"] = mesh.triangleCount
-            outDict["boundsMin"] = [mesh.boundsMin.x, mesh.boundsMin.y, mesh.boundsMin.z]
-            outDict["boundsMax"] = [mesh.boundsMax.x, mesh.boundsMax.y, mesh.boundsMax.z]
-            if openView {
-                let vid = viewId ?? "mesh_\(cleanStem)"
-                let (renderer, _) = try views.openOrGetView(id: vid, title: title, width: 860, height: 640, stealFocus: focus)
-                renderer.setMesh(
-                    mesh,
-                    hud: StageHudSpec(
-                        title: title,
-                        subtitle: "\(mesh.triangleCount) triangles · \(provider.bundleName).lamp"
+
+            let canonOutDir = outDir.standardizedFileURL.resolvingSymlinksInPath().path
+            func resolveEmittedPath(_ raw: String) throws -> String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw LamHostError.invalidRequest("Adapter returned empty file path") }
+                let url = trimmed.hasPrefix("/")
+                    ? URL(fileURLWithPath: trimmed)
+                    : outDir.appendingPathComponent(trimmed)
+                let resolvedOut = url.standardizedFileURL.resolvingSymlinksInPath().path
+                if resolvedOut.hasPrefix(canonOutDir + "/") {
+                    guard fm.fileExists(atPath: resolvedOut) else {
+                        throw LamHostError.notFound("Adapter output file not found: '\(raw)'")
+                    }
+                    buffers.approveFile(resolvedOut)
+                    return resolvedOut
+                }
+                // Fallback: only allow pre-approved paths outside outDir
+                return try buffers.resolveApprovedPath(resolvedOut)
+            }
+
+            // Revoke temporary outDir approvals on exit (GPU buffers already copied into Metal memory)
+            var tempApprovedPaths: [String] = []
+            defer {
+                for p in tempApprovedPaths { buffers.removeApprovedFile(p) }
+            }
+            func resolveAndTrack(_ raw: String) throws -> String {
+                let p = try resolveEmittedPath(raw)
+                if p.hasPrefix(canonOutDir + "/") { tempApprovedPaths.append(p) }
+                return p
+            }
+
+            let outKind = ((payload["kind"] as? String) ?? targetKind).lowercased()
+            let title = (payload["title"] as? String) ?? "\(baseName) (\(provider.association.label))"
+            let stem = URL(fileURLWithPath: inputPath).deletingPathExtension().lastPathComponent
+            let cleanStem = String(stem.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }.prefix(24))
+            var outDict: [String: Any] = ["artifactKind": outKind]
+            if let meta = payload["meta"] { outDict["meta"] = meta }
+
+            switch outKind {
+            case "mesh":
+                let mesh: StageMeshAsset
+                if let meshPath = payload["path"] as? String, !meshPath.isEmpty {
+                    let p = try resolveAndTrack(meshPath)
+                    mesh = try StageMeshLoader.load(path: p, into: buffers)
+                } else if let posNpy = (payload["positions_npy"] as? String) ?? (payload["triangles_npy"] as? String) {
+                    let p = try resolveAndTrack(posNpy)
+                    let loadedPos = try loadNpyIntoBuffer(path: p)
+                    var nrmId: String?
+                    if let nrmNpy = payload["normals_npy"] as? String, !nrmNpy.isEmpty {
+                        let np = try resolveAndTrack(nrmNpy)
+                        nrmId = try loadNpyIntoBuffer(path: np).info.id
+                    }
+                    mesh = try StageMeshLoader.fromTriangleBuffer(bufferID: loadedPos.info.id, normalsBufferID: nrmId, label: title, buffers: buffers)
+                } else {
+                    throw LamHostError.invalidRequest("Adapter mesh output requires 'path' (.stl/.obj) or 'positions_npy'")
+                }
+                outDict["buffers"] = ["positions": mesh.positionsBufferID, "normals": mesh.normalsBufferID]
+                outDict["triangleCount"] = mesh.triangleCount
+                outDict["boundsMin"] = [mesh.boundsMin.x, mesh.boundsMin.y, mesh.boundsMin.z]
+                outDict["boundsMax"] = [mesh.boundsMax.x, mesh.boundsMax.y, mesh.boundsMax.z]
+                if openView {
+                    let vid = viewId ?? "mesh_\(cleanStem)"
+                    let (renderer, _) = try views.openOrGetView(id: vid, title: title, width: 860, height: 640, stealFocus: focus)
+                    renderer.setMesh(
+                        mesh,
+                        hud: StageHudSpec(
+                            title: title,
+                            subtitle: "\(mesh.triangleCount) triangles · \(provider.bundleName).lamp"
+                        )
                     )
-                )
-                outDict["viewId"] = vid
-            }
-
-        case "sdf_brick":
-            guard let rawBase = payload["base_path"] as? String, !rawBase.isEmpty else {
-                throw LamHostError.invalidRequest("Adapter sdf_brick output requires 'base_path' (format-v2 base path without .json)")
-            }
-            let jsonPath = try resolveAndTrack(rawBase.hasSuffix(".json") ? rawBase : (rawBase + ".json"))
-            let base = String(jsonPath.dropLast(5))
-            _ = try resolveAndTrack(base + ".pool.bin")
-            _ = try resolveAndTrack(base + ".blocks.bin")
-            _ = try resolveAndTrack(base + ".coarse.bin")
-            let brick = try StageBrickLoader.loadTwoLevelBrick(basePath: base, buffers: buffers)
-            for (k, v) in brick { outDict[k] = v }
-            if openView {
-                if let vid = try openSdfBrickView(brick: brick, title: title, viewId: viewId ?? "sdf_\(cleanStem)", focus: focus) {
                     outDict["viewId"] = vid
                 }
-            }
 
-        case "field":
-            guard let npyRel = (payload["npy"] as? String) ?? (payload["path"] as? String) else {
-                throw LamHostError.invalidRequest("Adapter field output requires 'npy' (or 'path')")
-            }
-            let npyPath = try resolveAndTrack(npyRel)
-            let loaded = try loadNpyIntoBuffer(path: npyPath)
-            let dims = (payload["dims"] as? [NSNumber])?.map { $0.intValue } ?? loaded.shape
-            outDict["buffer"] = loaded.info.id
-            outDict["buffers"] = ["field": loaded.info.id]
-            outDict["dtype"] = loaded.info.dtype
-            outDict["dims"] = dims
-            if openView {
-                let mode = (payload["mode"] as? String)
-                    ?? (dims.count >= 3 ? "orthoslice3d" : (targetKind == "view_3d" ? "heightfield3d" : "slice2d"))
-                let colormap = (payload["colormap"] as? String) ?? "viridis"
-                let vid = viewId ?? "field_\(cleanStem)"
-                let res = try handleOpenViewField([
-                    "id": vid,
-                    "buffer": loaded.info.id,
-                    "dims": dims,
-                    "mode": mode,
-                    "colormap": colormap,
-                    "title": title,
-                    "focus": focus,
-                ])
-                if res.isError {
-                    throw LamHostError.invalidRequest(res.content.first?.text ?? "Failed to open field view")
+            case "sdf_brick":
+                guard let rawBase = payload["base_path"] as? String, !rawBase.isEmpty else {
+                    throw LamHostError.invalidRequest("Adapter sdf_brick output requires 'base_path' (format-v2 base path without .json)")
                 }
-                outDict["viewId"] = vid
-            }
+                let jsonPath = try resolveAndTrack(rawBase.hasSuffix(".json") ? rawBase : (rawBase + ".json"))
+                let base = String(jsonPath.dropLast(5))
+                _ = try resolveAndTrack(base + ".pool.bin")
+                _ = try resolveAndTrack(base + ".blocks.bin")
+                _ = try resolveAndTrack(base + ".coarse.bin")
+                let brick = try StageBrickLoader.loadTwoLevelBrick(basePath: base, buffers: buffers)
+                for (k, v) in brick { outDict[k] = v }
+                if openView {
+                    if let vid = try openSdfBrickView(brick: brick, title: title, viewId: viewId ?? "sdf_\(cleanStem)", focus: focus) {
+                        outDict["viewId"] = vid
+                    }
+                }
 
-        case "buffers":
-            guard let rawBufs = payload["buffers"] as? [String: Any] else {
-                throw LamHostError.invalidRequest("Adapter buffers output requires 'buffers' dictionary")
-            }
-            var loadedMap: [String: String] = [:]
-            var details: [String: Any] = [:]
-            for (name, specAny) in rawBufs {
-                if let npyRel = specAny as? String {
-                    let p = try resolveAndTrack(npyRel)
-                    let loaded = try loadNpyIntoBuffer(path: p)
-                    loadedMap[name] = loaded.info.id
-                    details[name] = ["id": loaded.info.id, "dtype": loaded.info.dtype, "shape": loaded.shape, "length": loaded.info.length]
-                } else if let spec = specAny as? [String: Any] {
-                    if let npyRel = spec["npy"] as? String {
+            case "field":
+                guard let npyRel = (payload["npy"] as? String) ?? (payload["path"] as? String) else {
+                    throw LamHostError.invalidRequest("Adapter field output requires 'npy' (or 'path')")
+                }
+                let npyPath = try resolveAndTrack(npyRel)
+                let loaded = try loadNpyIntoBuffer(path: npyPath)
+                let dims = (payload["dims"] as? [NSNumber])?.map { $0.intValue } ?? loaded.shape
+                outDict["buffer"] = loaded.info.id
+                outDict["buffers"] = ["field": loaded.info.id]
+                outDict["dtype"] = loaded.info.dtype
+                outDict["dims"] = dims
+                if openView {
+                    let mode = (payload["mode"] as? String)
+                        ?? (dims.count >= 3 ? "orthoslice3d" : (targetKind == "view_3d" ? "heightfield3d" : "slice2d"))
+                    let colormap = (payload["colormap"] as? String) ?? "viridis"
+                    let vid = viewId ?? "field_\(cleanStem)"
+                    let res = try handleOpenViewField([
+                        "id": vid,
+                        "buffer": loaded.info.id,
+                        "dims": dims,
+                        "mode": mode,
+                        "colormap": colormap,
+                        "title": title,
+                        "focus": focus,
+                    ])
+                    if res.isError {
+                        throw LamHostError.invalidRequest(res.content.first?.text ?? "Failed to open field view")
+                    }
+                    outDict["viewId"] = vid
+                }
+
+            case "buffers":
+                guard let rawBufs = payload["buffers"] as? [String: Any] else {
+                    throw LamHostError.invalidRequest("Adapter buffers output requires 'buffers' dictionary")
+                }
+                var loadedMap: [String: String] = [:]
+                var details: [String: Any] = [:]
+                for (name, specAny) in rawBufs {
+                    if let npyRel = specAny as? String {
                         let p = try resolveAndTrack(npyRel)
                         let loaded = try loadNpyIntoBuffer(path: p)
                         loadedMap[name] = loaded.info.id
                         details[name] = ["id": loaded.info.id, "dtype": loaded.info.dtype, "shape": loaded.shape, "length": loaded.info.length]
-                    } else if let binRel = spec["bin"] as? String, let dtype = spec["dtype"] as? String {
-                        let p = try resolveAndTrack(binRel)
-                        let info = try buffers.loadFile(pathOrToken: p, dtype: dtype)
-                        loadedMap[name] = info.id
-                        details[name] = ["id": info.id, "dtype": info.dtype, "length": info.length]
+                    } else if let spec = specAny as? [String: Any] {
+                        if let npyRel = spec["npy"] as? String {
+                            let p = try resolveAndTrack(npyRel)
+                            let loaded = try loadNpyIntoBuffer(path: p)
+                            loadedMap[name] = loaded.info.id
+                            details[name] = ["id": loaded.info.id, "dtype": loaded.info.dtype, "shape": loaded.shape, "length": loaded.info.length]
+                        } else if let binRel = spec["bin"] as? String, let dtype = spec["dtype"] as? String {
+                            let p = try resolveAndTrack(binRel)
+                            let info = try buffers.loadFile(pathOrToken: p, dtype: dtype)
+                            loadedMap[name] = info.id
+                            details[name] = ["id": info.id, "dtype": info.dtype, "length": info.length]
+                        } else {
+                            throw LamHostError.invalidRequest("Adapter buffer '\(name)' requires 'npy' or ('bin' + 'dtype')")
+                        }
                     } else {
-                        throw LamHostError.invalidRequest("Adapter buffer '\(name)' requires 'npy' or ('bin' + 'dtype')")
+                        throw LamHostError.invalidRequest("Adapter buffer '\(name)' must be a .npy path string or { npy } / { bin, dtype } object")
                     }
                 }
-            }
-            outDict["buffers"] = loadedMap
-            outDict["bufferDetails"] = details
+                outDict["buffers"] = loadedMap
+                outDict["bufferDetails"] = details
 
-        case "view_shader":
-            let shaderBundle = (payload["bundle"] as? String) ?? provider.bundleName
-            guard let loadedShader = shaderLamps.shaderLamp(named: shaderBundle) else {
-                throw LamHostError.notFound("Shader .lamp '\(shaderBundle)' is not loaded")
-            }
-            var orderedBufIDs: [String] = []
-            if let rawBufs = payload["buffers"] as? [String] {
-                for rel in rawBufs {
-                    let p = try resolveAndTrack(rel)
-                    let loaded = try loadNpyIntoBuffer(path: p)
-                    orderedBufIDs.append(loaded.info.id)
+            case "view_shader":
+                let shaderBundle = (payload["bundle"] as? String) ?? provider.bundleName
+                guard let loadedShader = shaderLamps.shaderLamp(named: shaderBundle) else {
+                    throw LamHostError.notFound("Shader .lamp '\(shaderBundle)' is not loaded")
                 }
-            }
-            var uniforms = loadedShader.manifest.defaultUniforms
-            if let uNums = payload["uniforms"] as? [NSNumber] {
-                uniforms = uNums.map { $0.floatValue }
-            }
-            var compiled = loadedShader.compiled
-            compiled.bufferIDs = orderedBufIDs
-            compiled.uniforms = uniforms
-            let vid = viewId ?? "shader_\(cleanStem)"
-            let (renderer, _) = try views.openOrGetView(id: vid, title: title, width: 860, height: 640, stealFocus: focus)
-            renderer.setShader(compiled, hud: StageHudSpec(title: title, subtitle: "\(shaderBundle).lamp"))
-            outDict["viewId"] = vid
-            outDict["buffers"] = Dictionary(uniqueKeysWithValues: orderedBufIDs.enumerated().map { ("buffer\($0.offset + 1)", $0.element) })
+                var orderedBufIDs: [String] = []
+                if let rawBufs = payload["buffers"] as? [String] {
+                    for rel in rawBufs {
+                        let p = try resolveAndTrack(rel)
+                        let loaded = try loadNpyIntoBuffer(path: p)
+                        orderedBufIDs.append(loaded.info.id)
+                    }
+                }
+                var uniforms = loadedShader.manifest.defaultUniforms
+                if let uNums = payload["uniforms"] as? [NSNumber] {
+                    uniforms = uNums.map { $0.floatValue }
+                }
+                var compiled = loadedShader.compiled
+                compiled.bufferIDs = orderedBufIDs
+                compiled.uniforms = uniforms
+                let vid = viewId ?? "shader_\(cleanStem)"
+                let (renderer, _) = try views.openOrGetView(id: vid, title: title, width: 860, height: 640, stealFocus: focus)
+                renderer.setShader(compiled, hud: StageHudSpec(title: title, subtitle: "\(shaderBundle).lamp"))
+                outDict["viewId"] = vid
+                outDict["buffers"] = Dictionary(uniqueKeysWithValues: orderedBufIDs.enumerated().map { ("buffer\($0.offset + 1)", $0.element) })
 
-        default:
-            throw LamHostError.invalidRequest("Adapter returned unsupported artifact kind '\(outKind)'")
+            default:
+                throw LamHostError.invalidRequest("Adapter returned unsupported artifact kind '\(outKind)'")
+            }
+
+            progress.finish(id: taskId, detail: outKind)
+            return outDict
+        } catch {
+            progress.finish(id: taskId, detail: error.localizedDescription, isError: true)
+            throw error
         }
-
-        progress.finish(id: taskId, detail: outKind)
-        return outDict
     }
 
     // MARK: - Strategy 2: Shader .lamp Bound Directly to File Buffers
@@ -970,7 +1013,7 @@ extension StageController {
         case "field_preview":
             return try runBuiltinFieldPreview(inputPath: inputPath, targetKind: targetKind, options: options, viewId: viewId, openView: openView, focus: focus)
         case "sdf_raymarch":
-            return try runBuiltinSdfRaymarch(inputPath: inputPath, viewId: viewId, openView: openView, focus: focus)
+            return try runBuiltinSdfRaymarch(provider: provider, inputPath: inputPath, viewId: viewId, openView: openView, focus: focus)
         case "sdf_mesh_bake":
             return try await runBuiltinSdfMeshBake(inputPath: inputPath, targetKind: targetKind, options: options, viewId: viewId, openView: openView, focus: focus)
         default:
@@ -1021,13 +1064,16 @@ extension StageController {
     }
 
     private func runBuiltinSdfRaymarch(
+        provider: StageResolvedFileProvider,
         inputPath: String,
         viewId: String?,
         openView: Bool,
         focus: Bool
     ) throws -> [String: Any] {
-        let base = inputPath.lowercased().hasSuffix(".json") ? String(inputPath.dropLast(5)) : inputPath
-        let brick = try StageBrickLoader.loadTwoLevelBrick(basePath: base, buffers: buffers)
+        let base = provider.association.resolvedSiblingBase(for: inputPath)
+            ?? (inputPath.lowercased().hasSuffix(".json") ? String(inputPath.dropLast(5)) : inputPath)
+        let jsonOverride = inputPath.lowercased().hasSuffix(".json") ? inputPath : nil
+        let brick = try StageBrickLoader.loadTwoLevelBrick(basePath: base, jsonPathOverride: jsonOverride, buffers: buffers)
         var out = brick
         out["artifactKind"] = "sdf_brick"
         if openView {
@@ -1166,8 +1212,19 @@ extension StageController {
         let taskId = "bake_sdf_\(cleanStem)"
         _ = progress.start(id: taskId, title: "Baking SDF: \(baseName)", detail: "loading mesh…", progress: 0.05)
 
+        // Track every GPU buffer created during baking; dispose anything not explicitly transferred to the caller.
+        var ownedBuffers: [String] = []
+        var keptBuffers: Set<String> = []
+        defer {
+            for bid in ownedBuffers where !keptBuffers.contains(bid) {
+                _ = buffers.dispose(id: bid)
+            }
+        }
+
         do {
             let mesh = try StageMeshLoader.load(path: inputPath, into: buffers)
+            ownedBuffers.append(mesh.positionsBufferID)
+            ownedBuffers.append(mesh.normalsBufferID)
             let nT = mesh.triangleCount
             let maxRes = max(16, min(192, (options["resolution"] as? NSNumber)?.intValue ?? 48))
             let blockSize = max(4, min(16, (options["block_size"] as? NSNumber)?.intValue ?? 8))
@@ -1236,10 +1293,10 @@ extension StageController {
             guard let finePhiId = finePhiOut.outputBufs.values.first?.id ?? (finePhiOut.outputs.values.first as? String) else {
                 throw LamHostError.metalFailure("sdf_mesh_eval_f32 did not return an output buffer ID")
             }
+            ownedBuffers.append(finePhiId)
 
             // If caller specifically asked only for the dense 3D field, return it directly!
             if targetKind == "field" {
-                progress.finish(id: taskId, detail: "\(nx)×\(ny)×\(nz) SDF field")
                 var out: [String: Any] = [
                     "artifactKind": "field",
                     "buffer": finePhiId,
@@ -1263,6 +1320,9 @@ extension StageController {
                     ])
                     if !res.isError { out["viewId"] = vid }
                 }
+                keptBuffers.insert(finePhiId)
+                keptBuffers.insert(mesh.positionsBufferID)
+                progress.finish(id: taskId, detail: "\(nx)×\(ny)×\(nz) SDF field")
                 return out
             }
 
@@ -1368,6 +1428,7 @@ extension StageController {
             guard let poolId = packOut.outputBufs.values.first?.id ?? (packOut.outputs.values.first as? String) else {
                 throw LamHostError.metalFailure("sdf_brick_pack_pool_f32 did not return an output buffer ID")
             }
+            ownedBuffers.append(poolId)
 
             // Build 2x coarse padded grid (`(cnx+2) x (cny+2) x (cnz+2)`) directly from fine phi
             let cnx = max(4, (nx + 1) / 2), cny = max(4, (ny + 1) / 2), cnz = max(4, (nz + 1) / 2)
@@ -1413,12 +1474,17 @@ extension StageController {
             guard let coarseId = cPadOut.outputBufs.values.first?.id ?? (cPadOut.outputs.values.first as? String) else {
                 throw LamHostError.metalFailure("Failed to pad coarse SDF grid")
             }
+            ownedBuffers.append(coarseId)
 
             let slotsInfo = try buffers.alloc(dtype: "i32", length: slots.count)
+            ownedBuffers.append(slotsInfo.id)
             _ = try buffers.writeBytes(id: slotsInfo.id, offset: 0, data: slots.withUnsafeBytes { Data($0) })
             let dPoolInfo = try buffers.alloc(dtype: "f32", length: 1)
+            ownedBuffers.append(dPoolInfo.id)
             let dCoarseInfo = try buffers.alloc(dtype: "f32", length: 1)
+            ownedBuffers.append(dCoarseInfo.id)
             let waveEtaInfo = try buffers.alloc(dtype: "f32", length: 1)
+            ownedBuffers.append(waveEtaInfo.id)
 
             let bmin = [ox, oy, oz]
             let bmax = [ox + Double(nx - 1) * hFine, oy + Double(ny - 1) * hFine, oz + Double(nz - 1) * hFine]
@@ -1487,6 +1553,9 @@ extension StageController {
                 }
             }
 
+            for id in [poolId, slotsInfo.id, coarseId, dPoolInfo.id, dCoarseInfo.id, waveEtaInfo.id, finePhiId] {
+                keptBuffers.insert(id)
+            }
             progress.finish(id: taskId, detail: "\(nx)×\(ny)×\(nz) · \(activeCount)/\(bdx * bdy * bdz) active blocks")
             return result
         } catch {
@@ -1530,9 +1599,16 @@ extension StageController {
                 do {
                     try proc.run()
                 } catch {
+                    try? outPipe.fileHandleForReading.close()
+                    try? outPipe.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForWriting.close()
                     cont.resume(throwing: LamHostError.metalFailure("Failed to launch adapter '\(executablePath)': \(error.localizedDescription)"))
                     return
                 }
+                // Close parent-side write ends so EOF arrives promptly when child exits.
+                try? outPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
 
                 let capBytes = 4 * 1024 * 1024
                 let outBox = LockedDataBox(maxBytes: capBytes)
@@ -1542,21 +1618,19 @@ extension StageController {
                 readGroup.enter()
                 DispatchQueue.global(qos: .utility).async {
                     let fh = outPipe.fileHandleForReading
-                    while true {
-                        let chunk = fh.availableData
-                        if chunk.isEmpty { break }
+                    while let chunk = try? fh.read(upToCount: 65536), !chunk.isEmpty {
                         outBox.append(chunk)
                     }
+                    try? fh.close()
                     readGroup.leave()
                 }
                 readGroup.enter()
                 DispatchQueue.global(qos: .utility).async {
                     let fh = errPipe.fileHandleForReading
-                    while true {
-                        let chunk = fh.availableData
-                        if chunk.isEmpty { break }
+                    while let chunk = try? fh.read(upToCount: 65536), !chunk.isEmpty {
                         errBox.append(chunk)
                     }
+                    try? fh.close()
                     readGroup.leave()
                 }
 
@@ -1575,12 +1649,16 @@ extension StageController {
                     usleep(10_000)
                 }
                 proc.waitUntilExit()
-                readGroup.wait()
 
                 if timedOut {
+                    // Close read ends & wait briefly so a lingering grandchild holding pipe fds cannot deadlock us.
+                    try? outPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForReading.close()
+                    _ = readGroup.wait(timeout: .now() + 0.5)
                     cont.resume(throwing: LamHostError.cancelled("Adapter timed out after \(Int(timeoutSec))s"))
                     return
                 }
+                readGroup.wait()
                 let outData = outBox.snapshot()
                 let errStr = String(data: errBox.snapshot(), encoding: .utf8) ?? ""
                 cont.resume(returning: (proc.terminationStatus, outData, errStr))

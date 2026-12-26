@@ -293,7 +293,7 @@ public final class StageController: @unchecked Sendable {
                         _ = try self.fileProviders.loadFileProviderLamp(directory: fullPath)
                     } else if StageShaderLampRegistry.isShaderLamp(directory: fullPath) {
                         let s = try self.shaderLamps.loadShaderLamp(directory: fullPath)
-                        try? self.fileProviders.registerFromBundleDirectory(bundleName: s.name, bundleKind: "msl_shader", directory: s.sourceDirectory)
+                        try? self.fileProviders.registerFromBundleDirectory(bundleName: s.name, bundleKind: "msl_shader", directory: s.sourceDirectory, explicitAssociations: s.manifest.fileAssociations)
                     } else {
                         let b = try self.loader.loadPlugin(directory: fullPath)
                         try? self.fileProviders.registerFromBundleDirectory(bundleName: b.name, bundleKind: "laminate", directory: b.sourceDirectory)
@@ -310,7 +310,7 @@ public final class StageController: @unchecked Sendable {
                 _ = try self.fileProviders.loadFileProviderLamp(directory: p)
             } else if StageShaderLampRegistry.isShaderLamp(directory: p) {
                 let s = try self.shaderLamps.loadShaderLamp(directory: p)
-                try self.fileProviders.registerFromBundleDirectory(bundleName: s.name, bundleKind: "msl_shader", directory: s.sourceDirectory)
+                try self.fileProviders.registerFromBundleDirectory(bundleName: s.name, bundleKind: "msl_shader", directory: s.sourceDirectory, explicitAssociations: s.manifest.fileAssociations)
             } else {
                 let b = try self.loader.loadPlugin(directory: p)
                 try self.fileProviders.registerFromBundleDirectory(bundleName: b.name, bundleKind: "laminate", directory: b.sourceDirectory)
@@ -414,7 +414,7 @@ public final class StageController: @unchecked Sendable {
             )
         } else if StageShaderLampRegistry.isShaderLamp(directory: canon) {
             let loaded = try shaderLamps.loadShaderLamp(directory: canon)
-            try fileProviders.registerFromBundleDirectory(bundleName: loaded.name, bundleKind: "msl_shader", directory: loaded.sourceDirectory)
+            try fileProviders.registerFromBundleDirectory(bundleName: loaded.name, bundleKind: "msl_shader", directory: loaded.sourceDirectory, explicitAssociations: loaded.manifest.fileAssociations)
             views.reloadShaderLamp(loaded)
             refreshEnvironmentDiscovery()
             let exts = fileProviders.extensionsSummary(forBundle: loaded.name, loadedComputeBundles: loader.allBundles(), loadedShaderLamps: shaderLamps.allShaderLamps())
@@ -663,8 +663,8 @@ public final class StageController: @unchecked Sendable {
         )
         if let firstDefault = defaultMatches.first, firstDefault.association.strategy != "adapter" {
             // Approve required sibling files (e.g. .pool.bin / .blocks.bin / .coarse.bin for format-v2 SDF)
-            if let sibs = firstDefault.association.requiresSiblings {
-                let base = url.deletingPathExtension().path
+            if let sibs = firstDefault.association.requiresSiblings,
+               let base = firstDefault.association.resolvedSiblingBase(for: canon) {
                 for s in sibs {
                     let sibPath = base + s
                     if fm.fileExists(atPath: sibPath) { buffers.approveFile(sibPath) }
@@ -842,8 +842,8 @@ public final class StageController: @unchecked Sendable {
             loadedShaderLamps: shaderLamps.allShaderLamps()
         )
         if let firstDefault = defaultMatches.first {
-            if let sibs = firstDefault.association.requiresSiblings {
-                let base = url.deletingPathExtension().path
+            if let sibs = firstDefault.association.requiresSiblings,
+               let base = firstDefault.association.resolvedSiblingBase(for: canon) {
                 for s in sibs {
                     let sibPath = base + s
                     if fm.fileExists(atPath: sibPath) { buffers.approveFile(sibPath) }
@@ -1692,6 +1692,13 @@ public final class StageController: @unchecked Sendable {
         let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
         let outDir = try resolveShaderLampOutDir(bundleName: bundleName, explicitOutPath: args["out_path"] as? String)
 
+        var parsedAssocs: [LampFileAssociation]?
+        if let rawAssocs = args["file_associations"] as? [[String: Any]], !rawAssocs.isEmpty {
+            let decoded = try rawAssocs.map { try LampFileAssociation.decodeFromDictionary($0) }
+            try fileProviders.validateAssociations(decoded, bundleDir: outDir.path)
+            parsedAssocs = decoded
+        }
+
         let tid = "shader_\(bundleName)"
         if let metallibPath = args["metallib_path"] as? String, !metallibPath.isEmpty {
             let resolved = try buffers.resolveApprovedPath(metallibPath)
@@ -1706,12 +1713,15 @@ public final class StageController: @unchecked Sendable {
                     animate: animate,
                     idleSamples: idleSamples,
                     defaultUniforms: uniforms,
+                    fileAssociations: parsedAssocs,
                     outDir: outDir
                 )
                 views.reloadShaderLamp(loaded)
                 refreshEnvironmentDiscovery()
                 progress.finish(id: tid, detail: String(format: "precompiled · %.1f ms", loaded.compiled.compileMs))
-                return .json(loaded.toDictionary())
+                var res = loaded.toDictionary()
+                if let parsedAssocs { res["fileAssociations"] = parsedAssocs.map { $0.toDictionary() } }
+                return .json(res)
             } catch {
                 progress.finish(id: tid, detail: "load error", isError: true)
                 throw error
@@ -1720,10 +1730,6 @@ public final class StageController: @unchecked Sendable {
 
         guard let msl = args["msl"] as? String else {
             throw LamHostError.invalidRequest("compile_shader requires 'msl' or 'metallib_path'")
-        }
-        var parsedAssocs: [LampFileAssociation]?
-        if let rawAssocs = args["file_associations"] as? [[String: Any]], !rawAssocs.isEmpty {
-            parsedAssocs = try rawAssocs.map { try LampFileAssociation.decodeFromDictionary($0) }
         }
         _ = progress.start(id: tid, title: "Compiling \(bundleName).lamp", detail: "Metal MSL (\(entry))")
         do {

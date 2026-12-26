@@ -2203,5 +2203,66 @@ final class LamStageKitTests: XCTestCase {
         let sidecarListRes = await controller.callTool(name: "list_file_providers", arguments: ["path": gridFile.path])
         let sidecarMatched = try XCTUnwrap((try parseJSONText(sidecarListRes))["providers"] as? [[String: Any]])
         XCTAssertEqual(sidecarMatched.first?["bundle"] as? String, "sidecar_test", "Compound extension .grid.npy must outrank generic .npy")
+
+        // 7. Review regression checks:
+        // (a) Post-subprocess adapter error (exfil above) must finish progress task as 'error' (never stuck 'running')
+        let runningTasks = controller.progress.list(includeRecentlyFinishedSec: 10.0).filter { $0.id == "provider_exfil_test_exfil" }
+        XCTAssertEqual(runningTasks.first?.status, "error", "Failed adapter post-processing must mark progress bar as error")
+
+        // (b) Invalid file_associations on compile_shader (bad strategy / duplicate IDs) rejected before writing
+        let badShaderAssoc = await controller.callTool(name: "compile_shader", arguments: [
+            "bundle": "bad_assoc_shader",
+            "msl": mslSrc,
+            "file_associations": [
+                ["id": "dup", "label": "A", "extensions": ["foo"], "provides": ["view_2d"], "strategy": "bogus_strategy"],
+            ],
+        ])
+        XCTAssertTrue(badShaderAssoc.isError, "Invalid strategy in compile_shader file_associations must be rejected")
+
+        // (c) Invalid file_provider bundleName ('builtin') rejected
+        let badNameLamp = tmp.appendingPathComponent("builtin.lamp", isDirectory: true)
+        try fm.createDirectory(at: badNameLamp, withIntermediateDirectories: true)
+        let badNameManifest: [String: Any] = [
+            "schemaVersion": 1, "kind": "file_provider", "bundleName": "builtin",
+            "fileAssociations": [["id": "x", "label": "X", "extensions": ["x"], "provides": ["field"], "strategy": "builtin", "builtin": "field_preview"]],
+        ]
+        try JSONSerialization.data(withJSONObject: badNameManifest).write(to: badNameLamp.appendingPathComponent("manifest.json"))
+        let badNameRes = await controller.callTool(name: "load_plugin", arguments: ["path": badNameLamp.path])
+        XCTAssertTrue(badNameRes.isError, "Reserved bundleName 'builtin' must be rejected")
+
+        // (d) Compound .sdf.json with <stem>.pool.bin resolves sibling base cleanly
+        let compBase = tmp.appendingPathComponent("compound_hull")
+        let compJson = URL(fileURLWithPath: compBase.path + ".sdf.json")
+        try "{}".write(to: compJson, atomically: true, encoding: .utf8)
+        try Data().write(to: URL(fileURLWithPath: compBase.path + ".pool.bin"))
+        try Data().write(to: URL(fileURLWithPath: compBase.path + ".blocks.bin"))
+        try Data().write(to: URL(fileURLWithPath: compBase.path + ".coarse.bin"))
+        XCTAssertEqual(sibAssoc.resolvedSiblingBase(for: compJson.path), compBase.path)
+
+        // (e) Timed-out adapter with lingering grandchild holding stdout open does NOT deadlock
+        let hangLamp = tmp.appendingPathComponent("hang_test.lamp", isDirectory: true)
+        let hangBin = hangLamp.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: hangBin, withIntermediateDirectories: true)
+        let hangScript = "#!/bin/sh\nsleep 30 &\nsleep 30\n"
+        let hangExec = hangBin.appendingPathComponent("hang.sh")
+        try hangScript.write(to: hangExec, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hangExec.path)
+        let hangManifest: [String: Any] = [
+            "schemaVersion": 1, "kind": "file_provider", "bundleName": "hang_test",
+            "fileAssociations": [[
+                "id": "hang", "label": "Hang", "extensions": ["hang"], "provides": ["mesh"],
+                "strategy": "adapter", "adapter": "bin/hang.sh", "timeoutSec": 1.0,
+            ]],
+        ]
+        try JSONSerialization.data(withJSONObject: hangManifest).write(to: hangLamp.appendingPathComponent("manifest.json"))
+        let hangLoad = await controller.callTool(name: "load_plugin", arguments: ["path": hangLamp.path])
+        XCTAssertFalse(hangLoad.isError, hangLoad.content.first?.text ?? "")
+        let hangFile = tmp.appendingPathComponent("a.hang")
+        try Data("x".utf8).write(to: hangFile)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let hangRes = await controller.callTool(name: "provide_from_file", arguments: ["path": hangFile.path, "provides": "mesh"])
+        let elapsed = CFAbsoluteTimeGetCurrent() - t0
+        XCTAssertTrue(hangRes.isError, "Timed-out adapter must return an error")
+        XCTAssertLessThan(elapsed, 5.0, "Timed-out adapter with grandchild must not deadlock")
     }
 }
