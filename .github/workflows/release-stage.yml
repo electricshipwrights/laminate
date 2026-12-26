@@ -25,7 +25,7 @@ jobs:
   build-studio-app:
     name: Build & Publish Lam Studio.app (macOS arm64)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,7 +71,7 @@ jobs:
           cat > "$NOTES_FILE" <<EOF
           ## Lam Studio v${VERSION} (\`laminate@${SHORT}\`, \`laminate-physics@${PHYS_SHORT}\`)
 
-          Automated macOS arm64 build from \`main\` — includes bundled \`lam\` compiler, built-in auto-updater, and precompiled \`laminate-physics\` \`.lamp\` solver plugins (\`sdf_raymarch\`, \`kochin\`, \`kochin_ad\`, \`froude\`, \`hullwave_coupled\`, \`hullwave_steady\`, \`hullwave_rk4\`, \`hullwave_surface\`, \`hullwave_vlm\`, \`les\`, \`urans\`).
+          Automated macOS arm64 build from \`main\` — includes bundled \`lam\` compiler, built-in auto-updater, and all 18 precompiled \`laminate-physics\` \`.lamp\` solver plugins (\`sdf_raymarch\`, \`hydrostatics\`, \`kochin\`, \`kochin_ad\`, \`froude\`, \`rankine\`, \`hullwave\`, \`hullwave_coupled\`, \`hullwave_steady\`, \`hullwave_rk4\`, \`hullwave_surface\`, \`hullwave_vlm\`, \`wave_ib\`, \`seakeeping\`, \`interfoam\`, \`vof3d\`, \`les\`, \`urans\`).
 
           ### Quick Install (recommended — avoids macOS quarantine prompt)
           \`\`\`bash

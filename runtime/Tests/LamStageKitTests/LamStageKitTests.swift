@@ -1273,4 +1273,65 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertFalse(runRes.isError, runRes.content.first?.text ?? "")
         XCTAssertTrue(loaded.arePipelinesCompiled, "Metal PSOs should be compiled after first kernel execution")
     }
+
+    func testKrylovAndEvolveLampParityThroughStageController() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        let laySrc = """
+        package test.stage_solvers
+        kernel def pcg_solve[N](diag: Buf[F64, N], rhs: Buf[F64, N], maxIt: I32): Buf[F64, N] = {
+          val x0 = rhs.map { _ => 0.0 }
+          val dims = (N, 1, 1)
+          Solver.pcg(rhs, x0, 1e-10, maxIt)(
+            operator = { v =>
+              val vL = v.shift3d(dims, (-1, 0, 0), Halo.Periodic)
+              val vR = v.shift3d(dims, (1, 0, 0), Halo.Periodic)
+              diag.zip(v).zip(vL.zip(vR)).map { (dv, lr) => dv._1 * dv._2 - 0.4 * (lr._1 + lr._2) }.toBuf
+            },
+            precond = { r => r.zip(diag).map { (ri, di) => ri / di }.toBuf },
+          )
+        }
+
+        kernel def evolve_heat[N](u0: Buf[F64, N], dt: F64, steps: I32): Buf[F64, N] = {
+          val dims = (N, 1, 1)
+          Solver.evolve(u0, steps, 2) { u =>
+            val uL = u.shift3d(dims, (-1, 0, 0), Halo.Periodic)
+            val uR = u.shift3d(dims, (1, 0, 0), Halo.Periodic)
+            u.zip(uL.zip(uR)).map { (c, lr) => c + dt * (lr._1 + lr._2 - 2.0 * c) }.toBuf
+          }
+        }
+        """
+
+        let cRes = await controller.callTool(name: "compile_lay", arguments: ["bundle": "solvers_mod", "source": laySrc])
+        XCTAssertFalse(cRes.isError, cRes.content.first?.text ?? "")
+
+        let diagAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f64", "length": 16])
+        let rhsAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f64", "length": 16])
+        let diagId = try XCTUnwrap(try parseJSONText(diagAlloc)["id"] as? String)
+        let rhsId = try XCTUnwrap(try parseJSONText(rhsAlloc)["id"] as? String)
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": diagId, "values": Array(repeating: 3.0, count: 16)])
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": rhsId, "values": (0..<16).map { sin(Double($0) * 0.4) + 1.0 }])
+
+        let pcgBench = await controller.callTool(name: "benchmark_kernel", arguments: [
+            "bundle": "solvers_mod", "kernel": "pcg_solve",
+            "inputs": ["diag": diagId, "rhs": rhsId, "maxIt": 60],
+            "warmup": 1, "iters": 2, "check_parity": true,
+        ])
+        XCTAssertFalse(pcgBench.isError, pcgBench.content.first?.text ?? "")
+        let pcgParity = try XCTUnwrap(try parseJSONText(pcgBench)["parity"] as? [String: Any])
+        XCTAssertLessThan((pcgParity["maxAbsError"] as? Double) ?? 1.0, 1e-8)
+        XCTAssertEqual(pcgParity["allFinite"] as? Bool, true)
+
+        let evBench = await controller.callTool(name: "benchmark_kernel", arguments: [
+            "bundle": "solvers_mod", "kernel": "evolve_heat",
+            "inputs": ["u0": rhsId, "dt": 0.1, "steps": 6],
+            "warmup": 1, "iters": 2, "check_parity": true,
+        ])
+        XCTAssertFalse(evBench.isError, evBench.content.first?.text ?? "")
+        let evParity = try XCTUnwrap(try parseJSONText(evBench)["parity"] as? [String: Any])
+        XCTAssertLessThan((evParity["maxAbsError"] as? Double) ?? 1.0, 1e-10)
+        XCTAssertEqual(evParity["allFinite"] as? Bool, true)
+    }
 }
