@@ -13,21 +13,28 @@ A zero-dependency native macOS Metal runtime for Laminate:
 
 ---
 
-## 1. Install `Laminate Stage.app` (Prebuilt + Auto-Updating)
+## 1. Install `Lam Studio.app` (Prebuilt + Auto-Updating + Bundled Physics)
 
-Every merge to `main` builds a native Apple Silicon **`Laminate Stage.app`** (bundling both
-`lam-stage` and the `lam` compiler) and publishes it to the rolling `stage-latest` GitHub Release.
+Every merge to `main` builds a native Apple Silicon **`Lam Studio.app`** (bundling `lam-stage`,
+the `lam` compiler, and precompiled `laminate-physics` `.lamp` solver plugins: `sdf_raymarch`,
+`kochin`, `kochin_ad`, `froude`, `hullwave_coupled`, `hullwave_steady`, `hullwave_rk4`,
+`hullwave_surface`, `hullwave_vlm`, `les`, and `urans`) and publishes it to the rolling
+`studio-latest` GitHub Release.
 
 ```bash
-curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/stage-latest/install.sh | bash
-open -a "Laminate Stage"
+curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash
+open -a "Lam Studio"
 ```
 
-- **Auto-updates**: When running from `/Applications/Laminate Stage.app`, the app automatically
-  checks for new `main` builds on launch and every 4 hours (or via **Laminate Stage → Check for
+- **Auto-updates**: When running from `/Applications/Lam Studio.app`, the app automatically
+  checks for new `main` builds on launch and every 4 hours (or via **Lam Studio → Check for
   Updates…**), verifies the SHA-256 (and optional Ed25519 signature), swaps the bundle, and
   relaunches cleanly.
-- **Build `.app` locally**: `./scripts/build_stage_app.sh` writes `dist/Laminate Stage.app`.
+- **Zero startup cost**: Bundled `.lamp` plugins compile their Metal PSOs lazily on first kernel
+  invocation (with persistent `MTLBinaryArchive` caching), so all solvers appear in the Hub and
+  MCP `list_kernels` immediately with ~0 ms GPU startup overhead.
+- **Build `.app` locally**:
+  `LAMINATE_PHYSICS_DIR=../laminate-physics ./scripts/build_stage_app.sh` writes `dist/Lam Studio.app`.
 
 ---
 

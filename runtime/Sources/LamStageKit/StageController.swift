@@ -86,6 +86,8 @@ public struct StageConfig: Sendable {
     public var allowRoots: [String]
     public var allowAllFiles: Bool
     public var pluginPaths: [String]
+    public var pluginSearchDirs: [String]
+    public var autoDiscoverBundledPlugins: Bool
     public var lamBinary: String?
     public var cacheDir: URL
     public var socketPath: String
@@ -96,6 +98,8 @@ public struct StageConfig: Sendable {
         allowRoots: [String] = [],
         allowAllFiles: Bool = false,
         pluginPaths: [String] = [],
+        pluginSearchDirs: [String] = [],
+        autoDiscoverBundledPlugins: Bool = true,
         lamBinary: String? = nil,
         cacheDir: URL? = nil,
         socketPath: String = defaultStageSocketPath(),
@@ -120,6 +124,8 @@ public struct StageConfig: Sendable {
         self.allowRoots = roots
         self.allowAllFiles = allowAllFiles
         self.pluginPaths = pluginPaths
+        self.pluginSearchDirs = pluginSearchDirs
+        self.autoDiscoverBundledPlugins = autoDiscoverBundledPlugins
         self.lamBinary = lamBinary
         self.socketPath = socketPath
         self.extraContext = extraContext
@@ -237,6 +243,38 @@ public final class StageController: @unchecked Sendable {
         self.progress = StageProgressTracker()
         self.watcher = StageFileWatcher()
 
+        // Auto-discover bundled (.app/Contents/Resources/Plugins) & user-installed .lamp plugins first
+        // (lazy PSO compilation means loading all bundled physics solvers takes ~5 ms at startup).
+        var searchDirs = config.pluginSearchDirs
+        if config.autoDiscoverBundledPlugins {
+            if let resURL = Bundle.main.resourceURL {
+                let bundledDir = resURL.appendingPathComponent("Plugins", isDirectory: true).path
+                if !searchDirs.contains(bundledDir) { searchDirs.append(bundledDir) }
+            }
+            if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                let userDir = appSupport.appendingPathComponent("Lam Studio/Plugins", isDirectory: true).path
+                if !searchDirs.contains(userDir) { searchDirs.append(userDir) }
+            }
+        }
+        for dir in searchDirs {
+            guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+            for item in items.sorted() {
+                let lower = item.lowercased()
+                guard lower.hasSuffix(".lamp") || lower.hasSuffix(".lamplugin") else { continue }
+                let fullPath = (dir as NSString).appendingPathComponent(item)
+                do {
+                    if StageShaderLampRegistry.isShaderLamp(directory: fullPath) {
+                        _ = try self.shaderLamps.loadShaderLamp(directory: fullPath)
+                    } else {
+                        _ = try self.loader.loadPlugin(directory: fullPath)
+                    }
+                } catch {
+                    fputs("[lam-studio] warning: skipping plugin \(item): \(error.localizedDescription)\n", stderr)
+                }
+            }
+        }
+
+        // Explicit --plugin paths load last so they can override bundled plugins.
         for p in config.pluginPaths {
             if StageShaderLampRegistry.isShaderLamp(directory: p) {
                 _ = try self.shaderLamps.loadShaderLamp(directory: p)
@@ -282,7 +320,7 @@ public final class StageController: @unchecked Sendable {
                 detail: "\(ks.count) kernel\(ks.count == 1 ? "" : "s")\(preview.isEmpty ? "" : " · \(preview)")",
                 sourceDirectory: b.sourceDirectory,
                 kernels: ks,
-                stageCount: b.pipelines.count,
+                stageCount: b.stageCount,
                 isPrecompiled: b.isPrecompiled
             ))
         }
@@ -328,7 +366,7 @@ public final class StageController: @unchecked Sendable {
                 detail: "\(ks.count) kernel\(ks.count == 1 ? "" : "s")\(preview.isEmpty ? "" : " · \(preview)")",
                 sourceDirectory: loaded.sourceDirectory,
                 kernels: ks,
-                stageCount: loaded.pipelines.count,
+                stageCount: loaded.stageCount,
                 isPrecompiled: loaded.isPrecompiled
             )
         }

@@ -998,7 +998,7 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
         checkUpdItem.target = self
         appMenu.addItem(checkUpdItem)
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Laminate Stage", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit Lam Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
@@ -1030,7 +1030,7 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
-        let showHub = NSMenuItem(title: "Show Stage Hub", action: #selector(showHubAction), keyEquivalent: "0")
+        let showHub = NSMenuItem(title: "Show Lam Studio Hub", action: #selector(showHubAction), keyEquivalent: "0")
         showHub.target = self
         viewMenu.addItem(showHub)
         let tile = NSMenuItem(title: "Tile Open Views", action: #selector(tileViewsAction), keyEquivalent: "t")
