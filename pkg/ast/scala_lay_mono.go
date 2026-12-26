@@ -250,6 +250,7 @@ type lamInferVal struct {
 	ty                LayType
 	constInt          *int
 	subULPLit         *subULPLitOrigin
+	subULPTracker     *subULPValUseTracker
 	isQuot            bool
 	quotPars          []string
 	quotBody          *Body
@@ -564,11 +565,20 @@ func (bc *layBodyChecker) evalLamBodyAbstract(b *Body, env *lamInferEnv, site Ex
 	scope := env.clone()
 	for i := range b.Assigns {
 		a := &b.Assigns[i]
+		prevTr := bc.curValTracker
+		tr := &subULPValUseTracker{}
+		bc.curValTracker = tr
 		val, err := bc.evalLamExprAbstract(&a.Value, scope, site)
+		bc.curValTracker = prevTr
 		if err != nil {
 			return lamInferVal{}, err
 		}
+		var boundTr *subULPValUseTracker
+		if tr.hasCand {
+			boundTr = tr
+		}
 		if a.Var != "" {
+			val.subULPTracker = boundTr
 			scope.vars[a.Var] = val
 			bc.activeLocalVals[a.Var] = a.Value
 		} else {
@@ -580,7 +590,7 @@ func (bc *layBodyChecker) evalLamBodyAbstract(b *Body, env *lamInferEnv, site Ex
 				return lamInferVal{}, fmt.Errorf("tuple pattern of %d elements cannot destructure '%s'", len(a.TuplePat), ut.String())
 			}
 			for i, vn := range a.TuplePat {
-				scope.vars[vn] = lamInferVal{ty: ut.Elems[i]}
+				scope.vars[vn] = lamInferVal{ty: ut.Elems[i], subULPTracker: boundTr}
 				delete(bc.activeLocalVals, vn)
 			}
 		}
@@ -776,6 +786,12 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 		v, ok := env.vars[e.Sym]
 		if !ok {
 			return lamInferVal{}, fmt.Errorf("unbound .lam variable %q", e.Sym)
+		}
+		if v.subULPTracker != nil {
+			if bc.curValTracker != nil {
+				bc.curValTracker.hasCand = true
+			}
+			v.subULPTracker.recordUse(bc.curValTracker, bc.copyActivePrecGuards())
 		}
 		return v, nil
 
