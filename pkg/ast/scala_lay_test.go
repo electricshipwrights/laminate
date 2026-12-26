@@ -318,6 +318,15 @@ def iterBiCG[N](rhs: Buf[F64, N], x0: Buf[F64, N]): Buf[F64, N] =
 def fixedPt[N](x0: Buf[F64, N]): Buf[F64, N] =
   Solver.converge(x0, 1e-6, 20) { x => (x, 0.0) }
 
+def certSolves[N](xStar: Buf[F64, N]): Buf[F64, N] =
+  Solver.solves(xStar = xStar, resTol = 1e-8, maxIters = 40) { x => x }
+
+def hostLoop1[N](s0: (I32, Buf[F64, N]), steps: I32): (I32, Buf[F64, N]) =
+  Solver.loop(s0, steps) { st => (st._1 + 1, st._2) }
+
+def hostLoop2[N](s0: (I32, Buf[F64, N]), steps: I32): (I32, Buf[F64, N]) =
+  Solver.loop(steps = steps, state0 = s0) { (st, k) => (st._1 + k, st._2) }
+
 def timeMarch[N](s0: Buf[F64, N]): Buf[F64, N] =
   Solver.evolve(s0, 100, 10) { s => s }
 
@@ -652,6 +661,38 @@ grad f {
 }
 kernel def k(x: F32): F32 = f(x)`,
 			want: "bwd",
+		},
+		{
+			name: "Solver.solves rejects non-float I32 state leaf",
+			src: `package p
+kernel def bad[N](u: Buf[F64, N]): (I32, Buf[F64, N]) =
+  Solver.solves((0, u), 1e-8, 30) { st => st }`,
+			want: "pure-float",
+		},
+		{
+			name: "Solver.solves rejects unmaterialized View state",
+			src: `package p
+kernel def bad[N](u: Buf[F64, N]): Buf[F64, N] = {
+  val v = Solver.solves(u.view, 1e-8, 30) { x => x }
+  v.toBuf
+}`,
+			want: "unmaterialized 'View'",
+		},
+		{
+			name: "Solver.loop rejects 3-parameter closure",
+			src: `package p
+kernel def bad[N](u: Buf[F64, N]): Buf[F64, N] =
+  Solver.loop(u, 4) { (a, b, c) => a }`,
+			want: "1 parameter",
+		},
+		{
+			name: "Solver.loop rejects unmaterialized View state",
+			src: `package p
+kernel def bad[N](u: Buf[F64, N]): Buf[F64, N] = {
+  val v = Solver.loop(u.view, 4) { (x, k) => x }
+  v.toBuf
+}`,
+			want: "unmaterialized 'View'",
 		},
 	}
 

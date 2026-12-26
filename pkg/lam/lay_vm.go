@@ -402,7 +402,7 @@ func ComputeLayStaticKernelStats(plan *LayKernelPlan) LayStaticKernelStats {
 			case LayStmtKrylov:
 				d += 1 + countStmts(st.KrylovOpStmts) + countStmts(st.KrylovPreStmts)
 			case LayStmtConverge:
-				d += 1 + countStmts(st.ConvStepStmts)
+				d += 1 + countStmts(st.convAllStepStmts())
 			case LayStmtEvolve:
 				d += 1 + countStmts(st.EvolveStepStmts)
 			case LayStmtEvolveBwd:
@@ -1659,7 +1659,8 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 				maxV := hostEnv[st.ConvMaxItersHostVar]
 				tol := tolV.AsF64()
 				maxIters := int(maxV.I32)
-				hostInitFlt := collectValueFaultBits(tolV) | collectValueFaultBits(maxV)
+				paramFlt := collectValueFaultBits(tolV) | collectValueFaultBits(maxV)
+				hostInitFlt := paramFlt
 				var bufInitFlt FaultMask
 				convInIDs := map[string]bool{}
 				for _, sl := range st.ConvSlots {
@@ -1676,77 +1677,130 @@ func evalLayKernelWithStatsAndDimsOnVM(parentVM *VM, plan *LayKernelPlan, explic
 					}
 				}
 				convFlt := hostInitFlt | bufInitFlt
-				stepDefs := collectLayBufDefs(st.ConvStepStmts)
-				stepOuter := collectLayOuterBufReads(st.ConvStepStmts, stepDefs, convInIDs)
-				stepInnerUses := countLayBufferReads(st.ConvStepStmts)
-				converged := false
-				if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
-					convFlt |= FaultNoConverge
-				} else if hostInitFlt&(FaultNonFinite|FaultNoConverge) == 0 {
-					for iter := 0; iter < maxIters; iter++ {
-						savedUses := bufRemainingUses
-						iterUses := make(map[string]int, len(stepDefs))
-						for id := range stepDefs {
-							iterUses[id] = stepInnerUses[id]
-						}
-						bufRemainingUses = iterUses
-						prevCommitted := committedStageFault
-						committedStageFault = FaultNone
-						execErr := execStmts(st.ConvStepStmts)
-						stepFlt := committedStageFault
-						committedStageFault = prevCommitted | stepFlt
-						bufRemainingUses = savedUses
-						if execErr != nil {
+				allConvStmts := st.convAllStepStmts()
+				stepDefs := collectLayBufDefs(allConvStmts)
+				stepOuter := collectLayOuterBufReads(allConvStmts, stepDefs, convInIDs)
+				stepInnerUses := countLayBufferReads(allConvStmts)
+				if st.ConvIsSolves {
+					if paramFlt == FaultNone {
+						if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters <= 0 {
+							convFlt |= FaultNoConverge
+						} else if hostInitFlt&(FaultNonFinite|FaultNoConverge) == 0 {
+							savedUses := bufRemainingUses
+							iterUses := make(map[string]int, len(stepDefs))
+							for id := range stepDefs {
+								iterUses[id] = stepInnerUses[id]
+							}
+							bufRemainingUses = iterUses
+							prevCommitted := committedStageFault
+							committedStageFault = FaultNone
+							execErr := execStmts(allConvStmts)
+							stepFlt := committedStageFault
+							committedStageFault = prevCommitted | stepFlt
+							bufRemainingUses = savedUses
+							if execErr != nil {
+								for id := range stepDefs {
+									releaseIntermediateBuf(id)
+								}
+								return execErr
+							}
+							for _, sl := range st.ConvSlots {
+								if sl.IsBuf {
+									if nxt := bufEnv[sl.NextID]; nxt != nil {
+										stepFlt |= nxt.fault
+									}
+								} else {
+									stepFlt |= collectValueFaultBits(hostEnv[sl.NextID])
+								}
+							}
 							for id := range stepDefs {
 								releaseIntermediateBuf(id)
 							}
-							return execErr
-						}
-						if stepFlt != FaultNone {
-							convFlt |= stepFlt
-							for id := range stepDefs {
-								releaseIntermediateBuf(id)
-							}
-							break
-						}
-						resV := hostEnv[st.ConvResHostVar]
-						resFlt := collectValueFaultBits(resV)
-						relRes := resV.AsF64()
-						nextBufs := make([]*layRuntimeBuf, len(st.ConvSlots))
-						nextHosts := make([]Value, len(st.ConvSlots))
-						for i, sl := range st.ConvSlots {
-							if sl.IsBuf {
-								nxt := bufEnv[sl.NextID]
-								convFlt |= nxt.fault
-								nextBufs[i] = &layRuntimeBuf{elems: append([]Value(nil), nxt.elems...), elemShape: sl.ElemShape, fault: nxt.fault}
+							if stepFlt != FaultNone {
+								convFlt |= stepFlt
 							} else {
-								nv := hostEnv[sl.NextID]
-								convFlt |= collectValueFaultBits(nv)
-								nextHosts[i] = nv
+								resV := hostEnv[st.ConvResHostVar]
+								resFlt := collectValueFaultBits(resV)
+								relRes := resV.AsF64()
+								convFlt |= resFlt
+								if math.IsNaN(relRes) || math.IsInf(relRes, 0) {
+									convFlt |= FaultNonFinite | FaultNoConverge
+								} else if resFlt == FaultNone && !(relRes <= tol) {
+									convFlt |= FaultNoConverge
+								}
 							}
-						}
-						for id := range stepDefs {
-							releaseIntermediateBuf(id)
-						}
-						for i, sl := range st.ConvSlots {
-							if sl.IsBuf {
-								bufEnv[sl.InID] = nextBufs[i]
-							} else {
-								hostEnv[sl.InID] = nextHosts[i]
-							}
-						}
-						convFlt |= resFlt
-						if math.IsNaN(relRes) || math.IsInf(relRes, 0) {
-							convFlt |= FaultNonFinite | FaultNoConverge
-							break
-						}
-						if resFlt == FaultNone && relRes <= tol {
-							converged = true
-							break
 						}
 					}
-					if !converged {
+				} else {
+					converged := false
+					if math.IsNaN(tol) || math.IsInf(tol, 0) || tol < 0.0 || maxIters < 0 {
 						convFlt |= FaultNoConverge
+					} else if hostInitFlt&(FaultNonFinite|FaultNoConverge) == 0 {
+						for iter := 0; iter < maxIters; iter++ {
+							savedUses := bufRemainingUses
+							iterUses := make(map[string]int, len(stepDefs))
+							for id := range stepDefs {
+								iterUses[id] = stepInnerUses[id]
+							}
+							bufRemainingUses = iterUses
+							prevCommitted := committedStageFault
+							committedStageFault = FaultNone
+							execErr := execStmts(allConvStmts)
+							stepFlt := committedStageFault
+							committedStageFault = prevCommitted | stepFlt
+							bufRemainingUses = savedUses
+							if execErr != nil {
+								for id := range stepDefs {
+									releaseIntermediateBuf(id)
+								}
+								return execErr
+							}
+							if stepFlt != FaultNone {
+								convFlt |= stepFlt
+								for id := range stepDefs {
+									releaseIntermediateBuf(id)
+								}
+								break
+							}
+							resV := hostEnv[st.ConvResHostVar]
+							resFlt := collectValueFaultBits(resV)
+							relRes := resV.AsF64()
+							nextBufs := make([]*layRuntimeBuf, len(st.ConvSlots))
+							nextHosts := make([]Value, len(st.ConvSlots))
+							for i, sl := range st.ConvSlots {
+								if sl.IsBuf {
+									nxt := bufEnv[sl.NextID]
+									convFlt |= nxt.fault
+									nextBufs[i] = &layRuntimeBuf{elems: append([]Value(nil), nxt.elems...), elemShape: sl.ElemShape, fault: nxt.fault}
+								} else {
+									nv := hostEnv[sl.NextID]
+									convFlt |= collectValueFaultBits(nv)
+									nextHosts[i] = nv
+								}
+							}
+							for id := range stepDefs {
+								releaseIntermediateBuf(id)
+							}
+							for i, sl := range st.ConvSlots {
+								if sl.IsBuf {
+									bufEnv[sl.InID] = nextBufs[i]
+								} else {
+									hostEnv[sl.InID] = nextHosts[i]
+								}
+							}
+							convFlt |= resFlt
+							if math.IsNaN(relRes) || math.IsInf(relRes, 0) {
+								convFlt |= FaultNonFinite | FaultNoConverge
+								break
+							}
+							if resFlt == FaultNone && relRes <= tol {
+								converged = true
+								break
+							}
+						}
+						if !converged {
+							convFlt |= FaultNoConverge
+						}
 					}
 				}
 				committedStageFault |= convFlt
@@ -3304,8 +3358,9 @@ func countLayBufferReads(stmts []LayStmt) map[string]int {
 						convIn[sl.InID] = true
 					}
 				}
-				stepDefs := collectLayBufDefs(st.ConvStepStmts)
-				for _, bid := range collectLayOuterBufReads(st.ConvStepStmts, stepDefs, convIn) {
+				allConvStmts := st.convAllStepStmts()
+				stepDefs := collectLayBufDefs(allConvStmts)
+				for _, bid := range collectLayOuterBufReads(allConvStmts, stepDefs, convIn) {
 					uses[bid]++
 				}
 			case LayStmtEvolve:
@@ -3392,7 +3447,7 @@ func collectLayBufDefs(stmts []LayStmt) map[string]bool {
 				walk(st.KrylovPreStmts)
 			}
 			if st.Kind == LayStmtConverge {
-				walk(st.ConvStepStmts)
+				walk(st.convAllStepStmts())
 				for _, sl := range st.ConvSlots {
 					if sl.IsBuf && sl.OutID != "" {
 						defs[sl.OutID] = true

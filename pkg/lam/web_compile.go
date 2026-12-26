@@ -1468,7 +1468,8 @@ func emitWebObjCDispatchList(
 			sub := indent + "    "
 			fmt.Fprintf(sb, "%sdouble _tol = 0.0; memcpy(&_tol, _hostPtr + %d, 8);\n", sub, st.TolOff)
 			fmt.Fprintf(sb, "%sint32_t _maxIt = *(const int32_t*)(_hostPtr + %d);\n", sub, st.MaxItOff)
-			fmt.Fprintf(sb, "%suint32_t _cflt = (*(const uint32_t*)(_hostPtr + %d)) | (*(const uint32_t*)(_hostPtr + %d));\n", sub, st.TolFltOff, st.MaxItFltOff)
+			fmt.Fprintf(sb, "%suint32_t _paramFlt = (*(const uint32_t*)(_hostPtr + %d)) | (*(const uint32_t*)(_hostPtr + %d));\n", sub, st.TolFltOff, st.MaxItFltOff)
+			fmt.Fprintf(sb, "%suint32_t _cflt = _paramFlt;\n", sub)
 			emitCopySlots := func(ind, fromKind, toKind string, addFlt bool, extraFltExpr string) {
 				stagedBuf := map[string]string{}
 				stagedBufLen := map[string]string{}
@@ -1608,12 +1609,267 @@ func emitWebObjCDispatchList(
 			}
 			emitCopySlots(sub, "init", "in", true, "")
 			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _cflt;\n", sub)
-			fmt.Fprintf(sb, "%sint _conv = 0;\n", sub)
-			fmt.Fprintf(sb, "%sif (!isfinite(_tol) || _tol < 0.0 || _maxIt < 0) {\n%s    _cflt |= (1u << 4);\n", sub, sub)
-			fmt.Fprintf(sb, "%s} else if ((_cflt & ((1u << 2) | (1u << 4))) == 0u) {\n", sub)
+			if st.ConvIsSolves {
+				fmt.Fprintf(sb, "%sif (_paramFlt == 0u) {\n", sub)
+				sub2 := sub + "    "
+				fmt.Fprintf(sb, "%sif (!isfinite(_tol) || _tol < 0.0 || _maxIt <= 0) {\n%s    _cflt |= (1u << 4);\n", sub2, sub2)
+				fmt.Fprintf(sb, "%s} else if ((_cflt & ((1u << 2) | (1u << 4))) == 0u) {\n", sub2)
+				sub3 := sub2 + "    "
+				fmt.Fprintf(sb, "%suint32_t _savedFlt = *(const uint32_t*)[_faultBuf contents];\n", sub3)
+				fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] = 0u;\n", sub3)
+				stepEnsured := cloneEnsured(ensured)
+				if err := emitWebObjCDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureBuf, stepEnsured, dimExpr, sub3, dispSeq); err != nil {
+					return err
+				}
+				fmt.Fprintf(sb, "%sLAM_FLUSH_GPU();\n", sub3)
+				fmt.Fprintf(sb, "%suint32_t _stepFlt = *(const uint32_t*)[_faultBuf contents];\n", sub3)
+				fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _savedFlt;\n", sub3)
+				for _, sl := range st.ConvSlots {
+					if !sl.IsBuf && sl.NextFltOff >= 0 {
+						fmt.Fprintf(sb, "%s_stepFlt |= *(const uint32_t*)(_hostPtr + %d);\n", sub3, sl.NextFltOff)
+					}
+				}
+				fmt.Fprintf(sb, "%sif (_stepFlt != 0u) {\n%s    _cflt |= _stepFlt;\n%s} else {\n", sub3, sub3, sub3)
+				sub4 := sub3 + "    "
+				fmt.Fprintf(sb, "%sdouble _res = 0.0; memcpy(&_res, _hostPtr + %d, 8);\n", sub4, st.ResOff)
+				fmt.Fprintf(sb, "%suint32_t _rflt = *(const uint32_t*)(_hostPtr + %d);\n", sub4, st.ResFltOff)
+				fmt.Fprintf(sb, "%s_cflt |= _rflt;\n", sub4)
+				fmt.Fprintf(sb, "%sif (!isfinite(_res)) { _cflt |= ((1u << 2) | (1u << 4)); }\n", sub4)
+				fmt.Fprintf(sb, "%selse if (_rflt == 0u && !(_res <= _tol)) { _cflt |= (1u << 4); }\n", sub4)
+				fmt.Fprintf(sb, "%s}\n", sub3)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%s}\n", sub)
+			} else {
+				fmt.Fprintf(sb, "%sint _conv = 0;\n", sub)
+				fmt.Fprintf(sb, "%sif (!isfinite(_tol) || _tol < 0.0 || _maxIt < 0) {\n%s    _cflt |= (1u << 4);\n", sub, sub)
+				fmt.Fprintf(sb, "%s} else if ((_cflt & ((1u << 2) | (1u << 4))) == 0u) {\n", sub)
+				sub2 := sub + "    "
+				fmt.Fprintf(sb, "%sfor (int32_t _it = 0; _it < _maxIt; _it++) {\n", sub2)
+				sub3 := sub2 + "    "
+				fmt.Fprintf(sb, "%suint32_t _savedFlt = *(const uint32_t*)[_faultBuf contents];\n", sub3)
+				fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] = 0u;\n", sub3)
+				stepEnsured := cloneEnsured(ensured)
+				if err := emitWebObjCDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureBuf, stepEnsured, dimExpr, sub3, dispSeq); err != nil {
+					return err
+				}
+				fmt.Fprintf(sb, "%sLAM_FLUSH_GPU();\n", sub3)
+				fmt.Fprintf(sb, "%suint32_t _stepFlt = *(const uint32_t*)[_faultBuf contents];\n", sub3)
+				fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _savedFlt;\n", sub3)
+				fmt.Fprintf(sb, "%sif (_stepFlt != 0u) { _cflt |= _stepFlt; break; }\n", sub3)
+				fmt.Fprintf(sb, "%sdouble _res = 0.0; memcpy(&_res, _hostPtr + %d, 8);\n", sub3, st.ResOff)
+				fmt.Fprintf(sb, "%suint32_t _rflt = *(const uint32_t*)(_hostPtr + %d);\n", sub3, st.ResFltOff)
+				emitCopySlots(sub3, "next", "in", true, "")
+				fmt.Fprintf(sb, "%s_cflt |= _rflt;\n", sub3)
+				fmt.Fprintf(sb, "%sif (!isfinite(_res)) { _cflt |= ((1u << 2) | (1u << 4)); break; }\n", sub3)
+				fmt.Fprintf(sb, "%sif (_rflt == 0u && _res <= _tol) { _conv = 1; break; }\n", sub3)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%sif (!_conv) { _cflt |= (1u << 4); }\n", sub2)
+				fmt.Fprintf(sb, "%s}\n", sub)
+			}
+			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _cflt;\n", sub)
+			emitCopySlots(sub, "in", "out", false, "_cflt")
+			fmt.Fprintf(sb, "%s}\n", indent)
+
+		case swiftStageEvolve:
+			fmt.Fprintf(sb, "%sLAM_FLUSH_GPU();\n", indent)
+			for i, sl := range st.ConvSlots {
+				if sl.IsBuf {
+					ensureBuf(sl.InitBufID, indent, ensured)
+					ensureBuf(sl.InBufID, indent, ensured)
+					ensureBuf(sl.NextBufID, indent, ensured)
+					ensureBuf(sl.OutBufID, indent, ensured)
+				}
+				if i < len(st.EvolveAnchorBufIDs) && st.EvolveAnchorBufIDs[i] != "" {
+					ensureBuf(st.EvolveAnchorBufIDs[i], indent, ensured)
+				}
+			}
+			if pe := emitWebObjCHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif (%s) {\n", indent, pe)
+			} else {
+				fmt.Fprintf(sb, "%s{\n", indent)
+			}
+			sub := indent + "    "
+			fmt.Fprintf(sb, "%sint32_t _evSteps = *(const int32_t*)(_hostPtr + %d);\n", sub, st.EvolveStepsOff)
+			fmt.Fprintf(sb, "%suint32_t _eflt = *(const uint32_t*)(_hostPtr + %d);\n", sub, st.EvolveStepsFltOff)
+			hasAnchors := len(st.EvolveAnchorBufIDs) == len(st.ConvSlots) && len(st.EvolveAnchorBufIDs) > 0
+			C := st.EvolveCheckpoints
+			if C < 1 {
+				C = 1
+			}
+			emitCopyEvSlots := func(ind, fromKind, toKind string, addFlt bool, extraFltExpr string) {
+				stagedBuf := map[string]string{}
+				stagedBufLen := map[string]string{}
+				stagedHostVal := map[int]string{}
+				stagedHostFlt := map[int]string{}
+				stagedHostEflt := map[int]string{}
+				var stagedHeapFrees []string
+				if fromKind == "next" && toKind == "in" {
+					for j, slJ := range st.ConvSlots {
+						aliased := false
+						for i := j + 1; i < len(st.ConvSlots); i++ {
+							slI := st.ConvSlots[i]
+							if slI.IsBuf && slJ.IsBuf && slI.NextBufID == slJ.InBufID {
+								aliased = true
+								break
+							}
+							if !slI.IsBuf && !slJ.IsBuf && (slI.NextFltOff == slJ.InFltOff || (slJ.ValBytes > 0 && slI.NextValOff == slJ.InValOff)) {
+								aliased = true
+								break
+							}
+						}
+						if !aliased {
+							continue
+						}
+						if slJ.IsBuf && slJ.ElemBytes > 0 {
+							sv := fmt.Sprintf("_evStgB_%d_%d", di, j)
+							ln := fmt.Sprintf("_evStgBLen_%d_%d", di, j)
+							cntE := layDimObjCExpr(slJ.Dim, km, dimExpr)
+							fmt.Fprintf(sb, "%sint64_t %s_cnt = %s; size_t %s = (%s_cnt > 0) ? ((size_t)%s_cnt * %du) : 0u;\n", ind, sv, cntE, ln, sv, sv, slJ.ElemBytes)
+							fmt.Fprintf(sb, "%suint8_t* %s = (%s > 0u) ? (uint8_t*)malloc(%s) : NULL;\n", ind, sv, ln, ln)
+							fmt.Fprintf(sb, "%sif (%s > 0u && !%s) { ", ind, ln, sv)
+							for _, prev := range stagedHeapFrees {
+								fmt.Fprintf(sb, "free(%s); ", prev)
+							}
+							sb.WriteString("_err = LAM_WEB_ERR_ALLOC; goto _lam_fail; }\n")
+							fmt.Fprintf(sb, "%sif (%s) memcpy(%s, [%s contents], %s);\n", ind, sv, sv, resolveBuf(slJ.InBufID), ln)
+							stagedBuf[slJ.InBufID] = sv
+							stagedBufLen[slJ.InBufID] = ln
+							stagedHeapFrees = append(stagedHeapFrees, sv)
+						} else if !slJ.IsBuf {
+							if slJ.ValBytes > 0 && slJ.InValOff >= 0 {
+								sv := fmt.Sprintf("_evStgV_%d_%d", di, j)
+								fmt.Fprintf(sb, "%suint8_t %s[%d]; memcpy(%s, _hostPtr + %d, %du);\n", ind, sv, slJ.ValBytes, sv, slJ.InValOff, slJ.ValBytes)
+								stagedHostVal[slJ.InValOff] = sv
+							}
+							sf := fmt.Sprintf("_evStgF_%d_%d", di, j)
+							fmt.Fprintf(sb, "%suint32_t %s = *(const uint32_t*)(_hostPtr + %d);\n", ind, sf, slJ.InFltOff)
+							stagedHostFlt[slJ.InFltOff] = sf
+							if slJ.EfltBytes > 0 && slJ.InEfltOff >= 0 {
+								se := fmt.Sprintf("_evStgE_%d_%d", di, j)
+								fmt.Fprintf(sb, "%suint8_t %s[%d]; memcpy(%s, _hostPtr + %d, %du);\n", ind, se, slJ.EfltBytes, se, slJ.InEfltOff, slJ.EfltBytes)
+								stagedHostEflt[slJ.InEfltOff] = se
+							}
+						}
+					}
+				}
+				for _, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						if sl.ElemBytes == 0 {
+							continue
+						}
+						var srcID, dstID string
+						switch fromKind {
+						case "init":
+							srcID = sl.InitBufID
+						case "next":
+							srcID = sl.NextBufID
+						case "in":
+							srcID = sl.InBufID
+						}
+						switch toKind {
+						case "in":
+							dstID = sl.InBufID
+						case "out":
+							dstID = sl.OutBufID
+						}
+						if sv, ok := stagedBuf[srcID]; ok {
+							ln := stagedBufLen[srcID]
+							fmt.Fprintf(sb, "%sif (%s) memcpy([%s contents], %s, %s);\n", ind, sv, resolveBuf(dstID), sv, ln)
+						} else if srcID != dstID {
+							cntE := layDimObjCExpr(sl.Dim, km, dimExpr)
+							fmt.Fprintf(sb, "%s{ int64_t _nc = %s; if (_nc > 0) memcpy([%s contents], [%s contents], (size_t)_nc * %du); }\n",
+								ind, cntE, resolveBuf(dstID), resolveBuf(srcID), sl.ElemBytes)
+						}
+					} else {
+						var sVal, dVal, sFlt, dFlt, sEflt, dEflt int
+						switch fromKind {
+						case "init":
+							sVal, sFlt, sEflt = sl.InitValOff, sl.InitFltOff, sl.InitEfltOff
+						case "next":
+							sVal, sFlt, sEflt = sl.NextValOff, sl.NextFltOff, sl.NextEfltOff
+						case "in":
+							sVal, sFlt, sEflt = sl.InValOff, sl.InFltOff, sl.InEfltOff
+						}
+						switch toKind {
+						case "in":
+							dVal, dFlt, dEflt = sl.InValOff, sl.InFltOff, sl.InEfltOff
+						case "out":
+							dVal, dFlt, dEflt = sl.OutValOff, sl.OutFltOff, sl.OutEfltOff
+						}
+						if sl.ValBytes > 0 && sVal >= 0 && dVal >= 0 {
+							if sv, ok := stagedHostVal[sVal]; ok {
+								fmt.Fprintf(sb, "%smemcpy(_hostPtr + %d, %s, %du);\n", ind, dVal, sv, sl.ValBytes)
+							} else if sVal != dVal {
+								fmt.Fprintf(sb, "%smemmove(_hostPtr + %d, _hostPtr + %d, %du);\n", ind, dVal, sVal, sl.ValBytes)
+							}
+						}
+						if sFlt >= 0 && dFlt >= 0 {
+							fltExpr := fmt.Sprintf("(*(const uint32_t*)(_hostPtr + %d))", sFlt)
+							if sf, ok := stagedHostFlt[sFlt]; ok {
+								fltExpr = sf
+							}
+							if extraFltExpr != "" {
+								fmt.Fprintf(sb, "%s{ uint32_t _f = %s | %s; *(uint32_t*)(_hostPtr + %d) = _f; }\n", ind, fltExpr, extraFltExpr, dFlt)
+							} else {
+								fmt.Fprintf(sb, "%s{ uint32_t _f = %s; *(uint32_t*)(_hostPtr + %d) = _f; }\n", ind, fltExpr, dFlt)
+							}
+							if addFlt {
+								fmt.Fprintf(sb, "%s_eflt |= %s;\n", ind, fltExpr)
+							}
+						}
+						if sl.EfltBytes > 0 && sEflt >= 0 && dEflt >= 0 {
+							if se, ok := stagedHostEflt[sEflt]; ok {
+								fmt.Fprintf(sb, "%smemcpy(_hostPtr + %d, %s, %du);\n", ind, dEflt, se, sl.EfltBytes)
+							} else if sEflt != dEflt {
+								fmt.Fprintf(sb, "%smemmove(_hostPtr + %d, _hostPtr + %d, %du);\n", ind, dEflt, sEflt, sl.EfltBytes)
+							}
+							if extraFltExpr != "" {
+								fmt.Fprintf(sb, "%s*(uint32_t*)(_hostPtr + %d) |= %s;\n", ind, dEflt, extraFltExpr)
+							}
+						}
+					}
+				}
+				for _, fv := range stagedHeapFrees {
+					fmt.Fprintf(sb, "%sfree(%s);\n", ind, fv)
+				}
+			}
+			emitSaveAnchor := func(ind, kExpr string) {
+				for i, sl := range st.ConvSlots {
+					ancID := st.EvolveAnchorBufIDs[i]
+					if sl.IsBuf {
+						if sl.ElemBytes == 0 {
+							continue
+						}
+						cntE := layDimObjCExpr(sl.Dim, km, dimExpr)
+						fmt.Fprintf(sb, "%s{ int64_t _nc = %s; if (_nc > 0) memcpy((uint8_t*)[%s contents] + (size_t)(%s) * (size_t)_nc * %du, [%s contents], (size_t)_nc * %du); }\n",
+							ind, cntE, resolveBuf(ancID), kExpr, sl.ElemBytes, resolveBuf(sl.InBufID), sl.ElemBytes)
+					} else if sl.ValBytes > 0 && sl.InValOff >= 0 {
+						fmt.Fprintf(sb, "%smemcpy((uint8_t*)[%s contents] + (size_t)(%s) * %du, _hostPtr + %d, %du);\n",
+							ind, resolveBuf(ancID), kExpr, sl.ValBytes, sl.InValOff, sl.ValBytes)
+					}
+				}
+			}
+			emitCopyEvSlots(sub, "init", "in", true, "")
+			if hasAnchors {
+				fmt.Fprintf(sb, "%sfor (int32_t _ak = 0; _ak < %d; _ak++) {\n", sub, C)
+				emitSaveAnchor(sub+"    ", "_ak")
+				fmt.Fprintf(sb, "%s}\n", sub)
+			}
+			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _eflt;\n", sub)
+			fmt.Fprintf(sb, "%sif (_evSteps < 0) {\n%s    _eflt |= (1u << 3);\n", sub, sub)
+			fmt.Fprintf(sb, "%s} else if (_evSteps > 0 && _eflt == 0u) {\n", sub)
 			sub2 := sub + "    "
-			fmt.Fprintf(sb, "%sfor (int32_t _it = 0; _it < _maxIt; _it++) {\n", sub2)
+			if hasAnchors {
+				fmt.Fprintf(sb, "%sint32_t _numAnc = (_evSteps < %d) ? _evSteps : %d;\n", sub2, C, C)
+				fmt.Fprintf(sb, "%sint32_t _nextAnc = 0;\n", sub2)
+			}
+			fmt.Fprintf(sb, "%sfor (int32_t _evIt = 0; _evIt < _evSteps; _evIt++) {\n", sub2)
 			sub3 := sub2 + "    "
+			if hasAnchors {
+				fmt.Fprintf(sb, "%sif (_nextAnc < _numAnc && _evIt == (int32_t)(((int64_t)_nextAnc * (int64_t)_evSteps) / (int64_t)_numAnc)) {\n", sub3)
+				emitSaveAnchor(sub3+"    ", "_nextAnc")
+				fmt.Fprintf(sb, "%s    _nextAnc++;\n%s}\n", sub3, sub3)
+			}
 			fmt.Fprintf(sb, "%suint32_t _savedFlt = *(const uint32_t*)[_faultBuf contents];\n", sub3)
 			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] = 0u;\n", sub3)
 			stepEnsured := cloneEnsured(ensured)
@@ -1623,18 +1879,394 @@ func emitWebObjCDispatchList(
 			fmt.Fprintf(sb, "%sLAM_FLUSH_GPU();\n", sub3)
 			fmt.Fprintf(sb, "%suint32_t _stepFlt = *(const uint32_t*)[_faultBuf contents];\n", sub3)
 			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _savedFlt;\n", sub3)
-			fmt.Fprintf(sb, "%sif (_stepFlt != 0u) { _cflt |= _stepFlt; break; }\n", sub3)
-			fmt.Fprintf(sb, "%sdouble _res = 0.0; memcpy(&_res, _hostPtr + %d, 8);\n", sub3, st.ResOff)
-			fmt.Fprintf(sb, "%suint32_t _rflt = *(const uint32_t*)(_hostPtr + %d);\n", sub3, st.ResFltOff)
-			emitCopySlots(sub3, "next", "in", true, "")
-			fmt.Fprintf(sb, "%s_cflt |= _rflt;\n", sub3)
-			fmt.Fprintf(sb, "%sif (!isfinite(_res)) { _cflt |= ((1u << 2) | (1u << 4)); break; }\n", sub3)
-			fmt.Fprintf(sb, "%sif (_rflt == 0u && _res <= _tol) { _conv = 1; break; }\n", sub3)
+			fmt.Fprintf(sb, "%sif (_stepFlt != 0u) { _eflt |= _stepFlt; break; }\n", sub3)
+			emitCopyEvSlots(sub3, "next", "in", true, "")
 			fmt.Fprintf(sb, "%s}\n", sub2)
-			fmt.Fprintf(sb, "%sif (!_conv) { _cflt |= (1u << 4); }\n", sub2)
 			fmt.Fprintf(sb, "%s}\n", sub)
-			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _cflt;\n", sub)
-			emitCopySlots(sub, "in", "out", false, "_cflt")
+			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _eflt;\n", sub)
+			emitCopyEvSlots(sub, "in", "out", false, "_eflt")
+			fmt.Fprintf(sb, "%s}\n", indent)
+
+		case swiftStageEvolveBwd:
+			fmt.Fprintf(sb, "%sLAM_FLUSH_GPU();\n", indent)
+			for _, aid := range st.EvolveAnchorBufIDs {
+				ensureBuf(aid, indent, ensured)
+			}
+			for _, sl := range st.ConvSlots {
+				if sl.IsBuf {
+					ensureBuf(sl.InBufID, indent, ensured)
+					ensureBuf(sl.NextBufID, indent, ensured)
+				}
+			}
+			for _, sl := range st.EvolveBwdCotSlots {
+				if sl.IsBuf {
+					ensureBuf(sl.InitBufID, indent, ensured)
+					ensureBuf(sl.InBufID, indent, ensured)
+					ensureBuf(sl.NextBufID, indent, ensured)
+					ensureBuf(sl.OutBufID, indent, ensured)
+				}
+			}
+			for _, sl := range st.EvolveBwdOuterSlots {
+				if sl.IsBuf {
+					ensureBuf(sl.NextBufID, indent, ensured)
+					ensureBuf(sl.OutBufID, indent, ensured)
+				}
+			}
+			if pe := emitWebObjCHostPredExpr(st.HostPreds); pe != "" {
+				fmt.Fprintf(sb, "%sif (%s) {\n", indent, pe)
+			} else {
+				fmt.Fprintf(sb, "%s{\n", indent)
+			}
+			sub := indent + "    "
+			C := st.EvolveCheckpoints
+			if C < 1 {
+				C = 1
+			}
+			fmt.Fprintf(sb, "%sint32_t _ebSteps = *(const int32_t*)(_hostPtr + %d);\n", sub, st.EvolveStepsOff)
+			fmt.Fprintf(sb, "%suint32_t _ebFlt = *(const uint32_t*)(_hostPtr + %d);\n", sub, st.EvolveStepsFltOff)
+			var ebScrFrees []string
+			for i, sl := range st.ConvSlots {
+				if sl.IsBuf && sl.ElemBytes > 0 {
+					sv := fmt.Sprintf("_ebScrB%d", i)
+					fmt.Fprintf(sb, "%suint8_t* %s = NULL;\n", sub, sv)
+					ebScrFrees = append(ebScrFrees, sv)
+				}
+			}
+			emitWebCopySlots := func(ind string, slots []swiftConvSlot, fromKind, toKind string, addFlt bool, extraFltExpr string, tag string) {
+				stagedBuf := map[string]string{}
+				stagedBufLen := map[string]string{}
+				stagedHostVal := map[int]string{}
+				stagedHostFlt := map[int]string{}
+				stagedHostEflt := map[int]string{}
+				var stagedHeapFrees []string
+				if fromKind == "next" && toKind == "in" {
+					for j, slJ := range slots {
+						aliased := false
+						for i := j + 1; i < len(slots); i++ {
+							slI := slots[i]
+							if slI.IsBuf && slJ.IsBuf && slI.NextBufID == slJ.InBufID {
+								aliased = true
+								break
+							}
+							if !slI.IsBuf && !slJ.IsBuf && (slI.NextFltOff == slJ.InFltOff || (slJ.ValBytes > 0 && slI.NextValOff == slJ.InValOff)) {
+								aliased = true
+								break
+							}
+						}
+						if !aliased {
+							continue
+						}
+						if slJ.IsBuf && slJ.ElemBytes > 0 {
+							sv := fmt.Sprintf("_%sStgB_%d_%d", tag, di, j)
+							ln := fmt.Sprintf("_%sStgBLen_%d_%d", tag, di, j)
+							cntE := layDimObjCExpr(slJ.Dim, km, dimExpr)
+							fmt.Fprintf(sb, "%sint64_t %s_cnt = %s; size_t %s = (%s_cnt > 0) ? ((size_t)%s_cnt * %du) : 0u;\n", ind, sv, cntE, ln, sv, sv, slJ.ElemBytes)
+							fmt.Fprintf(sb, "%suint8_t* %s = (%s > 0u) ? (uint8_t*)malloc(%s) : NULL;\n", ind, sv, ln, ln)
+							fmt.Fprintf(sb, "%sif (%s > 0u && !%s) { ", ind, ln, sv)
+							for _, prev := range stagedHeapFrees {
+								fmt.Fprintf(sb, "free(%s); ", prev)
+							}
+							for _, scr := range ebScrFrees {
+								fmt.Fprintf(sb, "free(%s); ", scr)
+							}
+							sb.WriteString("_err = LAM_WEB_ERR_ALLOC; goto _lam_fail; }\n")
+							fmt.Fprintf(sb, "%sif (%s) memcpy(%s, [%s contents], %s);\n", ind, sv, sv, resolveBuf(slJ.InBufID), ln)
+							stagedBuf[slJ.InBufID] = sv
+							stagedBufLen[slJ.InBufID] = ln
+							stagedHeapFrees = append(stagedHeapFrees, sv)
+						} else if !slJ.IsBuf {
+							if slJ.ValBytes > 0 && slJ.InValOff >= 0 {
+								sv := fmt.Sprintf("_%sStgV_%d_%d", tag, di, j)
+								fmt.Fprintf(sb, "%suint8_t %s[%d]; memcpy(%s, _hostPtr + %d, %du);\n", ind, sv, slJ.ValBytes, sv, slJ.InValOff, slJ.ValBytes)
+								stagedHostVal[slJ.InValOff] = sv
+							}
+							sf := fmt.Sprintf("_%sStgF_%d_%d", tag, di, j)
+							fmt.Fprintf(sb, "%suint32_t %s = *(const uint32_t*)(_hostPtr + %d);\n", ind, sf, slJ.InFltOff)
+							stagedHostFlt[slJ.InFltOff] = sf
+							if slJ.EfltBytes > 0 && slJ.InEfltOff >= 0 {
+								se := fmt.Sprintf("_%sStgE_%d_%d", tag, di, j)
+								fmt.Fprintf(sb, "%suint8_t %s[%d]; memcpy(%s, _hostPtr + %d, %du);\n", ind, se, slJ.EfltBytes, se, slJ.InEfltOff, slJ.EfltBytes)
+								stagedHostEflt[slJ.InEfltOff] = se
+							}
+						}
+					}
+				}
+				for _, sl := range slots {
+					if sl.IsBuf {
+						if sl.ElemBytes == 0 {
+							continue
+						}
+						var srcID, dstID string
+						switch fromKind {
+						case "init":
+							srcID = sl.InitBufID
+						case "next":
+							srcID = sl.NextBufID
+						case "in":
+							srcID = sl.InBufID
+						}
+						switch toKind {
+						case "in":
+							dstID = sl.InBufID
+						case "out":
+							dstID = sl.OutBufID
+						}
+						if sv, ok := stagedBuf[srcID]; ok {
+							ln := stagedBufLen[srcID]
+							fmt.Fprintf(sb, "%sif (%s) memcpy([%s contents], %s, %s);\n", ind, sv, resolveBuf(dstID), sv, ln)
+						} else if srcID != dstID && srcID != "" && dstID != "" {
+							cntE := layDimObjCExpr(sl.Dim, km, dimExpr)
+							fmt.Fprintf(sb, "%s{ int64_t _nc = %s; if (_nc > 0) memcpy([%s contents], [%s contents], (size_t)_nc * %du); }\n",
+								ind, cntE, resolveBuf(dstID), resolveBuf(srcID), sl.ElemBytes)
+						}
+					} else {
+						var sVal, dVal, sFlt, dFlt, sEflt, dEflt int
+						switch fromKind {
+						case "init":
+							sVal, sFlt, sEflt = sl.InitValOff, sl.InitFltOff, sl.InitEfltOff
+						case "next":
+							sVal, sFlt, sEflt = sl.NextValOff, sl.NextFltOff, sl.NextEfltOff
+						case "in":
+							sVal, sFlt, sEflt = sl.InValOff, sl.InFltOff, sl.InEfltOff
+						}
+						switch toKind {
+						case "in":
+							dVal, dFlt, dEflt = sl.InValOff, sl.InFltOff, sl.InEfltOff
+						case "out":
+							dVal, dFlt, dEflt = sl.OutValOff, sl.OutFltOff, sl.OutEfltOff
+						}
+						if sl.ValBytes > 0 && sVal >= 0 && dVal >= 0 {
+							if sv, ok := stagedHostVal[sVal]; ok {
+								fmt.Fprintf(sb, "%smemcpy(_hostPtr + %d, %s, %du);\n", ind, dVal, sv, sl.ValBytes)
+							} else if sVal != dVal {
+								fmt.Fprintf(sb, "%smemmove(_hostPtr + %d, _hostPtr + %d, %du);\n", ind, dVal, sVal, sl.ValBytes)
+							}
+						}
+						if sFlt >= 0 && dFlt >= 0 {
+							fltExpr := fmt.Sprintf("(*(const uint32_t*)(_hostPtr + %d))", sFlt)
+							if sf, ok := stagedHostFlt[sFlt]; ok {
+								fltExpr = sf
+							}
+							if extraFltExpr != "" {
+								fmt.Fprintf(sb, "%s{ uint32_t _f = %s | %s; *(uint32_t*)(_hostPtr + %d) = _f; }\n", ind, fltExpr, extraFltExpr, dFlt)
+							} else {
+								fmt.Fprintf(sb, "%s{ uint32_t _f = %s; *(uint32_t*)(_hostPtr + %d) = _f; }\n", ind, fltExpr, dFlt)
+							}
+							if addFlt {
+								fmt.Fprintf(sb, "%s_ebFlt |= %s;\n", ind, fltExpr)
+							}
+						}
+						if sl.EfltBytes > 0 && sEflt >= 0 && dEflt >= 0 {
+							if se, ok := stagedHostEflt[sEflt]; ok {
+								fmt.Fprintf(sb, "%smemcpy(_hostPtr + %d, %s, %du);\n", ind, dEflt, se, sl.EfltBytes)
+							} else if sEflt != dEflt {
+								fmt.Fprintf(sb, "%smemmove(_hostPtr + %d, _hostPtr + %d, %du);\n", ind, dEflt, sEflt, sl.EfltBytes)
+							}
+							if extraFltExpr != "" {
+								fmt.Fprintf(sb, "%s*(uint32_t*)(_hostPtr + %d) |= %s;\n", ind, dEflt, extraFltExpr)
+							}
+						}
+					}
+				}
+				for _, fv := range stagedHeapFrees {
+					fmt.Fprintf(sb, "%sfree(%s);\n", ind, fv)
+				}
+			}
+			emitWebCopySlots(sub, st.EvolveBwdCotSlots, "init", "in", true, "", "ebc0")
+			for _, sl := range st.EvolveBwdOuterSlots {
+				if sl.IsBuf {
+					if sl.ElemBytes > 0 {
+						cntE := layDimObjCExpr(sl.Dim, km, dimExpr)
+						fmt.Fprintf(sb, "%s{ int64_t _nc = %s; if (_nc > 0) memset([%s contents], 0, (size_t)_nc * %du); }\n", sub, cntE, resolveBuf(sl.OutBufID), sl.ElemBytes)
+					}
+				} else {
+					if sl.ValBytes > 0 && sl.OutValOff >= 0 {
+						fmt.Fprintf(sb, "%smemset(_hostPtr + %d, 0, %du);\n", sub, sl.OutValOff, sl.ValBytes)
+					}
+					if sl.OutFltOff >= 0 {
+						fmt.Fprintf(sb, "%s*(uint32_t*)(_hostPtr + %d) = 0u;\n", sub, sl.OutFltOff)
+					}
+					if sl.EfltBytes > 0 && sl.OutEfltOff >= 0 {
+						fmt.Fprintf(sb, "%smemset(_hostPtr + %d, 0, %du);\n", sub, sl.OutEfltOff, sl.EfltBytes)
+					}
+				}
+			}
+			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _ebFlt;\n", sub)
+			fmt.Fprintf(sb, "%sif (_ebSteps < 0) {\n%s    _ebFlt |= (1u << 3);\n", sub, sub)
+			fmt.Fprintf(sb, "%s} else if (_ebSteps > 0) {\n", sub)
+			sub2 := sub + "    "
+			fmt.Fprintf(sb, "%sint _ebFailed = 0;\n", sub2)
+			for i, sl := range st.ConvSlots {
+				if sl.IsBuf {
+					if sl.ElemBytes > 0 {
+						cntE := layDimObjCExpr(sl.Dim, km, dimExpr)
+						fmt.Fprintf(sb, "%sint64_t _ebCntB%d = %s; size_t _ebSlotB%d = (_ebCntB%d > 0) ? ((size_t)_ebCntB%d * %du) : 0u;\n", sub2, i, cntE, i, i, i, sl.ElemBytes)
+						fmt.Fprintf(sb, "%s_ebScrB%d = (_ebSlotB%d > 0u) ? (uint8_t*)malloc((size_t)%d * _ebSlotB%d) : NULL;\n", sub2, i, i, C, i)
+						fmt.Fprintf(sb, "%sif (_ebSlotB%d > 0u && !_ebScrB%d) { _ebFlt |= (1u << 3); _ebFailed = 1; }\n", sub2, i, i)
+					}
+				} else if sl.ValBytes > 0 && sl.InValOff >= 0 {
+					fmt.Fprintf(sb, "%suint8_t _ebScrH%d[%d];\n", sub2, i, C*sl.ValBytes)
+				}
+			}
+			fmt.Fprintf(sb, "%sint32_t _ebSnapStep[%d];\n", sub2, C)
+			fmt.Fprintf(sb, "%sint32_t _ebNumAnc = (_ebSteps < %d) ? _ebSteps : %d;\n", sub2, C, C)
+			emitWebLoadAnc0 := func(ind, segExpr string) {
+				for i, sl := range st.ConvSlots {
+					ancID := st.EvolveAnchorBufIDs[i]
+					if sl.IsBuf {
+						if sl.ElemBytes > 0 {
+							fmt.Fprintf(sb, "%sif (_ebSlotB%d > 0u) memcpy(_ebScrB%d, (const uint8_t*)[%s contents] + (size_t)(%s) * _ebSlotB%d, _ebSlotB%d);\n",
+								ind, i, i, resolveBuf(ancID), segExpr, i, i)
+						}
+					} else if sl.ValBytes > 0 && sl.InValOff >= 0 {
+						fmt.Fprintf(sb, "%smemcpy(_ebScrH%d, (const uint8_t*)[%s contents] + (size_t)(%s) * %du, %du);\n",
+							ind, i, resolveBuf(ancID), segExpr, sl.ValBytes, sl.ValBytes)
+					}
+				}
+			}
+			emitWebInstall := func(ind, idxExpr string) {
+				for i, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						if sl.ElemBytes > 0 {
+							fmt.Fprintf(sb, "%sif (_ebSlotB%d > 0u) memcpy([%s contents], _ebScrB%d + (size_t)(%s) * _ebSlotB%d, _ebSlotB%d);\n",
+								ind, i, resolveBuf(sl.InBufID), i, idxExpr, i, i)
+						}
+					} else {
+						if sl.ValBytes > 0 && sl.InValOff >= 0 {
+							fmt.Fprintf(sb, "%smemcpy(_hostPtr + %d, _ebScrH%d + (size_t)(%s) * %du, %du);\n",
+								ind, sl.InValOff, i, idxExpr, sl.ValBytes, sl.ValBytes)
+						}
+						if sl.InFltOff >= 0 {
+							fmt.Fprintf(sb, "%s*(uint32_t*)(_hostPtr + %d) = 0u;\n", ind, sl.InFltOff)
+						}
+						if sl.EfltBytes > 0 && sl.InEfltOff >= 0 {
+							fmt.Fprintf(sb, "%smemset(_hostPtr + %d, 0, %du);\n", ind, sl.InEfltOff, sl.EfltBytes)
+						}
+					}
+				}
+			}
+			emitWebCapture := func(ind, idxExpr string) {
+				for i, sl := range st.ConvSlots {
+					if sl.IsBuf {
+						if sl.ElemBytes > 0 {
+							fmt.Fprintf(sb, "%sif (_ebSlotB%d > 0u) memcpy(_ebScrB%d + (size_t)(%s) * _ebSlotB%d, [%s contents], _ebSlotB%d);\n",
+								ind, i, i, idxExpr, i, resolveBuf(sl.InBufID), i)
+						}
+					} else if sl.ValBytes > 0 && sl.InValOff >= 0 {
+						fmt.Fprintf(sb, "%smemcpy(_ebScrH%d + (size_t)(%s) * %du, _hostPtr + %d, %du);\n",
+							ind, i, idxExpr, sl.ValBytes, sl.InValOff, sl.ValBytes)
+					}
+				}
+			}
+			fmt.Fprintf(sb, "%sfor (int32_t _ebSeg = _ebNumAnc - 1; _ebSeg >= 0 && !_ebFailed; _ebSeg--) {\n", sub2)
+			sub3 := sub2 + "    "
+			fmt.Fprintf(sb, "%sint32_t _ebSegStart = (int32_t)(((int64_t)_ebSeg * (int64_t)_ebSteps) / (int64_t)_ebNumAnc);\n", sub3)
+			fmt.Fprintf(sb, "%sint32_t _ebSegEnd = (_ebSeg + 1 < _ebNumAnc) ? (int32_t)(((int64_t)(_ebSeg + 1) * (int64_t)_ebSteps) / (int64_t)_ebNumAnc) : _ebSteps;\n", sub3)
+			fmt.Fprintf(sb, "%sint32_t _ebTop = 0;\n", sub3)
+			emitWebLoadAnc0(sub3, "_ebSeg")
+			fmt.Fprintf(sb, "%s_ebSnapStep[0] = _ebSegStart;\n", sub3)
+			fmt.Fprintf(sb, "%sfor (int32_t _ebT = _ebSegEnd - 1; _ebT >= _ebSegStart && !_ebFailed; _ebT--) {\n", sub3)
+			sub4 := sub3 + "    "
+			fmt.Fprintf(sb, "%swhile (_ebTop > 0 && _ebSnapStep[_ebTop] > _ebT) { _ebTop--; }\n", sub4)
+			fmt.Fprintf(sb, "%sint _ebLoaded = 0;\n", sub4)
+			fmt.Fprintf(sb, "%swhile (_ebSnapStep[_ebTop] < _ebT && !_ebFailed) {\n", sub4)
+			sub5 := sub4 + "    "
+			fmt.Fprintf(sb, "%sint32_t _ebCur = _ebSnapStep[_ebTop];\n", sub5)
+			fmt.Fprintf(sb, "%sint32_t _ebRem = _ebT - _ebCur;\n", sub5)
+			fmt.Fprintf(sb, "%sint32_t _ebFree = (%d - 1) - _ebTop;\n", sub5, C)
+			fmt.Fprintf(sb, "%sint _ebIsFinal = (_ebFree <= 0 || _ebRem <= 1) ? 1 : 0;\n", sub5)
+			fmt.Fprintf(sb, "%sint32_t _ebAdv = _ebIsFinal ? _ebRem : _lam_revolve_opt_advance(_ebRem, _ebFree);\n", sub5)
+			emitWebInstall(sub5, "_ebTop")
+			fmt.Fprintf(sb, "%sfor (int32_t _ebAc = 0; _ebAc < _ebAdv && !_ebFailed; _ebAc++) {\n", sub5)
+			sub6 := sub5 + "    "
+			fmt.Fprintf(sb, "%suint32_t _ebSF = *(const uint32_t*)[_faultBuf contents]; *(uint32_t*)[_faultBuf contents] = 0u;\n", sub6)
+			fwdEnsured := cloneEnsured(ensured)
+			if err := emitWebObjCDispatchList(sb, km, st.StepDispatches, psoIdxByName, resolveBuf, ensureBuf, fwdEnsured, dimExpr, sub6, dispSeq); err != nil {
+				return err
+			}
+			fmt.Fprintf(sb, "%sLAM_FLUSH_GPU();\n", sub6)
+			fmt.Fprintf(sb, "%suint32_t _ebEF = *(const uint32_t*)[_faultBuf contents]; *(uint32_t*)[_faultBuf contents] |= _ebSF;\n", sub6)
+			fmt.Fprintf(sb, "%sif (_ebEF != 0u) { _ebFlt |= _ebEF; _ebFailed = 1; break; }\n", sub6)
+			emitWebCopySlots(sub6, st.ConvSlots, "next", "in", true, "", "ebac")
+			fmt.Fprintf(sb, "%s}\n", sub5)
+			fmt.Fprintf(sb, "%sif (_ebIsFinal) { _ebLoaded = 1; break; }\n", sub5)
+			fmt.Fprintf(sb, "%sif (_ebFailed) break;\n", sub5)
+			fmt.Fprintf(sb, "%s_ebTop++;\n", sub5)
+			emitWebCapture(sub5, "_ebTop")
+			fmt.Fprintf(sb, "%s_ebSnapStep[_ebTop] = _ebCur + _ebAdv;\n", sub5)
+			fmt.Fprintf(sb, "%s}\n", sub4)
+			fmt.Fprintf(sb, "%sif (_ebFailed) break;\n", sub4)
+			fmt.Fprintf(sb, "%sif (!_ebLoaded) {\n", sub4)
+			emitWebInstall(sub4+"    ", "_ebTop")
+			fmt.Fprintf(sb, "%s}\n", sub4)
+			fmt.Fprintf(sb, "%suint32_t _ebBSF = *(const uint32_t*)[_faultBuf contents]; *(uint32_t*)[_faultBuf contents] = 0u;\n", sub4)
+			bwdEnsured := cloneEnsured(ensured)
+			if err := emitWebObjCDispatchList(sb, km, st.BwdStepDispatches, psoIdxByName, resolveBuf, ensureBuf, bwdEnsured, dimExpr, sub4, dispSeq); err != nil {
+				return err
+			}
+			fmt.Fprintf(sb, "%sLAM_FLUSH_GPU();\n", sub4)
+			fmt.Fprintf(sb, "%suint32_t _ebBEF = *(const uint32_t*)[_faultBuf contents]; *(uint32_t*)[_faultBuf contents] |= _ebBSF;\n", sub4)
+			fmt.Fprintf(sb, "%sif (_ebBEF != 0u) { _ebFlt |= _ebBEF; _ebFailed = 1; break; }\n", sub4)
+			emitWebCopySlots(sub4, st.EvolveBwdCotSlots, "next", "in", true, "", "ebcb")
+			for i, sl := range st.EvolveBwdOuterSlots {
+				leaves := st.EvolveBwdOuterLeaves[i]
+				if len(leaves) == 0 {
+					continue
+				}
+				fmt.Fprintf(sb, "%sstatic const int _ebOffs_%d_%d[%d] = {", sub4, di, i, len(leaves))
+				for li, lf := range leaves {
+					if li > 0 {
+						sb.WriteString(", ")
+					}
+					fmt.Fprintf(sb, "%d", lf.ByteOff)
+				}
+				sb.WriteString("};\n")
+				fmt.Fprintf(sb, "%sstatic const int _ebF64_%d_%d[%d] = {", sub4, di, i, len(leaves))
+				for li, lf := range leaves {
+					if li > 0 {
+						sb.WriteString(", ")
+					}
+					if lf.IsF64 {
+						sb.WriteString("1")
+					} else {
+						sb.WriteString("0")
+					}
+				}
+				sb.WriteString("};\n")
+				if sl.IsBuf {
+					if sl.ElemBytes > 0 {
+						cntE := layDimObjCExpr(sl.Dim, km, dimExpr)
+						fmt.Fprintf(sb, "%s{ int64_t _nc = %s; if (_nc > 0) _lam_web_accum_float_leaves([%s contents], [%s contents], (int32_t)_nc, %d, %d, _ebOffs_%d_%d, _ebF64_%d_%d, &_ebFlt); }\n",
+							sub4, cntE, resolveBuf(sl.OutBufID), resolveBuf(sl.NextBufID), sl.ElemBytes, len(leaves), di, i, di, i)
+					}
+				} else if sl.ValBytes > 0 && sl.OutValOff >= 0 && sl.NextValOff >= 0 {
+					fmt.Fprintf(sb, "%s_lam_web_accum_float_leaves(_hostPtr + %d, _hostPtr + %d, 1, %d, %d, _ebOffs_%d_%d, _ebF64_%d_%d, &_ebFlt);\n",
+						sub4, sl.OutValOff, sl.NextValOff, sl.ValBytes, len(leaves), di, i, di, i)
+					if sl.NextFltOff >= 0 {
+						fmt.Fprintf(sb, "%s_ebFlt |= *(const uint32_t*)(_hostPtr + %d);\n", sub4, sl.NextFltOff)
+					}
+				}
+			}
+			fmt.Fprintf(sb, "%s}\n", sub3)
+			fmt.Fprintf(sb, "%s}\n", sub2)
+			for i, sl := range st.ConvSlots {
+				if sl.IsBuf && sl.ElemBytes > 0 {
+					fmt.Fprintf(sb, "%sfree(_ebScrB%d);\n", sub2, i)
+				}
+			}
+			fmt.Fprintf(sb, "%s}\n", sub)
+			fmt.Fprintf(sb, "%s*(uint32_t*)[_faultBuf contents] |= _ebFlt;\n", sub)
+			emitWebCopySlots(sub, st.EvolveBwdCotSlots, "in", "out", false, "_ebFlt", "ebco")
+			for _, sl := range st.EvolveBwdOuterSlots {
+				if !sl.IsBuf {
+					if sl.OutFltOff >= 0 {
+						fmt.Fprintf(sb, "%s*(uint32_t*)(_hostPtr + %d) |= _ebFlt;\n", sub, sl.OutFltOff)
+					}
+					if sl.EfltBytes > 0 && sl.OutEfltOff >= 0 {
+						fmt.Fprintf(sb, "%s*(uint32_t*)(_hostPtr + %d) |= _ebFlt;\n", sub, sl.OutEfltOff)
+					}
+				}
+			}
 			fmt.Fprintf(sb, "%s}\n", indent)
 
 		default:
@@ -2762,6 +3394,65 @@ static void _lam_scatter_add_reduce(
                 memcpy(&b, srcE + off, 4);
                 a += b;
                 memcpy(dstE + off, &a, 4);
+            }
+        }
+    }
+}
+
+static int32_t _lam_revolve_opt_advance(int32_t rem, int32_t free_slots) {
+    if (free_slots <= 0 || rem <= 1) return rem;
+    int32_t r = 1;
+    while (1) {
+        int64_t b = 1;
+        for (int32_t i = 1; i <= r; i++) {
+            b = (b * (int64_t)(free_slots + 1 + i)) / (int64_t)i;
+            if (b >= (int64_t)rem) break;
+        }
+        if (b >= (int64_t)rem) break;
+        r++;
+    }
+    int64_t adv = 1;
+    for (int32_t i = 1; i <= r; i++) {
+        adv = (adv * (int64_t)(free_slots + i)) / (int64_t)i;
+        if (adv >= (int64_t)rem) break;
+    }
+    if (adv < 1) adv = 1;
+    if (adv >= (int64_t)rem) adv = (int64_t)rem - 1;
+    return (int32_t)adv;
+}
+
+static void _lam_web_accum_float_leaves(
+    void* dst_raw,
+    const void* src_raw,
+    int32_t count,
+    int elemBytes,
+    int nLeaves,
+    const int* leafOffs,
+    const int* leafIsF64,
+    uint32_t* faultBits
+) {
+    if (count <= 0 || elemBytes <= 0) return;
+    uint8_t* db = (uint8_t*)dst_raw;
+    const uint8_t* sb = (const uint8_t*)src_raw;
+    for (int32_t i = 0; i < count; i++) {
+        uint8_t* dp = db + (size_t)i * (size_t)elemBytes;
+        const uint8_t* sp = sb + (size_t)i * (size_t)elemBytes;
+        for (int li = 0; li < nLeaves; li++) {
+            int off = leafOffs[li];
+            if (leafIsF64[li]) {
+                double a, b;
+                memcpy(&a, dp + off, 8);
+                memcpy(&b, sp + off, 8);
+                double s = a + b;
+                if (!isfinite(s)) *faultBits |= (1u << 2);
+                memcpy(dp + off, &s, 8);
+            } else {
+                float a, b;
+                memcpy(&a, dp + off, 4);
+                memcpy(&b, sp + off, 4);
+                float s = a + b;
+                if (!isfinite(s)) *faultBits |= (1u << 2);
+                memcpy(dp + off, &s, 4);
             }
         }
     }

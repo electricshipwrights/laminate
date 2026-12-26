@@ -318,8 +318,8 @@ kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
 	}
 	primOutBytes, err := exec.Command(binPath, "primitives").CombinedOutput()
 	primOut := string(primOutBytes)
-	if err != nil || !strings.Contains(primOut, "(34 total)") || !strings.Contains(primOut, "(25 total)") {
-		t.Fatalf("lam primitives failed or missing literal primitive counts (34 total) / (25 total): %v\n%s", err, primOut)
+	if err != nil || !strings.Contains(primOut, "(34 total)") || !strings.Contains(primOut, "(27 total)") {
+		t.Fatalf("lam primitives failed or missing literal primitive counts (34 total) / (27 total): %v\n%s", err, primOut)
 	}
 	for _, mustName := range []string{
 		"unary_-", "sin", "cos", "exp", "sqrt", "toF32", "toF64",
@@ -327,7 +327,7 @@ kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
 		"map", "zip", "foldLeft", "scan", "solves",
 		"rows", "cols", "view", "View.zip", "View.map", "shift3d", "stencil6", "toBuf", "toBufs", "unzipToBuf",
 		"tabulate2d", "fold", "sum", "reduce2d",
-		"Solver.luSolve", "Solver.pcg", "Solver.bicgstab", "Solver.converge",
+		"Solver.luSolve", "Solver.pcg", "Solver.bicgstab", "Solver.converge", "Solver.solves", "Solver.loop",
 	} {
 		if !strings.Contains(primOut, mustName) {
 			t.Fatalf("lam primitives missing expected primitive %q:\n%s", mustName, primOut)

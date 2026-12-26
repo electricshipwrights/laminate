@@ -1606,7 +1606,7 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						return "", nil
 					}
 					switch e.Op {
-					case OpSolves, OpConverge, OpEvolve:
+					case OpSolves, OpLaySolves, OpConverge, OpLayLoop, OpEvolve:
 						return rt, nil
 					case OpZip, OpViewZip:
 						return "Array:Tuple", nil

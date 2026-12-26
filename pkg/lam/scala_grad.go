@@ -2662,14 +2662,25 @@ func emitScalaLayStmtsPrimal(
 				return err
 			}
 			nextExpr := reconstructLayValExpr(g.dialect, st.ConvNextVal, stepSSA)
-			resExpr := astIdent(stepSSA(st.ConvResHostVar))
-			stepClos := astBlock([]string{pX}, sg.finish(astTuple2(nextExpr, resExpr)))
-			convExpr := g.prim(ast.OpConverge,
-				initExpr,
-				astIdent(ssaName(st.ConvTolHostVar)),
-				astIdent(ssaName(st.ConvMaxItersHostVar)),
-				stepClos,
-			)
+			var convExpr ast.Expr
+			if st.ConvIsSolves {
+				stepClos := astBlock([]string{pX}, sg.finish(nextExpr))
+				convExpr = g.prim(ast.OpLaySolves,
+					initExpr,
+					astIdent(ssaName(st.ConvTolHostVar)),
+					astIdent(ssaName(st.ConvMaxItersHostVar)),
+					stepClos,
+				)
+			} else {
+				resExpr := astIdent(stepSSA(st.ConvResHostVar))
+				stepClos := astBlock([]string{pX}, sg.finish(astTuple2(nextExpr, resExpr)))
+				convExpr = g.prim(ast.OpConverge,
+					initExpr,
+					astIdent(ssaName(st.ConvTolHostVar)),
+					astIdent(ssaName(st.ConvMaxItersHostVar)),
+					stepClos,
+				)
+			}
 			bindLayValIntoSSAGen(g, st.ConvOutVal, convExpr, ssaName)
 
 		case LayStmtScatterAdd:
@@ -3031,6 +3042,9 @@ func (s *layADScope) emitScalaBackwardStmts(g *astGen, stmts []LayStmt) error {
 				return err
 			}
 		case LayStmtMatView:
+			if len(s.cotBuf[st.OutBufID]) == 0 {
+				continue
+			}
 			dOutBuf, hasCot, err := s.materializeBufCot(g, st.OutBufID)
 			if err != nil {
 				return err
@@ -3043,6 +3057,9 @@ func (s *layADScope) emitScalaBackwardStmts(g *astGen, stmts []LayStmt) error {
 				return err
 			}
 		case LayStmtCollect:
+			if len(s.cotBuf[st.OutBufID]) == 0 {
+				continue
+			}
 			if isTabulate2DStmt(st) {
 				if err := s.emitBwdTabulate2D(g, st); err != nil {
 					return err
@@ -3057,6 +3074,9 @@ func (s *layADScope) emitScalaBackwardStmts(g *astGen, stmts []LayStmt) error {
 				return err
 			}
 		case LayStmtReduce2D:
+			if len(s.cotBuf[st.OutBufID]) == 0 {
+				continue
+			}
 			if err := s.emitBwdReduce2D(g, st); err != nil {
 				return err
 			}
@@ -3069,6 +3089,9 @@ func (s *layADScope) emitScalaBackwardStmts(g *astGen, stmts []LayStmt) error {
 				return err
 			}
 		case LayStmtLuSolve:
+			if len(s.cotBuf[st.OutBufID]) == 0 {
+				continue
+			}
 			if err := s.emitBwdLuSolve(g, st); err != nil {
 				return err
 			}
@@ -3081,14 +3104,26 @@ func (s *layADScope) emitScalaBackwardStmts(g *astGen, stmts []LayStmt) error {
 				return err
 			}
 		case LayStmtKrylov:
+			if len(s.cotBuf[st.OutBufID]) == 0 {
+				continue
+			}
 			if err := s.emitBwdKrylov(g, st); err != nil {
 				return err
 			}
 		case LayStmtConverge:
-			if err := s.emitBwdConverge(g, st); err != nil {
-				return err
+			if st.ConvIsSolves {
+				if err := s.emitBwdSolves(g, st); err != nil {
+					return err
+				}
+			} else {
+				if err := s.emitBwdConverge(g, st); err != nil {
+					return err
+				}
 			}
 		case LayStmtScatterAdd:
+			if len(s.cotBuf[st.OutBufID]) == 0 {
+				continue
+			}
 			if err := s.emitBwdScatterAdd(g, st); err != nil {
 				return err
 			}
@@ -3510,6 +3545,26 @@ func isSingleOuterProdBufCot(contribs []layBufCotContrib) bool {
 }
 
 func (s *layADScope) emitBwdEvolve(g *astGen, st LayStmt) error {
+	anyContrib := false
+	for _, sl := range st.EvolveSlots {
+		if sl.IsBuf {
+			cSh := CotShape(DefaultConcreteShape(sl.ElemShape))
+			if cSh.Kind != KindZeroCot && s.actBuf[sl.OutID] && len(s.cotBuf[sl.OutID]) > 0 {
+				anyContrib = true
+				break
+			}
+		} else {
+			cSh := CotShape(DefaultConcreteShape(sl.HostShape))
+			if cSh.Kind != KindZeroCot && s.actHost[sl.OutID] && len(s.cotHost[sl.OutID]) > 0 {
+				anyContrib = true
+				break
+			}
+		}
+	}
+	if !anyContrib {
+		return nil
+	}
+
 	// 1. Collect incoming cotangents for every float-bearing state slot:
 	var floatSlotIndices []int
 	var dOutSlotExprs []ast.Expr
@@ -4532,6 +4587,22 @@ func (s *layADScope) emitBwdConverge(g *astGen, st LayStmt) error {
 		return nil
 	}
 
+	anyContrib := false
+	for _, sl := range floatSlots {
+		if sl.IsBuf {
+			if s.actBuf[sl.OutID] && len(s.cotBuf[sl.OutID]) > 0 {
+				anyContrib = true
+				break
+			}
+		} else if s.actHost[sl.OutID] && len(s.cotHost[sl.OutID]) > 0 {
+			anyContrib = true
+			break
+		}
+	}
+	if !anyContrib {
+		return nil
+	}
+
 	dOutSlots := make([]ast.Expr, len(floatSlots))
 	hasAnyCot := false
 	for i, sl := range floatSlots {
@@ -4847,6 +4918,577 @@ func (s *layADScope) emitBwdConverge(g *astGen, st LayStmt) error {
 	}
 
 	// 3. One-shot parameter VJP at `x*` seeded with `+lambda` (reusing the cached `x*` intermediates!):
+	if convergeStepHasActiveOuterParam(st, s.actHost, s.actBuf) {
+		ah := make(map[string]bool, len(s.actHost))
+		for k, v := range s.actHost {
+			if v {
+				ah[k] = true
+			}
+		}
+		ab := make(map[string]bool, len(s.actBuf))
+		for k, v := range s.actBuf {
+			if v {
+				ab[k] = true
+			}
+		}
+		for _, sl := range st.ConvSlots {
+			if sl.IsBuf {
+				delete(ab, sl.InID)
+			} else {
+				delete(ah, sl.InID)
+			}
+		}
+		propagateLayStmtsActivity(st.ConvStepStmts, ah, ab)
+		pScope := s.makeScopedSubADScope(subSSA, localH, localB, ah, ab)
+		pScope.hostStmtGuards = computeLayHostStmtGuards(s.plan, st.ConvStepStmts, stepHostSeeds)
+		for i, sl := range floatSlots {
+			if sl.IsBuf {
+				if ab[sl.NextID] {
+					pScope.cotBuf[sl.NextID] = append(pScope.cotBuf[sl.NextID], layBufCotContrib{srcBufExpr: lambdaSlots[i]})
+				}
+			} else {
+				pScope.addHostCot(sl.NextID, lambdaSlots[i])
+			}
+		}
+		if err := pScope.emitScalaBackwardStmts(g, st.ConvStepStmts); err != nil {
+			return err
+		}
+		for hv, list := range pScope.cotHost {
+			if !localH[hv] && s.actHost[hv] {
+				s.cotHost[hv] = append(s.cotHost[hv], list...)
+			}
+		}
+		for bid, list := range pScope.cotBuf {
+			if !localB[bid] && s.actBuf[bid] {
+				s.cotBuf[bid] = append(s.cotBuf[bid], list...)
+			}
+		}
+	}
+	return nil
+}
+
+// emitBwdSolves implements the stage-level decoupled Implicit Function Theorem reverse pass
+// for `Solver.solves(xStar, resTol, maxIters) { x => residual(x, params...) }`:
+//  1. Evaluates `residual` ONCE at `x*` (from `Tape`), caching local primal intermediates
+//     (including `Solver.luSolve` LU factors) so every BiCGSTAB matvec only runs `residual.bwd`.
+//  2. Solves `J_x(x*, params)^T * lambda = -dOut` matrix-free via `Solver.bicgstab` with budget
+//     `maxIters` (raising `FAULT_NOCONVERGE` on non-convergence or `maxIters <= 0`).
+//  3. Propagates `+lambda` once into active outer `params` (`dxStar = 0`, so upstream primal
+//     root-finders producing `xStar` receive zero cotangent and are neither taped nor differentiated!).
+func (s *layADScope) emitBwdSolves(g *astGen, st LayStmt) error {
+	var floatSlots []LayConvergeSlot
+	for _, sl := range st.ConvSlots {
+		if sl.IsBuf {
+			if shapeHasFloat(sl.ElemShape) {
+				floatSlots = append(floatSlots, sl)
+			}
+		} else if shapeHasFloat(sl.HostShape) {
+			floatSlots = append(floatSlots, sl)
+		}
+	}
+	if len(floatSlots) == 0 {
+		return nil
+	}
+
+	anyContrib := false
+	for _, sl := range floatSlots {
+		if sl.IsBuf {
+			if s.actBuf[sl.OutID] && len(s.cotBuf[sl.OutID]) > 0 {
+				anyContrib = true
+				break
+			}
+		} else if s.actHost[sl.OutID] && len(s.cotHost[sl.OutID]) > 0 {
+			anyContrib = true
+			break
+		}
+	}
+	if !anyContrib {
+		return nil
+	}
+
+	dOutSlots := make([]ast.Expr, len(floatSlots))
+	hasAnyCot := false
+	for i, sl := range floatSlots {
+		var ce ast.Expr
+		var has bool
+		var err error
+		if sl.IsBuf {
+			ce, has, err = s.materializeBufCot(g, sl.OutID)
+		} else {
+			ce, has, err = s.materializeHostCot(g, sl.OutID)
+		}
+		if err != nil {
+			return err
+		}
+		if has {
+			hasAnyCot = true
+		}
+		dOutSlots[i] = ce
+	}
+	if !hasAnyCot {
+		return nil
+	}
+
+	// 1. Evaluate `residual` ONCE at `x = x*`, caching all local primal intermediates
+	//    (including any `Solver.luSolve` LU factors) outside the BiCGSTAB loop:
+	localH, localB := collectScalaDefinedIDsInStmts(st.ConvStepStmts)
+	for _, sl := range st.ConvSlots {
+		if sl.IsBuf {
+			localB[sl.InID] = true
+		} else {
+			localH[sl.InID] = true
+		}
+	}
+	pref := g.freshParam("svf") + "_"
+	subSSA := func(id string) string {
+		if localH[id] || localB[id] {
+			return pref + id
+		}
+		return s.fwdIdent(id)
+	}
+	for _, sl := range st.ConvSlots {
+		inVar := subSSA(sl.InID)
+		g.temps = append(g.temps, inVar)
+		if sl.IsBuf {
+			g.stmts = append(g.stmts, ast.AssignStmt{Var: inVar, Value: s.fwdBuf[sl.OutID]})
+		} else {
+			g.stmts = append(g.stmts, ast.AssignStmt{Var: inVar, Value: s.fwdHost[sl.OutID]})
+		}
+	}
+	if err := emitScalaLayStmtsPrimal(g, s.shapeMap, st.ConvStepStmts, subSSA, nil); err != nil {
+		return err
+	}
+
+	stepHostSeeds := map[string]bool{}
+	for _, sl := range floatSlots {
+		if !sl.IsBuf {
+			stepHostSeeds[sl.NextID] = true
+		}
+	}
+
+	// Helper: computes `J_x(R)^T * seedSlots` reusing cached `x*` primal intermediates (`GradZero` wrt outer params).
+	emitResJxT := func(eg *astGen, seedSlots []ast.Expr) ([]ast.Expr, error) {
+		ah := map[string]bool{}
+		ab := map[string]bool{}
+		for _, sl := range floatSlots {
+			if sl.IsBuf {
+				ab[sl.InID] = true
+			} else {
+				ah[sl.InID] = true
+			}
+		}
+		propagateLayStmtsActivity(st.ConvStepStmts, ah, ab)
+		jScope := s.makeScopedSubADScope(subSSA, localH, localB, ah, ab)
+		jScope.hostStmtGuards = computeLayHostStmtGuards(s.plan, st.ConvStepStmts, stepHostSeeds)
+		for i, sl := range floatSlots {
+			if sl.IsBuf {
+				if ab[sl.NextID] {
+					jScope.cotBuf[sl.NextID] = append(jScope.cotBuf[sl.NextID], layBufCotContrib{srcBufExpr: seedSlots[i]})
+				}
+			} else {
+				jScope.addHostCot(sl.NextID, seedSlots[i])
+			}
+		}
+		if err := jScope.emitScalaBackwardStmts(eg, st.ConvStepStmts); err != nil {
+			return nil, err
+		}
+		out := make([]ast.Expr, len(floatSlots))
+		for i, sl := range floatSlots {
+			var ce ast.Expr
+			var err error
+			if sl.IsBuf {
+				ce, _, err = jScope.materializeBufCot(eg, sl.InID)
+			} else {
+				ce, _, err = jScope.materializeHostCot(eg, sl.InID)
+			}
+			if err != nil {
+				return nil, err
+			}
+			out[i] = ce
+		}
+		return out, nil
+	}
+
+	// 2. Solve `J_x(R)^T * lambda = -dOut` via `Solver.bicgstab`:
+	tolExpr := s.fwdHost[st.ConvTolHostVar]
+	maxItExpr := s.fwdHost[st.ConvMaxItersHostVar]
+	cap1e10 := g.prim(ast.OpToF64, astFloat(1e-10))
+	zeroF64 := g.prim(ast.OpToF64, astFloat(0.0))
+	isFinPosLoose := g.prim(ast.OpAnd,
+		g.prim(ast.OpGt, tolExpr, cap1e10),
+		g.prim(ast.OpEq, g.prim(ast.OpMul, tolExpr, zeroF64), zeroF64),
+	)
+	tightTol := g.bind("stol", g.prim(ast.OpSelect, isFinPosLoose, cap1e10, tolExpr))
+	// Respect the caller's explicit `maxIters` budget, while forcing `-1` (`FAULT_NOCONVERGE`) when `maxIters <= 0`:
+	adjMaxIt := g.bind("smax", g.prim(ast.OpSelect,
+		g.prim(ast.OpLe, maxItExpr, astInt(0)),
+		astInt(-1),
+		maxItExpr,
+	))
+
+	allHost := true
+	for _, sl := range floatSlots {
+		if sl.IsBuf {
+			allHost = false
+			break
+		}
+	}
+
+	var commonDim LayDim
+	allEqual1DBuf := true
+	for i, sl := range floatSlots {
+		if !sl.IsBuf || sl.Is2D {
+			allEqual1DBuf = false
+			break
+		}
+		if i == 0 {
+			commonDim = sl.Dim
+		} else if !sl.Dim.Equal(commonDim) {
+			allEqual1DBuf = false
+			break
+		}
+	}
+
+	var lambdaSlots []ast.Expr
+	if len(floatSlots) == 1 && floatSlots[0].IsBuf && !floatSlots[0].Is2D &&
+		(DefaultConcreteShape(floatSlots[0].ElemShape).Kind == KindFloat || DefaultConcreteShape(floatSlots[0].ElemShape).Kind == KindFloat64) {
+		// Case 1: Single scalar-float `Buf[T, N]` -> direct `Solver.bicgstab` with 0 pack/unpack overhead
+		// and 0 extra zip-sub dispatches inside BiCGSTAB!
+		sl := floatSlots[0]
+		elSh := DefaultConcreteShape(sl.ElemShape)
+		adjTol := tightTol
+		if elSh.Kind == KindFloat {
+			adjTol = tolExpr
+		}
+		witView, err := s.dimWitnessViewExpr(g, sl.Dim)
+		if err != nil {
+			return err
+		}
+		zEl, err := buildZeroExpr(g, elSh, nil)
+		if err != nil {
+			return err
+		}
+		pZ := g.freshParam("sz")
+		zeroBuf := g.bind("sz0", g.matMap(witView, astBlock([]string{pZ}, ast.Body{Result: zEl})))
+		pN := g.freshParam("sn")
+		negRhs := g.bind("srhs", g.matMap(dOutSlots[0], astBlock([]string{pN}, ast.Body{Result: g.prim(ast.OpNeg, astIdent(pN))})))
+
+		pV := g.freshParam("sv")
+		og := g.subGen()
+		jvSlots, err := emitResJxT(og, []ast.Expr{astIdent(pV)})
+		if err != nil {
+			return err
+		}
+		opClos := astBlock([]string{pV}, og.finish(jvSlots[0]))
+
+		pR := g.freshParam("sr")
+		preClos := astBlock([]string{pR}, ast.Body{Result: astIdent(pR)})
+
+		lam := g.bind("slam", g.prim(ast.OpBicgstab, negRhs, zeroBuf, adjTol, adjMaxIt, opClos, preClos))
+		lambdaSlots = []ast.Expr{lam}
+	} else if allHost {
+		// Case 2: Pure host state (scalar, tuple, Arr, or value case class):
+		slotCotShapes := make([]Shape, len(floatSlots))
+		for i, sl := range floatSlots {
+			slotCotShapes[i] = CotShape(DefaultConcreteShape(sl.HostShape))
+		}
+		dXBuf, k := packHostSlotsToF64Buf(g, dOutSlots, slotCotShapes)
+		pN := g.freshParam("sn")
+		negRhs := g.bind("srhs", g.matMap(dXBuf, astBlock([]string{pN}, ast.Body{Result: g.prim(ast.OpNeg, astIdent(pN))})))
+		pZ := g.freshParam("sz")
+		zeroBuf := g.bind("sz0", g.matMap(g.prim(ast.OpIota, astInt(k)), astBlock([]string{pZ}, ast.Body{Result: zeroF64})))
+
+		pV := g.freshParam("sv")
+		og := g.subGen()
+		vSlots := unpackF64BufToHostSlots(og, astIdent(pV), slotCotShapes, k)
+		jvSlots, err := emitResJxT(og, vSlots)
+		if err != nil {
+			return err
+		}
+		jvBuf, _ := packHostSlotsToF64Buf(og, jvSlots, slotCotShapes)
+		opClos := astBlock([]string{pV}, og.finish(jvBuf))
+
+		pR := g.freshParam("sr")
+		preClos := astBlock([]string{pR}, ast.Body{Result: astIdent(pR)})
+
+		lamBuf := g.bind("slam", g.prim(ast.OpBicgstab, negRhs, zeroBuf, tightTol, adjMaxIt, opClos, preClos))
+		lambdaSlots = unpackF64BufToHostSlots(g, lamBuf, slotCotShapes, k)
+	} else if allEqual1DBuf {
+		// Case 3: Equal-dimension 1D buffers (`Buf[Struct, N]`, `(Buf[T, N], Buf[T, N])`, `PairState[N]`):
+		slotCotShapes := make([]Shape, len(floatSlots))
+		leavesPerSlot := make([]int, len(floatSlots))
+		totalK := 0
+		for i, sl := range floatSlots {
+			cSh := CotShape(DefaultConcreteShape(sl.ElemShape))
+			slotCotShapes[i] = cSh
+			dummyG := g.subGen()
+			var dummyLeaves []ast.Expr
+			flattenCotValueToF64Leaves(dummyG, astIdent("_d"), cSh, &dummyLeaves)
+			leavesPerSlot[i] = len(dummyLeaves)
+			totalK += len(dummyLeaves)
+		}
+		nLenExpr, err := s.dimLenScalarExpr(g, commonDim)
+		if err != nil {
+			return err
+		}
+		nLenVar := g.bind("snl", nLenExpr)
+		totalLenVar := g.bind("skn", g.prim(ast.OpMul, astInt(totalK), nLenVar))
+
+		packBufsToFlat := func(eg *astGen, bufs []ast.Expr) ast.Expr {
+			bVars := make([]string, len(bufs))
+			for i, b := range bufs {
+				bVars[i] = eg.bindAlways("spb", b)
+			}
+			pIdx := eg.freshParam("si")
+			sg := eg.subGen()
+			slotK := sg.bind("sk", sg.prim(ast.OpDiv, astIdent(pIdx), nLenVar))
+			elemI := sg.bind("ei", sg.prim(ast.OpMod, astIdent(pIdx), nLenVar))
+			var allF64 []ast.Expr
+			for i := range bufs {
+				el := sg.bind("sel", sg.prim(ast.OpAt, astIdent(bVars[i]), elemI))
+				flattenCotValueToF64Leaves(sg, el, slotCotShapes[i], &allF64)
+			}
+			arr := sg.bind("sa", ast.MakeArrLit(allF64...))
+			return eg.bind("sflat", eg.matMap(eg.prim(ast.OpIota, totalLenVar),
+				astBlock([]string{pIdx}, sg.finish(sg.prim(ast.OpAt, arr, slotK)))))
+		}
+		unpackFlatToBufs := func(eg *astGen, flatBuf ast.Expr) []ast.Expr {
+			fVar := eg.bindAlways("sfb", flatBuf)
+			outBufs := make([]ast.Expr, len(floatSlots))
+			off := 0
+			for i := range floatSlots {
+				kSlot := leavesPerSlot[i]
+				pI := eg.freshParam("sui")
+				sg := eg.subGen()
+				slotLeaves := make([]ast.Expr, kSlot)
+				for j := 0; j < kSlot; j++ {
+					flatIdx := sg.prim(ast.OpAdd, sg.prim(ast.OpMul, astInt(off+j), nLenVar), astIdent(pI))
+					slotLeaves[j] = sg.bind("suf", sg.prim(ast.OpAt, astIdent(fVar), flatIdx))
+				}
+				idx := 0
+				rebuilt := rebuildCotValueFromF64Leaves(sg, slotCotShapes[i], slotLeaves, &idx)
+				outBufs[i] = eg.bind("sub", eg.matMap(eg.prim(ast.OpIota, nLenVar), astBlock([]string{pI}, sg.finish(rebuilt))))
+				off += kSlot
+			}
+			return outBufs
+		}
+
+		dXBuf := packBufsToFlat(g, dOutSlots)
+		pN := g.freshParam("sn")
+		negRhs := g.bind("srhs", g.matMap(dXBuf, astBlock([]string{pN}, ast.Body{Result: g.prim(ast.OpNeg, astIdent(pN))})))
+		pZ := g.freshParam("sz")
+		zeroBuf := g.bind("sz0", g.matMap(g.prim(ast.OpIota, totalLenVar), astBlock([]string{pZ}, ast.Body{Result: zeroF64})))
+
+		pV := g.freshParam("sv")
+		og := g.subGen()
+		vBufs := unpackFlatToBufs(og, astIdent(pV))
+		jvBufs, err := emitResJxT(og, vBufs)
+		if err != nil {
+			return err
+		}
+		jvFlat := packBufsToFlat(og, jvBufs)
+		opClos := astBlock([]string{pV}, og.finish(jvFlat))
+
+		pR := g.freshParam("sr")
+		preClos := astBlock([]string{pR}, ast.Body{Result: astIdent(pR)})
+
+		lamFlat := g.bind("slam", g.prim(ast.OpBicgstab, negRhs, zeroBuf, tightTol, adjMaxIt, opClos, preClos))
+		lambdaSlots = unpackFlatToBufs(g, lamFlat)
+	} else {
+		// Case 4: General heterogeneous pure-float composite state (mixed host + buffer, unequal dims, or Buf2D):
+		type hetSlotMeta struct {
+			cotSh   Shape
+			k       int
+			elemCnt ast.Expr // 1 for host, dimLen for 1D buf, rowsLen*colsLen for 2D buf
+			rowsCnt ast.Expr // Is2D
+			colsCnt ast.Expr // Is2D
+			offExpr ast.Expr // start index in flat F64 vector
+			endExpr ast.Expr // exclusive end index in flat F64 vector
+		}
+		metas := make([]hetSlotMeta, len(floatSlots))
+		curOff := astInt(0)
+		for i, sl := range floatSlots {
+			var cSh Shape
+			if sl.IsBuf {
+				cSh = CotShape(DefaultConcreteShape(sl.ElemShape))
+			} else {
+				cSh = CotShape(DefaultConcreteShape(sl.HostShape))
+			}
+			dummyG := g.subGen()
+			var dummyLeaves []ast.Expr
+			flattenCotValueToF64Leaves(dummyG, astIdent("_d"), cSh, &dummyLeaves)
+			k := len(dummyLeaves)
+
+			var elemCnt, rowsCnt, colsCnt ast.Expr
+			if !sl.IsBuf {
+				elemCnt = astInt(1)
+			} else if sl.Is2D {
+				rE, err := s.dimLenScalarExpr(g, sl.RowsDim)
+				if err != nil {
+					return err
+				}
+				cE, err := s.dimLenScalarExpr(g, sl.ColsDim)
+				if err != nil {
+					return err
+				}
+				rowsCnt = g.bind("shr", rE)
+				colsCnt = g.bind("shc", cE)
+				elemCnt = g.bind("shn", g.prim(ast.OpMul, rowsCnt, colsCnt))
+			} else {
+				nE, err := s.dimLenScalarExpr(g, sl.Dim)
+				if err != nil {
+					return err
+				}
+				elemCnt = g.bind("shn", nE)
+			}
+			slotTot := g.bind("shl", g.prim(ast.OpMul, astInt(k), elemCnt))
+			nextOff := g.bind("sho", g.prim(ast.OpAdd, curOff, slotTot))
+			metas[i] = hetSlotMeta{
+				cotSh:   cSh,
+				k:       k,
+				elemCnt: elemCnt,
+				rowsCnt: rowsCnt,
+				colsCnt: colsCnt,
+				offExpr: curOff,
+				endExpr: nextOff,
+			}
+			curOff = nextOff
+		}
+		totalLenVar := curOff
+
+		packHetToFlat := func(eg *astGen, slotExprs []ast.Expr) ast.Expr {
+			boundVars := make([]string, len(slotExprs))
+			hostArrVars := make([]string, len(slotExprs))
+			for i, se := range slotExprs {
+				if floatSlots[i].IsBuf {
+					boundVars[i] = eg.bindAlways("shb", se)
+				} else {
+					var hLeaves []ast.Expr
+					flattenCotValueToF64Leaves(eg, se, metas[i].cotSh, &hLeaves)
+					if len(hLeaves) == 1 {
+						boundVars[i] = eg.bindAlways("shf", hLeaves[0])
+					} else {
+						hostArrVars[i] = eg.bindAlways("sha", ast.MakeArrLit(hLeaves...))
+					}
+				}
+			}
+			pIdx := eg.freshParam("shi")
+			readSlotBody := func(i int) ast.Body {
+				bg := eg.subGen()
+				m := metas[i]
+				sl := floatSlots[i]
+				rel := bg.bind("srel", bg.prim(ast.OpSub, astIdent(pIdx), m.offExpr))
+				if !sl.IsBuf {
+					if m.k == 1 {
+						return bg.finish(astIdent(boundVars[i]))
+					}
+					return bg.finish(bg.prim(ast.OpAt, astIdent(hostArrVars[i]), rel))
+				}
+				leafJ := bg.bind("slj", bg.prim(ast.OpDiv, rel, m.elemCnt))
+				elemIdx := bg.bind("sei", bg.prim(ast.OpMod, rel, m.elemCnt))
+				var el ast.Expr
+				if sl.Is2D {
+					rIdx := bg.prim(ast.OpDiv, elemIdx, m.colsCnt)
+					cIdx := bg.prim(ast.OpMod, elemIdx, m.colsCnt)
+					el = bg.bind("sel2", bg.prim(ast.OpAt, astIdent(boundVars[i]), rIdx, cIdx))
+				} else {
+					el = bg.bind("sel1", bg.prim(ast.OpAt, astIdent(boundVars[i]), elemIdx))
+				}
+				var leaves []ast.Expr
+				flattenCotValueToF64Leaves(bg, el, m.cotSh, &leaves)
+				if m.k == 1 {
+					return bg.finish(leaves[0])
+				}
+				arr := bg.bind("sla", ast.MakeArrLit(leaves...))
+				return bg.finish(bg.prim(ast.OpAt, arr, leafJ))
+			}
+			var buildDispatchBody func(i int) ast.Body
+			buildDispatchBody = func(i int) ast.Body {
+				if i == len(floatSlots)-1 {
+					return readSlotBody(i)
+				}
+				cg := eg.subGen()
+				inI := cg.prim(ast.OpLt, astIdent(pIdx), metas[i].endExpr)
+				ifExpr := cg.prim(ast.OpIf, inI,
+					astBlock(nil, readSlotBody(i)),
+					astBlock(nil, buildDispatchBody(i+1)),
+				)
+				return cg.finish(ifExpr)
+			}
+			return eg.bind("shflat", eg.matMap(eg.prim(ast.OpIota, totalLenVar),
+				astBlock([]string{pIdx}, buildDispatchBody(0))))
+		}
+
+		unpackFlatToHet := func(eg *astGen, flatBuf ast.Expr) []ast.Expr {
+			fVar := eg.bindAlways("shfb", flatBuf)
+			out := make([]ast.Expr, len(floatSlots))
+			for i, sl := range floatSlots {
+				m := metas[i]
+				if !sl.IsBuf {
+					leaves := make([]ast.Expr, m.k)
+					for j := 0; j < m.k; j++ {
+						leaves[j] = eg.bind("shuf", eg.prim(ast.OpAt, astIdent(fVar), eg.prim(ast.OpAdd, m.offExpr, astInt(j))))
+					}
+					idx := 0
+					out[i] = rebuildCotValueFromF64Leaves(eg, m.cotSh, leaves, &idx)
+				} else if sl.Is2D {
+					pR := eg.freshParam("sur")
+					pC := eg.freshParam("suc")
+					sg := eg.subGen()
+					eIdx := sg.bind("suei", sg.prim(ast.OpAdd, sg.prim(ast.OpMul, astIdent(pR), m.colsCnt), astIdent(pC)))
+					leaves := make([]ast.Expr, m.k)
+					for j := 0; j < m.k; j++ {
+						fIdx := sg.prim(ast.OpAdd, m.offExpr, sg.prim(ast.OpAdd, sg.prim(ast.OpMul, astInt(j), m.elemCnt), eIdx))
+						leaves[j] = sg.bind("suf2", sg.prim(ast.OpAt, astIdent(fVar), fIdx))
+					}
+					idx := 0
+					rebuilt := rebuildCotValueFromF64Leaves(sg, m.cotSh, leaves, &idx)
+					out[i] = eg.bind("sub2", eg.prim(ast.OpTabulate2D,
+						eg.prim(ast.OpIota, m.rowsCnt),
+						eg.prim(ast.OpIota, m.colsCnt),
+						astBlock([]string{pR, pC}, sg.finish(rebuilt)),
+					))
+				} else {
+					pI := eg.freshParam("sui")
+					sg := eg.subGen()
+					leaves := make([]ast.Expr, m.k)
+					for j := 0; j < m.k; j++ {
+						fIdx := sg.prim(ast.OpAdd, m.offExpr, sg.prim(ast.OpAdd, sg.prim(ast.OpMul, astInt(j), m.elemCnt), astIdent(pI)))
+						leaves[j] = sg.bind("suf1", sg.prim(ast.OpAt, astIdent(fVar), fIdx))
+					}
+					idx := 0
+					rebuilt := rebuildCotValueFromF64Leaves(sg, m.cotSh, leaves, &idx)
+					out[i] = eg.bind("sub1", eg.matMap(eg.prim(ast.OpIota, m.elemCnt),
+						astBlock([]string{pI}, sg.finish(rebuilt))))
+				}
+			}
+			return out
+		}
+
+		dXBuf := packHetToFlat(g, dOutSlots)
+		pN := g.freshParam("sn")
+		negRhs := g.bind("srhs", g.matMap(dXBuf, astBlock([]string{pN}, ast.Body{Result: g.prim(ast.OpNeg, astIdent(pN))})))
+		pZ := g.freshParam("sz")
+		zeroBuf := g.bind("sz0", g.matMap(g.prim(ast.OpIota, totalLenVar), astBlock([]string{pZ}, ast.Body{Result: zeroF64})))
+
+		pV := g.freshParam("sv")
+		og := g.subGen()
+		vSlots := unpackFlatToHet(og, astIdent(pV))
+		jvSlots, err := emitResJxT(og, vSlots)
+		if err != nil {
+			return err
+		}
+		jvFlat := packHetToFlat(og, jvSlots)
+		opClos := astBlock([]string{pV}, og.finish(jvFlat))
+
+		pR := g.freshParam("sr")
+		preClos := astBlock([]string{pR}, ast.Body{Result: astIdent(pR)})
+
+		lamFlat := g.bind("slam", g.prim(ast.OpBicgstab, negRhs, zeroBuf, tightTol, adjMaxIt, opClos, preClos))
+		lambdaSlots = unpackFlatToHet(g, lamFlat)
+	}
+
+	// 3. One-shot parameter VJP at `x*` seeded with `+lambda` (zero cotangent to `xStar`, reusing cached `x*` intermediates!):
 	if convergeStepHasActiveOuterParam(st, s.actHost, s.actBuf) {
 		ah := make(map[string]bool, len(s.actHost))
 		for k, v := range s.actHost {
