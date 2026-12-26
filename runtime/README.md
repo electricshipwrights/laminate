@@ -16,9 +16,10 @@ A zero-dependency native macOS Metal runtime for Laminate:
 ## 1. Install `Lam Studio.app` (Prebuilt + Auto-Updating + Bundled Physics)
 
 Every merge to `main` builds a native Apple Silicon **`Lam Studio.app`** (bundling `lam-stage`,
-the `lam` compiler, and all 18 precompiled `laminate-physics` `.lamp` solver plugins:
+the `lam` compiler, and all 22 `laminate-physics` `.lamp` solver plugins:
 `sdf_raymarch`, `hydrostatics`, `kochin`, `kochin_ad`, `froude`, `rankine`, `hullwave`,
 `hullwave_coupled`, `hullwave_steady`, `hullwave_rk4`, `hullwave_surface`, `hullwave_vlm`,
+`hullwave_grad`, `hullwave_grad_2dof`, `hullwave_vlm_grad`, `prop_vlm_grad`,
 `wave_ib`, `seakeeping`, `interfoam`, `vof3d`, `les`, and `urans`) and publishes it to the rolling
 `studio-latest` GitHub Release.
 

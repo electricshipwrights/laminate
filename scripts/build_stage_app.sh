@@ -77,6 +77,10 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
         "hullwave_rk4:lam_hullwave/hullwave_rk4.lay"
         "hullwave_surface:lam_hullwave/hullwave_surface.lay"
         "hullwave_vlm:lam_hullwave/hullwave_vlm.lay"
+        "hullwave_grad:lam_hullwave/hullwave_grad.lay"
+        "hullwave_grad_2dof:lam_hullwave/hullwave_grad_2dof.lay"
+        "hullwave_vlm_grad:lam_hullwave/hullwave_vlm_grad.lay"
+        "prop_vlm_grad:lam_hullwave/prop_vlm_grad.lay"
         "wave_ib:lam_wave_ib/wave_ib.lay"
         "seakeeping:lam_seakeeping/seakeeping.lay"
         "interfoam:lam_interfoam/interfoam.lay"
@@ -106,16 +110,29 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
             continue
         fi
         is_heavy=0
+        metallib_mode="auto"
         case "$name" in
-            seakeeping|rankine|interfoam) is_heavy=1 ;;
+            seakeeping|rankine|interfoam)
+                # Mega-shader plugins (185k-1.12M lines of MSL): run solo for RAM headroom and ship
+                # kernels.metal directly so CI doesn't spend 20+ min in xcrun metal; LamPluginLoader
+                # compiles them lazily on first use with persistent MTLBinaryArchive caching.
+                is_heavy=1
+                metallib_mode="off"
+                ;;
+            hullwave_grad|hullwave_grad_2dof)
+                is_heavy=1
+                ;;
         esac
         if [ "$is_heavy" -eq 1 ]; then
             drain_jobs
         fi
-        echo "    [compile] ${name}.lamp <- ${rel}"
+        echo "    [compile] ${name}.lamp <- ${rel} (metallib=${metallib_mode})"
         (
+            t0="$(date +%s)"
             cd "$LAMINATE_PHYSICS_DIR"
-            GOMEMLIMIT="${LAM_GOMEMLIMIT:-5GiB}" "$LAM_BIN" compile -target lamp -metallib=auto -bundle "$name" -out "$PLUGINS_DIR/${name}.lamp" "$rel" >/dev/null
+            GOMEMLIMIT="${LAM_GOMEMLIMIT:-5GiB}" "$LAM_BIN" compile -target lamp -metallib="$metallib_mode" -bundle "$name" -out "$PLUGINS_DIR/${name}.lamp" "$rel" >/dev/null
+            t1="$(date +%s)"
+            echo "    [done]    ${name}.lamp ($((t1 - t0))s)"
         ) &
         PIDS+=($!)
         BUNDLED_PLUGINS+=("$name")
