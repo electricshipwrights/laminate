@@ -153,6 +153,23 @@
     color: var(--muted);
   }
 
+  figure {
+    margin: 1rem 0 1.5rem;
+  }
+  figure img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+  }
+  figcaption {
+    margin-top: 0.45rem;
+    font-size: 0.84rem;
+    color: var(--subtle);
+    line-height: 1.45;
+  }
+
   kbd {
     font-family: var(--font-mono);
     font-size: 0.8em;
@@ -284,6 +301,11 @@ open -a "Lam Studio"</code></pre>
     one-click buttons to copy the MCP setup command for your agent with the exact binary path pre-filled:
   </p>
 
+  <figure>
+    <img src="img/hub.png" alt="Lam Studio Stage Hub showing the session pairing code, active optimization progress bar, approved project folders, loaded .lamp plugins, open Metal views, and saved captures">
+    <figcaption>The Stage Hub window: pairing code and MCP connection status across the top, live GPU progress bar, and four columns for folders, loaded <code>.lamp</code> plugins, open views, and captures.</figcaption>
+  </figure>
+
   <h3>Claude Code</h3>
   <pre><code>claude mcp add --scope user lam-stage -- \
   "/Applications/Lam Studio.app/Contents/MacOS/lam-stage" mcp \
@@ -334,6 +356,11 @@ open -a "Lam Studio"</code></pre>
     place without resetting your camera angle.
   </p>
 
+  <figure>
+    <img src="img/mesh_3d.png" alt="Parametric hull 3D mesh rendered in a Lam Studio Metal view window">
+    <figcaption>A 10&nbsp;m parametric hull mesh rendered directly from a GPU buffer in an interactive Metal window.</figcaption>
+  </figure>
+
   <h3>Run a live optimization loop</h3>
   <p>
     Several bundled solvers support automatic differentiation (<code>@grad</code>), and Lam Studio includes a
@@ -348,6 +375,11 @@ open -a "Lam Studio"</code></pre>
     window appear alongside it. Press <kbd>⌘⇧T</kbd> anytime to tile all open windows cleanly across your screen.
   </p>
 
+  <figure>
+    <img src="img/plot_convergence.png" alt="Live 2D convergence plot showing propeller efficiency improving over 40 Adam optimization steps versus baseline pitch">
+    <figcaption>Live 2D convergence chart streamed step by step from a differentiable solver and native GPU optimizer.</figcaption>
+  </figure>
+
   <h3>Slice 3D fields &amp; compare designs</h3>
   <p>
     Whenever a simulation produces a 2D or 3D numeric grid (such as wave elevation, pressure, velocity, or an air/water
@@ -358,6 +390,10 @@ open -a "Lam Studio"</code></pre>
     <span class="label">Example prompt</span>
     &ldquo;Show the free-surface wave elevation as a 3D heightfield with the ocean colormap, and open a split-wipe diff window comparing it against the baseline hull.&rdquo;
   </div>
+  <figure>
+    <img src="img/field_heightfield.png" alt="3D shaded heightfield of a Kelvin ship wake rendered with the ocean colormap, contour lines, and colorbar HUD">
+    <figcaption>A 2D free-surface wave elevation buffer displayed directly as a 3D shaded heightfield with contours and colorbar HUD.</figcaption>
+  </figure>
   <ul>
     <li>Drag the <strong>Slice</strong> or <strong>Height Scale</strong> sliders at the bottom of a field window to explore it at 60&ndash;120 FPS.</li>
     <li>Hold <kbd>⌥</kbd> and click anywhere in a view to drop a numbered probe marker; your agent can read your probes back to inspect exact coordinates and values.</li>
