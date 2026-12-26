@@ -162,6 +162,7 @@ Run `lam <command> -h` for options.
 
 ## Documentation and examples
 
+- **[Lam Studio Manual](https://electricshipwrights.github.io/laminate/studio.html):** native macOS Metal physics, CAD & MCP workbench (`Lam Studio.app`) with 25 bundled `laminate-physics` solvers.
 - **Examples:** [`examples/stencil3d`](examples/stencil3d/) (3D periodic heat diffusion) and [`examples/geometry`](examples/geometry/) (polygon area, Gaussian quadrature, wave spectra, and differentiable root-finding).
 - **[Language specification](docs/language.md):** syntax, type rules, fusion semantics, and gradient behavior.
 - **[laminate-physics](https://github.com/electricshipwrights/laminate-physics):** larger simulations written in Laminate, including hydrodynamics, turbulence, and two-phase flow.

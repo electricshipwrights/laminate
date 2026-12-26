@@ -1,0 +1,1507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lam Studio Manual — Native macOS Metal Physics, CAD &amp; MCP Workbench</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --ink: #0f172a;
+    --ink-muted: #475569;
+    --ink-subtle: #64748b;
+    --border: #e2e8f0;
+    --accent: #0284c7;
+    --accent-dark: #0369a1;
+    --teal: #0d9488;
+    --emerald: #059669;
+    --amber: #d97706;
+    --rose: #e11d48;
+    --purple: #7c3aed;
+    --code-bg: #0b1120;
+    --code-header: #131c31;
+    --code-border: #1e293b;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .site-bar {
+    background: #050b16;
+    border-bottom: 1px solid #1e293b;
+    padding: 0.55rem 1.5rem;
+    font-size: 0.84rem;
+  }
+  .site-bar .container {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+  }
+  .site-brand {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: #f8fafc;
+    letter-spacing: 0.02em;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    text-decoration: none;
+  }
+  .site-brand span.tag {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: #7dd3fc;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    padding: 0.1rem 0.48rem;
+    border-radius: 999px;
+  }
+  .site-switch {
+    display: inline-flex;
+    gap: 0.4rem;
+    background: rgba(30, 41, 59, 0.75);
+    padding: 0.24rem;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+  }
+  .site-switch a {
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 0.8rem;
+    padding: 0.3rem 0.85rem;
+    border-radius: 999px;
+    color: #cbd5e1;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .site-switch a:hover { color: #ffffff; }
+  .site-switch a.active {
+    background: #0284c7;
+    color: #ffffff;
+    box-shadow: 0 1px 3px rgba(2, 132, 199, 0.4);
+  }
+
+  .hero {
+    background: linear-gradient(155deg, #07101f 0%, #0c2340 55%, #0a3652 100%);
+    color: #f8fafc;
+    padding: 4rem 1.5rem 3.5rem;
+    border-bottom: 1px solid #1e3a5f;
+  }
+  .container {
+    max-width: 1120px;
+    margin: 0 auto;
+  }
+  .eyebrow {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    padding: 0.28rem 0.7rem;
+    border-radius: 999px;
+    margin-bottom: 1.05rem;
+  }
+  .hero h1 {
+    font-size: clamp(2rem, 3.8vw, 3rem);
+    line-height: 1.15;
+    letter-spacing: -0.025em;
+    margin: 0 0 1rem;
+    max-width: 920px;
+  }
+  .hero p.lead {
+    font-size: 1.1rem;
+    line-height: 1.65;
+    color: #cbd5e1;
+    max-width: 860px;
+    margin: 0 0 1.75rem;
+  }
+
+  .install-strip {
+    background: rgba(11, 17, 32, 0.85);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    border-radius: 12px;
+    padding: 0.8rem 1rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin-bottom: 1.9rem;
+    max-width: 860px;
+  }
+  .install-strip code {
+    font-family: var(--font-mono);
+    font-size: 0.84rem;
+    color: #e0f2fe;
+    overflow-x: auto;
+  }
+  .btn-copy {
+    background: rgba(56, 189, 248, 0.16);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 7px;
+    padding: 0.34rem 0.75rem;
+    font-family: var(--font-sans);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s, color 0.15s;
+  }
+  .btn-copy:hover { background: rgba(56, 189, 248, 0.28); color: #ffffff; }
+  .btn-copy.copied { background: rgba(16, 185, 129, 0.24); border-color: rgba(52, 211, 153, 0.5); color: #6ee7b7; }
+
+  .stat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 1rem;
+  }
+  .stat-card {
+    background: rgba(15, 23, 42, 0.62);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 12px;
+    padding: 1.1rem 1.25rem;
+    backdrop-filter: blur(8px);
+  }
+  .stat-card .val {
+    font-family: var(--font-mono);
+    font-size: 1.7rem;
+    font-weight: 700;
+    color: #38bdf8;
+    line-height: 1.15;
+  }
+  .stat-card .val.emerald { color: #34d399; }
+  .stat-card .val.amber { color: #fbbf24; }
+  .stat-card .val.purple { color: #c084fc; }
+  .stat-card .lbl {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: #f1f5f9;
+    margin-top: 0.35rem;
+  }
+  .stat-card .sub {
+    font-size: 0.78rem;
+    color: #94a3b8;
+    margin-top: 0.2rem;
+  }
+
+  nav.toc {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 30;
+  }
+  nav.toc .container {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.9rem;
+    overflow-x: auto;
+    padding: 0.72rem 1.5rem;
+    font-size: 0.81rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  nav.toc a {
+    color: var(--ink-muted);
+    text-decoration: none;
+  }
+  nav.toc a:hover { color: var(--accent); }
+
+  main.container {
+    padding: 2.75rem 1.5rem 5rem;
+  }
+  section {
+    margin-bottom: 3.75rem;
+    scroll-margin-top: 3.75rem;
+  }
+  h2 {
+    font-size: 1.65rem;
+    letter-spacing: -0.02em;
+    margin: 0 0 0.8rem;
+    padding-bottom: 0.5rem;
+    border-bottom: 2px solid var(--border);
+  }
+  h3 {
+    font-size: 1.18rem;
+    letter-spacing: -0.01em;
+    margin: 1.85rem 0 0.55rem;
+  }
+  p {
+    margin: 0 0 1rem;
+    color: #1e293b;
+  }
+  ul, ol {
+    margin: 0 0 1.15rem;
+    padding-left: 1.4rem;
+    color: #1e293b;
+  }
+  li { margin-bottom: 0.35rem; }
+
+  code.inline {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    background: #e2e8f0;
+    color: #0f172a;
+    padding: 0.13em 0.42em;
+    border-radius: 5px;
+    overflow-wrap: anywhere;
+  }
+  kbd {
+    font-family: var(--font-mono);
+    font-size: 0.8em;
+    font-weight: 600;
+    background: #f1f5f9;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    padding: 0.12em 0.44em;
+    white-space: nowrap;
+  }
+
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 1rem;
+    margin: 1.1rem 0 1.6rem;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 1.25rem 1.35rem;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .card h4 {
+    margin: 0 0 0.45rem;
+    font-size: 1rem;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+  .card p {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--ink-muted);
+  }
+
+  .callout {
+    background: #f0f9ff;
+    border: 1px solid #bae6fd;
+    border-left: 4px solid var(--accent);
+    border-radius: 10px;
+    padding: 0.95rem 1.15rem;
+    margin: 1.15rem 0 1.4rem;
+    font-size: 0.92rem;
+    color: #0c4a6e;
+  }
+  .callout strong { color: #075985; }
+  .callout.emerald {
+    background: #ecfdf5;
+    border-color: #a7f3d0;
+    border-left-color: var(--emerald);
+    color: #065f46;
+  }
+  .callout.emerald strong { color: #064e3b; }
+
+  .table-wrap {
+    overflow-x: auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    margin: 1rem 0 1.5rem;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+  }
+  th, td {
+    padding: 0.68rem 0.9rem;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    background: #f1f5f9;
+    font-weight: 700;
+    color: #334155;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+  tr:last-child td { border-bottom: none; }
+
+  .badge {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.71rem;
+    font-weight: 700;
+    padding: 0.14rem 0.48rem;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .badge-green { background: #dcfce7; color: #166534; }
+  .badge-blue { background: #e0f2fe; color: #075985; }
+  .badge-amber { background: #fef3c7; color: #92400e; }
+  .badge-purple { background: #ede9fe; color: #5b21b6; }
+  .badge-slate { background: #e2e8f0; color: #334155; }
+
+  .diagram-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 1.15rem 1.25rem 1rem;
+    margin: 1.2rem 0 1.6rem;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    overflow-x: auto;
+  }
+  .diagram-svg {
+    width: 100%;
+    min-width: 760px;
+    height: auto;
+    display: block;
+    font-family: var(--font-sans);
+  }
+  .diagram-caption {
+    font-size: 0.81rem;
+    color: var(--ink-subtle);
+    margin-top: 0.65rem;
+    padding-top: 0.55rem;
+    border-top: 1px solid var(--border);
+  }
+
+  .code-pane {
+    background: var(--code-bg);
+    border: 1px solid var(--code-border);
+    border-radius: 12px;
+    overflow: hidden;
+    margin: 0.9rem 0 1.4rem;
+  }
+  .code-head {
+    background: var(--code-header);
+    border-bottom: 1px solid var(--code-border);
+    padding: 0.52rem 0.95rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.6rem;
+    font-size: 0.78rem;
+    color: #cbd5e1;
+  }
+  .code-head .lang-tag {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: #f8fafc;
+  }
+  .code-head .meta-tag {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    padding: 0.14rem 0.48rem;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+  }
+  pre.code-body {
+    margin: 0;
+    padding: 0.95rem 1.05rem;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    line-height: 1.56;
+    color: #e2e8f0;
+  }
+
+  .tab-bar {
+    display: flex;
+    gap: 0.35rem;
+    background: #e2e8f0;
+    padding: 0.3rem;
+    border-radius: 9px;
+    width: fit-content;
+    max-width: 100%;
+    margin-bottom: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    padding: 0.42rem 0.82rem;
+    border-radius: 7px;
+    font-family: var(--font-sans);
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: #475569;
+    cursor: pointer;
+  }
+  .tab-btn.active {
+    background: #ffffff;
+    color: #0f172a;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  .filter-bar {
+    display: flex;
+    gap: 0.55rem;
+    align-items: center;
+    flex-wrap: wrap;
+    margin: 0.9rem 0 1rem;
+  }
+  .filter-pill {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-muted);
+    padding: 0.34rem 0.78rem;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .filter-pill.active {
+    background: #0f172a;
+    color: #ffffff;
+    border-color: #0f172a;
+  }
+  .search-input {
+    margin-left: auto;
+    min-width: 220px;
+    padding: 0.4rem 0.78rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-family: var(--font-sans);
+    font-size: 0.84rem;
+    background: var(--surface);
+    color: var(--ink);
+  }
+  .search-input:focus {
+    outline: 2px solid rgba(2, 132, 199, 0.25);
+    border-color: var(--accent);
+  }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.15rem;
+  }
+  @media (max-width: 860px) {
+    .two-col { grid-template-columns: 1fr; }
+    .search-input { margin-left: 0; width: 100%; }
+  }
+
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 1.6rem 1.5rem;
+    background: var(--surface);
+  }
+</style>
+</head>
+<body>
+
+<div class="site-bar">
+  <div class="container">
+    <a class="site-brand" href="index.html">Laminate <span class="tag">Lam Studio &middot; Apple Metal &amp; MCP</span></a>
+    <div class="site-switch" role="navigation" aria-label="Documentation sections">
+      <a href="index.html">Overview</a>
+      <a href="studio.html" class="active">Lam Studio</a>
+      <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">Language spec</a>
+      <a href="https://github.com/electricshipwrights/laminate-physics">Physics corpus &nearr;</a>
+    </div>
+  </div>
+</div>
+
+<header class="hero">
+  <div class="container">
+    <span class="eyebrow">Lam Studio &middot; macOS 15+ &middot; Apple Silicon Metal &middot; MCP</span>
+    <h1>The native Metal physics, CAD &amp; AI-agent workbench for Laminate</h1>
+    <p class="lead">
+      <strong>Lam Studio</strong> pairs a zero-dependency macOS Metal compute runtime with a persistent Stage Hub,
+      dynamic multi-window 3D CAD / volumetric field / live shader viewers, reverse-mode <code class="inline" style="background:rgba(255,255,255,0.12);color:#e0f2fe;">@grad</code>
+      differentiation, native GPU-buffer Adam optimization, and 25 prebuilt <code class="inline" style="background:rgba(255,255,255,0.12);color:#e0f2fe;">laminate-physics</code>
+      solvers &mdash; all directly controllable from Claude Code, Codex, agy, Cursor, or any MCP client.
+    </p>
+
+    <div class="install-strip">
+      <code id="hero-install">curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash</code>
+      <button class="btn-copy" data-copy="hero-install">Copy install command</button>
+    </div>
+
+    <div class="stat-grid">
+      <div class="stat-card">
+        <div class="val">25 .lamp</div>
+        <div class="lbl">Batteries-included physics &amp; CAD</div>
+        <div class="sub">Hydrodynamics, VOF CFD, LBM, VLM, B-spline CAD &amp; @grad</div>
+      </div>
+      <div class="stat-card">
+        <div class="val emerald">Zero-Copy</div>
+        <div class="lbl">Unified Metal GPU memory</div>
+        <div class="sub">Solvers, Adam optimizer, 3D meshes &amp; f64 fields share MTLBuffers</div>
+      </div>
+      <div class="stat-card">
+        <div class="val amber">~10 ms</div>
+        <div class="lbl">Live MSL shader compile</div>
+        <div class="sub">Compile &amp; hot-reload .lamp shaders with interactive sliders</div>
+      </div>
+      <div class="stat-card">
+        <div class="val purple">MCP Native</div>
+        <div class="lbl">Tools, Resources &amp; Prompts</div>
+        <div class="sub">6-char pairing codes, inline PNG snapshots &amp; H.264 MP4 export</div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<nav class="toc">
+  <div class="container">
+    <a href="#install">1. Install &amp; Architecture</a>
+    <a href="#hub">2. Hub &amp; Native Views</a>
+    <a href="#mcp-setup">3. Connect AI Agents</a>
+    <a href="#workflows">4. Core Workflows</a>
+    <a href="#solvers">5. 25 Bundled Solvers</a>
+    <a href="#mcp-ref">6. MCP Reference</a>
+    <a href="#shaders">7. Custom Shaders &amp; .lamp</a>
+    <a href="#shortcuts">8. Shortcuts &amp; Controls</a>
+  </div>
+</nav>
+
+<main class="container">
+
+  <!-- 1. INSTALL & ARCHITECTURE -->
+  <section id="install">
+    <h2>1. Installation, Auto-Updates &amp; Architecture</h2>
+
+    <h3>Quick Install (Prebuilt Apple Silicon <code class="inline">Lam Studio.app</code>)</h3>
+    <p>
+      Every merge to <code class="inline">main</code> builds a standalone native Apple Silicon <code class="inline">Lam Studio.app</code>
+      bundling the <code class="inline">lam-stage</code> binary, the <code class="inline">lam</code> compiler, and all 25 precompiled
+      <code class="inline">laminate-physics</code> <code class="inline">.lamp</code> plugins. No Go toolchain, Xcode project, or Node/Electron runtime is required.
+    </p>
+    <div class="code-pane">
+      <div class="code-head">
+        <span class="lang-tag">shell</span>
+        <button class="btn-copy" data-copy="cmd-install">Copy</button>
+      </div>
+      <pre class="code-body" id="cmd-install"># Install /Applications/Lam Studio.app and launch it
+curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash
+open -a "Lam Studio"</pre>
+    </div>
+
+    <div class="callout emerald">
+      <strong>Automatic Updates &amp; Lazy Startup:</strong> When running from <code class="inline">/Applications/Lam Studio.app</code>,
+      Lam Studio checks the rolling <code class="inline">studio-latest</code> release feed on launch and every 4 hours (or via
+      <strong>Lam Studio &rarr; Check for Updates&hellip;</strong>), verifies the SHA-256 digest and Ed25519 signature, swaps the
+      app bundle atomically, and relaunches. Bundled <code class="inline">.lamp</code> plugins compile their Metal PSOs lazily on first
+      kernel run (cached in <code class="inline">MTLBinaryArchive</code>), so all 25 solvers appear immediately with ~0 ms GPU startup cost.
+    </div>
+
+    <h3>Build from Source</h3>
+    <p>Requires <strong>macOS 15+</strong> on Apple Silicon, Xcode Command Line Tools (<code class="inline">swift</code>, <code class="inline">clang</code>, Metal), and Go 1.23+ for compiling custom <code class="inline">.lay</code> kernels.</p>
+    <div class="code-pane">
+      <div class="code-head">
+        <span class="lang-tag">shell</span>
+        <button class="btn-copy" data-copy="cmd-source">Copy</button>
+      </div>
+      <pre class="code-body" id="cmd-source">git clone https://github.com/electricshipwrights/laminate
+cd laminate/runtime
+swift build --product lam-stage
+.build/debug/lam-stage --allow-root ~/projects
+
+# Or package a full self-contained dist/Lam Studio.app with bundled laminate-physics .lamp plugins:
+cd ..
+LAMINATE_PHYSICS_DIR=../laminate-physics ./scripts/build_stage_app.sh</pre>
+    </div>
+
+    <h3>How Lam Studio Works</h3>
+    <div class="diagram-card">
+      <svg class="diagram-svg" viewBox="0 0 980 265" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7"/>
+          </marker>
+          <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+          </marker>
+        </defs>
+        <!-- Agent -->
+        <rect x="14" y="40" width="185" height="175" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+        <text x="106" y="68" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">AI Agent Harness</text>
+        <text x="106" y="88" text-anchor="middle" font-size="11" fill="#475569">Claude Code &middot; Codex</text>
+        <text x="106" y="104" text-anchor="middle" font-size="11" fill="#475569">agy &middot; Cursor &middot; Gemini</text>
+        <rect x="30" y="124" width="153" height="28" rx="6" fill="#e0f2fe"/>
+        <text x="106" y="142" text-anchor="middle" font-size="10.5" font-weight="600" fill="#075985">MCP Tools + Resources</text>
+        <rect x="30" y="160" width="153" height="28" rx="6" fill="#ede9fe"/>
+        <text x="106" y="178" text-anchor="middle" font-size="10.5" font-weight="600" fill="#5b21b6">Inline PNG Snapshots</text>
+
+        <!-- Bridge -->
+        <line x1="199" y1="128" x2="255" y2="128" stroke="#0284c7" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+        <text x="227" y="114" text-anchor="middle" font-size="10" font-weight="700" fill="#0369a1">stdio</text>
+        <text x="227" y="146" text-anchor="middle" font-size="9.5" fill="#64748b">JSON-RPC</text>
+
+        <rect x="260" y="72" width="142" height="112" rx="10" fill="#0f172a"/>
+        <text x="331" y="99" text-anchor="middle" font-size="12" font-weight="700" fill="#f8fafc">lam-stage mcp</text>
+        <text x="331" y="119" text-anchor="middle" font-size="10" fill="#94a3b8">User Unix Socket</text>
+        <text x="331" y="136" text-anchor="middle" font-size="10" fill="#38bdf8">Code: K7M-429</text>
+        <text x="331" y="162" text-anchor="middle" font-size="9.5" fill="#6ee7b7">or --headless mode</text>
+
+        <line x1="402" y1="128" x2="452" y2="128" stroke="#0284c7" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+
+        <!-- Lam Studio App -->
+        <rect x="458" y="16" width="508" height="232" rx="14" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1.5"/>
+        <text x="478" y="40" font-size="13" font-weight="700" fill="#0c4a6e">Lam Studio.app (Native Swift + Metal &middot; Zero WebKit / Electron)</text>
+
+        <!-- Unified Buffer Table -->
+        <rect x="478" y="56" width="222" height="174" rx="10" fill="#ffffff" stroke="#bae6fd" stroke-width="1.5"/>
+        <text x="589" y="79" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">LamBufferTable (COW)</text>
+        <text x="589" y="96" text-anchor="middle" font-size="10" fill="#475569">Unified Apple Silicon MTLBuffers</text>
+        <rect x="492" y="108" width="194" height="30" rx="6" fill="#dcfce7"/>
+        <text x="589" y="127" text-anchor="middle" font-size="10.5" font-weight="600" fill="#166534">25 .lamp Physics &amp; @grad Kernels</text>
+        <rect x="492" y="145" width="194" height="30" rx="6" fill="#fef3c7"/>
+        <text x="589" y="164" text-anchor="middle" font-size="10.5" font-weight="600" fill="#92400e">Native Adam / SGD Optimizer</text>
+        <rect x="492" y="182" width="194" height="30" rx="6" fill="#f1f5f9"/>
+        <text x="589" y="201" text-anchor="middle" font-size="10.5" font-weight="600" fill="#334155">Root-Scoped .npy/.bin/.stl IO</text>
+
+        <!-- Zero-copy arrow -->
+        <line x1="700" y1="142" x2="736" y2="142" stroke="#059669" stroke-width="2.2" marker-end="url(#arrow-emerald)"/>
+        <text x="718" y="131" text-anchor="middle" font-size="9" font-weight="700" fill="#059669">0-copy</text>
+
+        <!-- Native Windows -->
+        <rect x="742" y="56" width="206" height="174" rx="10" fill="#ffffff" stroke="#bae6fd" stroke-width="1.5"/>
+        <text x="845" y="79" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Dynamic Metal Windows</text>
+        <text x="845" y="96" text-anchor="middle" font-size="10" fill="#475569">Retina CAMetalLayer + CoreText HUD</text>
+        <rect x="756" y="108" width="178" height="24" rx="5" fill="#e0f2fe"/>
+        <text x="845" y="124" text-anchor="middle" font-size="10" font-weight="600" fill="#075985">3D CAD Meshes &amp; STL Export</text>
+        <rect x="756" y="137" width="178" height="24" rx="5" fill="#e0f2fe"/>
+        <text x="845" y="153" text-anchor="middle" font-size="10" font-weight="600" fill="#075985">2D/3D Field Slices &amp; Waves</text>
+        <rect x="756" y="166" width="178" height="24" rx="5" fill="#e0f2fe"/>
+        <text x="845" y="182" text-anchor="middle" font-size="10" font-weight="600" fill="#075985">Live MSL Shaders &amp; @render</text>
+        <rect x="756" y="195" width="178" height="24" rx="5" fill="#e0f2fe"/>
+        <text x="845" y="211" text-anchor="middle" font-size="10" font-weight="600" fill="#075985">Plots, A/B Diff, PNG &amp; MP4</text>
+      </svg>
+      <div class="diagram-caption">
+        All GPU buffers live in a copy-on-write <code class="inline">LamBufferTable</code>. When a solver kernel or <code class="inline">step_optimizer</code>
+        commits an update to an <code class="inline">MTLBuffer</code>, every open 3D mesh, volumetric slice, or shader window referencing that buffer
+        redraws automatically at 60&ndash;120 FPS &mdash; with zero CPU copies and zero JSON array round-trips.
+      </div>
+    </div>
+
+    <h3>File Access &amp; Security Sandbox</h3>
+    <p>
+      Every file-reading and file-writing MCP tool (<code class="inline">load_file</code>, <code class="inline">save_buffer</code>, <code class="inline">export_stl</code>,
+      <code class="inline">compile_lay</code>, <code class="inline">load_plugin</code>, <code class="inline">watch_path</code>, <code class="inline">load_workspace</code>)
+      is strictly scoped to approved directories: your working directory, <code class="inline">/tmp</code>, Lam Studio's caches, any
+      <code class="inline">--allow-root</code> flags, and folders or files you explicitly add in the Stage Hub. Pass <code class="inline">--allow-all-files</code>
+      only if you want unrestricted local filesystem access.
+    </p>
+  </section>
+
+  <!-- 2. HUB & NATIVE VIEWS -->
+  <section id="hub">
+    <h2>2. The Stage Hub &amp; Native Views</h2>
+    <p>
+      Opening <strong>Lam Studio</strong> launches the persistent <strong>Stage Hub</strong> control window. Each visualization opened by you
+      or your agent spawns its own native macOS window that you can move across displays, resize, full-screen (<kbd>^⌘F</kbd>), tile into a grid
+      (<kbd>⌘⇧T</kbd>), keep open for comparison, or close (<kbd>⌘W</kbd>). Reusing the same view <code class="inline">id</code> updates a window
+      live in place while preserving your orbit camera.
+    </p>
+
+    <h3>Inside the Stage Hub Window</h3>
+    <div class="card-grid">
+      <div class="card">
+        <h4>Pairing Code &amp; One-Click MCP</h4>
+        <p>Displays a live 6-character session code (e.g. <code class="inline">K7M-429</code>) with <strong>Copy Code</strong>, <strong>Copy Prompt</strong>, and one-click setup buttons for Claude Code, Codex CLI, and JSON MCP configs.</p>
+      </div>
+      <div class="card">
+        <h4>Live Progress Bars</h4>
+        <p>Automatically shows determinate or indeterminate progress bars during <code class="inline">.lay</code> / MSL compiles, MP4 video encodes, kernel benchmarks, and agent <code class="inline">set_progress</code> optimization loops.</p>
+      </div>
+      <div class="card">
+        <h4>Project Roots &amp; Drag-and-Drop</h4>
+        <p>Add project folders (<kbd>⌘⇧O</kbd>) or drop <code class="inline">.stl</code>/<code class="inline">.obj</code> meshes, <code class="inline">.npy</code> arrays, SDF bricks, <code class="inline">.lamp</code> bundles, or <code class="inline">.lay</code> files right onto the Hub to load and expose them to your agent.</p>
+      </div>
+      <div class="card">
+        <h4>.lamp Plugin Manager</h4>
+        <p>Lists all loaded Laminate and MSL shader <code class="inline">.lamp</code> bundles with precompiled status, kernel counts, and one-click <strong>Load</strong>, <strong>View</strong>, <strong>Reload</strong> (hot-reloading open views), and <strong>Show in Finder</strong>.</p>
+      </div>
+      <div class="card">
+        <h4>Open Views &amp; Camera Sync</h4>
+        <p>Focus, tile, close, or <strong>Link Cameras</strong> across open views so orbiting or zooming one window moves every linked view in lockstep. Includes one-click <strong>Photo</strong> and <strong>&bull; Rec / &squf; Stop</strong> buttons.</p>
+      </div>
+      <div class="card">
+        <h4>Captures Gallery</h4>
+        <p>Stores every captured Retina <code class="inline">.png</code> photo and H.264 <code class="inline">.mp4</code> video with native macOS photo preview, <code class="inline">AVPlayerView</code> playback, Finder reveal, and delete.</p>
+      </div>
+    </div>
+
+    <h3>Six Built-In Native Metal View Types</h3>
+    <div class="card-grid">
+      <div class="card">
+        <h4>3D CAD Meshes <span class="badge badge-blue">open_view_mesh</span></h4>
+        <p>Load binary/ASCII <code class="inline">.stl</code> or <code class="inline">.obj</code> files from disk, OR bind a <code class="inline">NT &times; 36</code>-byte GPU triangle buffer from <code class="inline">hull_cad</code> / <code class="inline">prop_cad</code> zero-copy. Auto-computes normals, preserves camera during live morphing, and exports watertight binary <code class="inline">.stl</code> via <code class="inline">export_stl</code>.</p>
+      </div>
+      <div class="card">
+        <h4>2D/3D Fields &amp; Waves <span class="badge badge-green">open_view_field</span></h4>
+        <p>Zero-copy GPU viewer for <code class="inline">f32</code>, <code class="inline">f64</code> (inline IEEE-754 GPU bit decode), <code class="inline">vec3f32</code>, and <code class="inline">vec3f64</code> grids. Modes: <code class="inline">slice2d</code>, <code class="inline">orthoslice3d</code> (tri-planar cutaway), and <code class="inline">heightfield3d</code> (raymarched shaded surface). Auto-attaches Slice / Height Scale sliders and matching colorbar HUD.</p>
+      </div>
+      <div class="card">
+        <h4>Laminate @render <span class="badge badge-purple">open_view_kernel</span></h4>
+        <p>Drives <code class="inline">@render</code> Laminate kernels directly (such as <code class="inline">sdf_raymarch</code>) with interactive adaptive resolution while orbiting and progressive R2-jittered SSAA refinement on idle.</p>
+      </div>
+      <div class="card">
+        <h4>Live MSL Shaders <span class="badge badge-amber">open_view_shader</span></h4>
+        <p>Compiles agent-authored Metal compute shaders into <code class="inline">.lamp</code> bundles in ~10 ms with auto-prepended camera frame &amp; colormaps, live uniform updates, declarative UI sliders/toggles, and frame-by-frame playback controls.</p>
+      </div>
+      <div class="card">
+        <h4>Retina 2D Plots <span class="badge badge-slate">open_view_plot</span></h4>
+        <p>Crisp CoreGraphics line, scatter, and bar charts with linear or <code class="inline">log10</code> axes, direct GPU buffer plotting, GPU histograms, and live streaming updates via <code class="inline">append_plot_points</code>.</p>
+      </div>
+      <div class="card">
+        <h4>A/B Split-Wipe &amp; Diff <span class="badge badge-blue">open_view_diff</span></h4>
+        <p>Compares any two open views or two 2D GPU buffers via a draggable split-wipe curtain or <code class="inline">abs_diff</code> / <code class="inline">signed_diff</code> GPU heatmaps with automatic L2, L&infin;, RMSE, and MAE error metrics.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. CONNECT AI AGENTS -->
+  <section id="mcp-setup">
+    <h2>3. Connecting Your AI Agent (MCP)</h2>
+    <p>
+      The <code class="inline">lam-stage mcp</code> subcommand speaks newline-delimited stdio MCP (JSON-RPC 2.0) and connects over a user-only
+      Unix socket to your running <strong>Lam Studio</strong> Hub window (or auto-launches Lam Studio on the first tool call).
+      You can also copy any of these commands directly from the Stage Hub window with your exact binary path pre-filled.
+    </p>
+
+    <div class="tab-bar" data-tabgroup="mcp-setup">
+      <button class="tab-btn active" data-tab="claude">Claude Code</button>
+      <button class="tab-btn" data-tab="codex">Codex CLI</button>
+      <button class="tab-btn" data-tab="json">agy / Gemini / Cursor (JSON)</button>
+      <button class="tab-btn" data-tab="pairing">Multi-Window Pairing</button>
+      <button class="tab-btn" data-tab="headless">Headless CI / SSH</button>
+    </div>
+
+    <div class="tab-panel active" data-tabgroup="mcp-setup" data-tab="claude">
+      <div class="code-pane">
+        <div class="code-head">
+          <span class="lang-tag">shell &middot; Claude Code</span>
+          <button class="btn-copy" data-copy="mcp-claude">Copy</button>
+        </div>
+        <pre class="code-body" id="mcp-claude">claude mcp add --scope user lam-stage -- \
+  "/Applications/Lam Studio.app/Contents/MacOS/lam-stage" mcp \
+  --allow-root "$HOME/projects"</pre>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tabgroup="mcp-setup" data-tab="codex">
+      <div class="code-pane">
+        <div class="code-head">
+          <span class="lang-tag">shell &middot; Codex CLI</span>
+          <button class="btn-copy" data-copy="mcp-codex">Copy</button>
+        </div>
+        <pre class="code-body" id="mcp-codex">codex mcp add lam-stage -- \
+  "/Applications/Lam Studio.app/Contents/MacOS/lam-stage" mcp \
+  --allow-root "$HOME/projects"</pre>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tabgroup="mcp-setup" data-tab="json">
+      <div class="code-pane">
+        <div class="code-head">
+          <span class="lang-tag">json &middot; MCP config</span>
+          <button class="btn-copy" data-copy="mcp-json">Copy</button>
+        </div>
+        <pre class="code-body" id="mcp-json">{
+  "mcpServers": {
+    "lam-stage": {
+      "command": "/Applications/Lam Studio.app/Contents/MacOS/lam-stage",
+      "args": ["mcp", "--allow-root", "/Users/you/projects"]
+    }
+  }
+}</pre>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tabgroup="mcp-setup" data-tab="pairing">
+      <p>
+        Running multiple Lam Studio sessions side-by-side? Click <strong>Copy Prompt</strong> in any Stage Hub window and paste it
+        into your agent chat &mdash; the agent calls <code class="inline">connect_stage(code: "K7M-429")</code> to bind to that exact window.
+        Or pin a pairing code at launch:
+      </p>
+      <div class="code-pane">
+        <div class="code-head">
+          <span class="lang-tag">shell &middot; explicit pairing</span>
+          <button class="btn-copy" data-copy="mcp-pair">Copy</button>
+        </div>
+        <pre class="code-body" id="mcp-pair">"/Applications/Lam Studio.app/Contents/MacOS/lam-stage" mcp --code K7M-429</pre>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tabgroup="mcp-setup" data-tab="headless">
+      <p>
+        For automated benchmarks, overnight optimization jobs, or SSH sessions without macOS GUI windows, pass <code class="inline">--headless</code>.
+        All Metal compute, <code class="inline">@grad</code>, offscreen PNG snapshots, MP4 video rendering, and STL exports work identically.
+      </p>
+      <div class="code-pane">
+        <div class="code-head">
+          <span class="lang-tag">shell &middot; headless MCP</span>
+          <button class="btn-copy" data-copy="mcp-headless">Copy</button>
+        </div>
+        <pre class="code-body" id="mcp-headless">"/Applications/Lam Studio.app/Contents/MacOS/lam-stage" mcp --headless --allow-root "$HOME/projects"</pre>
+      </div>
+    </div>
+
+    <h3>MCP Resources &amp; Built-In Prompts</h3>
+    <p>
+      In addition to tools, Lam Studio exposes structured <strong>MCP Resources</strong> and reusable <strong>MCP Prompts</strong> during
+      <code class="inline">initialize</code> so agents can self-orient with zero manual prompting:
+    </p>
+    <div class="two-col">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>MCP Resource URI</th><th>Contents</th></tr></thead>
+          <tbody>
+            <tr><td><code class="inline">studio://guides/overview</code></td><td>Master agent quickstart covering <code class="inline">@grad</code> optimization, CAD/STL, and field viewing</td></tr>
+            <tr><td><code class="inline">studio://guides/&lt;bundle&gt;</code></td><td>Markdown workflow guide for any of the 25 bundled <code class="inline">.lamp</code> physics solvers</td></tr>
+            <tr><td><code class="inline">studio://session/context</code></td><td>Live GPU name, loaded bundles, approved roots, and files opened in the Hub</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>MCP Prompt</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><code class="inline">optimize-propeller</code></td><td><code class="inline">prop_vlm_grad</code> + native Adam + live <code class="inline">prop_cad</code> 3D morph + STL export</td></tr>
+            <tr><td><code class="inline">optimize-hull-cad</code></td><td><code class="inline">hull_cad</code> + <code class="inline">sdf_mesh_bake</code> + <code class="inline">hullwave_grad</code> + wake visualization</td></tr>
+            <tr><td><code class="inline">inspect-3d-field</code></td><td><code class="inline">buffer_stats</code> + <code class="inline">open_view_field</code> + visual <code class="inline">snapshot</code> &amp; probes</td></tr>
+            <tr><td><code class="inline">stl-to-seakeeping</code></td><td>Load hull STL &rarr; <code class="inline">sdf_mesh_bake</code> &rarr; <code class="inline">hydrostatics</code> &amp; 6-DOF VOF <code class="inline">seakeeping</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. CORE WORKFLOWS -->
+  <section id="workflows">
+    <h2>4. End-to-End Agent Workflows</h2>
+    <p>Four high-leverage patterns that exploit Lam Studio's zero-copy unified GPU memory.</p>
+
+    <div class="tab-bar" data-tabgroup="workflows">
+      <button class="tab-btn active" data-tab="wf-opt">1. @grad + Native Adam Loop</button>
+      <button class="tab-btn" data-tab="wf-cad">2. CAD &rarr; SDF Brick &rarr; CFD</button>
+      <button class="tab-btn" data-tab="wf-field">3. 3D Field &amp; Wave Inspection</button>
+      <button class="tab-btn" data-tab="wf-shader">4. Custom MSL &amp; Video Export</button>
+    </div>
+
+    <div class="tab-panel active" data-tabgroup="workflows" data-tab="wf-opt">
+      <p>
+        Pair <code class="inline">run_grad</code> with <code class="inline">step_optimizer</code> so parameter and gradient buffers stay
+        resident on the GPU across the entire optimization loop &mdash; zero JSON serialization of large arrays, automatic COW updates to live
+        CAD views, and built-in box constraints + L2 gradient clipping.
+      </p>
+      <div class="code-pane">
+        <div class="code-head"><span class="lang-tag">MCP tool sequence &middot; Differentiable Propeller Optimization</span></div>
+        <pre class="code-body">// 1. Discover exact inputs, cotangents &amp; gradOutputs keys
+describe_solver({ bundle: "prop_vlm_grad" })
+
+// 2. Allocate design parameters &amp; reusable gradient buffer once
+alloc_buffer({ dtype: "f64", length: 16 })             // -> pitch_buf
+write_buffer({ id: pitch_buf, values: [...] })
+alloc_buffer({ dtype: "f64", length: 16 })             // -> dpitch_buf
+open_view_plot({ id: "conv", title: "Propeller Optimization", x_label: "Iter", y_label: "Efficiency" })
+
+// 3. Optimization loop (runs entirely in unified GPU memory)
+for iter in 1..40:
+  run_grad({
+    bundle: "prop_vlm_grad",
+    kernel: "...",
+    inputs: { pitch: pitch_buf, ... },
+    grad_out: { d_pitch: dpitch_buf }
+  })
+  step_optimizer({
+    id: "prop_adam",
+    method: "adam",
+    param_buffer: pitch_buf,
+    grad_buffer: dpitch_buf,
+    lr: 0.02,
+    maximize: true,
+    grad_clip: 1.0,
+    min: 0.35, max: 1.60
+  })
+  append_plot_points({ id: "conv", series: "eta", x: [iter], y: [eta] })
+  set_progress({ id: "prop_opt", title: "Optimizing propeller", progress: iter / 40 })
+
+// 4. Regenerate 3D mesh on GPU, inspect &amp; export manufacturing STL
+run_kernel({ bundle: "prop_cad", kernel: "...", inputs: { pitch: pitch_buf, ... } }) // -> tri_buf
+open_view_mesh({ id: "prop_3d", buffer: tri_buf, title: "Optimized Propeller" })
+snapshot({ id: "prop_3d" })
+export_stl({ buffer: tri_buf, path: "optimized_propeller.stl" })</pre>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tabgroup="workflows" data-tab="wf-cad">
+      <p>
+        Generate a watertight parametric hull mesh on GPU (<code class="inline">hull_cad</code>), bake it into a sparse format-v2 two-level
+        SDF brick (<code class="inline">sdf_mesh_bake</code>), and drive multi-step hydrodynamic or VOF CFD solvers via
+        <code class="inline">run_batch</code> while watching the 3D volume update live.
+      </p>
+      <div class="code-pane">
+        <div class="code-head"><span class="lang-tag">MCP tool sequence &middot; Hull CAD &rarr; SDF Brick &rarr; Live 3D CFD</span></div>
+        <pre class="code-body">// 1. Generate watertight B-spline hull triangles on GPU &amp; preview in 3D
+run_kernel({ bundle: "hull_cad", kernel: "...", inputs: { ... } }) // -> hull_tris
+open_view_mesh({ id: "hull_3d", buffer: hull_tris, title: "B-Spline Hull" })
+
+// 2. Bake closed triangles into a sparse two-level SDF brick directly on GPU
+run_batch({
+  calls: [
+    { bundle: "sdf_mesh_bake", kernel: "sdf_mesh_eval_f32", inputs: { tris: hull_tris, ... }, out: { out: phi_buf } },
+    { bundle: "sdf_mesh_bake", kernel: "sdf_brick_pad_linear_f32", inputs: { phi: phi_buf, ... }, out: { out: pad_buf } },
+    { bundle: "sdf_mesh_bake", kernel: "sdf_brick_pack_pool_f32", inputs: { ... }, out: { ... } }
+  ]
+})
+
+// 3. Open live 3D tri-planar slice viewer BEFORE stepping the fluid solver
+open_view_field({
+  id: "vof_3d",
+  title: "VOF Free Surface (alpha)",
+  buffer: alpha_buf,
+  dims: [96, 48, 48],
+  mode: "orthoslice3d",
+  min: 0.0, max: 1.0,
+  colormap: "ocean"
+})
+
+// 4. Pack multiple timesteps into one Metal command buffer; open views auto-redraw
+run_batch({ calls: [ /* 10x interfoam / seakeeping steps reusing alpha_buf */ ] })</pre>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tabgroup="workflows" data-tab="wf-field">
+      <p>
+        Visualize any <code class="inline">f32</code>, <code class="inline">f64</code>, <code class="inline">vec3f32</code>, or
+        <code class="inline">vec3f64</code> GPU buffer instantly with zero custom MSL code. IEEE-754 double-precision buffers are
+        decoded bit-for-bit on the GPU so there is never a CPU conversion copy.
+      </p>
+      <div class="code-pane">
+        <div class="code-head"><span class="lang-tag">MCP tool sequence &middot; 2D Slices, 3D Cutaways &amp; Shaded Heightfields</span></div>
+        <pre class="code-body">// 2D centerline slice of a 3D f64 velocity field (vector magnitude) with Slice Y slider
+open_view_field({
+  id: "vel_slice",
+  buffer: vel_vec3f64_buf,
+  dims: [128, 64, 64],
+  mode: "slice2d",
+  axis: "y",
+  component: "magnitude",
+  colormap: "turbo"
+})
+
+// Shaded 3D raymarched Kelvin wake heightfield with interactive Height Scale slider
+open_view_field({
+  id: "kelvin_wake",
+  buffer: eta_f64_buf,
+  dims: [128, 64],
+  mode: "heightfield3d",
+  height_scale: 0.35,
+  colormap: "coolwarm"
+})
+
+// Side-by-side split-wipe comparison between baseline and optimized wakes
+open_view_diff({ id: "wake_diff", view_a: "kelvin_base", view_b: "kelvin_wake", mode: "wipe" })
+link_cameras({ ids: ["kelvin_base", "kelvin_wake"] })
+tile_views({})</pre>
+      </div>
+    </div>
+
+    <div class="tab-panel" data-tabgroup="workflows" data-tab="wf-shader">
+      <p>
+        Write a custom Metal compute shader on the fly (automatically packaged as a hot-reloadable <code class="inline">.lamp</code>),
+        attach interactive sliders bound straight to shader uniforms, and record a deterministic turntable MP4 video.
+      </p>
+      <div class="code-pane">
+        <div class="code-head"><span class="lang-tag">MCP tool sequence &middot; Custom MSL + Sliders + Turntable MP4</span></div>
+        <pre class="code-body">open_view_shader({
+  id: "wave_viz",
+  bundle: "wave_viz",
+  title: "Interactive Wave Surface",
+  msl: "kernel void shade(constant LamPaneFrame&amp; f [[buffer(0)]], constant float* u [[buffer(1)]], texture2d&lt;float, access::write&gt; out [[texture(0)]], uint2 gid [[thread_position_in_grid]]) { ... }",
+  uniforms: [1.0, 0.25],
+  animate: true
+})
+
+set_view_controls({
+  id: "wave_viz",
+  controls: [
+    { id: "freq", label: "Frequency", kind: "slider", value: 1.0, min: 0.2, max: 4.0, step: 0.05, uniform_index: 0 },
+    { id: "amp",  label: "Amplitude", kind: "slider", value: 0.25, min: 0.0, max: 1.0, step: 0.01, uniform_index: 1 }
+  ]
+})
+
+record_video({ id: "wave_viz", duration_sec: 5.0, fps: 30, orbit_turns: 1.0 })</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. 25 BUNDLED SOLVERS -->
+  <section id="solvers">
+    <h2>5. All 25 Bundled Physics &amp; CAD Solvers (<code class="inline">.lamp</code>)</h2>
+    <p>
+      Prebuilt from <a href="https://github.com/electricshipwrights/laminate-physics" style="color:var(--accent);font-weight:600;text-decoration:none;">laminate-physics</a>
+      and bundled inside <code class="inline">Lam Studio.app</code>. Call <code class="inline">describe_solver(bundle: "&lt;name&gt;")</code>
+      at any time for exact kernel input/output signatures, <code class="inline">@grad</code> keys, struct layouts, and step-by-step recipes.
+    </p>
+
+    <div class="filter-bar" id="solver-filters">
+      <button class="filter-pill active" data-cat="all">All (25)</button>
+      <button class="filter-pill" data-cat="cad">CAD &amp; Geometry (3)</button>
+      <button class="filter-pill" data-cat="grad">Adjoint @grad (5)</button>
+      <button class="filter-pill" data-cat="hydro">Hydrodynamics &amp; Potential Flow (10)</button>
+      <button class="filter-pill" data-cat="cfd">2-Phase &amp; Viscous CFD (6)</button>
+      <button class="filter-pill" data-cat="render">SDF &amp; Rendering (1)</button>
+      <input class="search-input" id="solver-search" type="search" placeholder="Filter solvers (e.g. grad, vof, lbm, stl)..." aria-label="Filter bundled solvers">
+    </div>
+
+    <div class="table-wrap">
+      <table id="solver-table">
+        <thead>
+          <tr>
+            <th>Bundle</th>
+            <th>Category</th>
+            <th>Capabilities</th>
+            <th>Description</th>
+            <th>Recommended View</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr data-cat="cad">
+            <td><code class="inline">hull_cad</code></td>
+            <td>CAD &amp; Geometry</td>
+            <td><span class="badge badge-blue">GPU Mesh</span></td>
+            <td>Variational parametric B-spline ship hull tessellation emitting watertight <code class="inline">vec3f32</code> triangle buffers (<code class="inline">NT &times; 36</code> B).</td>
+            <td><code class="inline">open_view_mesh(buffer:)</code>, <code class="inline">export_stl</code></td>
+          </tr>
+          <tr data-cat="cad">
+            <td><code class="inline">prop_cad</code></td>
+            <td>CAD &amp; Geometry</td>
+            <td><span class="badge badge-blue">GPU Mesh</span></td>
+            <td>Multi-blade marine propeller hub &amp; lofted hydrofoil blade generator from radial pitch, chord, camber, rake &amp; skew.</td>
+            <td><code class="inline">open_view_mesh(buffer:)</code>, <code class="inline">export_stl</code></td>
+          </tr>
+          <tr data-cat="cad">
+            <td><code class="inline">sdf_mesh_bake</code></td>
+            <td>CAD &amp; Geometry</td>
+            <td><span class="badge badge-slate">Mesh &rarr; SDF</span></td>
+            <td>Exact Ericson point-triangle distance + Van Oosterom&ndash;Strackee solid-angle winding baker turning closed triangle meshes into sparse format-v2 two-level SDF bricks.</td>
+            <td><code class="inline">open_view_field(orthoslice3d)</code>, <code class="inline">sdf_raymarch</code></td>
+          </tr>
+
+          <tr data-cat="grad">
+            <td><code class="inline">prop_vlm_grad</code></td>
+            <td>Adjoint @grad</td>
+            <td><span class="badge badge-green">@grad</span></td>
+            <td>Differentiable vortex-lattice propeller solver computing thrust, torque, open-water efficiency &amp; exact blade gradients.</td>
+            <td><code class="inline">open_view_plot</code> + <code class="inline">prop_cad</code></td>
+          </tr>
+          <tr data-cat="grad">
+            <td><code class="inline">hullwave_grad</code></td>
+            <td>Adjoint @grad</td>
+            <td><span class="badge badge-green">@grad</span></td>
+            <td>Fixed 0-DOF cut-cell steady nonlinear wave drag over two-level SDF bricks with SPD PCG, Anderson(m=8) &amp; factored BiCGSTAB IFT adjoints.</td>
+            <td><code class="inline">open_view_field(heightfield3d)</code></td>
+          </tr>
+          <tr data-cat="grad">
+            <td><code class="inline">hullwave_grad_2dof</code></td>
+            <td>Adjoint @grad</td>
+            <td><span class="badge badge-green">@grad</span></td>
+            <td>Coupled 2-DOF free sinkage &amp; trim cut-cell steady nonlinear wave drag with exact IFT sensitivities over two-level SDF bricks.</td>
+            <td><code class="inline">open_view_field(heightfield3d)</code></td>
+          </tr>
+          <tr data-cat="grad">
+            <td><code class="inline">hullwave_vlm_grad</code></td>
+            <td>Adjoint @grad</td>
+            <td><span class="badge badge-green">@grad</span></td>
+            <td>Standalone differentiable 3D hydrofoil VLM optimizing spanwise chord, twist, camber, sweep &amp; dihedral via Biot-Savart AIC + <code class="inline">luSolve</code> IFT adjoint.</td>
+            <td><code class="inline">open_view_plot</code></td>
+          </tr>
+          <tr data-cat="grad">
+            <td><code class="inline">kochin_ad</code></td>
+            <td>Adjoint @grad</td>
+            <td><span class="badge badge-green">@grad</span></td>
+            <td>Fast differentiable Michell/Kochin thin-ship integral wave resistance solver for rapid preliminary hull-form sweeps &amp; optimization.</td>
+            <td><code class="inline">open_view_plot</code></td>
+          </tr>
+
+          <tr data-cat="hydro">
+            <td><code class="inline">hydrostatics</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-slate">Stability</span></td>
+            <td>Displaced volume, center of buoyancy (LCB/VCB), waterplane area, metacentric heights (BM/GM) &amp; GZ righting-arm curves.</td>
+            <td><code class="inline">open_view_plot</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">kochin</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-slate">Wave Drag</span></td>
+            <td>Thin-ship Michell/Kochin wave resistance across Froude-number speed sweeps.</td>
+            <td><code class="inline">open_view_plot</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">froude</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-slate">Panel AIC</span></td>
+            <td>4-image Froude-blended Katz-Plotkin/Morino quad-panel &amp; wake-strip potential and shared-tape <code class="inline">@grad</code> Jacobian assembly (<code class="inline">bodyDual3</code>, <code class="inline">wakeDual3</code>).</td>
+            <td><code class="inline">open_view_field(slice2d)</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">rankine</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-slate">3D Panel</span></td>
+            <td>3D Rankine source panel method resolving hull pressure distribution, dynamic sinkage/trim &amp; nonlinear Kelvin free-surface elevation.</td>
+            <td><code class="inline">open_view_field(heightfield3d)</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">hullwave</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-blue">PCG + GMG</span></td>
+            <td>3D sigma-grid potential-flow Laplace solver around hull SDF bricks with GCL-exact cut-cells (SPD PCG + 5-level GMG) and ghost rows (BiCGSTAB + GMG).</td>
+            <td><code class="inline">open_view_field(orthoslice3d)</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">hullwave_rk4</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-blue">Zakharov RK4</span></td>
+            <td>GPU-resident Zakharov free-surface RK4 time stepper, 2D harmonic waterplane fill &amp; conservative Bernoulli force integration.</td>
+            <td><code class="inline">open_view_field(heightfield3d)</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">hullwave_coupled</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-blue">6-DOF Modal</span></td>
+            <td>Cut-cell 6-DOF rigid-body acceleration potential (<code class="inline">psi_0..psi_6</code>), implicit 6&times;6 added mass &amp; Airy incident-wave fade-in.</td>
+            <td><code class="inline">open_view_plot</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">hullwave_steady</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-blue">Kelvin DtN</span></td>
+            <td>Flat-tank Kelvin DtN preconditioner &amp; steady residual for Anderson/JFNK nonlinear wave equilibrium (20&ndash;50&times; faster than time stepping).</td>
+            <td><code class="inline">open_view_field(heightfield3d)</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">hullwave_surface</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-blue">WLS + Clip</span></td>
+            <td>Branchless Sutherland-Hodgman waterline triangle clipping, 3-pt Gauss hydrostatics &amp; 7&times;7&times;7 normal-frame degree-3 harmonic WLS.</td>
+            <td><code class="inline">open_view_mesh(buffer:)</code></td>
+          </tr>
+          <tr data-cat="hydro">
+            <td><code class="inline">hullwave_vlm</code></td>
+            <td>Hydrodynamics</td>
+            <td><span class="badge badge-blue">Foil VLM</span></td>
+            <td>Potential-split (<code class="inline">phi = phi_r + phi_v</code>) submerged lifting-foil VLM with O(1)-memory circular-buffer frozen wake coupled two-way to <code class="inline">hullwave</code>.</td>
+            <td><code class="inline">open_view_plot</code></td>
+          </tr>
+
+          <tr data-cat="cfd">
+            <td><code class="inline">seakeeping</code></td>
+            <td>2-Phase &amp; Viscous CFD</td>
+            <td><span class="badge badge-amber">6-DOF VOF</span></td>
+            <td>Time-domain 3D 6-DOF cut-cell two-phase air/water VOF CFD (<code class="inline">sk0</code>..<code class="inline">sk6</code>) with Stokes &amp; 32-component irregular directional seas over SDF hull bricks.</td>
+            <td><code class="inline">open_view_field(orthoslice3d, ocean)</code></td>
+          </tr>
+          <tr data-cat="cfd">
+            <td><code class="inline">interfoam</code></td>
+            <td>2-Phase &amp; Viscous CFD</td>
+            <td><span class="badge badge-amber">2-Phase NS</span></td>
+            <td>3D incompressible two-phase air/water Volume-of-Fluid Navier-Stokes solver with projection pressure coupling and immersed-boundary body forces.</td>
+            <td><code class="inline">open_view_field(orthoslice3d, ocean)</code></td>
+          </tr>
+          <tr data-cat="cfd">
+            <td><code class="inline">vof3d</code></td>
+            <td>2-Phase &amp; Viscous CFD</td>
+            <td><span class="badge badge-amber">3D VOF</span></td>
+            <td>3D Volume-of-Fluid interface advection and free-surface evolution on structured Cartesian grids.</td>
+            <td><code class="inline">open_view_field(orthoslice3d)</code></td>
+          </tr>
+          <tr data-cat="cfd">
+            <td><code class="inline">wave_ib</code></td>
+            <td>2-Phase &amp; Viscous CFD</td>
+            <td><span class="badge badge-amber">Wave IB</span></td>
+            <td>Coupled immersed-boundary obstacle and free-surface wave propagation solver.</td>
+            <td><code class="inline">open_view_field(heightfield3d, ocean)</code></td>
+          </tr>
+          <tr data-cat="cfd">
+            <td><code class="inline">les</code></td>
+            <td>2-Phase &amp; Viscous CFD</td>
+            <td><span class="badge badge-amber">D3Q19 LBM</span></td>
+            <td>3D D3Q19 Hybrid-Recursive-Regularized Lattice-Boltzmann LES solver with Vreman/WALE subgrid eddy viscosity &amp; SDF-brick Bouzidi curved walls.</td>
+            <td><code class="inline">open_view_field(orthoslice3d, turbo)</code></td>
+          </tr>
+          <tr data-cat="cfd">
+            <td><code class="inline">urans</code></td>
+            <td>2-Phase &amp; Viscous CFD</td>
+            <td><span class="badge badge-amber">D3Q19 LBM</span></td>
+            <td>3D D3Q19 Regularized LBM unsteady RANS solver with Spalart-Allmaras (SA-1992) eddy viscosity &amp; SDF-brick Bouzidi curved walls.</td>
+            <td><code class="inline">open_view_field(slice2d, viridis)</code></td>
+          </tr>
+
+          <tr data-cat="render">
+            <td><code class="inline">sdf_raymarch</code></td>
+            <td>SDF &amp; Rendering</td>
+            <td><span class="badge badge-purple">@render</span></td>
+            <td>Hardware-accelerated GPU raymarcher for format-v2 two-level sparse SDF bricks with interactive orbit camera &amp; progressive SSAA.</td>
+            <td><code class="inline">open_view_kernel(sdf_raymarch)</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 6. COMPLETE MCP REFERENCE -->
+  <section id="mcp-ref">
+    <h2>6. Complete MCP Tool Reference</h2>
+    <div class="filter-bar">
+      <span style="font-size:0.84rem;color:var(--ink-muted);font-weight:600;">Search tools:</span>
+      <input class="search-input" id="tool-search" type="search" style="margin-left:0;min-width:280px;" placeholder="e.g. optimizer, field, stl, probe, video, grad..." aria-label="Search MCP tools">
+    </div>
+
+    <div class="table-wrap">
+      <table id="tool-table">
+        <thead>
+          <tr><th>Category</th><th>Tool</th><th>Description</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Pairing &amp; Discovery</td><td><code class="inline">connect_stage(code)</code></td><td>Pair this MCP session with a specific Stage Hub window via its 6-character code (e.g. <code class="inline">K7M-429</code>).</td></tr>
+          <tr><td>Pairing &amp; Discovery</td><td><code class="inline">stage_info()</code></td><td>Inspect GPU device, open views, loaded plugins, live buffer count, <code class="inline">lam</code> path, approved roots, and opened files.</td></tr>
+          <tr><td>Pairing &amp; Discovery</td><td><code class="inline">describe_solver(bundle?)</code></td><td>Returns curated workflow guides plus live manifest introspection (inputs, outputs, <code class="inline">@grad</code> keys, structs) for bundled or custom <code class="inline">.lamp</code> plugins.</td></tr>
+
+          <tr><td>Buffers &amp; File IO</td><td><code class="inline">load_file(path, dtype?, offset?, length?)</code></td><td>Zero-copy load of raw <code class="inline">.bin</code> or NumPy <code class="inline">.npy</code> (auto-detected dtype &amp; shape) directly into a Metal buffer.</td></tr>
+          <tr><td>Buffers &amp; File IO</td><td><code class="inline">load_sdf_brick(base_path)</code></td><td>Loads a <code class="inline">laminate-physics</code> format-v2 two-level SDF brick (<code class="inline">.json</code> + <code class="inline">.pool/.blocks/.coarse.bin</code>) into GPU buffers.</td></tr>
+          <tr><td>Buffers &amp; File IO</td><td><code class="inline">alloc_buffer(dtype, length, elem_bytes?)</code></td><td>Allocate a zero-initialized GPU buffer (<code class="inline">f32</code>, <code class="inline">f64</code>, <code class="inline">i32</code>, <code class="inline">u32</code>, <code class="inline">vec3f32</code>, <code class="inline">vec4f32</code>, <code class="inline">vec3f64</code>, &hellip;).</td></tr>
+          <tr><td>Buffers &amp; File IO</td><td><code class="inline">write_buffer / read_buffer</code></td><td>Inline read/write up to 64 KB of typed scalar values with element offset; larger transfers use <code class="inline">load_file</code> / <code class="inline">save_buffer</code>.</td></tr>
+          <tr><td>Buffers &amp; File IO</td><td><code class="inline">buffer_stats(id)</code></td><td>Compute min, max, mean, std, L2 norm, and NaN/Inf/zero counts directly on GPU memory.</td></tr>
+          <tr><td>Buffers &amp; File IO</td><td><code class="inline">save_buffer / list_buffers / dispose_buffer</code></td><td>Export any GPU buffer to <code class="inline">.npy</code> or <code class="inline">.bin</code>, list active buffers, or release a buffer (deferred safely while rendered).</td></tr>
+
+          <tr><td>Plugins &amp; Compute</td><td><code class="inline">load_plugin(path)</code></td><td>Load or hot-reload any Laminate or MSL shader <code class="inline">.lamp</code> bundle from disk and refresh open views.</td></tr>
+          <tr><td>Plugins &amp; Compute</td><td><code class="inline">compile_lay(bundle, path | source)</code></td><td>Compile Laminate <code class="inline">.lay</code> source via <code class="inline">lam compile -target lamp</code>, bundle <code class="inline">pso.metallib</code>, and hot-load into the Hub.</td></tr>
+          <tr><td>Plugins &amp; Compute</td><td><code class="inline">compile_shader(bundle, msl | metallib_path, ...)</code></td><td>Compile raw MSL (or package a precompiled <code class="inline">.metallib</code>) into a hot-reloadable shader <code class="inline">.lamp</code> bundle.</td></tr>
+          <tr><td>Plugins &amp; Compute</td><td><code class="inline">list_kernels(bundle?)</code></td><td>Return full raw manifest JSON for loaded Laminate and shader <code class="inline">.lamp</code> bundles.</td></tr>
+          <tr><td>Plugins &amp; Compute</td><td><code class="inline">run_kernel(bundle, kernel, inputs, dims?, out?, backend?)</code></td><td>Run a Laminate kernel on Metal (default) or C99, reusing pre-allocated <code class="inline">out</code> buffers when specified.</td></tr>
+          <tr><td>Plugins &amp; Compute</td><td><code class="inline">run_batch(calls)</code></td><td>Execute an ordered list of kernel calls in a single batched Metal submission (minimal dispatch overhead).</td></tr>
+
+          <tr><td>@grad &amp; Optimization</td><td><code class="inline">run_grad(mode?, bundle, kernel, inputs, cotangents?, grad_out?, tape_id?)</code></td><td>Reverse-mode AD: <code class="inline">vjp</code> (default one-shot forward + backward), <code class="inline">fwd</code> (returns <code class="inline">tapeId</code>), or <code class="inline">bwd</code> (replay on existing tape).</td></tr>
+          <tr><td>@grad &amp; Optimization</td><td><code class="inline">destroy_tape(tape_id)</code></td><td>Release a forward AD tape created by <code class="inline">run_grad(mode='fwd')</code>.</td></tr>
+          <tr><td>@grad &amp; Optimization</td><td><code class="inline">step_optimizer(param_buffer, grad_buffer, id?, method?, lr?, ...)</code></td><td>Stateful native AdamW or projected-SGD update directly on <code class="inline">f32</code>/<code class="inline">f64</code> GPU buffers with L2 <code class="inline">grad_clip</code>, <code class="inline">maximize</code>, and scalar or per-element <code class="inline">min_buffer</code>/<code class="inline">max_buffer</code> box constraints.</td></tr>
+          <tr><td>@grad &amp; Optimization</td><td><code class="inline">reset_optimizer(id?)</code></td><td>Clear moment state for one optimizer ID or all optimizers.</td></tr>
+
+          <tr><td>Views &amp; CAD</td><td><code class="inline">open_view_mesh(path | buffer, normals_buffer?, id?, ...)</code></td><td>Open or update a 3D Metal mesh window from <code class="inline">.stl</code>/<code class="inline">.obj</code> or zero-copy <code class="inline">NT &times; 36</code> B GPU triangle buffer.</td></tr>
+          <tr><td>Views &amp; CAD</td><td><code class="inline">export_stl(buffer, path, header?)</code></td><td>Export a GPU triangle buffer directly to a standard little-endian binary <code class="inline">.stl</code> file.</td></tr>
+          <tr><td>Views &amp; CAD</td><td><code class="inline">open_view_field(buffer, dims, mode?, axis?, colormap?, ...)</code></td><td>Zero-copy GPU viewer (<code class="inline">slice2d</code>, <code class="inline">orthoslice3d</code>, <code class="inline">heightfield3d</code>) for <code class="inline">f32</code>/<code class="inline">f64</code>/<code class="inline">vec3</code> buffers with auto-range, colorbar &amp; sliders.</td></tr>
+          <tr><td>Views &amp; CAD</td><td><code class="inline">open_view_kernel / open_view_shader / update_view_uniforms</code></td><td>Render <code class="inline">@render</code> kernels or live MSL compute shaders in native windows and push real-time uniform/buffer updates.</td></tr>
+          <tr><td>Views &amp; CAD</td><td><code class="inline">open_view_plot / append_plot_points</code></td><td>Native Retina 2D line/scatter/bar plots, GPU buffer slicing &amp; histograms, log axes, and streaming point appends.</td></tr>
+          <tr><td>Views &amp; CAD</td><td><code class="inline">open_view_diff(view_a, view_b | buffer_a, buffer_b, mode?)</code></td><td>GPU A/B comparison view (<code class="inline">wipe</code>, <code class="inline">abs_diff</code>, <code class="inline">signed_diff</code>) with L2/L&infin;/MAE metrics.</td></tr>
+          <tr><td>Views &amp; CAD</td><td><code class="inline">list_views / tile_views / close_view / close_all_views</code></td><td>Inspect open windows, arrange into a non-overlapping screen grid, or close individual/all views.</td></tr>
+
+          <tr><td>Controls &amp; Inspection</td><td><code class="inline">set_view_controls / get_view_state</code></td><td>Attach live sliders, toggles &amp; dropdowns to shader uniforms or kernel params and read user-adjusted state back.</td></tr>
+          <tr><td>Controls &amp; Inspection</td><td><code class="inline">set_view_camera / link_cameras / unlink_cameras</code></td><td>Set orbit camera pose programmatically and synchronize cameras across view groups.</td></tr>
+          <tr><td>Controls &amp; Inspection</td><td><code class="inline">set_view_hud / set_progress / clear_progress</code></td><td>Customize per-window CoreText title/metrics/colorbar overlays and drive live progress bars in the Stage Hub.</td></tr>
+          <tr><td>Controls &amp; Inspection</td><td><code class="inline">add_probe / get_probes / clear_probes</code></td><td>Drop and read numbered probe crosshairs (pixel RGBA, 2D plot data coordinates, 3D ray origin/direction).</td></tr>
+          <tr><td>Controls &amp; Inspection</td><td><code class="inline">set_view_playback / step_view</code></td><td>Control play/pause, shader time, playback speed, and single-frame stepping on animated views.</td></tr>
+
+          <tr><td>Capture &amp; Export</td><td><code class="inline">snapshot / capture_photo</code></td><td>Render any view (with HUD) offscreen to Retina PNG and return an inline MCP image block for visual inspection.</td></tr>
+          <tr><td>Capture &amp; Export</td><td><code class="inline">start_recording / stop_recording / record_video</code></td><td>Capture interactive live H.264 MP4 video or deterministic offscreen animated / turntable MP4 movies.</td></tr>
+          <tr><td>Capture &amp; Export</td><td><code class="inline">list_captures / open_capture</code></td><td>List saved gallery photos/videos and open any capture in a native preview/player window.</td></tr>
+
+          <tr><td>Profiling &amp; Session</td><td><code class="inline">benchmark_kernel(bundle, kernel, inputs, warmup?, iters?, check_parity?)</code></td><td>Measure GPU min/p50/p95/max timings and optionally verify exact Metal vs C99 numerical parity.</td></tr>
+          <tr><td>Profiling &amp; Session</td><td><code class="inline">watch_path / unwatch_path / list_watches</code></td><td>Auto-recompile/reload <code class="inline">.lay</code> sources, <code class="inline">.lamp</code> bundles, <code class="inline">.stl</code>/<code class="inline">.obj</code> meshes, and <code class="inline">.npy</code>/<code class="inline">.bin</code> buffers on save.</td></tr>
+          <tr><td>Profiling &amp; Session</td><td><code class="inline">save_workspace / load_workspace</code></td><td>Save and restore full session snapshots (project roots, plugins, views, cameras, controls, plots, diffs, links, watches) as <code class="inline">.lamstage.json</code>.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 7. CUSTOM SHADERS & .LAMP -->
+  <section id="shaders">
+    <h2>7. Authoring Custom MSL Shaders &amp; <code class="inline">.lamp</code> Bundles</h2>
+
+    <h3>What's Inside a <code class="inline">.lamp</code> Bundle?</h3>
+    <p>
+      Both Laminate physics corpora (<code class="inline">lam compile -target lamp</code>) and standalone Metal shaders (<code class="inline">compile_shader</code>)
+      package into self-contained <code class="inline">.lamp</code> directories that can be dragged into the Stage Hub or shared across machines:
+    </p>
+    <ul>
+      <li><code class="inline">manifest.json</code> &mdash; kernel signatures, symbolic dimensions, struct layouts, <code class="inline">@grad</code> / <code class="inline">@render</code> metadata (or shader entry/uniforms metadata).</li>
+      <li><code class="inline">plugin.dylib</code> &mdash; native ARM64 ABI dispatch shim (Laminate bundles).</li>
+      <li><code class="inline">kernels.metallib</code> &amp; <code class="inline">pso.metallib</code> &mdash; precompiled Metal IR and GPU <code class="inline">MTLBinaryArchive</code> for instant PSO loading.</li>
+    </ul>
+
+    <h3>Auto-Prepended MSL Shader Contract</h3>
+    <p>
+      Unless <code class="inline">raw: true</code> is passed, <code class="inline">compile_shader</code> and <code class="inline">open_view_shader</code> automatically
+      prepend <code class="inline">LamPaneFrame</code>, <code class="inline">lam_ray_dir(frame, gid)</code>, <code class="inline">lam_viridis(t)</code>,
+      <code class="inline">lam_coolwarm(t)</code>, and <code class="inline">lam_turbo(t)</code>. Bindings follow a simple deterministic order:
+    </p>
+    <div class="code-pane">
+      <div class="code-head">
+        <span class="lang-tag">metal &middot; agent shader contract</span>
+        <span class="meta-tag">~10 ms live compile</span>
+      </div>
+      <pre class="code-body">// Auto-prepended bindings:
+//   [[buffer(0)]]                     constant LamPaneFrame&amp; frame  (camera, dims, jitter, time, mouse)
+//   [[buffer(1)]] .. [[buffer(N)]]    your listed `buffers` in order (up to 28 buffers)
+//   [[buffer(N + 1)]]                 constant float* uniforms      (optional flat float array, up to 1024 floats)
+//   [[texture(0)]]                    texture2d&lt;float, access::write&gt; outTex (linear HDR output)
+
+kernel void shade(
+    constant LamPaneFrame&amp; frame [[buffer(0)]],
+    device const float* field    [[buffer(1)]],
+    constant float* u            [[buffer(2)]],
+    texture2d&lt;float, access::write&gt; outTex [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x &gt;= frame.dims.x || gid.y &gt;= frame.dims.y) return;
+    float3 rd = lam_ray_dir(frame, gid);
+    float3 rgb = lam_turbo(0.5f + 0.5f * rd.y) * max(0.1f, u[0]);
+    outTex.write(float4(rgb, 1.0f), gid);
+}</pre>
+    </div>
+  </section>
+
+  <!-- 8. SHORTCUTS & INTERACTION -->
+  <section id="shortcuts">
+    <h2>8. Keyboard Shortcuts &amp; Viewport Controls</h2>
+    <div class="two-col">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>App &amp; Window Shortcut</th><th>Action</th></tr></thead>
+          <tbody>
+            <tr><td><kbd>⌘0</kbd></td><td>Show / focus the Stage Hub window</td></tr>
+            <tr><td><kbd>⌘O</kbd></td><td>Open a file or 3D model (<code class="inline">.stl</code>, <code class="inline">.obj</code>, <code class="inline">.npy</code>, <code class="inline">.lamp</code>, SDF brick)</td></tr>
+            <tr><td><kbd>⌘⇧O</kbd></td><td>Add a project root folder</td></tr>
+            <tr><td><kbd>⌘S</kbd> / <kbd>⌘⇧L</kbd></td><td>Save / load session workspace (<code class="inline">.lamstage.json</code>)</td></tr>
+            <tr><td><kbd>⌘⇧T</kbd></td><td>Tile all open view windows into a clean grid</td></tr>
+            <tr><td><kbd>⌘⇧P</kbd></td><td>Capture a Retina PNG photo of the active view</td></tr>
+            <tr><td><kbd>⌘⇧R</kbd></td><td>Start / stop live H.264 MP4 video recording</td></tr>
+            <tr><td><kbd>^⌘F</kbd></td><td>Toggle native macOS Full Screen on any view</td></tr>
+            <tr><td><kbd>⌘W</kbd> / <kbd>⌘⇧W</kbd></td><td>Close active view window / close all views</td></tr>
+            <tr><td><kbd>⌘Q</kbd></td><td>Quit Lam Studio</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Viewport Mouse / Key</th><th>Action</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Left-Drag</strong></td><td>Orbit 3D camera (synced across linked views)</td></tr>
+            <tr><td><strong>Right-Drag</strong> or <kbd>⇧</kbd><strong>+Drag</strong></td><td>Pan 3D camera</td></tr>
+            <tr><td><strong>Scroll / Pinch</strong></td><td>Dolly zoom</td></tr>
+            <tr><td><strong>Double-Click</strong> or <kbd>R</kbd></td><td>Reset camera to default framing</td></tr>
+            <tr><td><kbd>⌥</kbd><strong>+Click</strong></td><td>Drop numbered probe crosshair (pixel RGBA + data XY + 3D ray)</td></tr>
+            <tr><td><kbd>⌥</kbd>+<kbd>⌫</kbd></td><td>Clear all probes from the active view</td></tr>
+            <tr><td><kbd>Space</kbd></td><td>Play / pause animated shader playback</td></tr>
+            <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Step backward / forward by 1 frame</td></tr>
+            <tr><td><kbd>0</kbd></td><td>Reset playback clock to <code class="inline">t = 0</code></td></tr>
+            <tr><td><strong>Horizontal Drag (Diff)</strong></td><td>Slide A/B split-wipe comparison curtain</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <div class="container" style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.75rem; font-size:0.85rem; color:var(--ink-subtle);">
+    <span>Lam Studio &middot; <a href="index.html" style="color:var(--accent); text-decoration:none;">Laminate Language</a> &middot; <a href="https://github.com/electricshipwrights/laminate" style="color:var(--accent); text-decoration:none;">github.com/electricshipwrights/laminate</a></span>
+    <a href="https://github.com/electricshipwrights/laminate/releases/tag/studio-latest" style="color:var(--accent); font-weight:600; text-decoration:none;">Download Lam Studio.app &rarr;</a>
+  </div>
+</footer>
+
+<script>
+(function () {
+  // Copy buttons
+  document.querySelectorAll('.btn-copy').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = document.getElementById(btn.getAttribute('data-copy'));
+      if (!target) return;
+      var text = target.textContent.trim();
+      navigator.clipboard.writeText(text).then(function () {
+        var orig = btn.textContent;
+        btn.textContent = 'Copied!';
+        btn.classList.add('copied');
+        setTimeout(function () {
+          btn.textContent = orig;
+          btn.classList.remove('copied');
+        }, 1500);
+      });
+    });
+  });
+
+  // Tab groups
+  document.querySelectorAll('.tab-bar').forEach(function (bar) {
+    var group = bar.getAttribute('data-tabgroup');
+    bar.querySelectorAll('.tab-btn').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var tab = btn.getAttribute('data-tab');
+        bar.querySelectorAll('.tab-btn').forEach(function (b) { b.classList.remove('active'); });
+        btn.classList.add('active');
+        document.querySelectorAll('.tab-panel[data-tabgroup="' + group + '"]').forEach(function (p) {
+          p.classList.toggle('active', p.getAttribute('data-tab') === tab);
+        });
+      });
+    });
+  });
+
+  // Solver category filter + search
+  var activeCat = 'all';
+  var solverSearch = document.getElementById('solver-search');
+  var solverRows = Array.from(document.querySelectorAll('#solver-table tbody tr'));
+  function filterSolvers() {
+    var q = (solverSearch ? solverSearch.value : '').trim().toLowerCase();
+    solverRows.forEach(function (row) {
+      var catOk = (activeCat === 'all') || (row.getAttribute('data-cat') === activeCat);
+      var textOk = !q || row.textContent.toLowerCase().indexOf(q) !== -1;
+      row.style.display = (catOk && textOk) ? '' : 'none';
+    });
+  }
+  document.querySelectorAll('#solver-filters .filter-pill').forEach(function (pill) {
+    pill.addEventListener('click', function () {
+      activeCat = pill.getAttribute('data-cat');
+      document.querySelectorAll('#solver-filters .filter-pill').forEach(function (p) { p.classList.remove('active'); });
+      pill.classList.add('active');
+      filterSolvers();
+    });
+  });
+  if (solverSearch) solverSearch.addEventListener('input', filterSolvers);
+
+  // Tool search
+  var toolSearch = document.getElementById('tool-search');
+  var toolRows = Array.from(document.querySelectorAll('#tool-table tbody tr'));
+  if (toolSearch) {
+    toolSearch.addEventListener('input', function () {
+      var q = toolSearch.value.trim().toLowerCase();
+      toolRows.forEach(function (row) {
+        row.style.display = (!q || row.textContent.toLowerCase().indexOf(q) !== -1) ? '' : 'none';
+      });
+    });
+  }
+})();
+</script>
+</body>
+</html>
