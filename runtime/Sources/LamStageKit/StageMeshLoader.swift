@@ -10,6 +10,28 @@ public struct StageMeshAsset: Sendable {
     public let boundsMin: SIMD3<Float>
     public let boundsMax: SIMD3<Float>
     public let sourcePath: String
+    /// True when `normalsBufferID` was auto-synthesized by `fromTriangleBuffer` and is owned by the view.
+    public let ownsNormalsBuffer: Bool
+
+    public init(
+        positionsBufferID: String,
+        normalsBufferID: String,
+        vertexCount: Int,
+        triangleCount: Int,
+        boundsMin: SIMD3<Float>,
+        boundsMax: SIMD3<Float>,
+        sourcePath: String,
+        ownsNormalsBuffer: Bool = false
+    ) {
+        self.positionsBufferID = positionsBufferID
+        self.normalsBufferID = normalsBufferID
+        self.vertexCount = vertexCount
+        self.triangleCount = triangleCount
+        self.boundsMin = boundsMin
+        self.boundsMax = boundsMax
+        self.sourcePath = sourcePath
+        self.ownsNormalsBuffer = ownsNormalsBuffer
+    }
 
     public var center: SIMD3<Float> {
         (boundsMin + boundsMax) * 0.5
@@ -169,7 +191,8 @@ public enum StageMeshLoader {
             triangleCount: triCount,
             boundsMin: bMin,
             boundsMax: bMax,
-            sourcePath: label
+            sourcePath: label,
+            ownsNormalsBuffer: needNormals
         )
     }
 
@@ -197,7 +220,12 @@ public enum StageMeshLoader {
 
         var out = Data(capacity: 84 + triCount * 50)
         var headerBytes = [UInt8](repeating: 0, count: 80)
-        let hdrStr = header ?? "Exported by Lam Studio (Laminate)"
+        var hdrStr = header ?? "Exported by Lam Studio (Laminate)"
+        // Binary STL files must never start with "solid" (many CAD importers check strncasecmp(hdr, "solid", 5) == 0).
+        let trimmedLower = hdrStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmedLower.hasPrefix("solid") {
+            hdrStr = "LamSTL " + hdrStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let utf8 = Array(hdrStr.utf8.prefix(80))
         for i in 0..<utf8.count { headerBytes[i] = utf8[i] }
         out.append(contentsOf: headerBytes)

@@ -650,6 +650,21 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.frameSlots = try (0..<Self.maxInFlightFrames).map { _ in try FrameSlot(device: device) }
     }
 
+    deinit {
+        if case .mesh(let old) = content, old.ownsNormalsBuffer {
+            _ = buffers.dispose(id: old.normalsBufferID)
+        }
+    }
+
+    private func ownedNormalsToDisposeLocked(old: StageViewContent, replacingWith newMesh: StageMeshAsset? = nil) -> String? {
+        if case .mesh(let oldMesh) = old,
+           oldMesh.ownsNormalsBuffer,
+           oldMesh.normalsBufferID != newMesh?.normalsBufferID {
+            return oldMesh.normalsBufferID
+        }
+        return nil
+    }
+
     // MARK: - State Updates
 
     public func setKernel(
@@ -668,6 +683,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             throw LamHostError.invalidRequest("Kernel '\(binding.kernel)' has no @render metadata; pass 'render' override")
         }
         lock.lock()
+        let disposeNrm = ownedNormalsToDisposeLocked(old: self.content)
         self.content = .kernel(binding: binding, cameraPaths: cameraPaths)
         if let cam = camera {
             self.camera = cam
@@ -684,6 +700,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.needsRender = true
         self.needsComposite = true
         lock.unlock()
+        if let disposeNrm { _ = buffers.dispose(id: disposeNrm) }
         notifyUIStateChanged()
     }
 
@@ -694,6 +711,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         hud: StageHudSpec? = nil
     ) {
         lock.lock()
+        let disposeNrm = ownedNormalsToDisposeLocked(old: self.content)
         self.content = .shader(shader)
         if let cam = camera {
             self.camera = cam
@@ -710,6 +728,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.needsRender = true
         self.needsComposite = true
         lock.unlock()
+        if let disposeNrm { _ = buffers.dispose(id: disposeNrm) }
         notifyUIStateChanged()
     }
 
@@ -720,6 +739,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         hud: StageHudSpec? = nil
     ) {
         lock.lock()
+        let disposeNrm = ownedNormalsToDisposeLocked(old: self.content, replacingWith: mesh)
         self.content = .mesh(mesh)
         let framedCam = camera ?? StageOrbitCamera(
             target: mesh.center,
@@ -749,11 +769,13 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.needsRender = true
         self.needsComposite = true
         lock.unlock()
+        if let disposeNrm { _ = buffers.dispose(id: disposeNrm) }
         notifyUIStateChanged()
     }
 
     public func setPlot(_ spec: StagePlotSpec, hud: StageHudSpec? = nil) {
         lock.lock()
+        let disposeNrm = ownedNormalsToDisposeLocked(old: self.content)
         self.content = .plot(spec)
         if let h = hud {
             self.hud = h
@@ -765,6 +787,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.needsRender = true
         self.needsComposite = true
         lock.unlock()
+        if let disposeNrm { _ = buffers.dispose(id: disposeNrm) }
         notifyUIStateChanged()
     }
 
@@ -790,6 +813,7 @@ public final class StageViewRenderer: @unchecked Sendable {
 
     public func setDiff(_ cfg: StageDiffConfig, hud: StageHudSpec? = nil) {
         lock.lock()
+        let disposeNrm = ownedNormalsToDisposeLocked(old: self.content)
         self.content = .diff(cfg)
         if let h = hud {
             self.hud = h
@@ -803,6 +827,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.needsRender = true
         self.needsComposite = true
         lock.unlock()
+        if let disposeNrm { _ = buffers.dispose(id: disposeNrm) }
         notifyUIStateChanged()
     }
 
