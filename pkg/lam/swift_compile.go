@@ -3071,40 +3071,129 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 			e := encVar(sub)
 			fmt.Fprintf(sb, "%slet _mLen: Int32 = %s\n", sub, mExpr)
 			fmt.Fprintf(sb, "%slet _pLen: Int32 = %s\n", sub, pExpr)
-			fmt.Fprintf(sb, "%slet _splitK: Int32 = _pLen > 0 ? Swift.min(%d, (_pLen + %d - 1) / %d) : 1\n", sub, st.MaxGroups, st.TGSize, st.TGSize)
-			fmt.Fprintf(sb, "%svar _rargs = SIMD3<Int32>(_mLen, _pLen, _splitK)\n", sub)
-			fmt.Fprintf(sb, "%slet _nGroups = Swift.max(1, Int(_mLen) * Int(_splitK))\n", sub)
-			fmt.Fprintf(sb, "%slet _pAcc = try _lamAllocBuffer(device: self.device, byteCount: _nGroups * %d)\n", sub, st.StateBytes)
-			fmt.Fprintf(sb, "%slet _pAct = try _lamAllocBuffer(device: self.device, byteCount: _nGroups)\n", sub)
-			fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub, e, psoIdx)
-			bIdx := 0
-			for _, bid := range st.BufIDs {
-				fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: %d)\n", sub, e, resolveBuf(bid), bIdx)
+			if st.PSO3Name != "" {
+				psoTIdx := psoIdxByName[st.PSO3Name]
+				fmt.Fprintf(sb, "%sif _mLen > 0 && _pLen > 0 && (_mLen >= %d || _pLen <= 256) {\n", sub, metalReduce2DTiledMinM)
+				sub2 := sub + "    "
+				fmt.Fprintf(sb, "%slet _nGroupsM: Int32 = (_mLen - 1) / %d + 1\n", sub2, st.TileM)
+				fmt.Fprintf(sb, "%slet _maxTilesP: Int32 = (_pLen - 1) / %d + 1\n", sub2, st.TileP)
+				fmt.Fprintf(sb, "%svar _tSplitK: Int32 = 1\n", sub2)
+				fmt.Fprintf(sb, "%sif _nGroupsM < %d && _maxTilesP > 1 && %d > 1 {\n", sub2, metalReduce2DTiledTargetTGs, st.MaxGroups)
+				fmt.Fprintf(sb, "%s    _tSplitK = Swift.max(1, Swift.min(%d, Swift.min(_maxTilesP, (%d + _nGroupsM - 1) / _nGroupsM)))\n", sub2, st.MaxGroups, metalReduce2DTiledTargetTGs)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%svar _rargs = SIMD3<Int32>(_mLen, _pLen, _tSplitK)\n", sub2)
+				fmt.Fprintf(sb, "%slet _tGroups = Int(_nGroupsM) * Int(_tSplitK)\n", sub2)
+				fmt.Fprintf(sb, "%slet _pAcc: MTLBuffer\n%slet _pAct: MTLBuffer\n", sub2, sub2)
+				fmt.Fprintf(sb, "%sif _tSplitK > 1 {\n", sub2)
+				fmt.Fprintf(sb, "%s    let _pSlots = Int(_mLen) * Int(_tSplitK)\n", sub2)
+				fmt.Fprintf(sb, "%s    _pAcc = try _lamAllocBuffer(device: self.device, byteCount: _pSlots * %d)\n", sub2, st.StateBytes)
+				fmt.Fprintf(sb, "%s    _pAct = try _lamAllocBuffer(device: self.device, byteCount: _pSlots)\n", sub2)
+				fmt.Fprintf(sb, "%s} else {\n", sub2)
+				fmt.Fprintf(sb, "%s    _pAcc = _faultBuf\n%s    _pAct = _faultBuf\n", sub2, sub2)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub2, e, psoTIdx)
+				bIdx := 0
+				for _, bid := range st.BufIDs {
+					fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: %d)\n", sub2, e, resolveBuf(bid), bIdx)
+					bIdx++
+				}
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAcc, offset: 0, index: %d)\n", sub2, e, bIdx)
 				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAct, offset: 0, index: %d)\n", sub2, e, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: %d)\n", sub2, e, resolveBuf(st.OutBufIDs[0]), bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: %d)\n", sub2, e, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: %d)\n", sub2, e, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub2, e, bIdx)
+				bIdx++
+				emitBindHostOffs(sub2, e, st.HostOffsByteOff, bIdx)
+				fmt.Fprintf(sb, "%s%s.dispatchThreadgroups(MTLSize(width: _tGroups, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub2, e, st.TileM)
+				fmt.Fprintf(sb, "%sif _tSplitK > 1 {\n", sub2)
+				fmt.Fprintf(sb, "%s    %s.setComputePipelineState(self.pipelines[%d])\n", sub2, e, pso2Idx)
+				fmt.Fprintf(sb, "%s    %s.setBuffer(_pAcc, offset: 0, index: 0)\n", sub2, e)
+				fmt.Fprintf(sb, "%s    %s.setBuffer(_pAct, offset: 0, index: 1)\n", sub2, e)
+				fmt.Fprintf(sb, "%s    %s.setBuffer(%s, offset: 0, index: 2)\n", sub2, e, resolveBuf(st.OutBufIDs[0]))
+				fmt.Fprintf(sb, "%s    %s.setBuffer(_hostBuf, offset: 0, index: 3)\n", sub2, e)
+				fmt.Fprintf(sb, "%s    %s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: 4)\n", sub2, e)
+				fmt.Fprintf(sb, "%s    %s.setBuffer(_faultBuf, offset: 0, index: 5)\n", sub2, e)
+				emitBindHostOffs(sub2+"    ", e, st.HostOffsByteOff, 6)
+				fmt.Fprintf(sb, "%s    %s.dispatchThreadgroups(MTLSize(width: Int(_mLen), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub2, e, st.MaxGroups)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%s} else {\n", sub)
+				fmt.Fprintf(sb, "%slet _splitK: Int32 = _pLen > 0 ? Swift.min(%d, (_pLen - 1) / %d + 1) : 1\n", sub2, st.MaxGroups, st.TGSize)
+				fmt.Fprintf(sb, "%svar _rargs = SIMD3<Int32>(_mLen, _pLen, _splitK)\n", sub2)
+				fmt.Fprintf(sb, "%slet _nGroups = Swift.max(1, Int(_mLen) * Int(_splitK))\n", sub2)
+				fmt.Fprintf(sb, "%slet _pAcc = try _lamAllocBuffer(device: self.device, byteCount: _nGroups * %d)\n", sub2, st.StateBytes)
+				fmt.Fprintf(sb, "%slet _pAct = try _lamAllocBuffer(device: self.device, byteCount: _nGroups)\n", sub2)
+				fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub2, e, psoIdx)
+				bIdx2 := 0
+				for _, bid := range st.BufIDs {
+					fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: %d)\n", sub2, e, resolveBuf(bid), bIdx2)
+					bIdx2++
+				}
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAcc, offset: 0, index: %d)\n", sub2, e, bIdx2)
+				bIdx2++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAct, offset: 0, index: %d)\n", sub2, e, bIdx2)
+				bIdx2++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: %d)\n", sub2, e, bIdx2)
+				bIdx2++
+				fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: %d)\n", sub2, e, bIdx2)
+				bIdx2++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub2, e, bIdx2)
+				bIdx2++
+				emitBindHostOffs(sub2, e, st.HostOffsByteOff, bIdx2)
+				fmt.Fprintf(sb, "%sif _mLen > 0 && _pLen > 0 {\n", sub2)
+				fmt.Fprintf(sb, "%s    %s.dispatchThreadgroups(MTLSize(width: _nGroups, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub2, e, st.TGSize)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub2, e, pso2Idx)
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAcc, offset: 0, index: 0)\n", sub2, e)
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAct, offset: 0, index: 1)\n", sub2, e)
+				fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: 2)\n", sub2, e, resolveBuf(st.OutBufIDs[0]))
+				fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: 3)\n", sub2, e)
+				fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: 4)\n", sub2, e)
+				fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: 5)\n", sub2, e)
+				emitBindHostOffs(sub2, e, st.HostOffsByteOff, 6)
+				fmt.Fprintf(sb, "%s%s.dispatchThreadgroups(MTLSize(width: Swift.max(1, Int(_mLen)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub2, e, st.MaxGroups)
+				fmt.Fprintf(sb, "%s}\n", sub)
+			} else {
+				fmt.Fprintf(sb, "%slet _splitK: Int32 = _pLen > 0 ? Swift.min(%d, (_pLen + %d - 1) / %d) : 1\n", sub, st.MaxGroups, st.TGSize, st.TGSize)
+				fmt.Fprintf(sb, "%svar _rargs = SIMD3<Int32>(_mLen, _pLen, _splitK)\n", sub)
+				fmt.Fprintf(sb, "%slet _nGroups = Swift.max(1, Int(_mLen) * Int(_splitK))\n", sub)
+				fmt.Fprintf(sb, "%slet _pAcc = try _lamAllocBuffer(device: self.device, byteCount: _nGroups * %d)\n", sub, st.StateBytes)
+				fmt.Fprintf(sb, "%slet _pAct = try _lamAllocBuffer(device: self.device, byteCount: _nGroups)\n", sub)
+				fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub, e, psoIdx)
+				bIdx := 0
+				for _, bid := range st.BufIDs {
+					fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: %d)\n", sub, e, resolveBuf(bid), bIdx)
+					bIdx++
+				}
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAcc, offset: 0, index: %d)\n", sub, e, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAct, offset: 0, index: %d)\n", sub, e, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: %d)\n", sub, e, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: %d)\n", sub, e, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub, e, bIdx)
+				bIdx++
+				emitBindHostOffs(sub, e, st.HostOffsByteOff, bIdx)
+				fmt.Fprintf(sb, "%sif _mLen > 0 && _pLen > 0 {\n", sub)
+				fmt.Fprintf(sb, "%s    %s.dispatchThreadgroups(MTLSize(width: _nGroups, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, e, st.TGSize)
+				fmt.Fprintf(sb, "%s}\n", sub)
+				fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub, e, pso2Idx)
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAcc, offset: 0, index: 0)\n", sub, e)
+				fmt.Fprintf(sb, "%s%s.setBuffer(_pAct, offset: 0, index: 1)\n", sub, e)
+				fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: 2)\n", sub, e, resolveBuf(st.OutBufIDs[0]))
+				fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: 3)\n", sub, e)
+				fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: 4)\n", sub, e)
+				fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: 5)\n", sub, e)
+				emitBindHostOffs(sub, e, st.HostOffsByteOff, 6)
+				fmt.Fprintf(sb, "%s%s.dispatchThreadgroups(MTLSize(width: Swift.max(1, Int(_mLen)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, e, st.MaxGroups)
 			}
-			fmt.Fprintf(sb, "%s%s.setBuffer(_pAcc, offset: 0, index: %d)\n", sub, e, bIdx)
-			bIdx++
-			fmt.Fprintf(sb, "%s%s.setBuffer(_pAct, offset: 0, index: %d)\n", sub, e, bIdx)
-			bIdx++
-			fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: %d)\n", sub, e, bIdx)
-			bIdx++
-			fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: %d)\n", sub, e, bIdx)
-			bIdx++
-			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: %d)\n", sub, e, bIdx)
-			bIdx++
-			emitBindHostOffs(sub, e, st.HostOffsByteOff, bIdx)
-			fmt.Fprintf(sb, "%sif _mLen > 0 && _pLen > 0 {\n", sub)
-			fmt.Fprintf(sb, "%s    %s.dispatchThreadgroups(MTLSize(width: _nGroups, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, e, st.TGSize)
-			fmt.Fprintf(sb, "%s}\n", sub)
-			fmt.Fprintf(sb, "%s%s.setComputePipelineState(self.pipelines[%d])\n", sub, e, pso2Idx)
-			fmt.Fprintf(sb, "%s%s.setBuffer(_pAcc, offset: 0, index: 0)\n", sub, e)
-			fmt.Fprintf(sb, "%s%s.setBuffer(_pAct, offset: 0, index: 1)\n", sub, e)
-			fmt.Fprintf(sb, "%s%s.setBuffer(%s, offset: 0, index: 2)\n", sub, e, resolveBuf(st.OutBufIDs[0]))
-			fmt.Fprintf(sb, "%s%s.setBuffer(_hostBuf, offset: 0, index: 3)\n", sub, e)
-			fmt.Fprintf(sb, "%s%s.setBytes(&_rargs, length: MemoryLayout<SIMD3<Int32>>.size, index: 4)\n", sub, e)
-			fmt.Fprintf(sb, "%s%s.setBuffer(_faultBuf, offset: 0, index: 5)\n", sub, e)
-			emitBindHostOffs(sub, e, st.HostOffsByteOff, 6)
-			fmt.Fprintf(sb, "%s%s.dispatchThreadgroups(MTLSize(width: Swift.max(1, Int(_mLen)), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub, e, st.MaxGroups)
 			fmt.Fprintf(sb, "%s}\n", indent)
 
 		case swiftStageLuSolve:

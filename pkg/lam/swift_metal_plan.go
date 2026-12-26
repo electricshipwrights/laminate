@@ -80,6 +80,7 @@ type swiftStageDispatch struct {
 	Kind       swiftStageKind
 	PSOName    string
 	PSO2Name   string   // used by `inject2` and `reduce2d`
+	PSO3Name   string   // optional cooperative threadgroup-tiled `reduce2d` kernel (`_tiled`)
 	BufIDs          []string // physical `BufID`s bound sequentially starting at `[[buffer(0)]]` (or after `_hs` for `host1`)
 	OutBufIDs       []string // output physical `BufID`s bound right after `BufIDs`
 	HostOffsByteOff int      // byte offset into module `offTableBuf` (`device const int* _offs`), or -1 if unused
@@ -87,6 +88,8 @@ type swiftStageDispatch struct {
 	InnerDim   LayDim   // `reduce2d` inner `P` dimension
 	TGSize     int      // threadgroup width for `inject2` / `reduce2d` pass 1
 	MaxGroups  int      // pass-2 threadgroup width (`maxGroups` for `inject2`, `maxSplitK` for `reduce2d`)
+	TileM      int      // outer-row threadgroup width for tiled `reduce2d`
+	TileP      int      // inner threadgroup SRAM tile width for tiled `reduce2d`
 	StateBytes int      // partial accumulator element byte stride for `inject2` / `reduce2d`
 
 	// Phase 2 solver fields:
@@ -142,28 +145,30 @@ type swiftKernelMetalPlan struct {
 }
 
 type swiftMetalModuleBuilder struct {
-	mslReg         *layCTypeReg
-	usesDF64       bool
-	constDecls     []string
-	seenConstDecl  map[string]bool
-	extraStructs   []string
-	kernels        []string
-	allStageNames  []string
-	psoIdxByName   map[string]int
-	stageDedup     map[string]string
-	stagePairDedup map[string][2]string
-	offTableWords  []int32
-	offTableDedup  map[string]int
+	mslReg           *layCTypeReg
+	usesDF64         bool
+	constDecls       []string
+	seenConstDecl    map[string]bool
+	extraStructs     []string
+	kernels          []string
+	allStageNames    []string
+	psoIdxByName     map[string]int
+	stageDedup       map[string]string
+	stagePairDedup   map[string][2]string
+	stageTripleDedup map[string][3]string
+	offTableWords    []int32
+	offTableDedup    map[string]int
 }
 
 func newSwiftMetalModuleBuilder() *swiftMetalModuleBuilder {
 	return &swiftMetalModuleBuilder{
-		mslReg:         newLayCTypeReg(TargetMetal),
-		seenConstDecl:  map[string]bool{},
-		psoIdxByName:   map[string]int{},
-		stageDedup:     map[string]string{},
-		stagePairDedup: map[string][2]string{},
-		offTableDedup:  map[string]int{},
+		mslReg:           newLayCTypeReg(TargetMetal),
+		seenConstDecl:    map[string]bool{},
+		psoIdxByName:     map[string]int{},
+		stageDedup:       map[string]string{},
+		stagePairDedup:   map[string][2]string{},
+		stageTripleDedup: map[string][3]string{},
+		offTableDedup:    map[string]int{},
 	}
 }
 
@@ -292,6 +297,41 @@ func (b *swiftMetalModuleBuilder) addDedupKernelPair(kBase, combinedWithPlacehol
 	b.kernels = append(b.kernels, finalCode)
 	b.stagePairDedup[key] = [2]string{p1Name, p2Name}
 	return p1Name, p2Name
+}
+
+func (b *swiftMetalModuleBuilder) addDedupKernelTriple(kBase, combinedWithPlaceholder string, constDecls []string) (string, string, string) {
+	var keyBuf strings.Builder
+	keyBuf.WriteString(combinedWithPlaceholder)
+	keyBuf.WriteString("\n--CONSTS--\n")
+	for _, d := range constDecls {
+		keyBuf.WriteString(d)
+		keyBuf.WriteByte('\n')
+	}
+	sum := sha256.Sum256([]byte(keyBuf.String()))
+	key := hex.EncodeToString(sum[:])
+	if triple, ok := b.stageTripleDedup[key]; ok {
+		return triple[0], triple[1], triple[2]
+	}
+	finalCode := strings.ReplaceAll(combinedWithPlaceholder, swiftStagePlaceholder, kBase)
+	for _, d := range constDecls {
+		rd := strings.ReplaceAll(d, swiftStagePlaceholder, kBase)
+		if !b.seenConstDecl[rd] {
+			b.seenConstDecl[rd] = true
+			b.constDecls = append(b.constDecls, rd)
+		}
+	}
+	p1Name := kBase + "_p1"
+	p2Name := kBase + "_p2"
+	tName := kBase + "_tiled"
+	b.psoIdxByName[p1Name] = len(b.allStageNames)
+	b.allStageNames = append(b.allStageNames, p1Name)
+	b.psoIdxByName[p2Name] = len(b.allStageNames)
+	b.allStageNames = append(b.allStageNames, p2Name)
+	b.psoIdxByName[tName] = len(b.allStageNames)
+	b.allStageNames = append(b.allStageNames, tName)
+	b.kernels = append(b.kernels, finalCode)
+	b.stageTripleDedup[key] = [3]string{p1Name, p2Name, tName}
+	return p1Name, p2Name, tName
 }
 
 var reSwiftStageTok = regexp.MustCompile(`\b(_sd|_ib|_sh)(\d+)(_flt|_eflt)?\b`)
@@ -869,6 +909,16 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 			localStages = append(localStages, p2)
 		}
 		return p1, p2
+	}
+	addDedupLocalTriple := func(kBase, combinedWithPlaceholder string, constDecls []string) (string, string, string) {
+		p1, p2, pt := b.addDedupKernelTriple(kBase, combinedWithPlaceholder, constDecls)
+		for _, nm := range []string{p1, p2, pt} {
+			if !seenLocalStage[nm] {
+				seenLocalStage[nm] = true
+				localStages = append(localStages, nm)
+			}
+		}
+		return p1, p2, pt
 	}
 
 	stageCounter := 0
@@ -1643,154 +1693,409 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				}
 				views := []*LayBufView{st.OuterView, st.InnerView}
 				tgSize, maxSplitK := LayReduce2DTreeDims(st.AccShape)
+				tp := planMetalReduce2DTiling(st.OuterView, st.InnerView, outerElem, innerElem, swiftStagePlaceholder)
+				if tp.OuterDF64 || (tp.UseTiled && tp.InnerDF64) {
+					b.usesDF64 = true
+				}
 				sc := newSwiftStageCanon(plan, b.mslReg, dimOffsets, valOffsets, fltOffsets, efltOffsets, hostPreds)
 				sc.registerPhysBufs(collectViewPhysBufs(views, st.BufCaps))
 
-				comp := newCompiler(peRes.Corpus, TargetMetal)
-				comp.fnName = swiftStagePlaceholder + "_p1"
-				comp.knownConsts = peRes.KnownConsts
-				mSym, err := readLayViewElemSymWithMap(comp, b.mslReg, st.OuterView, "_m", "_rargs.x", sc.hvExpr, sc.bufExpr, sc.dimExpr)
-				if err != nil {
-					return err
+				var compOuter, compInner, compBody *compiler
+				if tp.UseTiled {
+					compOuter = newCompiler(peRes.Corpus, TargetMetal)
+					compOuter.fnName = swiftStagePlaceholder + "_outer"
+					compOuter.knownConsts = peRes.KnownConsts
+					mSymRaw, err := readLayViewElemSymWithMap(compOuter, b.mslReg, st.OuterView, "_m", "_rargs.x", sc.hvExpr, sc.bufExpr, sc.dimExpr)
+					if err != nil {
+						return err
+					}
+					if compOuter.lazyViewErr != nil {
+						return compOuter.lazyViewErr
+					}
+					outerLeaves, outerTopFaults, outerFaultMask, err := flattenWorkStructLeaves(compOuter, mSymRaw, outerElem)
+					if err != nil {
+						return err
+					}
+					if len(outerFaultMask) > 0 {
+						tp.OuterFaultMask = outerFaultMask
+						tp.OuterTy, tp.OuterDecl, tp.OuterLeaves, tp.OuterBytes, tp.OuterDF64 =
+							emitPackedMetalWorkStructWithFaults(outerElem, swiftStagePlaceholder+"_outer", outerFaultMask)
+						if tp.OuterBytes > metalReduce2DMaxOuterBytes {
+							tp.UseTiled = false
+						}
+					}
+
+					if tp.UseTiled {
+						compInner = newCompiler(peRes.Corpus, TargetMetal)
+						compInner.fnName = swiftStagePlaceholder + "_inner"
+						compInner.knownConsts = peRes.KnownConsts
+						compInner.nextConstID = compOuter.nextConstID
+						var innerLeaves []SymVal
+						var innerTopFaults []string
+						if !tp.InnerIsRange {
+							pSymRaw, err := readLayViewElemSymWithMap(compInner, b.mslReg, st.InnerView, "_pLoad", "_rargs.y", sc.hvExpr, sc.bufExpr, sc.dimExpr)
+							if err != nil {
+								return err
+							}
+							if compInner.lazyViewErr != nil {
+								return compInner.lazyViewErr
+							}
+							var innerFaultMask []bool
+							innerLeaves, innerTopFaults, innerFaultMask, err = flattenWorkStructLeaves(compInner, pSymRaw, innerElem)
+							if err != nil {
+								return err
+							}
+							if len(innerFaultMask) > 0 {
+								tp.InnerFaultMask = innerFaultMask
+								tp.InnerTy, tp.InnerDecl, tp.InnerLeaves, tp.InnerBytes, tp.InnerDF64 =
+									emitPackedMetalWorkStructWithFaults(innerElem, swiftStagePlaceholder+"_inner", innerFaultMask)
+								tp.TileP = chooseMetalReduce2DTileP(tp.InnerBytes)
+								if tp.TileP == 0 {
+									tp.UseTiled = false
+								}
+							}
+						}
+
+						if tp.UseTiled {
+							if tp.OuterBytes > 0 {
+								packLeavesToWorkStruct(compOuter, outerLeaves, tp.OuterLeaves, tp.OuterFaultMask, "_m_val")
+							}
+							var outerFaults []string
+							outerFaults = append(outerFaults, compOuter.viewFaults...)
+							outerFaults = append(outerFaults, outerTopFaults...)
+							if ofExpr := compOuter.orFaultExprs(outerFaults...); ofExpr != "" {
+								compOuter.emit("_tf |= %s;", ofExpr)
+							}
+
+							if !tp.InnerIsRange {
+								if tp.InnerBytes > 0 {
+									packLeavesToWorkStruct(compInner, innerLeaves, tp.InnerLeaves, tp.InnerFaultMask, "_in_tmp")
+								}
+								var innerFaults []string
+								innerFaults = append(innerFaults, compInner.viewFaults...)
+								innerFaults = append(innerFaults, innerTopFaults...)
+								if ifExpr := compInner.orFaultExprs(innerFaults...); ifExpr != "" {
+									compInner.emit("_tf |= %s;", ifExpr)
+								}
+							}
+
+							compBody = newCompiler(peRes.Corpus, TargetMetal)
+							compBody.fnName = swiftStagePlaceholder + "_pair"
+							compBody.knownConsts = peRes.KnownConsts
+							compBody.nextConstID = compInner.nextConstID
+							mSym := unpackWorkStructToSym("_m_val", outerElem, tp.OuterLeaves, tp.OuterFaultMask)
+							var pSym SymVal
+							if tp.InnerIsRange {
+								pSym = SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: "_in_idx"}
+							} else {
+								pSym = unpackWorkStructToSym("_in_el", innerElem, tp.InnerLeaves, tp.InnerFaultMask)
+							}
+							env := &symEnv{vars: map[string]SymVal{
+								st.BlockPars[0]: mSym,
+								st.BlockPars[1]: pSym,
+							}}
+							for i, hc := range st.HostCaps {
+								he := sc.hvExpr(hc)
+								env.vars[layHostCapParam(hc)] = readHostVarSym(compBody, he, he+"_flt", he+"_eflt", st.HostCapShapes[i])
+							}
+							for _, bc := range st.BufCaps {
+								bLen := layDimShaderExprWithMap(compBody, bc.Dim, sc.hvExpr, sc.dimExpr)
+								elSh := bc.ElemShape
+								bName := sc.bufExpr(bc.BufID)
+								env.vars[bc.VarName] = SymVal{
+									Kind:  KindArray,
+									Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
+									Arr: &SymArray{
+										LenExpr:   bLen,
+										ElemShape: elSh,
+										ElemAt: func(cc *compiler, idx string) (SymVal, error) {
+											return readGuardedLayBufElemSym(cc, b.mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
+										},
+									},
+								}
+							}
+							pairRes, err := compBody.evalBody(peRes.Body, env)
+							if err != nil {
+								return err
+							}
+							var pairLeaves []SymVal
+							if err := flattenSymScalars(compBody, pairRes, st.AccShape, &pairLeaves); err != nil {
+								return err
+							}
+							var pairFaults []string
+							pairFaults = append(pairFaults, compBody.viewFaults...)
+							if pairRes.FaultExpr != "" {
+								pairFaults = append(pairFaults, pairRes.FaultExpr)
+							}
+							compBody.emit("%s _el = {};", stateTy)
+							for k, lk := range leafKinds {
+								lv := pairLeaves[k]
+								if lv.FaultExpr != "" {
+									pairFaults = append(pairFaults, lv.FaultExpr)
+								}
+								if lk == KindZeroCot {
+									continue
+								}
+								if lk == KindFloat {
+									pairFaults = append(pairFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+								} else if lk == KindFloat64 {
+									b.usesDF64 = true
+									pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+								}
+								if lk == KindBool {
+									compBody.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
+								} else {
+									compBody.emit("_el.v%d = %s;", k, lv.Expr)
+								}
+							}
+							if pfExpr := compBody.orFaultExprs(pairFaults...); pfExpr != "" {
+								compBody.emit("_tf |= %s;", pfExpr)
+							}
+							if tp.OuterDF64 || tp.InnerDF64 ||
+								compOuter.usesDF64 || compOuter.hasHoistedDF64 ||
+								compInner.usesDF64 || compInner.hasHoistedDF64 ||
+								compBody.usesDF64 || compBody.hasHoistedDF64 {
+								b.usesDF64 = true
+							}
+						}
+					}
 				}
-				pSym, err := readLayViewElemSymWithMap(comp, b.mslReg, st.InnerView, "_p", "_rargs.y", sc.hvExpr, sc.bufExpr, sc.dimExpr)
-				if err != nil {
-					return err
-				}
-				env := &symEnv{vars: map[string]SymVal{
-					st.BlockPars[0]: mSym,
-					st.BlockPars[1]: pSym,
-				}}
-				for i, hc := range st.HostCaps {
-					he := sc.hvExpr(hc)
-					env.vars[layHostCapParam(hc)] = readHostVarSym(comp, he, he+"_flt", he+"_eflt", st.HostCapShapes[i])
-				}
-				for _, bc := range st.BufCaps {
-					bLen := layDimShaderExprWithMap(comp, bc.Dim, sc.hvExpr, sc.dimExpr)
-					elSh := bc.ElemShape
-					bName := sc.bufExpr(bc.BufID)
-					env.vars[bc.VarName] = SymVal{
-						Kind:  KindArray,
-						Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
-						Arr: &SymArray{
-							LenExpr:   bLen,
-							ElemShape: elSh,
-							ElemAt: func(cc *compiler, idx string) (SymVal, error) {
-								return readGuardedLayBufElemSym(cc, b.mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
+				if !tp.UseTiled {
+					compBody = newCompiler(peRes.Corpus, TargetMetal)
+					compBody.fnName = swiftStagePlaceholder + "_p1"
+					compBody.knownConsts = peRes.KnownConsts
+					mSym, err := readLayViewElemSymWithMap(compBody, b.mslReg, st.OuterView, "_m", "_rargs.x", sc.hvExpr, sc.bufExpr, sc.dimExpr)
+					if err != nil {
+						return err
+					}
+					pSym, err := readLayViewElemSymWithMap(compBody, b.mslReg, st.InnerView, "_p", "_rargs.y", sc.hvExpr, sc.bufExpr, sc.dimExpr)
+					if err != nil {
+						return err
+					}
+					env := &symEnv{vars: map[string]SymVal{
+						st.BlockPars[0]: mSym,
+						st.BlockPars[1]: pSym,
+					}}
+					for i, hc := range st.HostCaps {
+						he := sc.hvExpr(hc)
+						env.vars[layHostCapParam(hc)] = readHostVarSym(compBody, he, he+"_flt", he+"_eflt", st.HostCapShapes[i])
+					}
+					for _, bc := range st.BufCaps {
+						bLen := layDimShaderExprWithMap(compBody, bc.Dim, sc.hvExpr, sc.dimExpr)
+						elSh := bc.ElemShape
+						bName := sc.bufExpr(bc.BufID)
+						env.vars[bc.VarName] = SymVal{
+							Kind:  KindArray,
+							Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
+							Arr: &SymArray{
+								LenExpr:   bLen,
+								ElemShape: elSh,
+								ElemAt: func(cc *compiler, idx string) (SymVal, error) {
+									return readGuardedLayBufElemSym(cc, b.mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
+								},
 							},
-						},
+						}
 					}
-				}
-				pairRes, err := comp.evalBody(peRes.Body, env)
-				if err != nil {
-					return err
-				}
-				var pairLeaves []SymVal
-				if err := flattenSymScalars(comp, pairRes, st.AccShape, &pairLeaves); err != nil {
-					return err
-				}
-				var pairFaults []string
-				pairFaults = append(pairFaults, comp.viewFaults...)
-				if mSym.FaultExpr != "" {
-					pairFaults = append(pairFaults, mSym.FaultExpr)
-				}
-				if pSym.FaultExpr != "" {
-					pairFaults = append(pairFaults, pSym.FaultExpr)
-				}
-				if pairRes.FaultExpr != "" {
-					pairFaults = append(pairFaults, pairRes.FaultExpr)
-				}
-				comp.emit("%s _el = {};", stateTy)
-				for k, lk := range leafKinds {
-					if lk == KindZeroCot {
-						continue
+					pairRes, err := compBody.evalBody(peRes.Body, env)
+					if err != nil {
+						return err
 					}
-					lv := pairLeaves[k]
-					if lv.FaultExpr != "" {
-						pairFaults = append(pairFaults, lv.FaultExpr)
+					var pairLeaves []SymVal
+					if err := flattenSymScalars(compBody, pairRes, st.AccShape, &pairLeaves); err != nil {
+						return err
 					}
-					if lk == KindFloat {
-						pairFaults = append(pairFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
-					} else if lk == KindFloat64 {
+					var pairFaults []string
+					pairFaults = append(pairFaults, compBody.viewFaults...)
+					if mSym.FaultExpr != "" {
+						pairFaults = append(pairFaults, mSym.FaultExpr)
+					}
+					if pSym.FaultExpr != "" {
+						pairFaults = append(pairFaults, pSym.FaultExpr)
+					}
+					if pairRes.FaultExpr != "" {
+						pairFaults = append(pairFaults, pairRes.FaultExpr)
+					}
+					compBody.emit("%s _el = {};", stateTy)
+					for k, lk := range leafKinds {
+						if lk == KindZeroCot {
+							continue
+						}
+						lv := pairLeaves[k]
+						if lv.FaultExpr != "" {
+							pairFaults = append(pairFaults, lv.FaultExpr)
+						}
+						if lk == KindFloat {
+							pairFaults = append(pairFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+						} else if lk == KindFloat64 {
+							b.usesDF64 = true
+							pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+						}
+						if lk == KindBool {
+							compBody.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
+						} else {
+							compBody.emit("_el.v%d = %s;", k, lv.Expr)
+						}
+					}
+					if pfExpr := compBody.orFaultExprs(pairFaults...); pfExpr != "" {
+						compBody.emit("_tf |= %s;", pfExpr)
+					}
+					if compBody.usesDF64 || compBody.hasHoistedDF64 {
 						b.usesDF64 = true
-						pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
-					}
-					if lk == KindBool {
-						comp.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
-					} else {
-						comp.emit("_el.v%d = %s;", k, lv.Expr)
 					}
 				}
-				if pfExpr := comp.orFaultExprs(pairFaults...); pfExpr != "" {
-					comp.emit("_tf |= %s;", pfExpr)
-				}
-				if comp.usesDF64 || comp.hasHoistedDF64 {
-					b.usesDF64 = true
+
+				emitSwiftRowStore := func(cc *compiler, dstExpr, actCond, accExpr string, faultToTF bool) error {
+					initExpr := sc.hvExpr(st.InitHostVar)
+					initSym := readTypedLValToSym(cc, initExpr, st.AccShape)
+					var initLeaves []SymVal
+					if err := flattenSymScalars(cc, initSym, st.AccShape, &initLeaves); err != nil {
+						return err
+					}
+					cc.emit("%s _init_st = {};", stateTy)
+					for k, lk := range leafKinds {
+						if lk == KindZeroCot {
+							continue
+						}
+						if lk == KindBool {
+							cc.emit("_init_st.v%d = (%s) ? 1u : 0u;", k, initLeaves[k].Expr)
+						} else {
+							cc.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
+						}
+					}
+					cc.emit("%s _row_st = (%s) ? %s(_init_st, %s) : _init_st;", stateTy, actCond, addFn, accExpr)
+					rowSyms := make([]SymVal, len(leafKinds))
+					for k, lk := range leafKinds {
+						if lk == KindZeroCot {
+							rowSyms[k] = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
+						} else if lk == KindBool {
+							rowSyms[k] = SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("(_row_st.v%d != 0u)", k)}
+						} else {
+							rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
+						}
+					}
+					rIdx := 0
+					rowVal := rebuildSymFromFlatScalars(rowSyms, &rIdx, st.AccShape)
+					var stFaults []string
+					stFaults = append(stFaults, initExpr+"_flt")
+					if err := writeSymToTypedLVal(cc, dstExpr, rowVal, st.AccShape, &stFaults); err != nil {
+						return err
+					}
+					if fltExpr := cc.orFaultExprs(stFaults...); fltExpr != "" {
+						if faultToTF {
+							cc.emit("_tf |= %s;", fltExpr)
+						} else {
+							cc.emit("atomic_fetch_or_explicit(fault_bits, %s, memory_order_relaxed);", fltExpr)
+						}
+					}
+					if cc.usesDF64 {
+						b.usesDF64 = true
+					}
+					return nil
 				}
 
 				// Pass 2 (`int3 _rargs = (mLen, pLen, splitK)`):
 				compP2 := newCompiler(plan.Corpus, TargetMetal)
-				initExpr := sc.hvExpr(st.InitHostVar)
-				initSym := readTypedLValToSym(compP2, initExpr, st.AccShape)
-				var initLeaves []SymVal
-				if err := flattenSymScalars(compP2, initSym, st.AccShape, &initLeaves); err != nil {
-					return err
-				}
-				compP2.emit("%s _init_st = {};", stateTy)
-				for k, lk := range leafKinds {
-					if lk == KindZeroCot {
-						continue
-					}
-					if lk == KindBool {
-						compP2.emit("_init_st.v%d = (%s) ? 1u : 0u;", k, initLeaves[k].Expr)
-					} else {
-						compP2.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
-					}
-				}
+				p2ActCond := "_rargs.y > 0 && _tg_act[0] != 0u"
+				p2AccExpr := "_tg_acc[0]"
 				if maxSplitK == 1 {
-					compP2.emit("%s _row_st = (_rargs.y > 0 && part_act[gid_g] != 0u) ? %s(_init_st, part_acc[gid_g]) : _init_st;", stateTy, addFn)
-				} else {
-					compP2.emit("%s _row_st = (_rargs.y > 0 && _tg_act[0] != 0u) ? %s(_init_st, _tg_acc[0]) : _init_st;", stateTy, addFn)
+					p2ActCond = "_rargs.y > 0 && part_act[gid_g] != 0u"
+					p2AccExpr = "part_acc[gid_g]"
 				}
-				rowSyms := make([]SymVal, len(leafKinds))
-				for k, lk := range leafKinds {
-					if lk == KindZeroCot {
-						rowSyms[k] = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
-					} else if lk == KindBool {
-						rowSyms[k] = SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("(_row_st.v%d != 0u)", k)}
-					} else {
-						rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
-					}
-				}
-				rIdx := 0
-				rowVal := rebuildSymFromFlatScalars(rowSyms, &rIdx, st.AccShape)
-				var p2Faults []string
-				p2Faults = append(p2Faults, initExpr+"_flt")
-				if err := writeSymToTypedLVal(compP2, "out_buf[gid_g]", rowVal, st.AccShape, &p2Faults); err != nil {
+				if err := emitSwiftRowStore(compP2, "out_buf[gid_g]", p2ActCond, p2AccExpr, false); err != nil {
 					return err
 				}
-				if p2Flt := compP2.orFaultExprs(p2Faults...); p2Flt != "" {
-					compP2.emit("atomic_fetch_or_explicit(fault_bits, %s, memory_order_relaxed);", p2Flt)
-				}
-				if compP2.usesDF64 {
-					b.usesDF64 = true
+
+				var compTiledStore *compiler
+				if tp.UseTiled {
+					compTiledStore = newCompiler(plan.Corpus, TargetMetal)
+					if err := emitSwiftRowStore(compTiledStore, "out_buf[_m]", "_has != 0u", "_cur", true); err != nil {
+						return err
+					}
 				}
 
 				outerZeroLines := emitZeroLenShift3DFaultLinesMetal([]*LayBufView{st.OuterView}, sc.hvExpr, "fault_bits")
 				innerZeroLines := emitZeroLenShift3DFaultLinesMetal([]*LayBufView{st.InnerView}, sc.hvExpr, "fault_bits")
 				outerActLines := emitActiveLenShift3DFaultLinesMetal([]*LayBufView{st.OuterView}, "_rargs.x", sc.hvExpr, "fault_bits")
 				innerZeroLines2 := emitZeroLenShift3DFaultLinesMetal([]*LayBufView{st.InnerView}, sc.hvExpr, "fault_bits")
-				predExpr, mslBufParams, usedBufIDs, hostOffs := sc.finalize(
-					[]*[]string{&comp.constLines, &comp.lines, &outerZeroLines, &innerZeroLines, &outerActLines, &innerZeroLines2, &compP2.constLines, &compP2.lines},
-					[]bool{false, false, false, false, false, false, false, false},
-					0,
-					5,
-				)
+				var finBlocks []*[]string
+				var finMut []bool
+				extraSlots := 5
+				if tp.UseTiled {
+					extraSlots = 6
+					finBlocks = []*[]string{
+						&compOuter.constLines, &compOuter.lines,
+						&compInner.constLines, &compInner.lines,
+						&compBody.constLines, &compBody.lines,
+						&outerZeroLines, &innerZeroLines, &outerActLines, &innerZeroLines2,
+						&compP2.constLines, &compP2.lines,
+						&compTiledStore.constLines, &compTiledStore.lines,
+					}
+					finMut = make([]bool, len(finBlocks))
+				} else {
+					finBlocks = []*[]string{
+						&compBody.constLines, &compBody.lines,
+						&outerZeroLines, &innerZeroLines, &outerActLines, &innerZeroLines2,
+						&compP2.constLines, &compP2.lines,
+					}
+					finMut = make([]bool, len(finBlocks))
+				}
+				predExpr, mslBufParams, usedBufIDs, hostOffs := sc.finalize(finBlocks, finMut, 0, extraSlots)
+
+				// Respect Metal's 31-buffer binding limit (`_tiled` binds 6 fixed buffers + optional `_offs`).
+				tiledFixed := 6
+				if len(hostOffs) > 0 {
+					tiledFixed = 7
+				}
+				emitTiled := tp.UseTiled && (len(mslBufParams)+tiledFixed <= 31)
 
 				p1Name := swiftStagePlaceholder + "_p1"
 				p2Name := swiftStagePlaceholder + "_p2"
+				tiledName := swiftStagePlaceholder + "_tiled"
+				pairFnName := swiftStagePlaceholder + "_eval_pair"
 				var combined strings.Builder
 				combined.WriteString(stateDecl + "\n\n")
+				if tp.UseTiled && tp.OuterDecl != "" {
+					combined.WriteString(tp.OuterDecl + "\n\n")
+				}
+				if tp.UseTiled && !tp.InnerIsRange && tp.InnerDecl != "" {
+					combined.WriteString(tp.InnerDecl + "\n\n")
+				}
+
+				var helperFormals, helperCallArgs []string
+				if tp.UseTiled {
+					bufFormals, bufArgs := stripMSLBufferAttrs(mslBufParams)
+					helperFormals = append(helperFormals, bufFormals...)
+					helperCallArgs = append(helperCallArgs, bufArgs...)
+					helperFormals = append(helperFormals, "device const uchar* _hs")
+					helperCallArgs = append(helperCallArgs, "_hs")
+					if len(hostOffs) > 0 {
+						helperFormals = append(helperFormals, "device const int* _offs")
+						helperCallArgs = append(helperCallArgs, "_offs")
+					}
+					if tp.OuterBytes > 0 {
+						helperFormals = append(helperFormals, fmt.Sprintf("%s _m_val", tp.OuterTy))
+						helperCallArgs = append(helperCallArgs, "_m_val")
+					}
+					if tp.InnerIsRange {
+						helperFormals = append(helperFormals, "int _in_idx")
+					} else if tp.InnerBytes > 0 {
+						helperFormals = append(helperFormals, fmt.Sprintf("%s _in_el", tp.InnerTy))
+					}
+					helperFormals = append(helperFormals, "thread uint& _tf")
+					fmt.Fprintf(&combined, "inline %s %s(\n    %s\n) {\n", stateTy, pairFnName, strings.Join(helperFormals, ",\n    "))
+					combined.WriteString("    (void)_hs;\n")
+					if len(hostOffs) > 0 {
+						combined.WriteString("    (void)_offs;\n")
+					}
+					for _, cl := range compBody.constLines {
+						combined.WriteString(cl + "\n")
+					}
+					for _, ln := range compBody.lines {
+						combined.WriteString("    " + strings.TrimLeft(ln, " ") + "\n")
+					}
+					combined.WriteString("    return _el;\n}\n\n")
+				}
+
 				fmt.Fprintf(&combined, "kernel void %s(\n", p1Name)
 				for _, bp := range mslBufParams {
 					combined.WriteString(bp + "\n")
@@ -1821,18 +2126,56 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				if tgSize > 1 {
 					fmt.Fprintf(&combined, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, tgSize, tgSize)
 				}
-				for _, cl := range comp.constLines {
-					combined.WriteString(cl + "\n")
+				if tp.UseTiled {
+					for _, cl := range compOuter.constLines {
+						combined.WriteString(cl + "\n")
+					}
+					for _, cl := range compInner.constLines {
+						combined.WriteString(cl + "\n")
+					}
+				} else {
+					for _, cl := range compBody.constLines {
+						combined.WriteString(cl + "\n")
+					}
 				}
 				combined.WriteString("    int _m = (int)(gid_g / (uint)_rargs.z);\n    int _tile = (int)(gid_g % (uint)_rargs.z);\n")
 				fmt.Fprintf(&combined, "    int _pStart = _tile * %d + (int)tid;\n    int _pStride = _rargs.z * %d;\n", tgSize, tgSize)
 				fmt.Fprintf(&combined, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
-				combined.WriteString("    for (int _p = _pStart; _p < _rargs.y; _p += _pStride) {\n")
-				for _, ln := range comp.lines {
-					combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+				if tp.UseTiled {
+					if tp.OuterBytes > 0 {
+						fmt.Fprintf(&combined, "    %s _m_val = {};\n", tp.OuterTy)
+					}
+					combined.WriteString("    if (_pStart < _rargs.y) {\n")
+					for _, ln := range compOuter.lines {
+						combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+					}
+					combined.WriteString("    }\n")
+					combined.WriteString("    for (int _p = _pStart; _p < _rargs.y; _p += _pStride) {\n")
+					p1Args := append([]string{}, helperCallArgs...)
+					if tp.InnerIsRange {
+						p1Args = append(p1Args, "_p")
+					} else {
+						combined.WriteString("        int _pLoad = _p;\n")
+						if tp.InnerBytes > 0 {
+							fmt.Fprintf(&combined, "        %s _in_tmp = {};\n", tp.InnerTy)
+							p1Args = append(p1Args, "_in_tmp")
+						}
+						for _, ln := range compInner.lines {
+							combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+						}
+					}
+					p1Args = append(p1Args, "_tf")
+					fmt.Fprintf(&combined, "        %s _el = %s(%s);\n", stateTy, pairFnName, strings.Join(p1Args, ", "))
+					fmt.Fprintf(&combined, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
+					combined.WriteString("    }\n")
+				} else {
+					combined.WriteString("    for (int _p = _pStart; _p < _rargs.y; _p += _pStride) {\n")
+					for _, ln := range compBody.lines {
+						combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+					}
+					fmt.Fprintf(&combined, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
+					combined.WriteString("    }\n")
 				}
-				fmt.Fprintf(&combined, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
-				combined.WriteString("    }\n")
 				combined.WriteString("    if (_tf != 0u) { atomic_fetch_or_explicit(fault_bits, _tf, memory_order_relaxed); }\n")
 				if tgSize == 1 {
 					combined.WriteString("    if (tid == 0u) { part_acc[gid_g] = _cur; part_act[gid_g] = _has; }\n}\n\n")
@@ -1907,11 +2250,130 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				}
 				combined.WriteString("    }\n}")
 
-				p1Canon, p2Canon := addDedupLocalPair(kBase, combined.String(), comp.fileConstDecls)
+				if emitTiled {
+					combined.WriteString("\n\n")
+					fmt.Fprintf(&combined, "kernel void %s(\n", tiledName)
+					for _, bp := range mslBufParams {
+						combined.WriteString(bp + "\n")
+					}
+					tIdx := len(mslBufParams)
+					fmt.Fprintf(&combined, "    device %s* part_acc [[buffer(%d)]],\n", stateTy, tIdx)
+					tIdx++
+					fmt.Fprintf(&combined, "    device uchar* part_act [[buffer(%d)]],\n", tIdx)
+					tIdx++
+					fmt.Fprintf(&combined, "    device %s* out_buf [[buffer(%d)]],\n", b.mslReg.cType(st.AccShape), tIdx)
+					tIdx++
+					fmt.Fprintf(&combined, "    device const uchar* _hs [[buffer(%d)]],\n", tIdx)
+					tIdx++
+					fmt.Fprintf(&combined, "    constant int3& _rargs [[buffer(%d)]],\n", tIdx)
+					tIdx++
+					fmt.Fprintf(&combined, "    device atomic_uint* fault_bits [[buffer(%d)]],\n", tIdx)
+					tIdx++
+					if len(hostOffs) > 0 {
+						fmt.Fprintf(&combined, "    device const int* _offs [[buffer(%d)]],\n", tIdx)
+					}
+					combined.WriteString("    uint tid [[thread_position_in_threadgroup]],\n    uint gid_g [[threadgroup_position_in_grid]]\n) {\n")
+					combined.WriteString("    (void)_hs;\n")
+					if len(hostOffs) > 0 {
+						combined.WriteString("    (void)_offs;\n")
+					}
+					if predExpr != "" {
+						fmt.Fprintf(&combined, "    if (!(%s)) return;\n", predExpr)
+					}
+					combined.WriteString("    if (_rargs.x <= 0 || _rargs.y <= 0) return;\n")
+					useSharedInner := !tp.InnerIsRange && tp.InnerBytes > 0
+					if useSharedInner {
+						fmt.Fprintf(&combined, "    threadgroup %s _tg_inner[%d];\n", tp.InnerTy, tp.TileP)
+					}
+					for _, cl := range compOuter.constLines {
+						combined.WriteString(cl + "\n")
+					}
+					for _, cl := range compInner.constLines {
+						combined.WriteString(cl + "\n")
+					}
+					fmt.Fprintf(&combined, "    uint _nGroupsM = ((uint)_rargs.x + %du) / %du;\n", tp.TileM-1, tp.TileM)
+					combined.WriteString("    uint _kTile = gid_g / _nGroupsM;\n    uint _mGroup = gid_g % _nGroupsM;\n")
+					fmt.Fprintf(&combined, "    int _m = (int)(_mGroup * %du + tid);\n", tp.TileM)
+					combined.WriteString("    uint _tf = 0u;\n")
+					if tp.OuterBytes > 0 {
+						fmt.Fprintf(&combined, "    %s _m_val = {};\n", tp.OuterTy)
+					}
+					combined.WriteString("    if (_m < _rargs.x) {\n")
+					for _, ln := range compOuter.lines {
+						combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+					}
+					combined.WriteString("    }\n")
+					fmt.Fprintf(&combined, "    %s _cur = {};\n    uchar _has = 0u;\n", stateTy)
+					fmt.Fprintf(&combined, "    uint _pBaseStart = _kTile * %du;\n    uint _pBaseStride = (uint)_rargs.z * %du;\n", tp.TileP, tp.TileP)
+					combined.WriteString("    for (uint _pBase = _pBaseStart; _pBase < (uint)_rargs.y; _pBase += _pBaseStride) {\n")
+					if !tp.InnerIsRange {
+						fmt.Fprintf(&combined, "        if (tid < %du) {\n", tp.TileP)
+						combined.WriteString("            int _pLoad = (int)(_pBase + tid);\n")
+						combined.WriteString("            if (_pLoad < _rargs.y) {\n")
+						if useSharedInner {
+							fmt.Fprintf(&combined, "                %s _in_tmp = {};\n", tp.InnerTy)
+						}
+						for _, ln := range compInner.lines {
+							combined.WriteString("                " + strings.TrimLeft(ln, " ") + "\n")
+						}
+						if useSharedInner {
+							combined.WriteString("                _tg_inner[tid] = _in_tmp;\n")
+						}
+						combined.WriteString("            }\n        }\n")
+						if useSharedInner {
+							combined.WriteString("        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+						}
+					}
+					combined.WriteString("        if (_m < _rargs.x) {\n")
+					fmt.Fprintf(&combined, "            uint _rem = (uint)_rargs.y - _pBase;\n            uint _tLim = (_rem < %du) ? _rem : %du;\n", tp.TileP, tp.TileP)
+					combined.WriteString("            for (uint _k = 0u; _k < _tLim; _k++) {\n")
+					tArgs := append([]string{}, helperCallArgs...)
+					if tp.InnerIsRange {
+						tArgs = append(tArgs, "(int)(_pBase + _k)")
+					} else if useSharedInner {
+						fmt.Fprintf(&combined, "                const %s _in_el = _tg_inner[_k];\n", tp.InnerTy)
+						tArgs = append(tArgs, "_in_el")
+					}
+					tArgs = append(tArgs, "_tf")
+					fmt.Fprintf(&combined, "                %s _el = %s(%s);\n", stateTy, pairFnName, strings.Join(tArgs, ", "))
+					fmt.Fprintf(&combined, "                if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
+					combined.WriteString("            }\n        }\n")
+					if useSharedInner {
+						combined.WriteString("        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+					}
+					combined.WriteString("    }\n")
+					combined.WriteString("    if (_m < _rargs.x) {\n")
+					combined.WriteString("        if (_rargs.z == 1) {\n")
+					for _, cl := range compTiledStore.constLines {
+						combined.WriteString("            " + strings.TrimSpace(cl) + "\n")
+					}
+					for _, ln := range compTiledStore.lines {
+						combined.WriteString("            " + strings.TrimLeft(ln, " ") + "\n")
+					}
+					combined.WriteString("        } else {\n")
+					combined.WriteString("            uint _outSlot = (uint)_m * (uint)_rargs.z + _kTile;\n")
+					combined.WriteString("            part_acc[_outSlot] = _cur;\n            part_act[_outSlot] = _has;\n")
+					combined.WriteString("        }\n    }\n")
+					combined.WriteString("    if (_tf != 0u) { atomic_fetch_or_explicit(fault_bits, _tf, memory_order_relaxed); }\n}")
+				}
+
+				var allConstDecls []string
+				if tp.UseTiled {
+					allConstDecls = mergeDedupStrings(compOuter.fileConstDecls, compInner.fileConstDecls, compBody.fileConstDecls, compP2.fileConstDecls, compTiledStore.fileConstDecls)
+				} else {
+					allConstDecls = mergeDedupStrings(compBody.fileConstDecls, compP2.fileConstDecls)
+				}
+				var p1Canon, p2Canon, tCanon string
+				if emitTiled {
+					p1Canon, p2Canon, tCanon = addDedupLocalTriple(kBase, combined.String(), allConstDecls)
+				} else {
+					p1Canon, p2Canon = addDedupLocalPair(kBase, combined.String(), allConstDecls)
+				}
 				dispatches = append(dispatches, swiftStageDispatch{
 					Kind:            swiftStageReduce2D,
 					PSOName:         p1Canon,
 					PSO2Name:        p2Canon,
+					PSO3Name:        tCanon,
 					BufIDs:          usedBufIDs,
 					OutBufIDs:       []string{st.OutBufID},
 					HostOffsByteOff: b.internHostOffs(hostOffs),
@@ -1919,6 +2381,8 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 					InnerDim:        st.InnerView.Dim,
 					TGSize:          tgSize,
 					MaxGroups:       maxSplitK,
+					TileM:           tp.TileM,
+					TileP:           tp.TileP,
 					StateBytes:      8 * (len(leafKinds) + 1),
 				})
 

@@ -78,7 +78,7 @@ func flattenSymScalars(comp *compiler, v SymVal, s Shape, out *[]SymVal) error {
 	}
 	switch s.Kind {
 	case KindZeroCot:
-		*out = append(*out, SymVal{Kind: KindZeroCot, Shape: s})
+		*out = append(*out, SymVal{Kind: KindZeroCot, Shape: s, FaultExpr: v.FaultExpr})
 	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool:
 		*out = append(*out, comp.ensureScalarBound(v))
 	case KindPair:
@@ -110,8 +110,9 @@ func rebuildSymFromFlatScalars(leaves []SymVal, idx *int, s Shape) SymVal {
 	s = DefaultConcreteShape(s)
 	switch s.Kind {
 	case KindZeroCot:
+		lv := leaves[*idx]
 		*idx++
-		return SymVal{Kind: KindZeroCot, Shape: s}
+		return SymVal{Kind: KindZeroCot, Shape: s, FaultExpr: lv.FaultExpr}
 	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool:
 		lv := leaves[*idx]
 		*idx++
@@ -1248,6 +1249,45 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 		mslStagePairDedup[key] = [2]int{pso1, pso2}
 		return pso1, pso2
 	}
+	mslStageTripleDedup := map[string][3]int{}
+	registerDedupMetalStageTriple := func(kBase, combinedWithPlaceholder string, constDecls []string) (int, int, int) {
+		const placeholder = "__LAM_MTL_STAGE__"
+		var keyBuf strings.Builder
+		keyBuf.WriteString(combinedWithPlaceholder)
+		keyBuf.WriteString("\n--CONSTS--\n")
+		for _, d := range constDecls {
+			keyBuf.WriteString(d)
+			keyBuf.WriteByte('\n')
+		}
+		sum := sha256.Sum256([]byte(keyBuf.String()))
+		key := hex.EncodeToString(sum[:])
+		if triple, ok := mslStageTripleDedup[key]; ok {
+			return triple[0], triple[1], triple[2]
+		}
+		finalKS := strings.ReplaceAll(combinedWithPlaceholder, placeholder, kBase)
+		for _, d := range constDecls {
+			rd := strings.ReplaceAll(d, placeholder, kBase)
+			if !seenMSLConst[rd] {
+				seenMSLConst[rd] = true
+				mslConstDecls = append(mslConstDecls, rd)
+			}
+		}
+		p1Name := kBase + "_p1"
+		p2Name := kBase + "_p2"
+		tName := kBase + "_tiled"
+		pso1 := len(stageNames)
+		stageNames = append(stageNames, p1Name)
+		psoIdxByName[p1Name] = pso1
+		pso2 := len(stageNames)
+		stageNames = append(stageNames, p2Name)
+		psoIdxByName[p2Name] = pso2
+		psoT := len(stageNames)
+		stageNames = append(stageNames, tName)
+		psoIdxByName[tName] = psoT
+		mslKernels = append(mslKernels, finalKS)
+		mslStageTripleDedup[key] = [3]int{pso1, pso2, psoT}
+		return pso1, pso2, psoT
+	}
 
 	var hostHelpers []string
 	hostHelperDedup := map[string]string{}
@@ -1503,7 +1543,7 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 				ensureMTLBufAllocated(indent, st.OutBufID, st.AccShape, st.OuterView.Dim)
 				stageCounter++
 				kBase := fmt.Sprintf("%s_r2d%d", fnName, stageCounter)
-				hostDisp, df64MSL, err := buildMetalReduce2DStage(plan, st, mslReg, hostReg, kBase, registerDedupMetalStagePair)
+				hostDisp, df64MSL, err := buildMetalReduce2DStage(plan, st, mslReg, hostReg, kBase, registerDedupMetalStagePair, registerDedupMetalStageTriple)
 				if err != nil {
 					return err
 				}
@@ -2994,6 +3034,7 @@ func buildMetalReduce2DStage(
 	mslReg, hostReg *layCTypeReg,
 	kBase string,
 	registerStagePair func(kBase, combinedWithPlaceholder string, constDecls []string) (int, int),
+	registerStageTriple func(kBase, combinedWithPlaceholder string, constDecls []string) (int, int, int),
 ) (hostLines []string, mslUsesDF64 bool, err error) {
 	allowZero := plan.Corpus != nil && plan.Corpus.Dialect == ast.DialectScala
 	outerElem := DefaultConcreteShape(st.OuterView.ElemShape)
@@ -3020,158 +3061,392 @@ func buildMetalReduce2DStage(
 	mExprHost := layDimCExpr(st.OuterView.Dim, func(hv string) string { return hv })
 	pExprHost := layDimCExpr(st.InnerView.Dim, func(hv string) string { return hv })
 	tgSize, maxSplitK := LayReduce2DTreeDims(st.AccShape)
+	tp := planMetalReduce2DTiling(st.OuterView, st.InnerView, outerElem, innerElem, placeholder)
+	if tp.OuterDF64 || (tp.UseTiled && tp.InnerDF64) {
+		mslUsesDF64 = true
+	}
 
-	comp := newCompiler(peRes.Corpus, TargetMetal)
-	comp.fnName = placeholder + "_p1"
-	comp.knownConsts = peRes.KnownConsts
-	mSym, err := readLayViewElemSymWithMap(comp, mslReg, st.OuterView, "_m", "_args._mLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
-	if err != nil {
-		return nil, false, err
+	var compOuter, compInner, compBody *compiler
+	if tp.UseTiled {
+		// Cooperative threadgroup-tiled path: hoist OuterView[_m] into `_m_val`, cooperatively
+		// load InnerView[_pLoad] into `threadgroup _tg_inner[TILE_P]`, and share one `inline`
+		// pair-evaluation helper across both `_tiled` and the tiny-M `_p1` fallback.
+		compOuter = newCompiler(peRes.Corpus, TargetMetal)
+		compOuter.fnName = placeholder + "_outer"
+		compOuter.knownConsts = peRes.KnownConsts
+		mSymRaw, err := readLayViewElemSymWithMap(compOuter, mslReg, st.OuterView, "_m", "_args._mLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
+		if err != nil {
+			return nil, false, err
+		}
+		if compOuter.lazyViewErr != nil {
+			return nil, false, compOuter.lazyViewErr
+		}
+		outerLeaves, outerTopFaults, outerFaultMask, err := flattenWorkStructLeaves(compOuter, mSymRaw, outerElem)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(outerFaultMask) > 0 {
+			tp.OuterFaultMask = outerFaultMask
+			tp.OuterTy, tp.OuterDecl, tp.OuterLeaves, tp.OuterBytes, tp.OuterDF64 =
+				emitPackedMetalWorkStructWithFaults(outerElem, placeholder+"_outer", outerFaultMask)
+			if tp.OuterBytes > metalReduce2DMaxOuterBytes {
+				tp.UseTiled = false
+			}
+		}
+
+		if tp.UseTiled {
+			compInner = newCompiler(peRes.Corpus, TargetMetal)
+			compInner.fnName = placeholder + "_inner"
+			compInner.knownConsts = peRes.KnownConsts
+			compInner.nextConstID = compOuter.nextConstID
+			var innerLeaves []SymVal
+			var innerTopFaults []string
+			if !tp.InnerIsRange {
+				pSymRaw, err := readLayViewElemSymWithMap(compInner, mslReg, st.InnerView, "_pLoad", "_args._pLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
+				if err != nil {
+					return nil, false, err
+				}
+				if compInner.lazyViewErr != nil {
+					return nil, false, compInner.lazyViewErr
+				}
+				var innerFaultMask []bool
+				innerLeaves, innerTopFaults, innerFaultMask, err = flattenWorkStructLeaves(compInner, pSymRaw, innerElem)
+				if err != nil {
+					return nil, false, err
+				}
+				if len(innerFaultMask) > 0 {
+					tp.InnerFaultMask = innerFaultMask
+					tp.InnerTy, tp.InnerDecl, tp.InnerLeaves, tp.InnerBytes, tp.InnerDF64 =
+						emitPackedMetalWorkStructWithFaults(innerElem, placeholder+"_inner", innerFaultMask)
+					tp.TileP = chooseMetalReduce2DTileP(tp.InnerBytes)
+					if tp.TileP == 0 {
+						tp.UseTiled = false
+					}
+				}
+			}
+
+			if tp.UseTiled {
+				if tp.OuterBytes > 0 {
+					packLeavesToWorkStruct(compOuter, outerLeaves, tp.OuterLeaves, tp.OuterFaultMask, "_m_val")
+				}
+				var outerFaults []string
+				outerFaults = append(outerFaults, compOuter.viewFaults...)
+				outerFaults = append(outerFaults, outerTopFaults...)
+				if ofExpr := compOuter.orFaultExprs(outerFaults...); ofExpr != "" {
+					compOuter.emit("_tf |= %s;", ofExpr)
+				}
+
+				if !tp.InnerIsRange {
+					if tp.InnerBytes > 0 {
+						packLeavesToWorkStruct(compInner, innerLeaves, tp.InnerLeaves, tp.InnerFaultMask, "_in_tmp")
+					}
+					var innerFaults []string
+					innerFaults = append(innerFaults, compInner.viewFaults...)
+					innerFaults = append(innerFaults, innerTopFaults...)
+					if ifExpr := compInner.orFaultExprs(innerFaults...); ifExpr != "" {
+						compInner.emit("_tf |= %s;", ifExpr)
+					}
+				}
+
+				compBody = newCompiler(peRes.Corpus, TargetMetal)
+				compBody.fnName = placeholder + "_pair"
+				compBody.knownConsts = peRes.KnownConsts
+				compBody.nextConstID = compInner.nextConstID
+				mSym := unpackWorkStructToSym("_m_val", outerElem, tp.OuterLeaves, tp.OuterFaultMask)
+				var pSym SymVal
+				if tp.InnerIsRange {
+					pSym = SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: "_in_idx"}
+				} else {
+					pSym = unpackWorkStructToSym("_in_el", innerElem, tp.InnerLeaves, tp.InnerFaultMask)
+				}
+				env := &symEnv{vars: map[string]SymVal{
+					st.BlockPars[0]: mSym,
+					st.BlockPars[1]: pSym,
+				}}
+				for i, hc := range st.HostCaps {
+					hExpr := mc.hvExpr(hc)
+					env.vars[layHostCapParam(hc)] = readHostVarSym(compBody, hExpr, hExpr+"_flt", hExpr+"_eflt", st.HostCapShapes[i])
+				}
+				for _, bc := range st.BufCaps {
+					bLen := layDimShaderExprWithMap(compBody, bc.Dim, mc.hvExpr, mc.dimExpr)
+					elSh := bc.ElemShape
+					bName := mc.bufExpr(bc.BufID)
+					env.vars[bc.VarName] = SymVal{
+						Kind:  KindArray,
+						Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
+						Arr: &SymArray{
+							Len:       bc.Dim.Concrete,
+							LenExpr:   bLen,
+							ElemShape: elSh,
+							ElemAt: func(cc *compiler, idx string) (SymVal, error) {
+								return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
+							},
+						},
+					}
+				}
+				pairRes, err := compBody.evalBody(peRes.Body, env)
+				if err != nil {
+					return nil, false, err
+				}
+				var pairLeaves []SymVal
+				if err := flattenSymScalars(compBody, pairRes, st.AccShape, &pairLeaves); err != nil {
+					return nil, false, err
+				}
+				var pairFaults []string
+				pairFaults = append(pairFaults, compBody.viewFaults...)
+				if pairRes.FaultExpr != "" {
+					pairFaults = append(pairFaults, pairRes.FaultExpr)
+				}
+				compBody.emit("%s _el = {};", stateTy)
+				for k, lk := range leafKinds {
+					lv := pairLeaves[k]
+					if lv.FaultExpr != "" {
+						pairFaults = append(pairFaults, lv.FaultExpr)
+					}
+					if lk == KindZeroCot {
+						continue
+					}
+					if lk == KindFloat {
+						pairFaults = append(pairFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+					} else if lk == KindFloat64 {
+						mslUsesDF64 = true
+						pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+					}
+					if lk == KindBool {
+						compBody.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
+					} else {
+						compBody.emit("_el.v%d = %s;", k, lv.Expr)
+					}
+				}
+				if pfExpr := compBody.orFaultExprs(pairFaults...); pfExpr != "" {
+					compBody.emit("_tf |= %s;", pfExpr)
+				}
+				if tp.OuterDF64 || tp.InnerDF64 ||
+					compOuter.usesDF64 || compOuter.hasHoistedDF64 ||
+					compInner.usesDF64 || compInner.hasHoistedDF64 ||
+					compBody.usesDF64 || compBody.hasHoistedDF64 {
+					mslUsesDF64 = true
+				}
+			}
+		}
 	}
-	pSym, err := readLayViewElemSymWithMap(comp, mslReg, st.InnerView, "_p", "_args._pLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
-	if err != nil {
-		return nil, false, err
-	}
-	env := &symEnv{vars: map[string]SymVal{
-		st.BlockPars[0]: mSym,
-		st.BlockPars[1]: pSym,
-	}}
-	for i, hc := range st.HostCaps {
-		hExpr := mc.hvExpr(hc)
-		env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hExpr, hExpr+"_flt", hExpr+"_eflt", st.HostCapShapes[i])
-	}
-	for _, bc := range st.BufCaps {
-		bLen := layDimShaderExprWithMap(comp, bc.Dim, mc.hvExpr, mc.dimExpr)
-		elSh := bc.ElemShape
-		bName := mc.bufExpr(bc.BufID)
-		env.vars[bc.VarName] = SymVal{
-			Kind:  KindArray,
-			Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
-			Arr: &SymArray{
-				Len:       bc.Dim.Concrete,
-				LenExpr:   bLen,
-				ElemShape: elSh,
-				ElemAt: func(cc *compiler, idx string) (SymVal, error) {
-					return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
+	if !tp.UseTiled {
+		compBody = newCompiler(peRes.Corpus, TargetMetal)
+		compBody.fnName = placeholder + "_p1"
+		compBody.knownConsts = peRes.KnownConsts
+		mSym, err := readLayViewElemSymWithMap(compBody, mslReg, st.OuterView, "_m", "_args._mLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
+		if err != nil {
+			return nil, false, err
+		}
+		pSym, err := readLayViewElemSymWithMap(compBody, mslReg, st.InnerView, "_p", "_args._pLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
+		if err != nil {
+			return nil, false, err
+		}
+		env := &symEnv{vars: map[string]SymVal{
+			st.BlockPars[0]: mSym,
+			st.BlockPars[1]: pSym,
+		}}
+		for i, hc := range st.HostCaps {
+			hExpr := mc.hvExpr(hc)
+			env.vars[layHostCapParam(hc)] = readHostVarSym(compBody, hExpr, hExpr+"_flt", hExpr+"_eflt", st.HostCapShapes[i])
+		}
+		for _, bc := range st.BufCaps {
+			bLen := layDimShaderExprWithMap(compBody, bc.Dim, mc.hvExpr, mc.dimExpr)
+			elSh := bc.ElemShape
+			bName := mc.bufExpr(bc.BufID)
+			env.vars[bc.VarName] = SymVal{
+				Kind:  KindArray,
+				Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
+				Arr: &SymArray{
+					Len:       bc.Dim.Concrete,
+					LenExpr:   bLen,
+					ElemShape: elSh,
+					ElemAt: func(cc *compiler, idx string) (SymVal, error) {
+						return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
+					},
 				},
-			},
+			}
 		}
-	}
-	pairRes, err := comp.evalBody(peRes.Body, env)
-	if err != nil {
-		return nil, false, err
-	}
-	var pairLeaves []SymVal
-	if err := flattenSymScalars(comp, pairRes, st.AccShape, &pairLeaves); err != nil {
-		return nil, false, err
-	}
-	var pairFaults []string
-	pairFaults = append(pairFaults, comp.viewFaults...)
-	if mSym.FaultExpr != "" {
-		pairFaults = append(pairFaults, mSym.FaultExpr)
-	}
-	if pSym.FaultExpr != "" {
-		pairFaults = append(pairFaults, pSym.FaultExpr)
-	}
-	if pairRes.FaultExpr != "" {
-		pairFaults = append(pairFaults, pairRes.FaultExpr)
-	}
-	comp.emit("%s _el = {};", stateTy)
-	for k, lk := range leafKinds {
-		if lk == KindZeroCot {
-			continue
+		pairRes, err := compBody.evalBody(peRes.Body, env)
+		if err != nil {
+			return nil, false, err
 		}
-		lv := pairLeaves[k]
-		if lv.FaultExpr != "" {
-			pairFaults = append(pairFaults, lv.FaultExpr)
+		var pairLeaves []SymVal
+		if err := flattenSymScalars(compBody, pairRes, st.AccShape, &pairLeaves); err != nil {
+			return nil, false, err
 		}
-		if lk == KindFloat {
-			pairFaults = append(pairFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
-		} else if lk == KindFloat64 {
+		var pairFaults []string
+		pairFaults = append(pairFaults, compBody.viewFaults...)
+		if mSym.FaultExpr != "" {
+			pairFaults = append(pairFaults, mSym.FaultExpr)
+		}
+		if pSym.FaultExpr != "" {
+			pairFaults = append(pairFaults, pSym.FaultExpr)
+		}
+		if pairRes.FaultExpr != "" {
+			pairFaults = append(pairFaults, pairRes.FaultExpr)
+		}
+		compBody.emit("%s _el = {};", stateTy)
+		for k, lk := range leafKinds {
+			if lk == KindZeroCot {
+				continue
+			}
+			lv := pairLeaves[k]
+			if lv.FaultExpr != "" {
+				pairFaults = append(pairFaults, lv.FaultExpr)
+			}
+			if lk == KindFloat {
+				pairFaults = append(pairFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+			} else if lk == KindFloat64 {
+				mslUsesDF64 = true
+				pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+			}
+			if lk == KindBool {
+				compBody.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
+			} else {
+				compBody.emit("_el.v%d = %s;", k, lv.Expr)
+			}
+		}
+		if pfExpr := compBody.orFaultExprs(pairFaults...); pfExpr != "" {
+			compBody.emit("_tf |= %s;", pfExpr)
+		}
+		if compBody.usesDF64 || compBody.hasHoistedDF64 {
 			mslUsesDF64 = true
-			pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
 		}
-		if lk == KindBool {
-			comp.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
-		} else {
-			comp.emit("_el.v%d = %s;", k, lv.Expr)
-		}
-	}
-	pfExpr := comp.orFaultExprs(pairFaults...)
-	if pfExpr != "" {
-		comp.emit("_tf |= %s;", pfExpr)
-	}
-	if comp.usesDF64 || comp.hasHoistedDF64 {
-		mslUsesDF64 = true
 	}
 
-	// Pass 2 root unpack `init` + store `out_buf[m]`:
+	// Pass 2 root unpack `init` + store `out_buf[gid_g]`:
+	emitRowStore := func(cc *compiler, dstExpr, actCond, accExpr string, faultToTF bool) error {
+		initExpr := mc.hvExpr(st.InitHostVar)
+		initSym := readTypedLValToSym(cc, initExpr, st.AccShape)
+		var initLeaves []SymVal
+		if err := flattenSymScalars(cc, initSym, st.AccShape, &initLeaves); err != nil {
+			return err
+		}
+		cc.emit("%s _init_st = {};", stateTy)
+		for k, lk := range leafKinds {
+			if lk == KindZeroCot {
+				continue
+			}
+			if lk == KindBool {
+				cc.emit("_init_st.v%d = (%s) ? 1u : 0u;", k, initLeaves[k].Expr)
+			} else {
+				cc.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
+			}
+		}
+		cc.emit("%s _row_st = (%s) ? %s(_init_st, %s) : _init_st;", stateTy, actCond, addFn, accExpr)
+		rowSyms := make([]SymVal, len(leafKinds))
+		for k, lk := range leafKinds {
+			if lk == KindZeroCot {
+				rowSyms[k] = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
+			} else if lk == KindBool {
+				rowSyms[k] = SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("(_row_st.v%d != 0u)", k)}
+			} else {
+				rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
+			}
+		}
+		rIdx := 0
+		rowVal := rebuildSymFromFlatScalars(rowSyms, &rIdx, st.AccShape)
+		var stFaults []string
+		stFaults = append(stFaults, initExpr+"_flt")
+		if err := writeSymToTypedLVal(cc, dstExpr, rowVal, st.AccShape, &stFaults); err != nil {
+			return err
+		}
+		if fltExpr := cc.orFaultExprs(stFaults...); fltExpr != "" {
+			if faultToTF {
+				cc.emit("_tf |= %s;", fltExpr)
+			} else {
+				cc.emit("atomic_fetch_or_explicit(fault_bits, %s, memory_order_relaxed);", fltExpr)
+			}
+		}
+		if cc.usesDF64 {
+			mslUsesDF64 = true
+		}
+		return nil
+	}
+
 	compP2 := newCompiler(plan.Corpus, TargetMetal)
-	initExpr := mc.hvExpr(st.InitHostVar)
-	initSym := readTypedLValToSym(compP2, initExpr, st.AccShape)
-	var initLeaves []SymVal
-	if err := flattenSymScalars(compP2, initSym, st.AccShape, &initLeaves); err != nil {
-		return nil, false, err
-	}
-	compP2.emit("%s _init_st = {};", stateTy)
-	for k, lk := range leafKinds {
-		if lk == KindZeroCot {
-			continue
-		}
-		if lk == KindBool {
-			compP2.emit("_init_st.v%d = (%s) ? 1u : 0u;", k, initLeaves[k].Expr)
-		} else {
-			compP2.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
-		}
-	}
+	p2ActCond := "_tg_act[0] != 0u"
+	p2AccExpr := "_tg_acc[0]"
 	if maxSplitK == 1 {
-		compP2.emit("%s _row_st = (part_act[gid_g] != 0u) ? %s(_init_st, part_acc[gid_g]) : _init_st;", stateTy, addFn)
-	} else {
-		compP2.emit("%s _row_st = (_tg_act[0] != 0u) ? %s(_init_st, _tg_acc[0]) : _init_st;", stateTy, addFn)
+		p2ActCond = "part_act[gid_g] != 0u"
+		p2AccExpr = "part_acc[gid_g]"
 	}
-	rowSyms := make([]SymVal, len(leafKinds))
-	for k, lk := range leafKinds {
-		if lk == KindZeroCot {
-			rowSyms[k] = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
-		} else if lk == KindBool {
-			rowSyms[k] = SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("(_row_st.v%d != 0u)", k)}
-		} else {
-			rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
-		}
-	}
-	rIdx := 0
-	rowVal := rebuildSymFromFlatScalars(rowSyms, &rIdx, st.AccShape)
-	var p2Faults []string
-	p2Faults = append(p2Faults, initExpr+"_flt")
-	if err := writeSymToTypedLVal(compP2, "out_buf[gid_g]", rowVal, st.AccShape, &p2Faults); err != nil {
+	if err := emitRowStore(compP2, "out_buf[gid_g]", p2ActCond, p2AccExpr, false); err != nil {
 		return nil, false, err
 	}
-	p2Flt := compP2.orFaultExprs(p2Faults...)
-	if p2Flt != "" {
-		compP2.emit("atomic_fetch_or_explicit(fault_bits, %s, memory_order_relaxed);", p2Flt)
-	}
-	if compP2.usesDF64 {
-		mslUsesDF64 = true
+
+	var compTiledStore *compiler
+	var allComps []*compiler
+	if tp.UseTiled {
+		compTiledStore = newCompiler(plan.Corpus, TargetMetal)
+		if err := emitRowStore(compTiledStore, "out_buf[_m]", "_has != 0u", "_cur", true); err != nil {
+			return nil, false, err
+		}
+		allComps = []*compiler{compOuter, compInner, compBody, compP2, compTiledStore}
+	} else {
+		allComps = []*compiler{compBody, compP2}
 	}
 
 	mslArgFields, hostArgFields, hostAssigns, mslBufParams, p1Binds, bufIdx := mc.finalizeMulti(
-		[]*compiler{comp, compP2},
+		allComps,
 		[]string{"    int _mLen;", "    int _pLen;", "    int _splitK;"},
 		[]string{"    int32_t _mLen;", "    int32_t _pLen;", "    int32_t _splitK;"},
 		[]string{
 			fmt.Sprintf("_a._mLen = (%s);", mExprHost),
 			fmt.Sprintf("_a._pLen = (%s);", pExprHost),
-			fmt.Sprintf("_a._splitK = (_a._pLen + %d - 1) / %d; if (_a._splitK > %d) _a._splitK = %d;",
-				tgSize, tgSize, maxSplitK, maxSplitK),
+			fmt.Sprintf("_a._splitK = (_a._pLen > 0) ? ((_a._pLen - 1) / %d + 1) : 1; if (_a._splitK > %d) _a._splitK = %d;",
+				tgSize, maxSplitK, maxSplitK),
 		},
 	)
+
+	// Respect Metal's 31-buffer binding limit (`_tiled` binds 5 fixed buffers after `mslBufParams`).
+	emitTiled := tp.UseTiled && (bufIdx+5 <= 31)
 
 	argsStruct := placeholder + "_args_t"
 	p1Name := placeholder + "_p1"
 	p2Name := placeholder + "_p2"
+	tiledName := placeholder + "_tiled"
+	pairFnName := placeholder + "_eval_pair"
+
 	var combined strings.Builder
 	combined.WriteString(stateDecl + "\n\n")
+	if tp.UseTiled && tp.OuterDecl != "" {
+		combined.WriteString(tp.OuterDecl + "\n\n")
+	}
+	if tp.UseTiled && !tp.InnerIsRange && tp.InnerDecl != "" {
+		combined.WriteString(tp.InnerDecl + "\n\n")
+	}
 	combined.WriteString("typedef struct {\n" + strings.Join(mslArgFields, "\n") + "\n} " + argsStruct + ";\n\n")
+
+	var helperFormals, helperCallArgs []string
+	if tp.UseTiled {
+		bufFormals, bufArgs := stripMSLBufferAttrs(mslBufParams)
+		helperFormals = append(helperFormals, bufFormals...)
+		helperCallArgs = append(helperCallArgs, bufArgs...)
+		helperFormals = append(helperFormals, fmt.Sprintf("constant %s& _args", argsStruct))
+		helperCallArgs = append(helperCallArgs, "_args")
+		if tp.OuterBytes > 0 {
+			helperFormals = append(helperFormals, fmt.Sprintf("%s _m_val", tp.OuterTy))
+			helperCallArgs = append(helperCallArgs, "_m_val")
+		}
+		if tp.InnerIsRange {
+			helperFormals = append(helperFormals, "int _in_idx")
+		} else if tp.InnerBytes > 0 {
+			helperFormals = append(helperFormals, fmt.Sprintf("%s _in_el", tp.InnerTy))
+		}
+		helperFormals = append(helperFormals, "thread uint& _tf")
+		fmt.Fprintf(&combined, "inline %s %s(\n    %s\n) {\n", stateTy, pairFnName, strings.Join(helperFormals, ",\n    "))
+		for _, cl := range compBody.constLines {
+			combined.WriteString(cl + "\n")
+		}
+		for _, ln := range compBody.lines {
+			combined.WriteString("    " + strings.TrimLeft(ln, " ") + "\n")
+		}
+		combined.WriteString("    return _el;\n}\n\n")
+	}
+
+	// Emit `_p1` (1-row-per-threadgroup Split-K kernel — primary when `!emitTiled`, tiny-M fallback when `emitTiled`):
 	fmt.Fprintf(&combined, "kernel void %s(\n", p1Name)
 	for _, bp := range mslBufParams {
 		combined.WriteString(bp + "\n")
@@ -3191,18 +3466,56 @@ func buildMetalReduce2DStage(
 	if tgSize > 1 {
 		fmt.Fprintf(&combined, "    threadgroup %s _tg_acc[%d];\n    threadgroup uchar _tg_act[%d];\n", stateTy, tgSize, tgSize)
 	}
-	for _, cl := range comp.constLines {
-		combined.WriteString(cl + "\n")
+	if tp.UseTiled {
+		for _, cl := range compOuter.constLines {
+			combined.WriteString(cl + "\n")
+		}
+		for _, cl := range compInner.constLines {
+			combined.WriteString(cl + "\n")
+		}
+	} else {
+		for _, cl := range compBody.constLines {
+			combined.WriteString(cl + "\n")
+		}
 	}
 	combined.WriteString("    int _m = (int)(gid_g / (uint)_args._splitK);\n    int _tile = (int)(gid_g % (uint)_args._splitK);\n")
 	fmt.Fprintf(&combined, "    uint _pStart = (uint)_tile * %du + tid;\n    uint _pStride = (uint)_args._splitK * %du;\n", tgSize, tgSize)
 	fmt.Fprintf(&combined, "    %s _cur = {};\n    uchar _has = 0u;\n    uint _tf = 0u;\n", stateTy)
-	combined.WriteString("    for (uint _up = _pStart; _up < (uint)_args._pLen; _up += _pStride) {\n        int _p = (int)_up;\n")
-	for _, ln := range comp.lines {
-		combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+	if tp.UseTiled {
+		if tp.OuterBytes > 0 {
+			fmt.Fprintf(&combined, "    %s _m_val = {};\n", tp.OuterTy)
+		}
+		combined.WriteString("    if (_pStart < (uint)_args._pLen) {\n")
+		for _, ln := range compOuter.lines {
+			combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+		}
+		combined.WriteString("    }\n")
+		combined.WriteString("    for (uint _up = _pStart; _up < (uint)_args._pLen; _up += _pStride) {\n")
+		p1Args := append([]string{}, helperCallArgs...)
+		if tp.InnerIsRange {
+			p1Args = append(p1Args, "(int)_up")
+		} else {
+			combined.WriteString("        int _pLoad = (int)_up;\n")
+			if tp.InnerBytes > 0 {
+				fmt.Fprintf(&combined, "        %s _in_tmp = {};\n", tp.InnerTy)
+				p1Args = append(p1Args, "_in_tmp")
+			}
+			for _, ln := range compInner.lines {
+				combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+			}
+		}
+		p1Args = append(p1Args, "_tf")
+		fmt.Fprintf(&combined, "        %s _el = %s(%s);\n", stateTy, pairFnName, strings.Join(p1Args, ", "))
+		fmt.Fprintf(&combined, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
+		combined.WriteString("    }\n")
+	} else {
+		combined.WriteString("    for (uint _up = _pStart; _up < (uint)_args._pLen; _up += _pStride) {\n        int _p = (int)_up;\n")
+		for _, ln := range compBody.lines {
+			combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+		}
+		fmt.Fprintf(&combined, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
+		combined.WriteString("    }\n")
 	}
-	fmt.Fprintf(&combined, "        if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
-	combined.WriteString("    }\n")
 	combined.WriteString("    if (_tf != 0u) { atomic_fetch_or_explicit(fault_bits, _tf, memory_order_relaxed); }\n")
 	if tgSize == 1 {
 		combined.WriteString("    if (tid == 0u) { part_acc[gid_g] = _cur; part_act[gid_g] = _has; }\n}\n\n")
@@ -3217,6 +3530,7 @@ func buildMetalReduce2DStage(
 		combined.WriteString("    if (tid == 0u) { part_acc[gid_g] = _tg_acc[0]; part_act[gid_g] = _tg_act[0]; }\n}\n\n")
 	}
 
+	// Emit `_p2` (Split-K row-finalizer):
 	fmt.Fprintf(&combined, "kernel void %s(\n", p2Name)
 	fmt.Fprintf(&combined, "    device const %s* part_acc [[buffer(0)]],\n", stateTy)
 	combined.WriteString("    device const uchar* part_act [[buffer(1)]],\n")
@@ -3243,7 +3557,110 @@ func buildMetalReduce2DStage(
 	}
 	combined.WriteString("    }\n}")
 
-	pso1, pso2 := registerStagePair(kBase, combined.String(), comp.fileConstDecls)
+	tOutSlot := partActSlot + 1
+	tArgsSlot := tOutSlot + 1
+	tFltSlot := tArgsSlot + 1
+	if emitTiled {
+		// Emit `_tiled` (cooperative `threadgroup`-shared 2D tiling: `TILE_M` rows x `TILE_P` inner elements):
+		combined.WriteString("\n\n")
+		fmt.Fprintf(&combined, "kernel void %s(\n", tiledName)
+		for _, bp := range mslBufParams {
+			combined.WriteString(bp + "\n")
+		}
+		fmt.Fprintf(&combined, "    device %s* part_acc [[buffer(%d)]],\n", stateTy, partAccSlot)
+		fmt.Fprintf(&combined, "    device uchar* part_act [[buffer(%d)]],\n", partActSlot)
+		fmt.Fprintf(&combined, "    device %s* out_buf [[buffer(%d)]],\n", mslReg.cType(st.AccShape), tOutSlot)
+		fmt.Fprintf(&combined, "    constant %s& _args [[buffer(%d)]],\n", argsStruct, tArgsSlot)
+		fmt.Fprintf(&combined, "    device atomic_uint* fault_bits [[buffer(%d)]],\n", tFltSlot)
+		combined.WriteString("    uint tid [[thread_position_in_threadgroup]],\n    uint gid_g [[threadgroup_position_in_grid]]\n) {\n")
+		useSharedInner := !tp.InnerIsRange && tp.InnerBytes > 0
+		if useSharedInner {
+			fmt.Fprintf(&combined, "    threadgroup %s _tg_inner[%d];\n", tp.InnerTy, tp.TileP)
+		}
+		for _, cl := range compOuter.constLines {
+			combined.WriteString(cl + "\n")
+		}
+		for _, cl := range compInner.constLines {
+			combined.WriteString(cl + "\n")
+		}
+		fmt.Fprintf(&combined, "    uint _nGroupsM = ((uint)_args._mLen + %du) / %du;\n", tp.TileM-1, tp.TileM)
+		combined.WriteString("    uint _kTile = gid_g / _nGroupsM;\n    uint _mGroup = gid_g % _nGroupsM;\n")
+		fmt.Fprintf(&combined, "    int _m = (int)(_mGroup * %du + tid);\n", tp.TileM)
+		combined.WriteString("    uint _tf = 0u;\n")
+		if tp.OuterBytes > 0 {
+			fmt.Fprintf(&combined, "    %s _m_val = {};\n", tp.OuterTy)
+		}
+		combined.WriteString("    if (_m < _args._mLen) {\n")
+		for _, ln := range compOuter.lines {
+			combined.WriteString("        " + strings.TrimLeft(ln, " ") + "\n")
+		}
+		combined.WriteString("    }\n")
+		fmt.Fprintf(&combined, "    %s _cur = {};\n    uchar _has = 0u;\n", stateTy)
+		fmt.Fprintf(&combined, "    uint _pBaseStart = _kTile * %du;\n    uint _pBaseStride = (uint)_args._splitK * %du;\n", tp.TileP, tp.TileP)
+		combined.WriteString("    for (uint _pBase = _pBaseStart; _pBase < (uint)_args._pLen; _pBase += _pBaseStride) {\n")
+		if !tp.InnerIsRange {
+			fmt.Fprintf(&combined, "        if (tid < %du) {\n", tp.TileP)
+			combined.WriteString("            int _pLoad = (int)(_pBase + tid);\n")
+			combined.WriteString("            if (_pLoad < _args._pLen) {\n")
+			if useSharedInner {
+				fmt.Fprintf(&combined, "                %s _in_tmp = {};\n", tp.InnerTy)
+			}
+			for _, ln := range compInner.lines {
+				combined.WriteString("                " + strings.TrimLeft(ln, " ") + "\n")
+			}
+			if useSharedInner {
+				combined.WriteString("                _tg_inner[tid] = _in_tmp;\n")
+			}
+			combined.WriteString("            }\n        }\n")
+			if useSharedInner {
+				combined.WriteString("        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+			}
+		}
+		combined.WriteString("        if (_m < _args._mLen) {\n")
+		fmt.Fprintf(&combined, "            uint _rem = (uint)_args._pLen - _pBase;\n            uint _tLim = (_rem < %du) ? _rem : %du;\n", tp.TileP, tp.TileP)
+		combined.WriteString("            for (uint _k = 0u; _k < _tLim; _k++) {\n")
+		tArgs := append([]string{}, helperCallArgs...)
+		if tp.InnerIsRange {
+			tArgs = append(tArgs, "(int)(_pBase + _k)")
+		} else if useSharedInner {
+			fmt.Fprintf(&combined, "                const %s _in_el = _tg_inner[_k];\n", tp.InnerTy)
+			tArgs = append(tArgs, "_in_el")
+		}
+		tArgs = append(tArgs, "_tf")
+		fmt.Fprintf(&combined, "                %s _el = %s(%s);\n", stateTy, pairFnName, strings.Join(tArgs, ", "))
+		fmt.Fprintf(&combined, "                if (_has == 0u) { _cur = _el; _has = 1u; } else { _cur = %s(_cur, _el); }\n", addFn)
+		combined.WriteString("            }\n        }\n")
+		if useSharedInner {
+			combined.WriteString("        threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+		}
+		combined.WriteString("    }\n")
+		combined.WriteString("    if (_m < _args._mLen) {\n")
+		combined.WriteString("        if (_args._splitK == 1) {\n")
+		for _, cl := range compTiledStore.constLines {
+			combined.WriteString("            " + strings.TrimSpace(cl) + "\n")
+		}
+		for _, ln := range compTiledStore.lines {
+			combined.WriteString("            " + strings.TrimLeft(ln, " ") + "\n")
+		}
+		combined.WriteString("        } else {\n")
+		combined.WriteString("            uint _outSlot = (uint)_m * (uint)_args._splitK + _kTile;\n")
+		combined.WriteString("            part_acc[_outSlot] = _cur;\n            part_act[_outSlot] = _has;\n")
+		combined.WriteString("        }\n    }\n")
+		combined.WriteString("    if (_tf != 0u) { atomic_fetch_or_explicit(fault_bits, _tf, memory_order_relaxed); }\n}")
+	}
+
+	var allConstDecls []string
+	if tp.UseTiled {
+		allConstDecls = mergeDedupStrings(compOuter.fileConstDecls, compInner.fileConstDecls, compBody.fileConstDecls, compP2.fileConstDecls, compTiledStore.fileConstDecls)
+	} else {
+		allConstDecls = mergeDedupStrings(compBody.fileConstDecls, compP2.fileConstDecls)
+	}
+	var pso1, pso2, psoTiled int
+	if emitTiled {
+		pso1, pso2, psoTiled = registerStageTriple(kBase, combined.String(), allConstDecls)
+	} else {
+		pso1, pso2 = registerStagePair(kBase, combined.String(), allConstDecls)
+	}
 
 	estStateBytes := 8 * (len(leafKinds) + 1)
 	if allowZero {
@@ -3282,26 +3699,88 @@ func buildMetalReduce2DStage(
 	for _, ha := range hostAssigns {
 		hostLines = append(hostLines, "    "+ha)
 	}
-	hostLines = append(hostLines, "    NSUInteger _nGroups = (NSUInteger)_a._mLen * (NSUInteger)_a._splitK;")
-	hostLines = append(hostLines, fmt.Sprintf("    id<MTLBuffer> _pAcc = [dev newBufferWithLength:_nGroups * %du options:MTLResourceStorageModeShared];", estStateBytes))
-	hostLines = append(hostLines, "    id<MTLBuffer> _pAct = [dev newBufferWithLength:_nGroups options:MTLResourceStorageModeShared];")
 	hostLines = append(hostLines, "    lam_ensure_gpu(queue, &cb, &enc);")
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setComputePipelineState:psos[%d]];", pso1))
-	for _, bl := range p1Binds {
-		hostLines = append(hostLines, "    "+bl)
+	if emitTiled {
+		hostLines = append(hostLines, fmt.Sprintf("    if (_a._mLen >= %d || _a._pLen <= 256) {", metalReduce2DTiledMinM))
+		hostLines = append(hostLines, fmt.Sprintf("        int32_t _nGroupsM = (_a._mLen - 1) / %d + 1;", tp.TileM))
+		hostLines = append(hostLines, fmt.Sprintf("        int32_t _maxTilesP = (_a._pLen - 1) / %d + 1;", tp.TileP))
+		hostLines = append(hostLines, fmt.Sprintf("        int32_t _tSplitK = 1;"))
+		hostLines = append(hostLines, fmt.Sprintf("        if (_nGroupsM < %d && _maxTilesP > 1 && %d > 1) {", metalReduce2DTiledTargetTGs, maxSplitK))
+		hostLines = append(hostLines, fmt.Sprintf("            _tSplitK = (%d + _nGroupsM - 1) / _nGroupsM;", metalReduce2DTiledTargetTGs))
+		hostLines = append(hostLines, "            if (_tSplitK > _maxTilesP) _tSplitK = _maxTilesP;")
+		hostLines = append(hostLines, fmt.Sprintf("            if (_tSplitK > %d) _tSplitK = %d;", maxSplitK, maxSplitK))
+		hostLines = append(hostLines, "            if (_tSplitK < 1) _tSplitK = 1;")
+		hostLines = append(hostLines, "        }")
+		hostLines = append(hostLines, "        _a._splitK = _tSplitK;")
+		hostLines = append(hostLines, "        NSUInteger _tGroups = (NSUInteger)_nGroupsM * (NSUInteger)_tSplitK;")
+		hostLines = append(hostLines, "        id<MTLBuffer> _pAcc = fault_buf;")
+		hostLines = append(hostLines, "        id<MTLBuffer> _pAct = fault_buf;")
+		hostLines = append(hostLines, "        if (_tSplitK > 1) {")
+		hostLines = append(hostLines, "            NSUInteger _pSlots = (NSUInteger)_a._mLen * (NSUInteger)_tSplitK;")
+		hostLines = append(hostLines, fmt.Sprintf("            _pAcc = [dev newBufferWithLength:_pSlots * %du options:MTLResourceStorageModeShared];", estStateBytes))
+		hostLines = append(hostLines, "            _pAct = [dev newBufferWithLength:_pSlots options:MTLResourceStorageModeShared];")
+		hostLines = append(hostLines, "        }")
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setComputePipelineState:psos[%d]];", psoTiled))
+		for _, bl := range p1Binds {
+			hostLines = append(hostLines, "        "+bl)
+		}
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setBuffer:_pAcc offset:0 atIndex:%d];", partAccSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setBuffer:_pAct offset:0 atIndex:%d];", partActSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setBuffer:%s offset:0 atIndex:%d];", st.OutBufID, tOutSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        lam_bind_args(enc, dev, &_a, sizeof(_a), %d);", tArgsSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setBuffer:fault_buf offset:0 atIndex:%d];", tFltSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        [enc dispatchThreadgroups:MTLSizeMake(_tGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", tp.TileM))
+		hostLines = append(hostLines, "        if (_tSplitK > 1) {")
+		hostLines = append(hostLines, fmt.Sprintf("            [enc setComputePipelineState:psos[%d]];", pso2))
+		hostLines = append(hostLines, "            [enc setBuffer:_pAcc offset:0 atIndex:0];")
+		hostLines = append(hostLines, "            [enc setBuffer:_pAct offset:0 atIndex:1];")
+		hostLines = append(hostLines, fmt.Sprintf("            [enc setBuffer:%s offset:0 atIndex:2];", st.OutBufID))
+		hostLines = append(hostLines, "            lam_bind_args(enc, dev, &_a, sizeof(_a), 3);")
+		hostLines = append(hostLines, "            [enc setBuffer:fault_buf offset:0 atIndex:4];")
+		hostLines = append(hostLines, fmt.Sprintf("            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_a._mLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", maxSplitK))
+		hostLines = append(hostLines, "        }")
+		hostLines = append(hostLines, "    } else {")
+		hostLines = append(hostLines, "        NSUInteger _nGroups = (NSUInteger)_a._mLen * (NSUInteger)_a._splitK;")
+		hostLines = append(hostLines, fmt.Sprintf("        id<MTLBuffer> _pAcc = [dev newBufferWithLength:_nGroups * %du options:MTLResourceStorageModeShared];", estStateBytes))
+		hostLines = append(hostLines, "        id<MTLBuffer> _pAct = [dev newBufferWithLength:_nGroups options:MTLResourceStorageModeShared];")
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setComputePipelineState:psos[%d]];", pso1))
+		for _, bl := range p1Binds {
+			hostLines = append(hostLines, "        "+bl)
+		}
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setBuffer:_pAcc offset:0 atIndex:%d];", partAccSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setBuffer:_pAct offset:0 atIndex:%d];", partActSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        lam_bind_args(enc, dev, &_a, sizeof(_a), %d);", argsSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setBuffer:fault_buf offset:0 atIndex:%d];", fltSlot))
+		hostLines = append(hostLines, fmt.Sprintf("        [enc dispatchThreadgroups:MTLSizeMake(_nGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", tgSize))
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setComputePipelineState:psos[%d]];", pso2))
+		hostLines = append(hostLines, "        [enc setBuffer:_pAcc offset:0 atIndex:0];")
+		hostLines = append(hostLines, "        [enc setBuffer:_pAct offset:0 atIndex:1];")
+		hostLines = append(hostLines, fmt.Sprintf("        [enc setBuffer:%s offset:0 atIndex:2];", st.OutBufID))
+		hostLines = append(hostLines, "        lam_bind_args(enc, dev, &_a, sizeof(_a), 3);")
+		hostLines = append(hostLines, "        [enc setBuffer:fault_buf offset:0 atIndex:4];")
+		hostLines = append(hostLines, fmt.Sprintf("        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_a._mLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", maxSplitK))
+		hostLines = append(hostLines, "    }")
+	} else {
+		hostLines = append(hostLines, "    NSUInteger _nGroups = (NSUInteger)_a._mLen * (NSUInteger)_a._splitK;")
+		hostLines = append(hostLines, fmt.Sprintf("    id<MTLBuffer> _pAcc = [dev newBufferWithLength:_nGroups * %du options:MTLResourceStorageModeShared];", estStateBytes))
+		hostLines = append(hostLines, "    id<MTLBuffer> _pAct = [dev newBufferWithLength:_nGroups options:MTLResourceStorageModeShared];")
+		hostLines = append(hostLines, fmt.Sprintf("    [enc setComputePipelineState:psos[%d]];", pso1))
+		for _, bl := range p1Binds {
+			hostLines = append(hostLines, "    "+bl)
+		}
+		hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:_pAcc offset:0 atIndex:%d];", partAccSlot))
+		hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:_pAct offset:0 atIndex:%d];", partActSlot))
+		hostLines = append(hostLines, fmt.Sprintf("    lam_bind_args(enc, dev, &_a, sizeof(_a), %d);", argsSlot))
+		hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:fault_buf offset:0 atIndex:%d];", fltSlot))
+		hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake(_nGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", tgSize))
+		hostLines = append(hostLines, fmt.Sprintf("    [enc setComputePipelineState:psos[%d]];", pso2))
+		hostLines = append(hostLines, "    [enc setBuffer:_pAcc offset:0 atIndex:0];")
+		hostLines = append(hostLines, "    [enc setBuffer:_pAct offset:0 atIndex:1];")
+		hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:%s offset:0 atIndex:2];", st.OutBufID))
+		hostLines = append(hostLines, "    lam_bind_args(enc, dev, &_a, sizeof(_a), 3);")
+		hostLines = append(hostLines, "    [enc setBuffer:fault_buf offset:0 atIndex:4];")
+		hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_a._mLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", maxSplitK))
 	}
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:_pAcc offset:0 atIndex:%d];", partAccSlot))
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:_pAct offset:0 atIndex:%d];", partActSlot))
-	hostLines = append(hostLines, fmt.Sprintf("    lam_bind_args(enc, dev, &_a, sizeof(_a), %d);", argsSlot))
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:fault_buf offset:0 atIndex:%d];", fltSlot))
-	hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake(_nGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", tgSize))
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setComputePipelineState:psos[%d]];", pso2))
-	hostLines = append(hostLines, "    [enc setBuffer:_pAcc offset:0 atIndex:0];")
-	hostLines = append(hostLines, "    [enc setBuffer:_pAct offset:0 atIndex:1];")
-	hostLines = append(hostLines, fmt.Sprintf("    [enc setBuffer:%s offset:0 atIndex:2];", st.OutBufID))
-	hostLines = append(hostLines, "    lam_bind_args(enc, dev, &_a, sizeof(_a), 3);")
-	hostLines = append(hostLines, "    [enc setBuffer:fault_buf offset:0 atIndex:4];")
-	hostLines = append(hostLines, fmt.Sprintf("    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_a._mLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];", maxSplitK))
 	hostLines = append(hostLines, "}")
 
 	return hostLines, mslUsesDF64, nil

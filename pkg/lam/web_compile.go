@@ -1273,42 +1273,135 @@ func emitWebObjCDispatchList(
 			fmt.Fprintf(sb, "%sLAM_ENSURE_ENC();\n", sub)
 			fmt.Fprintf(sb, "%sint64_t _mLen64 = %s; int32_t _mLen = (_mLen64 > 2147483647LL) ? 2147483647 : ((_mLen64 < 0) ? 0 : (int32_t)_mLen64);\n", sub, mExpr)
 			fmt.Fprintf(sb, "%sint64_t _pLen64 = %s; int32_t _pLen = (_pLen64 > 2147483647LL) ? 2147483647 : ((_pLen64 < 0) ? 0 : (int32_t)_pLen64);\n", sub, pExpr)
-			fmt.Fprintf(sb, "%sint32_t _splitK = (_pLen > 0) ? ((_pLen + %d - 1) / %d) : 1;\n", sub, st.TGSize, st.TGSize)
-			fmt.Fprintf(sb, "%sif (_splitK > %d) _splitK = %d;\n", sub, st.MaxGroups, st.MaxGroups)
-			fmt.Fprintf(sb, "%sint32_t _rargs[4] = { _mLen, _pLen, _splitK, 0 };\n", sub)
-			fmt.Fprintf(sb, "%sNSUInteger _nGroups = (_mLen > 0) ? ((NSUInteger)_mLen * (NSUInteger)_splitK) : 1u;\n", sub)
-			fmt.Fprintf(sb, "%sid<MTLBuffer> _pAcc = _lam_scratch_red_acc(_scratch, _nGroups * %du);\n", sub, st.StateBytes)
-			fmt.Fprintf(sb, "%sid<MTLBuffer> _pAct = _lam_scratch_red_act(_scratch, _nGroups);\n", sub)
-			fmt.Fprintf(sb, "%sif (!_pAcc || !_pAct) { _err = LAM_WEB_ERR_ALLOC; goto _lam_fail; }\n", sub)
-			fmt.Fprintf(sb, "%s[_enc setComputePipelineState:LAM_PSO(%d)];\n", sub, psoIdx)
-			bIdx := 0
-			for _, bid := range st.BufIDs {
-				fmt.Fprintf(sb, "%s[_enc setBuffer:%s offset:0 atIndex:%d];\n", sub, resolveBuf(bid), bIdx)
+			if st.PSO3Name != "" {
+				psoTIdx := psoIdxByName[st.PSO3Name]
+				sub2 := sub + "    "
+				fmt.Fprintf(sb, "%sif (_mLen > 0 && _pLen > 0 && (_mLen >= %d || _pLen <= 256)) {\n", sub, metalReduce2DTiledMinM)
+				fmt.Fprintf(sb, "%sint32_t _nGroupsM = (_mLen - 1) / %d + 1;\n", sub2, st.TileM)
+				fmt.Fprintf(sb, "%sint32_t _maxTilesP = (_pLen - 1) / %d + 1;\n", sub2, st.TileP)
+				fmt.Fprintf(sb, "%sint32_t _tSplitK = 1;\n", sub2)
+				fmt.Fprintf(sb, "%sif (_nGroupsM < %d && _maxTilesP > 1 && %d > 1) {\n", sub2, metalReduce2DTiledTargetTGs, st.MaxGroups)
+				fmt.Fprintf(sb, "%s    _tSplitK = (%d + _nGroupsM - 1) / _nGroupsM;\n", sub2, metalReduce2DTiledTargetTGs)
+				fmt.Fprintf(sb, "%s    if (_tSplitK > _maxTilesP) _tSplitK = _maxTilesP;\n", sub2)
+				fmt.Fprintf(sb, "%s    if (_tSplitK > %d) _tSplitK = %d;\n", sub2, st.MaxGroups, st.MaxGroups)
+				fmt.Fprintf(sb, "%s    if (_tSplitK < 1) _tSplitK = 1;\n", sub2)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%sint32_t _rargs[4] = { _mLen, _pLen, _tSplitK, 0 };\n", sub2)
+				fmt.Fprintf(sb, "%sNSUInteger _tGroups = (NSUInteger)_nGroupsM * (NSUInteger)_tSplitK;\n", sub2)
+				fmt.Fprintf(sb, "%sid<MTLBuffer> _pAcc = _faultBuf;\n%sid<MTLBuffer> _pAct = _faultBuf;\n", sub2, sub2)
+				fmt.Fprintf(sb, "%sif (_tSplitK > 1) {\n", sub2)
+				fmt.Fprintf(sb, "%s    NSUInteger _pSlots = (NSUInteger)_mLen * (NSUInteger)_tSplitK;\n", sub2)
+				fmt.Fprintf(sb, "%s    _pAcc = _lam_scratch_red_acc(_scratch, _pSlots * %du);\n", sub2, st.StateBytes)
+				fmt.Fprintf(sb, "%s    _pAct = _lam_scratch_red_act(_scratch, _pSlots);\n", sub2)
+				fmt.Fprintf(sb, "%s    if (!_pAcc || !_pAct) { _err = LAM_WEB_ERR_ALLOC; goto _lam_fail; }\n", sub2)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%s[_enc setComputePipelineState:LAM_PSO(%d)];\n", sub2, psoTIdx)
+				bIdx := 0
+				for _, bid := range st.BufIDs {
+					fmt.Fprintf(sb, "%s[_enc setBuffer:%s offset:0 atIndex:%d];\n", sub2, resolveBuf(bid), bIdx)
+					bIdx++
+				}
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAcc offset:0 atIndex:%d];\n", sub2, bIdx)
 				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAct offset:0 atIndex:%d];\n", sub2, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:%s offset:0 atIndex:%d];\n", sub2, resolveBuf(st.OutBufIDs[0]), bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_hostBuf offset:_hostOff atIndex:%d];\n", sub2, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBytes:_rargs length:16 atIndex:%d];\n", sub2, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_faultBuf offset:0 atIndex:%d];\n", sub2, bIdx)
+				bIdx++
+				emitBindOffs(sub2, st.HostOffsByteOff, bIdx)
+				fmt.Fprintf(sb, "%s[_enc dispatchThreadgroups:MTLSizeMake(_tGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub2, st.TileM)
+				fmt.Fprintf(sb, "%sif (_tSplitK > 1) {\n", sub2)
+				fmt.Fprintf(sb, "%s    [_enc setComputePipelineState:LAM_PSO(%d)];\n", sub2, pso2Idx)
+				fmt.Fprintf(sb, "%s    [_enc setBuffer:_pAcc offset:0 atIndex:0];\n", sub2)
+				fmt.Fprintf(sb, "%s    [_enc setBuffer:_pAct offset:0 atIndex:1];\n", sub2)
+				fmt.Fprintf(sb, "%s    [_enc setBuffer:%s offset:0 atIndex:2];\n", sub2, resolveBuf(st.OutBufIDs[0]))
+				fmt.Fprintf(sb, "%s    [_enc setBuffer:_hostBuf offset:_hostOff atIndex:3];\n", sub2)
+				fmt.Fprintf(sb, "%s    [_enc setBytes:_rargs length:16 atIndex:4];\n", sub2)
+				fmt.Fprintf(sb, "%s    [_enc setBuffer:_faultBuf offset:0 atIndex:5];\n", sub2)
+				emitBindOffs(sub2+"    ", st.HostOffsByteOff, 6)
+				fmt.Fprintf(sb, "%s    [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_mLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub2, st.MaxGroups)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%s} else {\n", sub)
+				fmt.Fprintf(sb, "%sint32_t _splitK = (_pLen > 0) ? ((_pLen - 1) / %d + 1) : 1;\n", sub2, st.TGSize)
+				fmt.Fprintf(sb, "%sif (_splitK > %d) _splitK = %d;\n", sub2, st.MaxGroups, st.MaxGroups)
+				fmt.Fprintf(sb, "%sint32_t _rargs[4] = { _mLen, _pLen, _splitK, 0 };\n", sub2)
+				fmt.Fprintf(sb, "%sNSUInteger _nGroups = (_mLen > 0) ? ((NSUInteger)_mLen * (NSUInteger)_splitK) : 1u;\n", sub2)
+				fmt.Fprintf(sb, "%sid<MTLBuffer> _pAcc = _lam_scratch_red_acc(_scratch, _nGroups * %du);\n", sub2, st.StateBytes)
+				fmt.Fprintf(sb, "%sid<MTLBuffer> _pAct = _lam_scratch_red_act(_scratch, _nGroups);\n", sub2)
+				fmt.Fprintf(sb, "%sif (!_pAcc || !_pAct) { _err = LAM_WEB_ERR_ALLOC; goto _lam_fail; }\n", sub2)
+				fmt.Fprintf(sb, "%s[_enc setComputePipelineState:LAM_PSO(%d)];\n", sub2, psoIdx)
+				bIdx2 := 0
+				for _, bid := range st.BufIDs {
+					fmt.Fprintf(sb, "%s[_enc setBuffer:%s offset:0 atIndex:%d];\n", sub2, resolveBuf(bid), bIdx2)
+					bIdx2++
+				}
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAcc offset:0 atIndex:%d];\n", sub2, bIdx2)
+				bIdx2++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAct offset:0 atIndex:%d];\n", sub2, bIdx2)
+				bIdx2++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_hostBuf offset:_hostOff atIndex:%d];\n", sub2, bIdx2)
+				bIdx2++
+				fmt.Fprintf(sb, "%s[_enc setBytes:_rargs length:16 atIndex:%d];\n", sub2, bIdx2)
+				bIdx2++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_faultBuf offset:0 atIndex:%d];\n", sub2, bIdx2)
+				bIdx2++
+				emitBindOffs(sub2, st.HostOffsByteOff, bIdx2)
+				fmt.Fprintf(sb, "%sif (_mLen > 0 && _pLen > 0) {\n", sub2)
+				fmt.Fprintf(sb, "%s    [_enc dispatchThreadgroups:MTLSizeMake(_nGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub2, st.TGSize)
+				fmt.Fprintf(sb, "%s}\n", sub2)
+				fmt.Fprintf(sb, "%s[_enc setComputePipelineState:LAM_PSO(%d)];\n", sub2, pso2Idx)
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAcc offset:0 atIndex:0];\n", sub2)
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAct offset:0 atIndex:1];\n", sub2)
+				fmt.Fprintf(sb, "%s[_enc setBuffer:%s offset:0 atIndex:2];\n", sub2, resolveBuf(st.OutBufIDs[0]))
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_hostBuf offset:_hostOff atIndex:3];\n", sub2)
+				fmt.Fprintf(sb, "%s[_enc setBytes:_rargs length:16 atIndex:4];\n", sub2)
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_faultBuf offset:0 atIndex:5];\n", sub2)
+				emitBindOffs(sub2, st.HostOffsByteOff, 6)
+				fmt.Fprintf(sb, "%s[_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(_mLen > 0 ? _mLen : 1), 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub2, st.MaxGroups)
+				fmt.Fprintf(sb, "%s}\n", sub)
+			} else {
+				fmt.Fprintf(sb, "%sint32_t _splitK = (_pLen > 0) ? ((_pLen + %d - 1) / %d) : 1;\n", sub, st.TGSize, st.TGSize)
+				fmt.Fprintf(sb, "%sif (_splitK > %d) _splitK = %d;\n", sub, st.MaxGroups, st.MaxGroups)
+				fmt.Fprintf(sb, "%sint32_t _rargs[4] = { _mLen, _pLen, _splitK, 0 };\n", sub)
+				fmt.Fprintf(sb, "%sNSUInteger _nGroups = (_mLen > 0) ? ((NSUInteger)_mLen * (NSUInteger)_splitK) : 1u;\n", sub)
+				fmt.Fprintf(sb, "%sid<MTLBuffer> _pAcc = _lam_scratch_red_acc(_scratch, _nGroups * %du);\n", sub, st.StateBytes)
+				fmt.Fprintf(sb, "%sid<MTLBuffer> _pAct = _lam_scratch_red_act(_scratch, _nGroups);\n", sub)
+				fmt.Fprintf(sb, "%sif (!_pAcc || !_pAct) { _err = LAM_WEB_ERR_ALLOC; goto _lam_fail; }\n", sub)
+				fmt.Fprintf(sb, "%s[_enc setComputePipelineState:LAM_PSO(%d)];\n", sub, psoIdx)
+				bIdx := 0
+				for _, bid := range st.BufIDs {
+					fmt.Fprintf(sb, "%s[_enc setBuffer:%s offset:0 atIndex:%d];\n", sub, resolveBuf(bid), bIdx)
+					bIdx++
+				}
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAcc offset:0 atIndex:%d];\n", sub, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAct offset:0 atIndex:%d];\n", sub, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_hostBuf offset:_hostOff atIndex:%d];\n", sub, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBytes:_rargs length:16 atIndex:%d];\n", sub, bIdx)
+				bIdx++
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_faultBuf offset:0 atIndex:%d];\n", sub, bIdx)
+				bIdx++
+				emitBindOffs(sub, st.HostOffsByteOff, bIdx)
+				fmt.Fprintf(sb, "%sif (_mLen > 0 && _pLen > 0) {\n", sub)
+				fmt.Fprintf(sb, "%s    [_enc dispatchThreadgroups:MTLSizeMake(_nGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub, st.TGSize)
+				fmt.Fprintf(sb, "%s}\n", sub)
+				fmt.Fprintf(sb, "%s[_enc setComputePipelineState:LAM_PSO(%d)];\n", sub, pso2Idx)
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAcc offset:0 atIndex:0];\n", sub)
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_pAct offset:0 atIndex:1];\n", sub)
+				fmt.Fprintf(sb, "%s[_enc setBuffer:%s offset:0 atIndex:2];\n", sub, resolveBuf(st.OutBufIDs[0]))
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_hostBuf offset:_hostOff atIndex:3];\n", sub)
+				fmt.Fprintf(sb, "%s[_enc setBytes:_rargs length:16 atIndex:4];\n", sub)
+				fmt.Fprintf(sb, "%s[_enc setBuffer:_faultBuf offset:0 atIndex:5];\n", sub)
+				emitBindOffs(sub, st.HostOffsByteOff, 6)
+				fmt.Fprintf(sb, "%s[_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(_mLen > 0 ? _mLen : 1), 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub, st.MaxGroups)
 			}
-			fmt.Fprintf(sb, "%s[_enc setBuffer:_pAcc offset:0 atIndex:%d];\n", sub, bIdx)
-			bIdx++
-			fmt.Fprintf(sb, "%s[_enc setBuffer:_pAct offset:0 atIndex:%d];\n", sub, bIdx)
-			bIdx++
-			fmt.Fprintf(sb, "%s[_enc setBuffer:_hostBuf offset:_hostOff atIndex:%d];\n", sub, bIdx)
-			bIdx++
-			fmt.Fprintf(sb, "%s[_enc setBytes:_rargs length:16 atIndex:%d];\n", sub, bIdx)
-			bIdx++
-			fmt.Fprintf(sb, "%s[_enc setBuffer:_faultBuf offset:0 atIndex:%d];\n", sub, bIdx)
-			bIdx++
-			emitBindOffs(sub, st.HostOffsByteOff, bIdx)
-			fmt.Fprintf(sb, "%sif (_mLen > 0 && _pLen > 0) {\n", sub)
-			fmt.Fprintf(sb, "%s    [_enc dispatchThreadgroups:MTLSizeMake(_nGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub, st.TGSize)
-			fmt.Fprintf(sb, "%s}\n", sub)
-			fmt.Fprintf(sb, "%s[_enc setComputePipelineState:LAM_PSO(%d)];\n", sub, pso2Idx)
-			fmt.Fprintf(sb, "%s[_enc setBuffer:_pAcc offset:0 atIndex:0];\n", sub)
-			fmt.Fprintf(sb, "%s[_enc setBuffer:_pAct offset:0 atIndex:1];\n", sub)
-			fmt.Fprintf(sb, "%s[_enc setBuffer:%s offset:0 atIndex:2];\n", sub, resolveBuf(st.OutBufIDs[0]))
-			fmt.Fprintf(sb, "%s[_enc setBuffer:_hostBuf offset:_hostOff atIndex:3];\n", sub)
-			fmt.Fprintf(sb, "%s[_enc setBytes:_rargs length:16 atIndex:4];\n", sub)
-			fmt.Fprintf(sb, "%s[_enc setBuffer:_faultBuf offset:0 atIndex:5];\n", sub)
-			emitBindOffs(sub, st.HostOffsByteOff, 6)
-			fmt.Fprintf(sb, "%s[_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(_mLen > 0 ? _mLen : 1), 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub, st.MaxGroups)
 			fmt.Fprintf(sb, "%s}\n", indent)
 
 		case swiftStageLuSolve:
