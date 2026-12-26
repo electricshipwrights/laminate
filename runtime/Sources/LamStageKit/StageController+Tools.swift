@@ -234,6 +234,95 @@ extension StageController {
                 required: []
             ),
 
+            // Solver Guides & Built-in 3D Field / Slice / Heightfield Viewer
+            toolDef(
+                name: "describe_solver",
+                description: "Inspect bundled or loaded .lamp physics solvers: returns curated workflow guides, exact kernel input/output signatures, struct layouts, @grad/@render capabilities, and visualization recipes. Omit 'bundle' for a full catalog.",
+                properties: [
+                    "bundle": ["type": "string", "description": "Optional .lamp bundle name (e.g. 'prop_vlm_grad', 'hull_cad', 'interfoam'). Omit for overview catalog."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "open_view_field",
+                description: "Open (or update) a built-in zero-copy GPU visualizer for a 2D or 3D scalar/vector buffer (supports both f32 and f64 natively!). Modes: 'slice2d' (2D cross-section + Slice slider), 'orthoslice3d' (3D tri-planar cutaway volume + X/Y/Z sliders), or 'heightfield3d' (raymarched 3D shaded wave/surface + Height Scale slider).",
+                properties: [
+                    "id": ["type": "string", "description": "Optional view window ID (reuse an ID to update in place)."],
+                    "title": ["type": "string", "description": "Window & HUD title."],
+                    "buffer": ["type": "string", "description": "GPU f32, f64, vec3f32, or vec3f64 buffer ID."],
+                    "dims": [
+                        "type": "array",
+                        "items": ["type": "integer"],
+                        "description": "Grid dimensions [nx, ny] (2D) or [nx, ny, nz] (3D).",
+                    ],
+                    "mode": ["type": "string", "enum": ["slice2d", "orthoslice3d", "heightfield3d"], "description": "Visualization mode (default 'orthoslice3d' for 3D, 'slice2d' for 2D)."],
+                    "axis": ["type": "string", "enum": ["x", "y", "z"], "description": "Slice normal axis for 'slice2d' (default 'z')."],
+                    "slice": ["type": "number", "description": "Initial normalized slice position in [0, 1] for 'slice2d' or 'heightfield3d' (default 0.5)."],
+                    "slices": ["type": "array", "items": ["type": "number"], "description": "Initial normalized [sx, sy, sz] slice positions in [0, 1] for 'orthoslice3d' (default [0.5, 0.5, 0.5])."],
+                    "height_scale": ["type": "number", "description": "Vertical displacement scale for 'heightfield3d' (default 0.35)."],
+                    "spacing": ["type": "array", "items": ["type": "number"], "description": "Optional physical cell spacing [dx, dy] or [dx, dy, dz] (default [1, 1, 1])."],
+                    "layout": ["type": "string", "enum": ["zyx", "xyz"], "description": "Memory layout: 'zyx' C-order ((iz*ny+iy)*nx+ix, default) or 'xyz' ((ix*ny+iy)*nz+iz)."],
+                    "components": ["type": "integer", "description": "Components per grid cell: 1 (scalar, auto-detected for f32/f64) or 3 (vector, auto-detected for vec3f32/vec3f64)."],
+                    "component": ["type": "string", "enum": ["magnitude", "x", "y", "z"], "description": "For 3-component vector buffers: visualize 'magnitude' (default), 'x', 'y', or 'z'."],
+                    "colormap": ["type": "string", "enum": ["viridis", "turbo", "coolwarm", "gray", "ocean"], "description": "Color map (default 'viridis'; 'ocean' great for VOF/waves; 'coolwarm' for signed fields)."],
+                    "min": ["type": "number", "description": "Optional explicit colormap minimum (auto-computed from buffer if omitted)."],
+                    "max": ["type": "number", "description": "Optional explicit colormap maximum (auto-computed from buffer if omitted)."],
+                    "colorbar_label": ["type": "string", "description": "Optional colorbar legend label."],
+                    "controls": ["type": "boolean", "description": "Attach interactive Slice / Height Scale sliders (default true)."],
+                    "camera": ["type": "object", "additionalProperties": true],
+                    "hud": ["type": "object", "additionalProperties": true],
+                    "width": ["type": "integer"],
+                    "height": ["type": "integer"],
+                    "focus": ["type": "boolean"],
+                ],
+                required: ["buffer", "dims"]
+            ),
+
+            // Batched Kernel Execution & Native Buffer Optimization
+            toolDef(
+                name: "run_batch",
+                description: "Execute an ordered sequence of Laminate kernel calls in a single batched Metal submission (consecutive GPU calls share one command buffer with zero per-call MCP round-trips).",
+                properties: [
+                    "calls": [
+                        "type": "array",
+                        "description": "Ordered array of { bundle, kernel, backend? ('metal'|'c'), dims?, inputs?, out? }.",
+                        "items": ["type": "object", "additionalProperties": true],
+                    ],
+                ],
+                required: ["calls"]
+            ),
+            toolDef(
+                name: "step_optimizer",
+                description: "Perform one stateful Adam (default) or projected-SGD update directly on an f32/f64 GPU parameter buffer using an f32/f64 gradient buffer — zero JSON array round-tripping, COW-safe, and auto-redraws any live views watching the parameter buffer.",
+                properties: [
+                    "id": ["type": "string", "description": "Optimizer state ID (default 'default'). Reusing an ID preserves Adam moments across steps."],
+                    "method": ["type": "string", "enum": ["adam", "sgd"], "description": "Optimization method (default 'adam')."],
+                    "param_buffer": ["type": "string", "description": "GPU f32/f64 parameter buffer ID to update in-place (COW)."],
+                    "grad_buffer": ["type": "string", "description": "GPU f32/f64 gradient buffer ID (matching dtype and length)."],
+                    "lr": ["type": "number", "description": "Learning rate (default 0.01)."],
+                    "beta1": ["type": "number", "description": "Adam beta1 / SGD momentum in [0, 1) (default 0.9 for adam, 0.0 for sgd)."],
+                    "beta2": ["type": "number", "description": "Adam beta2 in [0, 1) (default 0.999)."],
+                    "eps": ["type": "number", "description": "Adam epsilon (default 1e-8)."],
+                    "weight_decay": ["type": "number", "description": "Optional decoupled L2 weight decay >= 0 (default 0.0)."],
+                    "maximize": ["type": "boolean", "description": "If true, perform gradient ascent instead of descent (default false)."],
+                    "grad_clip": ["type": "number", "description": "Optional global L2 gradient norm clip threshold."],
+                    "min": ["type": "number", "description": "Optional scalar lower box constraint."],
+                    "max": ["type": "number", "description": "Optional scalar upper box constraint."],
+                    "min_buffer": ["type": "string", "description": "Optional per-element lower bound buffer ID."],
+                    "max_buffer": ["type": "string", "description": "Optional per-element upper bound buffer ID."],
+                    "reset": ["type": "boolean", "description": "Reset moment buffers before applying this step."],
+                ],
+                required: ["param_buffer", "grad_buffer"]
+            ),
+            toolDef(
+                name: "reset_optimizer",
+                description: "Reset stateful moment buffers for a specific optimizer ID, or all optimizers if 'id' is omitted.",
+                properties: [
+                    "id": ["type": "string", "description": "Optional optimizer ID to clear."],
+                ],
+                required: []
+            ),
+
             // Automatic Differentiation (@grad) & CAD STL Export
             toolDef(
                 name: "run_grad",
@@ -310,6 +399,11 @@ extension StageController {
         case "watch_path": return try handleWatchPath(args)
         case "unwatch_path": return handleUnwatchPath(args)
         case "list_watches": return .json(["watches": watcher.list().map { $0.toDictionary() }])
+        case "describe_solver": return handleDescribeSolver(args)
+        case "open_view_field": return try handleOpenViewField(args)
+        case "run_batch": return try await handleRunBatch(args)
+        case "step_optimizer": return try handleStepOptimizer(args)
+        case "reset_optimizer": return handleResetOptimizer(args)
         case "run_grad": return try await handleRunGrad(args)
         case "destroy_tape": return try handleDestroyTape(args)
         case "export_stl": return try handleExportSTL(args)
@@ -345,6 +439,457 @@ extension StageController {
     private func handleClearProgress(_ args: [String: Any]) -> StageToolResult {
         let cleared = progress.clear(id: args["id"] as? String)
         return .json(["cleared": cleared])
+    }
+
+    // MARK: - Solver Guides & Built-in 3D Field / Slice / Heightfield Viewer
+
+    private func handleDescribeSolver(_ args: [String: Any]) -> StageToolResult {
+        let bundle = args["bundle"] as? String
+        return .json(StageSolverGuides.describe(bundle: bundle, loader: loader, shaderLamps: shaderLamps))
+    }
+
+    private func handleOpenViewField(_ args: [String: Any]) throws -> StageToolResult {
+        guard let bufId = args["buffer"] as? String, !bufId.isEmpty else {
+            throw LamHostError.invalidRequest("open_view_field requires 'buffer'")
+        }
+        guard let rawDims = args["dims"] as? [NSNumber], rawDims.count == 2 || rawDims.count == 3 else {
+            throw LamHostError.invalidRequest("open_view_field requires 'dims' as [nx, ny] or [nx, ny, nz]")
+        }
+        let nx = rawDims[0].intValue
+        let ny = rawDims[1].intValue
+        let nz = rawDims.count == 3 ? rawDims[2].intValue : 1
+        guard nx >= 1 && ny >= 1 && nz >= 1 else {
+            throw LamHostError.invalidRequest("open_view_field 'dims' entries must all be >= 1")
+        }
+
+        let info = try buffers.info(id: bufId)
+        let isF64: Bool
+        let defaultComponents: Int
+        switch info.dtype {
+        case "f32":
+            isF64 = false
+            defaultComponents = 1
+        case "f64":
+            isF64 = true
+            defaultComponents = 1
+        case "vec3f32":
+            isF64 = false
+            defaultComponents = 3
+        case "vec3f64":
+            isF64 = true
+            defaultComponents = 3
+        default:
+            throw LamHostError.invalidRequest(
+                "open_view_field supports f32, f64, vec3f32, or vec3f64 buffers (got '\(info.dtype)')"
+            )
+        }
+
+        let components = (args["components"] as? NSNumber)?.intValue ?? defaultComponents
+        guard components == 1 || components == 3 else {
+            throw LamHostError.invalidRequest("open_view_field 'components' must be 1 or 3 (got \(components))")
+        }
+        let scalarBytes = isF64 ? 8 : 4
+        let (xy, ov1) = nx.multipliedReportingOverflow(by: ny)
+        let (cellCount, ov2) = xy.multipliedReportingOverflow(by: nz)
+        let (scalarCount, ov3) = cellCount.multipliedReportingOverflow(by: components)
+        let (needBytes, ov4) = scalarCount.multipliedReportingOverflow(by: scalarBytes)
+        guard !ov1 && !ov2 && !ov3 && !ov4 else {
+            throw LamHostError.invalidRequest("open_view_field 'dims' overflow")
+        }
+        guard info.byteLength >= needBytes else {
+            throw LamHostError.invalidRequest(
+                "Buffer '\(bufId)' has \(info.byteLength)B, but \(nx)x\(ny)x\(nz) x \(components) \(isF64 ? "f64" : "f32") requires \(needBytes)B"
+            )
+        }
+
+        let defaultMode: StageFieldShaderLibrary.Mode = (nz > 1) ? .orthoslice3d : .slice2d
+        let mode: StageFieldShaderLibrary.Mode
+        if let mStr = args["mode"] as? String, !mStr.isEmpty {
+            guard let parsed = StageFieldShaderLibrary.Mode(rawValue: mStr.lowercased()) else {
+                throw LamHostError.invalidRequest("open_view_field 'mode' must be 'slice2d', 'orthoslice3d', or 'heightfield3d'")
+            }
+            mode = parsed
+        } else {
+            mode = defaultMode
+        }
+
+        let layoutStr = ((args["layout"] as? String) ?? "zyx").lowercased()
+        guard let layout = StageFieldShaderLibrary.Layout(rawValue: layoutStr) else {
+            throw LamHostError.invalidRequest("open_view_field 'layout' must be 'zyx' or 'xyz'")
+        }
+
+        let cmapStr = ((args["colormap"] as? String) ?? "viridis").lowercased()
+        guard let colormap = StageFieldShaderLibrary.Colormap(rawValue: cmapStr) else {
+            throw LamHostError.invalidRequest("open_view_field 'colormap' must be 'viridis', 'turbo', 'coolwarm', 'gray', or 'ocean'")
+        }
+
+        let compStr = ((args["component"] as? String) ?? "magnitude").lowercased()
+        let componentSelect: Int
+        switch compStr {
+        case "magnitude", "mag": componentSelect = -1
+        case "x", "0": componentSelect = 0
+        case "y", "1": componentSelect = 1
+        case "z", "2": componentSelect = 2
+        default:
+            throw LamHostError.invalidRequest("open_view_field 'component' must be 'magnitude', 'x', 'y', or 'z'")
+        }
+
+        let spacingArr = (args["spacing"] as? [NSNumber])?.map { max(1e-6, $0.doubleValue) } ?? []
+        let sx = Float(spacingArr.count >= 1 ? spacingArr[0] : 1.0)
+        let sy = Float(spacingArr.count >= 2 ? spacingArr[1] : 1.0)
+        let sz = Float(spacingArr.count >= 3 ? spacingArr[2] : 1.0)
+
+        // Auto-range [vmin, vmax] if omitted
+        var vminArg = (args["min"] as? NSNumber)?.doubleValue
+        var vmaxArg = (args["max"] as? NSNumber)?.doubleValue
+        if vminArg == nil || vmaxArg == nil {
+            let (autoMin, autoMax) = computeFieldRange(
+                bufferID: bufId,
+                cellCount: cellCount,
+                isF64: isF64,
+                components: components,
+                componentSelect: componentSelect
+            )
+            if vminArg == nil { vminArg = autoMin }
+            if vmaxArg == nil { vmaxArg = autoMax }
+        }
+        var vmin = vminArg ?? 0.0
+        var vmax = vmaxArg ?? 1.0
+        if !vmin.isFinite { vmin = 0.0 }
+        if !vmax.isFinite { vmax = 1.0 }
+        if abs(vmax - vmin) < 1e-12 {
+            vmax = vmin + 1.0
+        }
+
+        let uniforms: [Float]
+        var controlSpecs: [StageControlSpec] = []
+        let defaultCamera: StageOrbitCamera?
+        let subtitle: String
+
+        switch mode {
+        case .slice2d:
+            let axisStr = ((args["axis"] as? String) ?? "z").lowercased()
+            let axisCode: Float
+            switch axisStr {
+            case "x": axisCode = 0
+            case "y": axisCode = 1
+            case "z": axisCode = 2
+            default:
+                throw LamHostError.invalidRequest("open_view_field 'axis' must be 'x', 'y', or 'z'")
+            }
+            let slicePos = Float(min(1.0, max(0.0, (args["slice"] as? NSNumber)?.doubleValue ?? 0.5)))
+            uniforms = [slicePos, Float(vmin), Float(vmax), Float(nx), Float(ny), Float(nz), axisCode, sx, sy, sz]
+            let sliceDim = (axisCode == 0) ? nx : ((axisCode == 1) ? ny : nz)
+            if sliceDim > 1 {
+                if let c = StageControlSpec.parse([
+                    "id": "slice_\(axisStr)",
+                    "label": "Slice \(axisStr.uppercased())",
+                    "kind": "slider",
+                    "value": Double(slicePos),
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 1.0 / Double(max(1, sliceDim - 1)),
+                    "uniform_index": 0,
+                ]) { controlSpecs.append(c) }
+            }
+            defaultCamera = nil
+            subtitle = nz > 1
+                ? "slice2d (\(axisStr.uppercased())) · \(nx)×\(ny)×\(nz) \(info.dtype)"
+                : "slice2d · \(nx)×\(ny) \(info.dtype)"
+
+        case .orthoslice3d:
+            let rawSlices = (args["slices"] as? [NSNumber])?.map { Float(min(1.0, max(0.0, $0.doubleValue))) } ?? []
+            let sX = rawSlices.count >= 1 ? rawSlices[0] : 0.5
+            let sY = rawSlices.count >= 2 ? rawSlices[1] : 0.5
+            let sZ = rawSlices.count >= 3 ? rawSlices[2] : 0.5
+            uniforms = [sX, sY, sZ, Float(vmin), Float(vmax), Float(nx), Float(ny), Float(nz), sx, sy, sz]
+            for (idx, item) in [("slice_x", "Slice X", sX, nx), ("slice_y", "Slice Y", sY, ny), ("slice_z", "Slice Z", sZ, nz)].enumerated() {
+                if let c = StageControlSpec.parse([
+                    "id": item.0,
+                    "label": item.1,
+                    "kind": "slider",
+                    "value": Double(item.2),
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 1.0 / Double(max(1, item.3 - 1)),
+                    "uniform_index": idx,
+                ]) { controlSpecs.append(c) }
+            }
+            defaultCamera = StageOrbitCamera(
+                target: SIMD3<Float>(0, 0, 0),
+                azimuth: -2.35,
+                elevation: 0.42,
+                distance: 1.85,
+                tanHalfFov: 0.42
+            )
+            subtitle = "orthoslice3d · \(nx)×\(ny)×\(nz) \(info.dtype)"
+
+        case .heightfield3d:
+            let hScale = Float(max(0.005, (args["height_scale"] as? NSNumber)?.doubleValue ?? 0.35))
+            let sliceZ = Float(min(1.0, max(0.0, (args["slice"] as? NSNumber)?.doubleValue ?? 0.5)))
+            uniforms = [hScale, Float(vmin), Float(vmax), sliceZ, Float(nx), Float(ny), Float(nz), sx, sy]
+            if let c = StageControlSpec.parse([
+                "id": "height_scale",
+                "label": "Height Scale",
+                "kind": "slider",
+                "value": Double(hScale),
+                "min": 0.02,
+                "max": 2.0,
+                "step": 0.01,
+                "uniform_index": 0,
+            ]) { controlSpecs.append(c) }
+            if nz > 1, let cz = StageControlSpec.parse([
+                "id": "slice_z",
+                "label": "Slice Z",
+                "kind": "slider",
+                "value": Double(sliceZ),
+                "min": 0.0,
+                "max": 1.0,
+                "step": 1.0 / Double(max(1, nz - 1)),
+                "uniform_index": 3,
+            ]) { controlSpecs.append(cz) }
+            defaultCamera = StageOrbitCamera(
+                target: SIMD3<Float>(0, 0, 0),
+                azimuth: -2.25,
+                elevation: 0.52,
+                distance: 1.75,
+                tanHalfFov: 0.42
+            )
+            subtitle = nz > 1
+                ? "heightfield3d · \(nx)×\(ny)×\(nz) \(info.dtype)"
+                : "heightfield3d · \(nx)×\(ny) \(info.dtype)"
+        }
+
+        let compiled = try fieldShaders.compiledShader(
+            mode: mode,
+            isF64: isF64,
+            components: components,
+            componentSelect: componentSelect,
+            layout: layout,
+            colormap: colormap,
+            bufferID: bufId,
+            uniforms: uniforms
+        )
+
+        let reqId = args["id"] as? String
+        let explicitTitle = (args["title"] as? String) ?? (args["hud"] as? [String: Any])?["title"] as? String
+        let winTitle = explicitTitle ?? "\(mode.rawValue): \(bufId)"
+        let hudColorbarCmap: String = (colormap == .ocean) ? "viridis" : colormap.rawValue
+        let cbLabel = (args["colorbar_label"] as? String) ?? (components == 3 ? "\(compStr)" : info.dtype)
+
+        var hud: StageHudSpec
+        if let rawHud = args["hud"] as? [String: Any] {
+            var parsed = StageHudSpec(
+                title: (rawHud["title"] as? String) ?? winTitle,
+                subtitle: (rawHud["subtitle"] as? String) ?? subtitle,
+                metrics: (rawHud["metrics"] as? [String]) ?? [],
+                colorbar: StageColorbarSpec(label: cbLabel, minVal: vmin, maxVal: vmax, colormap: hudColorbarCmap),
+                showStats: (rawHud["show_stats"] as? Bool) ?? (rawHud["showStats"] as? Bool) ?? true
+            )
+            if let rawCb = rawHud["colorbar"] as? [String: Any] {
+                parsed.colorbar = StageColorbarSpec(
+                    label: (rawCb["label"] as? String) ?? cbLabel,
+                    minVal: (rawCb["min"] as? NSNumber)?.doubleValue ?? vmin,
+                    maxVal: (rawCb["max"] as? NSNumber)?.doubleValue ?? vmax,
+                    colormap: (rawCb["colormap"] as? String) ?? hudColorbarCmap
+                )
+            }
+            hud = parsed
+        } else {
+            hud = StageHudSpec(
+                title: winTitle,
+                subtitle: subtitle,
+                metrics: [String(format: "range: [%.4g, %.4g]", vmin, vmax)],
+                colorbar: StageColorbarSpec(label: cbLabel, minVal: vmin, maxVal: vmax, colormap: hudColorbarCmap),
+                showStats: true
+            )
+        }
+
+        let width = (args["width"] as? NSNumber)?.intValue ?? 860
+        let height = (args["height"] as? NSNumber)?.intValue ?? 640
+        let focus = (args["focus"] as? Bool) ?? false
+        let (renderer, created) = try views.openOrGetView(
+            id: reqId,
+            title: winTitle,
+            width: width,
+            height: height,
+            stealFocus: focus
+        )
+
+        let explicitCam: StageOrbitCamera?
+        if let camDict = args["camera"] as? [String: Any] {
+            var cam = defaultCamera ?? renderer.currentCamera()
+            if let arr = camDict["target"] as? [NSNumber], arr.count == 3 {
+                cam.target = SIMD3<Float>(arr[0].floatValue, arr[1].floatValue, arr[2].floatValue)
+            }
+            if let az = (camDict["azimuth"] as? NSNumber)?.floatValue { cam.azimuth = az }
+            if let el = (camDict["elevation"] as? NSNumber)?.floatValue { cam.elevation = StageOrbitCamera.clampElevation(el) }
+            if let dist = (camDict["distance"] as? NSNumber)?.floatValue { cam.distance = max(1e-3, dist) }
+            if let fov = ((camDict["tan_half_fov"] ?? camDict["tanHalfFov"]) as? NSNumber)?.floatValue { cam.tanHalfFov = max(1e-3, fov) }
+            explicitCam = cam
+        } else {
+            explicitCam = created ? defaultCamera : nil
+        }
+
+        renderer.setShader(compiled, camera: explicitCam, hud: hud)
+        let attachControls = (args["controls"] as? Bool) ?? true
+        if attachControls && !controlSpecs.isEmpty {
+            renderer.setControls(controlSpecs)
+        }
+
+        return .json([
+            "id": renderer.id,
+            "created": created,
+            "title": winTitle,
+            "mode": mode.rawValue,
+            "buffer": bufId,
+            "dtype": info.dtype,
+            "dims": nz > 1 ? [nx, ny, nz] : [nx, ny],
+            "components": components,
+            "colormap": colormap.rawValue,
+            "min": vmin,
+            "max": vmax,
+            "controls": attachControls ? controlSpecs.map { $0.toDictionary() } : [],
+            "compileMs": compiled.compileMs,
+        ])
+    }
+
+    private func computeFieldRange(
+        bufferID: String,
+        cellCount: Int,
+        isF64: Bool,
+        components: Int,
+        componentSelect: Int
+    ) -> (Double, Double) {
+        guard let (mtlBuf, byteLen, _) = try? buffers.acquireReader(id: bufferID) else {
+            return (0.0, 1.0)
+        }
+        defer { buffers.releaseReader(id: bufferID) }
+        let strideBytes = components * (isF64 ? 8 : 4)
+        let availCells = min(cellCount, byteLen / max(1, strideBytes))
+        guard availCells > 0 else { return (0.0, 1.0) }
+        // Subsample large 3D volumes evenly so auto-range stays instant (<2 ms even for 128^3 f64)
+        let step = max(1, availCells / 65536)
+        let raw = mtlBuf.contents()
+        let f64 = isF64 ? raw.assumingMemoryBound(to: Double.self) : nil
+        let f32 = isF64 ? nil : raw.assumingMemoryBound(to: Float.self)
+
+        func readAt(_ idx: Int) -> Double {
+            isF64 ? f64![idx] : Double(f32![idx])
+        }
+
+        var lo = Double.greatestFiniteMagnitude
+        var hi = -Double.greatestFiniteMagnitude
+        var i = 0
+        while i < availCells {
+            let v: Double
+            if components == 3 {
+                let base = i * 3
+                if componentSelect >= 0 && componentSelect < 3 {
+                    v = readAt(base + componentSelect)
+                } else {
+                    let x = readAt(base)
+                    let y = readAt(base + 1)
+                    let z = readAt(base + 2)
+                    v = sqrt(x * x + y * y + z * z)
+                }
+            } else {
+                v = readAt(i)
+            }
+            if v.isFinite {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            i += step
+        }
+        if !lo.isFinite || !hi.isFinite { return (0.0, 1.0) }
+        if abs(hi - lo) < 1e-12 { return (lo, lo + 1.0) }
+        return (lo, hi)
+    }
+
+    // MARK: - Batched Kernel Execution & Native Buffer Optimizer
+
+    private func handleRunBatch(_ args: [String: Any]) async throws -> StageToolResult {
+        guard let rawCalls = args["calls"] as? [[String: Any]], !rawCalls.isEmpty else {
+            throw LamHostError.invalidRequest("run_batch requires a non-empty 'calls' array")
+        }
+        var reqs: [LamCallRequest] = []
+        reqs.reserveCapacity(rawCalls.count)
+        for (idx, c) in rawCalls.enumerated() {
+            guard let bundle = c["bundle"] as? String, !bundle.isEmpty,
+                  let kernel = c["kernel"] as? String, !kernel.isEmpty else {
+                throw LamHostError.invalidRequest("run_batch calls[\(idx)] requires 'bundle' and 'kernel'")
+            }
+            let backend = (c["backend"] as? String).flatMap(LamBackend.init(rawValue:)) ?? .metal
+            var dims: [String: Int32] = [:]
+            if let rawDims = c["dims"] as? [String: NSNumber] {
+                for (k, v) in rawDims { dims[k] = v.int32Value }
+            }
+            let inputs = c["inputs"] as? [String: Any] ?? [:]
+            let outBufs = c["out"] as? [String: String] ?? [:]
+            reqs.append(LamCallRequest(bundle: bundle, kernel: kernel, backend: backend, dims: dims, inputs: inputs, outBuffers: outBufs))
+        }
+        let results = try await executor.batch(reqs)
+        views.markAllNeedsComposite()
+        var outList: [[String: Any]] = []
+        outList.reserveCapacity(results.count)
+        var totalGpuMs = 0.0
+        var allFaultBits: UInt32 = 0
+        for r in results {
+            totalGpuMs += r.gpuMs
+            allFaultBits |= r.faultBits
+            var bufInfos: [String: Any] = [:]
+            for (k, v) in r.outputBufs { bufInfos[k] = encodeBufferInfo(v) }
+            outList.append([
+                "outputs": r.outputs,
+                "outputBufs": bufInfos,
+                "gpuMs": r.gpuMs,
+                "faultBits": Int(r.faultBits),
+            ])
+        }
+        return .json([
+            "count": results.count,
+            "totalGpuMs": totalGpuMs,
+            "faultBits": Int(allFaultBits),
+            "results": outList,
+        ])
+    }
+
+    private func handleStepOptimizer(_ args: [String: Any]) throws -> StageToolResult {
+        guard let paramBuf = args["param_buffer"] as? String, !paramBuf.isEmpty,
+              let gradBuf = args["grad_buffer"] as? String, !gradBuf.isEmpty else {
+            throw LamHostError.invalidRequest("step_optimizer requires 'param_buffer' and 'grad_buffer'")
+        }
+        let optId = (args["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "default"
+        let method = ((args["method"] as? String) ?? "adam").lowercased()
+        let defaultBeta1 = (method == "sgd") ? 0.0 : 0.9
+        let cfg = StageOptimizerStepConfig(
+            id: optId,
+            method: method,
+            paramBufferID: paramBuf,
+            gradBufferID: gradBuf,
+            lr: (args["lr"] as? NSNumber)?.doubleValue ?? 1e-2,
+            beta1: (args["beta1"] as? NSNumber)?.doubleValue ?? defaultBeta1,
+            beta2: (args["beta2"] as? NSNumber)?.doubleValue ?? 0.999,
+            eps: (args["eps"] as? NSNumber)?.doubleValue ?? 1e-8,
+            weightDecay: (args["weight_decay"] as? NSNumber)?.doubleValue ?? 0.0,
+            maximize: (args["maximize"] as? Bool) ?? false,
+            gradClip: (args["grad_clip"] as? NSNumber)?.doubleValue,
+            minVal: (args["min"] as? NSNumber)?.doubleValue,
+            maxVal: (args["max"] as? NSNumber)?.doubleValue,
+            minBufferID: (args["min_buffer"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            maxBufferID: (args["max_buffer"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            reset: (args["reset"] as? Bool) ?? false
+        )
+        let res = try optimizers.step(cfg, buffers: buffers)
+        views.markAllNeedsComposite()
+        return .json(res.toDictionary())
+    }
+
+    private func handleResetOptimizer(_ args: [String: Any]) -> StageToolResult {
+        let id = (args["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let cleared = optimizers.reset(id: id)
+        return .json(["cleared": cleared, "id": id ?? "all"])
     }
 
     // MARK: - Automatic Differentiation (@grad) & STL Export

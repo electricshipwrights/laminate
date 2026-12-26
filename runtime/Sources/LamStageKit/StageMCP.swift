@@ -226,6 +226,8 @@ public final class StageMCPServer: @unchecked Sendable {
                 "protocolVersion": clientProto,
                 "capabilities": [
                     "tools": ["listChanged": false],
+                    "resources": ["subscribe": false, "listChanged": false],
+                    "prompts": ["listChanged": false],
                 ],
                 "serverInfo": [
                     "name": "lam-stage",
@@ -255,10 +257,56 @@ public final class StageMCPServer: @unchecked Sendable {
             return okResponse(id: id, result: result)
 
         case "resources/list":
-            return id.map { okResponse(id: $0, result: ["resources": []]) }
+            return id.map { okResponse(id: $0, result: ["resources": StageSolverGuides.mcpResources()]) }
+
+        case "resources/read":
+            guard let id else { return nil }
+            guard let uri = params["uri"] as? String, !uri.isEmpty else {
+                return errorResponse(id: id, code: -32602, message: "resources/read requires 'uri'")
+            }
+            if uri == "studio://session/context" {
+                let text = await backend.mcpInstructions(clientName: nil)
+                return okResponse(id: id, result: [
+                    "contents": [[
+                        "uri": uri,
+                        "mimeType": "text/markdown",
+                        "text": text,
+                    ]],
+                ])
+            }
+            if let text = StageSolverGuides.readStaticResource(uri: uri) {
+                return okResponse(id: id, result: [
+                    "contents": [[
+                        "uri": uri,
+                        "mimeType": "text/markdown",
+                        "text": text,
+                    ]],
+                ])
+            }
+            return errorResponse(id: id, code: -32002, message: "Resource not found: \(uri)")
 
         case "prompts/list":
-            return id.map { okResponse(id: $0, result: ["prompts": []]) }
+            return id.map { okResponse(id: $0, result: ["prompts": StageSolverGuides.mcpPrompts()]) }
+
+        case "prompts/get":
+            guard let id else { return nil }
+            guard let promptName = params["name"] as? String, !promptName.isEmpty else {
+                return errorResponse(id: id, code: -32602, message: "prompts/get requires 'name'")
+            }
+            let promptArgs = params["arguments"] as? [String: Any] ?? [:]
+            guard let rendered = StageSolverGuides.renderPrompt(name: promptName, arguments: promptArgs) else {
+                return errorResponse(id: id, code: -32602, message: "Unknown prompt: \(promptName)")
+            }
+            return okResponse(id: id, result: [
+                "description": rendered.description,
+                "messages": [[
+                    "role": "user",
+                    "content": [
+                        "type": "text",
+                        "text": rendered.text,
+                    ],
+                ]],
+            ])
 
         default:
             return id.map { errorResponse(id: $0, code: -32601, message: "Method not found: \(method)") }
