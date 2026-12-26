@@ -3,599 +3,286 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Laminate — numerical kernels for C and Apple Metal, with reverse-mode gradients</title>
+<title>Laminate — Numerical kernels for C and Apple Metal, with reverse-mode gradients</title>
 <style>
   :root {
-    --bg: #f8fafc;
-    --surface: #ffffff;
+    --bg: #ffffff;
+    --surface: #f8fafc;
     --ink: #0f172a;
-    --ink-muted: #475569;
-    --ink-subtle: #64748b;
+    --muted: #475569;
+    --subtle: #64748b;
     --border: #e2e8f0;
-    --accent: #0284c7;
-    --accent-dark: #0369a1;
-    --teal: #0d9488;
-    --emerald: #059669;
-    --amber: #d97706;
-    --rose: #e11d48;
-    --code-bg: #0b1120;
-    --code-header: #131c31;
-    --code-border: #1e293b;
+    --accent: #0369a1;
     --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    --font-serif: "Charter", "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
-    --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", Menlo, Consolas, monospace;
+    --font-mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   }
 
   * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
   body {
     margin: 0;
     background: var(--bg);
     color: var(--ink);
     font-family: var(--font-sans);
+    font-size: 16px;
     line-height: 1.65;
     -webkit-font-smoothing: antialiased;
   }
 
-  .hero {
-    background: linear-gradient(155deg, #07101f 0%, #0c2340 55%, #0a3652 100%);
-    color: #f8fafc;
-    padding: 4.5rem 1.5rem 3.75rem;
-    border-bottom: 1px solid #1e3a5f;
-  }
-  .container {
-    max-width: 1120px;
+  .wrap {
+    max-width: 720px;
     margin: 0 auto;
-  }
-  .eyebrow {
-    display: inline-block;
-    font-family: var(--font-mono);
-    font-size: 0.78rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: #38bdf8;
-    background: rgba(56, 189, 248, 0.12);
-    border: 1px solid rgba(56, 189, 248, 0.28);
-    padding: 0.28rem 0.7rem;
-    border-radius: 999px;
-    margin-bottom: 1.1rem;
-  }
-  .hero h1 {
-    font-size: clamp(1.95rem, 3.6vw, 2.95rem);
-    line-height: 1.16;
-    letter-spacing: -0.025em;
-    margin: 0 0 1.1rem;
-    max-width: 960px;
-  }
-  .hero p.lead {
-    font-size: 1.12rem;
-    line-height: 1.65;
-    color: #cbd5e1;
-    max-width: 890px;
-    margin: 0 0 2rem;
+    padding: 0 1.25rem;
   }
 
-  .stat-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-    gap: 1rem;
-  }
-  .stat-card {
-    background: rgba(15, 23, 42, 0.62);
-    border: 1px solid rgba(148, 163, 184, 0.22);
-    border-radius: 12px;
-    padding: 1.15rem 1.25rem;
-    backdrop-filter: blur(8px);
-  }
-  .stat-card .val {
-    font-family: var(--font-mono);
-    font-size: 1.85rem;
-    font-weight: 700;
-    color: #38bdf8;
-    line-height: 1.15;
-  }
-  .stat-card .val.emerald { color: #34d399; }
-  .stat-card .val.amber { color: #fbbf24; }
-  .stat-card .lbl {
-    font-size: 0.88rem;
-    font-weight: 600;
-    color: #f1f5f9;
-    margin-top: 0.35rem;
-  }
-  .stat-card .sub {
-    font-size: 0.78rem;
-    color: #94a3b8;
-    margin-top: 0.2rem;
-  }
-
-  nav.toc {
-    background: var(--surface);
+  header {
     border-bottom: 1px solid var(--border);
-    position: sticky;
-    top: 0;
-    z-index: 30;
+    padding: 0.9rem 0;
+    margin-bottom: 2.5rem;
+    font-size: 0.88rem;
   }
-  nav.toc .container {
+  header .wrap {
     display: flex;
     justify-content: space-between;
-    gap: 0.75rem;
-    overflow-x: auto;
-    padding: 0.7rem 1.5rem;
-    font-size: 0.80rem;
-    font-weight: 600;
-    white-space: nowrap;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
   }
-  nav.toc a {
-    color: var(--ink-muted);
+  header nav {
+    display: flex;
+    gap: 1.15rem;
+    flex-wrap: wrap;
+  }
+  header a {
+    color: var(--muted);
     text-decoration: none;
   }
-  nav.toc a:hover { color: var(--accent); }
-
-  main.container {
-    padding: 2.75rem 1.5rem 5rem;
-  }
-  section {
-    margin-bottom: 3.75rem;
-  }
-  h2 {
-    font-size: 1.65rem;
-    letter-spacing: -0.02em;
-    margin: 0 0 0.75rem;
-    padding-bottom: 0.5rem;
-    border-bottom: 2px solid var(--border);
-  }
-  h3 {
-    font-size: 1.2rem;
-    letter-spacing: -0.01em;
-    margin: 1.9rem 0 0.6rem;
-  }
-  p {
-    margin: 0 0 1rem;
-    color: #1e293b;
-  }
-  code.inline {
-    font-family: var(--font-mono);
-    font-size: 0.86em;
-    background: #e2e8f0;
-    color: #0f172a;
-    padding: 0.14em 0.42em;
-    border-radius: 5px;
-  }
-  .phase-card code.inline {
-    overflow-wrap: anywhere;
-  }
-
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 1.4rem 1.5rem;
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
-  }
-
-  .viz-title {
-    font-size: 0.96rem;
+  header a:hover { color: var(--accent); }
+  header .brand {
     font-weight: 700;
     color: var(--ink);
   }
 
-  .table-wrap {
-    overflow-x: auto;
+  main {
+    padding-bottom: 4.5rem;
+  }
+
+  h1 {
+    font-size: 2rem;
+    line-height: 1.2;
+    letter-spacing: -0.025em;
+    margin: 0 0 0.75rem;
+  }
+  .lead {
+    font-size: 1.08rem;
+    color: var(--muted);
+    margin: 0 0 1.6rem;
+  }
+
+  h2 {
+    font-size: 1.32rem;
+    letter-spacing: -0.015em;
+    margin: 2.6rem 0 0.75rem;
+    padding-bottom: 0.35rem;
+    border-bottom: 1px solid var(--border);
+  }
+  h3 {
+    font-size: 1.03rem;
+    margin: 1.6rem 0 0.4rem;
+  }
+  p { margin: 0 0 1rem; }
+  ul, ol {
+    margin: 0 0 1.1rem;
+    padding-left: 1.35rem;
+  }
+  li { margin-bottom: 0.4rem; }
+
+  a { color: var(--accent); }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.87em;
+    background: #f1f5f9;
+    padding: 0.12em 0.38em;
+    border-radius: 4px;
+  }
+
+  .code-label {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--subtle);
+    margin: 1rem 0 0.25rem;
+  }
+  pre {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    margin: 1.1rem 0 1.5rem;
+    border-radius: 8px;
+    padding: 0.85rem 1rem;
+    overflow-x: auto;
+    margin: 0.35rem 0 1.2rem;
+    font-family: var(--font-mono);
+    font-size: 0.81rem;
+    line-height: 1.55;
   }
+  pre code {
+    background: none;
+    padding: 0;
+    font-size: inherit;
+  }
+
+  .note {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.85rem 1rem;
+    margin: 1.2rem 0 1.4rem;
+    font-size: 0.93rem;
+    color: var(--muted);
+  }
+
   table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 0.89rem;
+    font-size: 0.9rem;
+    margin: 0.8rem 0 1.4rem;
   }
   th, td {
-    padding: 0.72rem 0.95rem;
     text-align: left;
+    padding: 0.55rem 0.7rem;
     border-bottom: 1px solid var(--border);
+    vertical-align: top;
   }
   th {
-    background: #f1f5f9;
-    font-weight: 700;
-    color: #334155;
-    font-size: 0.8rem;
+    font-size: 0.78rem;
     text-transform: uppercase;
     letter-spacing: 0.04em;
+    color: var(--subtle);
+    background: var(--surface);
   }
-  tr:last-child td { border-bottom: none; }
-  td.num, th.num {
-    text-align: right;
-    font-family: var(--font-mono);
-    font-size: 0.85rem;
-  }
-  tr.highlight-row {
-    background: #f0f9ff;
-    font-weight: 600;
-  }
-  .badge {
-    display: inline-block;
-    font-family: var(--font-mono);
-    font-size: 0.75rem;
-    font-weight: 700;
-    padding: 0.15rem 0.5rem;
-    border-radius: 999px;
-  }
-  .badge-fast { background: #dcfce7; color: #166534; }
-  .badge-blue { background: #e0f2fe; color: #075985; }
-  .badge-amber { background: #fef3c7; color: #92400e; }
-  .badge-purple { background: #ede9fe; color: #5b21b6; }
 
-  .diagram-card {
+  .toc {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 1.15rem 1.25rem 1rem;
-    margin: 1.2rem 0 1.6rem;
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
-    overflow-x: auto;
+    border-radius: 8px;
+    padding: 0.85rem 1.1rem;
+    margin-bottom: 2rem;
+    font-size: 0.9rem;
   }
-  .diagram-svg {
-    width: 100%;
-    min-width: 760px;
-    height: auto;
+  .toc strong {
     display: block;
-    font-family: var(--font-sans);
-  }
-  .diagram-caption {
-    font-size: 0.81rem;
-    color: var(--ink-subtle);
-    margin-top: 0.65rem;
-    padding-top: 0.55rem;
-    border-top: 1px solid var(--border);
-  }
-
-  .code-compare {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 1rem;
-    margin: 1rem 0 1.75rem;
-  }
-  @media (max-width: 980px) {
-    .code-compare { grid-template-columns: 1fr; }
-  }
-  .code-pane {
-    background: var(--code-bg);
-    border: 1px solid var(--code-border);
-    border-radius: 12px;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-  }
-  .code-head {
-    background: var(--code-header);
-    border-bottom: 1px solid var(--code-border);
-    padding: 0.6rem 0.95rem;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.79rem;
-    color: #cbd5e1;
-  }
-  .code-head .lang-tag {
-    font-family: var(--font-mono);
-    font-weight: 700;
-    color: #f8fafc;
-  }
-  .code-head .meta-tag {
-    font-family: var(--font-mono);
-    font-size: 0.73rem;
-    padding: 0.14rem 0.48rem;
-    border-radius: 6px;
-    background: rgba(56, 189, 248, 0.14);
-    color: #7dd3fc;
-  }
-  .code-head .meta-tag.emerald {
-    background: rgba(52, 211, 153, 0.15);
-    color: #6ee7b7;
-  }
-  .code-head .meta-tag.amber {
-    background: rgba(251, 191, 36, 0.15);
-    color: #fcd34d;
-  }
-  pre.code-body {
-    margin: 0;
-    padding: 0.95rem 1.05rem;
-    overflow-x: auto;
-    font-family: var(--font-mono);
-    font-size: 0.77rem;
-    line-height: 1.55;
-    color: #e2e8f0;
-    flex: 1;
-  }
-
-  .tab-bar {
-    display: flex;
-    gap: 0.4rem;
-    background: #e2e8f0;
-    padding: 0.3rem;
-    border-radius: 9px;
-    width: fit-content;
-    margin-bottom: 0.75rem;
-    flex-wrap: wrap;
-  }
-  .tab-btn {
-    border: none;
-    background: transparent;
-    padding: 0.42rem 0.85rem;
-    border-radius: 7px;
-    font-family: var(--font-sans);
-    font-size: 0.82rem;
-    font-weight: 600;
-    color: #475569;
-    cursor: pointer;
-  }
-  .tab-btn.active {
-    background: #ffffff;
-    color: #0f172a;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
-  }
-  .tab-panel { display: none; }
-  .tab-panel.active { display: block; }
-
-  .hl-cmt   { color: #64748b; font-style: italic; }
-  .hl-kw    { color: #f472b6; font-weight: 600; }
-  .hl-def   { color: #34d399; font-weight: 700; }
-  .hl-entry { color: #fbbf24; font-weight: 700; }
-  .hl-brk   { color: #fb7185; font-weight: 700; }
-  .hl-prim  { color: #38bdf8; }
-  .hl-word  { color: #c4b5fd; }
-  .hl-num   { color: #fb923c; }
-  .hl-str   { color: #a7f3d0; }
-
-  .callout {
-    background: #f0f9ff;
-    border-left: 4px solid var(--accent);
-    padding: 0.95rem 1.2rem;
-    border-radius: 0 10px 10px 0;
-    margin: 1.15rem 0;
-    font-size: 0.93rem;
-  }
-  .callout.emerald {
-    background: #ecfdf5;
-    border-left-color: var(--emerald);
-  }
-
-  .phase-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-    gap: 1.1rem;
-    margin: 1.2rem 0;
-  }
-  .phase-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 1.2rem 1.3rem;
-  }
-  .phase-card .step-tag {
-    font-family: var(--font-mono);
-    font-size: 0.74rem;
-    font-weight: 700;
+    font-size: 0.78rem;
     text-transform: uppercase;
-    color: var(--accent);
     letter-spacing: 0.05em;
+    color: var(--subtle);
+    margin-bottom: 0.35rem;
   }
-  .phase-card h4 {
-    margin: 0.3rem 0 0.55rem;
-    font-size: 1.05rem;
-  }
-  .phase-card p {
-    font-size: 0.88rem;
-    color: var(--ink-muted);
+  .toc ol {
     margin: 0;
+    padding-left: 1.25rem;
   }
+  .toc li { margin-bottom: 0.2rem; }
+  .toc a { text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
 
   footer {
     border-top: 1px solid var(--border);
-    padding: 2rem 1.5rem;
-    text-align: center;
-    font-size: 0.84rem;
-    color: var(--ink-subtle);
+    padding: 1.4rem 0;
+    font-size: 0.85rem;
+    color: var(--subtle);
   }
-
-
-  .site-bar {
-    background: #050b16;
-    border-bottom: 1px solid #1e293b;
-    padding: 0.55rem 1.5rem;
-    font-size: 0.84rem;
-  }
-  .site-bar .container {
+  footer .wrap {
     display: flex;
     justify-content: space-between;
-    align-items: center;
     flex-wrap: wrap;
     gap: 0.75rem;
   }
-  .site-brand {
-    font-family: var(--font-mono);
-    font-weight: 700;
-    color: #f8fafc;
-    letter-spacing: 0.02em;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.5rem;
-  }
-  .site-brand span.tag {
-    font-size: 0.72rem;
-    font-weight: 600;
-    color: #7dd3fc;
-    background: rgba(56, 189, 248, 0.14);
-    border: 1px solid rgba(56, 189, 248, 0.28);
-    padding: 0.1rem 0.48rem;
-    border-radius: 999px;
-  }
-  .site-switch {
-    display: inline-flex;
-    gap: 0.4rem;
-    background: rgba(30, 41, 59, 0.75);
-    padding: 0.24rem;
-    border-radius: 999px;
-    border: 1px solid rgba(148, 163, 184, 0.2);
-  }
-  .site-switch a {
-    text-decoration: none;
-    font-weight: 600;
-    font-size: 0.8rem;
-    padding: 0.3rem 0.85rem;
-    border-radius: 999px;
-    color: #cbd5e1;
-    transition: background 0.15s ease, color 0.15s ease;
-  }
-  .site-switch a:hover {
-    color: #ffffff;
-  }
-  .site-switch a.active {
-    background: #0284c7;
-    color: #ffffff;
-    box-shadow: 0 1px 3px rgba(2, 132, 199, 0.4);
-  }
-  .doc-bridge {
-    background: linear-gradient(145deg, #07101f 0%, #0c2340 60%, #0a3652 100%);
-    color: #f8fafc;
-    border-radius: 16px;
-    padding: 1.8rem 2rem;
-    border: 1px solid #1e3a5f;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 1.25rem;
-    margin-top: 2rem;
-  }
-  .doc-bridge h3 {
-    margin: 0 0 0.4rem;
-    color: #f8fafc;
-    font-size: 1.28rem;
-  }
-  .doc-bridge p {
-    margin: 0;
-    color: #cbd5e1;
-    max-width: 680px;
-    font-size: 0.95rem;
-  }
-  .cta-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-    background: #10b981;
-    color: #052e16;
-    font-weight: 700;
-    font-size: 0.9rem;
-    text-decoration: none;
-    padding: 0.72rem 1.25rem;
-    border-radius: 10px;
-    white-space: nowrap;
-    box-shadow: 0 2px 8px rgba(16, 185, 129, 0.3);
-  }
-  .cta-btn:hover {
-    background: #34d399;
-  }
-
 </style>
 </head>
 <body>
 
-<div class="site-bar">
-  <div class="container">
-    <div class="site-brand">Laminate <span class="tag">.lam + .lay &middot; C99 &amp; Apple Metal</span></div>
-    <div class="site-switch" role="navigation" aria-label="Documentation sections">
-      <a href="index.html" class="active">Overview</a>
+<header>
+  <div class="wrap">
+    <a class="brand" href="index.html">Laminate</a>
+    <nav aria-label="Site navigation">
+      <a href="index.html" style="color:var(--ink);font-weight:600;">Language</a>
       <a href="studio.html">Lam Studio</a>
-      <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">Language spec</a>
-      <a href="https://github.com/electricshipwrights/laminate-physics">Physics corpus &nearr;</a>
-    </div>
-  </div>
-</div>
-
-<header class="hero">
-  <div class="container">
-    <div class="eyebrow">Overview</div>
-    <h1>Laminate: numerical kernels for C and Apple Metal, with reverse-mode gradients</h1>
-    <p class="lead">
-      Laminate is a small Scala-like language for writing GPU and CPU numerical code. Per-thread math goes in
-      <code style="color:#7dd3fc;">.lam</code> files: untyped, precision-polymorphic, with <code style="color:#7dd3fc;">case class</code>
-      value types that compile away to plain registers. Data-parallel stages go in typed <code style="color:#7dd3fc;">.lay</code> files,
-      where the type says whether something costs memory (<code style="color:#7dd3fc;">Buf</code>) or not (<code style="color:#7dd3fc;">View</code>).
-      Mark a function <code style="color:#6ee7b7;">@grad</code> and the compiler writes its gradient. One command-line tool,
-      <code style="color:#7dd3fc;">lam</code>, checks, profiles, differentiates and compiles it.
-    </p>
-    <div class="stat-grid">
-      <div class="stat-card">
-        <div class="val">2 file kinds</div>
-        <div class="lbl"><code style="color:#f8fafc;">.lam</code> math, <code style="color:#f8fafc;">.lay</code> stages</div>
-        <div class="sub">A same-named pair forms one package; <code style="color:#7dd3fc;">.lam</code> never depends on <code style="color:#7dd3fc;">.lay</code></div>
-      </div>
-      <div class="stat-card">
-        <div class="val emerald">4 backends</div>
-        <div class="lbl">VM, C99, c-emu, Metal</div>
-        <div class="sub">64-bit C is the reference; Metal runs <code style="color:#a7f3d0;">F32</code> natively and <code style="color:#a7f3d0;">F64</code> as two floats</div>
-      </div>
-      <div class="stat-card">
-        <div class="val">@grad</div>
-        <div class="lbl">Generated gradients</div>
-        <div class="sub"><code style="color:#7dd3fc;">f.fwd</code>, <code style="color:#7dd3fc;">f.bwd</code>, <code style="color:#7dd3fc;">f.vjp</code>, checked against finite differences</div>
-      </div>
-      <div class="stat-card">
-        <div class="val amber">fault_bits</div>
-        <div class="lbl">No traps, no silent NaNs</div>
-        <div class="sub">Divide-by-zero, domain, non-finite, out-of-bounds and non-convergence are reported, not hidden</div>
-      </div>
-    </div>
+      <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a>
+      <a href="https://github.com/electricshipwrights/laminate">GitHub</a>
+    </nav>
   </div>
 </header>
 
-<nav class="toc">
-  <div class="container">
-    <a href="#two-files">1. Two kinds of file</a>
-    <a href="#views-bufs">2. Views and buffers</a>
-    <a href="#grad">3. Gradients</a>
-    <a href="#backends">4. Backends, precision &amp; faults</a>
-    <a href="#status">5. What works today</a>
-    <a href="#quickstart">6. Quickstart &rarr;</a>
+<main class="wrap">
+  <h1>Laminate</h1>
+  <p class="lead">
+    A small Scala-like language for numerical kernels targeting C99 and Apple Metal, with built-in reverse-mode
+    gradients.
+  </p>
+
+  <p>
+    Per-thread math goes in untyped, precision-polymorphic <code>.lam</code> files, where <code>case class</code>
+    value types compile away to plain registers. Data-parallel stages go in typed <code>.lay</code> files, where the
+    type tells you whether an operation allocates memory (<code>Buf</code>) or fuses away (<code>View</code>). Mark
+    a function <code>@grad</code> and the compiler synthesizes its gradient. One command-line tool,
+    <code>lam</code>, checks, profiles, differentiates, and compiles it.
+  </p>
+
+  <div class="toc">
+    <strong>Contents</strong>
+    <ol>
+      <li><a href="#two-files">Two kinds of file</a></li>
+      <li><a href="#views-bufs">Views and buffers: cost is in the type</a></li>
+      <li><a href="#grad">Gradients with <code>@grad</code></a></li>
+      <li><a href="#backends">Backends, precision, and faults</a></li>
+      <li><a href="#status">What works today</a></li>
+      <li><a href="#quickstart">Quickstart</a></li>
+    </ol>
   </div>
-</nav>
 
-<main class="container">
+  <!-- 1. TWO FILES -->
+  <h2 id="two-files">1. Two kinds of file</h2>
+  <p>
+    A Laminate package is usually a pair of files with the same name in the same directory. Both use the same braced,
+    Scala-style expression syntax: <code>val</code> bindings, tuples, <code>case class</code>es,
+    <code>extension</code> methods, and <code>{ x =&gt; ... }</code> lambdas. There is no <code>var</code>, no
+    <code>while</code>, and no recursion, so every program is a fixed graph of pure expressions the compiler can
+    inline, specialize, and differentiate.
+  </p>
+  <table>
+    <thead>
+      <tr><th></th><th><code>.lam</code> (ply)</th><th><code>.lay</code> (layup)</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Holds</strong></td>
+        <td>Per-thread math: value types, methods, helpers, constant tables</td>
+        <td>Stages over buffers, exported <code>kernel def</code>s, <code>@grad</code> declarations</td>
+      </tr>
+      <tr>
+        <td><strong>Types</strong></td>
+        <td>None written (except <code>extension (x: Tag)</code> receivers); precision is decided at each call site</td>
+        <td>Required on every header: <code>F32</code>, <code>F64</code>, <code>I32</code>, <code>Bool</code>, <code>Arr[T, K]</code>, <code>View[T, N]</code>, <code>Buf[T, N]</code>, <code>Buf2D[T, M, N]</code></td>
+      </tr>
+      <tr>
+        <td><strong>Loops</strong></td>
+        <td>Fixed-size: <code>(0 until 9).foldLeft</code>, <code>.scan</code>, <code>.map</code></td>
+        <td>Runtime-sized <code>[N]</code>: <code>map</code>, <code>fold</code>, <code>sum</code>, <code>reduce2d</code>, <code>tabulate2d</code></td>
+      </tr>
+      <tr>
+        <td><strong>Memory</strong></td>
+        <td>Registers only</td>
+        <td>Visible in the types (section 2)</td>
+      </tr>
+    </tbody>
+  </table>
 
-  <section id="two-files">
-    <h2>1. Two kinds of file</h2>
-    <p>
-      A Laminate package is usually a pair of files with the same name in the same directory. Both use the same braced,
-      Scala-style expression syntax: <code class="inline">val</code> bindings, tuples, <code class="inline">case class</code>es,
-      <code class="inline">extension</code> methods and <code class="inline">{ x =&gt; ... }</code> lambdas. There is no
-      <code class="inline">var</code>, no <code class="inline">while</code> and no recursion, so every program is a fixed graph of
-      pure expressions the compiler can inline, specialise and differentiate.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th></th><th><code class="inline">.lam</code> (ply)</th><th><code class="inline">.lay</code> (layup)</th></tr></thead>
-        <tbody>
-          <tr><td><strong>Holds</strong></td><td>Per-thread math: value types, methods, helper functions, constant tables</td><td>Stages over buffers, exported <code class="inline">kernel def</code>s, <code class="inline">@grad</code> declarations</td></tr>
-          <tr><td><strong>Types</strong></td><td>None written (except <code class="inline">extension (x: Tag)</code> receivers); precision is decided at each call site</td><td>Required on every header: <code class="inline">F32</code>, <code class="inline">F64</code>, <code class="inline">I32</code>, <code class="inline">Bool</code>, <code class="inline">Arr[T, K]</code>, <code class="inline">View[T, N]</code>, <code class="inline">Buf[T, N]</code>, <code class="inline">Buf2D[T, M, N]</code></td></tr>
-          <tr><td><strong>Loops</strong></td><td>Fixed-size: <code class="inline">(0 until 9).foldLeft</code>, <code class="inline">.scan</code>, <code class="inline">.map</code></td><td>Runtime-sized <code class="inline">[N]</code>: <code class="inline">map</code>, <code class="inline">fold</code>, <code class="inline">sum</code>, <code class="inline">reduce2d</code>, <code class="inline">tabulate2d</code></td></tr>
-          <tr><td><strong>Memory</strong></td><td>Registers only</td><td>Visible in the types (section 2)</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p>
-      This 3D heat-diffusion example from <code class="inline">examples/stencil3d/</code> shows both halves. The
-      <code class="inline">.lam</code> file says what happens in one cell; the <code class="inline">.lay</code> file says how the
-      cells are laid out and which neighbours each one reads.
-    </p>
-    <div class="code-pane" style="margin: 1rem 0 1.2rem;">
-      <div class="code-head"><span class="lang-tag">examples/stencil3d/heat3d.lam</span><span class="meta-tag emerald">untyped per-cell math</span></div>
-      <pre class="code-body">// Per-cell 3D 7-point Laplacian &amp; explicit Euler plies in Laminate Scala-lite (.lam).
-// Companion to heat3d.lay as the two halves of package heat3d.
-package heat3d
+  <p>
+    This 3D heat-diffusion example from <code>examples/stencil3d/</code> shows both halves. The <code>.lam</code>
+    file says what happens in one cell; the <code>.lay</code> file says how the cells are laid out and which
+    neighbors each one reads.
+  </p>
+
+  <div class="code-label">examples/stencil3d/heat3d.lam &mdash; untyped per-cell math</div>
+  <pre><code>package heat3d
 
 case class HeatCell(u, lap) {
   def withLapFromNeighbors(xPair, yPair, zPair) = {
@@ -609,13 +296,10 @@ case class HeatCell(u, lap) {
   def advance(dtAlpha) = {
     HeatCell(u + dtAlpha * lap, lap)
   }
-}</pre>
-    </div>
-    <div class="code-pane" style="margin: 0 0 1.2rem;">
-      <div class="code-head"><span class="lang-tag">examples/stencil3d/heat3d.lay</span><span class="meta-tag">typed stages and kernels</span></div>
-      <pre class="code-body">// 3D Periodic Heat Diffusion Multi-Stage Layup in Laminate (.lay).
-// Companion to heat3d.lam as the two halves of package heat3d.
-package heat3d
+}</code></pre>
+
+  <div class="code-label">examples/stencil3d/heat3d.lay &mdash; typed stages and kernels</div>
+  <pre><code>package heat3d
 
 extension [N](cells: Buf[HeatCell[F32], N]) {
   def computeLaplacian(dims: (I32, I32, I32)): Buf[HeatCell[F32], N] = {
@@ -640,270 +324,235 @@ extension [N](cells: Buf[HeatCell[F32], N]) {
 }
 
 @grad
-kernel def laplacian[N](
-  cells:   Buf[HeatCell[F32], N],
-  dims:    (I32, I32, I32),
-  dtAlpha: F32,
-): Buf[HeatCell[F32], N] = {
-  cells.computeLaplacian(dims)
-}
-
-// ... laplacian and eulerStep kernels omitted ...
-
-@grad
 kernel def heatStep[N](
   cells:   Buf[HeatCell[F32], N],
   dims:    (I32, I32, I32),
   dtAlpha: F32,
 ): Buf[HeatCell[F32], N] = {
   cells.computeLaplacian(dims).advanceEuler(dtAlpha)
-}</pre>
-    </div>
-    <p>
-      <code class="inline">HeatCell</code> is declared once, without types, in the <code class="inline">.lam</code> file. In the
-      <code class="inline">.lay</code> file it is used as <code class="inline">HeatCell[F32]</code>: every
-      <code class="inline">.lam</code> case class can be used as a one-parameter type that gives all its fields that type. A
-      <code class="inline">.lay</code> file can also restate a case class with different types per field when the layout matters.
-      In generated code a <code class="inline">HeatCell</code> is just two floats; there are no objects, pointers or virtual calls.
-    </p>
-  </section>
+}</code></pre>
 
-  <section id="views-bufs">
-    <h2>2. Views and buffers: cost is in the type</h2>
-    <p>
-      In <code class="inline">.lay</code>, a <code class="inline">View[T, N]</code> is a lazy description of <code class="inline">N</code>
-      values. Building one costs nothing. A <code class="inline">Buf[T, N]</code> is memory that a GPU dispatch has written. You go from
-      one to the other explicitly, with <code class="inline">.toBuf</code> (or <code class="inline">buf.map</code>, which is
-      <code class="inline">buf.view.map(...).toBuf</code>). So the number of dispatches and the memory traffic can be read off the
-      source, and <code class="inline">lam stats</code> reports them.
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Operation</th><th>Result</th><th>Cost</th></tr></thead>
-        <tbody>
-          <tr><td><code class="inline">buf.view</code>, <code class="inline">0 until N</code>, <code class="inline">a.zip(b)</code>, <code class="inline">v.map { ... }</code></td><td><code class="inline">View</code></td><td><span class="badge badge-fast">no memory, no dispatch</span></td></tr>
-          <tr><td><code class="inline">u.shift3d(dims, delta, Halo.Periodic | Halo.Zero)</code></td><td><code class="inline">View</code></td><td><span class="badge badge-fast">no memory, no dispatch</span> (neighbour reads in a 3D grid)</td></tr>
-          <tr><td><code class="inline">v.toBuf</code>, <code class="inline">buf.map { ... }</code>, <code class="inline">v.unzipToBuf</code></td><td><code class="inline">Buf</code> (or a tuple of them)</td><td><span class="badge badge-blue">1 dispatch</span> writing <code class="inline">N</code> elements</td></tr>
-          <tr><td><code class="inline">rows.tabulate2d(cols) { (r, c) =&gt; ... }</code></td><td><code class="inline">Buf2D[T, M, N]</code></td><td><span class="badge badge-blue">1 dispatch</span> writing <code class="inline">M &times; N</code> elements</td></tr>
-          <tr><td><code class="inline">xs.fold(zero) { (a, b) =&gt; ... }</code>, <code class="inline">xs.sum</code></td><td>a value</td><td><span class="badge badge-purple">2-pass tree reduction</span>, same result every run</td></tr>
-          <tr><td><code class="inline">rows.reduce2d(cols, zero) { (r, c) =&gt; ... }</code></td><td><code class="inline">Buf[T, M]</code></td><td><span class="badge badge-purple">tiled reduction</span> without storing the <code class="inline">M &times; P</code> terms</td></tr>
-          <tr><td><code class="inline">if (cond) a else b</code> on stages</td><td>non-<code class="inline">View</code></td><td><span class="badge badge-amber">host branch</span>; only the taken arm runs</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p>
-      <code class="inline">fold</code> only accepts combiners the compiler can prove associative (sums, <code class="inline">&amp;&amp;</code>,
-      <code class="inline">||</code>, and min/max with a fixed tie-break), which is what makes the reduction order, and so the result,
-      the same on every run. Here is the stage ledger for the heat example, from
-      <code class="inline">lam stats</code>:
-    </p>
-    <div class="code-pane" style="margin: 1rem 0 1.2rem;">
-      <div class="code-head"><span class="lang-tag">lam stats -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json</span></div>
-      <pre class="code-body">=== .lay Stage &amp; Memory Ledger ===
-  laplacian                    dims=[N] | max_dispatches=1 | intermediates: 0 B (in-place / direct output)
-    (dynamic)                  dispatches/call=1.0 | DRAM read=216 B, write=216 B (total=432 B) | peak_scratch_ram=216 B
-  eulerStep                    dims=[N] | max_dispatches=1 | intermediates: 0 B (in-place / direct output)
-    (dynamic)                  dispatches/call=1.0 | DRAM read=216 B, write=216 B (total=432 B) | peak_scratch_ram=216 B
-  heatStep                     dims=[N] | max_dispatches=2 | intermediates: HeatCell[N] (8*N B)
-    (dynamic)                  dispatches/call=2.0 | DRAM read=432 B, write=432 B (total=864 B) | peak_scratch_ram=216 B</pre>
-    </div>
-    <p>
-      <code class="inline">heatStep</code> takes two dispatches because <code class="inline">computeLaplacian</code> ends in
-      <code class="inline">.toBuf</code>: every cell's Laplacian has to be written before the Euler step reads it. The six
-      <code class="inline">shift3d</code> neighbour views cost nothing on their own; they become reads inside the first dispatch.
-      The byte counts are for the 27-cell test problem.
-    </p>
-  </section>
+  <p>
+    <code>HeatCell</code> is declared once, without types, in the <code>.lam</code> file. In the <code>.lay</code>
+    file it is used as <code>HeatCell[F32]</code>: every <code>.lam</code> case class can be used as a one-parameter
+    type that gives all its fields that type. A <code>.lay</code> file can also restate a case class with different
+    types per field when the layout matters. In generated code a <code>HeatCell</code> is just two floats &mdash; no
+    objects, pointers, or virtual calls.
+  </p>
 
-  <section id="grad">
-    <h2>3. Gradients with <code class="inline">@grad</code></h2>
-    <p>
-      Put <code class="inline">@grad</code> on a <code class="inline">.lay</code> <code class="inline">def</code> or
-      <code class="inline">kernel def</code> and the compiler generates its reverse-mode derivative in memory. No generated files are
-      checked in, and no new top-level names appear; everything hangs off the function's own name:
-    </p>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Member</th><th>What it is</th></tr></thead>
-        <tbody>
-          <tr><td><code class="inline">f.fwd(args)</code></td><td>Runs <code class="inline">f</code> and returns <code class="inline">(result, tape)</code></td></tr>
-          <tr><td><code class="inline">f.bwd(tape, dOut)</code></td><td>Runs the reverse sweep. The tape is read-only, so one forward pass can serve many reverse sweeps</td></tr>
-          <tr><td><code class="inline">f.vjp(args)(dOut)</code></td><td><code class="inline">fwd</code> then <code class="inline">bwd</code> in one call</td></tr>
-          <tr><td><code class="inline">f.Tape</code></td><td>An opaque type holding what <code class="inline">bwd</code> needs</td></tr>
-          <tr><td><code class="inline">f.Grad</code></td><td>A case class with one field per parameter that has floats in it, named after the parameter</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p>
-      <code class="inline">lam grad</code> prints what was generated, as readable <code class="inline">.lay</code> source. This is
-      part of the output for <code class="inline">polyArea</code> in <code class="inline">examples/geometry/</code>, which sums
-      cross products of each point with the next one. The derivative of reading the next point
-      (<code class="inline">shift3d</code> by <code class="inline">+1</code>) is reading the previous one (<code class="inline">shift3d</code>
-      by the negated offset), so the gradient is two dispatches and no atomics:
-    </p>
-    <div class="code-pane" style="margin: 1rem 0 1.2rem;">
-      <div class="code-head"><span class="lang-tag">lam grad -word polyArea examples/geometry/geometry.lay</span><span class="meta-tag">excerpt</span></div>
-      <pre class="code-body">@synthesized
+  <!-- 2. VIEWS & BUFFERS -->
+  <h2 id="views-bufs">2. Views and buffers: cost is in the type</h2>
+  <p>
+    In <code>.lay</code>, a <code>View[T, N]</code> is a lazy description of <code>N</code> values. Building one
+    costs nothing. A <code>Buf[T, N]</code> is memory that a GPU dispatch has written. You go from one to the other
+    explicitly with <code>.toBuf</code> (or <code>buf.map</code>, which is <code>buf.view.map(...).toBuf</code>).
+    That means you can read the dispatch count and memory traffic straight off the source, and <code>lam stats</code>
+    reports them.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Operation</th><th>Result</th><th>Cost</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>buf.view</code>, <code>0 until N</code>, <code>a.zip(b)</code>, <code>v.map { ... }</code></td>
+        <td><code>View</code></td>
+        <td>No memory, no dispatch</td>
+      </tr>
+      <tr>
+        <td><code>u.shift3d(dims, delta, Halo.Periodic | Halo.Zero)</code></td>
+        <td><code>View</code></td>
+        <td>No memory, no dispatch (3D neighbor reads)</td>
+      </tr>
+      <tr>
+        <td><code>v.toBuf</code>, <code>buf.map { ... }</code>, <code>v.unzipToBuf</code></td>
+        <td><code>Buf</code> (or tuple of them)</td>
+        <td>1 dispatch writing <code>N</code> elements</td>
+      </tr>
+      <tr>
+        <td><code>rows.tabulate2d(cols) { (r, c) =&gt; ... }</code></td>
+        <td><code>Buf2D[T, M, N]</code></td>
+        <td>1 dispatch writing <code>M &times; N</code> elements</td>
+      </tr>
+      <tr>
+        <td><code>xs.fold(zero) { (a, b) =&gt; ... }</code>, <code>xs.sum</code></td>
+        <td>value</td>
+        <td>2-pass deterministic tree reduction</td>
+      </tr>
+      <tr>
+        <td><code>rows.reduce2d(cols, zero) { (r, c) =&gt; ... }</code></td>
+        <td><code>Buf[T, M]</code></td>
+        <td>Tiled reduction without storing <code>M &times; P</code> terms</td>
+      </tr>
+      <tr>
+        <td><code>if (cond) a else b</code> on stages</td>
+        <td>non-<code>View</code></td>
+        <td>Host branch; only the taken arm runs</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>
+    <code>fold</code> only accepts combiners the compiler can prove associative (sums, <code>&amp;&amp;</code>,
+    <code>||</code>, and min/max with a fixed tie-break), so the reduction order &mdash; and the result &mdash; is
+    identical on every run. Here is the stage ledger from <code>lam stats</code> on the heat example:
+  </p>
+  <div class="code-label">lam stats -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json</div>
+  <pre><code>=== .lay Stage &amp; Memory Ledger ===
+  laplacian   dims=[N] | max_dispatches=1 | intermediates: 0 B
+    (dynamic) dispatches/call=1.0 | DRAM read=216 B, write=216 B | peak_scratch=216 B
+  eulerStep   dims=[N] | max_dispatches=1 | intermediates: 0 B
+    (dynamic) dispatches/call=1.0 | DRAM read=216 B, write=216 B | peak_scratch=216 B
+  heatStep    dims=[N] | max_dispatches=2 | intermediates: HeatCell[N] (8*N B)
+    (dynamic) dispatches/call=2.0 | DRAM read=432 B, write=432 B | peak_scratch=216 B</code></pre>
+  <p>
+    <code>heatStep</code> takes two dispatches because <code>computeLaplacian</code> ends in <code>.toBuf</code>:
+    every cell's Laplacian is written before the Euler step reads it. The six <code>shift3d</code> neighbor views
+    cost nothing on their own; they become reads inside the first dispatch.
+  </p>
+
+  <!-- 3. GRADIENTS -->
+  <h2 id="grad">3. Gradients with <code>@grad</code></h2>
+  <p>
+    Put <code>@grad</code> on a <code>.lay</code> <code>def</code> or <code>kernel def</code> and the compiler
+    generates its reverse-mode derivative in memory. No generated files are checked in, and no new top-level names
+    appear; everything hangs off the function's own name:
+  </p>
+  <table>
+    <thead>
+      <tr><th>Member</th><th>What it is</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>f.fwd(args)</code></td><td>Runs <code>f</code> and returns <code>(result, tape)</code></td></tr>
+      <tr><td><code>f.bwd(tape, dOut)</code></td><td>Runs the reverse sweep; the tape is read-only and reusable</td></tr>
+      <tr><td><code>f.vjp(args)(dOut)</code></td><td><code>fwd</code> then <code>bwd</code> in one call</td></tr>
+      <tr><td><code>f.Tape</code></td><td>Opaque type holding what <code>bwd</code> needs</td></tr>
+      <tr><td><code>f.Grad</code></td><td>Case class with one field per parameter containing floats, named after the parameter</td></tr>
+    </tbody>
+  </table>
+
+  <p>
+    <code>lam grad</code> prints what was synthesized as readable <code>.lay</code> source. In
+    <code>polyArea</code> (from <code>examples/geometry/</code>), the derivative of reading the next point
+    (<code>shift3d</code> by <code>+1</code>) is reading the previous one (<code>shift3d</code> by the negated
+    offset), so the reverse pass compiles to two dispatches with no atomics:
+  </p>
+  <div class="code-label">lam grad -word polyArea examples/geometry/geometry.lay (excerpt)</div>
+  <pre><code>@synthesized
 grad polyArea[N] {
   opaque type Tape = (Buf[Complex[F32], N], (I32, I32, I32), (I32, I32, I32), F32, F32)
-
   case class Grad(pts: Buf[Complex[F32], N])
   ...
   kernel def bwd(tape: Tape, dOut: F32): Grad = {
-    val ts_1 = tape.s1
-    val ts_2 = tape.s2
-    val ts_3 = tape.s3
-    val ts_4 = tape.s4
-    val ts_5 = tape.s5
-    val v_1 = (ts_4 * ts_5)
-    val d_2 = (dOut * ts_5)
-    val dinj_23 = ts_1.zip(ts_1.shift3d(ts_2, ts_3, Halo.Periodic)).view.map { iel_3 =&gt;
-      val (pl_4, pr_5) = iel_3
-      val (pl_6, pr_7) = iel_3
-      val v_8 = pl_4.re
-      val v_9 = pl_4.im
-      val v_10 = pr_7.re
-      val v_11 = pr_7.im
-      val v_12 = (v_9 * v_10)
-      val v_13 = (v_8 * v_11)
-      val v_14 = (v_13 - v_12)
-      val d_15 = (-d_2)
-      val d_16 = (d_2 * v_11)
-      val d_17 = (d_2 * v_8)
-      val d_18 = (d_15 * v_10)
-      val d_19 = (d_15 * v_9)
-      val sc_20 = Complex(d_16, d_18)
-      val sc_21 = Complex(d_19, d_17)
-      val pc_22 = (sc_20, sc_21)
-      pc_22
-    }.toBuf
-    val (tp_24, tp_25, tp_26) = ts_3
+    ...
     val ndl_27 = ((-tp_24), (-tp_25), (-tp_26))
     val dbuf_36 = dinj_23.zip(dinj_23.shift3d(ts_2, ndl_27, Halo.Periodic)).view.map { cz_28 =&gt;
       val (pl_29, pr_30) = cz_28
       val (pl_31, pr_32) = pl_29
       val (pl_33, pr_34) = pr_30
-      val csum_35 = Complex((pl_31.re + pr_34.re), (pl_31.im + pr_34.im))
-      csum_35
+      Complex((pl_31.re + pr_34.re), (pl_31.im + pr_34.im))
     }.toBuf
     Grad(dbuf_36)
   }
-  ...
-}</pre>
-    </div>
-    <p>
-      The dump starts with <code class="inline">@synthesized</code>, which the parser rejects, so it cannot be pasted back in by
-      accident. To supply your own derivative instead, write a <code class="inline">grad f { ... }</code> block in the same
-      <code class="inline">.lay</code> file. In <code class="inline">.lam</code>, a value found by iteration can be marked with
-      <code class="inline">x.solves(tol) { s =&gt; residual }</code>; its gradient then comes from the implicit function theorem rather
-      than from differentiating every iteration.
-    </p>
-    <p>
-      <code class="inline">lam check -grad</code> compares every generated gradient against central finite differences on the 64-bit
-      C build, for every input coordinate, and fails if the median relative error is above <code class="inline">1e-5</code> or the
-      worst is above <code class="inline">1e-4</code>.
-    </p>
-  </section>
+}</code></pre>
+  <p>
+    To supply your own derivative instead, write a <code>grad f { ... }</code> block in the same <code>.lay</code>
+    file. In <code>.lam</code>, a value found by iteration can be marked with
+    <code>x.solves(tol) { s =&gt; residual }</code> so its gradient comes from the implicit function theorem rather
+    than differentiating through every iteration. <code>lam check -grad</code> verifies every generated gradient
+    against central finite differences on the 64-bit C build.
+  </p>
 
-  <section id="backends">
-    <h2>4. Backends, precision and faults</h2>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Backend</th><th><code class="inline">F32</code></th><th><code class="inline">F64</code></th><th>Used for</th></tr></thead>
-        <tbody>
-          <tr><td><strong>VM</strong></td><td>64-bit</td><td>64-bit</td><td>Interpreter; cross-checks C</td></tr>
-          <tr class="highlight-row"><td><strong>C99</strong> (<code class="inline">clang -O3 -ffp-contract=off</code>)</td><td>64-bit</td><td>64-bit</td><td>The reference every other backend is compared with</td></tr>
-          <tr><td><strong>c-emu</strong></td><td>32-bit</td><td>two floats (<code class="inline">df64</code>)</td><td>Reproduces Metal's arithmetic on the CPU</td></tr>
-          <tr><td><strong>Metal</strong></td><td>32-bit</td><td>two floats (<code class="inline">df64</code>), about 48 bits of mantissa</td><td>Apple GPUs; also callable from generated Swift</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p>
-      Apple GPUs have no 64-bit floating point, so <code class="inline">F64</code> on Metal is carried as a pair of floats. In buffers
-      it is still an ordinary 8-byte <code class="inline">double</code>. To keep that pair from underflowing or overflowing, the
-      compiler rejects <code class="inline">F64</code> literals outside <code class="inline">[1e-28, 1e35]</code>.
-    </p>
-    <p>
-      None of the backends trap. Operations that can go wrong (division, <code class="inline">sqrt</code>, out-of-range indexing,
-      a solve that doesn't converge) still produce a value, and record a flag in a shared 32-bit
-      <code class="inline">fault_bits</code> word: <code class="inline">DIV_ZERO</code>, <code class="inline">DOMAIN</code>,
-      <code class="inline">NONFINITE</code>, <code class="inline">OOB</code> or <code class="inline">NOCONVERGE</code>. Guards work
-      the way you'd expect: <code class="inline">select(d == 0.0, 0.0, n / d)</code> computes both sides, but only a fault on the
-      side it picks counts, so a guarded division by zero reports nothing. Per-thread <code class="inline">&amp;&amp;</code> and
-      <code class="inline">||</code> work the same way, so <code class="inline">i &gt;= 0 &amp;&amp; arr(i) &gt; 0.0</code> is safe. Gradients
-      skip the side that wasn't picked, so they don't produce <code class="inline">0 &times; Inf = NaN</code> either.
-    </p>
-    <p>
-      <code class="inline">lam check -backend all</code> runs each test problem on every backend and checks that the results agree,
-      that repeated runs give identical bits, and that the same faults are reported everywhere.
-    </p>
-  </section>
+  <!-- 4. BACKENDS -->
+  <h2 id="backends">4. Backends, precision, and faults</h2>
+  <table>
+    <thead>
+      <tr><th>Backend</th><th><code>F32</code></th><th><code>F64</code></th><th>Used for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>VM</strong></td><td>64-bit</td><td>64-bit</td><td>Interpreter; cross-checks C</td></tr>
+      <tr><td><strong>C99</strong> (<code>clang -O3 -ffp-contract=off</code>)</td><td>64-bit</td><td>64-bit</td><td>Reference backend every other backend is checked against</td></tr>
+      <tr><td><strong>c-emu</strong></td><td>32-bit</td><td>two floats (<code>df64</code>)</td><td>Reproduces Metal's arithmetic on the CPU</td></tr>
+      <tr><td><strong>Metal</strong></td><td>32-bit</td><td>two floats (<code>df64</code>), ~48 bits mantissa</td><td>Apple GPUs; also callable from Swift and Lam Studio</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Apple GPUs have no native 64-bit floating point, so <code>F64</code> on Metal is carried as a pair of 32-bit
+    floats while remaining an ordinary 8-byte <code>double</code> in buffers.
+  </p>
+  <p>
+    None of the backends trap. Operations that can go wrong (divide-by-zero, domain errors, non-finite values,
+    out-of-bounds indexing, non-convergent solves) still produce a value and set a flag in a shared 32-bit
+    <code>fault_bits</code> word: <code>DIV_ZERO</code>, <code>DOMAIN</code>, <code>NONFINITE</code>,
+    <code>OOB</code>, or <code>NOCONVERGE</code>. Guards like <code>select(d == 0.0, 0.0, n / d)</code> and
+    short-circuiting <code>&amp;&amp;</code> / <code>||</code> only record faults on the chosen side, and gradients
+    skip the untaken arm so they don't produce <code>0 &times; Inf = NaN</code>.
+  </p>
+  <p>
+    <code>lam check -backend all</code> runs every test across all four backends and verifies agreement,
+    bit-identical repeatability, and matching fault flags.
+  </p>
 
-  <section id="status">
-    <h2>5. What works today</h2>
-    <p>
-      Both file kinds, packages and imports, everything in the table in section 2, <code class="inline">@grad</code> with
-      <code class="inline">fwd</code>/<code class="inline">bwd</code>/<code class="inline">vjp</code> and custom
-      <code class="inline">grad</code> blocks, <code class="inline">x.solves</code>, the four backends, and typed Swift bindings for
-      Metal kernels (<code class="inline">lam compile -target swift</code>).
-    </p>
-    <p>
-      The differentiable solvers <code class="inline">Solver.luSolve</code>, <code class="inline">Solver.pcg</code>,
-      <code class="inline">Solver.bicgstab</code> and <code class="inline">Solver.converge</code>, along with
-      <code class="inline">scatterAdd</code> and the checkpointed time loop <code class="inline">Solver.evolve</code>. The
-      <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">language spec</a> covers them in detail.
-    </p>
-    <p>
-      Larger programs, including 3D free-surface flow, turbulence and volume-of-fluid simulations and wave-drag shape optimisation,
-      live in the companion <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a> repository.
-    </p>
-  </section>
+  <!-- 5. WHAT WORKS TODAY -->
+  <h2 id="status">5. What works today</h2>
+  <p>
+    Both file kinds, packages and imports, <code>@grad</code> with <code>fwd</code>/<code>bwd</code>/<code>vjp</code>
+    and custom <code>grad</code> blocks, <code>x.solves</code>, all four backends, typed Swift 6 bindings
+    (<code>lam compile -target swift</code>), and hot-loadable <code>.lamp</code> bundles
+    (<code>lam compile -target lamp</code>).
+  </p>
+  <p>
+    Built-in differentiable solvers include dense <code>Solver.luSolve</code>, matrix-free <code>Solver.pcg</code>
+    and <code>Solver.bicgstab</code>, implicit fixed-point <code>Solver.converge</code>, deterministic
+    <code>scatterAdd</code>, and checkpointed time stepping via <code>Solver.evolve</code>. See the
+    <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">language specification</a>
+    for full details, and <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a> for
+    large-scale hydrodynamics, turbulence, VOF, and shape-optimization corpora written in Laminate.
+  </p>
 
-  <section id="quickstart">
-    <h2>6. Quickstart</h2>
-    <div class="code-pane" style="margin: 1rem 0 1.2rem;">
-      <div class="code-head"><span class="lang-tag">shell</span></div>
-      <pre class="code-body"># Build (stdlib is embedded in the binary)
+  <div class="note">
+    <strong>Want to run and visualize kernels interactively on macOS?</strong>
+    <a href="studio.html"><strong>Lam Studio</strong></a> is a native Apple Silicon Metal app that bundles the
+    <code>lam</code> compiler and the <code>laminate-physics</code> solvers, with live 3D CAD, field slicing, plots,
+    and MCP integration for Claude Code, Codex, and agy.
+  </div>
+
+  <!-- 6. QUICKSTART -->
+  <h2 id="quickstart">6. Quickstart</h2>
+  <pre><code># Install lam (requires Go 1.23+)
+go install github.com/electricshipwrights/laminate/cmd/lam@latest
+
+# Or build from a local checkout
+git clone https://github.com/electricshipwrights/laminate
+cd laminate
 go build -o lam ./cmd/lam
 go test ./...
 
 # List .lam and .lay primitives and whether each one is differentiable
 ./lam primitives
 
-# Run the examples on every backend, including gradient checks
+# Run the examples across all backends, including finite-difference gradient checks
 ./lam check -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json -all -grad -backend all
 ./lam check -corpus examples/geometry/geometry.lay -problems examples/geometry/problems.json -all -grad -backend all
 
-# Static and dynamic cost, dispatches and memory traffic
+# Inspect static &amp; dynamic dispatches and memory traffic
 ./lam stats -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json
 
-# Print the generated gradient for a kernel
+# Print the synthesized reverse-mode gradient
 ./lam grad -word heatStep examples/stencil3d/heat3d.lay
 
-# Compile a kernel to C99 and Metal, or to Swift bindings
+# Compile to C99 + Metal, Swift 6 bindings, or a Lam Studio .lamp bundle
 ./lam compile -corpus examples/stencil3d/heat3d.lay -entry heatStep -out /tmp/heat3d
-./lam compile -target swift -corpus examples/stencil3d/heat3d.lay -out /tmp/heat3d_swift</pre>
-    </div>
-    <div class="doc-bridge">
-      <div>
-        <h3>Lam Studio &mdash; Native macOS Metal &amp; MCP Workbench</h3>
-        <p>
-          Install the auto-updating Apple Silicon <code style="color:#7dd3fc;">Lam Studio.app</code> with 25 bundled
-          <code style="color:#7dd3fc;">laminate-physics</code> solvers, zero-copy 3D CAD &amp; volumetric field viewers,
-          <code style="color:#6ee7b7;">@grad</code> + native Adam optimization, and one-click MCP pairing for Claude Code, Codex, and agy.
-        </p>
-      </div>
-      <a class="cta-btn" href="studio.html">Read the Lam Studio Manual &rarr;</a>
-    </div>
-  </section>
-
+./lam compile -target swift -corpus examples/stencil3d/heat3d.lay -out /tmp/heat3d_swift
+./lam compile -target lamp -bundle heat3d -out /tmp/heat3d.lamp examples/stencil3d/heat3d.lay</code></pre>
 </main>
 
-<footer style="border-top:1px solid var(--border); padding:1.5rem;">
-  <div class="container" style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.75rem; font-size:0.85rem; color:var(--ink-subtle);">
-    <span>Laminate &middot; <a href="https://github.com/electricshipwrights/laminate" style="color:var(--accent); text-decoration:none;">github.com/electricshipwrights/laminate</a></span>
-    <a href="https://github.com/electricshipwrights/laminate-physics" style="color:var(--accent); font-weight:600; text-decoration:none;">Physics corpus &rarr;</a>
+<footer>
+  <div class="wrap">
+    <span>Laminate &middot; <a href="studio.html">Lam Studio</a></span>
+    <span><a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">Language spec</a> &middot; <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a></span>
   </div>
 </footer>
+
 </body>
 </html>
