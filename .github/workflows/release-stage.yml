@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: laminate
+          fetch-depth: 0
 
       - uses: actions/checkout@v4
         with:
@@ -39,6 +40,39 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: laminate/go.mod
+
+      - name: Configure Bazel cache for laminate-physics //:studio_lamps
+        env:
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+        run: |
+          if ! command -v bazel >/dev/null 2>&1 && ! command -v bazelisk >/dev/null 2>&1; then
+            brew install bazelisk
+          fi
+          if [ -n "$BUILDBUDDY_API_KEY" ]; then
+            echo "HAS_BUILDBUDDY=true" >> "$GITHUB_ENV"
+            umask 077
+            cat > laminate-physics/.bazelrc.user <<EOF
+          build --config=buildbuddy
+          build:buildbuddy --remote_header=x-buildbuddy-api-key=${BUILDBUDDY_API_KEY}
+          build:buildbuddy --remote_upload_local_results=true
+          build:buildbuddy --disk_cache=
+          build:buildbuddy --build_metadata=REPO_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}
+          build:buildbuddy --build_metadata=COMMIT_SHA=${GITHUB_SHA}
+          build:buildbuddy --build_metadata=ROLE=CI
+          EOF
+            echo "Enabled BuildBuddy remote cache for //:studio_lamps."
+          else
+            echo "HAS_BUILDBUDDY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore Bazel disk & repository cache (when BuildBuddy is not configured)
+        if: env.HAS_BUILDBUDDY != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/laminate-physics-bazel
+          key: bazel-studio-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: |
+            bazel-studio-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build & package Lam Studio.app (with bundled laminate-physics .lamp plugins)
         env:

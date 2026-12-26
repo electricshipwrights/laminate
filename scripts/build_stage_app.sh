@@ -43,7 +43,15 @@ STAGE_BIN="$(swift build --package-path "$ROOT_DIR/runtime" -c release --show-bi
 
 echo "==> Building lam compiler..."
 LAM_BIN="$OUT_DIR/lam"
-(cd "$ROOT_DIR" && go build -o "$LAM_BIN" ./cmd/lam)
+# Build `lam` deterministically from compiler sources (`cmd/lam`, `pkg/`, `go.mod`, `go.sum`)
+# so UI/runtime-only commits produce a bit-identical `lam` binary and get 100% Bazel cache hits.
+LAM_COMPILER_REV="$(git -C "$ROOT_DIR" log -n 1 --format=%H -- cmd/lam pkg/ go.mod go.sum 2>/dev/null || echo "$COMMIT_SHA")"
+LAM_COMPILER_DIRTY=""
+if [ -n "$(git -C "$ROOT_DIR" status --porcelain -- cmd/lam pkg/ go.mod go.sum 2>/dev/null || true)" ]; then
+    LAM_COMPILER_DIRTY="-dirty"
+fi
+LAM_COMPILER_VER="v2.0.0-dev (${LAM_COMPILER_REV:0:12}${LAM_COMPILER_DIRTY})"
+(cd "$ROOT_DIR" && go build -trimpath -buildvcs=false -ldflags "-X 'github.com/electricshipwrights/laminate/pkg/lam.CompilerVersion=${LAM_COMPILER_VER}'" -o "$LAM_BIN" ./cmd/lam)
 
 echo "==> Generating AppIcon.icns..."
 ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
@@ -60,9 +68,54 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/lam-stage" "$APP_BUNDLE/Contents/MacOS/lam"
 cp "$ICNS_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 rm -rf "$(dirname "$ICONSET_DIR")"
 
-# Optionally compile and bundle laminate-physics .lamp plugins (with precompiled kernels.metallib when xcrun metal is available)
+# Optionally compile and bundle laminate-physics .lamp plugins (preferring Bazel's content-addressed
+# //:studio_lamps build & cache when available, falling back to direct `lam compile` otherwise).
 BUNDLED_PLUGINS=()
 if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
+    PLUGINS_DIR="$APP_BUNDLE/Contents/Resources/Plugins"
+    MAX_JOBS="${LAM_BUNDLE_JOBS:-2}"
+    USE_BAZEL="${LAM_USE_BAZEL:-auto}"
+    BAZEL_CMD=""
+    if [ "$USE_BAZEL" != "0" ] && [ "$USE_BAZEL" != "false" ]; then
+        if command -v bazel >/dev/null 2>&1; then
+            BAZEL_CMD="bazel"
+        elif command -v bazelisk >/dev/null 2>&1; then
+            BAZEL_CMD="bazelisk"
+        fi
+    fi
+
+    if [ -n "$BAZEL_CMD" ] && [ -f "$LAMINATE_PHYSICS_DIR/BUILD.bazel" ] && grep -q 'name = "studio_lamps"' "$LAMINATE_PHYSICS_DIR/BUILD.bazel"; then
+        echo "==> Building bundled laminate-physics .lamp plugins via ${BAZEL_CMD} (//:studio_lamps)..."
+        (
+            cd "$LAMINATE_PHYSICS_DIR"
+            # Build mega-solver seakeeping_lamp solo first so cold builds get full runner RAM
+            # (instant cache hit when already in Bazel disk/remote cache).
+            "$BAZEL_CMD" build --jobs=1 --repo_env="LAM_BIN=$LAM_BIN" //lam_seakeeping:seakeeping_lamp
+            "$BAZEL_CMD" build --jobs="$MAX_JOBS" --repo_env="LAM_BIN=$LAM_BIN" //:studio_lamps
+        )
+        while IFS= read -r rel_lamp; do
+            [ -n "$rel_lamp" ] || continue
+            src_lamp="$LAMINATE_PHYSICS_DIR/$rel_lamp"
+            if [ ! -d "$src_lamp" ]; then
+                echo "ERROR: Expected Bazel .lamp directory not found: $src_lamp" >&2
+                exit 1
+            fi
+            base_lamp="$(basename "$src_lamp")"
+            rm -rf "$PLUGINS_DIR/$base_lamp"
+            cp -R "$src_lamp" "$PLUGINS_DIR/$base_lamp"
+            BUNDLED_PLUGINS+=("${base_lamp%.lamp}")
+        done < <(
+            cd "$LAMINATE_PHYSICS_DIR"
+            "$BAZEL_CMD" cquery --repo_env="LAM_BIN=$LAM_BIN" --output=files //:studio_lamps 2>/dev/null
+        )
+        # Bazel TreeArtifact outputs are read-only; make copied plugins writable for codesign.
+        chmod -R u+w "$PLUGINS_DIR"
+        if [ "${#BUNDLED_PLUGINS[@]}" -eq 0 ]; then
+            echo "ERROR: Bazel //:studio_lamps produced no .lamp bundles." >&2
+            exit 1
+        fi
+        echo "==> Bundled ${#BUNDLED_PLUGINS[@]} laminate-physics .lamp plugins via Bazel: ${BUNDLED_PLUGINS[*]}"
+    else
     echo "==> Compiling bundled laminate-physics .lamp plugins from ${LAMINATE_PHYSICS_DIR}..."
     PHYSICS_SPECS=(
         "sdf_raymarch:lam_sdf_brick/sdf_raymarch.lay"
@@ -91,8 +144,6 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
         "les:lam_les/les.lay"
         "urans:lam_urans/urans.lay"
     )
-    PLUGINS_DIR="$APP_BUNDLE/Contents/Resources/Plugins"
-    MAX_JOBS="${LAM_BUNDLE_JOBS:-2}"
     PIDS=()
     FAILED=0
     drain_jobs() {
@@ -155,6 +206,7 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
     fi
     if [ "${#BUNDLED_PLUGINS[@]}" -gt 0 ]; then
         echo "==> Bundled ${#BUNDLED_PLUGINS[@]} laminate-physics .lamp plugins: ${BUNDLED_PLUGINS[*]}"
+    fi
     fi
 fi
 rm -f "$LAM_BIN"
