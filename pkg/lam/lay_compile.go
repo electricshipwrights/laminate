@@ -351,6 +351,7 @@ func readTypedLValToSym(comp *compiler, lval string, s Shape) SymVal {
 
 func writeSymToTypedLVal(comp *compiler, lval string, v SymVal, s Shape, faults *[]string) error {
 	s = DefaultConcreteShape(s)
+	v = comp.forceSym(v)
 	v, err := comp.coerceSymToShape(v, s)
 	if err != nil {
 		return err
@@ -579,6 +580,7 @@ func readHostVarSym(comp *compiler, hvExpr, fltExpr, efltExpr string, s Shape) S
 
 func writeSymToTypedLValWithLeafFault(comp *compiler, lval, flval string, v SymVal, s Shape, allFaults *[]string) error {
 	s = DefaultConcreteShape(s)
+	v = comp.forceSym(v)
 	if !isCompositeHostFaultShape(s) {
 		var lf []string
 		sz, _ := LayElemLayout(s, comp.target)
@@ -888,7 +890,7 @@ func (c *compiler) getOrEmitShift3DDims(dimsExpr string, lenExpr string) shift3D
 	if entries := c.shift3DDimsCache[key]; len(entries) > 0 {
 		for i := len(entries) - 1; i >= 0; i-- {
 			e := entries[i]
-			if (c.activeEpochs == nil || c.activeEpochs[e.epochID]) && c.isScopeActive(e.scopeID) {
+			if c.isScopeAndEpochValid(e.scopeID, e.epochID, e.inConst) {
 				c.recordViewFault(e.dimFault)
 				return e
 			}
@@ -916,6 +918,7 @@ func (c *compiler) getOrEmitShift3DDims(dimsExpr string, lenExpr string) shift3D
 	info := shift3DDimsInfo{
 		scopeID:  c.currentScopeID(),
 		epochID:  c.currentEpochID(),
+		inConst:  c.inConst,
 		lenV:     lenV,
 		validV:   validV,
 		dimFault: dimFault,
@@ -940,7 +943,7 @@ func (c *compiler) getOrEmitShift3DCoords(info shift3DDimsInfo, idxExpr string) 
 	if entries := c.shift3DCoordCache[key]; len(entries) > 0 {
 		for i := len(entries) - 1; i >= 0; i-- {
 			e := entries[i]
-			if (c.activeEpochs == nil || c.activeEpochs[e.epochID]) && c.isScopeActive(e.scopeID) {
+			if c.isScopeAndEpochValid(e.scopeID, e.epochID, e.inConst) {
 				return e
 			}
 		}
@@ -952,6 +955,7 @@ func (c *compiler) getOrEmitShift3DCoords(info shift3DDimsInfo, idxExpr string) 
 	coords := scopedShift3DCoords{
 		scopeID: c.currentScopeID(),
 		epochID: c.currentEpochID(),
+		inConst: c.inConst,
 		ixV:     ixV,
 		iyV:     iyV,
 		izV:     izV,
@@ -975,6 +979,7 @@ func memoizedScopedSymFn(compute func(cc *compiler) SymVal) func(cc *compiler) S
 		cache = append(cache, scopedSymVal{
 			scopeID: cc.currentScopeID(),
 			epochID: cc.currentEpochID(),
+			inConst: cc.inConst,
 			val:     v,
 		})
 		return v
@@ -1044,7 +1049,6 @@ func readLazyTypedLValToSym(comp *compiler, lvalFn func(cc *compiler) string, s 
 	case KindArray:
 		elSh := *s.Elem
 		var constElems []SymVal
-		var dynLeaves []*lazySymLeaf
 		if s.ArrayLen > 0 && s.ArrayLen <= MaxUnrollTripProduct {
 			constElems = make([]SymVal, s.ArrayLen)
 			for k := 0; k < s.ArrayLen; k++ {
@@ -1052,7 +1056,6 @@ func readLazyTypedLValToSym(comp *compiler, lvalFn func(cc *compiler) string, s 
 				constElems[k] = readLazyTypedLValToSym(comp, func(cc *compiler) string {
 					return fmt.Sprintf("(%s).el[%d]", lvalFn(cc), kk)
 				}, elSh)
-				collectLazySymLeaves(constElems[k], &dynLeaves)
 			}
 		}
 		dynCache := map[string][]scopedSymVal{}
@@ -1060,7 +1063,6 @@ func readLazyTypedLValToSym(comp *compiler, lvalFn func(cc *compiler) string, s 
 			Len:            s.ArrayLen,
 			ElemShape:      elSh,
 			LazyConstElems: constElems,
-			LazyDynLeaves:  dynLeaves,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 				if len(constElems) == s.ArrayLen {
 					if iv, err := strconv.Atoi(idxExpr); err == nil && iv >= 0 && iv < s.ArrayLen {
@@ -1078,6 +1080,7 @@ func readLazyTypedLValToSym(comp *compiler, lvalFn func(cc *compiler) string, s 
 				dynCache[idxExpr] = append(dynCache[idxExpr], scopedSymVal{
 					scopeID: cc.currentScopeID(),
 					epochID: cc.currentEpochID(),
+					inConst: cc.inConst,
 					val:     v,
 				})
 				return v, nil
@@ -1086,6 +1089,24 @@ func readLazyTypedLValToSym(comp *compiler, lvalFn func(cc *compiler) string, s 
 		return SymVal{Kind: KindArray, Shape: s, Arr: arr}
 	}
 	return SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
+}
+
+func collectCompositeNodeFaults(c *compiler, v SymVal) string {
+	fe := v.FaultExpr
+	switch v.Kind {
+	case KindPair:
+		if v.Left != nil {
+			fe = c.orFaultExprs(fe, collectCompositeNodeFaults(c, *v.Left))
+		}
+		if v.Right != nil {
+			fe = c.orFaultExprs(fe, collectCompositeNodeFaults(c, *v.Right))
+		}
+	case KindShape:
+		for _, f := range v.Fields {
+			fe = c.orFaultExprs(fe, collectCompositeNodeFaults(c, f))
+		}
+	}
+	return fe
 }
 
 // emitGuardedZeroHaloValue evaluates `evalInside` strictly inside `if (inB)` so `!inB` boundary
@@ -1118,6 +1139,8 @@ func emitGuardedZeroHaloValue(
 			fltVars[i] = fv
 			kinds[i] = zl.Kind
 		}
+		topFltVar := cc.fresh("hztopf")
+		cc.emit("%s %s = 0u;", cc.faultUintType(), topFltVar)
 		cc.emit("if (%s) {", inB.Expr)
 		cc.indent++
 		cc.pushLexicalScope()
@@ -1136,13 +1159,15 @@ func emitGuardedZeroHaloValue(
 			cc.indent--
 			return SymVal{}, err
 		}
+		if compFlt := collectCompositeNodeFaults(cc, innerVal); compFlt != "" {
+			cc.emit("%s = %s;", topFltVar, compFlt)
+		}
 		var inLeaves []SymVal
 		cc.flattenScalars(innerVal, &inLeaves)
 		for i := range valVars {
 			cc.emit("%s = %s;", valVars[i], inLeaves[i].Expr)
-			fe := cc.orFaultExprs(innerVal.FaultExpr, inLeaves[i].FaultExpr)
-			if fe != "" {
-				cc.emit("%s = %s;", fltVars[i], fe)
+			if inLeaves[i].FaultExpr != "" {
+				cc.emit("%s = %s;", fltVars[i], inLeaves[i].FaultExpr)
 			}
 		}
 		cc.popAndEmitHeapScope()
@@ -1151,7 +1176,7 @@ func emitGuardedZeroHaloValue(
 		cc.emit("}")
 		idx0 := 0
 		out := unflattenScalarsWithFaults(s, valVars, fltVars, kinds, &idx0)
-		return cc.attachFaultToSym(out, dimFault), nil
+		return cc.attachFaultToSym(out, cc.orFaultExprs(topFltVar, dimFault)), nil
 	}
 
 	// Composite containing fixed-size `KindArray`: materialize via typed zero-initialized local struct + `if (inB)`.
@@ -1213,16 +1238,30 @@ func wrapMapFreeSymWithZeroHalo(
 		if s.Kind == KindFloatLit {
 			sh = ScalarShape(KindFloat)
 		}
-		out := comp.newLazyScalarSym(sh, combStaticFault != "", func(cc *compiler) SymVal {
+		leafMayFault := combStaticFault != "" || (baseSym.Lazy != nil && baseSym.Lazy.mayFault)
+		out := comp.newLazyScalarSym(sh, leafMayFault, func(cc *compiler) SymVal {
 			inB := getInB(cc)
 			zeroSym := makeTypedZeroSym(cc, sh)
 			valVar := cc.fresh("hz")
 			cc.emit("%s %s = %s;", cc.cType(sh.Kind), valVar, zeroSym.Expr)
+			var dynFltVar string
+			if baseSym.Lazy != nil && baseSym.Lazy.mayFault {
+				dynFltVar = cc.fresh("hzdf")
+				cc.emit("%s %s = 0u;", cc.faultUintType(), dynFltVar)
+			}
 			cc.emit("if (%s) {", inB.Expr)
 			cc.indent++
 			cc.pushLexicalScope()
 			forced := cc.forceSym(baseSym)
 			cc.emit("%s = %s;", valVar, forced.Expr)
+			if forced.FaultExpr != "" && forced.FaultExpr != combStaticFault {
+				if dynFltVar == "" {
+					// Allocate inside outer scope? Allocate before `if` when `mayFault`, or attach here:
+					dynFltVar = forced.FaultExpr
+				} else {
+					cc.emit("%s = %s;", dynFltVar, forced.FaultExpr)
+				}
+			}
 			cc.popLexicalScope()
 			cc.indent--
 			cc.emit("}")
@@ -1230,7 +1269,7 @@ func wrapMapFreeSymWithZeroHalo(
 				Kind:      sh.Kind,
 				Shape:     sh,
 				Expr:      valVar,
-				FaultExpr: combStaticFault,
+				FaultExpr: cc.orFaultExprs(combStaticFault, dynFltVar),
 			}
 		})
 		out.FaultExpr = combStaticFault
@@ -1268,12 +1307,10 @@ func wrapMapFreeSymWithZeroHalo(
 		elSh := *s.Elem
 		srcArr := baseSym.Arr
 		var wrappedConst []SymVal
-		var dynLeaves []*lazySymLeaf
 		if len(srcArr.LazyConstElems) == s.ArrayLen && s.ArrayLen > 0 {
 			wrappedConst = make([]SymVal, s.ArrayLen)
 			for k := 0; k < s.ArrayLen; k++ {
 				wrappedConst[k] = wrapMapFreeSymWithZeroHalo(comp, reg, srcArr.LazyConstElems[k], elSh, dimFault, getInB)
-				collectLazySymLeaves(wrappedConst[k], &dynLeaves)
 			}
 		}
 		dynCache := map[string][]scopedSymVal{}
@@ -1282,7 +1319,6 @@ func wrapMapFreeSymWithZeroHalo(
 			ElemShape:      elSh,
 			ArrFault:       combStaticFault,
 			LazyConstElems: wrappedConst,
-			LazyDynLeaves:  dynLeaves,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 				if len(wrappedConst) == s.ArrayLen {
 					if iv, err := strconv.Atoi(idxExpr); err == nil && iv >= 0 && iv < s.ArrayLen {
@@ -1306,6 +1342,7 @@ func wrapMapFreeSymWithZeroHalo(
 				dynCache[idxExpr] = append(dynCache[idxExpr], scopedSymVal{
 					scopeID: cc.currentScopeID(),
 					epochID: cc.currentEpochID(),
+					inConst: cc.inConst,
 					val:     v,
 				})
 				return v, nil
@@ -1542,6 +1579,7 @@ func readLayViewElemSymWithMap(
 				type zeroHeader struct {
 					scopeID int
 					epochID int
+					inConst bool
 					inB     SymVal
 					ixV     SymVal
 					iyV     SymVal
@@ -1554,7 +1592,7 @@ func readLayViewElemSymWithMap(
 				getHdr := func(cc *compiler) zeroHeader {
 					for i := len(hdrCache) - 1; i >= 0; i-- {
 						h := hdrCache[i]
-						if (cc.activeEpochs == nil || cc.activeEpochs[h.epochID]) && cc.isScopeActive(h.scopeID) {
+						if cc.isScopeAndEpochValid(h.scopeID, h.epochID, h.inConst) {
 							return h
 						}
 					}
@@ -1572,6 +1610,7 @@ func readLayViewElemSymWithMap(
 					h := zeroHeader{
 						scopeID: cc.currentScopeID(),
 						epochID: cc.currentEpochID(),
+						inConst: cc.inConst,
 						inB:     inB,
 						ixV:     coords.ixV,
 						iyV:     coords.iyV,
@@ -1606,7 +1645,7 @@ func readLayViewElemSymWithMap(
 
 				// `cur.Base` contains an un-inlined `LayViewMap`: guard the entire `cur.Base` evaluation behind `if (inB)`
 				// and expose per-leaf lazy projections so dead/branch-local mapped shifts still sink cleanly.
-				var tapErr error
+				// Any deferred error inside `getTap` is recorded on `cc.lazyViewErr` and surfaced by `evalBody`.
 				getTap := memoizedScopedSymFn(func(cc *compiler) SymVal {
 					inB := getInB(cc)
 					val, err := emitGuardedZeroHaloValue(cc, reg, cur.ElemShape, inB, info.dimFault, func(cc2 *compiler) (SymVal, error) {
@@ -1614,15 +1653,15 @@ func readLayViewElemSymWithMap(
 							return getGuardedSrcIdx(cc3).Expr
 						}, info.lenV.Expr)
 					})
-					if err != nil && tapErr == nil {
-						tapErr = err
+					if err != nil {
+						if cc.lazyViewErr == nil {
+							cc.lazyViewErr = err
+						}
+						return makeTypedZeroSym(cc, cur.ElemShape)
 					}
 					return val
 				})
 				out := wrapCompositeTapThunkAsLazySym(comp, cur.ElemShape, info.dimFault, true, getTap, nil)
-				if tapErr != nil {
-					return SymVal{}, tapErr
-				}
 				return out, nil
 			}
 

@@ -431,6 +431,7 @@ func (lf *lazySymLeaf) force(c *compiler) SymVal {
 	lf.cache = append(lf.cache, scopedSymVal{
 		scopeID: c.currentScopeID(),
 		epochID: c.currentEpochID(),
+		inConst: c.inConst,
 		val:     v,
 	})
 	return v
@@ -444,6 +445,7 @@ type shift3DDimsKey struct {
 type shift3DDimsInfo struct {
 	scopeID  int
 	epochID  int
+	inConst  bool
 	lenV     SymVal
 	validV   SymVal
 	dimFault string
@@ -462,6 +464,7 @@ type shift3DCoordKey struct {
 type scopedShift3DCoords struct {
 	scopeID int
 	epochID int
+	inConst bool
 	ixV     SymVal
 	iyV     SymVal
 	izV     SymVal
@@ -470,6 +473,7 @@ type scopedShift3DCoords struct {
 type scopedSymVal struct {
 	scopeID int
 	epochID int
+	inConst bool
 	val     SymVal
 }
 
@@ -577,6 +581,7 @@ type compiler struct {
 	nextLazyLeafID    int
 	inLCARegion       bool
 	curLCABlock       *lcaBlockNode
+	lazyViewErr       error
 	shift3DDimsCache  map[shift3DDimsKey][]shift3DDimsInfo
 	shift3DCoordCache map[shift3DCoordKey][]scopedShift3DCoords
 }
@@ -714,11 +719,25 @@ func (c *compiler) pushEpoch() {
 	c.activeEpochs[id] = true
 }
 
-func (c *compiler) isScopedEntryValid(e scopedSymVal) bool {
-	if c.activeEpochs != nil && !c.activeEpochs[e.epochID] {
+func (c *compiler) isScopeAndEpochValid(scopeID int, epochID int, entryInConst bool) bool {
+	if c.activeEpochs != nil {
+		if !c.activeEpochs[epochID] {
+			return false
+		}
+	} else if epochID != 0 {
 		return false
 	}
-	return c.isScopeActive(e.scopeID)
+	if c.inConst && !entryInConst {
+		return false
+	}
+	if entryInConst {
+		return true
+	}
+	return c.isScopeActive(scopeID)
+}
+
+func (c *compiler) isScopedEntryValid(e scopedSymVal) bool {
+	return c.isScopeAndEpochValid(e.scopeID, e.epochID, e.inConst)
 }
 
 func (c *compiler) letPureIndex(expr string) SymVal {
@@ -733,6 +752,7 @@ func (c *compiler) letPureIndex(expr string) SymVal {
 	c.pureIdxCSE[expr] = append(c.pureIdxCSE[expr], scopedSymVal{
 		scopeID: c.currentScopeID(),
 		epochID: c.currentEpochID(),
+		inConst: c.inConst,
 		val:     v,
 	})
 	return v
@@ -825,6 +845,22 @@ type compilerCheckpoint struct {
 	scopeStackSnap    []int
 	epochStackSnap    []int
 	viewFaultsLen     int
+	curLCABlockSnap   *lcaBlockNode
+	lcaNextChildSnap  map[*lcaBlockNode]int
+	lazyViewErrSnap   error
+}
+
+func snapshotLCANextChild(blk *lcaBlockNode, out map[*lcaBlockNode]int) {
+	if blk == nil {
+		return
+	}
+	if _, seen := out[blk]; seen {
+		return
+	}
+	out[blk] = blk.nextChild
+	for _, ch := range blk.children {
+		snapshotLCANextChild(ch, out)
+	}
 }
 
 func (c *compiler) checkpoint() compilerCheckpoint {
@@ -850,6 +886,15 @@ func (c *compiler) checkpoint() compilerCheckpoint {
 	}
 	scopeSnap := append([]int(nil), c.scopeStack...)
 	epochSnap := append([]int(nil), c.epochStack...)
+	var lcaSnap map[*lcaBlockNode]int
+	if c.curLCABlock != nil {
+		root := c.curLCABlock
+		for root.parent != nil {
+			root = root.parent
+		}
+		lcaSnap = map[*lcaBlockNode]int{}
+		snapshotLCANextChild(root, lcaSnap)
+	}
 	c.pushEpoch()
 	return compilerCheckpoint{
 		linesLen:          len(c.lines),
@@ -870,6 +915,9 @@ func (c *compiler) checkpoint() compilerCheckpoint {
 		scopeStackSnap:    scopeSnap,
 		epochStackSnap:    epochSnap,
 		viewFaultsLen:     len(c.viewFaults),
+		curLCABlockSnap:   c.curLCABlock,
+		lcaNextChildSnap:  lcaSnap,
+		lazyViewErrSnap:   c.lazyViewErr,
 	}
 }
 
@@ -930,6 +978,37 @@ func (c *compiler) restore(cp compilerCheckpoint) {
 		activeEp[0] = true
 	}
 	c.activeEpochs = activeEp
+	c.curLCABlock = cp.curLCABlockSnap
+	for blk, nc := range cp.lcaNextChildSnap {
+		blk.nextChild = nc
+	}
+	c.lazyViewErr = cp.lazyViewErrSnap
+	for k, entries := range c.shift3DDimsCache {
+		kept := entries[:0]
+		for _, e := range entries {
+			if c.activeEpochs[e.epochID] {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(c.shift3DDimsCache, k)
+		} else {
+			c.shift3DDimsCache[k] = kept
+		}
+	}
+	for k, entries := range c.shift3DCoordCache {
+		kept := entries[:0]
+		for _, e := range entries {
+			if c.activeEpochs[e.epochID] {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(c.shift3DCoordCache, k)
+		} else {
+			c.shift3DCoordCache[k] = kept
+		}
+	}
 	c.pushEpoch()
 }
 
@@ -1942,6 +2021,7 @@ func (c *compiler) castSymFloatPrec(v SymVal, toF64 bool, topLevel bool) (SymVal
 	}
 	var conv func(cur SymVal, sh Shape, isTop bool) (SymVal, error)
 	conv = func(cur SymVal, sh Shape, isTop bool) (SymVal, error) {
+		cur = c.forceSym(cur)
 		switch cur.Kind {
 		case KindFloat, KindFloat64, KindFloatLit:
 			if sh.Kind == KindFloat64 && c.target != TargetC {
@@ -3267,7 +3347,13 @@ func (c *compiler) evalBody(body ast.Body, env *symEnv) (SymVal, error) {
 			localEnv.vars[asgn.Var] = val
 		}
 	}
-	return c.evalExpr(body.Result, localEnv)
+	resVal, resErr := c.evalExpr(body.Result, localEnv)
+	if resErr == nil && c.lazyViewErr != nil {
+		err := c.lazyViewErr
+		c.lazyViewErr = nil
+		return SymVal{}, err
+	}
+	return resVal, resErr
 }
 
 func (c *compiler) evalConst(name string) (SymVal, error) {
@@ -3705,11 +3791,15 @@ func (c *compiler) evalSelectPrec(e ast.Expr, env *symEnv) (SymVal, error) {
 		}
 		return v, nil
 	}
+	savedLCA := c.curLCABlock
+	c.curLCABlock = nil
 	v32, err := c.evalExpr(e.Args[0], env)
 	if err != nil {
+		c.curLCABlock = savedLCA
 		return SymVal{}, err
 	}
 	v64, err := c.evalExpr(e.Args[1], env)
+	c.curLCABlock = savedLCA
 	if err != nil {
 		return SymVal{}, err
 	}
@@ -3742,7 +3832,23 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 
 	switch e.SendKind {
 	case ast.SendShapeCtor:
-		return c.constructShapeSym(e.TargetShape, args)
+		callArgs := args
+		if len(e.ArgNames) > 0 {
+			sd, ok := c.shapes[e.TargetShape]
+			if !ok {
+				return SymVal{}, fmt.Errorf("compile: unknown shape %q", e.TargetShape)
+			}
+			slotNames := make([]string, len(sd.Slots))
+			for i, sl := range sd.Slots {
+				slotNames[i] = sl.Name
+			}
+			reordered, rErr := ast.ReorderNamedArgs(slotNames, args, e.ArgNames, e.TargetShape)
+			if rErr != nil {
+				return SymVal{}, rErr
+			}
+			callArgs = reordered
+		}
+		return c.constructShapeSym(e.TargetShape, callArgs)
 
 	case ast.SendShapeFromTuple:
 		sd, ok := c.shapes[e.TargetShape]
@@ -3769,9 +3875,13 @@ func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
 		if !ok {
 			return SymVal{}, fmt.Errorf("compile: unknown module method %q", mk)
 		}
+		callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+		if rErr != nil {
+			return SymVal{}, rErr
+		}
 		mEnv := &symEnv{vars: make(map[string]SymVal, len(md.Params))}
 		for i, p := range md.Params {
-			av := args[i]
+			av := callArgs[i]
 			if av.Kind != KindQuot && countVarReadsInRemaining(p, md.Body.Assigns, md.Body.Result) > 1 {
 				var err error
 				av, err = c.materializeData(av)
@@ -4139,8 +4249,10 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 
 	if IsFloatKind(recv.Kind) || recv.Kind == KindInt {
 		recv = c.forceSym(recv)
-		if len(args) > 0 && (IsFloatKind(args[0].Kind) || args[0].Kind == KindInt) {
-			args[0] = c.forceSym(args[0])
+		for i := range args {
+			if IsFloatKind(args[i].Kind) || args[i].Kind == KindInt || args[i].Kind == KindBool {
+				args[i] = c.forceSym(args[i])
+			}
 		}
 		switch op {
 		case ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv:
@@ -4356,8 +4468,10 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 
 	if recv.Kind == KindBool {
 		recv = c.forceSym(recv)
-		if len(args) > 0 && args[0].Kind == KindBool {
-			args[0] = c.forceSym(args[0])
+		for i := range args {
+			if op != ast.OpSelect && op != ast.OpIf && (IsFloatKind(args[i].Kind) || args[i].Kind == KindInt || args[i].Kind == KindBool) {
+				args[i] = c.forceSym(args[i])
+			}
 		}
 		switch op {
 		case ast.OpEq, ast.OpNe:
@@ -4481,14 +4595,33 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 				if totalK == 0 && rotFault == "" {
 					return true, SymVal{Kind: KindArray, Shape: recv.Shape, Arr: base}, nil
 				}
+				var rotLazyConst []SymVal
+				if len(base.LazyConstElems) == n {
+					rotLazyConst = make([]SymVal, n)
+					for i := 0; i < n; i++ {
+						rotLazyConst[i] = c.attachFaultToSym(base.LazyConstElems[(i+totalK)%n], rotFault)
+					}
+				}
 				rot := &SymArray{
-					Len:        n,
-					ElemShape:  src.ElemShape,
-					IsComputed: base.IsComputed,
-					ArrFault:   rotFault,
-					RotBase:    base,
-					RotConst:   totalK,
+					Len:            n,
+					ElemShape:      src.ElemShape,
+					IsComputed:     base.IsComputed,
+					ArrFault:       rotFault,
+					LazyConstElems: rotLazyConst,
+					LazyDynLeaves:  base.LazyDynLeaves,
+					RotBase:        base,
+					RotConst:       totalK,
 					ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+						if iv, err := strconv.Atoi(idxExpr); err == nil && iv >= 0 && iv < n {
+							if len(rotLazyConst) == n {
+								return rotLazyConst[iv], nil
+							}
+							el, err := base.ElemAt(cc, strconv.Itoa((iv+totalK)%n))
+							if err != nil {
+								return SymVal{}, err
+							}
+							return cc.attachFaultToSym(el, rotFault), nil
+						}
 						rVar := cc.letPureIndex(fmt.Sprintf("euclid_mod_safe((%s) + %d, %d)", idxExpr, totalK, n))
 						el, err := base.ElemAt(cc, rVar.Expr)
 						if err != nil {
@@ -4529,12 +4662,31 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 			}
 			newLen := src.Len - start - dropEnd
 			slFault := c.orFaultExprs(recv.FaultExpr, src.ArrFault, startV.FaultExpr, dropEndV.FaultExpr)
+			var slLazyConst []SymVal
+			if len(src.LazyConstElems) == src.Len {
+				slLazyConst = make([]SymVal, newLen)
+				for i := 0; i < newLen; i++ {
+					slLazyConst[i] = c.attachFaultToSym(src.LazyConstElems[start+i], slFault)
+				}
+			}
 			sl := &SymArray{
-				Len:        newLen,
-				ElemShape:  src.ElemShape,
-				IsComputed: src.IsComputed,
-				ArrFault:   slFault,
+				Len:            newLen,
+				ElemShape:      src.ElemShape,
+				IsComputed:     src.IsComputed,
+				ArrFault:       slFault,
+				LazyConstElems: slLazyConst,
+				LazyDynLeaves:  src.LazyDynLeaves,
 				ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+					if iv, err := strconv.Atoi(idxExpr); err == nil && iv >= 0 && iv < newLen {
+						if len(slLazyConst) == newLen {
+							return slLazyConst[iv], nil
+						}
+						el, err := src.ElemAt(cc, strconv.Itoa(iv+start))
+						if err != nil {
+							return SymVal{}, err
+						}
+						return cc.attachFaultToSym(el, slFault), nil
+					}
 					sIdx := fmt.Sprintf("((%s) + %d)", idxExpr, start)
 					el, err := src.ElemAt(cc, sIdx)
 					if err != nil {
@@ -4984,6 +5136,9 @@ func (c *compiler) collectPureFloatSymLeaves(v SymVal, leaves *[]SymVal, faults 
 }
 
 func (c *compiler) compileSolves(dialect ast.SyntaxDialect, xVal, tolVal, closureVal SymVal, opName string) (SymVal, error) {
+	savedLCA := c.curLCABlock
+	c.curLCABlock = nil
+	defer func() { c.curLCABlock = savedLCA }()
 	var capShapes []Shape
 	for _, cv := range closureVal.QuotCapt {
 		capShapes = append(capShapes, cv.Shape)
@@ -5115,6 +5270,8 @@ func (c *compiler) compileStructuralEq(lhs, rhs SymVal, isNe bool, opName string
 	}
 	var eqRec func(x, y SymVal) (SymVal, error)
 	eqRec = func(x, y SymVal) (SymVal, error) {
+		x = c.forceSym(x)
+		y = c.forceSym(y)
 		switch x.Kind {
 		case KindInt, KindBool, KindFloat, KindFloat64:
 			_, res, err := c.tryCompilePrimitive(x, ast.OpEq, []SymVal{y})
@@ -5463,7 +5620,9 @@ func (c *compiler) mergeEvaluatedBranchWithScopes(
 		c.lines = tLines
 		c.indent++
 		c.pushPolyScope()
+		enterArmScope(tScope)
 		tv, err = c.coerceSymToShape(tv, uShape)
+		exitArmScope(tScope)
 		c.popPolyScope()
 		c.indent--
 		tLines = c.lines
@@ -5474,7 +5633,9 @@ func (c *compiler) mergeEvaluatedBranchWithScopes(
 		c.lines = fLines
 		c.indent++
 		c.pushPolyScope()
+		enterArmScope(fScope)
 		fv, err = c.coerceSymToShape(fv, uShape)
+		exitArmScope(fScope)
 		c.popPolyScope()
 		c.indent--
 		fLines = c.lines
@@ -5520,7 +5681,9 @@ func (c *compiler) mergeEvaluatedBranchWithScopes(
 			c.lines = tLines
 			c.indent++
 			c.pushPolyScope()
+			enterArmScope(tScope)
 			ts64 := c.specializeFloatSym(tv, KindFloat64)
+			exitArmScope(tScope)
 			c.popPolyScope()
 			c.indent--
 			tLines = c.lines
@@ -5528,7 +5691,9 @@ func (c *compiler) mergeEvaluatedBranchWithScopes(
 			c.lines = fLines
 			c.indent++
 			c.pushPolyScope()
+			enterArmScope(fScope)
 			fs64 := c.specializeFloatSym(fv, KindFloat64)
+			exitArmScope(fScope)
 			c.popPolyScope()
 			c.indent--
 			fLines = c.lines
@@ -5642,10 +5807,10 @@ func (c *compiler) mergeEvaluatedBranchWithScopes(
 			if err != nil {
 				return SymVal{}, err
 			}
-			fill := func(v SymVal, fBuf string) ([]string, bool, error) {
+			fill := func(v SymVal, fBuf string, armScope int) ([]string, bool, error) {
 				saved, savedIndent := c.lines, c.indent
 				c.lines, c.indent = nil, 0
-				c.pushLexicalScope()
+				enterArmScope(armScope)
 				c.pushHeapScope()
 				vc := v
 				var cErr error
@@ -5657,17 +5822,17 @@ func (c *compiler) mergeEvaluatedBranchWithScopes(
 					af, cErr = c.writeToLocalBuf(buf, fBuf, "0", "0", c.attachFaultToSym(vc, cond.FaultExpr))
 				}
 				c.popAndEmitHeapScope()
-				c.popLexicalScope()
+				exitArmScope(armScope)
 				lines := c.lines
 				c.lines, c.indent = saved, savedIndent
 				return lines, af, cErr
 			}
 			snap := c.checkpoint()
-			tl, afT, err := fill(tv, "")
+			tl, afT, err := fill(tv, "", tScope)
 			if err != nil {
 				return SymVal{}, err
 			}
-			fl, afF, err := fill(fv, "")
+			fl, afF, err := fill(fv, "", fScope)
 			if err != nil {
 				return SymVal{}, err
 			}
@@ -5678,11 +5843,11 @@ func (c *compiler) mergeEvaluatedBranchWithScopes(
 				if err != nil {
 					return SymVal{}, err
 				}
-				tl, _, err = fill(tv, fBuf)
+				tl, _, err = fill(tv, fBuf, tScope)
 				if err != nil {
 					return SymVal{}, err
 				}
-				fl, _, err = fill(fv, fBuf)
+				fl, _, err = fill(fv, fBuf, fScope)
 				if err != nil {
 					return SymVal{}, err
 				}
@@ -7243,6 +7408,11 @@ func symHasLazyLeaves(v SymVal) bool {
 					return true
 				}
 			}
+			for _, se := range v.Arr.StaticElems {
+				if symHasLazyLeaves(se) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -7284,9 +7454,13 @@ func collectLazySymLeaves(v SymVal, out *[]*lazySymLeaf) {
 		if v.Arr != nil {
 			if len(v.Arr.LazyDynLeaves) > 0 {
 				*out = append(*out, v.Arr.LazyDynLeaves...)
-			} else {
+			} else if len(v.Arr.LazyConstElems) > 0 {
 				for _, ce := range v.Arr.LazyConstElems {
 					collectLazySymLeaves(ce, out)
+				}
+			} else {
+				for _, se := range v.Arr.StaticElems {
+					collectLazySymLeaves(se, out)
 				}
 			}
 		}
@@ -7899,8 +8073,11 @@ func (a *lcaAnalyzer) evalSelectPrec(e ast.Expr, env *lcaAbsEnv, blk *lcaBlockNo
 		}
 		return v
 	}
+	prevLoop := a.inLoopDepth
+	a.inLoopDepth++
 	v32 := a.evalExpr(e.Args[0], env, blk)
 	v64 := a.evalExpr(e.Args[1], env, blk)
+	a.inLoopDepth = prevLoop
 	if IsFloatKind(v32.kind) && IsFloatKind(v64.kind) {
 		a.useAllLeaves(blk, v32)
 		a.useAllLeaves(blk, v64)
@@ -8022,7 +8199,25 @@ func (a *lcaAnalyzer) evalSend(e ast.Expr, env *lcaAbsEnv, blk *lcaBlockNode) lc
 
 	switch e.SendKind {
 	case ast.SendShapeCtor:
-		return a.constructShapeAbs(e.TargetShape, args, blk)
+		callArgs := args
+		if len(e.ArgNames) > 0 {
+			sd, ok := a.comp.shapes[e.TargetShape]
+			if !ok {
+				a.failed = true
+				return lcaAbsVal{}
+			}
+			slotNames := make([]string, len(sd.Slots))
+			for i, sl := range sd.Slots {
+				slotNames[i] = sl.Name
+			}
+			reordered, rErr := ast.ReorderNamedArgs(slotNames, args, e.ArgNames, e.TargetShape)
+			if rErr != nil {
+				a.failed = true
+				return lcaAbsVal{}
+			}
+			callArgs = reordered
+		}
+		return a.constructShapeAbs(e.TargetShape, callArgs, blk)
 	case ast.SendShapeFromTuple:
 		sd, ok := a.comp.shapes[e.TargetShape]
 		if !ok || len(args) != 1 {
@@ -8045,13 +8240,18 @@ func (a *lcaAnalyzer) evalSend(e ast.Expr, env *lcaAbsEnv, blk *lcaBlockNode) lc
 	case ast.SendModuleMethod:
 		mk := e.TargetModule + "." + e.Selector
 		md, ok := a.comp.modMethods[mk]
-		if !ok || len(args) != len(md.Params) {
+		if !ok {
+			a.failed = true
+			return lcaAbsVal{}
+		}
+		callArgs, rErr := ast.ReorderNamedArgs(md.Params, args, e.ArgNames, md.Key())
+		if rErr != nil || len(callArgs) != len(md.Params) {
 			a.failed = true
 			return lcaAbsVal{}
 		}
 		mEnv := &lcaAbsEnv{vars: make(map[string]lcaAbsVal, len(md.Params))}
 		for i, p := range md.Params {
-			av := args[i]
+			av := callArgs[i]
 			if av.kind != KindQuot && countVarReadsInRemaining(p, md.Body.Assigns, md.Body.Result) > 1 {
 				av = a.materializeAbs(av, blk)
 			}
@@ -8301,8 +8501,11 @@ func (a *lcaAnalyzer) tryEvalPrimitive(recv lcaAbsVal, op ast.PrimOp, args []lca
 		xMat := a.materializeAbs(xCoerced, blk)
 		a.useAllLeaves(blk, xMat)
 		a.useAllLeaves(blk, args[0])
+		prevLoop := a.inLoopDepth
+		a.inLoopDepth++
 		res := a.execQuot(closureVal, []lcaAbsVal{makeZeroLeafAbsFromShape(unifiedX)}, blk)
 		a.useAllLeaves(blk, res)
+		a.inLoopDepth = prevLoop
 		return true, makeZeroLeafAbsFromShape(unifiedX)
 	}
 
@@ -8476,11 +8679,20 @@ func (a *lcaAnalyzer) tryEvalPrimitive(recv lcaAbsVal, op ast.PrimOp, args []lca
 			src := recv
 			if args[0].hasConstInt && len(args[0].leaves) == 0 && n > 0 {
 				totalK := ((int(args[0].constInt) % n) + n) % n
+				var rotConst []lcaAbsVal
+				if len(src.arrConstEls) == n {
+					rotConst = make([]lcaAbsVal, n)
+					for i := 0; i < n; i++ {
+						rotConst[i] = src.arrConstEls[(i+totalK)%n]
+					}
+				}
 				return true, lcaAbsVal{
 					kind:        KindArray,
 					shape:       recv.shape,
 					arrLen:      n,
 					arrComputed: src.arrComputed,
+					arrConstEls: rotConst,
+					arrDynLfs:   src.arrDynLfs,
 					arrTaint:    src.arrTaint,
 					arrElemFn: func(an *lcaAnalyzer, b *lcaBlockNode, idxConst int, hasConst bool) lcaAbsVal {
 						if hasConst {
@@ -8518,11 +8730,17 @@ func (a *lcaAnalyzer) tryEvalPrimitive(recv lcaAbsVal, op ast.PrimOp, args []lca
 			if recv.shape.Elem != nil {
 				elemSh = *recv.shape.Elem
 			}
+			var slConst []lcaAbsVal
+			if len(src.arrConstEls) == src.arrLen {
+				slConst = append([]lcaAbsVal(nil), src.arrConstEls[start:start+newLen]...)
+			}
 			return true, lcaAbsVal{
 				kind:        KindArray,
 				shape:       ArrayShape(newLen, elemSh),
 				arrLen:      newLen,
 				arrComputed: src.arrComputed,
+				arrConstEls: slConst,
+				arrDynLfs:   src.arrDynLfs,
 				arrTaint:    src.arrTaint,
 				arrElemFn: func(an *lcaAnalyzer, b *lcaBlockNode, idxConst int, hasConst bool) lcaAbsVal {
 					if hasConst {

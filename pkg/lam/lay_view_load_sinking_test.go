@@ -1,6 +1,7 @@
 package lam
 
 import (
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -927,4 +928,184 @@ kernel def gradSparseStencil[N](
 	})
 	runScalaLay4Backends(t, planGradFwd, nil, [][]Value{{band64, u64, c64, dims8}}, 1e-12, 1e-12)
 	runScalaLay4Backends(t, planGradVJP, nil, [][]Value{{band64, u64, c64, dims8, dOut64}}, 1e-12, 1e-12)
+}
+
+func TestPR66ReviewRegressions(t *testing.T) {
+	lamSrc := `
+package pr66reg
+
+case class NamedPair(first, second)
+
+def namedModPick(flag, b, a) = if (flag > 0) a else b
+
+def clampVal(x, lo, hi) = select(x > lo, select(x < hi, x, hi), lo)
+def clampIdx(i, lo, hi) = select(i > lo, select(i < hi, i, hi), lo)
+
+def outOfOrderCtorAndMod(flag, uVal, vVal) = {
+  val np = NamedPair(second = vVal, first = uVal)
+  namedModPick(a = np.first, flag = flag, b = np.second)
+}
+
+def solvesWithBranchAndFollowupIf(x0, target, extra, flag) = {
+  val root = x0.solves(1.0e-3) { s =>
+    if (s > 0.0) (s - target) else (s - target)
+  }
+  if (flag > 0) (root + extra) else root
+}
+`
+	laySrc := `
+package pr66reg
+
+case class ArrBox(tag: I32, vec: Arr[F32, 4])
+
+// 1. Direct identity pass-through, .toF64/.toF32 casts, clamp(lo, hi) 2-arg primitive, structural ==,
+//    and mapped Halo.Zero on array-bearing struct:
+kernel def castsIdentityClampAndStructEq[N](
+  mask: Buf[I32, N],
+  u: Buf[F32, N],
+  hiBuf: Buf[F32, N],
+  tags: Buf[I32, N],
+): (Buf[F32, N], Buf[F64, N], Buf[F32, N]) = {
+  val idOut = u.view.map { x => x }.toBuf
+  val sameArm = View.map(mask, u) { (m, x) => if (m > 0) x else x }.toBuf
+  val cast64 = View.map(sameArm, tags) { (x, tg) => x.toF64 + tg.toF32.toF64 }.toBuf
+  val clamped = View.map(idOut, hiBuf, mask) { (x, hi, m) =>
+    val eqOk = (m, x) == (m, hi)
+    val c = clampVal(x, -1.0f, hi)
+    if (eqOk) c else (c + 0.5f)
+  }.toBuf
+  (idOut, cast64, clamped)
+}
+
+// 2. checkpoint/restore retry in foldLeft/scan (non-faulting init 0.0f, step faults via division + reads lazy view leaf),
+//    plus KindArray branch merge (if (cond) box.vec else other) followed by post-branch use of lazy view leaf:
+kernel def reduceRetryAndArrayBranchScope[N](
+  boxes: Buf[ArrBox, N],
+  u: Buf[F32, N],
+  denoms: Buf[F32, N],
+  dims: (I32, I32, I32),
+): Buf[F32, N] = {
+  val shBoxes = boxes.shift3d(dims, (1, 0, 0), Halo.Zero)
+  View.map(boxes, shBoxes, u, denoms) { (b, sb, x, d) =>
+    val chosenArr = if (b.tag > 0) sb.vec else b.vec
+    // Post-branch read of x and sb.vec(1) ensures no inner-arm scope leak!
+    val red = Arr(1.0f, 2.0f).foldLeft(0.0f) { (acc, w) =>
+      acc + (x * w) / d
+    }
+    chosenArr(0) + sb.vec(1) + red + x
+  }.toBuf
+}
+
+// 3. Dynamic array indexing (vec(dynIdx)) and rotate / slice must NOT emit dead pre-forced .el[0..3] loads:
+kernel def dynIndexRotateSliceNoDeadLoads[N](
+  boxes: Buf[ArrBox, N],
+  idxBuf: Buf[I32, N],
+  dims: (I32, I32, I32),
+): Buf[F32, N] = {
+  val shBoxes = boxes.shift3d(dims, (1, 0, 0), Halo.Zero)
+  View.map(boxes, shBoxes, idxBuf) { (b, sb, dynI) =>
+    val k = clampIdx(dynI, 0, 3)
+    val dynRead = b.vec(k) + sb.vec(k)
+    val rotConst = b.vec.rotate(1)(2)
+    val slConst = b.vec.slice(1, 1)(1)
+    dynRead + rotConst + slConst
+  }.toBuf
+}
+
+// 4. OpSolves with inner OpIf followed by outer OpIf + named-arg ReorderNamedArgs in SendShapeCtor & SendModuleMethod:
+kernel def solvesAndNamedArgsLCA[N](
+  flags: Buf[I32, N],
+  x0s: Buf[F32, N],
+  targets: Buf[F32, N],
+  extras: Buf[F32, N],
+  altBuf: Buf[F32, N],
+): Buf[F32, N] = {
+  View.map(flags, x0s, targets, extras, altBuf) { (fl, x0, tgt, ex, alt) =>
+    val s = solvesWithBranchAndFollowupIf(x0, tgt, ex, fl)
+    val n = outOfOrderCtorAndMod(fl, ex, alt)
+    s + n
+  }.toBuf
+}
+`
+	c := loadInlineScalaLayCorpus(t, "pr66reg", lamSrc, laySrc)
+
+	// 1. Verify castsIdentityClampAndStructEq across all 4 backends:
+	plan1, err := LowerLayKernel(c, c.KernelMap()["castsIdentityClampAndStructEq"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(castsIdentityClampAndStructEq): %v", err)
+	}
+	mask4, _ := ArrayVal([]Value{IntVal(1), IntVal(0), IntVal(1), IntVal(0)})
+	u4, _ := ArrayVal([]Value{FloatVal(3.0), FloatVal(-2.0), FloatVal(1.5), FloatVal(4.0)})
+	hi4, _ := ArrayVal([]Value{FloatVal(2.0), FloatVal(1.0), FloatVal(1.5), FloatVal(2.5)})
+	tags4, _ := ArrayVal([]Value{IntVal(2), IntVal(-1), IntVal(0), IntVal(3)})
+	runScalaLay4Backends(t, plan1, nil, [][]Value{{mask4, u4, hi4, tags4}}, 1e-5, 1e-5)
+
+	// 2. Verify reduceRetryAndArrayBranchScope compiles cleanly on C99 & Metal and runs across all 4 backends:
+	plan2, err := LowerLayKernel(c, c.KernelMap()["reduceRetryAndArrayBranchScope"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(reduceRetryAndArrayBranchScope): %v", err)
+	}
+	boxSh := plan2.Inputs[0].ElemShape
+	mkBox := func(tag int32, a0, a1, a2, a3 float32) Value {
+		av, _ := ArrayVal([]Value{FloatVal(a0), FloatVal(a1), FloatVal(a2), FloatVal(a3)})
+		sv, err := ShapeVal(boxSh, []Value{IntVal(tag), av})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sv
+	}
+	boxes4, _ := ArrayVal([]Value{
+		mkBox(1, 1.0, 2.0, 3.0, 4.0),
+		mkBox(0, 5.0, 6.0, 7.0, 8.0),
+		mkBox(1, 0.5, 1.5, 2.5, 3.5),
+		mkBox(0, -1.0, -2.0, -3.0, -4.0),
+	})
+	den4, _ := ArrayVal([]Value{FloatVal(2.0), FloatVal(4.0), FloatVal(1.0), FloatVal(2.0)})
+	dims4, _ := TupleVal([]Value{IntVal(2), IntVal(2), IntVal(1)})
+	runScalaLay4Backends(t, plan2, nil, [][]Value{{boxes4, u4, den4, dims4}}, 1e-5, 1e-5)
+
+	// 3. Verify dynIndexRotateSliceNoDeadLoads emits ZERO `.el[0]` or `.el[1]` constant loads (only `.el[3]` for rotate(1)(2)
+	//    and `.el[2]` for slice(1,1)(1), plus dynamic `.el[...]`):
+	plan3, err := LowerLayKernel(c, c.KernelMap()["dynIndexRotateSliceNoDeadLoads"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(dynIndexRotateSliceNoDeadLoads): %v", err)
+	}
+	c3, err := CompileLayPlan(plan3, TargetC, "lam_dynIdx")
+	if err != nil {
+		t.Fatalf("CompileLayPlan(dynIndexRotateSliceNoDeadLoads, C): %v", err)
+	}
+	body3 := extractPerThreadBodyC99(t, c3.Source)
+	if strings.Contains(body3, ".el[0]") || strings.Contains(body3, ".el[1]") {
+		t.Fatalf("expected 0 dead pre-forced .el[0] / .el[1] loads on dynamic indexing + rotate/slice, got:\n%s", body3)
+	}
+	idx4, _ := ArrayVal([]Value{IntVal(0), IntVal(1), IntVal(2), IntVal(3)})
+	runScalaLay4Backends(t, plan3, nil, [][]Value{{boxes4, idx4, dims4}}, 1e-5, 1e-5)
+
+	// 4. Verify solvesAndNamedArgsLCA sinks `extras` & `altBuf` into their exact branches without LCA desync:
+	plan4, err := LowerLayKernel(c, c.KernelMap()["solvesAndNamedArgsLCA"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(solvesAndNamedArgsLCA): %v", err)
+	}
+	c4, err := CompileLayPlan(plan4, TargetC, "lam_solvesLCA")
+	if err != nil {
+		t.Fatalf("CompileLayPlan(solvesAndNamedArgsLCA, C): %v", err)
+	}
+	m4, err := CompileLayPlan(plan4, TargetMetal, "lam_solvesLCA")
+	if err != nil {
+		t.Fatalf("CompileLayPlan(solvesAndNamedArgsLCA, Metal): %v", err)
+	}
+	if strings.Contains(m4.Source, " = ;") {
+		t.Fatalf("unexpected empty unforced Expr in Metal output:\n%s", m4.Source)
+	}
+	_ = c4
+	x0s4, _ := ArrayVal([]Value{FloatVal(2.0), FloatVal(3.0), FloatVal(1.5), FloatVal(4.0)})
+	tgts4, _ := ArrayVal([]Value{FloatVal(2.0), FloatVal(3.0), FloatVal(1.5), FloatVal(4.0)})
+	ex4, _ := ArrayVal([]Value{FloatVal(10.0), FloatVal(20.0), FloatVal(30.0), FloatVal(40.0)})
+	alt4, _ := ArrayVal([]Value{FloatVal(-5.0), FloatVal(-6.0), FloatVal(-7.0), FloatVal(-8.0)})
+	outs4 := runScalaLay4Backends(t, plan4, nil, [][]Value{{mask4, x0s4, tgts4, ex4, alt4}}, 1e-5, 1e-5)
+	// Thread 0 (`flag = 1`): `solves = 2 + 10 = 12`, `namedModPick = first = ex = 10` -> `22.0`!
+	// Thread 1 (`flag = 0`): `solves = 3`, `namedModPick = second = alt = -6` -> `-3.0`!
+	if math.Abs(outs4[0].Elems[0].AsF64()-22.0) > 1e-4 || math.Abs(outs4[0].Elems[1].AsF64()-(-3.0)) > 1e-4 {
+		t.Fatalf("unexpected solvesAndNamedArgsLCA output (check named-arg reordering!): %s", outs4[0].String())
+	}
 }
