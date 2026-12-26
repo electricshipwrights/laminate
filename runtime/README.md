@@ -159,10 +159,14 @@ You can also start the GUI daemon explicitly (e.g., to pre-load plugins or pass 
   - `load_sdf_brick(base_path)` — loads `laminate-physics` format-v2 `<base>.{json,pool.bin,blocks.bin,coarse.bin}` in one call
   - `alloc_buffer`, `write_buffer`, `read_buffer`, `buffer_stats`, `save_buffer` (`.bin` / `.npy`), `list_buffers`, `dispose_buffer`
 - **Physics & shader `.lamp` plugins**:
-  - `load_plugin(path)` — load or hot-reload any `.lamp` plugin bundle (Laminate or MSL shader) and refresh open views
+  - `load_plugin(path)` — load or hot-reload any `.lamp` plugin bundle (Laminate compute, MSL shader, or standalone `file_provider`) and refresh open views
   - `compile_lay(bundle, path | source)` — invoke `lam compile -target lamp` (precompiling `kernels.metallib` when Xcode Metal Toolchain is installed, plus bundled `pso.metallib` binary archive) and hot-load the resulting `.lamp` bundle
-  - `compile_shader(bundle, msl | metallib_path, entry?, tone_map?, exposure?, animate?, idle_samples?, uniforms?, out_path?)` — compile raw MSL (or package an existing precompiled `.metallib`) into a `.lamp` bundle with bundled `pso.metallib`, load it into the Stage Hub, and hot-reload open views
+  - `compile_shader(bundle, msl | metallib_path, entry?, tone_map?, exposure?, animate?, idle_samples?, uniforms?, file_associations?, out_path?)` — compile raw MSL (or package an existing precompiled `.metallib`) into a `.lamp` bundle with bundled `pso.metallib` and optional `file_associations`, load it into the Stage Hub, and hot-reload open views
   - `list_kernels`, `run_kernel` (Metal or C99)
+- **File-type associations & typed artifact providers (`.lamp`)**:
+  - Any `.lamp` can declare `fileAssociations` (in `manifest.json` for `msl_shader` / `file_provider` bundles, or in a sidecar `providers.json` alongside a `lam compile -target lamp` bundle) mapping extensions (including compound extensions like `hull.json` and optional `requiresSiblings`) to typed capabilities (`view_3d`, `view_2d`, `mesh`, `sdf_brick`, `field`, `buffers`) using `"adapter"` (bundle-contained executable), `"shader"`, or `"builtin"` (`sdf_mesh_bake`, `sdf_raymarch`, `field_preview`) strategies.
+  - `list_file_providers(path?, extension?, provides?, bundle?)` — discover matching `.lamp` file providers ranked by extension specificity and priority
+  - `provide_from_file(path, provides?, bundle?, provider_id?, options?, id?, open_view?, focus?)` — run a matching `.lamp` provider on an approved file to produce GPU buffers, SDF bricks, meshes, fields, or interactive Metal views
 - **Multi-window display**:
   - `open_view_kernel(id?, title?, width?, height?, focus?, bundle, kernel, buffers, params, render?, camera?, camera_paths?, quality?, hud?)`
   - `open_view_shader(id?, bundle?, msl?, title?, width?, height?, focus?, entry?, buffers?, uniforms?, tone_map?, exposure?, animate?, idle_samples?, out_path?, camera?, hud?)` — display a loaded shader `.lamp` plugin (or compile `msl` into a `.lamp` bundle and load it first, ~10 ms via Metal, auto-prepending `LamPaneFrame`, `lam_ray_dir`, `lam_viridis`, `lam_coolwarm`, and `lam_turbo`). Compile errors preserve any existing `.lamp` and view and return exact Metal diagnostics.

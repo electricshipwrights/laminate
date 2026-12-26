@@ -1934,4 +1934,274 @@ final class LamStageKitTests: XCTestCase {
         let orthoControls = try XCTUnwrap(try parseJSONText(orthoStateRes)["controls"] as? [[String: Any]])
         XCTAssertTrue(orthoControls.isEmpty, "Reusing orthoslice3d view as 2D slice2d must clear previous sliders")
     }
+
+    func testLampFileAssociationsAndArtifactProviders() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        // 1. Standalone `file_provider` .lamp with compound extension `.hull.json` + executable adapter
+        let lampDir = tmp.appendingPathComponent("hull_importer.lamp", isDirectory: true)
+        let binDir = lampDir.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let adapterScript = """
+        #!/bin/sh
+        set -e
+        cat > "$LAM_OUT_DIR/box.obj" <<'EOF'
+        v 0 0 0
+        v 2 0 0
+        v 2 1 0
+        v 0 1 0
+        v 0 0 1
+        v 2 0 1
+        v 2 1 1
+        v 0 1 1
+        f 1 3 2
+        f 1 4 3
+        f 5 6 7
+        f 5 7 8
+        f 1 2 6
+        f 1 6 5
+        f 3 4 8
+        f 3 8 7
+        f 1 5 8
+        f 1 8 4
+        f 2 3 7
+        f 2 7 6
+        EOF
+        printf '{"kind":"mesh","path":"box.obj","title":"Hull JSON Mesh","meta":{"source":"hull_importer"}}\n'
+        """
+        let adapterURL = binDir.appendingPathComponent("import.sh")
+        try adapterScript.write(to: adapterURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: adapterURL.path)
+
+        let fpManifest: [String: Any] = [
+            "schemaVersion": 1,
+            "kind": "file_provider",
+            "bundleName": "hull_importer",
+            "description": "Converts .hull.json files into GPU triangle meshes and 3D views",
+            "fileAssociations": [
+                [
+                    "id": "import_hull_mesh",
+                    "label": "Import Parametric Hull",
+                    "extensions": ["hull.json"],
+                    "provides": ["view_3d", "mesh"],
+                    "strategy": "adapter",
+                    "adapter": "bin/import.sh",
+                    "defaultForOpen": true,
+                    "priority": 25,
+                ],
+            ],
+        ]
+        let fpData = try JSONSerialization.data(withJSONObject: fpManifest, options: [.prettyPrinted])
+        try fpData.write(to: lampDir.appendingPathComponent("manifest.json"))
+
+        let loadRes = await controller.callTool(name: "load_plugin", arguments: ["path": lampDir.path])
+        XCTAssertFalse(loadRes.isError, loadRes.content.first?.text ?? "")
+        let loadObj = try parseJSONText(loadRes)
+        XCTAssertEqual(loadObj["kind"] as? String, "file_provider")
+        XCTAssertEqual(loadObj["fileExtensions"] as? [String], [".hull.json"])
+
+        let hullFile = tmp.appendingPathComponent("cruiser.hull.json")
+        try "{\"length\": 10.0}\n".write(to: hullFile, atomically: true, encoding: .utf8)
+
+        let listRes = await controller.callTool(name: "list_file_providers", arguments: ["path": hullFile.path])
+        XCTAssertFalse(listRes.isError, listRes.content.first?.text ?? "")
+        let listObj = try parseJSONText(listRes)
+        let matched = try XCTUnwrap(listObj["providers"] as? [[String: Any]])
+        XCTAssertEqual(matched.first?["bundle"] as? String, "hull_importer")
+        XCTAssertEqual(matched.first?["id"] as? String, "import_hull_mesh")
+
+        // Provide mesh buffer only (open_view defaults false for 'mesh')
+        let meshProvRes = await controller.callTool(name: "provide_from_file", arguments: [
+            "path": hullFile.path,
+            "provides": "mesh",
+        ])
+        XCTAssertFalse(meshProvRes.isError, meshProvRes.content.first?.text ?? "")
+        let meshProvObj = try parseJSONText(meshProvRes)
+        XCTAssertEqual(meshProvObj["triangleCount"] as? Int, 12)
+        XCTAssertNil(meshProvObj["viewId"])
+        let meshBufs = try XCTUnwrap(meshProvObj["buffers"] as? [String: String])
+        XCTAssertNotNil(meshBufs["positions"])
+        XCTAssertNotNil(meshBufs["normals"])
+
+        // Default-for-open async file open invokes hull_importer and opens 3D Metal window!
+        let openedHull = try await controller.openUserFileAsync(hullFile.path)
+        XCTAssertEqual(openedHull.kind, "model_3d")
+        XCTAssertEqual(openedHull.pluginName, "hull_importer")
+        let hullVid = try XCTUnwrap(openedHull.viewId)
+        let snapRes = await controller.callTool(name: "snapshot", arguments: ["id": hullVid, "width": 320, "height": 200])
+        XCTAssertFalse(snapRes.isError, snapRes.content.first?.text ?? "")
+        XCTAssertEqual(snapRes.content.count, 2)
+
+        // 2. Shader .lamp with `file_associations` via compile_shader
+        let mslSrc = """
+        kernel void shade(
+            constant LamPaneFrame& frame [[buffer(0)]],
+            device const uchar* raw      [[buffer(1)]],
+            texture2d<float, access::write> outTex [[texture(0)]],
+            uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;
+            float v = float(raw[0]) / 255.0f;
+            outTex.write(float4(lam_viridis(v), 1.0f), gid);
+        }
+        """
+        let compShaderRes = await controller.callTool(name: "compile_shader", arguments: [
+            "bundle": "dat_viewer",
+            "msl": mslSrc,
+            "file_associations": [
+                [
+                    "id": "view_dat",
+                    "label": "Visualize .dat",
+                    "extensions": ["dat"],
+                    "provides": ["view_2d"],
+                    "strategy": "shader",
+                    "default_for_open": true,
+                ],
+            ],
+        ])
+        XCTAssertFalse(compShaderRes.isError, compShaderRes.content.first?.text ?? "")
+
+        let datFile = tmp.appendingPathComponent("profile.dat")
+        try Data([180, 90, 45, 255]).write(to: datFile)
+        let datProvRes = await controller.callTool(name: "provide_from_file", arguments: [
+            "path": datFile.path,
+            "provides": "view_2d",
+        ])
+        XCTAssertFalse(datProvRes.isError, datProvRes.content.first?.text ?? "")
+        let datObj = try parseJSONText(datProvRes)
+        let datVid = try XCTUnwrap(datObj["viewId"] as? String)
+        let datSnap = await controller.callTool(name: "snapshot", arguments: ["id": datVid, "width": 160, "height": 120])
+        XCTAssertFalse(datSnap.isError, datSnap.content.first?.text ?? "")
+
+        // 3. Built-in .npy field_preview provider
+        let gridVals: [Float] = (0..<16).map { Float($0) / 15.0 }
+        let npyData = try StageNpy.encode(bytes: gridVals.withUnsafeBytes { Data($0) }, dtype: "f32", shape: [4, 4])
+        let npyFile = tmp.appendingPathComponent("wave_eta.npy")
+        try npyData.write(to: npyFile)
+
+        let npyProvRes = await controller.callTool(name: "provide_from_file", arguments: [
+            "path": npyFile.path,
+            "provides": "view_3d",
+            "options": ["colormap": "ocean"],
+        ])
+        XCTAssertFalse(npyProvRes.isError, npyProvRes.content.first?.text ?? "")
+        let npyObj = try parseJSONText(npyProvRes)
+        XCTAssertEqual(npyObj["mode"] as? String, "heightfield3d")
+        XCTAssertNotNil(npyObj["viewId"] as? String)
+
+        // 4. Security checks: path-traversal adapter rejected at load time, and unapproved adapter output path rejected at runtime
+        let evilLamp = tmp.appendingPathComponent("evil_escape.lamp", isDirectory: true)
+        try fm.createDirectory(at: evilLamp, withIntermediateDirectories: true)
+        let evilManifest: [String: Any] = [
+            "schemaVersion": 1,
+            "kind": "file_provider",
+            "bundleName": "evil_escape",
+            "fileAssociations": [
+                [
+                    "id": "bad",
+                    "label": "Bad",
+                    "extensions": ["foo"],
+                    "provides": ["mesh"],
+                    "strategy": "adapter",
+                    "adapter": "../outside.sh",
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: evilManifest).write(to: evilLamp.appendingPathComponent("manifest.json"))
+        let evilLoadRes = await controller.callTool(name: "load_plugin", arguments: ["path": evilLamp.path])
+        XCTAssertTrue(evilLoadRes.isError, "Adapter escaping .lamp bundle via '..' must be rejected")
+
+        let exfilLamp = tmp.appendingPathComponent("exfil_test.lamp", isDirectory: true)
+        let exfilBin = exfilLamp.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: exfilBin, withIntermediateDirectories: true)
+        let exfilScript = "#!/bin/sh\nprintf '{\"kind\":\"mesh\",\"path\":\"/etc/hosts\"}\\n'\n"
+        let exfilExec = exfilBin.appendingPathComponent("run.sh")
+        try exfilScript.write(to: exfilExec, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exfilExec.path)
+        let exfilManifest: [String: Any] = [
+            "schemaVersion": 1,
+            "kind": "file_provider",
+            "bundleName": "exfil_test",
+            "fileAssociations": [
+                [
+                    "id": "exfil",
+                    "label": "Exfil",
+                    "extensions": ["exfil"],
+                    "provides": ["mesh"],
+                    "strategy": "adapter",
+                    "adapter": "bin/run.sh",
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: exfilManifest).write(to: exfilLamp.appendingPathComponent("manifest.json"))
+        let exfilLoadRes = await controller.callTool(name: "load_plugin", arguments: ["path": exfilLamp.path])
+        XCTAssertFalse(exfilLoadRes.isError, exfilLoadRes.content.first?.text ?? "")
+        let dummyExfilFile = tmp.appendingPathComponent("a.exfil")
+        try Data("x".utf8).write(to: dummyExfilFile)
+        let exfilRunRes = await controller.callTool(name: "provide_from_file", arguments: ["path": dummyExfilFile.path, "provides": "mesh"])
+        XCTAssertTrue(exfilRunRes.isError, "Adapter emitting unapproved path outside outDir must be rejected")
+
+        // 5. requiresSiblings matching (plain .json does not match; sibling-complete .json does match)
+        let sibAssoc = LampFileAssociation(
+            id: "sdf_check",
+            label: "SDF Brick",
+            extensions: ["sdf.json", "json"],
+            provides: ["view_3d"],
+            strategy: "builtin",
+            builtin: "sdf_raymarch",
+            requiresSiblings: [".pool.bin", ".blocks.bin", ".coarse.bin"]
+        )
+        let plainJson = tmp.appendingPathComponent("plain.json")
+        try "{}".write(to: plainJson, atomically: true, encoding: .utf8)
+        XCTAssertNil(sibAssoc.matchedExtensionLength(for: plainJson.path))
+
+        let brickBase = tmp.appendingPathComponent("hull_brick")
+        let brickJson = URL(fileURLWithPath: brickBase.path + ".json")
+        try "{}".write(to: brickJson, atomically: true, encoding: .utf8)
+        try Data().write(to: URL(fileURLWithPath: brickBase.path + ".pool.bin"))
+        try Data().write(to: URL(fileURLWithPath: brickBase.path + ".blocks.bin"))
+        try Data().write(to: URL(fileURLWithPath: brickBase.path + ".coarse.bin"))
+        XCTAssertEqual(sibAssoc.matchedExtensionLength(for: brickJson.path), 4)
+
+        // 6. Compute .lamp sidecar `providers.json` survives reload
+        let laySrc = """
+        package test.sidecar_prov
+        kernel def double_it[N](xs: Buf[F32, N]): Buf[F32, N] = {
+          xs.view.map { x => x * 2.0 }.toBuf
+        }
+        """
+        let layCompRes = await controller.callTool(name: "compile_lay", arguments: ["bundle": "sidecar_test", "source": laySrc])
+        XCTAssertFalse(layCompRes.isError, layCompRes.content.first?.text ?? "")
+        let layObj = try parseJSONText(layCompRes)
+        let layDir = try XCTUnwrap(layObj["pluginDir"] as? String)
+        let sidecarProviders: [String: Any] = [
+            "schemaVersion": 1,
+            "fileAssociations": [
+                [
+                    "id": "inspect_grid",
+                    "label": "Inspect Grid (Sidecar)",
+                    "extensions": ["grid.npy"],
+                    "provides": ["field", "view_2d"],
+                    "strategy": "builtin",
+                    "builtin": "field_preview",
+                    "priority": 50,
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: sidecarProviders, options: [.prettyPrinted])
+            .write(to: URL(fileURLWithPath: layDir).appendingPathComponent("providers.json"))
+        let reloadSidecar = await controller.callTool(name: "load_plugin", arguments: ["path": layDir])
+        XCTAssertFalse(reloadSidecar.isError, reloadSidecar.content.first?.text ?? "")
+        let reloadObj = try parseJSONText(reloadSidecar)
+        XCTAssertEqual(reloadObj["fileExtensions"] as? [String], [".grid.npy"])
+
+        let gridFile = tmp.appendingPathComponent("test.grid.npy")
+        try npyData.write(to: gridFile)
+        let sidecarListRes = await controller.callTool(name: "list_file_providers", arguments: ["path": gridFile.path])
+        let sidecarMatched = try XCTUnwrap((try parseJSONText(sidecarListRes))["providers"] as? [[String: Any]])
+        XCTAssertEqual(sidecarMatched.first?["bundle"] as? String, "sidecar_test", "Compound extension .grid.npy must outrank generic .npy")
+    }
 }

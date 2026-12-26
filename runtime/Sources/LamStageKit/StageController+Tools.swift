@@ -359,6 +359,34 @@ extension StageController {
                 required: ["buffer", "path"]
             ),
 
+            // File-Type Associations & Typed Artifact Providers (.lamp)
+            toolDef(
+                name: "list_file_providers",
+                description: "List all file-type associations and typed artifact providers registered by loaded .lamp plugins and built-in handlers (e.g. .stl/.obj -> sdf_brick via sdf_mesh_bake, .sdf.json -> 3D raymarch via sdf_raymarch, .npy -> field, or custom adapter/shader .lamp plugins).",
+                properties: [
+                    "path": ["type": "string", "description": "Optional file path to list only matching providers ranked best-first."],
+                    "extension": ["type": "string", "description": "Optional extension filter (e.g. 'stl', 'hull.json', 'npy')."],
+                    "provides": ["type": "string", "enum": ["view_3d", "view_2d", "mesh", "sdf_brick", "field", "buffers"], "description": "Optional artifact capability filter."],
+                    "bundle": ["type": "string", "description": "Optional .lamp bundle name filter."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "provide_from_file",
+                description: "Invoke a matching file-associated .lamp plugin (or built-in GPU provider) on an approved file to produce a typed artifact: 'view_3d', 'view_2d', 'mesh', 'sdf_brick', 'field', or 'buffers'. Returns GPU buffer IDs, metadata, and viewId when a view is opened.",
+                properties: [
+                    "path": ["type": "string", "description": "Input file path within approved roots or opened files."],
+                    "provides": ["type": "string", "enum": ["view_3d", "view_2d", "mesh", "sdf_brick", "field", "buffers"], "description": "Desired artifact kind (defaults to the best matching provider's primary output)."],
+                    "bundle": ["type": "string", "description": "Optional specific .lamp bundle name to invoke."],
+                    "provider_id": ["type": "string", "description": "Optional specific provider association ID within the bundle."],
+                    "options": ["type": "object", "additionalProperties": true, "description": "Optional provider-specific options (e.g. { resolution: 64 } for sdf_mesh_bake, { colormap: 'ocean' } for field_preview, or custom JSON passed to an adapter .lamp)."],
+                    "id": ["type": "string", "description": "Optional view window ID if opening a view."],
+                    "open_view": ["type": "boolean", "description": "Override whether to open a Metal view window (defaults to true for view_3d/view_2d, false for data-only artifacts like sdf_brick/mesh/field/buffers)."],
+                    "focus": ["type": "boolean", "description": "Bring opened view window to front (default false)."],
+                ],
+                required: ["path"]
+            ),
+
             // Session Workspace Save / Restore
             toolDef(
                 name: "save_workspace",
@@ -407,6 +435,8 @@ extension StageController {
         case "run_grad": return try await handleRunGrad(args)
         case "destroy_tape": return try handleDestroyTape(args)
         case "export_stl": return try handleExportSTL(args)
+        case "list_file_providers": return handleListFileProviders(args)
+        case "provide_from_file": return try await handleProvideFromFile(args)
         case "save_workspace": return try handleSaveWorkspace(args)
         case "load_workspace": return try await handleLoadWorkspace(args)
         default: return nil
@@ -448,7 +478,7 @@ extension StageController {
         return .json(StageSolverGuides.describe(bundle: bundle, loader: loader, shaderLamps: shaderLamps))
     }
 
-    private func handleOpenViewField(_ args: [String: Any]) throws -> StageToolResult {
+    func handleOpenViewField(_ args: [String: Any]) throws -> StageToolResult {
         guard let bufId = args["buffer"] as? String, !bufId.isEmpty else {
             throw LamHostError.invalidRequest("open_view_field requires 'buffer'")
         }
@@ -1834,5 +1864,43 @@ extension StageController {
         let resolved = try buffers.resolveApprovedPath(path)
         let summary = try await loadWorkspace(from: resolved, trustWorkspaceFile: false)
         return .json(summary.toDictionary())
+    }
+
+    // MARK: - .lamp File Providers
+
+    private func handleListFileProviders(_ args: [String: Any]) -> StageToolResult {
+        let path = args["path"] as? String
+        let ext = args["extension"] as? String
+        let provides = args["provides"] as? String
+        let bundle = args["bundle"] as? String
+        let items = listFileProviders(path: path, extension: ext, provides: provides, bundle: bundle)
+        return .json([
+            "providers": items.map { $0.toDictionary() },
+            "count": items.count,
+        ])
+    }
+
+    private func handleProvideFromFile(_ args: [String: Any]) async throws -> StageToolResult {
+        guard let path = args["path"] as? String, !path.isEmpty else {
+            throw LamHostError.invalidRequest("provide_from_file requires 'path'")
+        }
+        let provides = args["provides"] as? String
+        let bundle = args["bundle"] as? String
+        let providerId = args["provider_id"] as? String
+        let options = args["options"] as? [String: Any] ?? [:]
+        let viewId = args["id"] as? String
+        let openView = args["open_view"] as? Bool
+        let focus = (args["focus"] as? Bool) ?? false
+        let out = try await provideFromFile(
+            path: path,
+            provides: provides,
+            bundle: bundle,
+            providerId: providerId,
+            options: options,
+            viewId: viewId,
+            openView: openView,
+            focus: focus
+        )
+        return .json(out)
     }
 }

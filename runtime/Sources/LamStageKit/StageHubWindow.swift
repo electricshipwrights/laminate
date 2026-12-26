@@ -328,22 +328,25 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     }
 
     private func handleDroppedOrSelectedURLs(_ urls: [URL]) {
-        var openedCount = 0
-        var lastErr: String?
-        for url in urls {
-            do {
-                _ = try controller.openUserFile(url.path)
-                openedCount += 1
-            } catch {
-                lastErr = error.localizedDescription
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var openedCount = 0
+            var lastErr: String?
+            for url in urls {
+                do {
+                    _ = try await self.controller.openUserFileAsync(url.path)
+                    openedCount += 1
+                } catch {
+                    lastErr = error.localizedDescription
+                }
             }
+            if let err = lastErr {
+                self.showFeedback(err, isError: true)
+            } else if openedCount > 0 {
+                self.showFeedback("Opened \(openedCount) item\(openedCount == 1 ? "" : "s")")
+            }
+            self.refreshNow(force: true)
         }
-        if let err = lastErr {
-            showFeedback(err, isError: true)
-        } else if openedCount > 0 {
-            showFeedback("Opened \(openedCount) item\(openedCount == 1 ? "" : "s")")
-        }
-        refreshNow(force: true)
     }
 
     // MARK: - UI Construction (Full-Width, Low-Profile 4-Column Layout)
@@ -827,7 +830,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let lamps = controller.listLoadedLamps()
         pluginsHeaderLabel.stringValue = ".LAMP (\(lamps.count))"
 
-        let sig = lamps.map { "\($0.name)|\($0.kind)|\($0.detail)|\($0.sourceDirectory ?? "")" }.joined(separator: ";")
+        let sig = lamps.map { "\($0.name)|\($0.kind)|\($0.detail)|\($0.fileExtensions.joined(separator: ","))|\($0.sourceDirectory ?? "")" }.joined(separator: ";")
         guard force || sig != lastRenderedPluginsSignature else { return }
         lastRenderedPluginsSignature = sig
 
@@ -870,12 +873,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         ])
 
         let isShader = (lamp.kind == "msl_shader")
-        let badge = makeBadge(
-            isShader ? "MSL" : "LAY",
-            color: isShader
-                ? NSColor(calibratedRed: 0.52, green: 0.85, blue: 1.0, alpha: 1.0)
-                : NSColor(calibratedRed: 0.56, green: 0.90, blue: 0.64, alpha: 1.0)
-        )
+        let isFileProvider = (lamp.kind == "file_provider")
+        let badgeText = isShader ? "MSL" : (isFileProvider ? "EXT" : "LAY")
+        let badgeColor = isShader
+            ? NSColor(calibratedRed: 0.52, green: 0.85, blue: 1.0, alpha: 1.0)
+            : (isFileProvider
+                ? NSColor(calibratedRed: 0.96, green: 0.76, blue: 0.36, alpha: 1.0)
+                : NSColor(calibratedRed: 0.56, green: 0.90, blue: 0.64, alpha: 1.0))
+        let badge = makeBadge(badgeText, color: badgeColor)
 
         let infoStack = NSStackView()
         infoStack.orientation = .vertical
@@ -889,7 +894,11 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         nameLbl.toolTip = lamp.sourceDirectory
         configureTruncating(nameLbl, mode: .byTruncatingTail)
 
-        let subLbl = NSTextField(labelWithString: lamp.isPrecompiled ? "⚡ \(lamp.detail)" : lamp.detail)
+        let extSuffix: String = (!isFileProvider && !lamp.fileExtensions.isEmpty)
+            ? " · \(lamp.fileExtensions.prefix(3).joined(separator: " "))"
+            : ""
+        let subText = (lamp.isPrecompiled ? "⚡ " : "") + lamp.detail + extSuffix
+        let subLbl = NSTextField(labelWithString: subText)
         subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
         configureTruncating(subLbl, mode: .byTruncatingTail)
@@ -924,7 +933,10 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let files = controller.listOpenedFiles()
         workspaceHeaderLabel.stringValue = "FILES (\(roots.count + files.count))"
 
-        let sig = roots.joined(separator: "|") + "::" + files.map { "\($0.id)|\($0.path)|\($0.summary)" }.joined(separator: ";")
+        let sig = roots.joined(separator: "|") + "::" + files.map { f in
+            let pCount = controller.listFileProviders(path: f.path).count
+            return "\(f.id)|\(f.path)|\(f.summary)|\(f.viewId ?? "")|\(pCount)"
+        }.joined(separator: ";")
         guard force || sig != lastRenderedWorkspaceSignature else { return }
         lastRenderedWorkspaceSignature = sig
 
@@ -1040,6 +1052,16 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         row.addArrangedSubview(infoStack)
         if let vid = file.viewId {
             row.addArrangedSubview(TaggedActionButton(title: "View", payload: vid, target: self, action: #selector(focusViewAction(_:))))
+        }
+        let matchingProviders = controller.listFileProviders(path: file.path)
+        if !matchingProviders.isEmpty {
+            row.addArrangedSubview(TaggedActionButton(
+                title: "Run ▾",
+                payload: file.path,
+                target: self,
+                action: #selector(showFileProvidersMenuAction(_:)),
+                tip: "Run a .lamp file provider on \(file.name)"
+            ))
         }
         row.addArrangedSubview(TaggedActionButton(title: "Path", payload: file.path, target: self, action: #selector(copyFilePathAction(_:))))
         row.addArrangedSubview(TaggedActionButton(title: "×", payload: file.id, target: self, action: #selector(removeFileAction(_:))))
@@ -1407,6 +1429,62 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     @objc private func copyFilePathAction(_ sender: TaggedActionButton) {
         copyToPasteboard(sender.payload, feedback: "Copied path!")
+    }
+
+    @objc private func showFileProvidersMenuAction(_ sender: TaggedActionButton) {
+        let path = sender.payload
+        let providers = controller.listFileProviders(path: path)
+        guard !providers.isEmpty else {
+            showFeedback("No .lamp providers match this file", isError: true)
+            return
+        }
+        let menu = NSMenu(title: "Providers")
+        for p in providers {
+            for cap in p.association.provides {
+                let title = "\(p.association.label)  →  \(cap)  [\(p.bundleName)]"
+                let item = NSMenuItem(title: title, action: #selector(runFileProviderMenuItemAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = [
+                    "path": path,
+                    "bundle": p.bundleName,
+                    "providerId": p.association.id,
+                    "provides": cap,
+                    "label": p.association.label,
+                ]
+                menu.addItem(item)
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
+
+    @objc private func runFileProviderMenuItemAction(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: String],
+              let path = info["path"],
+              let bundle = info["bundle"],
+              let providerId = info["providerId"],
+              let provides = info["provides"] else { return }
+        let label = info["label"] ?? providerId
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let out = try await self.controller.provideFromFile(
+                    path: path,
+                    provides: provides,
+                    bundle: bundle,
+                    providerId: providerId,
+                    openView: (provides == "view_3d" || provides == "view_2d" || provides == "mesh" || provides == "field"),
+                    focus: true
+                )
+                if let vid = out["viewId"] as? String {
+                    self.showFeedback("\(label) → opened \(vid)")
+                } else {
+                    self.showFeedback("\(label) → \(provides) ready")
+                }
+                self.refreshNow(force: true)
+            } catch {
+                self.showFeedback(error.localizedDescription, isError: true)
+            }
+        }
     }
 
     @objc private func reloadLampAction(_ sender: TaggedActionButton) {
