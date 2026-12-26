@@ -234,6 +234,42 @@ extension StageController {
                 required: []
             ),
 
+            // Automatic Differentiation (@grad) & CAD STL Export
+            toolDef(
+                name: "run_grad",
+                description: "Execute reverse-mode automatic differentiation (@grad) on a Metal Laminate kernel. Supports mode='vjp' (default: forward + backward in one call with automatic tape cleanup), mode='fwd' (returns primal outputs + tapeId), and mode='bwd' (runs backward VJP on an existing tapeId).",
+                properties: [
+                    "mode": ["type": "string", "enum": ["vjp", "fwd", "bwd"], "description": "Execution mode (default 'vjp')."],
+                    "bundle": ["type": "string", "description": "Loaded .lamp bundle name (required for 'vjp' and 'fwd')."],
+                    "kernel": ["type": "string", "description": "Qualified or short @grad kernel name (required for 'vjp' and 'fwd')."],
+                    "dims": ["type": "object", "additionalProperties": ["type": "integer"], "description": "Optional explicit symbolic dimensions."],
+                    "inputs": ["type": "object", "additionalProperties": true, "description": "Primal input map (buffer IDs and scalar/struct values) for 'vjp' and 'fwd'."],
+                    "out": ["type": "object", "additionalProperties": ["type": "string"], "description": "Optional pre-allocated primal output buffer map for 'vjp' and 'fwd'."],
+                    "tape_id": ["type": "string", "description": "Tape ID from mode='fwd' (required for mode='bwd')."],
+                    "cotangents": ["type": "object", "additionalProperties": true, "description": "Output cotangent seed(s) for 'vjp' or 'bwd' (supports 'dOut' shorthand for single-output kernels; defaults to dOut=1.0 for single scalar output in 'vjp')."],
+                    "grad_out": ["type": "object", "additionalProperties": ["type": "string"], "description": "Optional pre-allocated gradient output buffer map."],
+                ],
+                required: []
+            ),
+            toolDef(
+                name: "destroy_tape",
+                description: "Release a forward AD tape created by run_grad(mode='fwd').",
+                properties: [
+                    "tape_id": ["type": "string", "description": "Tape ID to destroy."],
+                ],
+                required: ["tape_id"]
+            ),
+            toolDef(
+                name: "export_stl",
+                description: "Export a GPU triangle buffer (NT x 36 bytes = 3 x vec3f32 per triangle, e.g. from hull_cad, prop_cad, or open_view_mesh) directly to a binary .stl file within approved roots.",
+                properties: [
+                    "buffer": ["type": "string", "description": "GPU triangle buffer ID."],
+                    "path": ["type": "string", "description": "Output .stl path within approved roots."],
+                    "header": ["type": "string", "description": "Optional 80-byte binary STL header string."],
+                ],
+                required: ["buffer", "path"]
+            ),
+
             // Session Workspace Save / Restore
             toolDef(
                 name: "save_workspace",
@@ -274,6 +310,9 @@ extension StageController {
         case "watch_path": return try handleWatchPath(args)
         case "unwatch_path": return handleUnwatchPath(args)
         case "list_watches": return .json(["watches": watcher.list().map { $0.toDictionary() }])
+        case "run_grad": return try await handleRunGrad(args)
+        case "destroy_tape": return try handleDestroyTape(args)
+        case "export_stl": return try handleExportSTL(args)
         case "save_workspace": return try handleSaveWorkspace(args)
         case "load_workspace": return try await handleLoadWorkspace(args)
         default: return nil
@@ -306,6 +345,108 @@ extension StageController {
     private func handleClearProgress(_ args: [String: Any]) -> StageToolResult {
         let cleared = progress.clear(id: args["id"] as? String)
         return .json(["cleared": cleared])
+    }
+
+    // MARK: - Automatic Differentiation (@grad) & STL Export
+
+    private func handleRunGrad(_ args: [String: Any]) async throws -> StageToolResult {
+        let mode = ((args["mode"] as? String) ?? "vjp").lowercased()
+        switch mode {
+        case "fwd":
+            let req = try parseGradFwdRequest(args)
+            let res = try await executor.callFwd(req)
+            views.markAllNeedsComposite()
+            var bufInfos: [String: Any] = [:]
+            for (k, v) in res.outputBufs { bufInfos[k] = encodeBufferInfo(v) }
+            return .json([
+                "mode": "fwd",
+                "tapeId": res.tapeId,
+                "outputs": res.outputs,
+                "outputBufs": bufInfos,
+                "gpuMs": res.gpuMs,
+                "faultBits": Int(res.faultBits),
+            ])
+
+        case "bwd":
+            guard let tapeId = args["tape_id"] as? String, !tapeId.isEmpty else {
+                throw LamHostError.invalidRequest("run_grad(mode='bwd') requires 'tape_id'")
+            }
+            let cots = args["cotangents"] as? [String: Any] ?? [:]
+            let gradOut = args["grad_out"] as? [String: String] ?? [:]
+            let res = try await executor.callBwd(LamBwdRequest(tapeId: tapeId, cotangents: cots, outBuffers: gradOut))
+            views.markAllNeedsComposite()
+            var gradBufInfos: [String: Any] = [:]
+            for (k, v) in res.outputBufs { gradBufInfos[k] = encodeBufferInfo(v) }
+            return .json([
+                "mode": "bwd",
+                "tapeId": tapeId,
+                "gradOutputs": res.outputs,
+                "gradOutputBufs": gradBufInfos,
+                "gpuMs": res.gpuMs,
+                "faultBits": Int(res.faultBits),
+            ])
+
+        case "vjp":
+            let req = try parseGradFwdRequest(args)
+            let fwd = try await executor.callFwd(req)
+            defer { _ = executor.destroyTape(id: fwd.tapeId) }
+            var cots = args["cotangents"] as? [String: Any] ?? [:]
+            if cots.isEmpty {
+                cots["dOut"] = 1.0
+            }
+            let gradOut = args["grad_out"] as? [String: String] ?? [:]
+            let bwd = try await executor.callBwd(LamBwdRequest(tapeId: fwd.tapeId, cotangents: cots, outBuffers: gradOut))
+            views.markAllNeedsComposite()
+            var primalBufInfos: [String: Any] = [:]
+            for (k, v) in fwd.outputBufs { primalBufInfos[k] = encodeBufferInfo(v) }
+            var gradBufInfos: [String: Any] = [:]
+            for (k, v) in bwd.outputBufs { gradBufInfos[k] = encodeBufferInfo(v) }
+            return .json([
+                "mode": "vjp",
+                "primalOutputs": fwd.outputs,
+                "primalOutputBufs": primalBufInfos,
+                "gradOutputs": bwd.outputs,
+                "gradOutputBufs": gradBufInfos,
+                "fwdGpuMs": fwd.gpuMs,
+                "bwdGpuMs": bwd.gpuMs,
+                "gpuMs": fwd.gpuMs + bwd.gpuMs,
+                "faultBits": Int(fwd.faultBits | bwd.faultBits),
+            ])
+
+        default:
+            throw LamHostError.invalidRequest("run_grad 'mode' must be 'vjp', 'fwd', or 'bwd' (got '\(mode)')")
+        }
+    }
+
+    private func parseGradFwdRequest(_ args: [String: Any]) throws -> LamCallRequest {
+        guard let bundle = args["bundle"] as? String,
+              let kernel = args["kernel"] as? String else {
+            throw LamHostError.invalidRequest("run_grad requires 'bundle' and 'kernel'")
+        }
+        var dims: [String: Int32] = [:]
+        if let rawDims = args["dims"] as? [String: NSNumber] {
+            for (k, v) in rawDims { dims[k] = v.int32Value }
+        }
+        let inputs = args["inputs"] as? [String: Any] ?? [:]
+        let outBufs = args["out"] as? [String: String] ?? [:]
+        return LamCallRequest(bundle: bundle, kernel: kernel, backend: .metal, dims: dims, inputs: inputs, outBuffers: outBufs)
+    }
+
+    private func handleDestroyTape(_ args: [String: Any]) throws -> StageToolResult {
+        guard let tapeId = args["tape_id"] as? String, !tapeId.isEmpty else {
+            throw LamHostError.invalidRequest("destroy_tape requires 'tape_id'")
+        }
+        return .json(["tapeId": tapeId, "destroyed": executor.destroyTape(id: tapeId)])
+    }
+
+    private func handleExportSTL(_ args: [String: Any]) throws -> StageToolResult {
+        guard let bufId = args["buffer"] as? String, !bufId.isEmpty,
+              let path = args["path"] as? String, !path.isEmpty else {
+            throw LamHostError.invalidRequest("export_stl requires 'buffer' and 'path'")
+        }
+        let header = args["header"] as? String
+        let meta = try StageMeshLoader.exportBinarySTL(bufferID: bufId, path: path, header: header, buffers: buffers)
+        return .json(meta)
     }
 
     // MARK: - Declarative Controls & State

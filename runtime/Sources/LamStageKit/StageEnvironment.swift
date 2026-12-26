@@ -124,27 +124,19 @@ public enum StageEnvironment {
         cacheDir: URL
     ) -> String? {
         let fm = FileManager.default
-        var candidates: [String] = []
-        if let explicit, !explicit.isEmpty { candidates.append(explicit) }
-        if let env = ProcessInfo.processInfo.environment["LAM_BIN"], !env.isEmpty { candidates.append(env) }
-        // Next to lam-stage binary
-        candidates.append(exeDir.appendingPathComponent("lam").path)
+        // Preferred local/bundled candidates (always win over global ~/go/bin or PATH)
+        var localCandidates: [String] = []
+        if let explicit, !explicit.isEmpty { localCandidates.append(explicit) }
+        if let env = ProcessInfo.processInfo.environment["LAM_BIN"], !env.isEmpty { localCandidates.append(env) }
+        // Next to lam-stage binary (e.g. inside Lam Studio.app/Contents/MacOS/lam)
+        localCandidates.append(exeDir.appendingPathComponent("lam").path)
         // Cached prebuilt binary
         let cachedBin = cacheDir.appendingPathComponent("bin/lam").path
-        candidates.append(cachedBin)
+        localCandidates.append(cachedBin)
         // Inside laminate repo
         if let lr = laminateRepo {
-            candidates.append(lr + "/lam")
-            candidates.append(lr + "/bin/lam")
-        }
-        // Standard Go bin & PATH (skip macOS BSD /usr/bin/lam & /bin/lam text utilities!)
-        candidates.append(NSHomeDirectory() + "/go/bin/lam")
-        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
-            for dir in pathEnv.split(separator: ":") {
-                let d = String(dir)
-                if d == "/usr/bin" || d == "/bin" { continue }
-                candidates.append(d + "/lam")
-            }
+            localCandidates.append(lr + "/lam")
+            localCandidates.append(lr + "/bin/lam")
         }
 
         // Check whether cachedBin is stale compared to any Go source under cmd/lam or pkg/lam
@@ -156,13 +148,14 @@ public enum StageEnvironment {
             }
         }
 
-        for c in candidates where fm.isExecutableFile(atPath: c) {
+        for c in localCandidates where fm.isExecutableFile(atPath: c) {
             let resolved = URL(fileURLWithPath: c).resolvingSymlinksInPath().path
             if resolved == "/usr/bin/lam" || resolved == "/bin/lam" { continue }
             return resolved
         }
 
-        // If `lam` wasn't found yet but we have the `laminate` repo and `go`, build it once into cacheDir/bin/lam!
+        // When running inside a laminate repo checkout with `go` available, build from the checkout
+        // rather than picking up a potentially stale global ~/go/bin/lam.
         if let lr = laminateRepo, let goExe = findGoBinary() {
             let binDir = cacheDir.appendingPathComponent("bin", isDirectory: true)
             try? fm.createDirectory(at: binDir, withIntermediateDirectories: true)
@@ -170,6 +163,21 @@ public enum StageEnvironment {
                 fputs("[lam-stage] Built cached lam compiler at \(cachedBin)\n", stderr)
                 return cachedBin
             }
+        }
+
+        // Fallback: standard Go bin & PATH (skip macOS BSD /usr/bin/lam & /bin/lam text utilities!)
+        var globalCandidates: [String] = [NSHomeDirectory() + "/go/bin/lam"]
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let d = String(dir)
+                if d == "/usr/bin" || d == "/bin" { continue }
+                globalCandidates.append(d + "/lam")
+            }
+        }
+        for c in globalCandidates where fm.isExecutableFile(atPath: c) {
+            let resolved = URL(fileURLWithPath: c).resolvingSymlinksInPath().path
+            if resolved == "/usr/bin/lam" || resolved == "/bin/lam" { continue }
+            return resolved
         }
         return nil
     }
