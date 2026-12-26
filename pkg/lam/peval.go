@@ -2759,7 +2759,8 @@ func (pe *partialEvaluator) evalSelectPrec(b *peBuilder, e ast.Expr, env *peEnv)
 	if pe.opts.ReturnShape != nil {
 		shapes = append(shapes, *pe.opts.ReturnShape)
 	}
-	if fk, ok := ambientConcreteFloatKind(shapes...); ok {
+	fk, ok, conflict := classifyAmbientConcreteFloatKind(shapes...)
+	if ok {
 		armIdx := 0
 		if fk == KindFloat64 {
 			armIdx = 1
@@ -2790,6 +2791,9 @@ func (pe *partialEvaluator) evalSelectPrec(b *peBuilder, e ast.Expr, env *peEnv)
 	polySh, ok := liftPESelectPrecShape(v32.shape, v64.shape)
 	if !ok {
 		return peVal{}, fmt.Errorf("selectPrec: incompatible arm shapes %s and %s", v32.shape.String(), v64.shape.String())
+	}
+	if conflict && !shapeHasFloatLit(polySh) {
+		return peVal{}, fmt.Errorf("selectPrec: ambiguous precision in mixed F32/F64 scope")
 	}
 	dialect := pe.dialect()
 	if polySh.Kind == KindFloatLit && len(b32.assigns) == 0 && len(b64.assigns) == 0 &&
@@ -3396,12 +3400,46 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 				if math.IsNaN(xf) || math.IsInf(xf, 0) {
 					return true, pe.makeUnaryFault(outSh, FaultNonFinite, fmt.Sprintf("%s: non-finite argument %v", opName, xf), recv, op), nil
 				}
-				isNonPos := xf <= 0.0
 				if fk == KindFloat {
-					isNonPos = float32(xf) <= 0.0
-				}
-				if isNonPos {
+					f32 := float64(float32(xf))
+					if math.IsNaN(f32) || math.IsInf(f32, 0) {
+						return true, pe.makeUnaryFault(outSh, FaultNonFinite, fmt.Sprintf("%s: non-finite f32 argument %v", opName, xf), recv, op), nil
+					}
+					if f32 <= 0.0 {
+						return true, pe.makeUnaryFault(outSh, FaultDomain, fmt.Sprintf("%s: non-positive argument %v", opName, xf), recv, op), nil
+					}
+				} else if xf <= 0.0 {
 					return true, pe.makeUnaryFault(outSh, FaultDomain, fmt.Sprintf("%s: non-positive argument %v", opName, xf), recv, op), nil
+				} else if fk == KindFloatLit {
+					f32 := float64(float32(xf))
+					if f32 <= 0.0 || math.IsNaN(f32) || math.IsInf(f32, 0) {
+						origRecv := recv
+						return true, pePropagateScalaLitRange(peVal{
+							shape: ScalarShape(KindFloatLit),
+							lazyExpr: func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
+								c32, err := pe.coerceValToShape(tb, origRecv, ScalarShape(KindFloat))
+								if err != nil {
+									return ast.Expr{}, err
+								}
+								_, res32, err := pe.tryEvalPrimitive(tb, c32, op, nil)
+								if err != nil {
+									return ast.Expr{}, err
+								}
+								return pe.valToExpr(tb, res32, allowLazyFault)
+							},
+							polyCoerceFn: func(cb *peBuilder, target Shape) (peVal, bool, error) {
+								if target.Kind != KindFloat && target.Kind != KindFloat64 {
+									return peVal{}, false, nil
+								}
+								cT, err := pe.coerceValToShape(cb, origRecv, ScalarShape(target.Kind))
+								if err != nil {
+									return peVal{}, true, err
+								}
+								_, resT, err := pe.tryEvalPrimitive(cb, cT, op, nil)
+								return resT, true, err
+							},
+						}, origRecv), nil
+					}
 				}
 				var rf float64
 				if op == ast.OpLn {
@@ -3412,7 +3450,7 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 				if math.IsNaN(rf) || math.IsInf(rf, 0) {
 					return true, pe.makeUnaryFault(outSh, FaultNonFinite, fmt.Sprintf("%s: non-finite result", opName), recv, op), nil
 				}
-				return true, peKnownFloat(fk, rf), nil
+				return true, pePropagateScalaLitRange(peKnownFloat(fk, rf), recv), nil
 			}
 			if fk == KindFloatLit && (recv.polyCoerceFn != nil || recv.intPromoted) {
 				return true, pe.wrapPolyUnaryFloat(op, recv), nil
@@ -3472,13 +3510,57 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 				if math.IsNaN(yf) || math.IsInf(yf, 0) || math.IsNaN(xf) || math.IsInf(xf, 0) {
 					return true, pe.makeBinaryNumericFault(outSh, FaultNonFinite, "atan2: non-finite float operand", recv, rhs, false, fk, ast.OpAtan2), nil
 				}
+				if fk == KindFloat {
+					yf32, xf32 := float64(float32(yf)), float64(float32(xf))
+					if math.IsNaN(yf32) || math.IsInf(yf32, 0) || math.IsNaN(xf32) || math.IsInf(xf32, 0) {
+						return true, pe.makeBinaryNumericFault(outSh, FaultNonFinite, "atan2: non-finite f32 operand", recv, rhs, false, fk, ast.OpAtan2), nil
+					}
+				} else if fk == KindFloatLit {
+					yf32, xf32 := float64(float32(yf)), float64(float32(xf))
+					if math.IsNaN(yf32) || math.IsInf(yf32, 0) || math.IsNaN(xf32) || math.IsInf(xf32, 0) {
+						origL, origR := recv, rhs
+						return true, pePropagateScalaLitRange(peVal{
+							shape: ScalarShape(KindFloatLit),
+							lazyExpr: func(tb *peBuilder, allowLazyFault bool) (ast.Expr, error) {
+								cL, err := pe.coerceValToShape(tb, origL, ScalarShape(KindFloat))
+								if err != nil {
+									return ast.Expr{}, err
+								}
+								cR, err := pe.coerceValToShape(tb, origR, ScalarShape(KindFloat))
+								if err != nil {
+									return ast.Expr{}, err
+								}
+								_, res32, err := pe.tryEvalPrimitive(tb, cL, ast.OpAtan2, []peVal{cR})
+								if err != nil {
+									return ast.Expr{}, err
+								}
+								return pe.valToExpr(tb, res32, allowLazyFault)
+							},
+							polyCoerceFn: func(cb *peBuilder, target Shape) (peVal, bool, error) {
+								if target.Kind != KindFloat && target.Kind != KindFloat64 {
+									return peVal{}, false, nil
+								}
+								cL, err := pe.coerceValToShape(cb, origL, ScalarShape(target.Kind))
+								if err != nil {
+									return peVal{}, true, err
+								}
+								cR, err := pe.coerceValToShape(cb, origR, ScalarShape(target.Kind))
+								if err != nil {
+									return peVal{}, true, err
+								}
+								_, resT, err := pe.tryEvalPrimitive(cb, cL, ast.OpAtan2, []peVal{cR})
+								return resT, true, err
+							},
+						}, origL, origR), nil
+					}
+				}
 				var rf float64
 				if yf == 0.0 && xf == 0.0 {
 					rf = 0.0
 				} else {
 					rf = math.Atan2(yf, xf)
 				}
-				return true, peKnownFloat(fk, rf), nil
+				return true, pePropagateScalaLitRange(peKnownFloat(fk, rf), recv, rhs), nil
 			}
 			if fk == KindFloatLit && (recv.polyCoerceFn != nil || rhs.polyCoerceFn != nil || recv.shape.Kind == KindInt || rhs.shape.Kind == KindInt) {
 				if recv.shape.Kind == KindInt {

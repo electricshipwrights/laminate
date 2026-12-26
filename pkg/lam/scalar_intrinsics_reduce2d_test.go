@@ -922,3 +922,438 @@ kernel def reduceMixedHits[M, P](
 		}
 	}
 }
+
+// 6. PR #59 review regression suite covering all 6 review items:
+//    (1) `OpAtan2` reverse-mode AD with `I32` operand (`1.atan2(x)`, `y.atan2(n)`, including `INT32_MIN`),
+//    (2) `OpRsqrt` reverse-mode AD `r^3` overflow avoidance (`x = 1e-27` with `dv = 0.0`, `0_adj`, and `dv = 1e-10`),
+//    (3) `verifyFloatMetasResolvedAndInRange` respecting explicit precision casts inside `selectPrec` arms,
+//    (4) `selectPrec` ambient resolution symmetry across `.lay` (`val tol = selectPrec(...); x.toF64 + tol`) and `.lam` (`def steps(x) = selectPrec(20, 40)`),
+//    (5) standalone `.lam` `selectPrec` / `KindFloatLit` (`evalConstPolyFloat64`, `(1e-23 * 1e-23).ln`, `AltF64SelectPrec`, mixed `F32`+`F64` scope),
+//    (6) `F32`-oracle `G6` parity on `(-2147483648.0f - 0.5f).floorI32` and `F32`-overflowed `(1e30f * 1e30f).{ln, rsqrt, atan2}`.
+func TestReviewRegressionsPR59(t *testing.T) {
+	// --- Item 1 & Item 2: OpAtan2 with I32 operand + OpRsqrt small-x r^3 overflow avoidance ---
+	t.Run("Atan2IntOperandAndRsqrtSmallXGrad", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		lamSrc := `
+package revAD
+
+def atan2IntLam(x, n) = 1.atan2(x) + x.atan2(2) + x.atan2(n) + n.atan2(x)
+`
+		laySrc := `
+package revAD
+
+@grad
+kernel def atan2Int32(x: F32, n: I32): F32 =
+  atan2IntLam(x, n)
+
+@grad
+kernel def atan2Int64(y: F64, n: I32): F64 =
+  atan2IntLam(y, n)
+
+@grad
+kernel def rsqrtTiny32(x: F32): F32 = x.rsqrt
+
+@grad
+kernel def rsqrtTiny64(x: F64): F64 = x.rsqrt
+
+@grad
+kernel def rsqrtGuarded64(active: Bool, x: F64): F64 =
+  select(active, x.rsqrt, x * 2.0d)
+`
+		layPath := writeScalaPackageFiles(t, tmpDir, "rev_ad", lamSrc, laySrc)
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile failed: %v", err)
+		}
+		km := c.KernelMap()
+
+		if HasCCompiler() {
+			probs := []LamProblem{
+				{
+					ID: "atan2Int32",
+					Tests: []LamTestCase{
+						{In: []any{0.75, 3}, Out: 0.0},
+						{In: []any{-1.25, -2}, Out: 0.0},
+					},
+				},
+				{
+					ID: "atan2Int64",
+					Tests: []LamTestCase{
+						{In: []any{0.75, 3}, Out: 0.0},
+						{In: []any{-1.25, -2}, Out: 0.0},
+					},
+				},
+			}
+			if _, err := VerifyLamCorpusGrad(c, probs, false, activeGradBackend()); err != nil {
+				t.Fatalf("VerifyLamCorpusGrad(atan2Int32/64) failed: %v", err)
+			}
+		}
+
+		// Also test INT32_MIN as the I32 operand to atan2 VJP across all 4 backends (verifying no INT32_MIN negation wrap):
+		atMinPlan, err := LowerLayKernel(c, km["atan2Int64.vjp"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		runScalaLay4Backends(t, atMinPlan, nil, [][]Value{{Float64Val(1.5), IntVal(math.MinInt32), Float64Val(1.0)}}, 1e-12, 1e-12)
+
+		// Item 2: x = 1e-27 -> r = 3.16227766e13, r^3 = 3.16227766e40 > FLT_MAX (3.40e38)!
+		// Verify dv = 0.0, 0_adj (active = false), and dv = 1e-10 produce 0 faults and exact analytical derivative across all 4 backends:
+		rs64VJP, err := LowerLayKernel(c, km["rsqrtTiny64.vjp"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		rs32VJP, err := LowerLayKernel(c, km["rsqrtTiny32.vjp"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		rsGuardVJP, err := LowerLayKernel(c, km["rsqrtGuarded64.vjp"])
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		xTiny := 1.0e-27
+		dvSmall := 1.0e-10
+		wantGradTiny := -0.5 * dvSmall * math.Pow(xTiny, -1.5) // -1.5811388300841895e30 (well inside F32 & df64!)
+
+		outs64 := runScalaLay4Backends(t, rs64VJP, nil, [][]Value{
+			{Float64Val(xTiny), Float64Val(0.0)},
+			{Float64Val(xTiny), Float64Val(dvSmall)},
+		}, 1e-13, 1e-13)
+		if outs64[0].Fields[0].AsF64() != 0.0 {
+			t.Fatalf("rsqrtTiny64.vjp(1e-27, 0.0) = %v, want 0.0", outs64[0].Fields[0].AsF64())
+		}
+		if got := outs64[1].Fields[0].AsF64(); math.Abs(got-wantGradTiny) > 1e-13*math.Abs(wantGradTiny) {
+			t.Fatalf("rsqrtTiny64.vjp(1e-27, 1e-10) = %.17g, want %.17g", got, wantGradTiny)
+		}
+
+		outs32 := runScalaLay4Backends(t, rs32VJP, nil, [][]Value{
+			{FloatVal64(xTiny), FloatVal64(0.0)},
+			{FloatVal64(xTiny), FloatVal64(dvSmall)},
+		}, 2e-6, 2e-6)
+		if outs32[0].Fields[0].AsF64() != 0.0 {
+			t.Fatalf("rsqrtTiny32.vjp(1e-27, 0.0) = %v, want 0.0", outs32[0].Fields[0].AsF64())
+		}
+
+		gOut := runScalaLay4Backends(t, rsGuardVJP, nil, [][]Value{
+			{BoolVal(false), Float64Val(xTiny), Float64Val(1.0)},
+		}, 1e-14, 1e-14)
+		if gOut[0].Fields[0].AsF64() != 2.0 {
+			t.Fatalf("rsqrtGuarded64.vjp(false, 1e-27, 1.0) = %v, want 2.0", gOut[0].Fields[0].AsF64())
+		}
+	})
+
+	// --- Item 3 & Item 4: Explicit casts inside selectPrec arms + .lay/.lam ambient resolution symmetry ---
+	t.Run("SelectPrecExplicitCastsAndAmbientSymmetry", func(t *testing.T) {
+		// Item 3a: `1.0e-34 * x.toF64` inside `onF32` has concrete type F64 -> MUST reject 1.0e-34 (< 1e-28)!
+		const badCastInF32ArmLay = `
+package badCast32
+kernel def k(x: F32): F32 = selectPrec((1.0e-34 * x.toF64).toF32, 1.0e-24 * x)
+`
+		if _, err := ast.ParseScalaLay(badCastInF32ArmLay); err == nil {
+			t.Fatalf("expected F64-typed literal 1.0e-34 inside onF32 arm to fail F64 range check (.lay)")
+		}
+		const badCastInF32ArmLam = `
+package badCastLam
+def f(x) = selectPrec((1.0e-34 * x.toF64).toF32, 1.0e-24 * x)
+`
+		const badCastInF32ArmCaller = `
+package badCastLam
+kernel def k(x: F32): F32 = f(x)
+`
+		if _, err := ast.ParseScalaLayWithCompanion(badCastInF32ArmLam, badCastInF32ArmCaller); err == nil {
+			t.Fatalf("expected F64-typed literal 1.0e-34 inside onF32 arm to fail F64 range check (.lam)")
+		}
+
+		// Item 3b + Item 4:
+		// - `selectPrec(1.0e-20, (1.0e-34 * x.toF32).toF64)` at F64 MUST accept `1.0e-34` as F32!
+		// - `.lay` `val tol = selectPrec(1.0e-34, 1.0e-24); x.toF64 + tol` with `x: F32` MUST unify `tol` with F64 (`1.0e-24`), not lock to ambient `x: F32`!
+		// - `.lay` `selectPrec(20, 40)` with `x: F64` and `.lam` `def steps(x) = selectPrec(20, 40)` (including `steps(x.toF64)` from `x: F32`) MUST resolve via ambient float!
+		const goodLam = `
+package ambSym
+def steps(x) = selectPrec(20, 40)
+def outerFromF32(x) = steps(x.toF64)
+def castF32InsideF64Arm(x) = selectPrec(1.0e-20 * x, (1.0e-34 * x.toF32).toF64)
+`
+		const goodLay = `
+package ambSym
+
+kernel def layDownstreamUnify(x: F32): F64 = {
+  val tol = selectPrec(1.0e-34, 1.0e-24)
+  x.toF64 + tol
+}
+
+kernel def layCastF32InF64Arm(x: F64): F64 =
+  selectPrec(1.0e-20, (1.0e-34 * x.toF32).toF64) + castF32InsideF64Arm(x)
+
+kernel def checkSteps(x32: F32, y64: F64): (I32, I32, I32, I32) = {
+  val layInt64 = {
+    def helper(z: F64): I32 = selectPrec(20, 40)
+    helper(y64)
+  }
+  (steps(x32), steps(y64), outerFromF32(x32), layInt64)
+}
+`
+		// Note: nested `def` inside block is not in Scala-lite grammar; keep `helper` top-level:
+		goodLayClean := strings.ReplaceAll(goodLay, `kernel def checkSteps(x32: F32, y64: F64): (I32, I32, I32, I32) = {
+  val layInt64 = {
+    def helper(z: F64): I32 = selectPrec(20, 40)
+    helper(y64)
+  }
+  (steps(x32), steps(y64), outerFromF32(x32), layInt64)
+}`, `def layHelperInt(z: F64): I32 = selectPrec(20, 40)
+
+kernel def checkSteps(x32: F32, y64: F64): (I32, I32, I32, I32) =
+  (steps(x32), steps(y64), outerFromF32(x32), layHelperInt(y64))`)
+
+		c := parseTestScalaCompanion(t, goodLam, goodLayClean)
+		km := c.KernelMap()
+
+		pUnify, err := LowerLayKernel(c, km["layDownstreamUnify"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		uOut := runScalaLay4Backends(t, pUnify, nil, [][]Value{{FloatVal64(0.0)}}, 1e-30, 1e-13)
+		if math.Abs(uOut[0].AsF64()-1.0e-24) > 1e-36 {
+			t.Fatalf("layDownstreamUnify(0) = %.17g, want 1.0e-24", uOut[0].AsF64())
+		}
+
+		pCast, err := LowerLayKernel(c, km["layCastF32InF64Arm"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		cOut := runScalaLay4Backends(t, pCast, nil, [][]Value{{Float64Val(1.0)}}, 1e-30, 1e-6)
+		if math.Abs(cOut[0].AsF64()-2.0e-34) > 1e-39 {
+			t.Fatalf("layCastF32InF64Arm(1.0) = %.17g, want 2.0e-34", cOut[0].AsF64())
+		}
+
+		pSteps, err := LowerLayKernel(c, km["checkSteps"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sOut := runScalaLay4Backends(t, pSteps, nil, [][]Value{{FloatVal64(1.0), Float64Val(1.0)}}, 0, 0)
+		// 4-tuple: Left=20, Right.Left=40, Right.Right.Left=40, Right.Right.Right=40
+		s0 := sOut[0].Left.I32
+		s1 := sOut[0].Right.Left.I32
+		s2 := sOut[0].Right.Right.Left.I32
+		s3 := sOut[0].Right.Right.Right.I32
+		if s0 != 20 || s1 != 40 || s2 != 40 || s3 != 40 {
+			t.Fatalf("checkSteps = (%d, %d, %d, %d), want (20, 40, 40, 40)", s0, s1, s2, s3)
+		}
+	})
+
+	// --- Item 5: Standalone .lam selectPrec / KindFloatLit edge cases ---
+	t.Run("StandaloneLamSelectPrecAndUnderflowLn", func(t *testing.T) {
+		// 5a. `(1e-23 * 1e-23).ln` in `.lam` (`1e-23` is valid in both F32 and F64, product `1e-46` underflows F32 to 0 -> FAULT_DOMAIN, valid in F64!):
+		const underLam = `
+package underLn
+def prodLn(x) = {
+  val tiny = 1.0e-23 * 1.0e-23
+  x + tiny.ln
+}
+`
+		const underLay = `
+package underLn
+kernel def asF64(x: F64): F64 = prodLn(x)
+kernel def uncondF32(x: F32): F32 = prodLn(x)
+kernel def knownDeadSelectF32(x: F32): F32 = select(false, prodLn(x), 5.0f)
+kernel def mapBranchF32[N](xs: Buf[F32, N]): Buf[F32, N] =
+  xs.map { x => if (x > 0.0f) prodLn(x) else 7.0f }
+`
+		cUnder := parseTestScalaCompanion(t, underLam, underLay)
+		kmU := cUnder.KernelMap()
+		p64, err := LowerLayKernel(cUnder, kmU["asF64"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		out64 := runScalaLay4Backends(t, p64, nil, [][]Value{{Float64Val(1.0)}}, 1e-12, 1e-12)
+		want64 := 1.0 + math.Log(1.0e-46)
+		if math.Abs(out64[0].AsF64()-want64) > 1e-11 {
+			t.Fatalf("asF64((1e-23*1e-23).ln) = %.17g, want %.17g", out64[0].AsF64(), want64)
+		}
+		// Unconditional F32 specialization must fail at compile/PE time with CompileTimeFaultError(FAULT_DOMAIN):
+		var ctf *CompileTimeFaultError
+		if _, err := LowerLayKernel(cUnder, kmU["uncondF32"]); !errors.As(err, &ctf) || ctf.Fault != FaultDomain {
+			t.Fatalf("expected CompileTimeFaultError(FAULT_DOMAIN) on unconditional F32 (1e-23*1e-23).ln, got: %v", err)
+		}
+		// Known(false) `select` eliminates the F32 KnownFault cleanly:
+		pDead32, err := LowerLayKernel(cUnder, kmU["knownDeadSelectF32"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadOut := runScalaLay4Backends(t, pDead32, nil, [][]Value{{FloatVal64(1.0)}}, 1e-6, 1e-6)
+		if deadOut[0].AsF64() != 5.0 {
+			t.Fatalf("knownDeadSelectF32 = %v, want 5.0", deadOut[0])
+		}
+		// Dynamic per-thread `if/else` inside `.map`: faults with FAULT_DOMAIN when x > 0, succeeds with 7.0f when x <= 0!
+		pMap32, err := LowerLayKernel(cUnder, kmU["mapBranchF32"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		posBuf, _ := ArrayVal([]Value{FloatVal64(1.0)})
+		negBuf, _ := ArrayVal([]Value{FloatVal64(-1.0)})
+		assertExactFault4Backends(t, pMap32, map[string]int{"N": 1}, []Value{posBuf}, FaultDomain)
+		ok32 := runScalaLay4Backends(t, pMap32, []map[string]int{{"N": 1}}, [][]Value{{negBuf}}, 1e-6, 1e-6)
+		if ok32[0].Elems[0].AsF64() != 7.0 {
+			t.Fatalf("mapBranchF32([-1.0]) = %v, want [7.0]", ok32[0])
+		}
+
+		// 5b. Standalone raw AST corpus (unmonomorphized `OpSelectPrec`) across VM, PE, Compiler (`evalConstPolyFloat64`), and GradCorpus:
+		InitLamPrimitives()
+		// Build a raw standalone `.lam` corpus with `OpSelectPrec(1.0, 2.0) < 1.5` and `(OpSelectPrec(1.0, 2.0) + 3.0)`
+		rawSel := ast.MakeSelectPrec(astFloat(1.0), astFloat(2.0))
+		cmpExpr := ast.MakePrimSend(ast.DialectScala, ast.OpLt, &rawSel, astFloat(1.5))
+		xIdent := astIdent("x")
+		addTen := ast.MakePrimSend(ast.DialectScala, ast.OpAdd, &xIdent, astFloat(10.0))
+		addTwenty := ast.MakePrimSend(ast.DialectScala, ast.OpAdd, &xIdent, astFloat(20.0))
+		selBranch := ast.MakePrimSend(ast.DialectScala, ast.OpSelect, &cmpExpr, addTen, addTwenty)
+
+		sumSel := ast.MakeSelectPrec(astFloat(1.0), astFloat(2.0))
+		sumThree := ast.MakePrimSend(ast.DialectScala, ast.OpAdd, &sumSel, astFloat(3.0))
+		sumTo64 := ast.MakePrimSend(ast.DialectScala, ast.OpToF64, &sumThree)
+		sum3 := sumThree.Clone()
+		sumTo32 := ast.MakePrimSend(ast.DialectScala, ast.OpToF32, &sum3)
+
+		rawCorpus := parseTestScalaLay(t, `
+package rawStandalone
+kernel def kCmp32(x: F32): F32 = x
+kernel def kCmp64(x: F64): F64 = x
+`)
+		rawCorpus.Methods = append(rawCorpus.Methods,
+			ast.MethodDecl{Module: rawCorpus.Module, Selector: "polyCmp", Params: []string{"x"}, Body: ast.Body{Result: selBranch}},
+			ast.MethodDecl{Module: rawCorpus.Module, Selector: "altTo64", Params: nil, Body: ast.Body{Result: sumTo64}},
+			ast.MethodDecl{Module: rawCorpus.Module, Selector: "altTo32", Params: nil, Body: ast.Body{Result: sumTo32}},
+			ast.MethodDecl{Module: rawCorpus.Module, Selector: "ambigInt", Params: []string{"x", "y"}, Body: ast.Body{
+				Result: ast.MakeSelectPrec(astInt(10), astInt(20)),
+			}},
+		)
+		for ki := range rawCorpus.Kernels {
+			rawCorpus.Kernels[ki].Body = ast.Body{Result: ast.Expr{
+				Kind: ast.ExprSend, SendKind: ast.SendModuleMethod,
+				TargetModule: rawCorpus.Module, Selector: "polyCmp", Args: []ast.Expr{astIdent("x")},
+			}}
+		}
+		if err := rawCorpus.ValidateAndSortDAG(); err != nil {
+			t.Fatalf("rawCorpus ValidateAndSortDAG: %v", err)
+		}
+		rawVM := NewVM(rawCorpus)
+		mm := rawCorpus.ModuleMethodMap()
+		v64, err := rawVM.EvalMethod(mm[rawCorpus.Module+".altTo64"], nil)
+		if err != nil || v64.AsF64() != 5.0 {
+			t.Fatalf("VM (selectPrec(1, 2) + 3).toF64 = (%v, %v), want 5.0", v64, err)
+		}
+		v32, err := rawVM.EvalMethod(mm[rawCorpus.Module+".altTo32"], nil)
+		if err != nil || v32.AsF64() != 4.0 {
+			t.Fatalf("VM (selectPrec(1, 2) + 3).toF32 = (%v, %v), want 4.0", v32, err)
+		}
+
+		// Verify `polySelectPrec` with differing arms (1.0 vs 2.0) in `evalConstPolyFloat64`:
+		// At F32: 1.0 < 1.5 is true -> x + 10 = 15; at F64: 2.0 < 1.5 is false -> x + 20 = 25!
+		rawKM := rawCorpus.KernelMap()
+		k32Out, err := rawVM.EvalKernel(rawKM["kCmp32"], []Value{FloatVal64(5.0)})
+		if err != nil || k32Out.AsF64() != 15.0 {
+			t.Fatalf("VM kCmp32(5) = (%v, %v), want 15.0", k32Out, err)
+		}
+		k64Out, err := rawVM.EvalKernel(rawKM["kCmp64"], []Value{Float64Val(5.0)})
+		if err != nil || k64Out.AsF64() != 25.0 {
+			t.Fatalf("VM kCmp64(5) = (%v, %v), want 25.0", k64Out, err)
+		}
+		if HasCCompiler() {
+			c32Out, err := EvalCompiledCKernel(rawCorpus, rawKM["kCmp32"], []Value{FloatVal64(5.0)}, ScalarShape(KindFloat))
+			if err != nil || c32Out.AsF64() != 15.0 {
+				t.Fatalf("TargetC kCmp32(5) = (%v, %v), want 15.0", c32Out, err)
+			}
+			c64Out, err := EvalCompiledCKernel(rawCorpus, rawKM["kCmp64"], []Value{Float64Val(5.0)}, ScalarShape(KindFloat64))
+			if err != nil || c64Out.AsF64() != 25.0 {
+				t.Fatalf("TargetC kCmp64(5) = (%v, %v), want 25.0", c64Out, err)
+			}
+		}
+
+		// Verify ambiguous non-float `selectPrec(10, 20)` in mixed (F32, F64) scope errors cleanly in VM, PE, and ANF grad:
+		ambMD := mm[rawCorpus.Module+".ambigInt"]
+		if _, err := rawVM.EvalMethod(ambMD, []Value{FloatVal64(1.0), Float64Val(2.0)}); err == nil {
+			t.Fatalf("expected VM error on ambiguous non-float selectPrec in mixed F32/F64 scope")
+		}
+		if _, err := PartialEvalBody(rawCorpus, ambMD.Body, false, Shape{}, []string{"x", "y"}, []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat64)}, PEOptions{}); err == nil {
+			t.Fatalf("expected PE error on ambiguous non-float selectPrec in mixed F32/F64 scope")
+		}
+		anfL := newANFLowerer(rawCorpus)
+		if _, err := anfL.lowerEntry(ambMD.Body, false, Shape{}, false, []string{"x", "y"}, []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat64)}, []bool{true, true}, nil); err == nil {
+			t.Fatalf("expected ANF grad error on ambiguous non-float selectPrec in mixed F32/F64 scope")
+		}
+		ambFloatBody := ast.Body{Result: ast.MakePrimSend(ast.DialectScala, ast.OpAdd,
+			func() *ast.Expr { e := astIdent("y"); return &e }(),
+			ast.MakeSelectPrec(astFloat(1.0), astFloat(2.0)),
+		)}
+		fn64, err := anfL.lowerEntry(ambFloatBody, false, Shape{}, false, []string{"x", "y"}, []Shape{ScalarShape(KindFloat), ScalarShape(KindFloat64)}, []bool{true, true}, nil)
+		if err != nil || fn64.OutShape.Kind != KindFloat64 {
+			t.Fatalf("expected mixed-scope y64 + selectPrec(1.0, 2.0) to resolve to F64 in ANF grad, got (%v, %v)", fn64, err)
+		}
+
+		// Also verify `propagateVMScalaLitRange` on standalone VM `OpLn` / `OpRsqrt` / `OpAtan2`:
+		outRangeLit := astFloat(1.0e-32) // valid in F32, out-of-range in F64!
+		for _, prim := range []ast.PrimOp{ast.OpLn, ast.OpRsqrt, ast.OpAtan2} {
+			var call ast.Expr
+			if prim == ast.OpAtan2 {
+				litCp := outRangeLit
+				call = ast.MakePrimSend(ast.DialectScala, prim, &litCp, astFloat(1.0))
+			} else {
+				litCp := outRangeLit
+				call = ast.MakePrimSend(ast.DialectScala, prim, &litCp)
+			}
+			to64 := ast.MakePrimSend(ast.DialectScala, ast.OpToF64, &call)
+			mdProbe := ast.MethodDecl{Module: "RawStandalone", Selector: "probe", Body: ast.Body{Result: to64}}
+			if _, err := NewVM(rawCorpus).EvalMethod(mdProbe, nil); err == nil {
+				t.Fatalf("expected VM F64 literal range error on (1e-32).%v.toF64", prim)
+			}
+		}
+	})
+
+	// --- Item 6: F32-oracle G6 parity on (-2147483648.0f - 0.5f).floorI32 and F32-overflowed ln/rsqrt/atan2 ---
+	t.Run("F32OracleG6ParityEdgeCases", func(t *testing.T) {
+		const src = `
+package f32Oracle
+
+kernel def minBoundMinusHalf(base: F32, half: F32): (I32, I32) = {
+  val v = base - half
+  (v.floorI32, v.toI32)
+}
+
+// op: 0 = (big*big).ln, 1 = (-big*big).ln, 2 = (big*big).rsqrt, 3 = (big*big).atan2(1.0f), 4 = (1.0f).atan2(-big*big)
+kernel def overflowedF32Ops(op: I32, big: F32): F32 = {
+  val sq = big * big
+  if (op == 0) sq.ln
+  else if (op == 1) (-sq).ln
+  else if (op == 2) sq.rsqrt
+  else if (op == 3) sq.atan2(1.0f)
+  else (1.0f).atan2(-sq)
+}
+`
+		c := parseTestScalaLay(t, src)
+		km := c.KernelMap()
+
+		// (-2147483648.0f - 0.5f) rounds to -2147483648.0f in F32 (and is -2147483648.5 in 64-bit double):
+		// All 4 backends must succeed with 0 faults and return (-2147483648, -2147483648)!
+		pMin, err := LowerLayKernel(c, km["minBoundMinusHalf"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		minOuts := runScalaLay4Backends(t, pMin, nil, [][]Value{
+			{FloatVal64(-2147483648.0), FloatVal64(0.5)},
+		}, 0, 0)
+		if minOuts[0].Left.I32 != math.MinInt32 || minOuts[0].Right.I32 != math.MinInt32 {
+			t.Fatalf("minBoundMinusHalf = (%d, %d), want (%d, %d)",
+				minOuts[0].Left.I32, minOuts[0].Right.I32, math.MinInt32, math.MinInt32)
+		}
+
+		// At big = 1e30f, sq = 1e60 is finite in double but +Inf in float32 -> ALL 5 ops must raise exact FAULT_NONFINITE!
+		pOvf, err := LowerLayKernel(c, km["overflowedF32Ops"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ovfBatch [][]Value
+		for op := int32(0); op < 5; op++ {
+			ovfBatch = append(ovfBatch, []Value{IntVal(op), FloatVal64(1.0e30)})
+		}
+		assertExactFaultBatch4Backends(t, pOvf, nil, ovfBatch, FaultNonFinite)
+	})
+}

@@ -855,6 +855,20 @@ func (bc *layBodyChecker) evalLamExprAbstract(ep *Expr, env *lamInferEnv, site E
 			if err != nil {
 				return lamInferVal{}, err
 			}
+			if precMeta.find().resolved == nil && !layTypeContainsFloatMeta(outTy, precMeta) {
+				var ambientCandidates []LayType
+				if env.hasSelf && !env.self.isQuot {
+					ambientCandidates = append(ambientCandidates, env.self.ty)
+				}
+				for _, b := range env.vars {
+					if !b.isQuot {
+						ambientCandidates = append(ambientCandidates, b.ty)
+					}
+				}
+				if amb, ok := collectAmbientFloatPrec(ambientCandidates...); ok {
+					_, _ = unifyLayTypes(precTy, amb)
+				}
+			}
 			return lamInferVal{ty: outTy}, nil
 		}
 		if op == OpArrLit {
@@ -2422,6 +2436,76 @@ func (c *scalaLayChecker) ensureF64SpecializedLamConst(constSym string) string {
 	return cand
 }
 
+func (c *scalaLayChecker) lamMethodMayNeedSelectPrecOrF64Spec(md MethodDecl, visited map[string]bool) bool {
+	k := md.Key()
+	if visited[k] {
+		return false
+	}
+	visited[k] = true
+	var checkExpr func(e Expr) bool
+	var checkBody func(b Body) bool
+	checkBody = func(b Body) bool {
+		for _, a := range b.Assigns {
+			if checkExpr(a.Value) {
+				return true
+			}
+		}
+		return checkExpr(b.Result)
+	}
+	checkExpr = func(e Expr) bool {
+		switch e.Kind {
+		case ExprTuple:
+			for _, el := range e.Tuple {
+				if checkExpr(el) {
+					return true
+				}
+			}
+		case ExprBlock:
+			if e.BlockBody != nil && checkBody(*e.BlockBody) {
+				return true
+			}
+		case ExprIdent:
+			if e.IsConst {
+				for _, lp := range c.allPkgs {
+					for _, cd := range lp.lamConsts {
+						if cd.Name == e.Sym && checkExpr(cd.Value) {
+							return true
+						}
+					}
+				}
+			}
+		case ExprSend:
+			op := e.EffectiveOp()
+			if op == OpSelectPrec || op == OpToF64 {
+				return true
+			}
+			if e.SendKind == SendModuleMethod {
+				if subPkg := c.findPkgByModName(e.TargetModule); subPkg != nil {
+					if subMD, ok := subPkg.lamDefs[e.Selector]; ok && c.lamMethodMayNeedSelectPrecOrF64Spec(subMD, visited) {
+						return true
+					}
+				}
+			} else if effSel := e.EffectiveSelector(DialectScala); effSel != "" && op == OpNone {
+				for _, subMD := range c.lamInstMethods {
+					if subMD.Selector == effSel && c.lamMethodMayNeedSelectPrecOrF64Spec(subMD, visited) {
+						return true
+					}
+				}
+			}
+			if e.Receiver != nil && checkExpr(*e.Receiver) {
+				return true
+			}
+			for _, a := range e.Args {
+				if checkExpr(a) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return checkBody(md.Body)
+}
+
 func (c *scalaLayChecker) specializeLamMethodForConcreteCall(
 	md MethodDecl,
 	hasSelf bool,
@@ -2438,7 +2522,7 @@ func (c *scalaLayChecker) specializeLamMethodForConcreteCall(
 			}
 		}
 	}
-	if !anyF64 {
+	if !anyF64 && !c.lamMethodMayNeedSelectPrecOrF64Spec(md, map[string]bool{}) {
 		return md.Selector
 	}
 
@@ -2988,6 +3072,42 @@ func bodyUsesLayStageOps(b Body) bool {
 
 // liftSelectPrecArmTypes checks structural value compatibility between `onF32` (`t0`) and `onF64` (`t1`)
 // and returns the resulting type parameterized by `precTy`.
+func layTypeContainsFloatMeta(t LayType, target *layFloatMeta) bool {
+	if target == nil {
+		return false
+	}
+	want := target.find()
+	var walk func(cur LayType) bool
+	walk = func(cur LayType) bool {
+		cur = cur.Deref()
+		switch cur.Kind {
+		case LayFloatLit:
+			return cur.Meta != nil && cur.Meta.find() == want
+		case LayTuple:
+			for _, el := range cur.Elems {
+				if walk(el) {
+					return true
+				}
+			}
+		case LayArr, LayView, LayBuf, LayBuf2D:
+			return cur.Elem != nil && walk(*cur.Elem)
+		case LayStruct:
+			for _, f := range cur.Fields {
+				if walk(f.Type) {
+					return true
+				}
+			}
+			for _, ta := range cur.TypeArgs {
+				if walk(ta) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(t)
+}
+
 func (bc *layBodyChecker) liftSelectPrecArmTypes(t0, t1, precTy LayType) (LayType, error) {
 	t0 = t0.Deref()
 	t1 = t1.Deref()

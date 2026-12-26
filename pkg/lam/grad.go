@@ -827,17 +827,18 @@ type anfFunc struct {
 }
 
 type anfEnvVal struct {
-	isQuot      bool
-	varName     string
-	shape       Shape
-	constInt    *int
-	constFloat  *float64
-	quotParams    []string
-	quotBody      ast.Body
-	quotCapt      map[string]anfEnvVal
-	quotCaptOrder []string
-	quotHasSelf   bool
-	quotSelf      *anfEnvVal
+	isQuot          bool
+	varName         string
+	shape           Shape
+	constInt        *int
+	constFloat      *float64
+	selectPrecF64Fn func(fn *anfFunc) (anfEnvVal, error)
+	quotParams      []string
+	quotBody        ast.Body
+	quotCapt        map[string]anfEnvVal
+	quotCaptOrder   []string
+	quotHasSelf     bool
+	quotSelf        *anfEnvVal
 }
 
 type anfLowerer struct {
@@ -894,6 +895,13 @@ func (l *anfLowerer) coerceANFVal(fn *anfFunc, ev anfEnvVal, target Shape) (anfE
 	if ev.shape.Kind == KindFloatLit && IsFloatKind(target.Kind) {
 		if target.Kind == KindFloatLit {
 			return ev, nil
+		}
+		if target.Kind == KindFloat64 && ev.selectPrecF64Fn != nil {
+			v64, err := ev.selectPrecF64Fn(fn)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			return l.coerceANFVal(fn, v64, target)
 		}
 		if ev.constFloat != nil {
 			return l.emitStmt(fn, "kf", target, nil, anfStmt{Op: opLitFloat, FloatVal: *ev.constFloat}), nil
@@ -1078,6 +1086,7 @@ func (l *anfLowerer) lowerEntry(body ast.Body, hasSelf bool, selfShape Shape, se
 	}
 	peRes, err := PartialEvalBody(l.corpus, body, hasSelf, peSelf, paramNames, peParams, PEOptions{
 		HoistInlineConstArrays: false,
+		ReturnShape:            expectedOut,
 		OpaqueMethods:          buildADOpaqueMethods(l.corpus),
 	})
 	if err != nil {
@@ -1524,19 +1533,39 @@ func (l *anfLowerer) lowerSend(fn *anfFunc, e ast.Expr, env map[string]anfEnvVal
 		for _, p := range fn.Params {
 			shapes = append(shapes, p.Shape)
 		}
-		fk, ok := ambientConcreteFloatKind(shapes...)
-		armIdx := 0
-		if ok && fk == KindFloat64 {
-			armIdx = 1
+		fk, ok, conflict := classifyAmbientConcreteFloatKind(shapes...)
+		if ok {
+			armIdx := 0
+			if fk == KindFloat64 {
+				armIdx = 1
+			}
+			v, err := l.lowerExpr(fn, e.Args[armIdx], env, hasSelf, selfEv)
+			if err != nil {
+				return anfEnvVal{}, err
+			}
+			if shapeHasFloatLit(v.shape) {
+				return l.coerceANFVal(fn, v, specializeShapeFloatLitsToKind(v.shape, fk))
+			}
+			return v, nil
 		}
-		v, err := l.lowerExpr(fn, e.Args[armIdx], env, hasSelf, selfEv)
+		v32, err := l.lowerExpr(fn, e.Args[0], env, hasSelf, selfEv)
 		if err != nil {
 			return anfEnvVal{}, err
 		}
-		if ok && shapeHasFloatLit(v.shape) {
-			return l.coerceANFVal(fn, v, specializeShapeFloatLitsToKind(v.shape, fk))
+		if conflict && !shapeHasFloatLit(v32.shape) {
+			return anfEnvVal{}, fmt.Errorf("grad: ambiguous selectPrec in mixed F32/F64 scope")
 		}
-		return v, nil
+		if v32.shape.Kind == KindFloatLit {
+			envCopy := make(map[string]anfEnvVal, len(env))
+			for k, val := range env {
+				envCopy[k] = val
+			}
+			arm64 := e.Args[1].Clone()
+			v32.selectPrecF64Fn = func(subFn *anfFunc) (anfEnvVal, error) {
+				return l.lowerExpr(subFn, arm64, envCopy, hasSelf, selfEv)
+			}
+		}
+		return v32, nil
 	}
 	args := make([]anfEnvVal, len(e.Args))
 	for i, ae := range e.Args {
@@ -1947,17 +1976,42 @@ func (l *anfLowerer) tryLowerPrimitive(fn *anfFunc, recv anfEnvVal, op ast.PrimO
 					return true, anfEnvVal{}, err
 				}
 			}
-			aEv, bEv := recv, b
-			if fk != KindFloatLit {
-				var err error
+			coerceAtan2Op := func(ev anfEnvVal) (anfEnvVal, error) {
+				if ev.shape.Kind == KindInt {
+					if fk == KindFloatLit && ev.constInt != nil {
+						fv := float64(*ev.constInt)
+						out := l.emitStmt(fn, "kf", ScalarShape(KindFloatLit), nil, anfStmt{Op: opLitFloat, FloatVal: fv})
+						out.constFloat = &fv
+						return out, nil
+					}
+					if fk == KindFloat64 {
+						return l.emitStmt(fn, "ic", ScalarShape(KindFloat64), nil, anfStmt{Op: opUnary, Prim: ast.OpToF64, Args: []string{ev.varName}}), nil
+					}
+					return l.emitStmt(fn, "ic", ScalarShape(KindFloat), nil, anfStmt{Op: opUnary, Prim: ast.OpToF32, Args: []string{ev.varName}}), nil
+				}
+				if fk != KindFloatLit && ev.shape.Kind == KindFloatLit {
+					return l.coerceANFVal(fn, ev, ScalarShape(fk))
+				}
+				return ev, nil
+			}
+			aEv, err := coerceAtan2Op(recv)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			bEv, err := coerceAtan2Op(b)
+			if err != nil {
+				return true, anfEnvVal{}, err
+			}
+			if fk == KindFloatLit && (aEv.shape.Kind == KindFloat || bEv.shape.Kind == KindFloat) {
+				fk = KindFloat
 				if aEv.shape.Kind == KindFloatLit {
-					aEv, err = l.coerceANFVal(fn, aEv, ScalarShape(fk))
+					aEv, err = l.coerceANFVal(fn, aEv, ScalarShape(KindFloat))
 					if err != nil {
 						return true, anfEnvVal{}, err
 					}
 				}
 				if bEv.shape.Kind == KindFloatLit {
-					bEv, err = l.coerceANFVal(fn, bEv, ScalarShape(fk))
+					bEv, err = l.coerceANFVal(fn, bEv, ScalarShape(KindFloat))
 					if err != nil {
 						return true, anfEnvVal{}, err
 					}
@@ -4727,8 +4781,9 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						case ast.OpRsqrt:
 							rVal := tapeExprs[pl.tapeStart]
 							negHalf := eg.floatLit(dstCotSh.Kind, -0.5)
-							r2 := eg.bind("rsq", eg.prim(ast.OpMul, rVal, rVal))
-							emitAdd(x, eg.prim(ast.OpMul, eg.prim(ast.OpMul, negHalf, dv), eg.prim(ast.OpMul, r2, rVal)))
+							s1 := eg.bind("rs1", eg.prim(ast.OpMul, eg.prim(ast.OpMul, negHalf, dv), rVal))
+							s2 := eg.bind("rs2", eg.prim(ast.OpMul, s1, rVal))
+							emitAdd(x, eg.prim(ast.OpMul, s2, rVal))
 						}
 						return nil
 					})
@@ -4801,6 +4856,16 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 							xVal := yVal
 							if a != b {
 								xVal = tapeExprs[pl.tapeStart+1]
+							}
+							castOp := ast.OpToF32
+							if dstCotSh.Kind == KindFloat64 {
+								castOp = ast.OpToF64
+							}
+							if fn.VarShapes[a].Kind == KindInt {
+								yVal = eg.bind("ayf", eg.prim(castOp, yVal))
+							}
+							if fn.VarShapes[b].Kind == KindInt {
+								xVal = eg.bind("axf", eg.prim(castOp, xVal))
 							}
 							zLit := eg.floatLit(dstCotSh.Kind, 0.0)
 							oneLit := eg.floatLit(dstCotSh.Kind, 1.0)

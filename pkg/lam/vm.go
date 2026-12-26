@@ -21,6 +21,7 @@ type Value struct {
 	Bool               bool
 	Fault              FaultMask // value-carried runtime fault taint (`0` `W_dyn` cost, §6.1)
 	F64OnlyDomainFault bool      // set on `KindFloatLit` `sqrt` in `[float32(-1e-6), -1e-6)`: promotes to `FaultDomain` only at `f64`
+	F32OnlyFault       FaultMask // set on `KindFloatLit` when `f64` is valid/finite while `f32` underflows/overflows: promotes only at `f32`
 	HasOutOfDF64Lit    bool
 	OutOfDF64Lit       float64
 	HasOutOfF32Lit     bool
@@ -229,10 +230,26 @@ func mergePolyFloatFault(fk Kind, a, b Value) (FaultMask, bool) {
 	if fk == KindFloat64 && f64Only {
 		return fm | FaultDomain, false
 	}
+	if fk == KindFloat {
+		return fm | a.F32OnlyFault | b.F32OnlyFault, false
+	}
 	if fk == KindFloatLit {
 		return fm, f64Only
 	}
 	return fm, false
+}
+
+func mergePolyF32OnlyFault(fk Kind, srcs ...Value) FaultMask {
+	if fk != KindFloatLit {
+		return FaultNone
+	}
+	var fm FaultMask
+	for _, s := range srcs {
+		if s.Kind == KindFloatLit {
+			fm |= s.F32OnlyFault
+		}
+	}
+	return fm
 }
 
 func propagateVMScalaLitRange(out Value, srcs ...Value) Value {
@@ -254,7 +271,7 @@ func propagateVMScalaLitRange(out Value, srcs ...Value) Value {
 	return out
 }
 
-func ambientConcreteFloatKind(shapes ...Shape) (Kind, bool) {
+func classifyAmbientConcreteFloatKind(shapes ...Shape) (fk Kind, ok bool, conflict bool) {
 	sawF32, sawF64 := false, false
 	var walk func(s Shape)
 	walk = func(s Shape) {
@@ -286,30 +303,44 @@ func ambientConcreteFloatKind(shapes ...Shape) (Kind, bool) {
 	for _, sh := range shapes {
 		walk(sh)
 	}
-	if sawF64 && !sawF32 {
-		return KindFloat64, true
+	if sawF32 && sawF64 {
+		return KindFloatLit, false, true
 	}
-	if sawF32 && !sawF64 {
-		return KindFloat, true
+	if sawF64 {
+		return KindFloat64, true, false
 	}
-	return KindFloatLit, false
+	if sawF32 {
+		return KindFloat, true, false
+	}
+	return KindFloatLit, false, false
+}
+
+func ambientConcreteFloatKind(shapes ...Shape) (Kind, bool) {
+	fk, ok, _ := classifyAmbientConcreteFloatKind(shapes...)
+	return fk, ok
 }
 
 func evalFloatToI32(fk Kind, xf float64, isFloor bool) (int32, FaultMask) {
-	if fk == KindFloat {
+	if fk == KindFloat || fk == KindFloatLit {
 		f32 := float64(float32(xf))
 		if math.IsNaN(f32) || math.IsInf(f32, 0) {
 			return 0, FaultNonFinite
+		}
+		if f32 < -2147483648.0 || f32 >= 2147483648.0 {
+			if f32 < -2147483648.0 {
+				return math.MinInt32, FaultDomain
+			}
+			return math.MaxInt32, FaultDomain
 		}
 		iv := math.Trunc(xf)
 		if isFloor {
 			iv = math.Floor(xf)
 		}
-		if f32 < -2147483648.0 || f32 >= 2147483648.0 || iv < -2147483648.0 || iv > 2147483647.0 {
-			if iv <= -2147483648.0 || f32 < -2147483648.0 {
-				return math.MinInt32, FaultDomain
-			}
-			return math.MaxInt32, FaultDomain
+		if iv <= -2147483648.0 {
+			return math.MinInt32, FaultNone
+		}
+		if iv >= 2147483647.0 {
+			return math.MaxInt32, FaultNone
 		}
 		return int32(iv), FaultNone
 	}
@@ -347,6 +378,9 @@ func coerceVMValueFloatLits(dialect ast.SyntaxDialect, v Value, fk Kind) (Value,
 		out.Fault = v.Fault
 		if fk == KindFloat64 && v.F64OnlyDomainFault {
 			out.Fault |= FaultDomain
+		}
+		if fk == KindFloat {
+			out.Fault |= v.F32OnlyFault
 		}
 		return out, nil
 	case KindPair:
@@ -460,6 +494,7 @@ func coerceValueToShapeWithDialect(dialect ast.SyntaxDialect, v Value, target Sh
 		if target.Kind == KindFloatLit {
 			return v, nil
 		}
+		v = resolveVMSelectPrecVal(v, target.Kind)
 		if err := checkVMScalaLitRange(dialect, v, target.Kind); err != nil {
 			return Value{}, err
 		}
@@ -467,6 +502,9 @@ func coerceValueToShapeWithDialect(dialect ast.SyntaxDialect, v Value, target Sh
 		out.Fault = v.Fault
 		if target.Kind == KindFloat64 && v.F64OnlyDomainFault {
 			out.Fault |= FaultDomain
+		}
+		if target.Kind == KindFloat {
+			out.Fault |= v.F32OnlyFault
 		}
 		return out, nil
 	}
@@ -538,6 +576,9 @@ func castValueFloatPrec(dialect ast.SyntaxDialect, shapeMap map[string]ast.Shape
 	conv = func(cur Value, sh Shape, isTop bool) (Value, error) {
 		switch cur.Kind {
 		case KindFloat, KindFloat64, KindFloatLit:
+			if cur.Kind == KindFloatLit {
+				cur = resolveVMSelectPrecVal(cur, sh.Kind)
+			}
 			if err := checkVMScalaLitRange(dialect, cur, sh.Kind); err != nil {
 				return Value{}, err
 			}
@@ -550,6 +591,9 @@ func castValueFloatPrec(dialect ast.SyntaxDialect, shapeMap map[string]ast.Shape
 			out.Fault = cur.Fault
 			if cur.Kind == KindFloatLit && sh.Kind == KindFloat64 && cur.F64OnlyDomainFault {
 				out.Fault |= FaultDomain
+			}
+			if cur.Kind == KindFloatLit && sh.Kind == KindFloat {
+				out.Fault |= cur.F32OnlyFault
 			}
 			return out, nil
 		case KindInt:
@@ -911,6 +955,7 @@ func selectVal(dialect ast.SyntaxDialect, cond Value, tVal, fVal Value) (Value, 
 // against `retSym` (resolved from `kd.ReturnType` with `allowSymbolic: true`).
 func coerceValueToSymbolicReturn(dialect ast.SyntaxDialect, v Value, retSym Shape) (Value, error) {
 	if v.Kind == KindFloatLit && IsFloatKind(retSym.Kind) {
+		v = resolveVMSelectPrecVal(v, retSym.Kind)
 		if err := checkVMScalaLitRange(dialect, v, retSym.Kind); err != nil {
 			return Value{}, err
 		}
@@ -923,6 +968,9 @@ func coerceValueToSymbolicReturn(dialect ast.SyntaxDialect, v Value, retSym Shap
 		out.Fault = v.Fault
 		if retSym.Kind == KindFloat64 && v.F64OnlyDomainFault {
 			out.Fault |= FaultDomain
+		}
+		if retSym.Kind == KindFloat {
+			out.Fault |= v.F32OnlyFault
 		}
 		return out, nil
 	}
@@ -1429,7 +1477,8 @@ func (vm *VM) evalSend(e ast.Expr, env *vmEnv) (Value, error) {
 			}
 		}
 		dialect := corpusDialect(vm.Corpus)
-		if fk, ok := ambientConcreteFloatKind(shapes...); ok {
+		fk, ok, conflict := classifyAmbientConcreteFloatKind(shapes...)
+		if ok {
 			armIdx := 0
 			if fk == KindFloat64 {
 				armIdx = 1
@@ -1452,6 +1501,9 @@ func (vm *VM) evalSend(e ast.Expr, env *vmEnv) (Value, error) {
 		}
 		_ = savedCost
 		vm.OpHalfUnits = cost32
+		if conflict && v32.Kind != KindFloatLit && v64.Kind != KindFloatLit {
+			return Value{}, fmt.Errorf("selectPrec: ambiguous precision in mixed F32/F64 scope")
+		}
 		if v32.Kind == KindFloatLit && v64.Kind == KindFloatLit {
 			out := v32
 			out.HasOutOfDF64Lit = false
@@ -1615,6 +1667,38 @@ func isIntLiteralExpr(e ast.Expr) bool {
 	return false
 }
 
+func (vm *VM) attachAltF64Unary(out Value, op ast.PrimOp, recv Value) Value {
+	if out.Kind != KindFloatLit || recv.AltF64SelectPrec == nil {
+		return out
+	}
+	r64 := *recv.AltF64SelectPrec
+	r64.AltF64SelectPrec = nil
+	saved := vm.OpHalfUnits
+	ok, alt64, err := vm.tryEvalPrimitive(r64, op, nil)
+	vm.OpHalfUnits = saved
+	if ok && err == nil {
+		out.AltF64SelectPrec = &alt64
+	}
+	return out
+}
+
+func (vm *VM) attachAltF64Binary(out Value, op ast.PrimOp, a, b Value) Value {
+	if out.Kind != KindFloatLit || (a.AltF64SelectPrec == nil && b.AltF64SelectPrec == nil) {
+		return out
+	}
+	a64 := resolveVMSelectPrecVal(a, KindFloat64)
+	a64.AltF64SelectPrec = nil
+	b64 := resolveVMSelectPrecVal(b, KindFloat64)
+	b64.AltF64SelectPrec = nil
+	saved := vm.OpHalfUnits
+	ok, alt64, err := vm.tryEvalPrimitive(a64, op, []Value{b64})
+	vm.OpHalfUnits = saved
+	if ok && err == nil {
+		out.AltF64SelectPrec = &alt64
+	}
+	return out
+}
+
 func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, Value, error) {
 	dialect := corpusDialect(vm.Corpus)
 	opName := op.FormatWithArity(dialect, len(args))
@@ -1691,7 +1775,8 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			}
 			out.Fault = fMask
 			out.F64OnlyDomainFault = f64Only
-			return true, propagateVMScalaLitRange(out, recv, b), nil
+			out.F32OnlyFault = mergePolyF32OnlyFault(fk, recv, b)
+			return true, vm.attachAltF64Binary(propagateVMScalaLitRange(out, recv, b), op, recv, b), nil
 
 		case ast.OpDiv:
 			b := args[0]
@@ -1727,17 +1812,20 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 				return true, out, nil
 			}
 			fMask, f64Only := mergePolyFloatFault(fk, recv, b)
+			f32Only := mergePolyF32OnlyFault(fk, recv, b)
 			bf := b.AsF64()
 			if bf == 0.0 {
 				out := makeTypedFloatVal(fk, recv.AsF64())
 				out.Fault = fMask | FaultDivZero
 				out.F64OnlyDomainFault = f64Only
-				return true, out, nil
+				out.F32OnlyFault = f32Only
+				return true, vm.attachAltF64Binary(propagateVMScalaLitRange(out, recv, b), ast.OpDiv, recv, b), nil
 			}
 			out := makeTypedFloatVal(fk, recv.AsF64()/bf)
 			out.Fault = fMask
 			out.F64OnlyDomainFault = f64Only
-			return true, propagateVMScalaLitRange(out, recv, b), nil
+			out.F32OnlyFault = f32Only
+			return true, vm.attachAltF64Binary(propagateVMScalaLitRange(out, recv, b), ast.OpDiv, recv, b), nil
 
 		case ast.OpMod:
 			b := args[0]
@@ -1767,8 +1855,12 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			vm.OpHalfUnits += aluHalf
 			out := makeTypedFloatVal(fk, -recv.F64)
 			out.Fault = recv.Fault
+			if fk == KindFloat {
+				out.Fault |= recv.F32OnlyFault
+			}
 			out.F64OnlyDomainFault = fk == KindFloatLit && recv.F64OnlyDomainFault
-			return true, propagateVMScalaLitRange(out, recv), nil
+			out.F32OnlyFault = mergePolyF32OnlyFault(fk, recv)
+			return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpNeg, recv), nil
 
 		case ast.OpSin:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
@@ -1779,17 +1871,17 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 				out := makeTypedFloatVal(fk, math.NaN())
 				out.Fault |= recv.Fault | FaultNonFinite
 				out.F64OnlyDomainFault = f64Only
-				return true, out, nil
+				return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpSin, recv), nil
 			}
 			if xf < -MaxTrigDomainRad || xf > MaxTrigDomainRad {
 				out := makeTypedFloatVal(fk, 0.0)
 				out.Fault = recv.Fault | FaultDomain
-				return true, out, nil
+				return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpSin, recv), nil
 			}
 			out := makeTypedFloatVal(fk, libmSin(xf))
 			out.Fault |= recv.Fault
 			out.F64OnlyDomainFault = f64Only
-			return true, out, nil
+			return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpSin, recv), nil
 		case ast.OpCos:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
@@ -1799,24 +1891,24 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 				out := makeTypedFloatVal(fk, math.NaN())
 				out.Fault |= recv.Fault | FaultNonFinite
 				out.F64OnlyDomainFault = f64Only
-				return true, out, nil
+				return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpCos, recv), nil
 			}
 			if xf < -MaxTrigDomainRad || xf > MaxTrigDomainRad {
 				out := makeTypedFloatVal(fk, 0.0)
 				out.Fault = recv.Fault | FaultDomain
-				return true, out, nil
+				return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpCos, recv), nil
 			}
 			out := makeTypedFloatVal(fk, libmCos(xf))
 			out.Fault |= recv.Fault
 			out.F64OnlyDomainFault = f64Only
-			return true, out, nil
+			return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpCos, recv), nil
 		case ast.OpExp:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
 			out := makeTypedFloatVal(fk, libmExp(recv.AsF64()))
 			out.Fault = recv.Fault
 			out.F64OnlyDomainFault = fk == KindFloatLit && recv.F64OnlyDomainFault
-			return true, out, nil
+			return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpExp, recv), nil
 		case ast.OpSqrt:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
@@ -1840,61 +1932,105 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			out := makeTypedFloatVal(fk, math.Sqrt(xf))
 			out.Fault = fMask
 			out.F64OnlyDomainFault = f64Only
-			return true, out, nil
+			return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpSqrt, recv), nil
 
 		case ast.OpLn:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
 			xf := recv.AsF64()
 			fMask := recv.Fault
+			if fk == KindFloat {
+				fMask |= recv.F32OnlyFault
+			}
 			f64Only := fk == KindFloatLit && recv.F64OnlyDomainFault
+			f32Only := mergePolyF32OnlyFault(fk, recv)
 			if math.IsNaN(xf) || math.IsInf(xf, 0) {
 				out := makeTypedFloatVal(fk, 0.0)
 				out.Fault = fMask | FaultNonFinite
 				out.F64OnlyDomainFault = f64Only
-				return true, out, nil
+				out.F32OnlyFault = f32Only
+				return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpLn, recv), nil
 			}
-			isNonPos := xf <= 0.0
 			if fk == KindFloat {
-				isNonPos = float32(xf) <= 0.0
-			}
-			if isNonPos {
+				f32 := float64(float32(xf))
+				if math.IsNaN(f32) || math.IsInf(f32, 0) {
+					out := makeTypedFloatVal(fk, 0.0)
+					out.Fault = fMask | FaultNonFinite
+					return true, out, nil
+				}
+				if f32 <= 0.0 {
+					out := makeTypedFloatVal(fk, 0.0)
+					out.Fault = fMask | FaultDomain
+					return true, out, nil
+				}
+			} else if xf <= 0.0 {
 				out := makeTypedFloatVal(fk, 0.0)
 				out.Fault = fMask | FaultDomain
 				out.F64OnlyDomainFault = f64Only
-				return true, out, nil
+				out.F32OnlyFault = f32Only
+				return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpLn, recv), nil
+			} else if fk == KindFloatLit {
+				f32 := float64(float32(xf))
+				if math.IsNaN(f32) || math.IsInf(f32, 0) {
+					f32Only |= FaultNonFinite
+				} else if f32 <= 0.0 {
+					f32Only |= FaultDomain
+				}
 			}
 			out := makeTypedFloatVal(fk, math.Log(xf))
 			out.Fault = fMask
 			out.F64OnlyDomainFault = f64Only
-			return true, out, nil
+			out.F32OnlyFault = f32Only
+			return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpLn, recv), nil
 
 		case ast.OpRsqrt:
 			fk, _, sfuHalf := unaryFloatKindAndCost(recv.Kind)
 			vm.OpHalfUnits += sfuHalf
 			xf := recv.AsF64()
 			fMask := recv.Fault
+			if fk == KindFloat {
+				fMask |= recv.F32OnlyFault
+			}
 			f64Only := fk == KindFloatLit && recv.F64OnlyDomainFault
+			f32Only := mergePolyF32OnlyFault(fk, recv)
 			if math.IsNaN(xf) || math.IsInf(xf, 0) {
 				out := makeTypedFloatVal(fk, 0.0)
 				out.Fault = fMask | FaultNonFinite
 				out.F64OnlyDomainFault = f64Only
-				return true, out, nil
+				out.F32OnlyFault = f32Only
+				return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpRsqrt, recv), nil
 			}
-			isNonPos := xf <= 0.0
 			if fk == KindFloat {
-				isNonPos = float32(xf) <= 0.0
-			}
-			if isNonPos {
+				f32 := float64(float32(xf))
+				if math.IsNaN(f32) || math.IsInf(f32, 0) {
+					out := makeTypedFloatVal(fk, 0.0)
+					out.Fault = fMask | FaultNonFinite
+					return true, out, nil
+				}
+				if f32 <= 0.0 {
+					out := makeTypedFloatVal(fk, 0.0)
+					out.Fault = fMask | FaultDomain
+					return true, out, nil
+				}
+			} else if xf <= 0.0 {
 				out := makeTypedFloatVal(fk, 0.0)
 				out.Fault = fMask | FaultDomain
 				out.F64OnlyDomainFault = f64Only
-				return true, out, nil
+				out.F32OnlyFault = f32Only
+				return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpRsqrt, recv), nil
+			} else if fk == KindFloatLit {
+				f32 := float64(float32(xf))
+				if math.IsNaN(f32) || math.IsInf(f32, 0) {
+					f32Only |= FaultNonFinite
+				} else if f32 <= 0.0 {
+					f32Only |= FaultDomain
+				}
 			}
 			out := makeTypedFloatVal(fk, 1.0/math.Sqrt(xf))
 			out.Fault = fMask
 			out.F64OnlyDomainFault = f64Only
-			return true, out, nil
+			out.F32OnlyFault = f32Only
+			return true, vm.attachAltF64Unary(propagateVMScalaLitRange(out, recv), ast.OpRsqrt, recv), nil
 
 		case ast.OpAtan2:
 			b := args[0]
@@ -1922,12 +2058,27 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			}
 			vm.OpHalfUnits += sfuHalf
 			fMask, f64Only := mergePolyFloatFault(fk, recv, b)
+			f32Only := mergePolyF32OnlyFault(fk, recv, b)
 			yf, xf := recv.AsF64(), b.AsF64()
 			if math.IsNaN(yf) || math.IsInf(yf, 0) || math.IsNaN(xf) || math.IsInf(xf, 0) {
 				out := makeTypedFloatVal(fk, 0.0)
 				out.Fault = fMask | FaultNonFinite
 				out.F64OnlyDomainFault = f64Only
-				return true, out, nil
+				out.F32OnlyFault = f32Only
+				return true, vm.attachAltF64Binary(propagateVMScalaLitRange(out, recv, b), ast.OpAtan2, recv, b), nil
+			}
+			if fk == KindFloat {
+				yf32, xf32 := float64(float32(yf)), float64(float32(xf))
+				if math.IsNaN(yf32) || math.IsInf(yf32, 0) || math.IsNaN(xf32) || math.IsInf(xf32, 0) {
+					out := makeTypedFloatVal(fk, 0.0)
+					out.Fault = fMask | FaultNonFinite
+					return true, out, nil
+				}
+			} else if fk == KindFloatLit {
+				yf32, xf32 := float64(float32(yf)), float64(float32(xf))
+				if math.IsNaN(yf32) || math.IsInf(yf32, 0) || math.IsNaN(xf32) || math.IsInf(xf32, 0) {
+					f32Only |= FaultNonFinite
+				}
 			}
 			var res float64
 			if yf == 0.0 && xf == 0.0 {
@@ -1938,7 +2089,8 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			out := makeTypedFloatVal(fk, res)
 			out.Fault = fMask
 			out.F64OnlyDomainFault = f64Only
-			return true, out, nil
+			out.F32OnlyFault = f32Only
+			return true, vm.attachAltF64Binary(propagateVMScalaLitRange(out, recv, b), ast.OpAtan2, recv, b), nil
 
 		case ast.OpFloorI32, ast.OpToI32:
 			if recv.Kind == KindInt {
@@ -1952,6 +2104,9 @@ func (vm *VM) tryEvalPrimitive(recv Value, op ast.PrimOp, args []Value) (bool, V
 			fMask := recv.Fault
 			if fk == KindFloat64 && recv.F64OnlyDomainFault {
 				fMask |= FaultDomain
+			}
+			if (fk == KindFloat || fk == KindFloatLit) && recv.F32OnlyFault != FaultNone {
+				fMask |= recv.F32OnlyFault
 			}
 			iv, df := evalFloatToI32(fk, recv.AsF64(), op == ast.OpFloorI32)
 			out := IntVal(iv)

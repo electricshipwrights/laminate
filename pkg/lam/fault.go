@@ -192,6 +192,9 @@ func collectFinalValueFault(v Value) FaultMask {
 		return v.Fault
 	case KindFloat, KindFloat64, KindFloatLit:
 		m := v.Fault
+		if v.Kind == KindFloatLit {
+			m |= v.F32OnlyFault
+		}
 		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
 			m |= FaultNonFinite
 		}

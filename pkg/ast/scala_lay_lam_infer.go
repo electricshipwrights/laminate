@@ -586,11 +586,6 @@ func (bc *layBodyChecker) verifyFloatMetasResolvedAndInRange(typeSubst map[strin
 			switch resTy.Kind {
 			case LayF32, LayF64:
 				isF64 := resTy.Kind == LayF64
-				if armM == 32 {
-					isF64 = false
-				} else if armM == 64 {
-					isF64 = true
-				}
 				if err := CheckScalaFloatLiteralRange(m.val, isF64); err != nil {
 					return fmt.Errorf("%s:%d:%d: %w", m.file, m.line, m.col, err)
 				}
@@ -614,16 +609,11 @@ func (bc *layBodyChecker) verifyFloatMetasResolvedAndInRange(typeSubst map[strin
 		switch resTy.Kind {
 		case LayF32, LayF64:
 			for _, ls := range root.lamSpans {
-				deadLS, armLS := selectPrecGuardsStatus(ls.Guards, typeSubst)
+				deadLS, _ := selectPrecGuardsStatus(ls.Guards, typeSubst)
 				if deadLS {
 					continue
 				}
 				isF64 := resTy.Kind == LayF64
-				if armLS == 32 {
-					isF64 = false
-				} else if armLS == 64 {
-					isF64 = true
-				}
 				if err := CheckScalaFloatLiteralRange(ls.Val, isF64); err != nil {
 					callLoc := fmt.Sprintf("%s:%d:%d", root.callFile, root.callLine, root.callCol)
 					if root.callLine == 0 {
@@ -2281,7 +2271,7 @@ func (bc *layBodyChecker) checkPrimSend(
 			}
 			outTy = u
 		}
-		if precMeta.find().resolved == nil {
+		if precMeta.find().resolved == nil && !layTypeContainsFloatMeta(outTy, precMeta) {
 			var ambientCandidates []LayType
 			if env.hasSelf {
 				ambientCandidates = append(ambientCandidates, env.self.ty)

@@ -1916,9 +1916,12 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 		for _, lv := range env.vars {
 			addLV(lv)
 		}
-		fk, _ := ambientConcreteFloatKind(shapes...)
+		fk, ok, conflict := classifyAmbientConcreteFloatKind(shapes...)
+		if conflict && !ok {
+			return LayVal{}, fmt.Errorf("selectPrec: ambiguous precision in mixed F32/F64 scope")
+		}
 		armIdx := 0
-		if fk == KindFloat64 {
+		if ok && fk == KindFloat64 {
 			armIdx = 1
 		}
 		return l.evalExpr(e.Args[armIdx], env)
