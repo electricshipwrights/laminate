@@ -10,9 +10,9 @@ import (
 // Positive tolerances strictly below this threshold cannot distinguish 1-ULP differences around O(1) in F32.
 const F32SubULPTolThreshold = 1e-7
 
-// F32NormalMin is IEEE-754 binary32 minimum positive normal magnitude (FLT_MIN = 2^-126 ~= 1.1754944e-38).
+// F32NormalMin is IEEE-754 binary32 minimum positive normal magnitude (FLT_MIN = 2^-126 = 0x1p-126 ~= 1.17549435e-38).
 // Any positive threshold 0 < val < F32NormalMin is subnormal in F32 and underflows / flushes to 0.0f on GPU FTZ.
-const F32NormalMin = 1.1754944e-38
+const F32NormalMin = 0x1p-126
 
 // SubULPTolSite records a relational comparison (<, <=, >, >=) or .solves tolerance
 // where a positive nonzero float literal 0 < Val < 1e-7 specialized to F32 precision.
@@ -42,11 +42,48 @@ type subULPLitOrigin struct {
 	LamMethod string
 }
 
+type subULPTrackerUse struct {
+	child  *subULPValUseTracker
+	guards []laySelectPrecGuard
+}
+
+type subULPValUseTracker struct {
+	hasCand bool
+	uses    []subULPTrackerUse
+}
+
+func (tr *subULPValUseTracker) recordUse(child *subULPValUseTracker, guards []laySelectPrecGuard) {
+	if tr == nil {
+		return
+	}
+	tr.uses = append(tr.uses, subULPTrackerUse{
+		child:  child,
+		guards: guards,
+	})
+}
+
+func trackerExclusivelyDeadInSelectPrec(tr *subULPValUseTracker, typeSubst map[string]LayType, depth int) bool {
+	if tr == nil || len(tr.uses) == 0 || depth > 16 {
+		return false
+	}
+	for _, u := range tr.uses {
+		if isDeadSelectPrecForF32SubULP(u.guards, typeSubst) {
+			continue
+		}
+		if u.child != nil && u.child != tr && trackerExclusivelyDeadInSelectPrec(u.child, typeSubst, depth+1) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 type subULPCandidate struct {
 	val           float64
 	op            string
 	precTy        LayType
 	guards        []laySelectPrecGuard
+	ownerTracker  *subULPValUseTracker
 	isPolymorphic bool
 	lamFile       string
 	lamLine       int
@@ -176,6 +213,9 @@ func extractConstFiniteFloat(e Expr, localVals map[string]Expr, depth int) (val 
 				return 0, false, false
 			}
 			p := v * v
+			if v != 0 && p == 0 {
+				p = math.SmallestNonzeroFloat64
+			}
 			if math.IsNaN(p) || math.IsInf(p, 0) {
 				return 0, false, false
 			}
@@ -191,11 +231,25 @@ func extractConstFiniteFloat(e Expr, localVals map[string]Expr, depth int) (val 
 			switch op {
 			case OpMul:
 				res = lv * rv
+				if lv != 0 && rv != 0 && res == 0 {
+					if (lv < 0) != (rv < 0) {
+						res = -math.SmallestNonzeroFloat64
+					} else {
+						res = math.SmallestNonzeroFloat64
+					}
+				}
 			case OpDiv:
 				if rv == 0 {
 					return 0, false, false
 				}
 				res = lv / rv
+				if lv != 0 && res == 0 {
+					if (lv < 0) != (rv < 0) {
+						res = -math.SmallestNonzeroFloat64
+					} else {
+						res = math.SmallestNonzeroFloat64
+					}
+				}
 			case OpAdd:
 				res = lv + rv
 			case OpSub:
@@ -390,13 +444,59 @@ func exprTargetAndRootKeys(ex Expr, localVals map[string]Expr) map[string]bool {
 	add(ex)
 	stripped := stripAbsWrapper(ex, localVals, 0)
 	add(stripped)
-	// Also include struct receiver for field projections like `p.y.atan2(p.x)` guarded by `p.norm > 1e-12`:
-	if stripped.Kind == ExprSend && stripped.EffectiveOp() == OpNone && len(stripped.Args) == 0 && stripped.Receiver != nil {
-		if !isCompileTimeConstAstExpr(*stripped.Receiver, localVals) {
-			add(*stripped.Receiver)
+	return keys
+}
+
+func exprIsCoordFieldProjectionOf(e Expr, recvKey string, localVals map[string]Expr, depth int) bool {
+	if depth > 4 || recvKey == "" || recvKey == "?" {
+		return false
+	}
+	e = stripAbsWrapper(e, localVals, 0)
+	if e.Kind == ExprIdent && !e.IsConst {
+		if rhs, ok := localVals[e.Sym]; ok {
+			return exprIsCoordFieldProjectionOf(rhs, recvKey, localVals, depth+1)
 		}
 	}
-	return keys
+	if e.Kind == ExprSend && e.EffectiveOp() == OpNone && len(e.Args) == 0 && e.Receiver != nil {
+		switch e.EffectiveSelector(DialectScala) {
+		case "x", "y", "z", "w", "re", "im", "_1", "_2", "_3":
+			return exprSyntacticKey(*e.Receiver) == recvKey
+		}
+	}
+	return false
+}
+
+func exprMentionsVecMagnitudeOfBothCoords(other Expr, yExpr, xExpr Expr, curVals map[string]Expr, depth int) bool {
+	if depth > 6 {
+		return false
+	}
+	other = unwrapTrivialBlockExpr(other)
+	switch other.Kind {
+	case ExprIdent:
+		if !other.IsConst {
+			if rhs, ok := curVals[other.Sym]; ok {
+				return exprMentionsVecMagnitudeOfBothCoords(rhs, yExpr, xExpr, curVals, depth+1)
+			}
+		}
+	case ExprSend:
+		sel := other.EffectiveSelector(DialectScala)
+		if (sel == "norm" || sel == "normSq" || sel == "len" || sel == "lenSq" || sel == "length" || sel == "mag" || sel == "magSq" || sel == "magnitude") &&
+			len(other.Args) == 0 && other.Receiver != nil {
+			rk := exprSyntacticKey(*other.Receiver)
+			if exprIsCoordFieldProjectionOf(yExpr, rk, curVals, 0) && exprIsCoordFieldProjectionOf(xExpr, rk, curVals, 0) {
+				return true
+			}
+		}
+		if other.Receiver != nil && exprMentionsVecMagnitudeOfBothCoords(*other.Receiver, yExpr, xExpr, curVals, depth+1) {
+			return true
+		}
+		for _, a := range other.Args {
+			if exprMentionsVecMagnitudeOfBothCoords(a, yExpr, xExpr, curVals, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func identLooksLikeRadialAtan2GuardName(name string) bool {
@@ -420,6 +520,9 @@ func exprValidForRadialAtan2Guard(other Expr, yExpr, xExpr Expr, curVals map[str
 	yKeys := exprTargetAndRootKeys(yExpr, curVals)
 	xKeys := exprTargetAndRootKeys(xExpr, curVals)
 	if exprMentionsKey(other, yKeys, curVals, 0) && exprMentionsKey(other, xKeys, curVals, 0) {
+		return true
+	}
+	if exprMentionsVecMagnitudeOfBothCoords(other, yExpr, xExpr, curVals, 0) {
 		return true
 	}
 	stripped := stripAbsWrapper(other, curVals, 0)
@@ -518,162 +621,211 @@ func armDividesByGuardedTarget(arm Expr, otherExpr Expr, localVals map[string]Ex
 	return found
 }
 
-// markSafeSubULPComparisons scans a single Body scope (without descending into nested closures)
-// and returns safeCmpPtrs identifying relational comparison *Expr nodes that act
-// as floor/ceiling clamps (`select(x < 1e-12, 1e-12, x)`), singularity guards (`/, .rsqrt, .ln, .atan2`),
-// or conditions consumed exclusively inside the `onF64` arm (`Args[1]`) of `selectPrec(onF32, onF64)`.
+// markSafeSubULPComparisons scans a single Body scope (without descending into nested closures,
+// which are checked in their own checkBody/evalLamBodyAbstract calls) and returns safeCmpPtrs
+// identifying relational comparison *Expr nodes that act as floor/ceiling clamps
+// (`select(x < 1e-12, 1e-12, x)`) or polarity-verified singularity guards (`/, .rsqrt, .ln, .atan2`).
 // Subnormal F32 thresholds (`0 < lit < F32NormalMin`) are never marked safe for F32 clamps or singularity guards.
 func markSafeSubULPComparisons(b *Body, outerVals map[string]Expr) map[*Expr]bool {
-	localVals := cloneLocalValExprs(outerVals)
 	safeCmps := map[*Expr]bool{}
 	if b == nil {
 		return safeCmps
 	}
-	cmpByVar := map[string]*Expr{}
-	usedInF64Arm := map[string]bool{}
-	usedOutsideF64Arm := map[string]bool{}
-	f64ArmDepth := 0
 
-	var collectControllingCmps func(cond *Expr, out *[]*Expr)
-	collectControllingCmps = func(cond *Expr, out *[]*Expr) {
-		if cond == nil {
-			return
+	type polarCmp struct {
+		cp         *Expr
+		lit        float64
+		other      Expr
+		guardsTrue bool // non-zero target guaranteed when condition evaluates to true
+		guardsFalse bool // non-zero target guaranteed when condition evaluates to false
+	}
+
+	extractPolarRelCmp := func(cp *Expr, curVals map[string]Expr) (polarCmp, bool) {
+		if cp == nil || cp.Kind != ExprSend || cp.Receiver == nil || len(cp.Args) != 1 {
+			return polarCmp{}, false
+		}
+		op := cp.EffectiveOp()
+		if !isRelCompOp(op) {
+			return polarCmp{}, false
+		}
+		var lit float64
+		var other Expr
+		litOnRHS := false
+		hasLit := false
+		if v, ok := extractConstPosFloatLit(cp.Args[0], curVals, 0); ok && isSubULPF32LitValue(v) {
+			lit, other, litOnRHS, hasLit = v, *cp.Receiver, true, true
+		} else if v, ok := extractConstPosFloatLit(*cp.Receiver, curVals, 0); ok && isSubULPF32LitValue(v) {
+			lit, other, litOnRHS, hasLit = v, cp.Args[0], false, true
+		}
+		if !hasLit || lit < F32NormalMin {
+			return polarCmp{}, false
+		}
+		// Determine whether `other` is bounded away from 0 (`other >= lit` / `other > lit`) when `cp` is true vs false:
+		safeWhenTrue := false
+		if litOnRHS {
+			// `other > lit` or `other >= lit` => non-zero when true; `other < lit` or `other <= lit` => non-zero when false
+			safeWhenTrue = (op == OpGt || op == OpGe)
+		} else {
+			// `lit < other` or `lit <= other` => non-zero when true; `lit > other` or `lit >= other` => non-zero when false
+			safeWhenTrue = (op == OpLt || op == OpLe)
+		}
+		return polarCmp{
+			cp:          cp,
+			lit:         lit,
+			other:       other,
+			guardsTrue:  safeWhenTrue,
+			guardsFalse: !safeWhenTrue,
+		}, true
+	}
+
+	var collectControllingCmps func(cond *Expr, curVals map[string]Expr, cmpByVar map[string]*Expr, depth int) []polarCmp
+	collectControllingCmps = func(cond *Expr, curVals map[string]Expr, cmpByVar map[string]*Expr, depth int) []polarCmp {
+		if cond == nil || depth > 12 {
+			return nil
 		}
 		switch cond.Kind {
 		case ExprIdent:
-			if p, ok := cmpByVar[cond.Sym]; ok {
-				*out = append(*out, p)
+			if !cond.IsConst {
+				if p, ok := cmpByVar[cond.Sym]; ok {
+					return collectControllingCmps(p, curVals, cmpByVar, depth+1)
+				}
+			}
+		case ExprBlock:
+			if cond.BlockBody != nil && len(cond.BlockPars) == 0 && len(cond.BlockBody.Assigns) == 0 {
+				return collectControllingCmps(&cond.BlockBody.Result, curVals, cmpByVar, depth+1)
 			}
 		case ExprSend:
 			op := cond.EffectiveOp()
 			if isRelCompOp(op) && len(cond.Args) == 1 && cond.Receiver != nil {
-				*out = append(*out, cond)
-				return
+				if pc, ok := extractPolarRelCmp(cond, curVals); ok {
+					return []polarCmp{pc}
+				}
+				return nil
 			}
-			if op == OpNot && cond.Receiver != nil {
-				collectControllingCmps(cond.Receiver, out)
-			} else if (op == OpAnd || op == OpOr) && cond.Receiver != nil && len(cond.Args) == 1 {
-				collectControllingCmps(cond.Receiver, out)
-				collectControllingCmps(&cond.Args[0], out)
+			if op == OpNot && len(cond.Args) == 0 && cond.Receiver != nil {
+				sub := collectControllingCmps(cond.Receiver, curVals, cmpByVar, depth+1)
+				for i := range sub {
+					sub[i].guardsTrue, sub[i].guardsFalse = sub[i].guardsFalse, sub[i].guardsTrue
+				}
+				return sub
+			}
+			if op == OpAnd && cond.Receiver != nil && len(cond.Args) == 1 {
+				lhs := collectControllingCmps(cond.Receiver, curVals, cmpByVar, depth+1)
+				rhs := collectControllingCmps(&cond.Args[0], curVals, cmpByVar, depth+1)
+				out := append(lhs, rhs...)
+				for i := range out {
+					// `a && b == false` does not guarantee either `a` or `b` is false.
+					out[i].guardsFalse = false
+				}
+				return out
+			}
+			if op == OpOr && cond.Receiver != nil && len(cond.Args) == 1 {
+				lhs := collectControllingCmps(cond.Receiver, curVals, cmpByVar, depth+1)
+				rhs := collectControllingCmps(&cond.Args[0], curVals, cmpByVar, depth+1)
+				out := append(lhs, rhs...)
+				for i := range out {
+					// `a || b == true` does not guarantee either `a` or `b` is true.
+					out[i].guardsTrue = false
+				}
+				return out
+			}
+		}
+		return nil
+	}
+
+	inspectBranch := func(cond *Expr, tArm, fArm Expr, curVals map[string]Expr, cmpByVar map[string]*Expr) {
+		cmps := collectControllingCmps(cond, curVals, cmpByVar, 0)
+		for _, g := range cmps {
+			otherKey := exprSyntacticKey(g.other)
+			// Floor clamp: `select(x < tol, tol, x)` (`guardsFalse`) or `select(x > tol, x, tol)` (`guardsTrue`).
+			if (g.guardsFalse && exprIsSameClampLit(tArm, g.lit, curVals) && exprSyntacticKey(fArm) == otherKey) ||
+				(g.guardsTrue && exprIsSameClampLit(fArm, g.lit, curVals) && exprSyntacticKey(tArm) == otherKey) {
+				safeCmps[g.cp] = true
+				continue
+			}
+			if g.guardsTrue && armDividesByGuardedTarget(tArm, g.other, curVals) {
+				safeCmps[g.cp] = true
+				continue
+			}
+			if g.guardsFalse && armDividesByGuardedTarget(fArm, g.other, curVals) {
+				safeCmps[g.cp] = true
+				continue
 			}
 		}
 	}
 
-	inspectBranch := func(cond *Expr, tArm, fArm Expr) {
-		var cmps []*Expr
-		collectControllingCmps(cond, &cmps)
-		for _, cp := range cmps {
-			if cp.Receiver == nil || len(cp.Args) != 1 {
-				continue
-			}
-			var lit float64
-			var other Expr
-			hasLit := false
-			if v, ok := extractConstPosFloatLit(cp.Args[0], localVals, 0); ok && isSubULPF32LitValue(v) {
-				lit, other, hasLit = v, *cp.Receiver, true
-			} else if v, ok := extractConstPosFloatLit(*cp.Receiver, localVals, 0); ok && isSubULPF32LitValue(v) {
-				lit, other, hasLit = v, cp.Args[0], true
-			}
-			// Subnormal F32 thresholds (< FLT_MIN ~= 1.1754944e-38) flush to 0.0f on GPU FTZ and are never safe!
-			if !hasLit || lit < F32NormalMin {
-				continue
-			}
-			otherKey := exprSyntacticKey(other)
-			if (exprIsSameClampLit(tArm, lit, localVals) && exprSyntacticKey(fArm) == otherKey) ||
-				(exprIsSameClampLit(fArm, lit, localVals) && exprSyntacticKey(tArm) == otherKey) {
-				safeCmps[cp] = true
-				continue
-			}
-			if armDividesByGuardedTarget(tArm, other, localVals) || armDividesByGuardedTarget(fArm, other, localVals) {
-				safeCmps[cp] = true
-			}
+	cloneCmpMap := func(src map[string]*Expr) map[string]*Expr {
+		out := make(map[string]*Expr, len(src))
+		for k, v := range src {
+			out[k] = v
 		}
+		return out
 	}
 
-	var scanExpr func(ep *Expr)
-	scanExpr = func(ep *Expr) {
+	var scanBody func(curB *Body, curVals map[string]Expr, curCmps map[string]*Expr)
+	var scanExpr func(ep *Expr, curVals map[string]Expr, curCmps map[string]*Expr)
+
+	scanBody = func(curB *Body, curVals map[string]Expr, curCmps map[string]*Expr) {
+		if curB == nil {
+			return
+		}
+		vals := cloneLocalValExprs(curVals)
+		cmps := cloneCmpMap(curCmps)
+		for i := range curB.Assigns {
+			a := &curB.Assigns[i]
+			scanExpr(&a.Value, vals, cmps)
+			if a.Var != "" {
+				vals[a.Var] = a.Value
+				if a.Value.Kind == ExprSend && (isRelCompOp(a.Value.EffectiveOp()) || a.Value.EffectiveOp() == OpNot || a.Value.EffectiveOp() == OpAnd || a.Value.EffectiveOp() == OpOr) {
+					cmps[a.Var] = &a.Value
+				} else {
+					delete(cmps, a.Var)
+				}
+			} else {
+				for _, tp := range a.TuplePat {
+					if tp != "" && tp != "_" {
+						delete(vals, tp)
+						delete(cmps, tp)
+					}
+				}
+			}
+		}
+		scanExpr(&curB.Result, vals, cmps)
+	}
+
+	scanExpr = func(ep *Expr, curVals map[string]Expr, curCmps map[string]*Expr) {
 		if ep == nil {
 			return
 		}
 		switch ep.Kind {
-		case ExprIdent:
-			if !ep.IsConst {
-				if f64ArmDepth > 0 {
-					usedInF64Arm[ep.Sym] = true
-				} else {
-					usedOutsideF64Arm[ep.Sym] = true
-				}
-			}
 		case ExprTuple:
 			for i := range ep.Tuple {
-				scanExpr(&ep.Tuple[i])
+				scanExpr(&ep.Tuple[i], curVals, curCmps)
+			}
+		case ExprBlock:
+			// Scan 0-param lexical blocks (`{ val ...; expr }`); parameterized closures have their own checkBody call.
+			if ep.BlockBody != nil && len(ep.BlockPars) == 0 {
+				scanBody(ep.BlockBody, curVals, curCmps)
 			}
 		case ExprSend:
 			op := ep.EffectiveOp()
-			if op == OpSelectPrec && len(ep.Args) == 2 {
-				scanExpr(&ep.Args[0])
-				f64ArmDepth++
-				scanExpr(&ep.Args[1])
-				f64ArmDepth--
-				return
-			}
-			if f64ArmDepth > 0 && isRelCompOp(op) && ep.Receiver != nil && len(ep.Args) == 1 {
-				if !exprHasExplicitF32Suffix(*ep, localVals, 0) {
-					safeCmps[ep] = true
-				}
-			}
 			if (op == OpSelect || op == OpIf) && ep.Receiver != nil && len(ep.Args) == 2 {
-				inspectBranch(ep.Receiver, ep.Args[0], ep.Args[1])
-				// For `OpIf`, arms are 0-param `ExprBlock`s representing lazy control flow in the same scope:
-				scanExpr(ep.Receiver)
-				for i := 0; i < 2; i++ {
-					if op == OpIf && ep.Args[i].Kind == ExprBlock && ep.Args[i].BlockBody != nil && len(ep.Args[i].BlockPars) == 0 {
-						subB := ep.Args[i].BlockBody
-						for j := range subB.Assigns {
-							scanExpr(&subB.Assigns[j].Value)
-						}
-						scanExpr(&subB.Result)
-					} else {
-						scanExpr(&ep.Args[i])
-					}
-				}
+				inspectBranch(ep.Receiver, ep.Args[0], ep.Args[1], curVals, curCmps)
+				scanExpr(ep.Receiver, curVals, curCmps)
+				scanExpr(&ep.Args[0], curVals, curCmps)
+				scanExpr(&ep.Args[1], curVals, curCmps)
 				return
 			}
 			if ep.Receiver != nil {
-				scanExpr(ep.Receiver)
+				scanExpr(ep.Receiver, curVals, curCmps)
 			}
 			for i := range ep.Args {
-				scanExpr(&ep.Args[i])
+				scanExpr(&ep.Args[i], curVals, curCmps)
 			}
 		}
 	}
 
-	for i := range b.Assigns {
-		a := &b.Assigns[i]
-		scanExpr(&a.Value)
-		if a.Var != "" {
-			localVals[a.Var] = a.Value
-			if a.Value.Kind == ExprSend && isRelCompOp(a.Value.EffectiveOp()) {
-				cmpByVar[a.Var] = &a.Value
-			} else {
-				delete(cmpByVar, a.Var)
-			}
-		} else {
-			for _, tp := range a.TuplePat {
-				if tp != "" && tp != "_" {
-					delete(localVals, tp)
-					delete(cmpByVar, tp)
-				}
-			}
-		}
-	}
-	scanExpr(&b.Result)
-
-	for sym, cp := range cmpByVar {
-		if usedInF64Arm[sym] && !usedOutsideF64Arm[sym] && !exprHasExplicitF32Suffix(*cp, localVals, 0) {
-			safeCmps[cp] = true
-		}
-	}
+	scanBody(b, outerVals, nil)
 	return safeCmps
 }
 
@@ -763,17 +915,28 @@ func splitIdentWords(name string) []string {
 }
 
 func identLooksLikeSquaredName(name string) bool {
-	if strings.Contains(name, "Sq") || strings.HasSuffix(strings.ToLower(name), "sq") {
-		return true
-	}
 	for _, w := range splitIdentWords(name) {
-		if w == "sq" || w == "squared" {
+		switch w {
+		case "sq", "squared", "rsq", "dsq", "lsq", "normsq", "lensq", "magsq", "distsq", "radsq":
+			return true
+		}
+		if len(w) >= 3 && strings.HasSuffix(w, "sq") {
 			return true
 		}
 	}
 	switch strings.ToLower(name) {
 	case "r2", "d2", "l2", "ds2", "dr2", "norm2", "mag2", "len2", "dist2":
 		return true
+	}
+	return false
+}
+
+func identHasRatioOrFractionWord(name string) bool {
+	for _, w := range splitIdentWords(name) {
+		switch w {
+		case "frac", "fraction", "fractions", "ratio", "ratios", "pct", "percent", "cond", "rel", "normed", "normalized", "weight", "factor":
+			return true
+		}
 	}
 	return false
 }
@@ -810,7 +973,7 @@ func identLooksLikeResidualOrDiffName(name string) bool {
 }
 
 func identLooksLikeAreaOrDetName(name string) bool {
-	if identLooksLikeResidualOrDiffName(name) {
+	if identLooksLikeResidualOrDiffName(name) || identHasRatioOrFractionWord(name) {
 		return false
 	}
 	for _, w := range splitIdentWords(name) {
@@ -825,7 +988,7 @@ func identLooksLikeAreaOrDetName(name string) bool {
 }
 
 func identLooksLikeVolumeName(name string) bool {
-	if identLooksLikeResidualOrDiffName(name) {
+	if identLooksLikeResidualOrDiffName(name) || identHasRatioOrFractionWord(name) {
 		return false
 	}
 	for _, w := range splitIdentWords(name) {
@@ -915,7 +1078,8 @@ func exprGeometricDegree(e Expr, localVals map[string]Expr, depth int) int {
 		if !e.IsConst {
 			if rhs, ok := localVals[e.Sym]; ok {
 				rhsDeg := exprGeometricDegree(rhs, localVals, depth+1)
-				if nameDeg > rhsDeg {
+				if nameDeg > rhsDeg && !exprMentionsSolverErrorIdent(rhs, localVals, depth+1) &&
+					exprRawMultiDimDetOrTripleProduct(rhs, localVals, depth+1) >= nameDeg {
 					return nameDeg
 				}
 				return rhsDeg
@@ -1214,7 +1378,7 @@ func isSquaredOrUnderflowFloorAstExpr(other Expr, litVal float64, localVals map[
 	if litVal < F32NormalMin {
 		return false
 	}
-	if isStructuralSquaredExpr(other, localVals, 0) {
+	if isStructuralSquaredExpr(other, localVals, 0) && !exprMentionsSolverErrorIdent(other, localVals, 0) {
 		return true
 	}
 	// Higher-degree (degree >= 2) geometric products & area/volume/determinant magnitudes
@@ -1353,7 +1517,11 @@ func (bc *layBodyChecker) maybeRecordSubULPComparison(
 		op:            op.Format(DialectScala),
 		precTy:        unifiedTy,
 		guards:        bc.copyActivePrecGuards(),
+		ownerTracker:  bc.curValTracker,
 		isPolymorphic: isPoly,
+	}
+	if bc.curValTracker != nil {
+		bc.curValTracker.hasCand = true
 	}
 	if orig.FromLam {
 		cand.lamFile = orig.File
@@ -1419,7 +1587,11 @@ func (bc *layBodyChecker) maybeRecordSubULPSolves(
 		op:            "solves",
 		precTy:        precTy,
 		guards:        bc.copyActivePrecGuards(),
+		ownerTracker:  bc.curValTracker,
 		isPolymorphic: isPoly,
+	}
+	if bc.curValTracker != nil {
+		bc.curValTracker.hasCand = true
 	}
 	if tolOrig.FromLam {
 		cand.lamFile = tolOrig.File
@@ -1458,6 +1630,9 @@ func (bc *layBodyChecker) promoteResolvedSubULPCandidates(typeSubst map[string]L
 	}
 	for _, cand := range bc.subULPCands {
 		if isDeadSelectPrecForF32SubULP(cand.guards, typeSubst) {
+			continue
+		}
+		if cand.ownerTracker != nil && trackerExclusivelyDeadInSelectPrec(cand.ownerTracker, typeSubst, 0) {
 			continue
 		}
 		resTy := substituteLayType(cand.precTy, typeSubst, nil).Deref()

@@ -15,7 +15,8 @@ type layTypedVal struct {
 	ty         LayType
 	dimWitness *LayDimArg       // non-nil on `I32` values statically witnessing a dimension (`N`, `.size`, `.rows`, `.cols`, positive `IntLit`)
 	constInt   *int             // non-nil on compile-time integer literals
-	subULPLit  *subULPLitOrigin // non-nil when backed by a positive float literal `0 < val < 1e-7`
+	subULPLit     *subULPLitOrigin     // non-nil when backed by a positive float literal `0 < val < 1e-7`
+	subULPTracker *subULPValUseTracker // non-nil when `val` RHS recorded sub-ULP candidate(s) or depended on one
 }
 
 type layVarEnv struct {
@@ -93,6 +94,7 @@ type layBodyChecker struct {
 	activeLocalVals map[string]Expr
 	safeSubULPCmps  map[*Expr]bool
 	subULPCands     []subULPCandidate
+	curValTracker   *subULPValUseTracker
 }
 
 func (c *scalaLayChecker) newBodyChecker(pkg *scalaLayPkg, sc *scalaLayFileScope, tps []ScalaTypeParam, file string) *layBodyChecker {
@@ -741,7 +743,11 @@ func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, 
 			}
 			annTy = &rt
 		}
+		prevTr := bc.curValTracker
+		tr := &subULPValUseTracker{}
+		bc.curValTracker = tr
 		val, err := bc.checkExpr(&a.Value, scope, annTy, inClosure)
+		bc.curValTracker = prevTr
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -753,7 +759,12 @@ func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, 
 			}
 			val.ty = u
 		}
+		var boundTr *subULPValUseTracker
+		if tr.hasCand {
+			boundTr = tr
+		}
 		if a.Var != "" {
+			val.subULPTracker = boundTr
 			scope.vars[a.Var] = val
 			bc.activeLocalVals[a.Var] = a.Value
 		} else {
@@ -766,7 +777,7 @@ func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, 
 					len(a.TuplePat), ut.String())
 			}
 			for j, vName := range a.TuplePat {
-				scope.vars[vName] = layTypedVal{ty: ut.Elems[j]}
+				scope.vars[vName] = layTypedVal{ty: ut.Elems[j], subULPTracker: boundTr}
 				delete(bc.activeLocalVals, vName)
 			}
 		}
@@ -868,6 +879,12 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 		v, ok := env.vars[e.Sym]
 		if !ok {
 			return layTypedVal{}, bc.errAtExpr(*e, "unbound variable %q", e.Sym)
+		}
+		if v.subULPTracker != nil {
+			if bc.curValTracker != nil {
+				bc.curValTracker.hasCand = true
+			}
+			v.subULPTracker.recordUse(bc.curValTracker, bc.copyActivePrecGuards())
 		}
 		if inClosure {
 			vt := v.ty.Deref()

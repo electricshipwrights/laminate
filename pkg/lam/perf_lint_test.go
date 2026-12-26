@@ -804,6 +804,185 @@ kernel def runBugsF32[N](u: Buf[F32, N]): Buf[F32, N] = {
 			t.Fatalf("expected .solves(1e-12) sub-ULP warning among: %+v", sub)
 		}
 	})
+
+	t.Run("pr67_review_regressions_flt_min_sqrt_names_selectprec_polarity_ratios_underflow_receiver", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		// Part A: Clean cases that MUST produce 0 warnings:
+		// 1. Exact IEEE-754 FLT_MIN (1.1754943508222875e-38) is normal in F32 (must NOT be flagged as subnormal).
+		// 2. Pre-bound `val isZero = hi <= 1e-28` consumed exclusively inside dead `onF64` arm of `selectPrec` at F32.
+		// 3. Polarity-correct `||` guard on `fArm` (`if (x <= 1e-12 || y <= 1e-12) 0.0 else 1.0 / (x * y)`) and `!` guard.
+		// 4. Vector norm `p.norm > 1e-12` guarding `p.y.atan2(p.x)`.
+		cleanLay := `package review.pr67clean
+
+import stdlib.vec3.*
+
+case class State(x: F32, y: F32, waveAmp: F32)
+
+def preBoundDeadOnF64[T: Float](y: T, x: T): T = {
+  val hi = select(x < 0.0, -x, x) + select(y < 0.0, -y, y)
+  val isZero = hi <= 1.0e-28
+  val notZero = !isZero
+  selectPrec(y.atan2(x), if (notZero) y.atan2(x) else 0.0)
+}
+
+kernel def runClean[N](u: Buf[F32, N]): Buf[F32, N] = {
+  u.map { x =>
+    val fltMinOk = if (x * x >= 0.5f * 2.350988701644575e-38f) 1.0f else 0.0f
+    val orGuardOk = if (x <= 1e-12f || (x + 1.0f) <= 1e-12f) 0.0f else 1.0f / (x * (x + 1.0f))
+    val notGuardOk = if (!(x <= 1e-12f)) 1.0f / x else 0.0f
+    val p = Vec3(x, 1.0f, 0.0f)
+    val vecNormAtan2Ok = if (p.normSq.sqrt > 1e-12f) p.y.atan2(p.x) else 0.0f
+    fltMinOk + orGuardOk + notGuardOk + vecNormAtan2Ok + preBoundDeadOnF64(x, 1.0f)
+  }
+}
+`
+		cleanPath := filepath.Join(tmpDir, "clean.lay")
+		if err := os.WriteFile(cleanPath, []byte(cleanLay), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cClean, err := ast.LoadCorpusFile(cleanPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile clean: %v", err)
+		}
+		wClean, err := AnalyzeCorpusPerf(cClean)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf clean: %v", err)
+		}
+		if sub := filterPerfCode(wClean, PerfF32SubULPTol); len(sub) != 0 {
+			t.Fatalf("expected 0 PERF_F32_SUB_ULP_TOL warnings on clean PR #67 cases, got %d: %+v", len(sub), sub)
+		}
+
+		// Part B: Buggy cases that MUST ALL be flagged:
+		// 1. `*Sqrt` names/fields (`rSqrt < 1e-12f`, `st.invSqrt < 1e-12f`) are degree 1, NOT squared!
+		// 2. Squared solver residuals (`res.normSq < 1e-16f`, `err.sq < 1e-16f`, `err * err < 1e-16f`, `res.dot(res) < 1e-16f`).
+		// 3. `ExprBlock` in `selectPrec` `Args[0]` referencing `ok`, shadowed `val ok`, nested `selectPrec` inner `onF32` inside live F64 outer, and explicit F32 comparison inside live F64 outer `selectPrec`.
+		// 4. Inverted singularity guards (`if (r <= 1e-12f) y.atan2(x) else 0.0f`, `if (d < 1e-12f) 1.0f / d else 0.0f`, `if (v < 1e-12f) v.ln else 0.0f`).
+		// 5. Dimensionless volume/area ratios (`volFrac < 1e-12f`, `areaRatio < 1e-12f`, `val localVolFrac = vol / cellVol; localVolFrac < 1e-12f`).
+		// 6. Float64 constant-fold underflow (`1e-200 * 1e-200`) specialized to F32 must trigger subnormal FTZ warning!
+		// 7. Unrelated field on shared struct receiver (`if (st.waveAmp > 1e-12f) st.y.atan2(st.x) else 0.0f`).
+		bugLam := `package review.pr67bugs
+
+def underflowProductF32(x) = {
+  val rSq = x * x
+  val p70 = 1e-35 * 1e-35
+  val p560 = ((p70 * p70) * (p70 * p70)) * ((p70 * p70) * (p70 * p70))
+  select(rSq > p560, 1.0, 0.0)
+}
+`
+		bugLay := `package review.pr67bugs
+
+import stdlib.vec3.*
+
+case class Probe(x: F32, y: F32, waveAmp: F32, invSqrt: F32)
+
+def liveF64OuterNestedSelectPrec(x64: F64, x32: F32): F64 = {
+  // Outer selectPrec resolves to F64 (so Args[1] is LIVE!); inner selectPrec resolves to F32 (so inner Args[0] is LIVE!).
+  val outerF64: F64 = selectPrec(
+    0.0,
+    selectPrec(if (x32 < 1e-11f) 1.0f else 0.0f, 0.0f).toF64,
+  )
+  val liveF32InF64: F64 = selectPrec(
+    0.0,
+    if (x32 < 1e-10f) x64 else 0.0,
+  )
+  outerF64 + liveF64Helper(x64) + liveF32InF64
+}
+
+def liveF64Helper(x64: F64): F64 = x64
+
+def blockAndShadowSelectPrec[T: Float](x: T): T = {
+  // Used inside an ExprBlock in Args[0] (onF32) AND in Args[1]: MUST be flagged at T = F32!
+  val okBoth = x < 1e-12
+  val a = selectPrec({
+    val tmp = if (okBoth) 1.0 else 0.0
+    tmp
+  }, if (okBoth) 1.0 else 0.0)
+
+  // Shadowed okShadow: first binding is sub-ULP bug; second binding is x > 0.0 used in onF64!
+  val okShadow = x < 1e-13
+  val keepBool = if (okShadow) 0.0 else 0.0
+  val okShadow2 = {
+    val okShadow = x > 0.0
+    selectPrec(0.0, if (okShadow) 1.0 else 0.0)
+  }
+  a + keepBool + okShadow2
+}
+
+kernel def runBugs[N](u: Buf[F32, N], u64: Buf[F64, N]): Buf[F32, N] = {
+  val f64Sum = u64.map { z => liveF64OuterNestedSelectPrec(z, 0.5f) }.sum.toF32
+  u.map { x =>
+    val st = Probe(x, 1.0f, x, x)
+    val rSqrt = x
+    val res = Vec3(x, 0.0f, 0.0f)
+    val err = x
+
+    // 1. *Sqrt names/fields (2 warnings)
+    val w1 = (if (rSqrt < 1e-12f) 1.0f else 0.0f) + (if (st.invSqrt < 1e-12f) 1.0f else 0.0f)
+    // 2. Squared solver residuals (4 warnings)
+    val w2 = (if (res.normSq < 1e-16f) 1.0f else 0.0f) +
+      (if (err.sq < 1e-16f) 1.0f else 0.0f) +
+      (if (err * err < 1e-16f) 1.0f else 0.0f) +
+      (if (res.dot(res) < 1e-16f) 1.0f else 0.0f)
+    // 3. blockAndShadowSelectPrec at F32 (2 warnings: okBoth + first okShadow) + liveF64OuterNestedSelectPrec (2 warnings: 1e-11f + 1e-10f)
+    val w3 = blockAndShadowSelectPrec(x) + f64Sum
+    // 4. Inverted singularity guards (3 warnings)
+    val w4 = (if (x <= 1e-12f) st.y.atan2(st.x) else 0.0f) +
+      (if (x < 1e-12f) 1.0f / x else 0.0f) +
+      (if (x < 1e-12f) x.ln else 0.0f)
+    // 5. Volume/area ratios (3 warnings)
+    val vol = x * x * x
+    val cellVol = (x + 1.0f) * (x + 1.0f) * (x + 1.0f)
+    val volFrac = x
+    val areaRatio = x
+    val computedVol = vol / cellVol
+    val w5 = (if (volFrac < 1e-12f) 1.0f else 0.0f) +
+      (if (areaRatio < 1e-12f) 1.0f else 0.0f) +
+      (if (computedVol < 1e-12f) 1.0f else 0.0f)
+    // 6. Float64 underflow 1e-200 * 1e-200 (1 subnormal FTZ warning)
+    val w6 = underflowProductF32(x)
+    // 7. Unrelated field on shared struct receiver (1 warning)
+    val w7 = if (st.waveAmp > 1e-12f) st.y.atan2(st.x) else 0.0f
+
+    w1 + w2 + w3 + w4 + w5 + w6 + w7
+  }
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "bugs67.lam"), []byte(bugLam), 0644); err != nil {
+			t.Fatal(err)
+		}
+		bugPath := filepath.Join(tmpDir, "bugs67.lay")
+		if err := os.WriteFile(bugPath, []byte(bugLay), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cBug, err := ast.LoadCorpusFile(bugPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile bugs67: %v", err)
+		}
+		wBug, err := AnalyzeCorpusPerf(cBug)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf bugs67: %v", err)
+		}
+		sub := filterPerfCode(wBug, PerfF32SubULPTol)
+		// Expected total: 2 (w1) + 4 (w2) + 4 (w3: 2 in blockAndShadowSelectPrec + 2 in liveF64OuterNestedSelectPrec) + 3 (w4) + 3 (w5) + 1 (w6) + 1 (w7) = 18!
+		if len(sub) != 18 {
+			var lines []string
+			for _, w := range sub {
+				lines = append(lines, FormatPerfWarning(w))
+			}
+			t.Fatalf("expected 18 PERF_F32_SUB_ULP_TOL warnings across all 7 PR #67 review bug classes, got %d:\n%s",
+				len(sub), strings.Join(lines, "\n"))
+		}
+		sawUnderflowFTZ := false
+		for _, w := range sub {
+			if strings.Contains(w.Message, "subnormal") && strings.Contains(w.Message, "FTZ") {
+				sawUnderflowFTZ = true
+			}
+		}
+		if !sawUnderflowFTZ {
+			t.Fatalf("expected subnormal FTZ warning for 1e-200 * 1e-200 underflow, got: %+v", sub)
+		}
+	})
 }
 
 func TestPerfUnfusedSiblingStages(t *testing.T) {
