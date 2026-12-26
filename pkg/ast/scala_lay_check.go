@@ -721,12 +721,13 @@ type scalaLayDefSig struct {
 }
 
 type scalaLayConstInfo struct {
-	pkg     *scalaLayPkg
-	isLam   bool
-	lamDecl *ConstDecl
-	layDecl *scalaLayConstDecl
-	valType LayType
-	checked bool
+	pkg       *scalaLayPkg
+	isLam     bool
+	lamDecl   *ConstDecl
+	layDecl   *scalaLayConstDecl
+	valType   LayType
+	subULPLit *subULPLitOrigin
+	checked   bool
 }
 
 type scalaLaySymKind int
@@ -813,6 +814,7 @@ type scalaLayChecker struct {
 	monoQueue         []func() error
 	recordedGradSpecs map[string]bool
 	gradSpecs         []ScalaGradSpec
+	subULPTolSites    []SubULPTolSite
 }
 
 func checkAndMonomorphizeScalaLay(

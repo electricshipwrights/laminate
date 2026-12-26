@@ -508,6 +508,26 @@ type LayStmt struct {
 	// HostConds (populated only for `@grad` synthesis) maps each comparison in `PlyBody` that depends only on host
 	// values, by `hostCondKey`, to the host `Bool` variable holding the same comparison.
 	HostConds map[string]string
+
+	// Source span & inlined helper provenance for static performance diagnostics (`perf_lint.go`):
+	SpanFile  string
+	SpanLine  int
+	SpanCol   int
+	ViaMethod string
+	IsABICopy bool
+}
+
+// LayClosureRecord captures a `.lay` per-thread closure (`map`, `tabulate2d`, `fold`, `reduce2d`, `scatterAdd`)
+// prior to identifier rewriting or partial evaluation for static performance linting.
+type LayClosureRecord struct {
+	Views     []*LayBufView
+	BlockPars []string
+	RawBody   ast.Body
+	BlockEnv  *layEnv
+	SpanFile  string
+	SpanLine  int
+	SpanCol   int
+	ViaMethod string
 }
 
 // LayLeafABI describes one flattened runtime ABI argument or return slot of a `.lay` `kernel`.
@@ -545,6 +565,7 @@ type LayKernelPlan struct {
 	BufOrder        []string
 	HostShapes      map[string]Shape
 	Stmts           []LayStmt
+	Closures        []LayClosureRecord
 	Result          LayVal
 }
 
@@ -565,6 +586,11 @@ type layLowerer struct {
 	bufOrder        []string
 	hostShapes      map[string]Shape
 	stmts           []LayStmt
+	closures        []LayClosureRecord
+	curFile         string
+	curLine         int
+	curCol          int
+	methodStack     []string
 }
 
 func newLayLowerer(c *ast.Corpus) *layLowerer {
@@ -704,9 +730,56 @@ func (l *layLowerer) freshBuf(elem Shape, dim LayDim, isIn, isOut bool) string {
 	return id
 }
 
+func (l *layLowerer) currentViaMethod() string {
+	if len(l.methodStack) == 0 {
+		return ""
+	}
+	return l.methodStack[len(l.methodStack)-1]
+}
+
+func (l *layLowerer) appendStmt(st LayStmt) {
+	if st.SpanLine == 0 && l.curLine > 0 {
+		st.SpanFile = l.curFile
+		st.SpanLine = l.curLine
+		st.SpanCol = l.curCol
+	}
+	if st.ViaMethod == "" {
+		st.ViaMethod = l.currentViaMethod()
+	}
+	l.stmts = append(l.stmts, st)
+}
+
+func (l *layLowerer) recordClosure(views []*LayBufView, q LayVal) {
+	if q.Kind != LayValQuot || q.BlockBody == nil {
+		return
+	}
+	l.closures = append(l.closures, LayClosureRecord{
+		Views:     append([]*LayBufView(nil), views...),
+		BlockPars: append([]string(nil), q.BlockPars...),
+		RawBody:   q.BlockBody.Clone(),
+		BlockEnv:  q.BlockEnv,
+		SpanFile:  l.curFile,
+		SpanLine:  l.curLine,
+		SpanCol:   l.curCol,
+		ViaMethod: l.currentViaMethod(),
+	})
+}
+
+func (l *layLowerer) evalInlinedMethodBody(md ast.MethodDecl, callee *layEnv) (LayVal, error) {
+	label := md.Selector
+	if md.IsInstance && md.Receiver != "" {
+		label = md.Receiver + "." + md.Selector
+	}
+	l.methodStack = append(l.methodStack, label)
+	defer func() {
+		l.methodStack = l.methodStack[:len(l.methodStack)-1]
+	}()
+	return l.evalBody(md.Body, callee)
+}
+
 func (l *layLowerer) emitHostExpr(expr ast.Expr, inVars []string, inShapes []Shape, bufCaps []LayCapturedBuf, outShape Shape) LayVal {
 	hv := l.freshHostVar(outShape)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:         LayStmtHost,
 		HostExpr:     expr,
 		HostInVars:   inVars,
@@ -791,7 +864,7 @@ func (l *layLowerer) materializeViewToPhysical(view *LayBufView) string {
 		return view.BufID
 	}
 	outID := l.freshBuf(view.ElemShape, view.Dim, false, false)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:         LayStmtMatView,
 		SrcView:      view,
 		OutBufID:     outID,
@@ -882,6 +955,7 @@ func LowerLayKernel(c *ast.Corpus, kd ast.KernelDecl) (*LayKernelPlan, error) {
 		BufOrder:        l.bufOrder,
 		HostShapes:      l.hostShapes,
 		Stmts:           l.stmts,
+		Closures:        l.closures,
 		Result:          resCoerced,
 	}, nil
 }
@@ -1244,7 +1318,7 @@ func (l *layLowerer) bindParamType(
 			})
 		}
 		// Record initial binding of `hv` to ABI input `inName`:
-		l.stmts = append(l.stmts, LayStmt{
+		l.appendStmt(LayStmt{
 			Kind:         LayStmtHost,
 			HostExpr:     astIdent(inName),
 			HostInVars:   []string{inName},
@@ -1477,12 +1551,13 @@ func (l *layLowerer) verifyAndMaterializeReturn(
 		meta := l.bufs[physID]
 		if meta.IsInput || meta.IsOutput {
 			cpID := l.freshBuf(wantElem, wantDim, false, true)
-			l.stmts = append(l.stmts, LayStmt{
+			l.appendStmt(LayStmt{
 				Kind:         LayStmtMatView,
 				SrcView:      &LayBufView{Kind: LayViewPhysical, ElemShape: wantElem, Dim: wantDim, BufID: physID},
 				OutBufID:     cpID,
 				OutElemShape: wantElem,
 				OutDim:       wantDim,
+				IsABICopy:    true,
 			})
 			physID = cpID
 		} else {
@@ -1720,6 +1795,13 @@ func (l *layLowerer) evalHostLamSend(expr ast.Expr, inVars []string, inShapes []
 }
 
 func (l *layLowerer) evalExpr(e ast.Expr, env *layEnv) (LayVal, error) {
+	if e.Line > 0 {
+		prevFile, prevLine, prevCol := l.curFile, l.curLine, l.curCol
+		l.curFile, l.curLine, l.curCol = e.File, e.Line, e.Col
+		defer func() {
+			l.curFile, l.curLine, l.curCol = prevFile, prevLine, prevCol
+		}()
+	}
 	switch e.Kind {
 	case ast.ExprInt:
 		ce := e
@@ -1887,7 +1969,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 		for i, p := range md.Params {
 			callee.vars[p] = args[i]
 		}
-		return l.evalBody(md.Body, callee)
+		return l.evalInlinedMethodBody(md, callee)
 	}
 
 	dialect := l.dialect()
@@ -2070,7 +2152,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 				for i, p := range md.Params {
 					callee.vars[p] = callArgs[i]
 				}
-				return l.evalBody(md.Body, callee)
+				return l.evalInlinedMethodBody(md, callee)
 			}
 		}
 		return LayVal{}, fmt.Errorf("container shape %s does not understand %q", recv.ShapeName, ast.FormatSendLabel(dialect, e))
@@ -2092,7 +2174,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 				for i, p := range md.Params {
 					callee.vars[p] = callArgs[i]
 				}
-				return l.evalBody(md.Body, callee)
+				return l.evalInlinedMethodBody(md, callee)
 			}
 		}
 		return l.evalBufferStageSend(recv, e, op, args)
@@ -2158,7 +2240,7 @@ func (l *layLowerer) evalSend(e ast.Expr, env *layEnv) (LayVal, error) {
 			for i, p := range md.Params {
 				callee.vars[p] = callArgs[i]
 			}
-			return l.evalBody(md.Body, callee)
+			return l.evalInlinedMethodBody(md, callee)
 		}
 	}
 
@@ -3488,6 +3570,7 @@ func (l *layLowerer) lowerLayToBufs(recv LayVal, args []LayVal, e ast.Expr) (Lay
 }
 
 func (l *layLowerer) lowerLayViewMap(view *LayBufView, q LayVal) (LayVal, error) {
+	l.recordClosure([]*LayBufView{view}, q)
 	plyBody, hostCaps, hostCapShapes, bufCaps, err := l.extractPlyBlockCaptures(q, q.BlockPars)
 	if err != nil {
 		return LayVal{}, err
@@ -3556,7 +3639,7 @@ func (l *layLowerer) lowerLayUnzip(view *LayBufView) (LayVal, error) {
 		elemShapes[i] = es
 		bufIDs[i] = l.freshBuf(es, view.Dim, false, false)
 	}
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:            LayStmtUnzip,
 		SrcView:         view,
 		UnzipBufIDs:     bufIDs,
@@ -3596,6 +3679,7 @@ func (l *layLowerer) lowerLayUnzip(view *LayBufView) (LayVal, error) {
 }
 
 func (l *layLowerer) lowerLayCollect(views []*LayBufView, q LayVal) (LayVal, error) {
+	l.recordClosure(views, q)
 	plyBody, hostCaps, hostCapShapes, bufCaps, err := l.extractPlyBlockCaptures(q, q.BlockPars)
 	if err != nil {
 		return LayVal{}, err
@@ -3636,7 +3720,7 @@ func (l *layLowerer) lowerLayCollect(views []*LayBufView, q LayVal) (LayVal, err
 			ast.FormatReceiverOp(l.dialect(), "Buffer", ast.OpMap), outElem.String())
 	}
 	outID := l.freshBuf(outElem, views[0].Dim, false, false)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:          LayStmtCollect,
 		Views:         views,
 		BlockPars:     blockPars,
@@ -3660,6 +3744,7 @@ func (l *layLowerer) lowerLayCollect(views []*LayBufView, q LayVal) (LayVal, err
 }
 
 func (l *layLowerer) lowerLayInject(view *LayBufView, initVal LayVal, q LayVal) (LayVal, error) {
+	l.recordClosure([]*LayBufView{view}, q)
 	foldRecvOp := ast.FormatReceiverOp(l.dialect(), "Buffer", ast.OpFoldLeft)
 	initHost, err := l.packHostVal(initVal)
 	if err != nil {
@@ -3720,7 +3805,7 @@ func (l *layLowerer) lowerLayInject(view *LayBufView, initVal LayVal, q LayVal) 
 	}
 
 	outHost := l.freshHostVar(accTry)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:          LayStmtInject,
 		Views:         []*LayBufView{view},
 		BlockPars:     append([]string(nil), q.BlockPars...),
@@ -3760,6 +3845,7 @@ func shapeHasPolyLit(s Shape) bool {
 }
 
 func (l *layLowerer) lowerLayReduce2D(outerView, innerView *LayBufView, initVal LayVal, q LayVal) (LayVal, error) {
+	l.recordClosure([]*LayBufView{outerView, innerView}, q)
 	redOpName := ast.OpReduce2D.Format(l.dialect())
 	initHost, err := l.packHostVal(initVal)
 	if err != nil {
@@ -3817,7 +3903,7 @@ func (l *layLowerer) lowerLayReduce2D(outerView, innerView *LayBufView, initVal 
 	}
 
 	outID := l.freshBuf(accConcrete, outerView.Dim, false, false)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:          LayStmtReduce2D,
 		OuterView:     outerView,
 		InnerView:     innerView,
@@ -3875,6 +3961,8 @@ func (l *layLowerer) armsLaunchStage(exprs []ast.Expr, env *layEnv) bool {
 		saved.usedABINames[k] = v
 	}
 	saved.stmts = append([]LayStmt(nil), l.stmts...)
+	saved.closures = append([]LayClosureRecord(nil), l.closures...)
+	saved.methodStack = append([]string(nil), l.methodStack...)
 	saved.bufOrder = append([]string(nil), l.bufOrder...)
 	saved.allInputLeafIDs = append([]string(nil), l.allInputLeafIDs...)
 	defer func() { *l = saved }()
@@ -4109,7 +4197,7 @@ func (l *layLowerer) lowerLayIf(condHostVar string, tb, fb LayVal) (LayVal, erro
 	if err != nil {
 		return LayVal{}, err
 	}
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:        LayStmtIf,
 		CondHostVar: condHostVar,
 		ThenStmts:   thenStmts,
@@ -4253,7 +4341,7 @@ func (l *layLowerer) lowerLayLuSolve(recv LayVal, args []LayVal, e ast.Expr) (La
 	bPhys := l.materializeViewToPhysical(bView)
 	f64Sh := ScalarShape(KindFloat64)
 	outID := l.freshBuf(f64Sh, nDim, false, false)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:         LayStmtLuSolve,
 		LuMatBufID:   aPhys,
 		LuRhsBufID:   bPhys,
@@ -4299,7 +4387,7 @@ func (l *layLowerer) lowerLayLuFactor(recv LayVal, args []LayVal, e ast.Expr) (L
 	lm.ColsDim = nDim
 	l.bufs[luID] = lm
 	pivID := l.freshBuf(i32Sh, nDim, false, false)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:          LayStmtLuFactor,
 		LuMatBufID:    aPhys,
 		LuDim:         nDim,
@@ -4376,7 +4464,7 @@ func (l *layLowerer) lowerLayLuSolveFactored(recv LayVal, args []LayVal, e ast.E
 	rhsPhys := l.materializeViewToPhysical(rhsView)
 	f64Sh := ScalarShape(KindFloat64)
 	outID := l.freshBuf(f64Sh, nDim, false, false)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:         LayStmtLuSolveFactored,
 		LuMatBufID:   luPhys,
 		LuPivBufID:   pivPhys,
@@ -4508,7 +4596,7 @@ func (l *layLowerer) lowerLayKrylov(recv LayVal, args []LayVal, e ast.Expr, isBi
 	}
 
 	outID := l.freshBuf(elemSh, nDim, false, false)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:                  LayStmtKrylov,
 		KrylovIsBiCGSTAB:      isBiCGSTAB,
 		KrylovRhsBufID:        rhsPhys,
@@ -4797,7 +4885,7 @@ func (l *layLowerer) lowerLayConverge(recv LayVal, args []LayVal, e ast.Expr) (L
 	stepStmts := l.stmts
 	l.stmts = parentStmts
 
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:                LayStmtConverge,
 		ConvTolHostVar:      tolC.HostVar,
 		ConvMaxItersHostVar: maxC.HostVar,
@@ -5353,6 +5441,7 @@ func (l *layLowerer) lowerLayScatterAdd(recv LayVal, args []LayVal, e ast.Expr) 
 	}
 
 	destPhys := l.materializeViewToPhysical(destView)
+	l.recordClosure([]*LayBufView{srcView}, q)
 	plyBody, hostCaps, hostCapShapes, bufCaps, err := l.extractPlyBlockCaptures(q, q.BlockPars)
 	if err != nil {
 		return LayVal{}, err
@@ -5408,7 +5497,7 @@ func (l *layLowerer) lowerLayScatterAdd(recv LayVal, args []LayVal, e ast.Expr) 
 	}
 
 	outID := l.freshBuf(destElem, destView.Dim, false, false)
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:             LayStmtScatterAdd,
 		ScatterDestBufID: destPhys,
 		ScatterK:         scatterK,
@@ -5738,7 +5827,7 @@ func (l *layLowerer) lowerLayEvolve(recv LayVal, args []LayVal, e ast.Expr, with
 		}
 	}
 
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:               LayStmtEvolve,
 		EvolveStepsHostVar: stepsC.HostVar,
 		EvolveCheckpoints:  checkpoints,
@@ -6168,7 +6257,7 @@ func (l *layLowerer) lowerLayEvolveBwd(recv LayVal, args []LayVal, e ast.Expr) (
 	bwdStepStmts := l.stmts
 	l.stmts = parentStmts
 
-	l.stmts = append(l.stmts, LayStmt{
+	l.appendStmt(LayStmt{
 		Kind:                LayStmtEvolveBwd,
 		EvolveStepsHostVar:  stepsC.HostVar,
 		EvolveCheckpoints:   checkpoints,
