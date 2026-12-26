@@ -556,9 +556,42 @@ public final class StageFileProviderRegistry: @unchecked Sendable {
     }
 }
 
+/// Sendable summary returned to `@MainActor` callers (e.g. Stage Hub UI) without crossing actor boundaries with `[String: Any]`.
+public struct StageFileProvideSummary: Sendable {
+    public let viewId: String?
+    public let artifactKind: String
+    public let provides: String
+}
+
 // MARK: - Provider Execution Engine on StageController
 
 extension StageController {
+    /// `@MainActor`-friendly Sendable wrapper around `provideFromFile` for Hub UI actions.
+    public func provideFromFileSummary(
+        path: String,
+        provides requestedKind: String? = nil,
+        bundle: String? = nil,
+        providerId: String? = nil,
+        openView: Bool? = nil,
+        focus: Bool = false
+    ) async throws -> StageFileProvideSummary {
+        let out = try await provideFromFile(
+            path: path,
+            provides: requestedKind,
+            bundle: bundle,
+            providerId: providerId,
+            options: [:],
+            viewId: nil,
+            openView: openView,
+            focus: focus
+        )
+        return StageFileProvideSummary(
+            viewId: out["viewId"] as? String,
+            artifactKind: (out["artifactKind"] as? String) ?? "file",
+            provides: (out["provides"] as? String) ?? (requestedKind ?? "view_3d")
+        )
+    }
+
     /// Lists all active file providers (optionally filtered to a specific file path, extension, or capability).
     public func listFileProviders(
         path: String? = nil,

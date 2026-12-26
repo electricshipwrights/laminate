@@ -1480,7 +1480,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let out = try await self.controller.provideFromFile(
+                let summary = try await self.controller.provideFromFileSummary(
                     path: path,
                     provides: provides,
                     bundle: bundle,
@@ -1488,7 +1488,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
                     openView: (provides == "view_3d" || provides == "view_2d" || provides == "mesh" || provides == "field"),
                     focus: true
                 )
-                if let vid = out["viewId"] as? String {
+                if let vid = summary.viewId {
                     self.showFeedback("\(label) → opened \(vid)")
                 } else {
                     self.showFeedback("\(label) → \(provides) ready")
