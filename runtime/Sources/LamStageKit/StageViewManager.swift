@@ -994,7 +994,11 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Quit lam-stage", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let checkUpdItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesMenuAction), keyEquivalent: "")
+        checkUpdItem.target = self
+        appMenu.addItem(checkUpdItem)
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Lam Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
@@ -1026,7 +1030,7 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
-        let showHub = NSMenuItem(title: "Show Stage Hub", action: #selector(showHubAction), keyEquivalent: "0")
+        let showHub = NSMenuItem(title: "Show Lam Studio Hub", action: #selector(showHubAction), keyEquivalent: "0")
         showHub.target = self
         viewMenu.addItem(showHub)
         let tile = NSMenuItem(title: "Tile Open Views", action: #selector(tileViewsAction), keyEquivalent: "t")
@@ -1072,6 +1076,16 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         viewManager.registerHubWindow(hubController.window)
         hubController.show(stealFocus: !startInBackground)
+        hubController.updater.onBeforeRelaunch = { [weak self] in
+            self?.hubController.updater.stopBackgroundChecks()
+            self?.onWillTerminate?()
+        }
+        hubController.updater.startBackgroundChecks()
+    }
+
+    public func application(_ application: NSApplication, open urls: [URL]) {
+        hubController.show(stealFocus: true)
+        hubController.openExternalURLs(urls)
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1085,7 +1099,12 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        hubController.updater.stopBackgroundChecks()
         onWillTerminate?()
+    }
+
+    @objc private func checkForUpdatesMenuAction() {
+        hubController.checkForUpdatesAction()
     }
 
     @objc private func openFileMenuAction() {

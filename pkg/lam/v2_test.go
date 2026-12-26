@@ -247,7 +247,8 @@ kernel def mappedEval(pts: Arr[Pair2[F32], 2], ws: Arr[F32, 2], bias: F32): F32 
 func TestHoistingDynamicOpCostsAndFullCLI(t *testing.T) {
 	InitLamPrimitives()
 
-	// 1. Verify `W_dyn` rewards hoisting loop-invariant SFU ops out of inner `.map` loops (18.00 vs 8.00).
+	// 1. Verify automatic LICM hoists loop-invariant SFU ops out of inner `.map` closures (8.00 matching hand-hoisted 8.00),
+	// while per-element non-invariant SFU ops (`(a + x).sin`) remain 18.00 W_dyn.
 	unhoisted, err := ast.ParseScalaLay(`
 package hoist
 
@@ -273,6 +274,18 @@ kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
 	if err != nil {
 		t.Fatalf("parse hoisted: %v", err)
 	}
+	nonInvariant, err := ast.ParseScalaLay(`
+package hoist
+
+kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
+  xs.map { x =>
+    angles.map { a => (a + x).sin }.foldLeft(0.0f) { (s, v) => s + v }
+  }
+}
+`)
+	if err != nil {
+		t.Fatalf("parse nonInvariant: %v", err)
+	}
 	radProb := []LamProblem{
 		{
 			ID:    "rad",
@@ -287,9 +300,13 @@ kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
 	if err != nil {
 		t.Fatalf("ComputeDynamicCosts hoisted: %v", err)
 	}
-	if math.Abs(dUnhoist.WDynTotal-18.0) > 1e-9 || math.Abs(dHoist.WDynTotal-8.0) > 1e-9 {
-		t.Fatalf("unexpected hoisting W_dyn: unhoisted=%.2f (want 18.00), hoisted=%.2f (want 8.00)",
-			dUnhoist.WDynTotal, dHoist.WDynTotal)
+	dNonInv, err := ComputeDynamicCosts(nonInvariant, radProb)
+	if err != nil {
+		t.Fatalf("ComputeDynamicCosts nonInvariant: %v", err)
+	}
+	if math.Abs(dUnhoist.WDynTotal-8.0) > 1e-9 || math.Abs(dHoist.WDynTotal-8.0) > 1e-9 || math.Abs(dNonInv.WDynTotal-18.0) > 1e-9 {
+		t.Fatalf("unexpected hoisting W_dyn: auto-LICM unhoisted=%.2f (want 8.00), hoisted=%.2f (want 8.00), nonInvariant=%.2f (want 18.00)",
+			dUnhoist.WDynTotal, dHoist.WDynTotal, dNonInv.WDynTotal)
 	}
 
 	// 2. End-to-end CLI verification (`primitives`, `check`, `stats`, `compile`, `pipeline`, in-memory `@grad` + `@synthesized` paste-safety, multi-file imports).
@@ -301,15 +318,16 @@ kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
 	}
 	primOutBytes, err := exec.Command(binPath, "primitives").CombinedOutput()
 	primOut := string(primOutBytes)
-	if err != nil || !strings.Contains(primOut, "(35 total)") || !strings.Contains(primOut, "(21 total)") {
-		t.Fatalf("lam primitives failed or missing literal primitive counts (35 total) / (21 total): %v\n%s", err, primOut)
+	if err != nil || !strings.Contains(primOut, "(35 total)") || !strings.Contains(primOut, "(27 total)") {
+		t.Fatalf("lam primitives failed or missing literal primitive counts (35 total) / (27 total): %v\n%s", err, primOut)
 	}
 	for _, mustName := range []string{
 		"unary_-", "sin", "cos", "exp", "sqrt", "toF32", "toF64",
 		"&&", "||", "select", "if", "Arr", "until", "apply", "size", "rotate", "slice", "updated",
 		"map", "zip", "foldLeft", "scan", "solves",
-		"rows", "cols", "view", "shift3d", "toBuf", "unzipToBuf", "tabulate2d", "fold", "sum", "reduce2d",
-		"Solver.luSolve", "Solver.pcg", "Solver.bicgstab", "Solver.converge",
+		"rows", "cols", "view", "View.zip", "View.map", "shift3d", "stencil6", "toBuf", "toBufs", "unzipToBuf",
+		"tabulate2d", "fold", "sum", "reduce2d",
+		"Solver.luSolve", "Solver.pcg", "Solver.bicgstab", "Solver.converge", "Solver.solves", "Solver.loop",
 	} {
 		if !strings.Contains(primOut, mustName) {
 			t.Fatalf("lam primitives missing expected primitive %q:\n%s", mustName, primOut)

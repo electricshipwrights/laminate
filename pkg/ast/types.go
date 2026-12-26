@@ -1015,6 +1015,9 @@ type Corpus struct {
 	ScalaGradSpecs      []ScalaGradSpec
 	ScalaSynthesizedAux []MethodDecl // internal `__`-prefixed helper adjoints recorded for `@synthesized` dumps
 
+	// Static performance lint sites recorded during `.lam`->`.lay` float literal specialization.
+	SubULPF32TolSites []SubULPTolSite
+
 	// Full unpruned declaration snapshots populated by LoadCorpusFileForGrad so collision checks see all sibling declarations.
 	AllRawShapes  []ShapeDecl
 	AllRawMethods []MethodDecl
@@ -1029,6 +1032,7 @@ func (c *Corpus) Clone() *Corpus {
 		IsLay:               c.IsLay,
 		Imports:             append([]ImportDecl(nil), c.Imports...),
 		SourceFiles:         append([]SourceFileEntry(nil), c.SourceFiles...),
+		SubULPF32TolSites:   append([]SubULPTolSite(nil), c.SubULPF32TolSites...),
 		Shapes:              make([]ShapeDecl, len(c.Shapes)),
 		Consts:              make([]ConstDecl, len(c.Consts)),
 		Methods:             make([]MethodDecl, len(c.Methods)),
@@ -1394,9 +1398,35 @@ func formatScalaPrimExpr(e Expr) string {
 			parts[i] = FormatExpr(a)
 		}
 		return fmt.Sprintf("(%s)(%s)", recvStr, strings.Join(parts, ", "))
+	case OpViewZip:
+		parts := make([]string, 1+len(e.Args))
+		parts[0] = recvStr
+		for i, a := range e.Args {
+			parts[1+i] = FormatExpr(a)
+		}
+		return fmt.Sprintf("View.zip(%s)", strings.Join(parts, ", "))
+	case OpViewMap:
+		if len(e.Args) >= 2 {
+			parts := make([]string, len(e.Args))
+			parts[0] = recvStr
+			for i := 0; i < len(e.Args)-1; i++ {
+				parts[1+i] = FormatExpr(e.Args[i])
+			}
+			return fmt.Sprintf("View.map(%s) %s", strings.Join(parts, ", "), FormatExpr(e.Args[len(e.Args)-1]))
+		}
+	case OpToBufs:
+		if len(e.Args) == 0 {
+			return fmt.Sprintf("(%s).toBufs", recvStr)
+		}
+		parts := make([]string, 1+len(e.Args))
+		parts[0] = recvStr
+		for i, a := range e.Args {
+			parts[1+i] = FormatExpr(a)
+		}
+		return fmt.Sprintf("View.toBufs(%s)", strings.Join(parts, ", "))
 	}
 	if len(e.Args) == 0 {
-		return fmt.Sprintf("(%s).%s", recvStr, e.Op.Format(DialectScala))
+		return fmt.Sprintf("(%s).%s", recvStr, e.Op.FormatWithArity(DialectScala, 0))
 	}
 	parts := make([]string, len(e.Args))
 	for i, a := range e.Args {

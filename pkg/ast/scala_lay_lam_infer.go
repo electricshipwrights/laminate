@@ -13,8 +13,9 @@ import (
 
 type layTypedVal struct {
 	ty         LayType
-	dimWitness *LayDimArg // non-nil on `I32` values statically witnessing a dimension (`N`, `.size`, `.rows`, `.cols`, positive `IntLit`)
-	constInt   *int       // non-nil on compile-time integer literals
+	dimWitness *LayDimArg       // non-nil on `I32` values statically witnessing a dimension (`N`, `.size`, `.rows`, `.cols`, positive `IntLit`)
+	constInt   *int             // non-nil on compile-time integer literals
+	subULPLit  *subULPLitOrigin // non-nil when backed by a positive float literal `0 < val < 1e-7`
 }
 
 type layVarEnv struct {
@@ -78,6 +79,17 @@ type layBodyChecker struct {
 	lamSpecLits      map[*Expr]*layFloatMeta
 	lamSpecConsts    map[*Expr]LayType
 	lamSpecCalls     map[*Expr]lamCallSpecRecord
+
+	// Performance lint metadata (`PERF_F32_SUB_ULP_TOL`):
+	sig             *scalaLayDefSig
+	declLabel       string
+	declKey         string
+	declIsKernel    bool
+	skipPerfHints   bool
+	lamMethodOrder  []string
+	activeLocalVals map[string]Expr
+	safeSubULPCmps  map[*Expr]bool
+	subULPCands     []subULPCandidate
 }
 
 func (c *scalaLayChecker) newBodyChecker(pkg *scalaLayPkg, sc *scalaLayFileScope, tps []ScalaTypeParam, file string) *layBodyChecker {
@@ -150,6 +162,7 @@ func (c *scalaLayChecker) runPass1AndMonomorphize() error {
 	checkOneSig := func(sig *scalaLayDefSig) error {
 		sc := c.fileScopes[sig.decl.File]
 		bc := c.newBodyChecker(sig.pkg, sc, sig.typeParams, sig.decl.File)
+		bc.initSigPerfContext(sig, nil)
 		env := &layVarEnv{vars: map[string]layTypedVal{}}
 		// Bind bare `[M, N]` symbolic runtime dimensions as `I32` witnesses!
 		for _, tp := range sig.typeParams {
@@ -551,6 +564,7 @@ func (c *scalaLayChecker) checkLayConst(lp *scalaLayPkg, sc *scalaLayFileScope, 
 		return nil, err
 	}
 	ci.valType = got.ty.Deref()
+	ci.subULPLit = got.subULPLit
 	ci.checked = true
 	return bc, nil
 }
@@ -611,10 +625,63 @@ func (bc *layBodyChecker) verifyFloatMetasResolvedAndInRange(typeSubst map[strin
 			}
 		}
 	}
+	bc.promoteResolvedSubULPCandidates(typeSubst)
 	return nil
 }
 
+func (bc *layBodyChecker) initSigPerfContext(sig *scalaLayDefSig, typeSubst map[string]LayType) {
+	if sig == nil {
+		return
+	}
+	bc.sig = sig
+	if sig.isSynthesized || sig.isGradMember {
+		bc.skipPerfHints = true
+		return
+	}
+	if sig.decl.IsKernel {
+		bc.declLabel = sig.decl.Name
+		bc.declKey = sig.decl.Name
+		bc.declIsKernel = true
+		return
+	}
+	if sig.isInstance {
+		bc.declLabel = sig.recvHead + "." + sig.decl.Name
+	} else {
+		bc.declLabel = sig.decl.Name
+	}
+	hasUnboundTP := false
+	for _, tp := range sig.typeParams {
+		if tp.Bound != ScalaBoundDim {
+			if _, ok := typeSubst[tp.Name]; !ok {
+				hasUnboundTP = true
+				break
+			}
+		}
+	}
+	if hasUnboundTP {
+		// Uninstantiated generic `.lay` helper in Pass 1: skip sub-ULP candidate promotion so unused/imported
+		// generic helpers cannot bypass dead-definition pruning with an empty DeclKey; all live instantiations
+		// are checked in `enqueueMonoJob` with a concrete `typeSubst` and populated `bc.declKey`.
+		bc.skipPerfHints = true
+		return
+	}
+	selName, _ := bc.chk.computeMonoSelectorForSig(sig, typeSubst)
+	if sig.isInstance {
+		recv := bc.chk.mapLayReceiverToCorpusReceiver(substituteLayType(sig.recvType, typeSubst, nil))
+		bc.declKey = recv + ">>" + selName
+	} else {
+		bc.declKey = sig.pkg.modName + "." + selName
+	}
+}
+
 func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, inClosure bool) (layTypedVal, error) {
+	prevLocals, prevSafe := bc.activeLocalVals, bc.safeSubULPCmps
+	bc.activeLocalVals = cloneLocalValExprs(prevLocals)
+	bc.safeSubULPCmps = markSafeSubULPComparisons(b, prevLocals)
+	defer func() {
+		bc.activeLocalVals, bc.safeSubULPCmps = prevLocals, prevSafe
+	}()
+
 	scope := env.clone()
 	for i := range b.Assigns {
 		a := &b.Assigns[i]
@@ -643,6 +710,7 @@ func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, 
 		}
 		if a.Var != "" {
 			scope.vars[a.Var] = val
+			bc.activeLocalVals[a.Var] = a.Value
 		} else {
 			ut := val.ty.Deref()
 			if ut.Kind == LayStruct || ut.Kind == LayContainer {
@@ -654,6 +722,7 @@ func (bc *layBodyChecker) checkBody(b *Body, env *layVarEnv, expected *LayType, 
 			}
 			for j, vName := range a.TuplePat {
 				scope.vars[vName] = layTypedVal{ty: ut.Elems[j]}
+				delete(bc.activeLocalVals, vName)
 			}
 		}
 	}
@@ -677,6 +746,14 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 		return layTypedVal{ty: LayType{Kind: LayI32}, dimWitness: dw, constInt: &iv}, nil
 
 	case ExprFloat:
+		var litOrig *subULPLitOrigin
+		if isSubULPF32LitValue(e.FloatVal) {
+			f := e.File
+			if f == "" {
+				f = bc.defaultFile
+			}
+			litOrig = &subULPLitOrigin{Val: e.FloatVal, File: f, Line: e.Line, Col: e.Col}
+		}
 		switch e.FloatSuffix {
 		case 'f':
 			if err := CheckScalaFloatLiteralRange(e.FloatVal, false); err != nil {
@@ -688,7 +765,7 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 					return layTypedVal{}, bc.errAtExpr(*e, "float literal %gf has type F32, expected %s", e.FloatVal, expected.String())
 				}
 			}
-			return layTypedVal{ty: ty}, nil
+			return layTypedVal{ty: ty, subULPLit: litOrig}, nil
 
 		case 'd':
 			if err := CheckScalaFloatLiteralRange(e.FloatVal, true); err != nil {
@@ -700,7 +777,7 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 					return layTypedVal{}, bc.errAtExpr(*e, "float literal %gd has type F64, expected %s", e.FloatVal, expected.String())
 				}
 			}
-			return layTypedVal{ty: ty}, nil
+			return layTypedVal{ty: ty, subULPLit: litOrig}, nil
 
 		default:
 			m := bc.freshFloatMeta(e.File, e.Line, e.Col)
@@ -713,9 +790,9 @@ func (bc *layBodyChecker) checkExpr(e *Expr, env *layVarEnv, expected *LayType, 
 				if err != nil {
 					return layTypedVal{}, bc.errAtExpr(*e, "%w", err)
 				}
-				return layTypedVal{ty: u}, nil
+				return layTypedVal{ty: u, subULPLit: litOrig}, nil
 			}
-			return layTypedVal{ty: ty}, nil
+			return layTypedVal{ty: ty, subULPLit: litOrig}, nil
 		}
 
 	case ExprBool:
@@ -820,7 +897,7 @@ func (bc *layBodyChecker) resolveUnboundIdentExpr(e *Expr, ub string, expected *
 			}
 		}
 		*e = Expr{Kind: ExprIdent, Sym: bc.layConstSymbolName(sym.cnst), IsConst: true, File: e.File, Line: e.Line, Col: e.Col}
-		return layTypedVal{ty: sym.cnst.valType}, nil
+		return layTypedVal{ty: sym.cnst.valType, subULPLit: sym.cnst.subULPLit}, nil
 
 	case laySymLamDef:
 		if len(sym.lamDef.ParamClauses) > 0 {
@@ -890,6 +967,15 @@ func (bc *layBodyChecker) checkLambdaExpr(lam *Expr, paramTypes []LayType, env *
 			pt = u
 		}
 		childEnv.vars[pn] = layTypedVal{ty: pt}
+	}
+	prevLocals := bc.activeLocalVals
+	if len(prevLocals) > 0 && len(lam.BlockPars) > 0 {
+		trimmed := cloneLocalValExprs(prevLocals)
+		for _, pn := range lam.BlockPars {
+			delete(trimmed, pn)
+		}
+		bc.activeLocalVals = trimmed
+		defer func() { bc.activeLocalVals = prevLocals }()
 	}
 	res, err := bc.checkBody(lam.BlockBody, childEnv, expected, inClosure)
 	if err != nil {
@@ -993,6 +1079,8 @@ func (bc *layBodyChecker) checkSendExpr(e *Expr, env *layVarEnv, expected *LayTy
 // `toF32`, `toF64`, `copy` and `solves` are reserved and can't be field names.
 func scalaFieldLikePropertyName(op PrimOp) string {
 	switch op {
+	case OpToBufs:
+		return "toBufs"
 	case OpSin, OpCos, OpExp, OpSqrt, OpSize, OpRows, OpCols, OpView, OpToBuf, OpUnzipToBuf, OpSum:
 		return op.Format(DialectScala)
 	}
@@ -1147,7 +1235,7 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			return layTypedVal{}, bc.errAtExpr(base, "package %q has no member %q", qualPkg.pkgName, name)
 		}
 	} else {
-		if isForbiddenScalaTypeName(name) {
+		if isForbiddenScalaTypeName(name) && name != "Stencil6" {
 			return layTypedVal{}, bc.errAtExpr(base, "built-in type/module %q cannot be called as a constructor", name)
 		}
 		var err error
@@ -1234,6 +1322,7 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			totalNamed += cl.namedCount
 		}
 		argTypes := make([]LayType, len(allArgs))
+		argVals := make([]lamInferVal, len(allArgs))
 		for i := range allArgs {
 			av, err := bc.checkExpr(&allArgs[i], env, nil, inClosure)
 			if err != nil {
@@ -1244,6 +1333,7 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 					i+1, md.Selector, av.ty.String())
 			}
 			argTypes[i] = av.ty
+			argVals[i] = lamInferVal{ty: av.ty, constInt: av.constInt, subULPLit: av.subULPLit}
 		}
 		var callExp *LayType
 		if len(clauses) == needClauses {
@@ -1263,7 +1353,7 @@ func (bc *layBodyChecker) checkStaticSymbolCall(
 			Line:          base.Line,
 			Col:           base.Col,
 		}
-		retTy, err := bc.inferLamMethodAtSite(sym.pkg, md, false, LayType{}, argTypes, callExp, *callPtr)
+		retTy, err := bc.inferLamMethodValsAtSite(sym.pkg, md, false, LayType{}, argVals, callExp, *callPtr)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -1370,6 +1460,9 @@ func (bc *layBodyChecker) checkClassCtorCall(
 ) (layTypedVal, error) {
 	if len(clauses) == 0 {
 		return layTypedVal{}, bc.errAtExpr(base, "case class %s cannot be used as a standalone value (construct with '%s(...)')", ci.name, ci.name)
+	}
+	if ci.name == "Stencil6" {
+		bc.chk.usedStencil6 = true
 	}
 	if err := bc.chk.ensureClassResolved(ci); err != nil {
 		return layTypedVal{}, err
@@ -2031,6 +2124,7 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 			totalNamed += cl.namedCount
 		}
 		argTypes := make([]LayType, len(allArgs))
+		argVals := make([]lamInferVal, len(allArgs))
 		for i := range allArgs {
 			av, err := bc.checkExpr(&allArgs[i], env, nil, inClosure)
 			if err != nil {
@@ -2041,6 +2135,7 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 					i+1, rt.String(), mName, av.ty.String())
 			}
 			argTypes[i] = av.ty
+			argVals[i] = lamInferVal{ty: av.ty, constInt: av.constInt, subULPLit: av.subULPLit}
 		}
 		var callExp *LayType
 		if len(allClauses) == len(md.ParamClauses) {
@@ -2059,7 +2154,7 @@ func (bc *layBodyChecker) checkMemberMethodOrFieldWithRecv(
 			Col:           base.Col,
 		}
 		ownerPkg := bc.chk.findPkgByModName(md.Module)
-		retTy, err := bc.inferLamMethodAtSite(ownerPkg, md, true, rt, argTypes, callExp, *callPtr)
+		retTy, err := bc.inferLamMethodValsAtSite(ownerPkg, md, true, rt, argVals, callExp, *callPtr)
 		if err != nil {
 			return layTypedVal{}, err
 		}
@@ -2410,6 +2505,233 @@ func (bc *layBodyChecker) checkPrimSend(
 			}
 		}
 		return layTypedVal{ty: resTy}, nil
+
+	case OpToBufs:
+		if len(e.Args) >= 1 {
+			k := 1 + len(e.Args)
+			if k < 2 || k > 8 {
+				return layTypedVal{}, bc.errAtExpr(*e, "'View.toBufs' requires between 2 and 8 1D View/Buf arguments, got %d", k)
+			}
+			outBufs := make([]LayType, k)
+			var commonDim LayDimArg
+			for i := 0; i < k; i++ {
+				var ptr *Expr
+				if i == 0 {
+					ptr = e.Receiver
+				} else {
+					ptr = &e.Args[i-1]
+				}
+				av, err := bc.checkExpr(ptr, env, nil, inClosure)
+				if err != nil {
+					return layTypedVal{}, err
+				}
+				at := av.ty.Deref()
+				if at.Kind != LayView && at.Kind != LayBuf {
+					return layTypedVal{}, bc.errAtExpr(*ptr, "'View.toBufs' argument #%d must be a 1D 'View[T, N]' or 'Buf[T, N]', got '%s'", i+1, at.String())
+				}
+				if i == 0 {
+					commonDim = at.Dim
+				} else if !at.Dim.Equal(commonDim) {
+					return layTypedVal{}, bc.errAtExpr(*ptr, "'View.toBufs' dimension mismatch: argument #1 has dimension %s, argument #%d ('%s') has dimension %s",
+						commonDim.String(), i+1, at.String(), at.Dim.String())
+				}
+				el := at.Elem.Deref()
+				outBufs[i] = LayType{Kind: LayBuf, Elem: &el, Dim: commonDim}
+			}
+			resTy := LayType{Kind: LayTuple, Elems: outBufs}
+			if expected != nil {
+				if u, err := unifyLayTypes(resTy, *expected); err == nil {
+					resTy = u
+				}
+			}
+			return layTypedVal{ty: resTy}, nil
+		}
+
+		rv, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		rt := rv.ty.Deref()
+		var resTy LayType
+		switch rt.Kind {
+		case LayTuple:
+			if len(rt.Elems) < 2 || len(rt.Elems) > 8 {
+				return layTypedVal{}, bc.errAtExpr(*e, "'.toBufs' on a tuple requires 2..8 1D View/Buf elements, got %d in '%s'", len(rt.Elems), rt.String())
+			}
+			outBufs := make([]LayType, len(rt.Elems))
+			var commonDim LayDimArg
+			for i, elTy := range rt.Elems {
+				et := elTy.Deref()
+				if et.Kind != LayView && et.Kind != LayBuf {
+					return layTypedVal{}, bc.errAtExpr(*e, "'.toBufs' tuple element #%d must be a 1D 'View[T, N]' or 'Buf[T, N]', got '%s'", i+1, et.String())
+				}
+				if i == 0 {
+					commonDim = et.Dim
+				} else if !et.Dim.Equal(commonDim) {
+					return layTypedVal{}, bc.errAtExpr(*e, "'.toBufs' dimension mismatch in '%s': element #1 has dimension %s, element #%d has dimension %s",
+						rt.String(), commonDim.String(), i+1, et.Dim.String())
+				}
+				el := et.Elem.Deref()
+				outBufs[i] = LayType{Kind: LayBuf, Elem: &el, Dim: commonDim}
+			}
+			resTy = LayType{Kind: LayTuple, Elems: outBufs}
+
+		case LayView:
+			el := rt.Elem.Deref()
+			switch el.Kind {
+			case LayArr:
+				if el.ArrLen < 2 || el.ArrLen > 8 {
+					return layTypedVal{}, bc.errAtExpr(*e, "'.toBufs' on '%s' requires Arr length 2..8 (for length 1, use '.map { a => a(0) }.toBuf'), got %d",
+						rt.String(), el.ArrLen)
+				}
+				outBufs := make([]LayType, el.ArrLen)
+				for i := 0; i < el.ArrLen; i++ {
+					arrEl := el.Elem.Deref()
+					outBufs[i] = LayType{Kind: LayBuf, Elem: &arrEl, Dim: rt.Dim}
+				}
+				resTy = LayType{Kind: LayTuple, Elems: outBufs}
+
+			case LayTuple:
+				if len(el.Elems) < 2 || len(el.Elems) > 8 {
+					return layTypedVal{}, bc.errAtExpr(*e, "'.toBufs' on '%s' requires a 2..8-element tuple, got arity %d",
+						rt.String(), len(el.Elems))
+				}
+				outBufs := make([]LayType, len(el.Elems))
+				for i, te := range el.Elems {
+					tc := te
+					outBufs[i] = LayType{Kind: LayBuf, Elem: &tc, Dim: rt.Dim}
+				}
+				resTy = LayType{Kind: LayTuple, Elems: outBufs}
+
+			default:
+				return layTypedVal{}, bc.errAtExpr(*e, "'.toBufs' on a View requires 'View[Arr[T, K], N]' (2 <= K <= 8) or 'View[(T1, ..., Tk), N]' (2 <= k <= 8), got '%s'",
+					rt.String())
+			}
+
+		default:
+			return layTypedVal{}, bc.errAtExpr(*e, "'.toBufs' expects a 2..8-tuple of 1D Views/Bufs, 'View[Arr[T, K], N]' (2 <= K <= 8), or 'View[(T1, ..., Tk), N]' (2 <= k <= 8), got '%s'",
+				rt.String())
+		}
+		if expected != nil {
+			if u, err := unifyLayTypes(resTy, *expected); err == nil {
+				resTy = u
+			}
+		}
+		return layTypedVal{ty: resTy}, nil
+
+	case OpViewZip:
+		k := 1 + len(e.Args)
+		if k < 2 || k > 16 {
+			return layTypedVal{}, bc.errAtExpr(*e, "'View.zip' requires between 2 and 16 1D View/Buf arguments, got %d", k)
+		}
+		elems := make([]LayType, k)
+		var commonDim LayDimArg
+		for i := 0; i < k; i++ {
+			var ptr *Expr
+			if i == 0 {
+				ptr = e.Receiver
+			} else {
+				ptr = &e.Args[i-1]
+			}
+			av, err := bc.checkExpr(ptr, env, nil, inClosure)
+			if err != nil {
+				return layTypedVal{}, err
+			}
+			at := av.ty.Deref()
+			if at.Kind != LayView && at.Kind != LayBuf {
+				return layTypedVal{}, bc.errAtExpr(*ptr, "'View.zip' argument #%d must be a 1D 'View[T, N]' or 'Buf[T, N]', got '%s'", i+1, at.String())
+			}
+			if i == 0 {
+				commonDim = at.Dim
+			} else if !at.Dim.Equal(commonDim) {
+				return layTypedVal{}, bc.errAtExpr(*ptr, "'View.zip' dimension mismatch: argument #1 has dimension %s, argument #%d ('%s') has dimension %s",
+					commonDim.String(), i+1, at.String(), at.Dim.String())
+			}
+			elems[i] = at.Elem.Deref()
+		}
+		tup := LayType{Kind: LayTuple, Elems: elems}
+		resTy := LayType{Kind: LayView, Elem: &tup, Dim: commonDim}
+		if expected != nil {
+			if u, err := unifyLayTypes(resTy, *expected); err == nil {
+				resTy = u
+			}
+		}
+		return layTypedVal{ty: resTy}, nil
+
+	case OpViewMap:
+		k := len(e.Args)
+		if k < 2 || k > 16 {
+			return layTypedVal{}, bc.errAtExpr(*e, "'View.map' requires between 2 and 16 1D View/Buf arguments, got %d", k)
+		}
+		elems := make([]LayType, k)
+		var commonDim LayDimArg
+		for i := 0; i < k; i++ {
+			var ptr *Expr
+			if i == 0 {
+				ptr = e.Receiver
+			} else {
+				ptr = &e.Args[i-1]
+			}
+			av, err := bc.checkExpr(ptr, env, nil, inClosure)
+			if err != nil {
+				return layTypedVal{}, err
+			}
+			at := av.ty.Deref()
+			if at.Kind != LayView && at.Kind != LayBuf {
+				return layTypedVal{}, bc.errAtExpr(*ptr, "'View.map' argument #%d must be a 1D 'View[T, N]' or 'Buf[T, N]', got '%s'", i+1, at.String())
+			}
+			if i == 0 {
+				commonDim = at.Dim
+			} else if !at.Dim.Equal(commonDim) {
+				return layTypedVal{}, bc.errAtExpr(*ptr, "'View.map' dimension mismatch: argument #1 has dimension %s, argument #%d ('%s') has dimension %s",
+					commonDim.String(), i+1, at.String(), at.Dim.String())
+			}
+			elems[i] = at.Elem.Deref()
+		}
+		var expOutElem *LayType
+		if expected != nil {
+			ed := expected.Deref()
+			if ed.Kind == LayView && ed.Dim.Equal(commonDim) {
+				expOutElem = ed.Elem
+			}
+		}
+		inTup := LayType{Kind: LayTuple, Elems: elems}
+		outEl, err := bc.checkLambdaExpr(&e.Args[k-1], []LayType{inTup}, env, expOutElem, true)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if !outEl.IsValueType() {
+			return layTypedVal{}, bc.errAtExpr(e.Args[k-1], "'View.map' closure must return a per-thread value type, got '%s'", outEl.String())
+		}
+		return layTypedVal{ty: LayType{Kind: LayView, Elem: &outEl, Dim: commonDim}}, nil
+
+	case OpStencil6:
+		rv, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		rt := rv.ty.Deref()
+		if rt.Kind != LayBuf && rt.Kind != LayView {
+			return layTypedVal{}, bc.errAtExpr(*e, "'.stencil6' expects a 1D 'Buf[T, N]' or 'View[T, N]' receiver, got '%s'", rt.String())
+		}
+		i3Ty := LayType{Kind: LayTuple, Elems: []LayType{{Kind: LayI32}, {Kind: LayI32}, {Kind: LayI32}}}
+		dimsV, err := bc.checkExpr(&e.Args[0], env, &i3Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(dimsV.ty, i3Ty); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'.stencil6' dims must have type '(I32, I32, I32)', got '%s'", dimsV.ty.String())
+		}
+		haloV, err := bc.checkExpr(&e.Args[1], env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if haloV.ty.Deref().Kind != LayHalo {
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'.stencil6' halo argument must be 'Halo.Periodic' or 'Halo.Zero', got '%s'", haloV.ty.String())
+		}
+		bc.chk.usedStencil6 = true
+		stTy := makeBuiltinStencil6LayType(rt.Elem.Deref())
+		return layTypedVal{ty: LayType{Kind: LayView, Elem: &stTy, Dim: rt.Dim}}, nil
 
 	case OpZip:
 		rv, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
@@ -2850,6 +3172,7 @@ func (bc *layBodyChecker) checkPrimSend(
 		if _, err := unifyLayTypes(tv.ty, leafPrec); err != nil {
 			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'.solves' resTol must match receiver float precision '%s', got '%s'", leafPrec.String(), tv.ty.String())
 		}
+		bc.maybeRecordSubULPSolves(e, tv.subULPLit, leafPrec, false, *e)
 		rTy, err := bc.checkLambdaExpr(&e.Args[1], []LayType{xt}, env, &xt, true)
 		if err != nil {
 			return layTypedVal{}, err
@@ -3012,6 +3335,91 @@ func (bc *layBodyChecker) checkPrimSend(
 			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'Solver.converge' step closure must return '(%s, F64)', got '%s'", xt.String(), stepOut.String())
 		}
 		return layTypedVal{ty: xt}, nil
+
+	case OpLaySolves:
+		xv, err := bc.checkExpr(e.Receiver, env, expected, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		xt := xv.ty.Deref()
+		if xt.HasView() {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.solves' state cannot be an unmaterialized 'View' ('%s')", xt.String())
+		}
+		if !layTypeIsPureFloatSolvesState(xt) {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.solves' state must have pure-float leaves (buffers, tuples, scalars, or containers without I32/Bool fields), got '%s'", xt.String())
+		}
+		f64Ty := LayType{Kind: LayF64}
+		i32Ty := LayType{Kind: LayI32}
+		tolV, err := bc.checkExpr(&e.Args[0], env, &f64Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(tolV.ty, f64Ty); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'Solver.solves' resTol must have type F64, got '%s'", tolV.ty.String())
+		}
+		maxV, err := bc.checkExpr(&e.Args[1], env, &i32Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(maxV.ty, i32Ty); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'Solver.solves' maxIters must have type I32, got '%s'", maxV.ty.String())
+		}
+		resOut, err := bc.checkLambdaExpr(&e.Args[2], []LayType{xt}, env, &xt, false)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		u, err := unifyLayTypes(resOut, xt)
+		if err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'Solver.solves' residual closure must return '%s', got '%s'", xt.String(), resOut.String())
+		}
+		return layTypedVal{ty: u}, nil
+
+	case OpLayLoop:
+		s0v, err := bc.checkExpr(e.Receiver, env, expected, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		st := s0v.ty.Deref()
+		if st.HasView() {
+			return layTypedVal{}, bc.errAtExpr(*e.Receiver, "'Solver.loop' state cannot be an unmaterialized 'View' ('%s')", st.String())
+		}
+		i32Ty := LayType{Kind: LayI32}
+		stepsV, err := bc.checkExpr(&e.Args[0], env, &i32Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if _, err := unifyLayTypes(stepsV.ty, i32Ty); err != nil {
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'Solver.loop' steps must have type I32, got '%s'", stepsV.ty.String())
+		}
+		cpV, err := bc.checkExpr(&e.Args[1], env, &i32Ty, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		if cpV.constInt == nil || *cpV.constInt < 1 {
+			return layTypedVal{}, bc.errAtExpr(e.Args[1], "'Solver.loop' checkpoints must be a compile-time integer literal >= 1")
+		}
+		lam := &e.Args[2]
+		if lam.Kind != ExprBlock || lam.BlockBody == nil {
+			return layTypedVal{}, bc.errAtExpr(*lam, "expected lambda block '{ st => ... }' or '{ (st, k) => ... }'")
+		}
+		var paramTys []LayType
+		switch len(lam.BlockPars) {
+		case 1:
+			paramTys = []LayType{st}
+		case 2:
+			paramTys = []LayType{st, i32Ty}
+		default:
+			return layTypedVal{}, bc.errAtExpr(*lam, "'Solver.loop' step closure expects 1 parameter '{ st => ... }' or 2 parameters '{ (st, k) => ... }', got %d", len(lam.BlockPars))
+		}
+		stepOut, err := bc.checkLambdaExpr(lam, paramTys, env, &st, false)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		u, err := unifyLayTypes(stepOut, st)
+		if err != nil {
+			return layTypedVal{}, bc.errAtExpr(*lam, "'Solver.loop' step closure must return '%s', got '%s'", st.String(), stepOut.String())
+		}
+		return layTypedVal{ty: u}, nil
 
 	case OpEvolve, OpEvolveCheckpointed:
 		var s0Exp *LayType
@@ -3323,9 +3731,11 @@ func (bc *layBodyChecker) checkPrimSend(
 			return layTypedVal{}, err
 		}
 		rt := rv.ty.Deref()
-		if _, err := unifyBinaryNumericOp(OpAdd, lt, rt); err != nil {
+		numTy, err := unifyBinaryNumericOp(OpAdd, lt, rt)
+		if err != nil {
 			return layTypedVal{}, bc.errAtExpr(*e, "in '%s': %s", op.Format(DialectScala), err.Error())
 		}
+		bc.maybeRecordSubULPComparison(e, op, lv.subULPLit, rv.subULPLit, numTy, false, *e)
 		return layTypedVal{ty: LayType{Kind: LayBool}}, nil
 
 	case OpEq, OpNe:

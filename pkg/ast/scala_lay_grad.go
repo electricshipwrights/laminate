@@ -2155,7 +2155,7 @@ func (bc *layBodyChecker) tryCheckQualifiedGradOrCotCall(
 
 	// Pattern 1: `X.member(...)` where `X` is an unbound top-level identifier (not a package alias).
 	if ub, isUnbound := unpackUnboundScalaIdent(recv); isUnbound {
-		if _, isAlias := bc.scope.pkgAliases[ub]; !isAlias && !isForbiddenScalaTypeName(ub) {
+		if _, isAlias := bc.scope.pkgAliases[ub]; !isAlias && (!isForbiddenScalaTypeName(ub) || ub == "Stencil6") {
 			if sym, err := bc.scope.lookup(ub); err == nil {
 				ownerSym = sym
 				ownerLabel = ub
@@ -2167,7 +2167,7 @@ func (bc *layBodyChecker) tryCheckQualifiedGradOrCotCall(
 	// Pattern 2: `X[T].member(...)` (explicit type application on `X` before `.fwd`/`.bwd`/`.vjp`).
 	if !matched && recv.Kind == ExprSend && recv.SendKind == SendValue && len(recv.Keywords) == 1 && recv.Keywords[0] == "\x00tapp" && recv.Receiver != nil {
 		if ub, isUnbound := unpackUnboundScalaIdent(*recv.Receiver); isUnbound {
-			if _, isAlias := bc.scope.pkgAliases[ub]; !isAlias && !isForbiddenScalaTypeName(ub) {
+			if _, isAlias := bc.scope.pkgAliases[ub]; !isAlias && (!isForbiddenScalaTypeName(ub) || ub == "Stencil6") {
 				if sym, err := bc.scope.lookup(ub); err == nil {
 					ownerSym = sym
 					ownerLabel = ub
