@@ -1,16 +1,29 @@
 # Laminate
 
-Laminate is a small Scala-flavored language for numerical kernels, and `lam` is its compiler. It compiles packages to C99 and Apple Metal compute shaders, synthesizes reverse-mode gradients for `@grad` functions, generates Swift 6 bindings, and checks backends against each other and gradients against finite differences.
+A small Scala-like language for numerical kernels targeting C99 and Apple Metal, with built-in reverse-mode gradients — paired with **[Lam Studio](https://electricshipwrights.github.io/laminate/studio.html)**, a native macOS Metal workbench for running simulations, viewing 3D CAD and volumetric fields, and collaborating with AI coding agents over MCP.
 
-It is aimed at simulation, computational geometry, and shape optimization. The language surface is kept small and verification is built into the CLI so that both people and coding agents can write and test kernels reliably.
+**[Language Overview](https://electricshipwrights.github.io/laminate/)** · **[Lam Studio Guide](https://electricshipwrights.github.io/laminate/studio.html)** · **[Language Spec](docs/language.md)** · **[laminate-physics](https://github.com/electricshipwrights/laminate-physics)**
 
 > Laminate is under active development; the language and generated APIs may still change.
 
-## Example
+---
 
-A Laminate package is a pair of files: a **ply** (`.lam`) for per-element math, and a **layup** (`.lay`) for concrete types and buffer operations. Here is a 3D spring network that computes total elastic potential energy over a mesh of nodes and springs.
+## Two kinds of file
 
-`springs.lam` has no type annotations, so the same definitions specialize to `F32` or `F64`:
+A Laminate package is a pair of files with the same name in the same directory: a **ply** (`.lam`) for untyped, precision-polymorphic per-thread math, and a **layup** (`.lay`) for concrete types, buffer stages, and `@grad` kernels. Both use pure expression syntax — no `var`, no `while`, and no recursion — so every program compiles to a static graph the compiler can inline, specialize, and differentiate.
+
+| | `.lam` (ply) | `.lay` (layup) |
+|---|---|---|
+| **Holds** | Per-thread math: value types, methods, helpers, constant tables | Stages over buffers, exported `kernel def`s, `@grad` declarations |
+| **Types** | None written; precision is decided at each call site | Required on every header (`F32`, `F64`, `I32`, `Bool`, `Arr`, `View`, `Buf`, `Buf2D`) |
+| **Loops** | Fixed-size (`foldLeft`, `scan`, `map`) | Runtime-sized `[N]` (`map`, `fold`, `sum`, `reduce2d`, `tabulate2d`, `shift3d`) |
+| **Memory** | Registers only | Explicit in the types (`View` = fused, `Buf` = materialized) |
+
+### Example
+
+Here is a 3D spring network that computes total elastic potential energy over runtime-sized buffers of nodes and springs.
+
+`springs.lam` (untyped per-element math):
 
 ```scala
 package springs
@@ -27,7 +40,7 @@ case class Spring(a, b, restLength, stiffness) {
 }
 ```
 
-`springs.lay` fixes the field types of `Spring` and defines the kernel over runtime-sized buffers:
+`springs.lay` (typed kernel):
 
 ```scala
 package springs
@@ -47,144 +60,95 @@ kernel def totalEnergy[N, M](
 }
 ```
 
-`N` and `M` are runtime dimensions, so one compiled kernel handles any number of nodes and springs. `.view` fuses the per-spring map into `.sum` without allocating an intermediate buffer. `@grad` synthesizes the reverse-mode derivative with respect to the floating-point inputs: node gradients are scatter-added back onto shared vertices (giving the negative net force on each node), and integer fields (`a`, `b`) are omitted from the synthesized `Spring.Cot` cotangent struct.
+`.view` fuses the per-spring map into `.sum` with zero intermediate allocation. `@grad` synthesizes the reverse-mode derivative (`totalEnergy.fwd`, `totalEnergy.bwd`, `totalEnergy.vjp`): node gradients scatter-add cleanly back onto shared vertices, and integer fields (`a`, `b`) are omitted from the synthesized cotangent struct.
 
-## Try it
+---
 
-Install `lam` (requires Go 1.23.3 or newer):
+## Views, buffers, gradients & faults
+
+- **Cost is in the type:** `View[T, N]` is lazy and costs nothing (`buf.view`, `zip`, `map`, `shift3d`); `Buf[T, N]` is materialized memory written by a GPU dispatch (`.toBuf`, `buf.map`, `tabulate2d`). `lam stats` reports static and dynamic dispatch counts and memory traffic.
+- **Generated gradients (`@grad`):** Mark any `.lay` function `@grad` to get `f.fwd`, `f.bwd`, `f.vjp`, `f.Tape`, and `f.Grad`, inspectable via `lam grad` and verified against central finite differences via `lam check -grad`. Custom derivatives (`grad f { ... }`) and implicit differentiation (`x.solves(tol) { ... }`) are supported too.
+- **Differentiable solvers:** Dense `Solver.luSolve`, matrix-free `Solver.pcg` and `Solver.bicgstab`, implicit fixed-point `Solver.converge`, deterministic `scatterAdd`, and checkpointed time stepping via `Solver.evolve`.
+- **Four backends:** **VM** (interpreter), **C99** (`clang -O3`, 64-bit reference), **c-emu** (CPU emulation of Metal's `df64` 2-limb float arithmetic), and **Metal** (Apple GPUs). `lam check -backend all` cross-checks all four for agreement, bit-identical repeatability, and matching faults.
+- **No traps, no silent NaNs:** Divide-by-zero, domain errors, non-finite values, out-of-bounds indexing, and non-convergent solves set flags in a shared 32-bit `fault_bits` word (`DIV_ZERO`, `DOMAIN`, `NONFINITE`, `OOB`, `NOCONVERGE`). Guarded branches (`select`, `&&`, `||`) only record faults on the chosen arm.
+
+---
+
+## Lam Studio (macOS Metal & MCP Workbench)
+
+**[Lam Studio](https://electricshipwrights.github.io/laminate/studio.html)** is a native Apple Silicon macOS app bundling `lam`, the Metal runtime, and the precompiled solver suite from [laminate-physics](https://github.com/electricshipwrights/laminate-physics). Connect Claude Code, Codex, agy, or Cursor over MCP to run GPU simulations, optimize shapes with `@grad`, inspect 3D CAD meshes and 2D/3D fields, stream live plots, and export STL, PNG, or H.264 MP4.
+
+```bash
+curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash
+open -a "Lam Studio"
+```
+
+See the **[Lam Studio Getting Started guide](https://electricshipwrights.github.io/laminate/studio.html)** for setup and walkthroughs, or [`runtime/README.md`](runtime/README.md) for building from source and headless mode.
+
+---
+
+## Quickstart (`lam` CLI)
+
+Install `lam` (requires Go 1.23+):
 
 ```bash
 go install github.com/electricshipwrights/laminate/cmd/lam@latest
 ```
 
-Save the two files above and add a test case in `problems.json`:
-
-```json
-[
-  {
-    "id": "totalEnergy",
-    "tests": [
-      {
-        "in": [
-          [
-            { "x": 0.0, "y": 0.0, "z": 0.0 },
-            { "x": 2.0, "y": 0.0, "z": 0.0 },
-            { "x": 2.0, "y": 3.0, "z": 0.0 }
-          ],
-          [
-            { "a": 0, "b": 1, "restLength": 1.0, "stiffness": 2.0 },
-            { "a": 1, "b": 2, "restLength": 1.0, "stiffness": 3.0 }
-          ]
-        ],
-        "out": 7.0
-      }
-    ]
-  }
-]
-```
-
-Run the test in the built-in interpreter (no external toolchain required):
-
-```bash
-lam check -corpus springs.lay -problems problems.json -all
-```
-
-On macOS with Xcode or Command Line Tools installed, you can also verify gradients against finite differences and compare all backends (VM, C99, `c-emu`, and Metal):
-
-```bash
-lam check -corpus springs.lay -problems problems.json -all -grad -backend all
-```
-
-### Call it from Swift
-
-```bash
-lam compile -target swift -out Generated springs.lay
-```
-
-Add the generated files to a Swift 6 target:
-
-```swift
-let kernels = try SpringsKernels()
-let nodes = [
-    SpringsKernels.Vec3<Float>(x: 0, y: 0, z: 0),
-    SpringsKernels.Vec3<Float>(x: 2, y: 0, z: 0),
-    SpringsKernels.Vec3<Float>(x: 2, y: 3, z: 0),
-]
-let springs = [
-    Spring(a: 0, b: 1, restLength: 1, stiffness: 2),
-    Spring(a: 1, b: 2, restLength: 1, stiffness: 3),
-]
-
-let energy = try kernels.totalEnergy(nodes: nodes, springs: springs)            // 7.0
-let grad = try kernels.totalEnergy.vjp(nodes: nodes, springs: springs, dOut: 1)
-// grad.nodes[1] == Vec3(x: 2, y: -6, z: 0)
-// grad.springs[0] == Spring.Cot(restLength: -2, stiffness: 0.5)
-```
-
-### Generate C and Metal
-
-```bash
-lam compile -corpus springs.lay -entry totalEnergy -out build
-```
-
-This writes `kernel.h`, `kernel.c`, and `kernel.metal`, along with standalone benchmark harnesses (`bench_c` and `bench_metal`).
-
-The C99 backend parallelizes across CPU cores using Grand Central Dispatch on macOS; on Linux, compile with `-fopenmp` or `-pthread -DLAM_USE_PTHREADS`. Set `LAM_THREADS` to control the thread count.
-
-## Language overview
-
-- **Value types:** `case class`es, tuples, and fixed-size arrays (`Arr`) that compile to flat registers with no heap allocation or runtime objects.
-- **Buffers and views:** 1D (`Buf`) and 2D (`Buf2D`) runtime-sized buffers, paired with lazy `View`s to control kernel fusion vs. materialized stages.
-- **Parallel operations:** `map`, `zip`, `sum`, `fold`, `reduce2d`, `tabulate2d`, deterministic `scatterAdd`, and 3D stencils (`shift3d`) with periodic or zero boundaries.
-- **Differentiable solvers:** dense LU (`luSolve`), matrix-free `pcg` and `bicgstab`, implicit fixed-point iteration (`converge`), and checkpointed time stepping (`evolve`).
-- **Double precision on Metal:** `F64` is emulated on the GPU using 2-limb (`df64`) 32-bit float pairs.
-- **Explicit faults:** division by zero, domain errors, non-finite values, out-of-bounds reads, and non-convergent solvers are returned to the caller via a fault bitmask.
-
-## The `lam` CLI
-
-| Command | Description |
-|---|---|
-| `lam check` | Type-checks a package and runs tests, optionally across backends and with finite-difference gradient checks |
-| `lam compile` | Generates C99 and Metal, or Swift 6 bindings with `-target swift` |
-| `lam grad` | Prints the synthesized reverse-mode gradient code for inspection |
-| `lam stats` | Reports static/dynamic op counts, GPU dispatches, and memory usage |
-| `lam primitives` | Lists built-in operations and their `@grad` support |
-
-Run `lam <command> -h` for options.
-
-### Platform support
-
-| | macOS | Linux |
-|---|:---:|:---:|
-| Compiler and interpreter | ✓ | ✓ |
-| C99 backend (requires a C compiler) | ✓ | ✓ |
-| Metal backend and running Swift bindings | ✓ | – |
-
-## Documentation and examples
-
-- **[Lam Studio Manual](https://electricshipwrights.github.io/laminate/studio.html):** native macOS Metal physics, CAD & MCP workbench (`Lam Studio.app`) with 25 bundled `laminate-physics` solvers.
-- **Examples:** [`examples/stencil3d`](examples/stencil3d/) (3D periodic heat diffusion) and [`examples/geometry`](examples/geometry/) (polygon area, Gaussian quadrature, wave spectra, and differentiable root-finding).
-- **[Language specification](docs/language.md):** syntax, type rules, fusion semantics, and gradient behavior.
-- **[laminate-physics](https://github.com/electricshipwrights/laminate-physics):** larger simulations written in Laminate, including hydrodynamics, turbulence, and two-phase flow.
-
-## Development
+Or build from a local checkout and run the included examples:
 
 ```bash
 git clone https://github.com/electricshipwrights/laminate
 cd laminate
 go build -o lam ./cmd/lam
 go test ./...
+
+# List .lam and .lay primitives and their @grad support
+./lam primitives
+
+# Check examples across all backends, including finite-difference gradient checks
+./lam check -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json -all -grad -backend all
+./lam check -corpus examples/geometry/geometry.lay -problems examples/geometry/problems.json -all -grad -backend all
+
+# Inspect dispatches & memory traffic, or print the synthesized gradient
+./lam stats -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json
+./lam grad -word heatStep examples/stencil3d/heat3d.lay
+
+# Compile to C99 + Metal, Swift 6 bindings, or a Lam Studio .lamp bundle
+./lam compile -corpus examples/stencil3d/heat3d.lay -entry heatStep -out /tmp/heat3d
+./lam compile -target swift -corpus examples/stencil3d/heat3d.lay -out /tmp/heat3d_swift
+./lam compile -target lamp -bundle heat3d -out /tmp/heat3d.lamp examples/stencil3d/heat3d.lay
 ```
 
-Tests that require Metal or Swift are skipped where unavailable.
+| Command | Description |
+|---|---|
+| `lam check` | Type-check a package and run tests across backends and against finite-difference gradients |
+| `lam compile` | Generate C99 + Metal, Swift 6 bindings (`-target swift`), or `.lamp` bundles (`-target lamp`) |
+| `lam grad` | Print synthesized reverse-mode gradient code |
+| `lam stats` | Report static and dynamic dispatch counts and memory traffic |
+| `lam primitives` | List built-in operations and `@grad` support |
+
+### Platform support
+
+| | macOS | Linux |
+|---|:---:|:---:|
+| Compiler and interpreter (`lam`) | ✓ | ✓ |
+| C99 backend (requires a C compiler) | ✓ | ✓ |
+| Metal backend, Swift 6 bindings, and Lam Studio | ✓ | – |
+
+---
+
+## Repository layout
 
 | Directory | Contents |
 |---|---|
-| [`cmd/lam`](cmd/lam/) | Command-line tool |
+| [`cmd/lam`](cmd/lam/) | `lam` CLI |
 | [`pkg/ast`](pkg/ast/) | Parsers, package loader, and type checker |
-| [`pkg/lam`](pkg/lam/) | Interpreter, automatic differentiation, code generation, and verification |
+| [`pkg/lam`](pkg/lam/) | Interpreter, `@grad` differentiation, code generation, and verification |
+| [`runtime`](runtime/) | Native macOS Metal runtime (`LamCore` & `lam-stage` / Lam Studio) |
 | [`stdlib`](stdlib/) | Bundled standard library (`math`, `complex`, `vec3`, `pegasus`) |
-| [`examples`](examples/) | Example packages with test fixtures |
+| [`examples`](examples/) | Example packages (`stencil3d`, `geometry`) with test fixtures |
+| [`docs`](docs/) | GitHub Pages site (`index.html`, `studio.html`) and [language specification](docs/language.md) |
 
 ## License
 
