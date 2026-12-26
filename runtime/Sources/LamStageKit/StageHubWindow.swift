@@ -352,6 +352,9 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let root = HubDropRootView(frame: window.contentLayoutRect) { [weak self] urls in
             self?.handleDroppedOrSelectedURLs(urls)
         }
+        root.appearance = NSAppearance(named: .darkAqua)
+        root.wantsLayer = true
+        root.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0).cgColor
         root.autoresizingMask = [.width, .height]
         window.contentView = root
 
