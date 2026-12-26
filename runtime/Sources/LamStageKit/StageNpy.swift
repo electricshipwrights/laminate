@@ -345,9 +345,9 @@ public enum StageBufferInspector {
 // MARK: - Format-v2 laminate-physics SDF Brick Loader
 
 public enum StageBrickLoader {
-    public static func loadTwoLevelBrick(basePath rawPath: String, buffers: LamBufferTable) throws -> [String: Any] {
+    public static func loadTwoLevelBrick(basePath rawPath: String, jsonPathOverride: String? = nil, buffers: LamBufferTable) throws -> [String: Any] {
         let base = rawPath.hasSuffix(".json") ? String(rawPath.dropLast(5)) : rawPath
-        let jsonPath = try buffers.resolveApprovedPath(base + ".json")
+        let jsonPath = try buffers.resolveApprovedPath(jsonPathOverride ?? (base + ".json"))
         guard let metaData = FileManager.default.contents(atPath: jsonPath),
               let meta = try JSONSerialization.jsonObject(with: metaData) as? [String: Any] else {
             throw LamHostError.notFound("Could not read SDF brick metadata at '\(jsonPath)'")

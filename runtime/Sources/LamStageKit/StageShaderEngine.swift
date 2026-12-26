@@ -101,6 +101,7 @@ public struct StageShaderLampManifest: Codable, Sendable {
     public let animate: Bool
     public let idleSamples: Int
     public let defaultUniforms: [Float]
+    public let fileAssociations: [LampFileAssociation]?
 
     public init(
         bundleName: String,
@@ -110,7 +111,8 @@ public struct StageShaderLampManifest: Codable, Sendable {
         exposure: Float = 1.0,
         animate: Bool = false,
         idleSamples: Int = 8,
-        defaultUniforms: [Float] = []
+        defaultUniforms: [Float] = [],
+        fileAssociations: [LampFileAssociation]? = nil
     ) {
         self.schemaVersion = 1
         self.kind = "msl_shader"
@@ -122,6 +124,7 @@ public struct StageShaderLampManifest: Codable, Sendable {
         self.animate = animate
         self.idleSamples = max(1, min(64, idleSamples))
         self.defaultUniforms = defaultUniforms
+        self.fileAssociations = fileAssociations
     }
 }
 
@@ -341,6 +344,7 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         animate: Bool = false,
         idleSamples: Int = 8,
         defaultUniforms: [Float] = [],
+        fileAssociations: [LampFileAssociation]? = nil,
         precompileArchive: Bool = true,
         outDir: URL
     ) throws -> StageLoadedShaderLamp {
@@ -373,7 +377,8 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
             exposure: exposure,
             animate: animate,
             idleSamples: idleSamples,
-            defaultUniforms: defaultUniforms
+            defaultUniforms: defaultUniforms,
+            fileAssociations: fileAssociations
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -411,6 +416,7 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         animate: Bool = false,
         idleSamples: Int = 8,
         defaultUniforms: [Float] = [],
+        fileAssociations: [LampFileAssociation]? = nil,
         outDir: URL
     ) throws -> StageLoadedShaderLamp {
         let srcURL = URL(fileURLWithPath: metallibPath)
@@ -437,7 +443,8 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
             exposure: exposure,
             animate: animate,
             idleSamples: idleSamples,
-            defaultUniforms: defaultUniforms
+            defaultUniforms: defaultUniforms,
+            fileAssociations: fileAssociations
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -475,6 +482,9 @@ public final class StageShaderLampRegistry: @unchecked Sendable {
         let manifest = try JSONDecoder().decode(StageShaderLampManifest.self, from: mfData)
         guard manifest.kind == "msl_shader" else {
             throw LamHostError.invalidRequest("'\(canonDir)' is not an msl_shader .lamp bundle")
+        }
+        if let assocs = manifest.fileAssociations, !assocs.isEmpty {
+            try StageFileProviderRegistry.validateAssociationsStatic(assocs, bundleDir: canonDir)
         }
 
         let toneMap = StageToneMapMode(rawValue: manifest.toneMap) ?? .aces

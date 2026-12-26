@@ -135,12 +135,33 @@ public struct StageConfig: Sendable {
 
 public struct StageLoadedLampSummary: Sendable {
     public let name: String
-    public let kind: String // "laminate" | "msl_shader"
+    public let kind: String // "laminate" | "msl_shader" | "file_provider"
     public let detail: String
     public let sourceDirectory: String?
     public let kernels: [String]
     public let stageCount: Int
     public let isPrecompiled: Bool
+    public let fileExtensions: [String]
+
+    public init(
+        name: String,
+        kind: String,
+        detail: String,
+        sourceDirectory: String?,
+        kernels: [String],
+        stageCount: Int,
+        isPrecompiled: Bool,
+        fileExtensions: [String] = []
+    ) {
+        self.name = name
+        self.kind = kind
+        self.detail = detail
+        self.sourceDirectory = sourceDirectory
+        self.kernels = kernels
+        self.stageCount = stageCount
+        self.isPrecompiled = isPrecompiled
+        self.fileExtensions = fileExtensions
+    }
 
     public func toDictionary() -> [String: Any] {
         var d: [String: Any] = [
@@ -152,6 +173,7 @@ public struct StageLoadedLampSummary: Sendable {
             "precompiled": isPrecompiled,
         ]
         if let sourceDirectory { d["pluginDir"] = sourceDirectory }
+        if !fileExtensions.isEmpty { d["fileExtensions"] = fileExtensions }
         return d
     }
 }
@@ -204,6 +226,7 @@ public final class StageController: @unchecked Sendable {
     public let commandQueue: MTLCommandQueue
     public let loader: LamPluginLoader
     public let shaderLamps: StageShaderLampRegistry
+    public let fileProviders = StageFileProviderRegistry()
     public let captures: StageCaptureStore
     public let progress: StageProgressTracker
     public let watcher: StageFileWatcher
@@ -266,10 +289,14 @@ public final class StageController: @unchecked Sendable {
                 guard lower.hasSuffix(".lamp") || lower.hasSuffix(".lamplugin") else { continue }
                 let fullPath = (dir as NSString).appendingPathComponent(item)
                 do {
-                    if StageShaderLampRegistry.isShaderLamp(directory: fullPath) {
-                        _ = try self.shaderLamps.loadShaderLamp(directory: fullPath)
+                    if StageFileProviderRegistry.isFileProviderLamp(directory: fullPath) {
+                        _ = try self.fileProviders.loadFileProviderLamp(directory: fullPath)
+                    } else if StageShaderLampRegistry.isShaderLamp(directory: fullPath) {
+                        let s = try self.shaderLamps.loadShaderLamp(directory: fullPath)
+                        try? self.fileProviders.registerFromBundleDirectory(bundleName: s.name, bundleKind: "msl_shader", directory: s.sourceDirectory, explicitAssociations: s.manifest.fileAssociations)
                     } else {
-                        _ = try self.loader.loadPlugin(directory: fullPath)
+                        let b = try self.loader.loadPlugin(directory: fullPath)
+                        try? self.fileProviders.registerFromBundleDirectory(bundleName: b.name, bundleKind: "laminate", directory: b.sourceDirectory)
                     }
                 } catch {
                     fputs("[lam-studio] warning: skipping plugin \(item): \(error.localizedDescription)\n", stderr)
@@ -279,10 +306,14 @@ public final class StageController: @unchecked Sendable {
 
         // Explicit --plugin paths load last so they can override bundled plugins.
         for p in config.pluginPaths {
-            if StageShaderLampRegistry.isShaderLamp(directory: p) {
-                _ = try self.shaderLamps.loadShaderLamp(directory: p)
+            if StageFileProviderRegistry.isFileProviderLamp(directory: p) {
+                _ = try self.fileProviders.loadFileProviderLamp(directory: p)
+            } else if StageShaderLampRegistry.isShaderLamp(directory: p) {
+                let s = try self.shaderLamps.loadShaderLamp(directory: p)
+                try self.fileProviders.registerFromBundleDirectory(bundleName: s.name, bundleKind: "msl_shader", directory: s.sourceDirectory, explicitAssociations: s.manifest.fileAssociations)
             } else {
-                _ = try self.loader.loadPlugin(directory: p)
+                let b = try self.loader.loadPlugin(directory: p)
+                try self.fileProviders.registerFromBundleDirectory(bundleName: b.name, bundleKind: "laminate", directory: b.sourceDirectory)
             }
         }
         self._envInfo = StageEnvironment.discover(
@@ -291,7 +322,11 @@ public final class StageController: @unchecked Sendable {
             allowRoots: self.buffers.currentApprovedRoots(),
             allowAllFiles: config.allowAllFiles,
             socketPath: config.socketPath,
-            loadedBundles: (self.loader.allBundles().map { $0.name } + self.shaderLamps.allShaderLamps().map { $0.name }).sorted()
+            loadedBundles: (
+                self.loader.allBundles().map { $0.name }
+                + self.shaderLamps.allShaderLamps().map { $0.name }
+                + self.fileProviders.allFileProviderLamps().map { $0.name }
+            ).sorted()
         )
         // Track user-supplied project roots (excluding internal temp/cache roots)
         let ignored = Set([
@@ -313,10 +348,13 @@ public final class StageController: @unchecked Sendable {
     // MARK: - Interactive Workspace Folders & Files (Hub UI + Agent Visibility)
 
     public func listLoadedLamps() -> [StageLoadedLampSummary] {
+        let computeBundles = loader.allBundles()
+        let shaderBundles = shaderLamps.allShaderLamps()
         var out: [StageLoadedLampSummary] = []
-        for b in loader.allBundles() {
+        for b in computeBundles {
             let ks = b.manifest.kernelOrder
             let preview = ks.prefix(3).joined(separator: ", ") + (ks.count > 3 ? ", …" : "")
+            let exts = fileProviders.extensionsSummary(forBundle: b.name, loadedComputeBundles: computeBundles, loadedShaderLamps: shaderBundles)
             out.append(StageLoadedLampSummary(
                 name: b.name,
                 kind: "laminate",
@@ -324,10 +362,12 @@ public final class StageController: @unchecked Sendable {
                 sourceDirectory: b.sourceDirectory,
                 kernels: ks,
                 stageCount: b.stageCount,
-                isPrecompiled: b.isPrecompiled
+                isPrecompiled: b.isPrecompiled,
+                fileExtensions: exts
             ))
         }
-        for s in shaderLamps.allShaderLamps() {
+        for s in shaderBundles {
+            let exts = fileProviders.extensionsSummary(forBundle: s.name, loadedComputeBundles: computeBundles, loadedShaderLamps: shaderBundles)
             out.append(StageLoadedLampSummary(
                 name: s.name,
                 kind: "msl_shader",
@@ -335,7 +375,21 @@ public final class StageController: @unchecked Sendable {
                 sourceDirectory: s.sourceDirectory,
                 kernels: [s.manifest.entry],
                 stageCount: 1,
-                isPrecompiled: s.isPrecompiled
+                isPrecompiled: s.isPrecompiled,
+                fileExtensions: exts
+            ))
+        }
+        for fp in fileProviders.allFileProviderLamps() {
+            let exts = fileProviders.extensionsSummary(forBundle: fp.name, loadedComputeBundles: computeBundles, loadedShaderLamps: shaderBundles)
+            out.append(StageLoadedLampSummary(
+                name: fp.name,
+                kind: "file_provider",
+                detail: fp.summaryDetail,
+                sourceDirectory: fp.sourceDirectory,
+                kernels: fp.manifest.fileAssociations.map { $0.id },
+                stageCount: 0,
+                isPrecompiled: false,
+                fileExtensions: exts
             ))
         }
         return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -344,10 +398,26 @@ public final class StageController: @unchecked Sendable {
     @discardableResult
     public func loadLamp(directory: String) throws -> StageLoadedLampSummary {
         let canon = LamBufferTable.canonicalPath(directory)
-        if StageShaderLampRegistry.isShaderLamp(directory: canon) {
+        if StageFileProviderRegistry.isFileProviderLamp(directory: canon) {
+            let loaded = try fileProviders.loadFileProviderLamp(directory: canon)
+            refreshEnvironmentDiscovery()
+            let exts = fileProviders.extensionsSummary(forBundle: loaded.name, loadedComputeBundles: loader.allBundles(), loadedShaderLamps: shaderLamps.allShaderLamps())
+            return StageLoadedLampSummary(
+                name: loaded.name,
+                kind: "file_provider",
+                detail: loaded.summaryDetail,
+                sourceDirectory: loaded.sourceDirectory,
+                kernels: loaded.manifest.fileAssociations.map { $0.id },
+                stageCount: 0,
+                isPrecompiled: false,
+                fileExtensions: exts
+            )
+        } else if StageShaderLampRegistry.isShaderLamp(directory: canon) {
             let loaded = try shaderLamps.loadShaderLamp(directory: canon)
+            try fileProviders.registerFromBundleDirectory(bundleName: loaded.name, bundleKind: "msl_shader", directory: loaded.sourceDirectory, explicitAssociations: loaded.manifest.fileAssociations)
             views.reloadShaderLamp(loaded)
             refreshEnvironmentDiscovery()
+            let exts = fileProviders.extensionsSummary(forBundle: loaded.name, loadedComputeBundles: loader.allBundles(), loadedShaderLamps: shaderLamps.allShaderLamps())
             return StageLoadedLampSummary(
                 name: loaded.name,
                 kind: "msl_shader",
@@ -355,14 +425,17 @@ public final class StageController: @unchecked Sendable {
                 sourceDirectory: loaded.sourceDirectory,
                 kernels: [loaded.manifest.entry],
                 stageCount: 1,
-                isPrecompiled: loaded.isPrecompiled
+                isPrecompiled: loaded.isPrecompiled,
+                fileExtensions: exts
             )
         } else {
             let loaded = try loader.loadPlugin(directory: canon)
+            try fileProviders.registerFromBundleDirectory(bundleName: loaded.name, bundleKind: "laminate", directory: loaded.sourceDirectory)
             views.invalidateAll()
             refreshEnvironmentDiscovery()
             let ks = loaded.manifest.kernelOrder
             let preview = ks.prefix(3).joined(separator: ", ") + (ks.count > 3 ? ", …" : "")
+            let exts = fileProviders.extensionsSummary(forBundle: loaded.name, loadedComputeBundles: loader.allBundles(), loadedShaderLamps: shaderLamps.allShaderLamps())
             return StageLoadedLampSummary(
                 name: loaded.name,
                 kind: "laminate",
@@ -370,7 +443,8 @@ public final class StageController: @unchecked Sendable {
                 sourceDirectory: loaded.sourceDirectory,
                 kernels: ks,
                 stageCount: loaded.stageCount,
-                isPrecompiled: loaded.isPrecompiled
+                isPrecompiled: loaded.isPrecompiled,
+                fileExtensions: exts
             )
         }
     }
@@ -580,6 +654,58 @@ public final class StageController: @unchecked Sendable {
         let attrs = try? fm.attributesOfItem(atPath: canon)
         let byteLen = (attrs?[.size] as? NSNumber)?.intValue ?? 0
 
+        // 0. Check for a default-open synchronous .lamp file provider (e.g. shader .lamp with defaultForOpen, or sdf_raymarch for format-v2 SDF)
+        let defaultMatches = fileProviders.matchingProviders(
+            for: canon,
+            defaultOpenOnly: true,
+            loadedComputeBundles: loader.allBundles(),
+            loadedShaderLamps: shaderLamps.allShaderLamps()
+        )
+        if let firstDefault = defaultMatches.first, firstDefault.association.strategy != "adapter" {
+            // Approve required sibling files (e.g. .pool.bin / .blocks.bin / .coarse.bin for format-v2 SDF)
+            if let sibs = firstDefault.association.requiresSiblings,
+               let base = firstDefault.association.resolvedSiblingBase(for: canon) {
+                for s in sibs {
+                    let sibPath = base + s
+                    if fm.fileExists(atPath: sibPath) { buffers.approveFile(sibPath) }
+                }
+            }
+            if firstDefault.association.strategy == "shader",
+               let loadedShader = shaderLamps.shaderLamp(named: firstDefault.bundleName) {
+                var compiled = loadedShader.compiled
+                var bufMap: [String: String] = [:]
+                var bound: [String] = []
+                if ext == "npy",
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: canon)),
+                   let hdr = try? StageNpy.parseHeader(data),
+                   let info = try? buffers.loadFile(pathOrToken: canon, dtype: hdr.dtype, byteOffset: hdr.dataOffset, byteLength: data.count - hdr.dataOffset) {
+                    bound = [info.id]
+                    bufMap["data"] = info.id
+                    if compiled.uniforms.isEmpty { compiled.uniforms = hdr.shape.prefix(4).map { Float($0) } }
+                } else if let info = try? buffers.loadFile(pathOrToken: canon, dtype: "u8") {
+                    bound = [info.id]
+                    bufMap["raw"] = info.id
+                }
+                compiled.bufferIDs = bound
+                let cleanStem = String(url.deletingPathExtension().lastPathComponent.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }.prefix(24))
+                let vid = "\(firstDefault.bundleName)_\(cleanStem)"
+                let (renderer, _) = try views.openOrGetView(id: vid, title: "\(name) · \(firstDefault.association.label)", width: 860, height: 640, stealFocus: true)
+                renderer.setShader(compiled, hud: StageHudSpec(title: name, subtitle: "\(firstDefault.bundleName).lamp"))
+                let entry = StageOpenedFile(
+                    id: UUID().uuidString.prefix(8).lowercased(),
+                    name: name,
+                    path: canon,
+                    kind: "file",
+                    byteLength: byteLen,
+                    summary: "\(firstDefault.bundleName).lamp · view open",
+                    bufferIDs: bufMap,
+                    viewId: vid,
+                    pluginName: firstDefault.bundleName
+                )
+                return upsertOpenedFile(entry)
+            }
+        }
+
         // 1. Format-v2 SDF brick (.json with sibling .pool.bin/.blocks.bin/.coarse.bin)
         if ext == "json" {
             let base = String(canon.dropLast(5))
@@ -688,6 +814,79 @@ public final class StageController: @unchecked Sendable {
             pluginName: nil
         )
         return upsertOpenedFile(entry)
+    }
+
+    /// Async version of `openUserFile` used by the Stage Hub UI so `defaultForOpen` adapter and GPU providers
+    /// (such as custom format `.lamp` importers or `sdf_raymarch` for format-v2 SDF bricks) execute seamlessly on drop/open.
+    @discardableResult
+    public func openUserFileAsync(_ path: String) async throws -> StageOpenedFile {
+        let canon = LamBufferTable.canonicalPath(path)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: canon, isDirectory: &isDir) else {
+            throw LamHostError.notFound("File not found: \(canon)")
+        }
+        if isDir.boolValue {
+            return try openUserFile(canon)
+        }
+        buffers.approveFile(canon)
+        let url = URL(fileURLWithPath: canon)
+        let name = url.lastPathComponent
+        let attrs = try? fm.attributesOfItem(atPath: canon)
+        let byteLen = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+
+        let defaultMatches = fileProviders.matchingProviders(
+            for: canon,
+            defaultOpenOnly: true,
+            loadedComputeBundles: loader.allBundles(),
+            loadedShaderLamps: shaderLamps.allShaderLamps()
+        )
+        if let firstDefault = defaultMatches.first {
+            if let sibs = firstDefault.association.requiresSiblings,
+               let base = firstDefault.association.resolvedSiblingBase(for: canon) {
+                for s in sibs {
+                    let sibPath = base + s
+                    if fm.fileExists(atPath: sibPath) { buffers.approveFile(sibPath) }
+                }
+            }
+            let preferredCap = firstDefault.association.provides.contains("view_3d")
+                ? "view_3d"
+                : (firstDefault.association.provides.contains("view_2d") ? "view_2d" : firstDefault.association.provides.first)
+            let out = try await provideFromFile(
+                path: canon,
+                provides: preferredCap,
+                bundle: firstDefault.bundleName,
+                providerId: firstDefault.association.id,
+                openView: true,
+                focus: true
+            )
+            let artKind = (out["artifactKind"] as? String) ?? "file"
+            let fileKind: String = {
+                switch artKind {
+                case "mesh": return "model_3d"
+                case "sdf_brick": return "sdf_brick"
+                default: return "file"
+                }
+            }()
+            let bufMap = (out["buffers"] as? [String: String]) ?? [:]
+            let vid = out["viewId"] as? String
+            let summary = vid != nil
+                ? "\(firstDefault.bundleName).lamp · \(artKind) view open"
+                : "\(firstDefault.bundleName).lamp · \(artKind)"
+            let entry = StageOpenedFile(
+                id: UUID().uuidString.prefix(8).lowercased(),
+                name: name,
+                path: canon,
+                kind: fileKind,
+                byteLength: byteLen,
+                summary: summary,
+                bufferIDs: bufMap,
+                viewId: vid,
+                pluginName: firstDefault.bundleName
+            )
+            return upsertOpenedFile(entry)
+        }
+        return try openUserFile(canon)
     }
 
     private func upsertOpenedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
@@ -913,6 +1112,11 @@ public final class StageController: @unchecked Sendable {
                     "animate": ["type": "boolean", "description": "If true, re-render continuously every display tick updating frame.right.w (time)."],
                     "idle_samples": ["type": "integer", "description": "Progressive R2 SSAA sample count when static (default 8)."],
                     "out_path": ["type": "string", "description": "Optional output .lamp directory path within approved roots (defaults to stage cache plugins dir)."],
+                    "file_associations": [
+                        "type": "array",
+                        "description": "Optional list of file-type associations [{ id, label, extensions, provides, strategy? ('shader'), default_for_open?, priority? }] saved in manifest.json.",
+                        "items": ["type": "object", "additionalProperties": true],
+                    ],
                 ],
                 required: ["bundle"]
             ),
@@ -1216,6 +1420,7 @@ public final class StageController: @unchecked Sendable {
             "views": views.listSummaries().map { $0.toDictionary() },
             "bundles": lamps.map { $0.name },
             "plugins": lamps.map { $0.toDictionary() },
+            "fileProviders": listFileProviders().map { $0.toDictionary() },
             "liveBuffers": buffers.liveCount,
             "allowAllFiles": buffers.isAllowAllFiles(),
             "approvedRoots": buffers.currentApprovedRoots(),
@@ -1487,6 +1692,13 @@ public final class StageController: @unchecked Sendable {
         let idleSamples = (args["idle_samples"] as? NSNumber)?.intValue ?? 8
         let outDir = try resolveShaderLampOutDir(bundleName: bundleName, explicitOutPath: args["out_path"] as? String)
 
+        var parsedAssocs: [LampFileAssociation]?
+        if let rawAssocs = args["file_associations"] as? [[String: Any]], !rawAssocs.isEmpty {
+            let decoded = try rawAssocs.map { try LampFileAssociation.decodeFromDictionary($0) }
+            try fileProviders.validateAssociations(decoded, bundleDir: outDir.path)
+            parsedAssocs = decoded
+        }
+
         let tid = "shader_\(bundleName)"
         if let metallibPath = args["metallib_path"] as? String, !metallibPath.isEmpty {
             let resolved = try buffers.resolveApprovedPath(metallibPath)
@@ -1501,12 +1713,15 @@ public final class StageController: @unchecked Sendable {
                     animate: animate,
                     idleSamples: idleSamples,
                     defaultUniforms: uniforms,
+                    fileAssociations: parsedAssocs,
                     outDir: outDir
                 )
                 views.reloadShaderLamp(loaded)
                 refreshEnvironmentDiscovery()
                 progress.finish(id: tid, detail: String(format: "precompiled · %.1f ms", loaded.compiled.compileMs))
-                return .json(loaded.toDictionary())
+                var res = loaded.toDictionary()
+                if let parsedAssocs { res["fileAssociations"] = parsedAssocs.map { $0.toDictionary() } }
+                return .json(res)
             } catch {
                 progress.finish(id: tid, detail: "load error", isError: true)
                 throw error
@@ -1528,12 +1743,15 @@ public final class StageController: @unchecked Sendable {
                 animate: animate,
                 idleSamples: idleSamples,
                 defaultUniforms: uniforms,
+                fileAssociations: parsedAssocs,
                 outDir: outDir
             )
             views.reloadShaderLamp(loaded)
             refreshEnvironmentDiscovery()
             progress.finish(id: tid, detail: String(format: "%.1f ms", loaded.compiled.compileMs))
-            return .json(loaded.toDictionary())
+            var res = loaded.toDictionary()
+            if let parsedAssocs { res["fileAssociations"] = parsedAssocs.map { $0.toDictionary() } }
+            return .json(res)
         } catch {
             progress.finish(id: tid, detail: "compile error", isError: true)
             throw error
@@ -1645,7 +1863,7 @@ public final class StageController: @unchecked Sendable {
         ])
     }
 
-    private func handleOpenViewKernel(_ args: [String: Any]) throws -> StageToolResult {
+    func handleOpenViewKernel(_ args: [String: Any]) throws -> StageToolResult {
         guard let bundle = args["bundle"] as? String,
               let kernel = args["kernel"] as? String else {
             throw LamHostError.invalidRequest("open_view_kernel requires 'bundle' and 'kernel'")
