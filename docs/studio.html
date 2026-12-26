@@ -972,7 +972,7 @@ open_view_mesh({ id: "hull_3d", buffer: hull_tris, title: "B-Spline Hull" })
 run_batch({
   calls: [
     { bundle: "sdf_mesh_bake", kernel: "sdf_mesh_eval_f32", inputs: { tris: hull_tris, ... }, out: { out: phi_buf } },
-    { bundle: "sdf_mesh_bake", kernel: "sdf_brick_pad_linear_f32", inputs: { phi: phi_buf, ... }, out: { out: pad_buf } },
+    { bundle: "sdf_mesh_bake", kernel: "sdf_brick_pad_linear_f32", inputs: { vals: phi_buf, ... }, out: { out: pad_buf } },
     { bundle: "sdf_mesh_bake", kernel: "sdf_brick_pack_pool_f32", inputs: { ... }, out: { ... } }
   ]
 })
@@ -1070,9 +1070,9 @@ record_video({ id: "wave_viz", duration_sec: 5.0, fps: 30, orbit_turns: 1.0 })</
     <div class="filter-bar" id="solver-filters">
       <button class="filter-pill active" data-cat="all">All (25)</button>
       <button class="filter-pill" data-cat="cad">CAD &amp; Geometry (3)</button>
-      <button class="filter-pill" data-cat="grad">Adjoint @grad (5)</button>
+      <button class="filter-pill" data-cat="grad">Adjoint @grad (6)</button>
       <button class="filter-pill" data-cat="hydro">Hydrodynamics &amp; Potential Flow (10)</button>
-      <button class="filter-pill" data-cat="cfd">2-Phase &amp; Viscous CFD (6)</button>
+      <button class="filter-pill" data-cat="cfd">2-Phase &amp; Viscous CFD (5)</button>
       <button class="filter-pill" data-cat="render">SDF &amp; Rendering (1)</button>
       <input class="search-input" id="solver-search" type="search" placeholder="Filter solvers (e.g. grad, vof, lbm, stl)..." aria-label="Filter bundled solvers">
     </div>
@@ -1100,7 +1100,7 @@ record_video({ id: "wave_viz", duration_sec: 5.0, fps: 30, orbit_turns: 1.0 })</
             <td><code class="inline">prop_cad</code></td>
             <td>CAD &amp; Geometry</td>
             <td><span class="badge badge-blue">GPU Mesh</span></td>
-            <td>Multi-blade marine propeller hub &amp; lofted hydrofoil blade generator from radial pitch, chord, camber, rake &amp; skew.</td>
+            <td>Generates per-blade hydrofoil surfaces, clamped cubic B-spline NURBS control nets &amp; watertight 5-face blade triangle meshes (<code class="inline">prop_cad_blade_tris_f32</code>) from radial pitch, chord, camber, rake &amp; skew.</td>
             <td><code class="inline">open_view_mesh(buffer:)</code>, <code class="inline">export_stl</code></td>
           </tr>
           <tr data-cat="cad">
@@ -1143,8 +1143,15 @@ record_video({ id: "wave_viz", duration_sec: 5.0, fps: 30, orbit_turns: 1.0 })</
             <td><code class="inline">kochin_ad</code></td>
             <td>Adjoint @grad</td>
             <td><span class="badge badge-green">@grad</span></td>
-            <td>Fast differentiable Michell/Kochin thin-ship integral wave resistance solver for rapid preliminary hull-form sweeps &amp; optimization.</td>
+            <td>Differentiable 3D curved-quad panel Kochin spectra &amp; Havelock wave resistance (9-pt Gauss-Legendre over <code class="inline">Quad[Vec3[F64]]</code>) for rapid hull-form sweeps &amp; optimization.</td>
             <td><code class="inline">open_view_plot</code></td>
+          </tr>
+          <tr data-cat="grad">
+            <td><code class="inline">wave_ib</code></td>
+            <td>Adjoint @grad</td>
+            <td><span class="badge badge-green">@grad</span></td>
+            <td>3D stretched-grid cut-cell immersed-boundary potential-flow wave-resistance solver (<code class="inline">Solver.bicgstab</code> over two-level SDF bricks) with single-solve transpose <code class="inline">@grad</code> adjoints (<code class="inline">wave_ib_objective_f64</code>, <code class="inline">wave_ib_equilibrium_f64</code>).</td>
+            <td><code class="inline">open_view_field(heightfield3d, ocean)</code></td>
           </tr>
 
           <tr data-cat="hydro">
@@ -1158,7 +1165,7 @@ record_video({ id: "wave_viz", duration_sec: 5.0, fps: 30, orbit_turns: 1.0 })</
             <td><code class="inline">kochin</code></td>
             <td>Hydrodynamics</td>
             <td><span class="badge badge-slate">Wave Drag</span></td>
-            <td>Thin-ship Michell/Kochin wave resistance across Froude-number speed sweeps.</td>
+            <td>3D curved-quad panel Kochin spectra &amp; Havelock wave resistance (9-pt Gauss-Legendre over <code class="inline">Quad[Vec3[F64]]</code>) across Froude-number speed sweeps.</td>
             <td><code class="inline">open_view_plot</code></td>
           </tr>
           <tr data-cat="hydro">
@@ -1240,13 +1247,6 @@ record_video({ id: "wave_viz", duration_sec: 5.0, fps: 30, orbit_turns: 1.0 })</
             <td><code class="inline">open_view_field(orthoslice3d)</code></td>
           </tr>
           <tr data-cat="cfd">
-            <td><code class="inline">wave_ib</code></td>
-            <td>2-Phase &amp; Viscous CFD</td>
-            <td><span class="badge badge-amber">Wave IB</span></td>
-            <td>Coupled immersed-boundary obstacle and free-surface wave propagation solver.</td>
-            <td><code class="inline">open_view_field(heightfield3d, ocean)</code></td>
-          </tr>
-          <tr data-cat="cfd">
             <td><code class="inline">les</code></td>
             <td>2-Phase &amp; Viscous CFD</td>
             <td><span class="badge badge-amber">D3Q19 LBM</span></td>
@@ -1295,7 +1295,7 @@ record_video({ id: "wave_viz", duration_sec: 5.0, fps: 30, orbit_turns: 1.0 })</
           <tr><td>Buffers &amp; File IO</td><td><code class="inline">load_sdf_brick(base_path)</code></td><td>Loads a <code class="inline">laminate-physics</code> format-v2 two-level SDF brick (<code class="inline">.json</code> + <code class="inline">.pool/.blocks/.coarse.bin</code>) into GPU buffers.</td></tr>
           <tr><td>Buffers &amp; File IO</td><td><code class="inline">alloc_buffer(dtype, length, elem_bytes?)</code></td><td>Allocate a zero-initialized GPU buffer (<code class="inline">f32</code>, <code class="inline">f64</code>, <code class="inline">i32</code>, <code class="inline">u32</code>, <code class="inline">vec3f32</code>, <code class="inline">vec4f32</code>, <code class="inline">vec3f64</code>, &hellip;).</td></tr>
           <tr><td>Buffers &amp; File IO</td><td><code class="inline">write_buffer / read_buffer</code></td><td>Inline read/write up to 64 KB of typed scalar values with element offset; larger transfers use <code class="inline">load_file</code> / <code class="inline">save_buffer</code>.</td></tr>
-          <tr><td>Buffers &amp; File IO</td><td><code class="inline">buffer_stats(id)</code></td><td>Compute min, max, mean, std, L2 norm, and NaN/Inf/zero counts directly on GPU memory.</td></tr>
+          <tr><td>Buffers &amp; File IO</td><td><code class="inline">buffer_stats(id)</code></td><td>Compute min, max, mean, std, <code class="inline">p5</code>/<code class="inline">p50</code>/<code class="inline">p95</code> quantiles, and finite/NaN/Inf/nonzero counts directly on GPU memory.</td></tr>
           <tr><td>Buffers &amp; File IO</td><td><code class="inline">save_buffer / list_buffers / dispose_buffer</code></td><td>Export any GPU buffer to <code class="inline">.npy</code> or <code class="inline">.bin</code>, list active buffers, or release a buffer (deferred safely while rendered).</td></tr>
 
           <tr><td>Plugins &amp; Compute</td><td><code class="inline">load_plugin(path)</code></td><td>Load or hot-reload any Laminate or MSL shader <code class="inline">.lamp</code> bundle from disk and refresh open views.</td></tr>
@@ -1347,8 +1347,8 @@ record_video({ id: "wave_viz", duration_sec: 5.0, fps: 30, orbit_turns: 1.0 })</
     </p>
     <ul>
       <li><code class="inline">manifest.json</code> &mdash; kernel signatures, symbolic dimensions, struct layouts, <code class="inline">@grad</code> / <code class="inline">@render</code> metadata (or shader entry/uniforms metadata).</li>
-      <li><code class="inline">plugin.dylib</code> &mdash; native ARM64 ABI dispatch shim (Laminate bundles).</li>
-      <li><code class="inline">kernels.metallib</code> &amp; <code class="inline">pso.metallib</code> &mdash; precompiled Metal IR and GPU <code class="inline">MTLBinaryArchive</code> for instant PSO loading.</li>
+      <li><code class="inline">libkernels.dylib</code> &mdash; native ARM64 ABI dispatch shim (Laminate bundles).</li>
+      <li><code class="inline">kernels.metallib</code> or <code class="inline">kernels.metal</code> &mdash; precompiled Metal IR (or raw MSL source for mega-solvers like <code class="inline">seakeeping</code>/<code class="inline">rankine</code>/<code class="inline">interfoam</code> and <code class="inline">compile_shader</code> bundles), plus an optional <code class="inline">pso.metallib</code> GPU <code class="inline">MTLBinaryArchive</code> for instant PSO loading.</li>
     </ul>
 
     <h3>Auto-Prepended MSL Shader Contract</h3>
@@ -1410,7 +1410,7 @@ kernel void shade(
           <tbody>
             <tr><td><strong>Left-Drag</strong></td><td>Orbit 3D camera (synced across linked views)</td></tr>
             <tr><td><strong>Right-Drag</strong> or <kbd>⇧</kbd><strong>+Drag</strong></td><td>Pan 3D camera</td></tr>
-            <tr><td><strong>Scroll / Pinch</strong></td><td>Dolly zoom</td></tr>
+            <tr><td><strong>Scroll Wheel / Trackpad</strong></td><td>Dolly zoom</td></tr>
             <tr><td><strong>Double-Click</strong> or <kbd>R</kbd></td><td>Reset camera to default framing</td></tr>
             <tr><td><kbd>⌥</kbd><strong>+Click</strong></td><td>Drop numbered probe crosshair (pixel RGBA + data XY + 3D ray)</td></tr>
             <tr><td><kbd>⌥</kbd>+<kbd>⌫</kbd></td><td>Clear all probes from the active view</td></tr>
@@ -1437,19 +1437,39 @@ kernel void shade(
 (function () {
   // Copy buttons
   document.querySelectorAll('.btn-copy').forEach(function (btn) {
+    var orig = btn.textContent;
+    var timer = null;
+    function flashCopied() {
+      btn.textContent = 'Copied!';
+      btn.classList.add('copied');
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () {
+        btn.textContent = orig;
+        btn.classList.remove('copied');
+        timer = null;
+      }, 1500);
+    }
     btn.addEventListener('click', function () {
       var target = document.getElementById(btn.getAttribute('data-copy'));
       if (!target) return;
       var text = target.textContent.trim();
-      navigator.clipboard.writeText(text).then(function () {
-        var orig = btn.textContent;
-        btn.textContent = 'Copied!';
-        btn.classList.add('copied');
-        setTimeout(function () {
-          btn.textContent = orig;
-          btn.classList.remove('copied');
-        }, 1500);
-      });
+      function fallbackCopy() {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          if (document.execCommand('copy')) flashCopied();
+        } catch (_) {}
+        document.body.removeChild(ta);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(flashCopied).catch(fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
     });
   });
 
