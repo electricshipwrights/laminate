@@ -379,7 +379,17 @@ func cleanScalaVarIdent(name string) string {
 	if strings.HasPrefix(name, "_dim_") {
 		return strings.TrimPrefix(name, "_dim_")
 	}
-	return name
+	if name == "_" {
+		return "_"
+	}
+	s := strings.TrimLeft(name, "_")
+	for strings.Contains(s, "__") {
+		s = strings.ReplaceAll(s, "__", "_")
+	}
+	if s == "" || s[0] < 'a' || s[0] > 'z' {
+		return "v_" + s
+	}
+	return s
 }
 
 func formatScalaClosure(block ast.Expr, indent, curGradName, curTapeName string) string {
@@ -556,6 +566,16 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		return recvStr + ".view"
 	case ast.OpToBuf:
 		return recvStr + ".toBuf"
+	case ast.OpToBufs:
+		if len(e.Args) == 0 {
+			return recvStr + ".toBufs"
+		}
+		parts := make([]string, 1+len(e.Args))
+		parts[0] = recvStr
+		for i, a := range e.Args {
+			parts[1+i] = formatScalaExpr(a, indent, curGradName, curTapeName)
+		}
+		return fmt.Sprintf("View.toBufs(%s)", strings.Join(parts, ", "))
 	case ast.OpUnzipToBuf:
 		return recvStr + ".unzipToBuf"
 	case ast.OpSum:
@@ -581,6 +601,20 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		return fmt.Sprintf("%s(%s)", recvStr, strings.Join(args, ", "))
 	case ast.OpZip:
 		return fmt.Sprintf("%s.zip(%s)", recvStr, formatScalaExpr(e.Args[0], indent, curGradName, curTapeName))
+	case ast.OpViewZip:
+		parts := make([]string, 1+len(e.Args))
+		parts[0] = recvStr
+		for i, a := range e.Args {
+			parts[1+i] = formatScalaExpr(a, indent, curGradName, curTapeName)
+		}
+		return fmt.Sprintf("View.zip(%s)", strings.Join(parts, ", "))
+	case ast.OpViewMap:
+		parts := make([]string, len(e.Args))
+		parts[0] = recvStr
+		for i := 0; i < len(e.Args)-1; i++ {
+			parts[1+i] = formatScalaExpr(e.Args[i], indent, curGradName, curTapeName)
+		}
+		return fmt.Sprintf("View.map(%s) %s", strings.Join(parts, ", "), formatScalaClosure(e.Args[len(e.Args)-1], indent, curGradName, curTapeName))
 	case ast.OpRotate:
 		return fmt.Sprintf("%s.rotate(%s)", recvStr, formatScalaExpr(e.Args[0], indent, curGradName, curTapeName))
 	case ast.OpSlice:
@@ -596,6 +630,10 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 			formatScalaExpr(e.Args[0], indent, curGradName, curTapeName),
 			formatScalaExpr(e.Args[1], indent, curGradName, curTapeName),
 			formatScalaExpr(e.Args[2], indent, curGradName, curTapeName))
+	case ast.OpStencil6:
+		return fmt.Sprintf("%s.stencil6(%s, %s)", recvStr,
+			formatScalaExpr(e.Args[0], indent, curGradName, curTapeName),
+			formatScalaExpr(e.Args[1], indent, curGradName, curTapeName))
 	case ast.OpSelect:
 		return fmt.Sprintf("select(%s, %s, %s)", recvStr,
 			formatScalaExpr(e.Args[0], indent, curGradName, curTapeName),
@@ -654,6 +692,16 @@ func formatScalaSend(e ast.Expr, indent, curGradName, curTapeName string) string
 		maxStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
 		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
 		return fmt.Sprintf("Solver.converge(%s, %s, %s) %s", recvStr, tolStr, maxStr, stepStr)
+	case ast.OpLaySolves:
+		tolStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		maxStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
+		return fmt.Sprintf("Solver.solves(%s, %s, %s) %s", recvStr, tolStr, maxStr, stepStr)
+	case ast.OpLayLoop:
+		stepsStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
+		cpStr := formatScalaExpr(e.Args[1], indent, curGradName, curTapeName)
+		stepStr := formatScalaClosure(e.Args[2], indent, curGradName, curTapeName)
+		return fmt.Sprintf("Solver.loop(%s, %s, %s) %s", recvStr, stepsStr, cpStr, stepStr)
 	case ast.OpScatterAdd:
 		srcStr := formatScalaExpr(e.Args[0], indent, curGradName, curTapeName)
 		fnStr := formatScalaClosure(e.Args[1], indent, curGradName, curTapeName)

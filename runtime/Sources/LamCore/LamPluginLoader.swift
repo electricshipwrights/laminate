@@ -20,27 +20,49 @@ public final class LamScratchContext: @unchecked Sendable {
     }
 }
 
+enum LamMetalLibraryInput: Sendable {
+    case metallib(URL)
+    case source(String)
+}
+
 /// Holds a loaded Laminate kernel bundle (either dynamically `dlopen`'d `.lamp` or statically registered)
-/// along with its compiled Metal compute pipelines. Each execution context (`LamExecutor`, each in-flight
+/// along with lazily compiled Metal compute pipelines. Each execution context (`LamExecutor`, each in-flight
 /// `StageViewRenderer` slot, and offscreen `snapshot()`) allocates its own isolated `LamScratchContext` via `makeScratchContext()`.
 public final class LamLoadedBundle: @unchecked Sendable {
     public let name: String
     public let manifest: LamManifest
     public let descriptor: UnsafePointer<LamBundleDesc>
     public let device: MTLDevice
-    public let pipelines: [MTLComputePipelineState]
-    public let psoPointers: [UnsafeRawPointer?]
     public let sourceDirectory: String?
     public let isPrecompiled: Bool
+    public var stageCount: Int { manifest.allStageNames.count }
+
+    private let libraryInput: LamMetalLibraryInput
+    private let bundledArchiveURL: URL?
+    private let cacheDir: URL
     private let dylibHandle: UnsafeMutableRawPointer?
     private let tempDylibPath: String?
+
+    private let psoLock = NSLock()
+    private let compileLock = NSLock()
+    private var _pipelines: [MTLComputePipelineState]?
+    private var _psoPointers: [UnsafeRawPointer?]?
+    private var _compileError: Error?
+
+    public var arePipelinesCompiled: Bool {
+        psoLock.lock()
+        defer { psoLock.unlock() }
+        return _psoPointers != nil
+    }
 
     init(
         name: String,
         manifest: LamManifest,
         descriptor: UnsafePointer<LamBundleDesc>,
         device: MTLDevice,
-        pipelines: [MTLComputePipelineState],
+        libraryInput: LamMetalLibraryInput,
+        bundledArchiveURL: URL?,
+        cacheDir: URL,
         sourceDirectory: String?,
         isPrecompiled: Bool,
         dylibHandle: UnsafeMutableRawPointer?,
@@ -50,12 +72,65 @@ public final class LamLoadedBundle: @unchecked Sendable {
         self.manifest = manifest
         self.descriptor = descriptor
         self.device = device
-        self.pipelines = pipelines
-        self.psoPointers = pipelines.map { UnsafeRawPointer(Unmanaged.passUnretained($0 as AnyObject).toOpaque()) }
+        self.libraryInput = libraryInput
+        self.bundledArchiveURL = bundledArchiveURL
+        self.cacheDir = cacheDir
         self.sourceDirectory = sourceDirectory
         self.isPrecompiled = isPrecompiled
         self.dylibHandle = dylibHandle
         self.tempDylibPath = tempDylibPath
+    }
+
+    /// Compiles or loads Metal compute pipeline states on first use (thread-safe, serialized per bundle,
+    /// cached via `MTLBinaryArchive`, and caches terminal compile failures so render loops never spin at 60 Hz).
+    public func ensurePsoPointers() throws -> [UnsafeRawPointer?] {
+        psoLock.lock()
+        if let cached = _psoPointers {
+            psoLock.unlock()
+            return cached
+        }
+        if let prevErr = _compileError {
+            psoLock.unlock()
+            throw prevErr
+        }
+        psoLock.unlock()
+
+        compileLock.lock()
+        defer { compileLock.unlock() }
+
+        psoLock.lock()
+        if let cached = _psoPointers {
+            psoLock.unlock()
+            return cached
+        }
+        if let prevErr = _compileError {
+            psoLock.unlock()
+            throw prevErr
+        }
+        psoLock.unlock()
+
+        do {
+            let (compiled, _) = try LamPluginLoader.compileOrLoadPipelines(
+                device: device,
+                cacheDir: cacheDir,
+                libraryInput: libraryInput,
+                bundledArchiveURL: bundledArchiveURL,
+                stageNames: manifest.allStageNames
+            )
+            let ptrs = compiled.map { UnsafeRawPointer(Unmanaged.passUnretained($0 as AnyObject).toOpaque()) }
+
+            psoLock.lock()
+            _pipelines = compiled
+            _psoPointers = ptrs
+            psoLock.unlock()
+            return ptrs
+        } catch {
+            psoLock.lock()
+            _compileError = error
+            psoLock.unlock()
+            fputs("[lam-studio] Metal PSO compile failed for bundle '\(name)': \(error.localizedDescription)\n", stderr)
+            throw error
+        }
     }
 
     public func makeScratchContext() throws -> LamScratchContext {
@@ -107,8 +182,8 @@ public final class LamPluginLoader: @unchecked Sendable {
 
     /// Loads a `.lamp` bundle directory containing `libkernels.dylib` plus either precompiled
     /// `kernels.metallib` or `kernels.metal` (and optional bundled `pso.metallib` binary archive).
-    /// Copies `libkernels.dylib` to a unique temporary path before `dlopen` so reloads never collide
-    /// with previously loaded Objective-C images.
+    /// Metal compute pipelines are compiled lazily on first execution so loading many bundled plugins
+    /// adds ~0 ms to app startup.
     @discardableResult
     public func loadPlugin(directory: String) throws -> LamLoadedBundle {
         let fm = FileManager.default
@@ -122,11 +197,14 @@ public final class LamPluginLoader: @unchecked Sendable {
             throw LamHostError.notFound("Missing libkernels.dylib in \(directory)")
         }
 
-        let librarySource: MetalLibraryInput
+        let librarySource: LamMetalLibraryInput
+        let hasPrecompiledMetallib: Bool
         if fm.fileExists(atPath: metallibURL.path) {
             librarySource = .metallib(metallibURL)
+            hasPrecompiledMetallib = true
         } else if let metalSource = try? String(contentsOf: metalSrcURL, encoding: .utf8) {
             librarySource = .source(metalSource)
+            hasPrecompiledMetallib = false
         } else {
             throw LamHostError.notFound("Missing kernels.metallib or kernels.metal in \(directory)")
         }
@@ -156,10 +234,12 @@ public final class LamPluginLoader: @unchecked Sendable {
         }
 
         let canonDir = LamBufferTable.canonicalPath(directory)
+        let hasBundledPso = bundledArchive != nil && fm.fileExists(atPath: dirURL.appendingPathComponent("pso.sha256").path)
         let loaded = try register(
             descriptor: desc,
             libraryInput: librarySource,
             bundledArchiveURL: bundledArchive,
+            isPrecompiled: hasPrecompiledMetallib || hasBundledPso,
             sourceDirectory: canonDir,
             dylibHandle: handle,
             tempDylibPath: tmpPath
@@ -171,13 +251,13 @@ public final class LamPluginLoader: @unchecked Sendable {
     /// Registers a statically linked bundle (for standalone `.app` targets).
     @discardableResult
     public func registerStaticBundle(descriptor: UnsafePointer<LamBundleDesc>, metalSource: String) throws -> LamLoadedBundle {
-        return try register(descriptor: descriptor, libraryInput: .source(metalSource), bundledArchiveURL: nil, sourceDirectory: nil, dylibHandle: nil, tempDylibPath: nil)
+        return try register(descriptor: descriptor, libraryInput: .source(metalSource), bundledArchiveURL: nil, isPrecompiled: false, sourceDirectory: nil, dylibHandle: nil, tempDylibPath: nil)
     }
 
     /// Registers a statically linked bundle backed by a precompiled `.metallib` URL.
     @discardableResult
     public func registerStaticBundle(descriptor: UnsafePointer<LamBundleDesc>, metallibURL: URL) throws -> LamLoadedBundle {
-        return try register(descriptor: descriptor, libraryInput: .metallib(metallibURL), bundledArchiveURL: nil, sourceDirectory: nil, dylibHandle: nil, tempDylibPath: nil)
+        return try register(descriptor: descriptor, libraryInput: .metallib(metallibURL), bundledArchiveURL: nil, isPrecompiled: true, sourceDirectory: nil, dylibHandle: nil, tempDylibPath: nil)
     }
 
     /// Writes a GPU-compiled `MTLBinaryArchive` (`pso.metallib`) directly inside a loaded `.lamp` directory
@@ -219,15 +299,11 @@ public final class LamPluginLoader: @unchecked Sendable {
         return outURL
     }
 
-    private enum MetalLibraryInput {
-        case metallib(URL)
-        case source(String)
-    }
-
     private func register(
         descriptor: UnsafePointer<LamBundleDesc>,
-        libraryInput: MetalLibraryInput,
+        libraryInput: LamMetalLibraryInput,
         bundledArchiveURL: URL?,
+        isPrecompiled: Bool,
         sourceDirectory: String?,
         dylibHandle: UnsafeMutableRawPointer?,
         tempDylibPath: String?
@@ -245,12 +321,6 @@ public final class LamPluginLoader: @unchecked Sendable {
         let mfData = Data(String(cString: mfCStr).utf8)
         let manifest = try JSONDecoder().decode(LamManifest.self, from: mfData)
 
-        let (pipelines, usedPrecompiled) = try compileOrLoadPipelines(
-            libraryInput: libraryInput,
-            bundledArchiveURL: bundledArchiveURL,
-            stageNames: manifest.allStageNames
-        )
-
         // Sanity-check that create_scratch works on this device before registering.
         guard d.create_scratch != nil else {
             throw LamHostError.abiMismatch("Bundle descriptor missing create_scratch")
@@ -261,9 +331,11 @@ public final class LamPluginLoader: @unchecked Sendable {
             manifest: manifest,
             descriptor: descriptor,
             device: device,
-            pipelines: pipelines,
+            libraryInput: libraryInput,
+            bundledArchiveURL: bundledArchiveURL,
+            cacheDir: cacheDir,
             sourceDirectory: sourceDirectory,
-            isPrecompiled: usedPrecompiled,
+            isPrecompiled: isPrecompiled,
             dylibHandle: dylibHandle,
             tempDylibPath: tempDylibPath
         )
@@ -273,8 +345,10 @@ public final class LamPluginLoader: @unchecked Sendable {
         return loaded
     }
 
-    private func compileOrLoadPipelines(
-        libraryInput: MetalLibraryInput,
+    static func compileOrLoadPipelines(
+        device: MTLDevice,
+        cacheDir: URL,
+        libraryInput: LamMetalLibraryInput,
         bundledArchiveURL: URL?,
         stageNames: [String]
     ) throws -> ([MTLComputePipelineState], Bool) {

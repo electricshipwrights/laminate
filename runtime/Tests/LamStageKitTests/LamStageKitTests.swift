@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import CryptoKit
 import Foundation
 import LamCore
 @testable import LamStageKit
@@ -1066,5 +1067,210 @@ final class LamStageKitTests: XCTestCase {
         let text = try XCTUnwrap(res.content.first?.text)
         let obj = try JSONSerialization.jsonObject(with: Data(text.utf8))
         return try XCTUnwrap(obj as? [String: Any])
+    }
+
+    @MainActor
+    func testHubWindowStaysAboveDockWithActivityAndProgress() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        // Simulate a 1440x900 display with a 70pt bottom Dock (visibleFrame minY = 70, height = 780)
+        let visible = NSRect(x: 0, y: 70, width: 1440, height: 780)
+        let hub = StageHubWindowController(
+            controller: controller,
+            sessionCode: "TST-123",
+            socketPath: tmp.appendingPathComponent("test.sock").path,
+            executablePath: "/usr/local/bin/lam-stage",
+            screenVisibleFrame: visible
+        )
+        defer { hub.window.close() }
+
+        hub.window.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(hub.window.frame.minY, visible.minY, "Cold-launch Hub window must stay above Dock")
+        XCTAssertLessThanOrEqual(hub.window.frame.maxY, visible.maxY, "Cold-launch Hub window must stay below menu bar")
+        XCTAssertLessThanOrEqual(hub.window.frame.height, visible.height, "Cold-launch Hub height must fit visibleFrame")
+
+        // Unhide progressCard and populate 5 MCP activity rows; Auto Layout must NOT expand the window behind the Dock
+        _ = controller.progress.start(id: "p1", title: "Compiling shader", detail: "Metal MSL", progress: 0.5)
+        for i in 0..<5 {
+            hub.recordActivity(StageActivityEvent(tool: "open_view_shader", durationMs: Double(10 + i), isError: false, detail: "view_\(i)"))
+        }
+        hub.refreshNow(force: true)
+        hub.window.layoutIfNeeded()
+
+        XCTAssertGreaterThanOrEqual(hub.window.frame.minY, visible.minY, "Hub window with progress + activity must stay above Dock")
+        XCTAssertLessThanOrEqual(hub.window.frame.maxY, visible.maxY, "Hub window with progress + activity must stay below menu bar")
+        XCTAssertLessThanOrEqual(hub.window.frame.height, visible.height, "Hub window height with progress + activity must fit visibleFrame")
+    }
+
+    func testRetinaSnapshotNativeResolutionAnd5KProportionalClamp() async throws {
+        // 1. Unit-check dimension & overlay scale resolution for 2x, 5K/6K proportional clamp, and single-axis requests
+        let r2x = StageViewRenderer.resolveSnapshotDimensions(
+            requestedWidth: nil, requestedHeight: nil, drawableWidth: 1640, drawableHeight: 1240, backingScale: 2.0
+        )
+        XCTAssertEqual(r2x.width, 1640)
+        XCTAssertEqual(r2x.height, 1240)
+        XCTAssertEqual(r2x.overlayScale, 2.0, accuracy: 1e-6)
+
+        let r5k = StageViewRenderer.resolveSnapshotDimensions(
+            requestedWidth: nil, requestedHeight: nil, drawableWidth: 5120, drawableHeight: 2880, backingScale: 2.0
+        )
+        XCTAssertEqual(r5k.width, 4096)
+        XCTAssertEqual(r5k.height, 2304)
+        XCTAssertEqual(r5k.overlayScale, 1.6, accuracy: 1e-6)
+
+        let rOneW = StageViewRenderer.resolveSnapshotDimensions(
+            requestedWidth: 820, requestedHeight: nil, drawableWidth: 1640, drawableHeight: 1240, backingScale: 2.0
+        )
+        XCTAssertEqual(rOneW.width, 820)
+        XCTAssertEqual(rOneW.height, 620)
+        XCTAssertEqual(rOneW.overlayScale, 1.0, accuracy: 1e-6)
+
+        let rOneH = StageViewRenderer.resolveSnapshotDimensions(
+            requestedWidth: nil, requestedHeight: 620, drawableWidth: 1640, drawableHeight: 1240, backingScale: 2.0
+        )
+        XCTAssertEqual(rOneH.width, 820)
+        XCTAssertEqual(rOneH.height, 620)
+        XCTAssertEqual(rOneH.overlayScale, 1.0, accuracy: 1e-6)
+
+        // 2. End-to-end: after a 2x Retina tick with 640x480 drawable pixels, snapshotPNG(nil, nil) returns 640x480
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+        let msl = "kernel void shade(constant LamPaneFrame& frame [[buffer(0)]], texture2d<float, access::write> outTex [[texture(0)]], uint2 gid [[thread_position_in_grid]]) { if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return; outTex.write(float4(0.2, 0.6, 0.9, 1.0), gid); }"
+        let openRes = await controller.callTool(name: "open_view_shader", arguments: ["id": "retina_v", "msl": msl, "width": 320, "height": 240])
+        XCTAssertFalse(openRes.isError, openRes.content.first?.text ?? "")
+
+        let renderer = try controller.views.renderer(id: "retina_v")
+        let layer = CAMetalLayer()
+        layer.device = controller.device
+        layer.pixelFormat = .bgra8Unorm
+        layer.drawableSize = CGSize(width: 640, height: 480)
+        renderer.tick(layer: layer, scale: 2.0)
+
+        let snap = try await renderer.snapshotPNG(width: nil, height: nil, ssaa: 1)
+        XCTAssertEqual(snap.width, 640)
+        XCTAssertEqual(snap.height, 480)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: snap.data))
+        XCTAssertEqual(rep.pixelsWide, 640)
+        XCTAssertEqual(rep.pixelsHigh, 480)
+    }
+
+    @MainActor
+    func testAutoUpdaterManifestVerificationAndArchiveValidation() throws {
+        // 1. Build version comparison
+        let m10 = StageUpdateManifest(version: "0.1.10", build: 10, url: "https://github.com/electricshipwrights/laminate/releases/download/stage-latest/a.zip", sha256: "abc")
+        XCTAssertTrue(StageAppUpdater.isNewer(manifest: m10, currentBuild: 9))
+        XCTAssertFalse(StageAppUpdater.isNewer(manifest: m10, currentBuild: 10))
+        XCTAssertFalse(StageAppUpdater.isNewer(manifest: m10, currentBuild: 11))
+
+        // 2. Allowed download URLs
+        let feed = URL(string: StageAppUpdater.defaultFeedURLString)!
+        XCTAssertTrue(StageAppUpdater.isAllowedDownloadURL(URL(string: "https://github.com/electricshipwrights/laminate/releases/download/stage-latest/app.zip")!, feedURL: feed))
+        XCTAssertTrue(StageAppUpdater.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/some/asset.zip")!, feedURL: feed))
+        XCTAssertFalse(StageAppUpdater.isAllowedDownloadURL(URL(string: "https://evil.example.com/app.zip")!, feedURL: feed))
+        XCTAssertFalse(StageAppUpdater.isAllowedDownloadURL(URL(string: "http://github.com/app.zip")!, feedURL: feed))
+
+        // 3. SHA-256 + Ed25519 verification
+        let payload = Data("laminate-stage-archive-bytes".utf8)
+        let shaHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        XCTAssertNoThrow(try StageAppUpdater.verifyDownload(data: payload, expectedSha256Hex: shaHex, signatureBase64: nil, publicKeyBase64: nil))
+        XCTAssertThrowsError(try StageAppUpdater.verifyDownload(data: payload, expectedSha256Hex: "0000", signatureBase64: nil, publicKeyBase64: nil))
+
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+        let sigB64 = try priv.signature(for: payload).base64EncodedString()
+        XCTAssertNoThrow(try StageAppUpdater.verifyDownload(data: payload, expectedSha256Hex: shaHex, signatureBase64: sigB64, publicKeyBase64: pubB64))
+        XCTAssertThrowsError(try StageAppUpdater.verifyDownload(data: payload, expectedSha256Hex: shaHex, signatureBase64: nil, publicKeyBase64: pubB64))
+        XCTAssertThrowsError(try StageAppUpdater.verifyDownload(data: Data("tampered".utf8), expectedSha256Hex: shaHex, signatureBase64: sigB64, publicKeyBase64: pubB64))
+
+        // 4. End-to-end ditto zip extraction & bundle Info.plist validation
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let srcApp = tmp.appendingPathComponent("Lam Studio.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        let execFile = srcApp.appendingPathComponent("Contents/MacOS/lam-stage")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: execFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execFile.path)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": StageAppUpdater.expectedBundleIdentifier,
+            "CFBundleExecutable": "lam-stage",
+            "CFBundleShortVersionString": "0.1.42",
+            "CFBundleVersion": "42",
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: srcApp.appendingPathComponent("Contents/Info.plist"))
+
+        let zipURL = tmp.appendingPathComponent("LamStudio.zip")
+        let zipProc = Process()
+        zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        zipProc.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", srcApp.path, zipURL.path]
+        try zipProc.run()
+        zipProc.waitUntilExit()
+        XCTAssertEqual(zipProc.terminationStatus, 0)
+
+        let stageDir1 = tmp.appendingPathComponent("stage1", isDirectory: true)
+        let extracted = try StageAppUpdater.extractAndValidateApp(
+            zipURL: zipURL, stagingDir: stageDir1, expectedBundleID: StageAppUpdater.expectedBundleIdentifier, minBuild: 42
+        )
+        XCTAssertEqual(extracted.lastPathComponent, "Lam Studio.app")
+
+        // Reject wrong bundle ID and downgrade
+        let stageDir2 = tmp.appendingPathComponent("stage2", isDirectory: true)
+        XCTAssertThrowsError(try StageAppUpdater.extractAndValidateApp(
+            zipURL: zipURL, stagingDir: stageDir2, expectedBundleID: "com.other.app", minBuild: 42
+        ))
+        let stageDir3 = tmp.appendingPathComponent("stage3", isDirectory: true)
+        XCTAssertThrowsError(try StageAppUpdater.extractAndValidateApp(
+            zipURL: zipURL, stagingDir: stageDir3, expectedBundleID: StageAppUpdater.expectedBundleIdentifier, minBuild: 43
+        ))
+    }
+
+    func testLazyPsoCompilationAndPluginSearchDirAutoDiscovery() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let pluginsDir = tmp.appendingPathComponent("Plugins", isDirectory: true)
+        try FileManager.default.createDirectory(at: pluginsDir, withIntermediateDirectories: true)
+
+        // Build a real .lamp bundle via compile_lay in controller1 and copy it into pluginsDir
+        let c1 = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp.appendingPathComponent("c1")))
+        let laySrc = """
+        package test.lazy
+        kernel def scale_it[N](xs: Buf[F64, N], gain: F64): Buf[F64, N] = {
+          xs.view.map { x => x * gain }.toBuf
+        }
+        """
+        let compRes = await c1.callTool(name: "compile_lay", arguments: ["bundle": "lazy_mod", "source": laySrc])
+        XCTAssertFalse(compRes.isError, compRes.content.first?.text ?? "")
+        let compObj = try parseJSONText(compRes)
+        let builtDir = try XCTUnwrap(compObj["pluginDir"] as? String)
+        let destLamp = pluginsDir.appendingPathComponent("lazy_mod.lamp")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: builtDir), to: destLamp)
+
+        // Start a brand-new StageController pointing pluginSearchDirs at pluginsDir
+        let c2 = try StageController(config: StageConfig(
+            allowRoots: [tmp.path],
+            pluginSearchDirs: [pluginsDir.path],
+            autoDiscoverBundledPlugins: false,
+            cacheDir: tmp.appendingPathComponent("c2")
+        ))
+        // 1. Plugin is auto-discovered & listed immediately WITHOUT compiling Metal PSOs yet!
+        let loaded = try XCTUnwrap(c2.loader.bundle(named: "lazy_mod"))
+        XCTAssertFalse(loaded.arePipelinesCompiled, "Metal PSOs should remain uncompiled until first kernel run")
+        XCTAssertTrue(c2.listLoadedLamps().contains { $0.name == "lazy_mod" && $0.stageCount > 0 })
+        XCTAssertFalse(loaded.arePipelinesCompiled, "Listing loaded .lamp plugins must not trigger Metal PSO compilation")
+
+        // 2. First run_kernel compiles PSOs lazily and computes the exact answer
+        let allocRes = await c2.callTool(name: "alloc_buffer", arguments: ["dtype": "f64", "length": 4])
+        let xsId = try XCTUnwrap(try parseJSONText(allocRes)["id"] as? String)
+        _ = await c2.callTool(name: "write_buffer", arguments: ["id": xsId, "values": [2, 4, 6, 8]])
+        let runRes = await c2.callTool(name: "run_kernel", arguments: [
+            "bundle": "lazy_mod",
+            "kernel": "scale_it",
+            "inputs": ["xs": xsId, "gain": 2.5],
+        ])
+        XCTAssertFalse(runRes.isError, runRes.content.first?.text ?? "")
+        XCTAssertTrue(loaded.arePipelinesCompiled, "Metal PSOs should be compiled after first kernel execution")
     }
 }
