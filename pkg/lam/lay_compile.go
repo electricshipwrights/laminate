@@ -17,16 +17,16 @@ var reStageParamTok = regexp.MustCompile(`\b(_d|_ib|_h)(\d+)(_flt|_eflt)?\b`)
 // CompiledLayKernel holds the runtime-dimension (`C2`) C99, c-emu, or Apple Metal shader + host driver sources
 // for a `.lay` `KernelDecl` (compiled WITHOUT `-dims` specialization).
 type CompiledLayKernel struct {
-	Target      Target
-	FnName      string
-	Header      string // C99 struct typedefs + function prototype
-	Source      string // standalone C99 implementation (TargetC / TargetCEmu) or Metal `.metal` shader library (TargetMetal)
-	HostDriver  string // Objective-C Metal command-buffer driver (TargetMetal)
-	StageNames  []string
-	DimParams   []string
-	Inputs      []LayLeafABI
-	Outputs     []LayLeafABI
-	UsesDF64    bool
+	Target     Target
+	FnName     string
+	Header     string // C99 struct typedefs + function prototype
+	Source     string // standalone C99 implementation (TargetC / TargetCEmu) or Metal `.metal` shader library (TargetMetal)
+	HostDriver string // Objective-C Metal command-buffer driver (TargetMetal)
+	StageNames []string
+	DimParams  []string
+	Inputs     []LayLeafABI
+	Outputs    []LayLeafABI
+	UsesDF64   bool
 }
 
 type layCTypeReg struct {
@@ -868,6 +868,534 @@ func emitActiveLenShift3DFaultLinesC(views []*LayBufView, lenExpr string, faultS
 	return lines
 }
 
+func viewTreeHasMap(v *LayBufView) bool {
+	if v == nil {
+		return false
+	}
+	switch v.Kind {
+	case LayViewMap:
+		return true
+	case LayViewShift3D, LayViewGrid2DRow, LayViewGrid2DCol:
+		return viewTreeHasMap(v.Base)
+	case LayViewZip:
+		return viewTreeHasMap(v.Left) || viewTreeHasMap(v.Right)
+	}
+	return false
+}
+
+func (c *compiler) getOrEmitShift3DDims(dimsExpr string, lenExpr string) shift3DDimsInfo {
+	key := shift3DDimsKey{dimsExpr: dimsExpr, lenExpr: lenExpr}
+	if entries := c.shift3DDimsCache[key]; len(entries) > 0 {
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			if (c.activeEpochs == nil || c.activeEpochs[e.epochID]) && c.isScopeActive(e.scopeID) {
+				c.recordViewFault(e.dimFault)
+				return e
+			}
+		}
+	}
+	i3Sh := TupleShape([]Shape{ScalarShape(KindInt), ScalarShape(KindInt), ScalarShape(KindInt)})
+	dimsSym := readTypedLValToSym(c, dimsExpr, i3Sh)
+	nxV := c.letScalar(KindInt, dimsSym.Left.Expr)
+	nyV := c.letScalar(KindInt, dimsSym.Right.Left.Expr)
+	nzV := c.letScalar(KindInt, dimsSym.Right.Right.Expr)
+	lenV := c.letScalar(KindInt, lenExpr)
+	validV := c.letScalar(KindBool, fmt.Sprintf(
+		"(%s > 0 && %s > 0 && %s > 0 && %s <= %s && %s <= (%s / %s) && (%s * %s) <= (%s / %s) && (%s * %s * %s) == %s)",
+		nxV.Expr, nyV.Expr, nzV.Expr,
+		nxV.Expr, lenV.Expr,
+		nyV.Expr, lenV.Expr, nxV.Expr,
+		nxV.Expr, nyV.Expr, lenV.Expr, nzV.Expr,
+		nxV.Expr, nyV.Expr, nzV.Expr, lenV.Expr,
+	))
+	dimFault := c.letFault(fmt.Sprintf("(%s ? 0u : LAM_FAULT_OOB)", validV.Expr))
+	c.recordViewFault(dimFault)
+	nxSafe := c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : %s)", validV.Expr, nxV.Expr, lenV.Expr))
+	nySafe := c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nyV.Expr))
+	nzSafe := c.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nzV.Expr))
+	info := shift3DDimsInfo{
+		scopeID:  c.currentScopeID(),
+		epochID:  c.currentEpochID(),
+		lenV:     lenV,
+		validV:   validV,
+		dimFault: dimFault,
+		nxSafe:   nxSafe,
+		nySafe:   nySafe,
+		nzSafe:   nzSafe,
+	}
+	if c.shift3DDimsCache == nil {
+		c.shift3DDimsCache = map[shift3DDimsKey][]shift3DDimsInfo{}
+	}
+	c.shift3DDimsCache[key] = append(c.shift3DDimsCache[key], info)
+	return info
+}
+
+func (c *compiler) getOrEmitShift3DCoords(info shift3DDimsInfo, idxExpr string) scopedShift3DCoords {
+	key := shift3DCoordKey{
+		nxSafe:  info.nxSafe.Expr,
+		nySafe:  info.nySafe.Expr,
+		nzSafe:  info.nzSafe.Expr,
+		idxExpr: idxExpr,
+	}
+	if entries := c.shift3DCoordCache[key]; len(entries) > 0 {
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			if (c.activeEpochs == nil || c.activeEpochs[e.epochID]) && c.isScopeActive(e.scopeID) {
+				return e
+			}
+		}
+	}
+	idxV := c.letScalar(KindInt, idxExpr)
+	izV := c.letScalar(KindInt, fmt.Sprintf("(%s %% %s)", idxV.Expr, info.nzSafe.Expr))
+	iyV := c.letScalar(KindInt, fmt.Sprintf("((%s / %s) %% %s)", idxV.Expr, info.nzSafe.Expr, info.nySafe.Expr))
+	ixV := c.letScalar(KindInt, fmt.Sprintf("(%s / (%s * %s))", idxV.Expr, info.nySafe.Expr, info.nzSafe.Expr))
+	coords := scopedShift3DCoords{
+		scopeID: c.currentScopeID(),
+		epochID: c.currentEpochID(),
+		ixV:     ixV,
+		iyV:     iyV,
+		izV:     izV,
+	}
+	if c.shift3DCoordCache == nil {
+		c.shift3DCoordCache = map[shift3DCoordKey][]scopedShift3DCoords{}
+	}
+	c.shift3DCoordCache[key] = append(c.shift3DCoordCache[key], coords)
+	return coords
+}
+
+func memoizedScopedSymFn(compute func(cc *compiler) SymVal) func(cc *compiler) SymVal {
+	var cache []scopedSymVal
+	return func(cc *compiler) SymVal {
+		for i := len(cache) - 1; i >= 0; i-- {
+			if cc.isScopedEntryValid(cache[i]) {
+				return cache[i].val
+			}
+		}
+		v := compute(cc)
+		cache = append(cache, scopedSymVal{
+			scopeID: cc.currentScopeID(),
+			epochID: cc.currentEpochID(),
+			val:     v,
+		})
+		return v
+	}
+}
+
+func readLazyTypedLValToSym(comp *compiler, lvalFn func(cc *compiler) string, s Shape) SymVal {
+	s = DefaultConcreteShape(s)
+	sz, _ := LayElemLayout(s, comp.target)
+	if sz == 0 || s.Kind == KindZeroCot {
+		return SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
+	}
+	switch s.Kind {
+	case KindFloat, KindFloatLit:
+		sh := ScalarShape(KindFloat)
+		return comp.newLazyScalarSym(sh, false, func(cc *compiler) SymVal {
+			return cc.letScalar(KindFloat, lvalFn(cc))
+		})
+	case KindFloat64:
+		sh := ScalarShape(KindFloat64)
+		return comp.newLazyScalarSym(sh, false, func(cc *compiler) SymVal {
+			if cc.target == TargetC {
+				return cc.letScalar(KindFloat64, lvalFn(cc))
+			}
+			cc.usesDF64 = true
+			return cc.letScalar(KindFloat64, fmt.Sprintf("df64_unpack_ieee64(%s)", lvalFn(cc)))
+		})
+	case KindInt:
+		sh := ScalarShape(KindInt)
+		return comp.newLazyScalarSym(sh, false, func(cc *compiler) SymVal {
+			return cc.letScalar(KindInt, lvalFn(cc))
+		})
+	case KindBool:
+		sh := ScalarShape(KindBool)
+		return comp.newLazyScalarSym(sh, false, func(cc *compiler) SymVal {
+			return cc.letScalar(KindBool, fmt.Sprintf("((%s) != 0)", lvalFn(cc)))
+		})
+	case KindPair:
+		var lv, rv SymVal
+		lSz, _ := LayElemLayout(*s.Left, comp.target)
+		rSz, _ := LayElemLayout(*s.Right, comp.target)
+		if lSz > 0 {
+			lv = readLazyTypedLValToSym(comp, func(cc *compiler) string { return fmt.Sprintf("(%s).f0", lvalFn(cc)) }, *s.Left)
+		} else {
+			lv = readTypedLValToSym(comp, "", *s.Left)
+		}
+		if rSz > 0 {
+			rv = readLazyTypedLValToSym(comp, func(cc *compiler) string { return fmt.Sprintf("(%s).f1", lvalFn(cc)) }, *s.Right)
+		} else {
+			rv = readTypedLValToSym(comp, "", *s.Right)
+		}
+		return SymVal{Kind: KindPair, Shape: s, Left: &lv, Right: &rv}
+	case KindShape:
+		fields := make([]SymVal, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fSz, _ := LayElemLayout(sl, comp.target)
+			if fSz > 0 {
+				fn := sanitizeABIIdent(s.SlotNames[i])
+				fields[i] = readLazyTypedLValToSym(comp, func(cc *compiler) string {
+					return fmt.Sprintf("(%s).f_%s", lvalFn(cc), fn)
+				}, sl)
+			} else {
+				fields[i] = readTypedLValToSym(comp, "", sl)
+			}
+		}
+		return SymVal{Kind: KindShape, Shape: s, Fields: fields}
+	case KindArray:
+		elSh := *s.Elem
+		var constElems []SymVal
+		var dynLeaves []*lazySymLeaf
+		if s.ArrayLen > 0 && s.ArrayLen <= MaxUnrollTripProduct {
+			constElems = make([]SymVal, s.ArrayLen)
+			for k := 0; k < s.ArrayLen; k++ {
+				kk := k
+				constElems[k] = readLazyTypedLValToSym(comp, func(cc *compiler) string {
+					return fmt.Sprintf("(%s).el[%d]", lvalFn(cc), kk)
+				}, elSh)
+				collectLazySymLeaves(constElems[k], &dynLeaves)
+			}
+		}
+		dynCache := map[string][]scopedSymVal{}
+		arr := &SymArray{
+			Len:            s.ArrayLen,
+			ElemShape:      elSh,
+			LazyConstElems: constElems,
+			LazyDynLeaves:  dynLeaves,
+			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				if len(constElems) == s.ArrayLen {
+					if iv, err := strconv.Atoi(idxExpr); err == nil && iv >= 0 && iv < s.ArrayLen {
+						return constElems[iv], nil
+					}
+				}
+				if entries := dynCache[idxExpr]; len(entries) > 0 {
+					for i := len(entries) - 1; i >= 0; i-- {
+						if cc.isScopedEntryValid(entries[i]) {
+							return entries[i].val, nil
+						}
+					}
+				}
+				v := readTypedLValToSym(cc, fmt.Sprintf("(%s).el[%s]", lvalFn(cc), idxExpr), elSh)
+				dynCache[idxExpr] = append(dynCache[idxExpr], scopedSymVal{
+					scopeID: cc.currentScopeID(),
+					epochID: cc.currentEpochID(),
+					val:     v,
+				})
+				return v, nil
+			},
+		}
+		return SymVal{Kind: KindArray, Shape: s, Arr: arr}
+	}
+	return SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
+}
+
+// emitGuardedZeroHaloValue evaluates `evalInside` strictly inside `if (inB)` so `!inB` boundary
+// threads perform 0 DRAM loads and produce typed zeros with `dimFault` preserved.
+func emitGuardedZeroHaloValue(
+	cc *compiler,
+	reg *layCTypeReg,
+	s Shape,
+	inB SymVal,
+	dimFault string,
+	evalInside func(cc2 *compiler) (SymVal, error),
+) (SymVal, error) {
+	s = DefaultConcreteShape(s)
+	sz, _ := LayElemLayout(s, cc.target)
+	if sz == 0 || s.Kind == KindZeroCot {
+		return cc.attachFaultToSym(SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, dimFault), nil
+	}
+	if !shapeHasArray(s) {
+		var zeroLeaves []SymVal
+		cc.flattenScalars(makeTypedZeroSym(cc, s), &zeroLeaves)
+		valVars := make([]string, len(zeroLeaves))
+		fltVars := make([]string, len(zeroLeaves))
+		kinds := make([]Kind, len(zeroLeaves))
+		for i, zl := range zeroLeaves {
+			vv := cc.fresh("hz")
+			cc.emit("%s %s = %s;", cc.cType(zl.Kind), vv, zl.Expr)
+			fv := cc.fresh("hzf")
+			cc.emit("%s %s = 0u;", cc.faultUintType(), fv)
+			valVars[i] = vv
+			fltVars[i] = fv
+			kinds[i] = zl.Kind
+		}
+		cc.emit("if (%s) {", inB.Expr)
+		cc.indent++
+		cc.pushLexicalScope()
+		cc.pushHeapScope()
+		innerVal, err := evalInside(cc)
+		if err != nil {
+			cc.popHeapScope()
+			cc.popLexicalScope()
+			cc.indent--
+			return SymVal{}, err
+		}
+		innerVal, err = cc.coerceSymToShape(innerVal, s)
+		if err != nil {
+			cc.popHeapScope()
+			cc.popLexicalScope()
+			cc.indent--
+			return SymVal{}, err
+		}
+		var inLeaves []SymVal
+		cc.flattenScalars(innerVal, &inLeaves)
+		for i := range valVars {
+			cc.emit("%s = %s;", valVars[i], inLeaves[i].Expr)
+			fe := cc.orFaultExprs(innerVal.FaultExpr, inLeaves[i].FaultExpr)
+			if fe != "" {
+				cc.emit("%s = %s;", fltVars[i], fe)
+			}
+		}
+		cc.popAndEmitHeapScope()
+		cc.popLexicalScope()
+		cc.indent--
+		cc.emit("}")
+		idx0 := 0
+		out := unflattenScalarsWithFaults(s, valVars, fltVars, kinds, &idx0)
+		return cc.attachFaultToSym(out, dimFault), nil
+	}
+
+	// Composite containing fixed-size `KindArray`: materialize via typed zero-initialized local struct + `if (inB)`.
+	tmp := cc.fresh("hzs")
+	cTy := reg.cType(s)
+	if cc.target == TargetMetal {
+		cc.emit("%s %s = {};", cTy, tmp)
+	} else {
+		cc.emit("%s %s; memset(&%s, 0, sizeof(%s));", cTy, tmp, tmp, tmp)
+	}
+	fltVar := cc.fresh("hzsf")
+	cc.emit("%s %s = 0u;", cc.faultUintType(), fltVar)
+	cc.emit("if (%s) {", inB.Expr)
+	cc.indent++
+	cc.pushLexicalScope()
+	cc.pushHeapScope()
+	innerVal, err := evalInside(cc)
+	if err != nil {
+		cc.popHeapScope()
+		cc.popLexicalScope()
+		cc.indent--
+		return SymVal{}, err
+	}
+	var innerFaults []string
+	if err := writeSymToTypedLVal(cc, tmp, innerVal, s, &innerFaults); err != nil {
+		cc.popHeapScope()
+		cc.popLexicalScope()
+		cc.indent--
+		return SymVal{}, err
+	}
+	if fe := cc.orFaultExprs(innerFaults...); fe != "" {
+		cc.emit("%s = %s;", fltVar, fe)
+	}
+	cc.popAndEmitHeapScope()
+	cc.popLexicalScope()
+	cc.indent--
+	cc.emit("}")
+	out := readTypedLValToSym(cc, tmp, s)
+	return cc.attachFaultToSym(out, cc.orFaultExprs(fltVar, dimFault)), nil
+}
+
+func wrapMapFreeSymWithZeroHalo(
+	comp *compiler,
+	reg *layCTypeReg,
+	baseSym SymVal,
+	s Shape,
+	dimFault string,
+	getInB func(cc *compiler) SymVal,
+) SymVal {
+	s = DefaultConcreteShape(s)
+	sz, _ := LayElemLayout(s, comp.target)
+	if sz == 0 || s.Kind == KindZeroCot {
+		return comp.attachFaultToSym(SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, dimFault)
+	}
+	combStaticFault := comp.orFaultExprs(baseSym.FaultExpr, dimFault)
+	switch s.Kind {
+	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool:
+		sh := ScalarShape(s.Kind)
+		if s.Kind == KindFloatLit {
+			sh = ScalarShape(KindFloat)
+		}
+		out := comp.newLazyScalarSym(sh, combStaticFault != "", func(cc *compiler) SymVal {
+			inB := getInB(cc)
+			zeroSym := makeTypedZeroSym(cc, sh)
+			valVar := cc.fresh("hz")
+			cc.emit("%s %s = %s;", cc.cType(sh.Kind), valVar, zeroSym.Expr)
+			cc.emit("if (%s) {", inB.Expr)
+			cc.indent++
+			cc.pushLexicalScope()
+			forced := cc.forceSym(baseSym)
+			cc.emit("%s = %s;", valVar, forced.Expr)
+			cc.popLexicalScope()
+			cc.indent--
+			cc.emit("}")
+			return SymVal{
+				Kind:      sh.Kind,
+				Shape:     sh,
+				Expr:      valVar,
+				FaultExpr: combStaticFault,
+			}
+		})
+		out.FaultExpr = combStaticFault
+		return out
+
+	case KindPair:
+		var lv, rv SymVal
+		lSz, _ := LayElemLayout(*s.Left, comp.target)
+		rSz, _ := LayElemLayout(*s.Right, comp.target)
+		if lSz > 0 {
+			lv = wrapMapFreeSymWithZeroHalo(comp, reg, *baseSym.Left, *s.Left, dimFault, getInB)
+		} else {
+			lv = comp.attachFaultToSym(SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, combStaticFault)
+		}
+		if rSz > 0 {
+			rv = wrapMapFreeSymWithZeroHalo(comp, reg, *baseSym.Right, *s.Right, dimFault, getInB)
+		} else {
+			rv = comp.attachFaultToSym(SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, combStaticFault)
+		}
+		return SymVal{Kind: KindPair, Shape: s, FaultExpr: combStaticFault, Left: &lv, Right: &rv}
+
+	case KindShape:
+		fields := make([]SymVal, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fSz, _ := LayElemLayout(sl, comp.target)
+			if fSz > 0 {
+				fields[i] = wrapMapFreeSymWithZeroHalo(comp, reg, baseSym.Fields[i], sl, dimFault, getInB)
+			} else {
+				fields[i] = comp.attachFaultToSym(SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, combStaticFault)
+			}
+		}
+		return SymVal{Kind: KindShape, Shape: s, FaultExpr: combStaticFault, Fields: fields}
+
+	case KindArray:
+		elSh := *s.Elem
+		srcArr := baseSym.Arr
+		var wrappedConst []SymVal
+		var dynLeaves []*lazySymLeaf
+		if len(srcArr.LazyConstElems) == s.ArrayLen && s.ArrayLen > 0 {
+			wrappedConst = make([]SymVal, s.ArrayLen)
+			for k := 0; k < s.ArrayLen; k++ {
+				wrappedConst[k] = wrapMapFreeSymWithZeroHalo(comp, reg, srcArr.LazyConstElems[k], elSh, dimFault, getInB)
+				collectLazySymLeaves(wrappedConst[k], &dynLeaves)
+			}
+		}
+		dynCache := map[string][]scopedSymVal{}
+		arr := &SymArray{
+			Len:            s.ArrayLen,
+			ElemShape:      elSh,
+			ArrFault:       combStaticFault,
+			LazyConstElems: wrappedConst,
+			LazyDynLeaves:  dynLeaves,
+			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				if len(wrappedConst) == s.ArrayLen {
+					if iv, err := strconv.Atoi(idxExpr); err == nil && iv >= 0 && iv < s.ArrayLen {
+						return wrappedConst[iv], nil
+					}
+				}
+				if entries := dynCache[idxExpr]; len(entries) > 0 {
+					for i := len(entries) - 1; i >= 0; i-- {
+						if cc.isScopedEntryValid(entries[i]) {
+							return entries[i].val, nil
+						}
+					}
+				}
+				inB := getInB(cc)
+				v, err := emitGuardedZeroHaloValue(cc, reg, elSh, inB, combStaticFault, func(cc2 *compiler) (SymVal, error) {
+					return srcArr.ElemAt(cc2, idxExpr)
+				})
+				if err != nil {
+					return SymVal{}, err
+				}
+				dynCache[idxExpr] = append(dynCache[idxExpr], scopedSymVal{
+					scopeID: cc.currentScopeID(),
+					epochID: cc.currentEpochID(),
+					val:     v,
+				})
+				return v, nil
+			},
+		}
+		return SymVal{Kind: KindArray, Shape: s, FaultExpr: combStaticFault, Arr: arr}
+	}
+	return comp.attachFaultToSym(SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, combStaticFault)
+}
+
+func projectSymAtPath(v SymVal, path []int) SymVal {
+	cur := v
+	for _, p := range path {
+		switch cur.Kind {
+		case KindPair:
+			if p == 0 {
+				cur = *cur.Left
+			} else {
+				cur = *cur.Right
+			}
+		case KindShape:
+			cur = cur.Fields[p]
+		}
+	}
+	return cur
+}
+
+func wrapCompositeTapThunkAsLazySym(
+	comp *compiler,
+	s Shape,
+	dimFault string,
+	mayFault bool,
+	getTap func(cc *compiler) SymVal,
+	path []int,
+) SymVal {
+	s = DefaultConcreteShape(s)
+	sz, _ := LayElemLayout(s, comp.target)
+	if sz == 0 || s.Kind == KindZeroCot {
+		return comp.attachFaultToSym(SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, dimFault)
+	}
+	pathCopy := append([]int(nil), path...)
+	switch s.Kind {
+	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool:
+		sh := ScalarShape(s.Kind)
+		if s.Kind == KindFloatLit {
+			sh = ScalarShape(KindFloat)
+		}
+		out := comp.newLazyScalarSym(sh, mayFault || dimFault != "", func(cc *compiler) SymVal {
+			tap := getTap(cc)
+			lf := cc.forceSym(projectSymAtPath(tap, pathCopy))
+			return cc.attachFaultToSym(lf, dimFault)
+		})
+		out.FaultExpr = dimFault
+		return out
+	case KindPair:
+		lv := wrapCompositeTapThunkAsLazySym(comp, *s.Left, dimFault, mayFault, getTap, append(pathCopy, 0))
+		rv := wrapCompositeTapThunkAsLazySym(comp, *s.Right, dimFault, mayFault, getTap, append(pathCopy, 1))
+		return SymVal{Kind: KindPair, Shape: s, FaultExpr: dimFault, Left: &lv, Right: &rv}
+	case KindShape:
+		fields := make([]SymVal, len(s.SlotShapes))
+		for i, sl := range s.SlotShapes {
+			fields[i] = wrapCompositeTapThunkAsLazySym(comp, sl, dimFault, mayFault, getTap, append(pathCopy, i))
+		}
+		return SymVal{Kind: KindShape, Shape: s, FaultExpr: dimFault, Fields: fields}
+	case KindArray:
+		elSh := *s.Elem
+		sentinel := comp.newLazyScalarSym(ScalarShape(KindInt), mayFault || dimFault != "", func(cc *compiler) SymVal {
+			_ = getTap(cc)
+			return SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: "0", FaultExpr: dimFault}
+		})
+		arr := &SymArray{
+			Len:           s.ArrayLen,
+			ElemShape:     elSh,
+			ArrFault:      dimFault,
+			LazyDynLeaves: []*lazySymLeaf{sentinel.Lazy},
+			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
+				tap := getTap(cc)
+				arrSym := projectSymAtPath(tap, pathCopy)
+				el, err := arrSym.Arr.ElemAt(cc, idxExpr)
+				if err != nil {
+					return SymVal{}, err
+				}
+				return cc.attachFaultToSym(el, dimFault), nil
+			},
+		}
+		return SymVal{Kind: KindArray, Shape: s, FaultExpr: dimFault, Arr: arr}
+	}
+	return comp.attachFaultToSym(SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, dimFault)
+}
+
 func readLayViewElemSym(
 	comp *compiler,
 	reg *layCTypeReg,
@@ -895,180 +1423,307 @@ func readLayViewElemSymWithMap(
 		}
 		return id
 	}
-	switch v.Kind {
-	case LayViewPhysical:
-		sz, _ := LayElemLayout(v.ElemShape, comp.target)
-		if sz == 0 {
-			return SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, nil
+
+	// Pre-emit all thread-uniform `LayViewShift3D` dimension fault checks unconditionally at stage
+	// entry and pre-run `PartialEvalBody` for every `LayViewMap` in `v` so `LAM_FAULT_OOB` on invalid
+	// `dims` and any PE diagnostics remain 100% unconditional even when shifted taps are dead or
+	// sunk inside untaken `if` branches.
+	shiftInfos := map[*LayBufView]shift3DDimsInfo{}
+	peCache := map[*LayBufView]*PEResult{}
+	var prewalk func(cur *LayBufView, curLen string) (string, error)
+	prewalk = func(cur *LayBufView, curLen string) (string, error) {
+		if cur == nil {
+			return "", nil
 		}
-		return readTypedLValToSym(comp, fmt.Sprintf("%s[%s]", bufName(v.BufID), idxExpr), v.ElemShape), nil
-
-	case LayViewIota:
-		return comp.letScalar(KindInt, idxExpr), nil
-
-	case LayViewZip:
-		lv, err := readLayViewElemSymWithMap(comp, reg, v.Left, idxExpr, lenExpr, hostVarExpr, bufExpr, dimAtomExpr)
-		if err != nil {
-			return SymVal{}, err
-		}
-		rv, err := readLayViewElemSymWithMap(comp, reg, v.Right, idxExpr, lenExpr, hostVarExpr, bufExpr, dimAtomExpr)
-		if err != nil {
-			return SymVal{}, err
-		}
-		zSh := PairShape(lv.Shape, rv.Shape)
-		zSh.TupleArity = v.ElemShape.TupleArity
-		return SymVal{
-			Kind:  KindPair,
-			Shape: zSh,
-			Left:  &lv,
-			Right: &rv,
-		}, nil
-
-	case LayViewShift3D:
-		dimsSym := readTypedLValToSym(comp, hostVarExpr(v.DimsHostVar), TupleShape([]Shape{ScalarShape(KindInt), ScalarShape(KindInt), ScalarShape(KindInt)}))
-		deltaSym := readTypedLValToSym(comp, hostVarExpr(v.DeltaHostVar), TupleShape([]Shape{ScalarShape(KindInt), ScalarShape(KindInt), ScalarShape(KindInt)}))
-		nxV := comp.letScalar(KindInt, dimsSym.Left.Expr)
-		nyV := comp.letScalar(KindInt, dimsSym.Right.Left.Expr)
-		nzV := comp.letScalar(KindInt, dimsSym.Right.Right.Expr)
-		dxV := comp.letScalar(KindInt, deltaSym.Left.Expr)
-		dyV := comp.letScalar(KindInt, deltaSym.Right.Left.Expr)
-		dzV := comp.letScalar(KindInt, deltaSym.Right.Right.Expr)
-
-		lenV := comp.letScalar(KindInt, lenExpr)
-		validV := comp.letScalar(KindBool, fmt.Sprintf(
-			"(%s > 0 && %s > 0 && %s > 0 && %s <= %s && %s <= (%s / %s) && (%s * %s) <= (%s / %s) && (%s * %s * %s) == %s)",
-			nxV.Expr, nyV.Expr, nzV.Expr,
-			nxV.Expr, lenV.Expr,
-			nyV.Expr, lenV.Expr, nxV.Expr,
-			nxV.Expr, nyV.Expr, lenV.Expr, nzV.Expr,
-			nxV.Expr, nyV.Expr, nzV.Expr, lenV.Expr,
-		))
-		dimFault := comp.letFault(fmt.Sprintf("(%s ? 0u : LAM_FAULT_OOB)", validV.Expr))
-		comp.recordViewFault(dimFault)
-		nxSafe := comp.letScalar(KindInt, fmt.Sprintf("(%s ? %s : %s)", validV.Expr, nxV.Expr, lenV.Expr))
-		nySafe := comp.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nyV.Expr))
-		nzSafe := comp.letScalar(KindInt, fmt.Sprintf("(%s ? %s : 1)", validV.Expr, nzV.Expr))
-
-		idxV := comp.letScalar(KindInt, idxExpr)
-		izV := comp.letScalar(KindInt, fmt.Sprintf("(%s %% %s)", idxV.Expr, nzSafe.Expr))
-		iyV := comp.letScalar(KindInt, fmt.Sprintf("((%s / %s) %% %s)", idxV.Expr, nzSafe.Expr, nySafe.Expr))
-		ixV := comp.letScalar(KindInt, fmt.Sprintf("(%s / (%s * %s))", idxV.Expr, nySafe.Expr, nzSafe.Expr))
-
-		if v.HaloMode == "zero" {
-			inB := comp.letScalar(KindBool, fmt.Sprintf(
-				"(%s >= -%s && %s < (%s - %s) && %s >= -%s && %s < (%s - %s) && %s >= -%s && %s < (%s - %s))",
-				dxV.Expr, ixV.Expr, dxV.Expr, nxSafe.Expr, ixV.Expr,
-				dyV.Expr, iyV.Expr, dyV.Expr, nySafe.Expr, iyV.Expr,
-				dzV.Expr, izV.Expr, dzV.Expr, nzSafe.Expr, izV.Expr,
-			))
-			rxV := comp.letScalar(KindInt, fmt.Sprintf("(%s ? (%s + %s) : 0)", inB.Expr, ixV.Expr, dxV.Expr))
-			ryV := comp.letScalar(KindInt, fmt.Sprintf("(%s ? (%s + %s) : 0)", inB.Expr, iyV.Expr, dyV.Expr))
-			rzV := comp.letScalar(KindInt, fmt.Sprintf("(%s ? (%s + %s) : 0)", inB.Expr, izV.Expr, dzV.Expr))
-			clampedSrc := comp.letScalar(KindInt, fmt.Sprintf(
-				"(((%s * %s) + %s) * %s + %s)",
-				rxV.Expr, nySafe.Expr, ryV.Expr, nzSafe.Expr, rzV.Expr,
-			))
-			baseVal, err := readLayViewElemSymWithMap(comp, reg, v.Base, clampedSrc.Expr, lenV.Expr, hostVarExpr, bufExpr, dimAtomExpr)
+		switch cur.Kind {
+		case LayViewPhysical, LayViewIota:
+			return "", nil
+		case LayViewZip:
+			lf, err := prewalk(cur.Left, curLen)
 			if err != nil {
-				return SymVal{}, err
+				return "", err
 			}
-			zeroVal := makeTypedZeroSym(comp, v.ElemShape)
-			selVal, err := comp.symSelect(inB, baseVal, zeroVal)
+			rf, err := prewalk(cur.Right, curLen)
 			if err != nil {
-				return SymVal{}, err
+				return "", err
 			}
-			return comp.attachFaultToSym(selVal, dimFault), nil
-		}
-
-		// `#periodic`:
-		sxV := comp.letScalar(KindInt, fmt.Sprintf("euclid_mod_add(%s, %s, %s)", ixV.Expr, dxV.Expr, nxSafe.Expr))
-		syV := comp.letScalar(KindInt, fmt.Sprintf("euclid_mod_add(%s, %s, %s)", iyV.Expr, dyV.Expr, nySafe.Expr))
-		szV := comp.letScalar(KindInt, fmt.Sprintf("euclid_mod_add(%s, %s, %s)", izV.Expr, dzV.Expr, nzSafe.Expr))
-		srcIdx := comp.letScalar(KindInt, fmt.Sprintf("(((%s * %s) + %s) * %s + %s)",
-			sxV.Expr, nySafe.Expr, syV.Expr, nzSafe.Expr, szV.Expr))
-		baseVal, err := readLayViewElemSymWithMap(comp, reg, v.Base, srcIdx.Expr, lenV.Expr, hostVarExpr, bufExpr, dimAtomExpr)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return comp.attachFaultToSym(baseVal, dimFault), nil
-
-	case LayViewGrid2DRow:
-		colsE := layDimShaderExprWithMap(comp, v.ColsDim, hostVarExpr, dimAtomExpr)
-		baseLenE := layDimShaderExprWithMap(comp, v.Base.Dim, hostVarExpr, dimAtomExpr)
-		rowIdx := comp.letScalar(KindInt, fmt.Sprintf("((%s) / (%s))", idxExpr, colsE))
-		return readLayViewElemSymWithMap(comp, reg, v.Base, rowIdx.Expr, baseLenE, hostVarExpr, bufExpr, dimAtomExpr)
-
-	case LayViewGrid2DCol:
-		colsE := layDimShaderExprWithMap(comp, v.ColsDim, hostVarExpr, dimAtomExpr)
-		colIdx := comp.letScalar(KindInt, fmt.Sprintf("((%s) %% (%s))", idxExpr, colsE))
-		return readLayViewElemSymWithMap(comp, reg, v.Base, colIdx.Expr, colsE, hostVarExpr, bufExpr, dimAtomExpr)
-
-	case LayViewMap:
-		baseSym, err := readLayViewElemSymWithMap(comp, reg, v.Base, idxExpr, lenExpr, hostVarExpr, bufExpr, dimAtomExpr)
-		if err != nil {
-			return SymVal{}, err
-		}
-		inShape := DefaultConcreteShape(v.Base.ElemShape)
-		peNames, peShapes := buildPlyParamList([]string{v.MapPar}, []Shape{inShape}, v.MapHostCaps, v.MapCapShapes, v.MapBufCaps)
-		retSh := DefaultConcreteShape(v.ElemShape)
-		peRes, err := PartialEvalBody(comp.corpus, v.MapBody, false, Shape{}, peNames, peShapes, PEOptions{
-			HoistInlineConstArrays:   true,
-			ReturnShape:              &retSh,
-			ForbidRuntimeBufferLoops: true,
-		})
-		if err != nil {
-			return SymVal{}, err
-		}
-		if comp.knownConsts == nil && len(peRes.KnownConsts) > 0 {
-			comp.knownConsts = map[string]Value{}
-		}
-		for k, kv := range peRes.KnownConsts {
-			comp.knownConsts[k] = kv
-		}
-		savedCorpus := comp.corpus
-		comp.corpus = peRes.Corpus
-		savedShapes := comp.shapes
-		comp.shapes = peRes.Corpus.ShapeMap()
-		savedModMethods := comp.modMethods
-		comp.modMethods = peRes.Corpus.ModuleMethodMap()
-		savedConsts := comp.consts
-		comp.consts = peRes.Corpus.ConstMap()
-
-		env := &symEnv{vars: map[string]SymVal{v.MapPar: baseSym}}
-		for i, hc := range v.MapHostCaps {
-			env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hostVarExpr(hc), hostVarExpr(hc)+"_flt", hostVarExpr(hc)+"_eflt", v.MapCapShapes[i])
-		}
-		for _, bc := range v.MapBufCaps {
-			bLen := layDimShaderExprWithMap(comp, bc.Dim, hostVarExpr, dimAtomExpr)
-			elSh := bc.ElemShape
-			bName := bufName(bc.BufID)
-			env.vars[bc.VarName] = SymVal{
-				Kind:  KindArray,
-				Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
-				Arr: &SymArray{
-					LenExpr:   bLen,
-					ElemShape: elSh,
-					ElemAt: func(cc *compiler, idx string) (SymVal, error) {
-						return readGuardedLayBufElemSym(cc, reg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
-					},
-				},
+			return comp.orFaultExprs(lf, rf), nil
+		case LayViewShift3D:
+			info := comp.getOrEmitShift3DDims(hostVarExpr(cur.DimsHostVar), curLen)
+			shiftInfos[cur] = info
+			bf, err := prewalk(cur.Base, info.lenV.Expr)
+			if err != nil {
+				return "", err
 			}
+			return comp.orFaultExprs(info.dimFault, bf), nil
+		case LayViewGrid2DRow:
+			baseLenE := layDimShaderExprWithMap(comp, cur.Base.Dim, hostVarExpr, dimAtomExpr)
+			return prewalk(cur.Base, baseLenE)
+		case LayViewGrid2DCol:
+			colsE := layDimShaderExprWithMap(comp, cur.ColsDim, hostVarExpr, dimAtomExpr)
+			return prewalk(cur.Base, colsE)
+		case LayViewMap:
+			bf, err := prewalk(cur.Base, curLen)
+			if err != nil {
+				return "", err
+			}
+			inShape := DefaultConcreteShape(cur.Base.ElemShape)
+			peNames, peShapes := buildPlyParamList([]string{cur.MapPar}, []Shape{inShape}, cur.MapHostCaps, cur.MapCapShapes, cur.MapBufCaps)
+			retSh := DefaultConcreteShape(cur.ElemShape)
+			peRes, err := PartialEvalBody(comp.corpus, cur.MapBody, false, Shape{}, peNames, peShapes, PEOptions{
+				HoistInlineConstArrays:   true,
+				ReturnShape:              &retSh,
+				ForbidRuntimeBufferLoops: true,
+			})
+			if err != nil {
+				return "", err
+			}
+			peCache[cur] = peRes
+			if comp.knownConsts == nil && len(peRes.KnownConsts) > 0 {
+				comp.knownConsts = map[string]Value{}
+			}
+			for k, kv := range peRes.KnownConsts {
+				comp.knownConsts[k] = kv
+			}
+			return bf, nil
+		default:
+			return "", fmt.Errorf("unsupported LayBufView kind %v", cur.Kind)
 		}
-		resSym, err := comp.evalBody(peRes.Body, env)
-		comp.corpus = savedCorpus
-		comp.shapes = savedShapes
-		comp.modMethods = savedModMethods
-		comp.consts = savedConsts
-		if err != nil {
-			return SymVal{}, err
-		}
-		resSym, err = comp.coerceSymToShape(resSym, retSh)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return comp.attachFaultToSym(resSym, baseSym.FaultExpr), nil
 	}
-	return SymVal{}, fmt.Errorf("unsupported LayBufView kind %v", v.Kind)
+	rootDimFault, err := prewalk(v, lenExpr)
+	if err != nil {
+		return SymVal{}, err
+	}
+
+	i3TupleSh := TupleShape([]Shape{ScalarShape(KindInt), ScalarShape(KindInt), ScalarShape(KindInt)})
+
+	var buildLazy func(cur *LayBufView, idxFn func(cc *compiler) string, curLen string) (SymVal, error)
+	buildLazy = func(cur *LayBufView, idxFn func(cc *compiler) string, curLen string) (SymVal, error) {
+		switch cur.Kind {
+		case LayViewPhysical:
+			sz, _ := LayElemLayout(cur.ElemShape, comp.target)
+			if sz == 0 {
+				return SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}, nil
+			}
+			bName := bufName(cur.BufID)
+			return readLazyTypedLValToSym(comp, func(cc *compiler) string {
+				return fmt.Sprintf("%s[%s]", bName, idxFn(cc))
+			}, cur.ElemShape), nil
+
+		case LayViewIota:
+			return comp.newLazyScalarSym(ScalarShape(KindInt), false, func(cc *compiler) SymVal {
+				return cc.letScalar(KindInt, idxFn(cc))
+			}), nil
+
+		case LayViewZip:
+			lv, err := buildLazy(cur.Left, idxFn, curLen)
+			if err != nil {
+				return SymVal{}, err
+			}
+			rv, err := buildLazy(cur.Right, idxFn, curLen)
+			if err != nil {
+				return SymVal{}, err
+			}
+			zSh := PairShape(lv.Shape, rv.Shape)
+			zSh.TupleArity = cur.ElemShape.TupleArity
+			return SymVal{
+				Kind:      KindPair,
+				Shape:     zSh,
+				FaultExpr: comp.orFaultExprs(lv.FaultExpr, rv.FaultExpr),
+				Left:      &lv,
+				Right:     &rv,
+			}, nil
+
+		case LayViewShift3D:
+			info := shiftInfos[cur]
+			deltaExpr := hostVarExpr(cur.DeltaHostVar)
+
+			if cur.HaloMode == "zero" {
+				type zeroHeader struct {
+					scopeID int
+					epochID int
+					inB     SymVal
+					ixV     SymVal
+					iyV     SymVal
+					izV     SymVal
+					dxV     SymVal
+					dyV     SymVal
+					dzV     SymVal
+				}
+				var hdrCache []zeroHeader
+				getHdr := func(cc *compiler) zeroHeader {
+					for i := len(hdrCache) - 1; i >= 0; i-- {
+						h := hdrCache[i]
+						if (cc.activeEpochs == nil || cc.activeEpochs[h.epochID]) && cc.isScopeActive(h.scopeID) {
+							return h
+						}
+					}
+					coords := cc.getOrEmitShift3DCoords(info, idxFn(cc))
+					deltaSym := readTypedLValToSym(cc, deltaExpr, i3TupleSh)
+					dxV := cc.letScalar(KindInt, deltaSym.Left.Expr)
+					dyV := cc.letScalar(KindInt, deltaSym.Right.Left.Expr)
+					dzV := cc.letScalar(KindInt, deltaSym.Right.Right.Expr)
+					inB := cc.letScalar(KindBool, fmt.Sprintf(
+						"(%s >= -%s && %s < (%s - %s) && %s >= -%s && %s < (%s - %s) && %s >= -%s && %s < (%s - %s))",
+						dxV.Expr, coords.ixV.Expr, dxV.Expr, info.nxSafe.Expr, coords.ixV.Expr,
+						dyV.Expr, coords.iyV.Expr, dyV.Expr, info.nySafe.Expr, coords.iyV.Expr,
+						dzV.Expr, coords.izV.Expr, dzV.Expr, info.nzSafe.Expr, coords.izV.Expr,
+					))
+					h := zeroHeader{
+						scopeID: cc.currentScopeID(),
+						epochID: cc.currentEpochID(),
+						inB:     inB,
+						ixV:     coords.ixV,
+						iyV:     coords.iyV,
+						izV:     coords.izV,
+						dxV:     dxV,
+						dyV:     dyV,
+						dzV:     dzV,
+					}
+					hdrCache = append(hdrCache, h)
+					return h
+				}
+				getInB := func(cc *compiler) SymVal {
+					return getHdr(cc).inB
+				}
+				getGuardedSrcIdx := memoizedScopedSymFn(func(cc *compiler) SymVal {
+					h := getHdr(cc)
+					return cc.letScalar(KindInt, fmt.Sprintf(
+						"((((%s + %s) * %s) + (%s + %s)) * %s + (%s + %s))",
+						h.ixV.Expr, h.dxV.Expr, info.nySafe.Expr, h.iyV.Expr, h.dyV.Expr, info.nzSafe.Expr, h.izV.Expr, h.dzV.Expr,
+					))
+				})
+
+				if !viewTreeHasMap(cur.Base) {
+					baseLazy, err := buildLazy(cur.Base, func(cc *compiler) string {
+						return getGuardedSrcIdx(cc).Expr
+					}, info.lenV.Expr)
+					if err != nil {
+						return SymVal{}, err
+					}
+					return wrapMapFreeSymWithZeroHalo(comp, reg, baseLazy, cur.ElemShape, info.dimFault, getInB), nil
+				}
+
+				// `cur.Base` contains an un-inlined `LayViewMap`: guard the entire `cur.Base` evaluation behind `if (inB)`
+				// and expose per-leaf lazy projections so dead/branch-local mapped shifts still sink cleanly.
+				var tapErr error
+				getTap := memoizedScopedSymFn(func(cc *compiler) SymVal {
+					inB := getInB(cc)
+					val, err := emitGuardedZeroHaloValue(cc, reg, cur.ElemShape, inB, info.dimFault, func(cc2 *compiler) (SymVal, error) {
+						return buildLazy(cur.Base, func(cc3 *compiler) string {
+							return getGuardedSrcIdx(cc3).Expr
+						}, info.lenV.Expr)
+					})
+					if err != nil && tapErr == nil {
+						tapErr = err
+					}
+					return val
+				})
+				out := wrapCompositeTapThunkAsLazySym(comp, cur.ElemShape, info.dimFault, true, getTap, nil)
+				if tapErr != nil {
+					return SymVal{}, tapErr
+				}
+				return out, nil
+			}
+
+			// `#periodic`:
+			getPeriodicSrcIdx := memoizedScopedSymFn(func(cc *compiler) SymVal {
+				coords := cc.getOrEmitShift3DCoords(info, idxFn(cc))
+				deltaSym := readTypedLValToSym(cc, deltaExpr, i3TupleSh)
+				dxV := cc.letScalar(KindInt, deltaSym.Left.Expr)
+				dyV := cc.letScalar(KindInt, deltaSym.Right.Left.Expr)
+				dzV := cc.letScalar(KindInt, deltaSym.Right.Right.Expr)
+				sxV := cc.letScalar(KindInt, fmt.Sprintf("euclid_mod_add(%s, %s, %s)", coords.ixV.Expr, dxV.Expr, info.nxSafe.Expr))
+				syV := cc.letScalar(KindInt, fmt.Sprintf("euclid_mod_add(%s, %s, %s)", coords.iyV.Expr, dyV.Expr, info.nySafe.Expr))
+				szV := cc.letScalar(KindInt, fmt.Sprintf("euclid_mod_add(%s, %s, %s)", coords.izV.Expr, dzV.Expr, info.nzSafe.Expr))
+				return cc.letScalar(KindInt, fmt.Sprintf(
+					"(((%s * %s) + %s) * %s + %s)",
+					sxV.Expr, info.nySafe.Expr, syV.Expr, info.nzSafe.Expr, szV.Expr,
+				))
+			})
+			baseVal, err := buildLazy(cur.Base, func(cc *compiler) string {
+				return getPeriodicSrcIdx(cc).Expr
+			}, info.lenV.Expr)
+			if err != nil {
+				return SymVal{}, err
+			}
+			return comp.attachFaultToSym(baseVal, info.dimFault), nil
+
+		case LayViewGrid2DRow:
+			colsE := layDimShaderExprWithMap(comp, cur.ColsDim, hostVarExpr, dimAtomExpr)
+			baseLenE := layDimShaderExprWithMap(comp, cur.Base.Dim, hostVarExpr, dimAtomExpr)
+			getRowIdx := memoizedScopedSymFn(func(cc *compiler) SymVal {
+				return cc.letScalar(KindInt, fmt.Sprintf("((%s) / (%s))", idxFn(cc), colsE))
+			})
+			return buildLazy(cur.Base, func(cc *compiler) string { return getRowIdx(cc).Expr }, baseLenE)
+
+		case LayViewGrid2DCol:
+			colsE := layDimShaderExprWithMap(comp, cur.ColsDim, hostVarExpr, dimAtomExpr)
+			getColIdx := memoizedScopedSymFn(func(cc *compiler) SymVal {
+				return cc.letScalar(KindInt, fmt.Sprintf("((%s) %% (%s))", idxFn(cc), colsE))
+			})
+			return buildLazy(cur.Base, func(cc *compiler) string { return getColIdx(cc).Expr }, colsE)
+
+		case LayViewMap:
+			peRes := peCache[cur]
+			baseSym, err := buildLazy(cur.Base, idxFn, curLen)
+			if err != nil {
+				return SymVal{}, err
+			}
+			retSh := DefaultConcreteShape(cur.ElemShape)
+
+			savedCorpus := comp.corpus
+			comp.corpus = peRes.Corpus
+			savedShapes := comp.shapes
+			comp.shapes = peRes.Corpus.ShapeMap()
+			savedModMethods := comp.modMethods
+			comp.modMethods = peRes.Corpus.ModuleMethodMap()
+			savedConsts := comp.consts
+			comp.consts = peRes.Corpus.ConstMap()
+
+			env := &symEnv{vars: map[string]SymVal{cur.MapPar: baseSym}}
+			for i, hc := range cur.MapHostCaps {
+				env.vars[layHostCapParam(hc)] = readHostVarSym(comp, hostVarExpr(hc), hostVarExpr(hc)+"_flt", hostVarExpr(hc)+"_eflt", cur.MapCapShapes[i])
+			}
+			for _, bc := range cur.MapBufCaps {
+				bLen := layDimShaderExprWithMap(comp, bc.Dim, hostVarExpr, dimAtomExpr)
+				elSh := bc.ElemShape
+				bName := bufName(bc.BufID)
+				env.vars[bc.VarName] = SymVal{
+					Kind:  KindArray,
+					Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
+					Arr: &SymArray{
+						Len:       bc.Dim.Concrete,
+						LenExpr:   bLen,
+						ElemShape: elSh,
+						ElemAt: func(cc *compiler, idx string) (SymVal, error) {
+							return readGuardedLayBufElemSym(cc, reg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
+						},
+					},
+				}
+			}
+			resSym, err := comp.evalBody(peRes.Body, env)
+			comp.corpus = savedCorpus
+			comp.shapes = savedShapes
+			comp.modMethods = savedModMethods
+			comp.consts = savedConsts
+			if err != nil {
+				return SymVal{}, err
+			}
+			resSym, err = comp.coerceSymToShape(resSym, retSh)
+			if err != nil {
+				return SymVal{}, err
+			}
+			return comp.attachFaultToSym(resSym, baseSym.FaultExpr), nil
+		}
+		return SymVal{}, fmt.Errorf("unsupported LayBufView kind %v", cur.Kind)
+	}
+
+	res, err := buildLazy(v, func(_ *compiler) string { return idxExpr }, lenExpr)
+	if err != nil {
+		return SymVal{}, err
+	}
+	return comp.attachFaultToSym(res, rootDimFault), nil
 }
 
 func layDimCExpr(d LayDim, hostVarExpr func(hv string) string) string {
