@@ -66,21 +66,38 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
     echo "==> Compiling bundled laminate-physics .lamp plugins from ${LAMINATE_PHYSICS_DIR}..."
     PHYSICS_SPECS=(
         "sdf_raymarch:lam_sdf_brick/sdf_raymarch.lay"
+        "hydrostatics:lam_hydro/hydrostatics.lay"
         "kochin:lam_kochin/kochin.lay"
         "kochin_ad:lam_ad/kochin_ad.lay"
         "froude:lam_froude/froude.lay"
+        "rankine:lam_rankine/rankine.lay"
+        "hullwave:lam_hullwave/hullwave.lay"
         "hullwave_coupled:lam_hullwave/hullwave_coupled.lay"
         "hullwave_steady:lam_hullwave/hullwave_steady.lay"
         "hullwave_rk4:lam_hullwave/hullwave_rk4.lay"
         "hullwave_surface:lam_hullwave/hullwave_surface.lay"
         "hullwave_vlm:lam_hullwave/hullwave_vlm.lay"
+        "wave_ib:lam_wave_ib/wave_ib.lay"
+        "seakeeping:lam_seakeeping/seakeeping.lay"
+        "interfoam:lam_interfoam/interfoam.lay"
+        "vof3d:lam_vof/vof3d.lay"
         "les:lam_les/les.lay"
         "urans:lam_urans/urans.lay"
     )
     PLUGINS_DIR="$APP_BUNDLE/Contents/Resources/Plugins"
-    MAX_JOBS="${LAM_BUNDLE_JOBS:-4}"
+    MAX_JOBS="${LAM_BUNDLE_JOBS:-2}"
     PIDS=()
     FAILED=0
+    drain_jobs() {
+        if [ "${#PIDS[@]}" -gt 0 ]; then
+            for pid in "${PIDS[@]}"; do
+                if ! wait "$pid"; then
+                    FAILED=1
+                fi
+            done
+            PIDS=()
+        fi
+    }
     for spec in "${PHYSICS_SPECS[@]}"; do
         name="${spec%%:*}"
         rel="${spec#*:}"
@@ -88,27 +105,30 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
             echo "    [skip] $rel not found"
             continue
         fi
+        is_heavy=0
+        case "$name" in
+            seakeeping|rankine|interfoam) is_heavy=1 ;;
+        esac
+        if [ "$is_heavy" -eq 1 ]; then
+            drain_jobs
+        fi
         echo "    [compile] ${name}.lamp <- ${rel}"
         (
             cd "$LAMINATE_PHYSICS_DIR"
-            "$LAM_BIN" compile -target lamp -metallib=auto -bundle "$name" -out "$PLUGINS_DIR/${name}.lamp" "$rel" >/dev/null
+            GOMEMLIMIT="${LAM_GOMEMLIMIT:-5GiB}" "$LAM_BIN" compile -target lamp -metallib=auto -bundle "$name" -out "$PLUGINS_DIR/${name}.lamp" "$rel" >/dev/null
         ) &
         PIDS+=($!)
         BUNDLED_PLUGINS+=("$name")
-        if [ "${#PIDS[@]}" -ge "$MAX_JOBS" ]; then
+        if [ "$is_heavy" -eq 1 ]; then
+            drain_jobs
+        elif [ "${#PIDS[@]}" -ge "$MAX_JOBS" ]; then
             if ! wait "${PIDS[0]}"; then
                 FAILED=1
             fi
             PIDS=("${PIDS[@]:1}")
         fi
     done
-    if [ "${#PIDS[@]}" -gt 0 ]; then
-        for pid in "${PIDS[@]}"; do
-            if ! wait "$pid"; then
-                FAILED=1
-            fi
-        done
-    fi
+    drain_jobs
     if [ "$FAILED" -ne 0 ]; then
         echo "ERROR: One or more laminate-physics .lamp plugin builds failed." >&2
         exit 1
