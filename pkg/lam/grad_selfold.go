@@ -780,6 +780,8 @@ func emitSinglePlainANFOp(g *astGen, fn *anfFunc, st anfStmt, args []ast.Expr, c
 		return g.prim(ast.OpRotate, args[0], args[1])
 	case opViewSlice:
 		return g.prim(ast.OpSlice, args[0], astInt(st.Start), astInt(st.DropLast))
+	case opViewUpdated:
+		return g.prim(ast.OpUpdated, args[0], args[1], args[2])
 	case opViewShift3D:
 		return g.prim(ast.OpShift3D, args[0], args[1], args[2])
 	case opMap:

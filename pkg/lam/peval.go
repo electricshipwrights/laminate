@@ -2081,6 +2081,17 @@ func peBindDynamicLeaves(b *peBuilder, v peVal) peVal {
 			}
 			return out
 		}
+	case KindArray:
+		if len(v.knownElems) > 0 && !v.hasExpr && !isDeeplyKnown(v) {
+			elems := make([]peVal, len(v.knownElems))
+			for i, el := range v.knownElems {
+				elems[i] = peBindDynamicLeaves(b, el)
+			}
+			cp := v
+			cp.knownElems = elems
+			cp.lazyExpr = nil
+			return cp
+		}
 	}
 	if v.hasExpr {
 		bound := b.bind("v", v.expr)
@@ -2128,6 +2139,27 @@ func (pe *partialEvaluator) materializePullTreeIfNeeded(b *peBuilder, v peVal) (
 				out.expr = v.expr
 			}
 			return out, nil
+		}
+	case KindArray:
+		if len(v.knownElems) > 0 && !v.hasExpr && !isDeeplyKnown(v) {
+			anyChanged := false
+			elems := make([]peVal, len(v.knownElems))
+			for i, el := range v.knownElems {
+				mel, err := pe.materializePullTreeIfNeeded(b, el)
+				if err != nil {
+					return peVal{}, err
+				}
+				if el.pull != nil || (!el.hasExpr && mel.hasExpr) {
+					anyChanged = true
+				}
+				elems[i] = mel
+			}
+			if anyChanged {
+				cp := v
+				cp.knownElems = elems
+				cp.lazyExpr = nil
+				return cp, nil
+			}
 		}
 	}
 	return v, nil
@@ -5664,6 +5696,207 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, op a
 			shape:   newSh,
 			hasExpr: true,
 			expr:    pe.prim(ast.OpSlice, re, astInt(start), astInt(dropEnd)),
+		}, true, nil
+
+	case ast.OpUpdated:
+		idx, newVal := args[0], args[1]
+		if idx.shape.Kind != KindInt {
+			return peVal{}, true, fmt.Errorf("%s expected i32 index, got %s", opName, idx.shape.String())
+		}
+		if newVal.isQuot {
+			return peVal{}, true, fmt.Errorf("%s: value cannot be a block closure", opName)
+		}
+		uElem, ok := UnifyShapes(*recv.shape.Elem, newVal.shape)
+		if !ok {
+			return peVal{}, true, fmt.Errorf("%s: value type %s incompatible with array element %s",
+				opName, newVal.shape.String(), recv.shape.Elem.String())
+		}
+		var outSh Shape
+		if recv.shape.ArrayLen > 0 {
+			outSh = ArrayShape(recv.shape.ArrayLen, uElem)
+		} else {
+			outSh = SymbolicArrayShape(recv.shape.DimSym, uElem)
+		}
+		buildLazyResidual := func(origRecv, origIdx, origVal peVal) func(*peBuilder) (ast.Expr, error) {
+			return func(fb *peBuilder) (ast.Expr, error) {
+				rc, err := pe.coerceValToShape(fb, origRecv, outSh)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				re, err := pe.valToExpr(fb, rc, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				ie, err := pe.valToExpr(fb, origIdx, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				vc, err := pe.coerceValToShape(fb, origVal, uElem)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				ve, err := pe.valToExpr(fb, vc, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return pe.prim(ast.OpUpdated, re, ie, ve), nil
+			}
+		}
+		if recv.fault != FaultNone || idx.fault != FaultNone {
+			msg := recv.faultMsg
+			if msg == "" {
+				msg = idx.faultMsg
+			}
+			fv := peAttachLazyExprToFaultVal(peFaultWithShape(outSh, recv.fault|idx.fault, msg), buildLazyResidual(recv, idx, newVal))
+			return fv, true, nil
+		}
+
+		// Zero-overhead Known(i) partial evaluation: replace slot i directly in compile-time element representation!
+		if idx.isKnown {
+			k := int(idx.i32)
+			ctLen, hasCT := recv.compileTimeLen()
+			if !hasCT && recv.shape.ArrayLen > 0 && recv.shape.ArrayLen <= maxKnownArrayMaterialize {
+				ctLen, hasCT = recv.shape.ArrayLen, true
+			}
+			if hasCT {
+				if k < 0 || k >= ctLen {
+					fv := peAttachLazyExprToFaultVal(
+						peFaultWithShape(outSh, FaultOOB, fmt.Sprintf("%s index %d out of bounds [0, %d)", opName, k, ctLen)),
+						buildLazyResidual(recv, idx, newVal),
+					)
+					return fv, true, nil
+				}
+				nvCoerced, err := pe.coerceValToShape(b, newVal, uElem)
+				if err != nil {
+					return peVal{}, true, err
+				}
+				if len(recv.knownElems) == ctLen {
+					elems := make([]peVal, ctLen)
+					if recv.shape.Elem.Equal(uElem) {
+						copy(elems, recv.knownElems)
+					} else {
+						for j := 0; j < ctLen; j++ {
+							if j == k {
+								continue
+							}
+							ce, err := pe.coerceValToShape(b, recv.knownElems[j], uElem)
+							if err != nil {
+								return peVal{}, true, err
+							}
+							elems[j] = ce
+						}
+					}
+					elems[k] = nvCoerced
+					return peVal{
+						shape:          outSh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, true, nil
+				}
+				if recv.iotaLen == ctLen {
+					elems := make([]peVal, ctLen)
+					for j := 0; j < ctLen; j++ {
+						if j == k {
+							elems[j] = nvCoerced
+							continue
+						}
+						ce, err := pe.coerceValToShape(b, peKnownInt(int32(j)), uElem)
+						if err != nil {
+							return peVal{}, true, err
+						}
+						elems[j] = ce
+					}
+					return peVal{
+						shape:          outSh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, true, nil
+				}
+				if recv.pull != nil && len(recv.pull.elems) == ctLen {
+					elems := make([]peVal, ctLen)
+					for j := 0; j < ctLen; j++ {
+						if j == k {
+							elems[j] = nvCoerced
+							continue
+						}
+						elJ, err := pe.pullElemAt(b, recv, j)
+						if err != nil {
+							return peVal{}, true, err
+						}
+						ce, err := pe.coerceValToShape(b, elJ, uElem)
+						if err != nil {
+							return peVal{}, true, err
+						}
+						elems[j] = peBindDynamicLeaves(b, ce)
+					}
+					return peVal{
+						shape:          outSh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, true, nil
+				}
+				if recv.shape.ArrayLen == ctLen && (ctLen <= MaxUnrollTripProduct || pe.opts.UnrollDynamicFixedArrays) {
+					rc, err := pe.coerceValToShape(b, recv, outSh)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					re, err := pe.valToExpr(b, rc, false)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					reBound := b.bind("au", re)
+					elems := make([]peVal, ctLen)
+					for j := 0; j < ctLen; j++ {
+						if j == k {
+							elems[j] = nvCoerced
+							continue
+						}
+						ej := peMakeDynamicParam(pe.prim(ast.OpAt, reBound, astInt(j)), uElem)
+						if pe.opts.UnrollDynamicFixedArrays {
+							ej = pe.populateDynamicFixedArrayElems(ej)
+						}
+						elems[j] = ej
+					}
+					return peVal{
+						shape:          outSh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, true, nil
+				}
+			}
+		}
+
+		if recv.pull != nil {
+			mv, err := pe.materializePullIfNeeded(b, recv)
+			if err != nil {
+				return peVal{}, true, err
+			}
+			recv = mv
+		}
+		rc, err := pe.coerceValToShape(b, recv, outSh)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		re, err := pe.valToExpr(b, rc, true)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		ie, err := pe.valToExpr(b, idx, false)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		vc, err := pe.coerceValToShape(b, newVal, uElem)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		ve, err := pe.valToExpr(b, vc, true)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		return peVal{
+			shape:   outSh,
+			hasExpr: true,
+			expr:    pe.prim(ast.OpUpdated, re, ie, ve),
 		}, true, nil
 
 	case ast.OpShift3D:

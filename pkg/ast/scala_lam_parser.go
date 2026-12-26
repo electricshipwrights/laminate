@@ -2108,6 +2108,23 @@ func (p *scalaLamParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 			res.NamedArgCount = namedCnt
 			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
 
+		case "updated":
+			cl0 := clauses[0]
+			exprs, names, namedCnt := extractArgExprsAndNames(cl0)
+			if len(exprs) != 2 {
+				return Expr{}, p.errAt(tok, "'.updated(idx, newVal)' expects 2 arguments, got %d", len(exprs))
+			}
+			if len(names) > 0 {
+				var err error
+				exprs, err = ReorderNamedArgs([]string{"idx", "newVal"}, exprs, names, "updated")
+				if err != nil {
+					return Expr{}, p.errAt(tok, "%s", err.Error())
+				}
+			}
+			res := MakePrimSend(DialectScala, OpUpdated, &recv, exprs[0], exprs[1])
+			res.NamedArgCount = namedCnt
+			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
 		case "foldLeft", "scan":
 			if len(clauses) < 2 {
 				return Expr{}, p.errAt(tok, "'.%s' expects curried '(init) { (acc, x) => ... }' arguments", mName)

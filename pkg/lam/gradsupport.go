@@ -45,6 +45,7 @@ var GradSupport = map[string]GradSupportInfo{
 	"Arr":      {GradYes, "cotangent projects elementwise"},
 	"until":    {GradZero, "integer index range"},
 	"apply":    {GradYes, "adjoint is a one-hot Arr of matching length"},
+	"updated":  {GradYes, "dVal = dOut(idx), dArr = dOut.updated(idx, 0) for in-bounds idx"},
 	"size":     {GradZero, "integer result"},
 	"rotate":   {GradYes, "adjoint is rotate(-k)"},
 	"slice":    {GradYes, "adjoint zero-pads leading and trailing elements"},
@@ -63,6 +64,6 @@ for every @grad def and @grad kernel def in a Laminate .lay package.
 
 Every .lam and .lay primitive is differentiable (run 'lam primitives' for the GRAD table):
   yes      + - * / unary_-   sin cos exp sqrt   toF32 toF64
-           select if   Arr apply rotate slice
+           select if   Arr apply updated rotate slice
            map zip foldLeft scan solves
   zero     %   == != < > <= >=   ! && ||   until size   (integer/bool results carry no gradient)`

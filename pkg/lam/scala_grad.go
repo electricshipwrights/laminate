@@ -440,18 +440,36 @@ func synthesizeOneScalaScalarGrad(c *ast.Corpus, spec *ast.ScalaGradSpec) error 
 	var tapeSlots []ast.SlotDecl
 	var tapeSlotNames []string
 	var tapeSlotShapes []Shape
-	hasTape := len(ad.TapeShapes) > 0
-	if !hasTape {
-		tapeSlots = []ast.SlotDecl{{Name: "empty", Type: ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}}}
-		tapeSlotNames = []string{"empty"}
-		tapeSlotShapes = []Shape{ScalarShape(KindZeroCot)}
+	var hasTape bool
+	if spec.IsRemat {
+		// `@grad(remat)`: Tape stores only the primal inputs `(p1, ..., pk)` (`Unit` / `ZeroCot` when `k == 0`).
+		hasTape = len(spec.Params) > 0
+		if !hasTape {
+			tapeSlots = []ast.SlotDecl{{Name: "empty", Type: ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}}}
+			tapeSlotNames = []string{"empty"}
+			tapeSlotShapes = []Shape{ScalarShape(KindZeroCot)}
+		} else {
+			for i, p := range spec.Params {
+				sn := fmt.Sprintf("s%d", i+1)
+				tapeSlots = append(tapeSlots, ast.SlotDecl{Name: sn, Type: p.Type.Clone()})
+				tapeSlotNames = append(tapeSlotNames, sn)
+				tapeSlotShapes = append(tapeSlotShapes, inShapes[i])
+			}
+		}
 	} else {
-		for i, ts := range ad.TapeShapes {
-			cts := DefaultConcreteShape(ts)
-			sn := fmt.Sprintf("s%d", i+1)
-			tapeSlots = append(tapeSlots, ast.SlotDecl{Name: sn, Type: ShapeToTypeExprWithMap(shapeMap, cts)})
-			tapeSlotNames = append(tapeSlotNames, sn)
-			tapeSlotShapes = append(tapeSlotShapes, cts)
+		hasTape = len(ad.TapeShapes) > 0
+		if !hasTape {
+			tapeSlots = []ast.SlotDecl{{Name: "empty", Type: ast.TypeExpr{Kind: ast.TypeBuiltin, Name: "ZeroCot"}}}
+			tapeSlotNames = []string{"empty"}
+			tapeSlotShapes = []Shape{ScalarShape(KindZeroCot)}
+		} else {
+			for i, ts := range ad.TapeShapes {
+				cts := DefaultConcreteShape(ts)
+				sn := fmt.Sprintf("s%d", i+1)
+				tapeSlots = append(tapeSlots, ast.SlotDecl{Name: sn, Type: ShapeToTypeExprWithMap(shapeMap, cts)})
+				tapeSlotNames = append(tapeSlotNames, sn)
+				tapeSlotShapes = append(tapeSlotShapes, cts)
+			}
 		}
 	}
 	tapeSD := ast.ShapeDecl{
@@ -471,6 +489,7 @@ func synthesizeOneScalaScalarGrad(c *ast.Corpus, spec *ast.ScalaGradSpec) error 
 		dimParamNames[i] = "_dim_" + dp
 	}
 	baseRes := collectGradReservedIdents(c, append(append(append([]string{"tape", "dOut"}, dimParamNames...), paramNames...), dOutName)...)
+	bwdRes := collectGradReservedIdents(c, append([]string{"tape", "dOut"}, dimParamNames...)...)
 
 	// 2. Build `fwd` body:
 	gFwd := newASTGenForCorpus(c, baseRes)
@@ -478,17 +497,47 @@ func synthesizeOneScalaScalarGrad(c *ast.Corpus, spec *ast.ScalaGradSpec) error 
 	for i, pn := range paramNames {
 		inExprs[i] = astIdent(pn)
 	}
-	primalOut, tapes, err := ad.emitFwd(gFwd, inExprs)
-	if err != nil {
-		return err
-	}
-	var tapeArgs []ast.Expr
-	if !hasTape {
-		tapeArgs = []ast.Expr{astZeroCot()}
+	var fwdBody ast.Body
+	if spec.IsRemat {
+		var primalOut ast.Expr
+		if !spec.IsKernel {
+			callArgs := make([]ast.Expr, 0, len(dimParamNames)+len(paramNames))
+			for _, dn := range dimParamNames {
+				callArgs = append(callArgs, astIdent(dn))
+			}
+			callArgs = append(callArgs, inExprs...)
+			r := astIdent(spec.Module)
+			primalOut = gFwd.bind("out", ast.Expr{
+				Kind:         ast.ExprSend,
+				Receiver:     &r,
+				Selector:     spec.MonoPrimalSel,
+				Args:         callArgs,
+				SendKind:     ast.SendModuleMethod,
+				TargetModule: spec.Module,
+			})
+		} else {
+			primalOut = emitPrimalOnly(gFwd, fn, inExprs)
+		}
+		var tapeArgs []ast.Expr
+		if !hasTape {
+			tapeArgs = []ast.Expr{astZeroCot()}
+		} else {
+			tapeArgs = inExprs
+		}
+		fwdBody = gFwd.finish(astTuple2(primalOut, astShapeCtor(tapeNominalSh, tapeArgs)))
 	} else {
-		tapeArgs = tapes
+		primalOut, tapes, err := ad.emitFwd(gFwd, inExprs)
+		if err != nil {
+			return err
+		}
+		var tapeArgs []ast.Expr
+		if !hasTape {
+			tapeArgs = []ast.Expr{astZeroCot()}
+		} else {
+			tapeArgs = tapes
+		}
+		fwdBody = gFwd.finish(astTuple2(primalOut, astShapeCtor(tapeNominalSh, tapeArgs)))
 	}
-	fwdBody := gFwd.finish(astTuple2(primalOut, astShapeCtor(tapeNominalSh, tapeArgs)))
 
 	// 3. Build `bwd` body:
 	packGradFromInternal := func(g *astGen, grads []ast.Expr) ast.Expr {
@@ -505,23 +554,45 @@ func synthesizeOneScalaScalarGrad(c *ast.Corpus, spec *ast.ScalaGradSpec) error 
 		return astShapeCtor(gradSh, gArgs)
 	}
 
-	gBwd := newASTGenForCorpus(c, baseRes)
-	var unpackedTapes []ast.Expr
-	if hasTape {
-		unpackedTapes = make([]ast.Expr, len(ad.TapeShapes))
-		for i := range ad.TapeShapes {
-			unpackedTapes[i] = gBwd.bind("ts", astSlotRead(astIdent("tape"), tapeSlotNames[i]))
+	var bwdBody ast.Body
+	if spec.IsRemat {
+		gBwd := newASTGenForCorpus(c, bwdRes)
+		rematInputs := make([]ast.Expr, len(paramNames))
+		for i, pn := range paramNames {
+			rematInputs[i] = gBwd.bind(pn, astSlotRead(astIdent("tape"), tapeSlotNames[i]))
 		}
+		_, localTapes, err := ad.emitFwd(gBwd, rematInputs)
+		if err != nil {
+			return err
+		}
+		dOutInternalBwd, err := embedScalaCotToInternalCotExpr(gBwd, astIdent("dOut"), outScalaCotSh, CotShape(outSh), nil)
+		if err != nil {
+			return err
+		}
+		gradsBwd, err := ad.emitBwd(gBwd, localTapes, dOutInternalBwd, nil)
+		if err != nil {
+			return err
+		}
+		bwdBody = gBwd.finish(packGradFromInternal(gBwd, gradsBwd))
+	} else {
+		gBwd := newASTGenForCorpus(c, baseRes)
+		var unpackedTapes []ast.Expr
+		if hasTape {
+			unpackedTapes = make([]ast.Expr, len(ad.TapeShapes))
+			for i := range ad.TapeShapes {
+				unpackedTapes[i] = gBwd.bind("ts", astSlotRead(astIdent("tape"), tapeSlotNames[i]))
+			}
+		}
+		dOutInternalBwd, err := embedScalaCotToInternalCotExpr(gBwd, astIdent("dOut"), outScalaCotSh, CotShape(outSh), nil)
+		if err != nil {
+			return err
+		}
+		gradsBwd, err := ad.emitBwd(gBwd, unpackedTapes, dOutInternalBwd, nil)
+		if err != nil {
+			return err
+		}
+		bwdBody = gBwd.finish(packGradFromInternal(gBwd, gradsBwd))
 	}
-	dOutInternalBwd, err := embedScalaCotToInternalCotExpr(gBwd, astIdent("dOut"), outScalaCotSh, CotShape(outSh), nil)
-	if err != nil {
-		return err
-	}
-	gradsBwd, err := ad.emitBwd(gBwd, unpackedTapes, dOutInternalBwd, nil)
-	if err != nil {
-		return err
-	}
-	bwdBody := gBwd.finish(packGradFromInternal(gBwd, gradsBwd))
 
 	// 4. Build `vjp` body:
 	gVJP := newASTGenForCorpus(c, baseRes)

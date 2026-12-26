@@ -1143,6 +1143,10 @@ func (c *scalaLayChecker) runPass0() error {
 					return fmt.Errorf("%s:%d:%d: custom 'grad %s' requires '@grad' on 'def %s'",
 						gb.File, gb.Line, gb.Col, gb.TargetName, gb.TargetName)
 				}
+				if targetDD.GradRemat {
+					return fmt.Errorf("%s:%d:%d: cannot combine '@grad(remat)' on '%s' with a manual 'grad %s' override block ('@grad(remat)' synthesizes an input-checkpointed Tape automatically; use bare '@grad' with 'grad %s')",
+						gb.File, gb.Line, gb.Col, gb.TargetName, gb.TargetName, gb.TargetName)
+				}
 			}
 		}
 	}
@@ -1910,6 +1914,11 @@ func (c *scalaLayChecker) resolveDefSignature(
 		floatParamCount := 0
 		for _, tp := range allTypeParams {
 			switch tp.Bound {
+			case ScalaBoundDim:
+				if dd.GradRemat {
+					return nil, fmt.Errorf("%s:%d:%d: '@grad(remat)' on '%s' is only supported on value-type functions and cannot declare runtime buffer dimension '[%s]' (use 'Solver.evolve' for checkpointed buffer stages, or bare '@grad')",
+						dd.File, tp.Line, tp.Col, dd.Name, tp.Name)
+				}
 			case ScalaBoundVal:
 				return nil, fmt.Errorf("%s:%d:%d: '@grad def %s' cannot declare '[%s: Val]' (only symbolic dimensions '[M, N]' and at most one '[T: Float]' precision parameter are allowed on '@grad' declarations so Pass-0 cotangent types are fixed)",
 					dd.File, tp.Line, tp.Col, dd.Name, tp.Name)
@@ -1936,6 +1945,10 @@ func (c *scalaLayChecker) resolveDefSignature(
 					dd.File, par.Line, par.Col, dd.Name, par.Name, pt.String())
 			}
 			if dd.HasGrad {
+				if dd.GradRemat && !pt.IsValueType() {
+					return nil, fmt.Errorf("%s:%d:%d: '@grad(remat)' on '%s' requires value-type parameters, but parameter %q has type '%s' (use bare '@grad' for buffer-stage functions)",
+						dd.File, par.Line, par.Col, dd.Name, par.Name, pt.String())
+				}
 				if err := checkGradBoundaryTuples(pt, fmt.Sprintf("parameter %q", par.Name)); err != nil {
 					return nil, fmt.Errorf("%s:%d:%d: in '@grad def %s': %w", dd.File, par.Line, par.Col, dd.Name, err)
 				}
@@ -1953,6 +1966,10 @@ func (c *scalaLayChecker) resolveDefSignature(
 			dd.File, dd.ReturnType.Line, dd.ReturnType.Col, dd.Name, retTy.String())
 	}
 	if dd.HasGrad {
+		if dd.GradRemat && !retTy.IsValueType() {
+			return nil, fmt.Errorf("%s:%d:%d: '@grad(remat)' on '%s' requires a value-type return type, got '%s' (use bare '@grad' for buffer-stage functions)",
+				dd.File, dd.ReturnType.Line, dd.ReturnType.Col, dd.Name, retTy.String())
+		}
 		if !retTy.HasFloatLeaves() {
 			return nil, fmt.Errorf("%s:%d:%d: '@grad def %s' return type '%s' has zero float leaves ('@grad' functions must return a float-bearing result)",
 				dd.File, dd.ReturnType.Line, dd.ReturnType.Col, dd.Name, retTy.String())

@@ -437,6 +437,14 @@ func writeSymToTypedLVal(comp *compiler, lval string, v SymVal, s Shape, faults 
 		if v.Arr.ArrFault != "" {
 			*faults = append(*faults, v.Arr.ArrFault)
 		}
+		if len(v.Arr.StaticElems) == s.ArrayLen && s.ArrayLen <= MaxUnrollTripProduct {
+			for i := 0; i < s.ArrayLen; i++ {
+				if err := writeSymToTypedLVal(comp, fmt.Sprintf("(%s).el[%d]", lval, i), v.Arr.StaticElems[i], *s.Elem, faults); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		arrFltVar := comp.fresh("laflt")
 		comp.emit("uint32_t %s = 0u;", arrFltVar)
 		idxVar := comp.fresh("lai")
@@ -634,6 +642,17 @@ func writeSymToTypedLValWithLeafFault(comp *compiler, lval, flval string, v SymV
 			tf = "0u"
 		}
 		comp.emit("(%s).top = %s;", flval, tf)
+		if len(v.Arr.StaticElems) == s.ArrayLen && s.ArrayLen <= MaxUnrollTripProduct {
+			if tf != "0u" {
+				*allFaults = append(*allFaults, fmt.Sprintf("(%s).top", flval))
+			}
+			for i := 0; i < s.ArrayLen; i++ {
+				if err := writeSymToTypedLValWithLeafFault(comp, fmt.Sprintf("(%s).el[%d]", lval, i), fmt.Sprintf("(%s).el[%d]", flval, i), v.Arr.StaticElems[i], *s.Elem, allFaults); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		arrFltVar := comp.fresh("laflt")
 		comp.emit("%s %s = (%s).top;", comp.faultUintType(), arrFltVar, flval)
 		idxVar := comp.fresh("lai")
