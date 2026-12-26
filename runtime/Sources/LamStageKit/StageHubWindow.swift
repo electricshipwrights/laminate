@@ -559,7 +559,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             listStack: capturesStack
         )
 
-        for col in [wsCard, pluginsCard, viewsCard, capCard] {
+        for col in [wsCard, viewsCard, capCard, pluginsCard] {
             columnsRow.addArrangedSubview(col)
             col.heightAnchor.constraint(equalTo: columnsRow.heightAnchor).isActive = true
         }
