@@ -1089,19 +1089,41 @@ final class LamStageKitTests: XCTestCase {
         hub.window.layoutIfNeeded()
         XCTAssertGreaterThanOrEqual(hub.window.frame.minY, visible.minY, "Cold-launch Hub window must stay above Dock")
         XCTAssertLessThanOrEqual(hub.window.frame.maxY, visible.maxY, "Cold-launch Hub window must stay below menu bar")
-        XCTAssertLessThanOrEqual(hub.window.frame.height, visible.height, "Cold-launch Hub height must fit visibleFrame")
+        XCTAssertLessThanOrEqual(hub.window.frame.height, 340, "Horizontal Hub should be low-profile")
+        XCTAssertGreaterThanOrEqual(hub.window.frame.width, 1000, "Horizontal Hub should span width comfortably on 1440px screen")
+        XCTAssertLessThanOrEqual(hub.window.minSize.width, 720, "Hub minWidth should stay compact")
+        if let contentView = hub.window.contentView {
+            XCTAssertLessThanOrEqual(contentView.fittingSize.width, 820, "Hub Auto Layout must not force an oversized minimum width")
+        }
 
-        // Unhide progressCard and populate 5 MCP activity rows; Auto Layout must NOT expand the window behind the Dock
+        // Verify user can resize the Hub cleanly down to 760x220 without Auto Layout forcing a larger width/height
+        let savedFrame = hub.window.frame
+        hub.window.setFrame(NSRect(x: 20, y: 500, width: 760, height: 220), display: false)
+        hub.window.layoutIfNeeded()
+        XCTAssertEqual(hub.window.frame.width, 760, accuracy: 1.0, "Hub must resize cleanly down to 760pt width")
+        XCTAssertEqual(hub.window.frame.height, 220, accuracy: 1.0, "Hub must resize cleanly down to 220pt height")
+        hub.window.setFrame(savedFrame, display: false)
+        hub.window.layoutIfNeeded()
+
+        // Verify view tiling places views in the open canvas cleanly below the top-docked horizontal Hub
+        let viewArea = StageViewManager.availableAreaForViews(screenFrame: visible, hubFrame: hub.window.frame)
+        XCTAssertLessThanOrEqual(viewArea.maxY, hub.window.frame.minY, "Tiled views should lay out cleanly below the horizontal Hub")
+        XCTAssertEqual(viewArea.width, visible.width, accuracy: 1.0)
+
+        // Unhide progressCard and populate 5 MCP activity rows + long project root path; Auto Layout must NOT expand width or height!
+        let initFrame = hub.window.frame
+        controller.addProjectRoot(tmp.path + "/a_very_long_nested_project_directory_name_that_should_truncate_cleanly")
         _ = controller.progress.start(id: "p1", title: "Compiling shader", detail: "Metal MSL", progress: 0.5)
         for i in 0..<5 {
-            hub.recordActivity(StageActivityEvent(tool: "open_view_shader", durationMs: Double(10 + i), isError: false, detail: "view_\(i)"))
+            hub.recordActivity(StageActivityEvent(tool: "open_view_shader", durationMs: Double(10 + i), isError: false, detail: "view_with_a_long_descriptive_name_\(i)"))
         }
         hub.refreshNow(force: true)
         hub.window.layoutIfNeeded()
 
         XCTAssertGreaterThanOrEqual(hub.window.frame.minY, visible.minY, "Hub window with progress + activity must stay above Dock")
         XCTAssertLessThanOrEqual(hub.window.frame.maxY, visible.maxY, "Hub window with progress + activity must stay below menu bar")
-        XCTAssertLessThanOrEqual(hub.window.frame.height, visible.height, "Hub window height with progress + activity must fit visibleFrame")
+        XCTAssertEqual(hub.window.frame.width, initFrame.width, accuracy: 1.0, "Long labels must truncate instead of expanding Hub width")
+        XCTAssertEqual(hub.window.frame.height, initFrame.height, accuracy: 1.0, "Progress/activity must not expand Hub height")
     }
 
     func testRetinaSnapshotNativeResolutionAnd5KProportionalClamp() async throws {

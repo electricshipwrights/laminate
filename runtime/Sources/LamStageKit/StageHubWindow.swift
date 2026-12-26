@@ -46,7 +46,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private let capturesHeaderLabel = NSTextField(labelWithString: "CAPTURES (0)")
     private let capturesStack = NSStackView()
     private let runtimeSummaryLabel = NSTextField(labelWithString: "")
-    private let activityStack = NSStackView()
+    private let latestActivityLabel = NSTextField(labelWithString: "")
     private var refreshTask: Task<Void, Never>?
     private var feedbackClearTask: Task<Void, Never>?
 
@@ -82,11 +82,12 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable]
         let margin: CGFloat = 12
-        let maxAvailH = max(320, screen.height - margin * 2)
-        let outerW: CGFloat = min(460, max(360, screen.width - margin * 2))
-        let outerH: CGFloat = min(840, maxAvailH)
+        let maxAvailW = max(680, screen.width - margin * 2)
+        let maxAvailH = max(210, screen.height - margin * 2)
+        let outerW: CGFloat = min(1800, maxAvailW)
+        let outerH: CGFloat = min(310, maxAvailH)
         let outerFrame = NSRect(
-            x: max(screen.minX + margin, screen.maxX - outerW - margin),
+            x: screen.minX + floor((screen.width - outerW) * 0.5),
             y: max(screen.minY + margin, screen.maxY - outerH - margin),
             width: outerW,
             height: outerH
@@ -102,7 +103,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         window.title = "Lam Studio"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0)
-        window.minSize = NSSize(width: min(400, outerW), height: min(520, maxAvailH))
+        window.minSize = NSSize(width: min(680, outerW), height: min(210, outerH))
         window.setFrame(outerFrame, display: false)
         window.isReleasedWhenClosed = false
 
@@ -345,132 +346,144 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         refreshNow(force: true)
     }
 
-    // MARK: - UI Construction
+    // MARK: - UI Construction (Full-Width, Low-Profile 4-Column Layout)
 
     private func buildUI() {
         let root = HubDropRootView(frame: window.contentLayoutRect) { [weak self] urls in
             self?.handleDroppedOrSelectedURLs(urls)
         }
+        root.appearance = NSAppearance(named: .darkAqua)
+        root.wantsLayer = true
+        root.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0).cgColor
         root.autoresizingMask = [.width, .height]
         window.contentView = root
-
-        // Wrap mainStack in an outer vertical scroll view so required inner card heights,
-        // activity rows, or the progress card never force AppKit to expand the Hub window behind the Dock.
-        let outerScroll = NSScrollView()
-        outerScroll.drawsBackground = false
-        outerScroll.hasVerticalScroller = true
-        outerScroll.autohidesScrollers = true
-        outerScroll.borderType = .noBorder
-        outerScroll.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(outerScroll)
-        NSLayoutConstraint.activate([
-            outerScroll.topAnchor.constraint(equalTo: root.topAnchor),
-            outerScroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            outerScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            outerScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-        ])
-
-        let outerDoc = FlippedContainerView()
-        outerDoc.translatesAutoresizingMaskIntoConstraints = false
 
         let mainStack = NSStackView()
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
-        mainStack.spacing = 10
+        mainStack.spacing = 8
         mainStack.translatesAutoresizingMaskIntoConstraints = false
-        outerDoc.addSubview(mainStack)
+        root.addSubview(mainStack)
 
         NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: outerDoc.topAnchor, constant: 12),
-            mainStack.leadingAnchor.constraint(equalTo: outerDoc.leadingAnchor, constant: 12),
-            mainStack.trailingAnchor.constraint(equalTo: outerDoc.trailingAnchor, constant: -12),
-            mainStack.bottomAnchor.constraint(equalTo: outerDoc.bottomAnchor, constant: -12),
+            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
+            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
         ])
 
-        outerScroll.documentView = outerDoc
-        let minFillHeight = outerDoc.heightAnchor.constraint(greaterThanOrEqualTo: outerScroll.contentView.heightAnchor)
-        minFillHeight.priority = .defaultLow
-        NSLayoutConstraint.activate([
-            outerDoc.widthAnchor.constraint(equalTo: outerScroll.contentView.widthAnchor),
-            minFillHeight,
-        ])
-
-        // 1. Header Row
-        let headerRow = NSStackView()
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.spacing = 8
-        headerRow.translatesAutoresizingMaskIntoConstraints = false
-
-        let titleStack = NSStackView()
-        titleStack.orientation = .vertical
-        titleStack.alignment = .leading
-        titleStack.spacing = 1
+        // 1. Compact Top Bar: Brand + Pairing Code & MCP Copy Buttons + Connection Status
+        let topBar = NSStackView()
+        topBar.orientation = .horizontal
+        topBar.alignment = .centerY
+        topBar.spacing = 8
+        topBar.translatesAutoresizingMaskIntoConstraints = false
 
         let appTitle = NSTextField(labelWithString: "Lam Studio")
-        appTitle.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
+        appTitle.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
         appTitle.textColor = NSColor(calibratedWhite: 0.96, alpha: 1.0)
+        appTitle.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         let verSuffix = updater.isAppBundle ? " · v\(updater.currentVersion)" : ""
         let gpuSubtitle = NSTextField(labelWithString: controller.device.name + verSuffix)
-        gpuSubtitle.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        gpuSubtitle.textColor = NSColor(calibratedWhite: 0.60, alpha: 1.0)
+        gpuSubtitle.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        gpuSubtitle.textColor = NSColor(calibratedWhite: 0.56, alpha: 1.0)
+        configureTruncating(gpuSubtitle, mode: .byTruncatingTail)
 
-        titleStack.addArrangedSubview(appTitle)
-        titleStack.addArrangedSubview(gpuSubtitle)
+        let codeWell = makeCard(
+            bg: NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 1.0),
+            border: NSColor(calibratedRed: 0.28, green: 0.56, blue: 0.92, alpha: 0.45),
+            radius: 6
+        )
+        codeValueLabel.stringValue = sessionCode
+        codeValueLabel.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .bold)
+        codeValueLabel.textColor = NSColor(calibratedRed: 0.48, green: 0.82, blue: 1.0, alpha: 1.0)
+        codeValueLabel.alignment = .center
+        codeValueLabel.isSelectable = true
+        codeValueLabel.toolTip = "Session pairing code for connect_stage(code)"
+        codeValueLabel.translatesAutoresizingMaskIntoConstraints = false
+        codeWell.addSubview(codeValueLabel)
+        NSLayoutConstraint.activate([
+            codeValueLabel.topAnchor.constraint(equalTo: codeWell.topAnchor, constant: 3),
+            codeValueLabel.bottomAnchor.constraint(equalTo: codeWell.bottomAnchor, constant: -3),
+            codeValueLabel.leadingAnchor.constraint(equalTo: codeWell.leadingAnchor, constant: 8),
+            codeValueLabel.trailingAnchor.constraint(equalTo: codeWell.trailingAnchor, constant: -8),
+        ])
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let copyCodeBtn = makeActionButton("Code", action: #selector(copyCodeAction), tip: "Copy 6-character pairing code")
+        let copyPromptBtn = makeActionButton("Prompt", action: #selector(copyPromptAction), tip: "Copy agent pairing prompt")
+        let copyClaudeBtn = makeActionButton("Claude", action: #selector(copyClaudeCmdAction), tip: "Copy `claude mcp add` command")
+        let copyCodexBtn = makeActionButton("Codex", action: #selector(copyCodexCmdAction), tip: "Copy `codex mcp add` command")
+        let copyJsonBtn = makeActionButton("JSON", action: #selector(copyJsonAction), tip: "Copy MCP JSON config")
 
-        let pill = makeCard(bg: NSColor(calibratedRed: 0.11, green: 0.13, blue: 0.16, alpha: 1.0), radius: 11)
+        copyFeedbackLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        copyFeedbackLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.85, blue: 0.56, alpha: 1.0)
+        copyFeedbackLabel.stringValue = ""
+        configureTruncating(copyFeedbackLabel, mode: .byTruncatingTail)
+
+        let topSpacer = NSView()
+        topSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        topSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
+        let pill = makeCard(bg: NSColor(calibratedRed: 0.11, green: 0.13, blue: 0.16, alpha: 1.0), radius: 10)
         let pillStack = NSStackView()
         pillStack.orientation = .horizontal
         pillStack.alignment = .centerY
-        pillStack.spacing = 6
+        pillStack.spacing = 5
         pillStack.translatesAutoresizingMaskIntoConstraints = false
         pill.addSubview(pillStack)
         NSLayoutConstraint.activate([
-            pillStack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 4),
-            pillStack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -4),
-            pillStack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 9),
-            pillStack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -9),
+            pillStack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 3),
+            pillStack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -3),
+            pillStack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
+            pillStack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
         ])
 
         statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 4
+        statusDot.layer?.cornerRadius = 3.5
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            statusDot.widthAnchor.constraint(equalToConstant: 8),
-            statusDot.heightAnchor.constraint(equalToConstant: 8),
+            statusDot.widthAnchor.constraint(equalToConstant: 7),
+            statusDot.heightAnchor.constraint(equalToConstant: 7),
         ])
 
-        statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        statusLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         statusLabel.textColor = NSColor(calibratedWhite: 0.88, alpha: 1.0)
+        configureTruncating(statusLabel, mode: .byTruncatingTail)
         pillStack.addArrangedSubview(statusDot)
         pillStack.addArrangedSubview(statusLabel)
 
-        headerRow.addArrangedSubview(titleStack)
-        headerRow.addArrangedSubview(spacer)
-        headerRow.addArrangedSubview(pill)
-        mainStack.addArrangedSubview(headerRow)
-        headerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        topBar.addArrangedSubview(appTitle)
+        topBar.addArrangedSubview(gpuSubtitle)
+        topBar.addArrangedSubview(codeWell)
+        topBar.addArrangedSubview(copyCodeBtn)
+        topBar.addArrangedSubview(copyPromptBtn)
+        topBar.addArrangedSubview(copyClaudeBtn)
+        topBar.addArrangedSubview(copyCodexBtn)
+        topBar.addArrangedSubview(copyJsonBtn)
+        topBar.addArrangedSubview(copyFeedbackLabel)
+        topBar.addArrangedSubview(topSpacer)
+        topBar.addArrangedSubview(pill)
 
-        // 1a. Auto-Update Banner Card (auto-hidden until a newer GitHub CI release is found)
+        mainStack.addArrangedSubview(topBar)
+        topBar.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+
+        // 1a. Auto-Update Banner (auto-hidden when up to date)
         updateCard = makeCard(
             bg: NSColor(calibratedRed: 0.08, green: 0.16, blue: 0.14, alpha: 1.0),
             border: NSColor(calibratedRed: 0.28, green: 0.84, blue: 0.58, alpha: 0.45),
-            radius: 9
+            radius: 7
         )
         let updRow = NSStackView()
         updRow.orientation = .horizontal
         updRow.alignment = .centerY
         updRow.spacing = 6
         updRow.translatesAutoresizingMaskIntoConstraints = false
-        updateTitleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        updateTitleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         updateTitleLabel.textColor = NSColor(calibratedRed: 0.52, green: 0.94, blue: 0.72, alpha: 1.0)
-        updateTitleLabel.lineBreakMode = .byTruncatingTail
+        configureTruncating(updateTitleLabel, mode: .byTruncatingTail)
         let updSpacer = NSView()
-        updSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        updSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
         let installBtn = makeActionButton("Install & Relaunch", action: #selector(installUpdateAction))
         self.updateInstallBtn = installBtn
         let laterBtn = makeActionButton("Later", action: #selector(dismissUpdateAction))
@@ -479,285 +492,164 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         updRow.addArrangedSubview(installBtn)
         updRow.addArrangedSubview(laterBtn)
         updateCard.addSubview(updRow)
-        pin(updRow, inside: updateCard, inset: 8)
+        pin(updRow, inside: updateCard, inset: 6)
         updateCard.isHidden = true
         mainStack.addArrangedSubview(updateCard)
         updateCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
-        // 1b. Live Progress Bars Card (auto-hidden when idle, appears smoothly during compile / record / optimization)
+        // 1b. Live Progress Bars Strip (auto-hidden when idle)
         progressCard = makeCard(
             bg: NSColor(calibratedRed: 0.095, green: 0.125, blue: 0.175, alpha: 1.0),
             border: NSColor(calibratedRed: 0.32, green: 0.64, blue: 1.0, alpha: 0.35),
-            radius: 9
+            radius: 7
         )
         progressStack.orientation = .vertical
         progressStack.alignment = .leading
-        progressStack.spacing = 6
+        progressStack.spacing = 4
         progressStack.translatesAutoresizingMaskIntoConstraints = false
         progressCard.addSubview(progressStack)
-        pin(progressStack, inside: progressCard, inset: 10)
+        pin(progressStack, inside: progressCard, inset: 7)
         progressCard.isHidden = true
         mainStack.addArrangedSubview(progressCard)
         progressCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
-        // 2. Connect Agent (MCP Pairing Code + Setup Snippets) Card
-        let connectCard = makeCard()
-        let connectStack = NSStackView()
-        connectStack.orientation = .vertical
-        connectStack.alignment = .leading
-        connectStack.spacing = 8
-        connectStack.translatesAutoresizingMaskIntoConstraints = false
-        connectCard.addSubview(connectStack)
-        pin(connectStack, inside: connectCard, inset: 10)
+        // 2. 4 Equal-Width Columns Filling the Body
+        let columnsRow = NSStackView()
+        columnsRow.orientation = .horizontal
+        columnsRow.distribution = .fillEqually
+        columnsRow.alignment = .top
+        columnsRow.spacing = 8
+        columnsRow.translatesAutoresizingMaskIntoConstraints = false
+        columnsRow.setContentHuggingPriority(.defaultLow, for: .vertical)
+        columnsRow.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-        let connectHdrRow = NSStackView()
-        connectHdrRow.orientation = .horizontal
-        connectHdrRow.alignment = .centerY
-        let connectTitle = makeSectionLabel("CONNECT VIA MCP")
-        let fbSpacer = NSView()
-        fbSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        copyFeedbackLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        copyFeedbackLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.85, blue: 0.56, alpha: 1.0)
-        copyFeedbackLabel.stringValue = ""
-        copyFeedbackLabel.lineBreakMode = .byTruncatingTail
-        connectHdrRow.addArrangedSubview(connectTitle)
-        connectHdrRow.addArrangedSubview(fbSpacer)
-        connectHdrRow.addArrangedSubview(copyFeedbackLabel)
-        connectStack.addArrangedSubview(connectHdrRow)
-        connectHdrRow.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
-
-        let codeRow = NSStackView()
-        codeRow.orientation = .horizontal
-        codeRow.alignment = .centerY
-        codeRow.spacing = 8
-
-        let codeWell = makeCard(
-            bg: NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 1.0),
-            border: NSColor(calibratedRed: 0.28, green: 0.56, blue: 0.92, alpha: 0.45),
-            radius: 7
+        let wsCard = makeColumnCard(
+            headerLabel: workspaceHeaderLabel,
+            buttons: [
+                makeActionButton("+Dir", action: #selector(addFolderAction), tip: "Add approved project folder (⌘⇧O)"),
+                makeActionButton("Open", action: #selector(openFileAction), tip: "Open file or 3D model (⌘O)"),
+            ],
+            listStack: workspaceStack
         )
-        codeValueLabel.stringValue = sessionCode
-        codeValueLabel.font = NSFont.monospacedSystemFont(ofSize: 18, weight: .bold)
-        codeValueLabel.textColor = NSColor(calibratedRed: 0.48, green: 0.82, blue: 1.0, alpha: 1.0)
-        codeValueLabel.alignment = .center
-        codeValueLabel.isSelectable = true
-        codeValueLabel.translatesAutoresizingMaskIntoConstraints = false
-        codeWell.addSubview(codeValueLabel)
-        NSLayoutConstraint.activate([
-            codeValueLabel.topAnchor.constraint(equalTo: codeWell.topAnchor, constant: 5),
-            codeValueLabel.bottomAnchor.constraint(equalTo: codeWell.bottomAnchor, constant: -5),
-            codeValueLabel.leadingAnchor.constraint(equalTo: codeWell.leadingAnchor, constant: 12),
-            codeValueLabel.trailingAnchor.constraint(equalTo: codeWell.trailingAnchor, constant: -12),
-        ])
-
-        codeRow.addArrangedSubview(codeWell)
-        codeRow.addArrangedSubview(makeActionButton("Copy Code", action: #selector(copyCodeAction)))
-        codeRow.addArrangedSubview(makeActionButton("Copy Prompt", action: #selector(copyPromptAction)))
-        connectStack.addArrangedSubview(codeRow)
-
-        let setupBtnRow = NSStackView()
-        setupBtnRow.orientation = .horizontal
-        setupBtnRow.spacing = 6
-        setupBtnRow.addArrangedSubview(makeActionButton("Copy claude mcp add", action: #selector(copyClaudeCmdAction)))
-        setupBtnRow.addArrangedSubview(makeActionButton("Copy codex mcp add", action: #selector(copyCodexCmdAction)))
-        setupBtnRow.addArrangedSubview(makeActionButton("Copy JSON", action: #selector(copyJsonAction)))
-        connectStack.addArrangedSubview(setupBtnRow)
-
-        mainStack.addArrangedSubview(connectCard)
-        connectCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-
-        // 3. Project Folders & Opened Files / 3D Models Card
-        let wsCard = makeCard()
-        let wsCardStack = NSStackView()
-        wsCardStack.orientation = .vertical
-        wsCardStack.alignment = .leading
-        wsCardStack.spacing = 7
-        wsCardStack.translatesAutoresizingMaskIntoConstraints = false
-        wsCard.addSubview(wsCardStack)
-        pin(wsCardStack, inside: wsCard, inset: 10)
-
-        let wsTopRow = NSStackView()
-        wsTopRow.orientation = .horizontal
-        wsTopRow.alignment = .centerY
-        wsTopRow.spacing = 6
-        workspaceHeaderLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        workspaceHeaderLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        let wsSpacer = NSView()
-        wsSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        wsTopRow.addArrangedSubview(workspaceHeaderLabel)
-        wsTopRow.addArrangedSubview(wsSpacer)
-        wsTopRow.addArrangedSubview(makeActionButton("+ Folder…", action: #selector(addFolderAction)))
-        wsTopRow.addArrangedSubview(makeActionButton("Open File / 3D…", action: #selector(openFileAction)))
-        wsCardStack.addArrangedSubview(wsTopRow)
-        wsTopRow.widthAnchor.constraint(equalTo: wsCardStack.widthAnchor).isActive = true
-
-        workspaceStack.orientation = .vertical
-        workspaceStack.alignment = .leading
-        workspaceStack.spacing = 5
-        workspaceStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let wsScroll = makeScrollContainer(for: workspaceStack)
-        wsCardStack.addArrangedSubview(wsScroll)
-        wsScroll.widthAnchor.constraint(equalTo: wsCardStack.widthAnchor).isActive = true
-        wsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
-
-        mainStack.addArrangedSubview(wsCard)
-        wsCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-
-        // 4. Loaded .lamp Plugins Card
-        let pluginsCard = makeCard()
-        let pluginsCardStack = NSStackView()
-        pluginsCardStack.orientation = .vertical
-        pluginsCardStack.alignment = .leading
-        pluginsCardStack.spacing = 7
-        pluginsCardStack.translatesAutoresizingMaskIntoConstraints = false
-        pluginsCard.addSubview(pluginsCardStack)
-        pin(pluginsCardStack, inside: pluginsCard, inset: 10)
-
-        let pluginsTopRow = NSStackView()
-        pluginsTopRow.orientation = .horizontal
-        pluginsTopRow.alignment = .centerY
-        pluginsTopRow.spacing = 6
-        pluginsHeaderLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        pluginsHeaderLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        let pluginsSpacer = NSView()
-        pluginsSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        pluginsTopRow.addArrangedSubview(pluginsHeaderLabel)
-        pluginsTopRow.addArrangedSubview(pluginsSpacer)
-        pluginsTopRow.addArrangedSubview(makeActionButton("+ Load .lamp…", action: #selector(loadLampAction)))
-        pluginsCardStack.addArrangedSubview(pluginsTopRow)
-        pluginsTopRow.widthAnchor.constraint(equalTo: pluginsCardStack.widthAnchor).isActive = true
-
-        pluginsStack.orientation = .vertical
-        pluginsStack.alignment = .leading
-        pluginsStack.spacing = 5
-        pluginsStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let pluginsScroll = makeScrollContainer(for: pluginsStack)
-        pluginsCardStack.addArrangedSubview(pluginsScroll)
-        pluginsScroll.widthAnchor.constraint(equalTo: pluginsCardStack.widthAnchor).isActive = true
-        pluginsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
-
-        mainStack.addArrangedSubview(pluginsCard)
-        pluginsCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-
-        // 5. Open Views Card
-        let viewsCard = makeCard()
-        let viewsCardStack = NSStackView()
-        viewsCardStack.orientation = .vertical
-        viewsCardStack.alignment = .leading
-        viewsCardStack.spacing = 7
-        viewsCardStack.translatesAutoresizingMaskIntoConstraints = false
-        viewsCard.addSubview(viewsCardStack)
-        pin(viewsCardStack, inside: viewsCard, inset: 10)
-
-        let viewsTopRow = NSStackView()
-        viewsTopRow.orientation = .horizontal
-        viewsTopRow.alignment = .centerY
-        viewsTopRow.spacing = 6
-        viewsHeaderLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        viewsHeaderLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        let viewsSpacer = NSView()
-        viewsSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let linkBtn = makeActionButton("Link Cams", action: #selector(toggleLinkCamerasAction))
+        let pluginsCard = makeColumnCard(
+            headerLabel: pluginsHeaderLabel,
+            buttons: [
+                makeActionButton("+Load", action: #selector(loadLampAction), tip: "Load compiled .lamp plugin"),
+            ],
+            listStack: pluginsStack
+        )
+        let linkBtn = makeActionButton("Link", action: #selector(toggleLinkCamerasAction), tip: "Link / unlink cameras across open views")
         self.linkCamsBtn = linkBtn
-        viewsTopRow.addArrangedSubview(viewsHeaderLabel)
-        viewsTopRow.addArrangedSubview(viewsSpacer)
-        viewsTopRow.addArrangedSubview(linkBtn)
-        viewsTopRow.addArrangedSubview(makeActionButton("Tile (⌘⇧T)", action: #selector(tileViewsAction)))
-        viewsTopRow.addArrangedSubview(makeActionButton("Close All", action: #selector(closeAllViewsAction)))
-        viewsCardStack.addArrangedSubview(viewsTopRow)
-        viewsTopRow.widthAnchor.constraint(equalTo: viewsCardStack.widthAnchor).isActive = true
+        let viewsCard = makeColumnCard(
+            headerLabel: viewsHeaderLabel,
+            buttons: [
+                linkBtn,
+                makeActionButton("Tile", action: #selector(tileViewsAction), tip: "Tile open views (⌘⇧T)"),
+                makeActionButton("Clear", action: #selector(closeAllViewsAction), tip: "Close all open views (⌘⇧W)"),
+            ],
+            listStack: viewsStack
+        )
+        let capCard = makeColumnCard(
+            headerLabel: capturesHeaderLabel,
+            buttons: [
+                makeActionButton("Photo", action: #selector(captureActivePhotoBtnAction), tip: "Capture photo of active view (⌘⇧P)"),
+                makeActionButton("Rec", action: #selector(toggleActiveRecBtnAction), tip: "Start / stop live MP4 recording (⌘⇧R)"),
+                makeActionButton("Dir", action: #selector(revealCapturesDirAction), tip: "Open captures folder in Finder"),
+            ],
+            listStack: capturesStack
+        )
 
-        viewsStack.orientation = .vertical
-        viewsStack.alignment = .leading
-        viewsStack.spacing = 5
-        viewsStack.translatesAutoresizingMaskIntoConstraints = false
+        for col in [wsCard, pluginsCard, viewsCard, capCard] {
+            columnsRow.addArrangedSubview(col)
+            col.heightAnchor.constraint(equalTo: columnsRow.heightAnchor).isActive = true
+        }
 
-        let viewsScroll = makeScrollContainer(for: viewsStack)
-        viewsCardStack.addArrangedSubview(viewsScroll)
-        viewsScroll.widthAnchor.constraint(equalTo: viewsCardStack.widthAnchor).isActive = true
-        viewsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
+        mainStack.addArrangedSubview(columnsRow)
+        columnsRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        let colMinH = columnsRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        colMinH.priority = .defaultLow
+        colMinH.isActive = true
 
-        mainStack.addArrangedSubview(viewsCard)
-        viewsCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        // 3. Slim Bottom Status Strip (Runtime Summary + Latest MCP Activity)
+        let footRow = NSStackView()
+        footRow.orientation = .horizontal
+        footRow.alignment = .centerY
+        footRow.spacing = 10
+        footRow.translatesAutoresizingMaskIntoConstraints = false
 
-        // 6. Captures (Photos & Videos) Card
-        let capCard = makeCard()
-        let capCardStack = NSStackView()
-        capCardStack.orientation = .vertical
-        capCardStack.alignment = .leading
-        capCardStack.spacing = 7
-        capCardStack.translatesAutoresizingMaskIntoConstraints = false
-        capCard.addSubview(capCardStack)
-        pin(capCardStack, inside: capCard, inset: 10)
+        runtimeSummaryLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        runtimeSummaryLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
+        configureTruncating(runtimeSummaryLabel, mode: .byTruncatingTail)
 
-        let capTopRow = NSStackView()
-        capTopRow.orientation = .horizontal
-        capTopRow.alignment = .centerY
-        capTopRow.spacing = 6
-        capturesHeaderLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        capturesHeaderLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        let capSpacer = NSView()
-        capSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        capTopRow.addArrangedSubview(capturesHeaderLabel)
-        capTopRow.addArrangedSubview(capSpacer)
-        capTopRow.addArrangedSubview(makeActionButton("Photo (⌘⇧P)", action: #selector(captureActivePhotoBtnAction)))
-        capTopRow.addArrangedSubview(makeActionButton("Rec (⌘⇧R)", action: #selector(toggleActiveRecBtnAction)))
-        capTopRow.addArrangedSubview(makeActionButton("Folder", action: #selector(revealCapturesDirAction)))
-        capCardStack.addArrangedSubview(capTopRow)
-        capTopRow.widthAnchor.constraint(equalTo: capCardStack.widthAnchor).isActive = true
+        latestActivityLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        latestActivityLabel.textColor = NSColor(calibratedWhite: 0.56, alpha: 1.0)
+        latestActivityLabel.alignment = .right
+        configureTruncating(latestActivityLabel, mode: .byTruncatingMiddle)
 
-        capturesStack.orientation = .vertical
-        capturesStack.alignment = .leading
-        capturesStack.spacing = 5
-        capturesStack.translatesAutoresizingMaskIntoConstraints = false
+        footRow.addArrangedSubview(runtimeSummaryLabel)
+        footRow.addArrangedSubview(latestActivityLabel)
+        mainStack.addArrangedSubview(footRow)
+        footRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+    }
 
-        let capScroll = makeScrollContainer(for: capturesStack)
-        capCardStack.addArrangedSubview(capScroll)
-        capScroll.widthAnchor.constraint(equalTo: capCardStack.widthAnchor).isActive = true
-        capScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 78).isActive = true
+    private func makeColumnCard(headerLabel: NSTextField, buttons: [NSButton], listStack: NSStackView) -> NSView {
+        let card = makeCard()
+        card.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        card.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-        mainStack.addArrangedSubview(capCard)
-        capCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-        capCard.setContentHuggingPriority(.defaultLow, for: .vertical)
+        let cardStack = NSStackView()
+        cardStack.orientation = .vertical
+        cardStack.alignment = .leading
+        cardStack.spacing = 6
+        cardStack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(cardStack)
+        pin(cardStack, inside: card, inset: 8)
 
-        // 5. Runtime & Recent MCP Activity Card
-        let footCard = makeCard()
-        let footStack = NSStackView()
-        footStack.orientation = .vertical
-        footStack.alignment = .leading
-        footStack.spacing = 5
-        footStack.translatesAutoresizingMaskIntoConstraints = false
-        footCard.addSubview(footStack)
-        pin(footStack, inside: footCard, inset: 10)
+        let topRow = NSStackView()
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 4
+        topRow.translatesAutoresizingMaskIntoConstraints = false
 
-        footStack.addArrangedSubview(makeSectionLabel("RUNTIME & ACTIVITY"))
+        headerLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        headerLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
+        configureTruncating(headerLabel, mode: .byTruncatingTail)
 
-        runtimeSummaryLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        runtimeSummaryLabel.textColor = NSColor(calibratedWhite: 0.72, alpha: 1.0)
-        runtimeSummaryLabel.lineBreakMode = .byTruncatingTail
-        footStack.addArrangedSubview(runtimeSummaryLabel)
-        runtimeSummaryLabel.widthAnchor.constraint(equalTo: footStack.widthAnchor).isActive = true
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
-        activityStack.orientation = .vertical
-        activityStack.alignment = .leading
-        activityStack.spacing = 2
-        activityStack.translatesAutoresizingMaskIntoConstraints = false
-        footStack.addArrangedSubview(activityStack)
-        activityStack.widthAnchor.constraint(equalTo: footStack.widthAnchor).isActive = true
+        topRow.addArrangedSubview(headerLabel)
+        topRow.addArrangedSubview(spacer)
+        for btn in buttons {
+            btn.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+            topRow.addArrangedSubview(btn)
+        }
+        cardStack.addArrangedSubview(topRow)
+        topRow.widthAnchor.constraint(equalTo: cardStack.widthAnchor).isActive = true
 
-        mainStack.addArrangedSubview(footCard)
-        footCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 4
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let scroll = makeScrollContainer(for: listStack)
+        cardStack.addArrangedSubview(scroll)
+        scroll.widthAnchor.constraint(equalTo: cardStack.widthAnchor).isActive = true
+        return card
     }
 
     private func makeScrollContainer(for stack: NSStackView) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = NonPropagatingScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+        scroll.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        scroll.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+
         let clipDoc = FlippedContainerView()
         clipDoc.translatesAutoresizingMaskIntoConstraints = false
         clipDoc.addSubview(stack)
@@ -765,17 +657,36 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             stack.topAnchor.constraint(equalTo: clipDoc.topAnchor),
             stack.leadingAnchor.constraint(equalTo: clipDoc.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: clipDoc.trailingAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: clipDoc.bottomAnchor),
+            stack.bottomAnchor.constraint(equalTo: clipDoc.bottomAnchor),
         ])
         scroll.documentView = clipDoc
-        clipDoc.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
+        let matchW = clipDoc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
+        matchW.priority = .defaultHigh
+        matchW.isActive = true
         return scroll
+    }
+
+    private func configureTruncating(_ lbl: NSTextField, mode: NSLineBreakMode = .byTruncatingTail) {
+        lbl.usesSingleLineMode = true
+        lbl.cell?.wraps = false
+        lbl.cell?.isScrollable = false
+        lbl.lineBreakMode = mode
+        lbl.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        lbl.setContentHuggingPriority(.init(1), for: .horizontal)
+    }
+
+    private func makeEmptyHint(_ text: String) -> NSTextField {
+        let empty = AutoWrappingLabel(wrappingLabelWithString: text)
+        empty.font = NSFont.systemFont(ofSize: 10.5)
+        empty.textColor = NSColor(calibratedWhite: 0.48, alpha: 1.0)
+        empty.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        return empty
     }
 
     private func makeCard(
         bg: NSColor = NSColor(calibratedRed: 0.10, green: 0.115, blue: 0.145, alpha: 1.0),
         border: NSColor = NSColor(calibratedWhite: 1.0, alpha: 0.08),
-        radius: CGFloat = 9
+        radius: CGFloat = 8
     ) -> NSView {
         let v = NSView()
         v.wantsLayer = true
@@ -787,18 +698,12 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         return v
     }
 
-    private func makeSectionLabel(_ text: String) -> NSTextField {
-        let lbl = NSTextField(labelWithString: text)
-        lbl.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        lbl.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        return lbl
-    }
-
-    private func makeActionButton(_ title: String, action: Selector) -> NSButton {
+    private func makeActionButton(_ title: String, action: Selector, tip: String? = nil) -> NSButton {
         let btn = NSButton(title: title, target: self, action: action)
         btn.bezelStyle = .rounded
-        btn.controlSize = .small
-        btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        btn.controlSize = .mini
+        btn.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        if let tip { btn.toolTip = tip }
         return btn
     }
 
@@ -853,11 +758,11 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             v.removeFromSuperview()
         }
 
-        for t in tasks.prefix(4) {
+        for t in tasks.prefix(2) {
             let block = NSStackView()
             block.orientation = .vertical
             block.alignment = .leading
-            block.spacing = 3
+            block.spacing = 2
             block.translatesAutoresizingMaskIntoConstraints = false
 
             let top = NSStackView()
@@ -867,12 +772,13 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
             let icon = t.status == "done" ? "✓" : (t.status == "error" ? "✗" : "◌")
             let titleLbl = NSTextField(labelWithString: "\(icon) \(t.title)")
-            titleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+            titleLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
             titleLbl.textColor = t.status == "error"
                 ? NSColor(calibratedRed: 0.98, green: 0.48, blue: 0.48, alpha: 1.0)
                 : (t.status == "done"
                     ? NSColor(calibratedRed: 0.42, green: 0.88, blue: 0.58, alpha: 1.0)
                     : NSColor(calibratedWhite: 0.94, alpha: 1.0))
+            configureTruncating(titleLbl, mode: .byTruncatingTail)
 
             let pctText: String
             if let p = t.progress {
@@ -883,10 +789,10 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             let rightLbl = NSTextField(labelWithString: t.detail.isEmpty ? pctText : "\(t.detail)  ·  \(pctText)")
             rightLbl.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
             rightLbl.textColor = NSColor(calibratedWhite: 0.68, alpha: 1.0)
-            rightLbl.lineBreakMode = .byTruncatingMiddle
+            configureTruncating(rightLbl, mode: .byTruncatingMiddle)
 
             let sp = NSView()
-            sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            sp.setContentHuggingPriority(.init(1), for: .horizontal)
             top.addArrangedSubview(titleLbl)
             top.addArrangedSubview(sp)
             top.addArrangedSubview(rightLbl)
@@ -919,7 +825,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     private func updateLoadedPlugins(force: Bool) {
         let lamps = controller.listLoadedLamps()
-        pluginsHeaderLabel.stringValue = ".LAMP PLUGINS (\(lamps.count))"
+        pluginsHeaderLabel.stringValue = ".LAMP (\(lamps.count))"
 
         let sig = lamps.map { "\($0.name)|\($0.kind)|\($0.detail)|\($0.sourceDirectory ?? "")" }.joined(separator: ";")
         guard force || sig != lastRenderedPluginsSignature else { return }
@@ -931,9 +837,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
 
         if lamps.isEmpty {
-            let empty = NSTextField(wrappingLabelWithString: "No .lamp plugins loaded yet — compile a .lay or MSL shader via MCP, or load a .lamp bundle.")
-            empty.font = NSFont.systemFont(ofSize: 11)
-            empty.textColor = NSColor(calibratedWhite: 0.52, alpha: 1.0)
+            let empty = makeEmptyHint("No .lamp plugins loaded — compile a .lay or MSL shader via MCP, or load a .lamp.")
             pluginsStack.addArrangedSubview(empty)
             empty.widthAnchor.constraint(equalTo: pluginsStack.widthAnchor).isActive = true
             return
@@ -955,14 +859,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 7
+        row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(row)
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 5),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -5),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 7),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -7),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
         ])
 
         let isShader = (lamp.kind == "msl_shader")
@@ -977,32 +881,29 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         infoStack.orientation = .vertical
         infoStack.alignment = .leading
         infoStack.spacing = 1
+        infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let nameLbl = NSTextField(labelWithString: "\(lamp.name).lamp")
-        nameLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        nameLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         nameLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
-        nameLbl.lineBreakMode = .byTruncatingTail
         nameLbl.toolTip = lamp.sourceDirectory
+        configureTruncating(nameLbl, mode: .byTruncatingTail)
 
         let subLbl = NSTextField(labelWithString: lamp.isPrecompiled ? "⚡ \(lamp.detail)" : lamp.detail)
         subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
-        subLbl.lineBreakMode = .byTruncatingTail
+        configureTruncating(subLbl, mode: .byTruncatingTail)
 
         infoStack.addArrangedSubview(nameLbl)
         infoStack.addArrangedSubview(subLbl)
 
-        let sp = NSView()
-        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
         row.addArrangedSubview(badge)
         row.addArrangedSubview(infoStack)
-        row.addArrangedSubview(sp)
         if isShader {
             row.addArrangedSubview(TaggedActionButton(title: "View", payload: lamp.name, target: self, action: #selector(openShaderLampAction(_:))))
         }
         if let dir = lamp.sourceDirectory {
-            row.addArrangedSubview(TaggedActionButton(title: "Reload", payload: dir, target: self, action: #selector(reloadLampAction(_:))))
+            row.addArrangedSubview(TaggedActionButton(title: "↻", payload: dir, target: self, action: #selector(reloadLampAction(_:)), tip: "Reload \(lamp.name).lamp"))
             row.addArrangedSubview(TaggedActionButton(title: "Show", payload: dir, target: self, action: #selector(revealPathAction(_:))))
         }
         return card
@@ -1011,17 +912,17 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private func updateConnectionBadge() {
         if let label = connectedClientLabel {
             statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.25, green: 0.84, blue: 0.50, alpha: 1.0).cgColor
-            statusLabel.stringValue = "Connected · \(label)"
+            statusLabel.stringValue = label
         } else {
             statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.94, green: 0.68, blue: 0.24, alpha: 1.0).cgColor
-            statusLabel.stringValue = "Waiting for agent"
+            statusLabel.stringValue = "Waiting"
         }
     }
 
     private func updateWorkspace(force: Bool) {
         let roots = controller.listUserProjectRoots()
         let files = controller.listOpenedFiles()
-        workspaceHeaderLabel.stringValue = "PROJECT & FILES (\(roots.count + files.count))"
+        workspaceHeaderLabel.stringValue = "FILES (\(roots.count + files.count))"
 
         let sig = roots.joined(separator: "|") + "::" + files.map { "\($0.id)|\($0.path)|\($0.summary)" }.joined(separator: ";")
         guard force || sig != lastRenderedWorkspaceSignature else { return }
@@ -1033,9 +934,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
 
         if roots.isEmpty && files.isEmpty {
-            let empty = NSTextField(wrappingLabelWithString: "Drop folders or 3D models (.stl, .obj, .npy, .lay, .lamp) here — or use the buttons above.")
-            empty.font = NSFont.systemFont(ofSize: 11)
-            empty.textColor = NSColor(calibratedWhite: 0.52, alpha: 1.0)
+            let empty = makeEmptyHint("Drop folders or 3D models (.stl, .obj, .npy, .lay, .lamp) anywhere on this window.")
             workspaceStack.addArrangedSubview(empty)
             empty.widthAnchor.constraint(equalTo: workspaceStack.widthAnchor).isActive = true
             return
@@ -1062,14 +961,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 7
+        row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(row)
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 5),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -5),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 7),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -7),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
         ])
 
         let badge = makeBadge("DIR", color: NSColor(calibratedRed: 0.95, green: 0.78, blue: 0.40, alpha: 1.0))
@@ -1077,16 +976,12 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let lbl = NSTextField(labelWithString: abbreviatePath(path))
         lbl.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
         lbl.textColor = NSColor(calibratedWhite: 0.88, alpha: 1.0)
-        lbl.lineBreakMode = .byTruncatingMiddle
         lbl.toolTip = path
-
-        let sp = NSView()
-        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        configureTruncating(lbl, mode: .byTruncatingMiddle)
 
         let rmBtn = TaggedActionButton(title: "×", payload: path, target: self, action: #selector(removeRootAction(_:)))
         row.addArrangedSubview(badge)
         row.addArrangedSubview(lbl)
-        row.addArrangedSubview(sp)
         row.addArrangedSubview(rmBtn)
         return card
     }
@@ -1100,14 +995,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 7
+        row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(row)
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 5),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -5),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 7),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -7),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
         ])
 
         let (tag, col): (String, NSColor) = {
@@ -1125,27 +1020,24 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         infoStack.orientation = .vertical
         infoStack.alignment = .leading
         infoStack.spacing = 1
+        infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let nameLbl = NSTextField(labelWithString: file.name)
-        nameLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        nameLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         nameLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
-        nameLbl.lineBreakMode = .byTruncatingMiddle
         nameLbl.toolTip = file.path
+        configureTruncating(nameLbl, mode: .byTruncatingMiddle)
 
         let subLbl = NSTextField(labelWithString: file.summary)
         subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
-        subLbl.lineBreakMode = .byTruncatingTail
+        configureTruncating(subLbl, mode: .byTruncatingTail)
 
         infoStack.addArrangedSubview(nameLbl)
         infoStack.addArrangedSubview(subLbl)
 
-        let sp = NSView()
-        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
         row.addArrangedSubview(badge)
         row.addArrangedSubview(infoStack)
-        row.addArrangedSubview(sp)
         if let vid = file.viewId {
             row.addArrangedSubview(TaggedActionButton(title: "View", payload: vid, target: self, action: #selector(focusViewAction(_:))))
         }
@@ -1180,8 +1072,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let summaries = controller.views.listSummaries()
         let links = controller.views.listCameraLinks()
         let isLinked = !links.isEmpty
-        linkCamsBtn?.title = isLinked ? "Unlink Cams" : "Link Cams"
-        viewsHeaderLabel.stringValue = "OPEN VIEWS (\(summaries.count))"
+        linkCamsBtn?.title = isLinked ? "Unlink" : "Link"
+        viewsHeaderLabel.stringValue = "VIEWS (\(summaries.count))"
 
         let sig = summaries.map {
             "\($0.id)|\($0.title)|\($0.mode)|\($0.width)x\($0.height)|\($0.isRecording)|\(controller.views.cameraGroup(for: $0.id) ?? "")"
@@ -1195,9 +1087,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
 
         if summaries.isEmpty {
-            let empty = NSTextField(wrappingLabelWithString: "No view windows open yet — open an .stl/.obj model or ask your agent to render a shader or kernel.")
-            empty.font = NSFont.systemFont(ofSize: 11)
-            empty.textColor = NSColor(calibratedWhite: 0.52, alpha: 1.0)
+            let empty = makeEmptyHint("No views open yet — drop a 3D model or ask your agent to render.")
             viewsStack.addArrangedSubview(empty)
             empty.widthAnchor.constraint(equalTo: viewsStack.widthAnchor).isActive = true
             return
@@ -1219,14 +1109,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 7
+        row.spacing = 5
         row.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(row)
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 5),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -5),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 7),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -7),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
         ])
 
         let (tag, col): (String, NSColor) = {
@@ -1245,33 +1135,31 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         infoStack.orientation = .vertical
         infoStack.alignment = .leading
         infoStack.spacing = 1
+        infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let titleLbl = NSTextField(labelWithString: summary.title.isEmpty ? summary.id : summary.title)
-        titleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        titleLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         titleLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
-        titleLbl.lineBreakMode = .byTruncatingTail
+        configureTruncating(titleLbl, mode: .byTruncatingTail)
 
         let grpTag = controller.views.cameraGroup(for: summary.id).map { " · 🔗\($0)" } ?? ""
         let subLbl = NSTextField(labelWithString: "\(summary.id) · \(summary.width)×\(summary.height)\(grpTag)")
         subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
-        subLbl.lineBreakMode = .byTruncatingTail
+        configureTruncating(subLbl, mode: .byTruncatingTail)
 
         infoStack.addArrangedSubview(titleLbl)
         infoStack.addArrangedSubview(subLbl)
 
-        let sp = NSView()
-        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
         row.addArrangedSubview(badge)
         row.addArrangedSubview(infoStack)
-        row.addArrangedSubview(sp)
-        row.addArrangedSubview(TaggedActionButton(title: "Photo", payload: summary.id, target: self, action: #selector(captureViewPhotoAction(_:))))
+        row.addArrangedSubview(TaggedActionButton(title: "📷", payload: summary.id, target: self, action: #selector(captureViewPhotoAction(_:)), tip: "Capture PNG photo"))
         let recBtn = TaggedActionButton(
-            title: summary.isRecording ? "■ Stop" : "● Rec",
+            title: summary.isRecording ? "■" : "●",
             payload: summary.id,
             target: self,
-            action: #selector(toggleViewRecAction(_:))
+            action: #selector(toggleViewRecAction(_:)),
+            tip: summary.isRecording ? "Stop recording" : "Record live MP4"
         )
         if summary.isRecording {
             recBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.36, alpha: 1.0)
@@ -1296,9 +1184,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
 
         if items.isEmpty {
-            let empty = NSTextField(wrappingLabelWithString: "No photos or videos captured yet — use Photo / Rec on any view (⌘⇧P / ⌘⇧R) or capture_photo / record_video via MCP.")
-            empty.font = NSFont.systemFont(ofSize: 11)
-            empty.textColor = NSColor(calibratedWhite: 0.52, alpha: 1.0)
+            let empty = makeEmptyHint("No captures yet — press ⌘⇧P for a photo or ⌘⇧R to record MP4.")
             capturesStack.addArrangedSubview(empty)
             empty.widthAnchor.constraint(equalTo: capturesStack.widthAnchor).isActive = true
             return
@@ -1320,14 +1206,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 7
+        row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(row)
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 5),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -5),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 7),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -7),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
         ])
 
         let isVideo = (item.kind == "video")
@@ -1342,12 +1228,13 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         infoStack.orientation = .vertical
         infoStack.alignment = .leading
         infoStack.spacing = 1
+        infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let nameLbl = NSTextField(labelWithString: item.name)
-        nameLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        nameLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         nameLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
-        nameLbl.lineBreakMode = .byTruncatingMiddle
         nameLbl.toolTip = item.path
+        configureTruncating(nameLbl, mode: .byTruncatingMiddle)
 
         let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(item.byteLength), countStyle: .file)
         let detail: String
@@ -1361,17 +1248,13 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let subLbl = NSTextField(labelWithString: detail)
         subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
-        subLbl.lineBreakMode = .byTruncatingTail
+        configureTruncating(subLbl, mode: .byTruncatingTail)
 
         infoStack.addArrangedSubview(nameLbl)
         infoStack.addArrangedSubview(subLbl)
 
-        let sp = NSView()
-        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
         row.addArrangedSubview(badge)
         row.addArrangedSubview(infoStack)
-        row.addArrangedSubview(sp)
         row.addArrangedSubview(TaggedActionButton(title: "View", payload: item.id, target: self, action: #selector(openCaptureAction(_:))))
         row.addArrangedSubview(TaggedActionButton(title: "Show", payload: item.path, target: self, action: #selector(revealPathAction(_:))))
         row.addArrangedSubview(TaggedActionButton(title: "×", payload: item.id, target: self, action: #selector(deleteCaptureAction(_:))))
@@ -1389,32 +1272,17 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             lamStatus, plugins, watches, bufs.count, totalMB
         )
 
-        for v in activityStack.arrangedSubviews {
-            activityStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-        if recentEvents.isEmpty {
-            let idle = NSTextField(labelWithString: "Listening on \(URL(fileURLWithPath: socketPath).lastPathComponent)")
-            idle.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-            idle.textColor = NSColor(calibratedWhite: 0.48, alpha: 1.0)
-            idle.lineBreakMode = .byTruncatingMiddle
-            activityStack.addArrangedSubview(idle)
-            idle.widthAnchor.constraint(equalTo: activityStack.widthAnchor).isActive = true
-            return
-        }
-        for ev in recentEvents.prefix(4) {
+        if let ev = recentEvents.first {
             let ts = Self.timeFormatter.string(from: ev.timestamp)
             let mark = ev.isError ? "✗" : "✓"
             let extra = ev.detail.map { " (\($0))" } ?? ""
-            let line = String(format: "%@  %@%@  %.0fms  %@", ts, ev.tool, extra, ev.durationMs, mark)
-            let lbl = NSTextField(labelWithString: line)
-            lbl.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-            lbl.textColor = ev.isError
+            latestActivityLabel.stringValue = String(format: "%@  %@%@  %.0fms  %@", ts, ev.tool, extra, ev.durationMs, mark)
+            latestActivityLabel.textColor = ev.isError
                 ? NSColor(calibratedRed: 0.96, green: 0.48, blue: 0.48, alpha: 1.0)
-                : NSColor(calibratedWhite: 0.72, alpha: 1.0)
-            lbl.lineBreakMode = .byTruncatingTail
-            activityStack.addArrangedSubview(lbl)
-            lbl.widthAnchor.constraint(equalTo: activityStack.widthAnchor).isActive = true
+                : NSColor(calibratedWhite: 0.68, alpha: 1.0)
+        } else {
+            latestActivityLabel.stringValue = "Listening on \(URL(fileURLWithPath: socketPath).lastPathComponent)"
+            latestActivityLabel.textColor = NSColor(calibratedWhite: 0.48, alpha: 1.0)
         }
     }
 
@@ -1690,9 +1558,23 @@ private final class FlippedContainerView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class NonPropagatingScrollView: NSScrollView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+}
+
+private final class AutoWrappingLabel: NSTextField {
+    override var intrinsicContentSize: NSSize {
+        var s = super.intrinsicContentSize
+        s.width = NSView.noIntrinsicMetric
+        return s
+    }
+}
+
 private final class TaggedActionButton: NSButton {
     let payload: String
-    init(title: String, payload: String, target: AnyObject?, action: Selector?) {
+    init(title: String, payload: String, target: AnyObject?, action: Selector?, tip: String? = nil) {
         self.payload = payload
         super.init(frame: .zero)
         self.title = title
@@ -1700,7 +1582,9 @@ private final class TaggedActionButton: NSButton {
         self.action = action
         self.bezelStyle = .rounded
         self.controlSize = .mini
-        self.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        self.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        self.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        if let tip { self.toolTip = tip }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 }

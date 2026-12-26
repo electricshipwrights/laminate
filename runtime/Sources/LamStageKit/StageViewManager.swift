@@ -925,20 +925,35 @@ public final class StageViewManager: @unchecked Sendable {
         wc.show(stealFocus: stealFocus)
     }
 
-    @MainActor
-    private func availableAreaForViews(screenFrame: NSRect) -> NSRect {
-        guard let hub = hubWindow, hub.isVisible, hub.frame.intersects(screenFrame) else {
+    public static func availableAreaForViews(screenFrame: NSRect, hubFrame: NSRect?) -> NSRect {
+        guard let hub = hubFrame, hub.intersects(screenFrame) else {
             return screenFrame
         }
-        let leftSpace = hub.frame.minX - screenFrame.minX
-        let rightSpace = screenFrame.maxX - hub.frame.maxX
-        if leftSpace >= 480 && leftSpace >= rightSpace {
-            return NSRect(x: screenFrame.minX, y: screenFrame.minY, width: leftSpace - 10, height: screenFrame.height)
+        let gap: CGFloat = 10
+        var candidates: [NSRect] = []
+        let belowH = hub.minY - screenFrame.minY - gap
+        if belowH >= 240 {
+            candidates.append(NSRect(x: screenFrame.minX, y: screenFrame.minY, width: screenFrame.width, height: belowH))
         }
-        if rightSpace >= 480 {
-            return NSRect(x: hub.frame.maxX + 10, y: screenFrame.minY, width: rightSpace - 10, height: screenFrame.height)
+        let aboveH = screenFrame.maxY - hub.maxY - gap
+        if aboveH >= 240 {
+            candidates.append(NSRect(x: screenFrame.minX, y: hub.maxY + gap, width: screenFrame.width, height: aboveH))
         }
-        return screenFrame
+        let leftW = hub.minX - screenFrame.minX - gap
+        if leftW >= 420 {
+            candidates.append(NSRect(x: screenFrame.minX, y: screenFrame.minY, width: leftW, height: screenFrame.height))
+        }
+        let rightW = screenFrame.maxX - hub.maxX - gap
+        if rightW >= 420 {
+            candidates.append(NSRect(x: hub.maxX + gap, y: screenFrame.minY, width: rightW, height: screenFrame.height))
+        }
+        return candidates.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) ?? screenFrame
+    }
+
+    @MainActor
+    private func availableAreaForViews(screenFrame: NSRect) -> NSRect {
+        let hf = (hubWindow?.isVisible == true) ? hubWindow?.frame : nil
+        return Self.availableAreaForViews(screenFrame: screenFrame, hubFrame: hf)
     }
 
     @MainActor
