@@ -420,10 +420,12 @@ All four backends (`vm`, `c`, `c-emu`, `metal`) replace traps with a shared non-
 
 ### 6.3 64-Bit Partial Evaluation & Constant-Table Hoisting
 
-Ahead of `W_dyn`, reverse-mode AD, and codegen, `lam` runs 64-bit partial evaluation:
+Ahead of `W_dyn`, reverse-mode AD, and codegen, `lam` runs 64-bit partial evaluation and `.lay` closure optimization:
 - Folds all-`Known` scalar/tuple/`case class` operations in 64-bit float (`0` `W_dyn`, emitting exact 2-limb `(hi, lo)` `df64` constants on Metal) with `KnownFault` tracking (failing compilation only if a `KnownFault` remains live).
 - Specializes `Known(Bool)` `select` and `if/else` expressions (IEEE-safe dead-arm elimination).
-- Hoists top-level `Known` `Arr` constants (`val Gauss9 = (0 until 9).map { i => gaussPoint(i) }`) into Metal `constant` address space / C99 `static const` arrays (`0` per-thread stack RAM, `0` Swift ABI dummy arguments).
+- Eliminates dead SSA assignments backward from each block's result (including unused fields/elements projected from `case class`es, tuples, `select`, `if/else`, and fused zero-DRAM `View.map` chains), preserving `G6` value-carried fault semantics because discarded values contribute zero `fault_bits`.
+- Deduplicates pure lexical scalar subexpressions (`+`, `-`, `*`, `/`, `%`, unary `-`, `sin`, `cos`, `exp`, `sqrt`, `.toF32`, `.toF64`, comparisons, logic, `select`, and immutable `Arr`/`Buf` `.size` & indexing) in exact IEEE operand/sign-bit order.
+- Hoists top-level `Known` `Arr` constants (`val Gauss9 = (0 until 9).map { i => gaussPoint(i) }`) into Metal `constant` address space / C99 `static const` arrays (`0` per-thread stack RAM, `0` Swift ABI dummy arguments), and automatically hoists pure stage-invariant (`HostCaps`-only) math out of `.lay` stage closures onto the host (`0` faults at `N == 0`).
 - Unrolls `.lam` `(0 until K).foldLeft` loops within a cumulative trip-product (`<= 32`) and expanded AST-op (`<= 512`) budget, keeping larger/nested loops as compact register `for` loops.
 
 ---
