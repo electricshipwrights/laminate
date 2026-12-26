@@ -318,11 +318,11 @@ kernel def rad[N](angles: Arr[F32, 3], xs: Buf[F32, N]): Buf[F32, N] = {
 	}
 	primOutBytes, err := exec.Command(binPath, "primitives").CombinedOutput()
 	primOut := string(primOutBytes)
-	if err != nil || !strings.Contains(primOut, "(35 total)") || !strings.Contains(primOut, "(27 total)") {
-		t.Fatalf("lam primitives failed or missing literal primitive counts (35 total) / (27 total): %v\n%s", err, primOut)
+	if err != nil || !strings.Contains(primOut, "(41 total)") || !strings.Contains(primOut, "(27 total)") {
+		t.Fatalf("lam primitives failed or missing literal primitive counts (41 total) / (27 total): %v\n%s", err, primOut)
 	}
 	for _, mustName := range []string{
-		"unary_-", "sin", "cos", "exp", "sqrt", "toF32", "toF64",
+		"unary_-", "sin", "cos", "exp", "ln", "atan2", "sqrt", "rsqrt", "toF32", "toF64", "floorI32", "toI32", "selectPrec",
 		"&&", "||", "select", "if", "Arr", "until", "apply", "size", "rotate", "slice", "updated",
 		"map", "zip", "foldLeft", "scan", "solves",
 		"rows", "cols", "view", "View.zip", "View.map", "shift3d", "stencil6", "toBuf", "toBufs", "unzipToBuf",

@@ -156,20 +156,20 @@ func IsBuiltinMethodOnReceiver(recv, sel string) bool {
 	switch recv {
 	case "Float":
 		switch sel {
-		case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt",
-			"=", "~=", "<", ">", "<=", ">=", "f32", "f64":
+		case "+", "-", "*", "/", "negated", "sin", "cos", "exp", "sqrt", "ln", "atan2:", "rsqrt",
+			"=", "~=", "<", ">", "<=", ">=", "f32", "f64", "toI32", "floorI32":
 			return true
 		}
 	case "Int":
 		switch sel {
-		case "+", "-", "*", "/", "%", "negated", "sin", "cos", "exp", "sqrt",
-			"=", "~=", "<", ">", "<=", ">=", "iota", "f32", "f64":
+		case "+", "-", "*", "/", "%", "negated", "sin", "cos", "exp", "sqrt", "ln", "atan2:", "rsqrt",
+			"=", "~=", "<", ">", "<=", ">=", "iota", "f32", "f64", "toI32", "floorI32":
 			return true
 		}
 	case "Number":
 		switch sel {
-		case "+", "-", "*", "/", "%", "negated", "sin", "cos", "exp", "sqrt",
-			"=", "~=", "<", ">", "<=", ">=", "f32", "f64":
+		case "+", "-", "*", "/", "%", "negated", "sin", "cos", "exp", "sqrt", "ln", "atan2:", "rsqrt",
+			"=", "~=", "<", ">", "<=", ">=", "f32", "f64", "toI32", "floorI32":
 			return true
 		}
 	case "Bool":
@@ -1279,7 +1279,7 @@ func FormatExpr(e Expr) string {
 		sb.WriteString(" ]")
 		return sb.String()
 	case ExprSend:
-		if (e.Selector == "" && e.Op != OpNone) || e.Op == OpCopy {
+		if (e.Selector == "" && e.Op != OpNone) || e.Op == OpCopy || e.Receiver == nil {
 			return formatScalaPrimExpr(e)
 		}
 		tier := exprPrecTier(e)
@@ -1354,6 +1354,9 @@ func formatScalaPrimExpr(e Expr) string {
 			parts[i] = FormatExpr(a)
 		}
 		return "Arr(" + strings.Join(parts, ", ") + ")"
+	}
+	if e.Op == OpSelectPrec && len(e.Args) == 2 {
+		return fmt.Sprintf("selectPrec(%s, %s)", FormatExpr(e.Args[0]), FormatExpr(e.Args[1]))
 	}
 	recvStr := ""
 	if e.Receiver != nil {

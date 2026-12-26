@@ -13,7 +13,7 @@ func UnitsToScore(units int) float64 {
 // PrimSelectorCostUnits returns `(computeUnits, plumbingUnits)` for a built-in message selector (§6).
 func PrimSelectorCostUnits(selector string) (int, int, bool) {
 	switch selector {
-	case "/", "%", "sqrt", "exp", "sin", "cos":
+	case "/", "%", "sqrt", "exp", "sin", "cos", "ln", "atan2:", "rsqrt":
 		return 60, 0, true // 3.00
 	case "collect:", "with:collect:", "with:collect2d:", "inject:into:", "scan:into:", "ifTrue:ifFalse:",
 		"reduce2dWith:init:into:", "scatterAddFrom:using:", "luSolve:",
@@ -22,7 +22,7 @@ func PrimSelectorCostUnits(selector string) (int, int, bool) {
 		"convergeTol:maxIters:step:",
 		"evolveSteps:checkpoints:step:":
 		return 30, 0, true // 1.50
-	case "+", "-", "*", "negated", "f32", "f64",
+	case "+", "-", "*", "negated", "f32", "f64", "toI32", "floorI32",
 		"=", "~=", "<", ">", "<=", ">=", "not", "&", "|",
 		"select:else:",
 		"iota", "length", "at:", "rotate:", "sliceFrom:dropLast:", "at:put:", "shift3d:by:", "shift3d:by:halo:",

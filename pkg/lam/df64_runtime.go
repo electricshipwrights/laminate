@@ -43,6 +43,9 @@ static inline bool lam_isfinite32(float x) {
 static inline float lam_rint32(float x) {
     return rintf(x);
 }
+static inline float lam_floor32(float x) {
+    return floorf(x);
+}
 static inline float lam_sqrt32_raw(float x) {
     return sqrtf(x);
 }
@@ -82,6 +85,29 @@ static inline uint32_t lam_df64_sqrt_fault(df64 a) {
 static inline bool df64_isfinite(df64 a) {
     return lam_isfinite32(a.hi) && lam_isfinite32(a.lo);
 }
+static inline uint32_t lam_df64_ln_fault(df64 a) {
+    if (!df64_isfinite(a)) return LAM_FAULT_NONFINITE;
+    return (df64_sign_bits(a) <= 0) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline uint32_t lam_df64_rsqrt_fault(df64 a) {
+    if (!df64_isfinite(a)) return LAM_FAULT_NONFINITE;
+    return (df64_sign_bits(a) <= 0) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline uint32_t lam_df64_atan2_fault(df64 y, df64 x) {
+    return (df64_isfinite(y) && df64_isfinite(x)) ? 0u : LAM_FAULT_NONFINITE;
+}
+static inline uint32_t lam_df64_floor_i32_fault(df64 a) {
+    if (!df64_isfinite(a)) return LAM_FAULT_NONFINITE;
+    if (a.hi < -4294967296.0f || a.hi > 4294967296.0f) return LAM_FAULT_DOMAIN;
+    int64_t v = df64_floor_i64_raw(a);
+    return (v < -(int64_t)2147483648LL || v > (int64_t)2147483647LL) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline uint32_t lam_df64_to_i32_fault(df64 a) {
+    if (!df64_isfinite(a)) return LAM_FAULT_NONFINITE;
+    if (a.hi < -4294967296.0f || a.hi > 4294967296.0f) return LAM_FAULT_DOMAIN;
+    int64_t v = df64_trunc_i64_raw(a);
+    return (v < -(int64_t)2147483648LL || v > (int64_t)2147483647LL) ? LAM_FAULT_DOMAIN : 0u;
+}
 static inline df64 df64_load_ieee64(const float* buf, int off) {
     uint32_t lo = lam_f32_to_u32(buf[off]);
     uint32_t hi = lam_f32_to_u32(buf[off + 1]);
@@ -112,6 +138,7 @@ inline int lam_clz32(uint32_t x) { return (int)clz(x); }
 inline float lam_fma32(float a, float b, float c) { return metal::precise::fma(a, b, c); }
 inline bool lam_isfinite32(float x) { return isfinite(x); }
 inline float lam_rint32(float x) { return rint(x); }
+inline float lam_floor32(float x) { return floor(x); }
 inline float lam_sqrt32_raw(float x) { return metal::precise::sqrt(x); }
 
 struct df64 {
@@ -150,6 +177,29 @@ inline uint lam_df64_sqrt_fault(df64 a) {
 }
 inline bool df64_isfinite(df64 a) {
     return lam_isfinite32(a.hi) && lam_isfinite32(a.lo);
+}
+inline uint lam_df64_ln_fault(df64 a) {
+    if (!df64_isfinite(a)) return LAM_FAULT_NONFINITE;
+    return (df64_sign_bits(a) <= 0) ? LAM_FAULT_DOMAIN : 0u;
+}
+inline uint lam_df64_rsqrt_fault(df64 a) {
+    if (!df64_isfinite(a)) return LAM_FAULT_NONFINITE;
+    return (df64_sign_bits(a) <= 0) ? LAM_FAULT_DOMAIN : 0u;
+}
+inline uint lam_df64_atan2_fault(df64 y, df64 x) {
+    return (df64_isfinite(y) && df64_isfinite(x)) ? 0u : LAM_FAULT_NONFINITE;
+}
+inline uint lam_df64_floor_i32_fault(df64 a) {
+    if (!df64_isfinite(a)) return LAM_FAULT_NONFINITE;
+    if (a.hi < -4294967296.0f || a.hi > 4294967296.0f) return LAM_FAULT_DOMAIN;
+    int64_t v = df64_floor_i64_raw(a);
+    return (v < ((int64_t)(-2147483647 - 1)) || v > (int64_t)2147483647) ? LAM_FAULT_DOMAIN : 0u;
+}
+inline uint lam_df64_to_i32_fault(df64 a) {
+    if (!df64_isfinite(a)) return LAM_FAULT_NONFINITE;
+    if (a.hi < -4294967296.0f || a.hi > 4294967296.0f) return LAM_FAULT_DOMAIN;
+    int64_t v = df64_trunc_i64_raw(a);
+    return (v < ((int64_t)(-2147483647 - 1)) || v > (int64_t)2147483647) ? LAM_FAULT_DOMAIN : 0u;
 }
 inline df64 df64_load_ieee64(device const float* buf, int off) {
     device const uint32_t* ubuf = (device const uint32_t*)buf;
@@ -565,6 +615,296 @@ LAM_INLINE bool df64_lt(df64 a, df64 b) { return (a.hi < b.hi) || ((a.hi == b.hi
 LAM_INLINE bool df64_gt(df64 a, df64 b) { return (a.hi > b.hi) || ((a.hi == b.hi) && (a.lo > b.lo)); }
 LAM_INLINE bool df64_le(df64 a, df64 b) { return (a.hi < b.hi) || ((a.hi == b.hi) && (a.lo <= b.lo)); }
 LAM_INLINE bool df64_ge(df64 a, df64 b) { return (a.hi > b.hi) || ((a.hi == b.hi) && (a.lo >= b.lo)); }
+
+// Pure integer sign check (-1, 0, +1) immune to GPU FP32 subnormal FTZ/DAZ.
+LAM_INLINE int df64_sign_bits(df64 a) {
+    uint32_t hb = lam_f32_to_u32(a.hi);
+    if ((hb & 0x7FFFFFFFu) != 0u) {
+        return (hb >> 31) != 0u ? -1 : 1;
+    }
+    uint32_t lb = lam_f32_to_u32(a.lo);
+    if ((lb & 0x7FFFFFFFu) != 0u) {
+        return (lb >> 31) != 0u ? -1 : 1;
+    }
+    return 0;
+}
+
+LAM_INLINE int df64_f32_exp_bits(float f) {
+    uint32_t abs_u = lam_f32_to_u32(f) & 0x7FFFFFFFu;
+    if (abs_u == 0u) return 0;
+    int e = (int)((abs_u >> 23) & 0xFFu);
+    if (e == 0) {
+        int lz = lam_clz32(abs_u & 0x7FFFFFu) - 8;
+        return -126 - lz;
+    }
+    return e - 127;
+}
+
+LAM_INLINE int df64_exp_bits(df64 a) {
+    if ((lam_f32_to_u32(a.hi) & 0x7FFFFFFFu) != 0u) {
+        return df64_f32_exp_bits(a.hi);
+    }
+    return df64_f32_exp_bits(a.lo);
+}
+
+// Pure integer exponent shift f * 2^delta_exp that normalizes subnormal limbs before GPU FP32 math.
+LAM_INLINE float df64_ldexp_bits(float f, int delta_exp) {
+    uint32_t u = lam_f32_to_u32(f);
+    uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u == 0u) return f;
+    uint32_t s = u & 0x80000000u;
+    int e = (int)((abs_u >> 23) & 0xFFu);
+    if (e == 0xFF) return f;
+    uint32_t m = abs_u & 0x7FFFFFu;
+    int E;
+    if (e == 0) {
+        int lz = lam_clz32(m) - 8;
+        E = -126 - lz;
+        m = (m << (uint32_t)lz) & 0x7FFFFFu;
+    } else {
+        E = e - 127;
+    }
+    int e_new = E + delta_exp + 127;
+    if (e_new >= 255) {
+        return lam_u32_to_f32(s | 0x7F800000u);
+    }
+    if (e_new <= 0) {
+        if (e_new < -23) {
+            return lam_u32_to_f32(s);
+        }
+        uint32_t sig = (1u << 23) | m;
+        int rsh = 1 - e_new;
+        uint32_t sub_m = sig >> (uint32_t)rsh;
+        uint32_t rb = sig & ((1u << (uint32_t)rsh) - 1u);
+        uint32_t rh = 1u << (uint32_t)(rsh - 1);
+        if (rb > rh || (rb == rh && (sub_m & 1u) != 0u)) {
+            sub_m += 1u;
+        }
+        return lam_u32_to_f32(s | sub_m);
+    }
+    return lam_u32_to_f32(s | ((uint32_t)e_new << 23) | m);
+}
+
+LAM_INLINE df64 df64_ldexp_df64(df64 a, int delta_exp) {
+    return df64_make(df64_ldexp_bits(a.hi, delta_exp), df64_ldexp_bits(a.lo, delta_exp));
+}
+
+LAM_INLINE df64 df64_log_safe(df64 x) {
+    if (!lam_isfinite32(x.hi) || !lam_isfinite32(x.lo) || df64_sign_bits(x) <= 0) {
+        return df64_make(0.0f, 0.0f);
+    }
+    int k = df64_exp_bits(x);
+    df64 m = df64_ldexp_df64(x, -k);
+    m = df64_two_sum(m.hi, m.lo);
+    if (m.hi > 1.41421356f) {
+        m = df64_make(m.hi * 0.5f, m.lo * 0.5f);
+        k += 1;
+    }
+    // u = (m - 1) / (m + 1) in [-0.171573, +0.171573], ln(m) = 2 * sum_{j=0}^9 u^(2j+1) / (2j+1):
+    df64 u = df64_div_unchecked(df64_add_f32(m, -1.0f), df64_add_f32(m, 1.0f));
+    df64 u2 = df64_mul(u, u);
+    float u2f = u2.hi;
+
+    float tail = lam_u32_to_f32(0x3dd79436u);                        // 2/19
+    tail = lam_fma32(tail, u2f, lam_u32_to_f32(0x3df0f0f1u));        // 2/17
+    tail = lam_fma32(tail, u2f, lam_u32_to_f32(0x3e088889u));        // 2/15
+    tail = lam_fma32(tail, u2f, lam_u32_to_f32(0x3e1d89d9u));        // 2/13
+
+    df64 p = df64_mul(df64_make(tail, 0.0f), u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0x3e3a2e8cu), lam_u32_to_f32(0xb1ba2e8cu))); // 2/11
+    p = df64_mul(p, u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0x3e638e39u), lam_u32_to_f32(0xb0e38e39u))); // 2/9
+    p = df64_mul(p, u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0x3e924925u), lam_u32_to_f32(0xb25b6db7u))); // 2/7
+    p = df64_mul(p, u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0x3ecccccdu), lam_u32_to_f32(0xb1cccccdu))); // 2/5
+    p = df64_mul(p, u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0x3f2aaaabu), lam_u32_to_f32(0xb2aaaaabu))); // 2/3
+    p = df64_mul(p, u2);
+
+    df64 two_u = df64_make(u.hi * 2.0f, u.lo * 2.0f);
+    df64 ln_m = df64_add(two_u, df64_mul(u, p));
+    if (k == 0) {
+        return ln_m;
+    }
+    const float LN2_0 = lam_u32_to_f32(0x3f317218u); //  6.931471825e-01f
+    const float LN2_1 = lam_u32_to_f32(0xb102e308u); // -1.904654212e-09f
+    const float LN2_2 = lam_u32_to_f32(0xa4ca86c4u); // -8.783183739e-17f
+    float kf = (float)k;
+    df64 res = df64_add(ln_m, df64_two_prod(kf, LN2_0));
+    res = df64_add(res, df64_two_prod(kf, LN2_1));
+    return df64_add_f32(res, kf * LN2_2);
+}
+
+LAM_INLINE df64 df64_atan_unit(df64 t) {
+    // Evaluates atan(t) for normalized t in [0, 1] using 5-segment reduction |u| <= 0.125:
+    float c = 0.0f;
+    df64 atan_c = df64_make(0.0f, 0.0f);
+    if (t.hi > 0.875f) {
+        c = 1.0f;
+        atan_c = df64_make(lam_u32_to_f32(0x3f490fdbu), lam_u32_to_f32(0xb2bbbd2eu)); // pi/4
+    } else if (t.hi > 0.625f) {
+        c = 0.75f;
+        atan_c = df64_make(lam_u32_to_f32(0x3f24bc7du), lam_u32_to_f32(0x31c9a7b8u)); // atan(0.75)
+    } else if (t.hi > 0.375f) {
+        c = 0.5f;
+        atan_c = df64_make(lam_u32_to_f32(0x3eed6338u), lam_u32_to_f32(0x31ac376au)); // atan(0.5)
+    } else if (t.hi > 0.125f) {
+        c = 0.25f;
+        atan_c = df64_make(lam_u32_to_f32(0x3e7adbb0u), lam_u32_to_f32(0xb15a6fe4u)); // atan(0.25)
+    }
+    df64 u = t;
+    if (c != 0.0f) {
+        df64 num = df64_add_f32(t, -c);
+        df64 den = df64_add_f32(df64_mul_f32(t, c), 1.0f);
+        u = df64_div_unchecked(num, den);
+    }
+    df64 u2 = df64_mul(u, u);
+    float u2f = u2.hi;
+
+    float tail = lam_u32_to_f32(0xbd888889u);                        // -1/15
+    tail = lam_fma32(tail, u2f, lam_u32_to_f32(0x3d9d89d9u));        // +1/13
+    tail = lam_fma32(tail, u2f, lam_u32_to_f32(0xbdba2e8cu));        // -1/11
+
+    df64 p = df64_mul(df64_make(tail, 0.0f), u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0x3de38e39u), lam_u32_to_f32(0xb0638e39u))); // +1/9
+    p = df64_mul(p, u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0xbe124925u), lam_u32_to_f32(0x31db6db7u))); // -1/7
+    p = df64_mul(p, u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0x3e4ccccdu), lam_u32_to_f32(0xb14ccccdu))); // +1/5
+    p = df64_mul(p, u2);
+    p = df64_add(p, df64_make(lam_u32_to_f32(0xbeaaaaabu), lam_u32_to_f32(0x322aaaabu))); // -1/3
+    p = df64_mul(p, u2);
+
+    df64 atan_u = df64_add(u, df64_mul(u, p));
+    if (c == 0.0f) {
+        return atan_u;
+    }
+    return df64_add(atan_c, atan_u);
+}
+
+LAM_INLINE df64 df64_atan2_safe(df64 y, df64 x) {
+    if (!lam_isfinite32(y.hi) || !lam_isfinite32(y.lo) || !lam_isfinite32(x.hi) || !lam_isfinite32(x.lo)) {
+        return df64_make(0.0f, 0.0f);
+    }
+    const float PIO2_0 = lam_u32_to_f32(0x3fc90fdbu); //  1.570796371e+00f
+    const float PIO2_1 = lam_u32_to_f32(0xb33bbd2eu); // -4.371138829e-08f
+    const float PIO2_2 = lam_u32_to_f32(0xa6f72cedu); // -1.715124510e-15f
+    const float PI_0   = lam_u32_to_f32(0x40490fdbu); //  3.141592741e+00f
+    const float PI_1   = lam_u32_to_f32(0xb3bbbd2eu); // -8.742277657e-08f
+    const float PI_2   = lam_u32_to_f32(0xa7772cedu); // -3.430249020e-15f
+
+    int sy = df64_sign_bits(y);
+    int sx = df64_sign_bits(x);
+    if (sy == 0 && sx == 0) {
+        return df64_make(0.0f, 0.0f);
+    }
+    bool neg_y = (sy < 0) || (sy == 0 && (lam_f32_to_u32(y.hi) >> 31) != 0u);
+    bool neg_x = (sx < 0) || (sx == 0 && (lam_f32_to_u32(x.hi) >> 31) != 0u);
+    if (sy == 0) {
+        df64 th = neg_x ? df64_make(PI_0, PI_1) : df64_make(0.0f, 0.0f);
+        return neg_y ? df64_neg(th) : th;
+    }
+    if (sx == 0) {
+        df64 th = df64_make(PIO2_0, PIO2_1);
+        return neg_y ? df64_neg(th) : th;
+    }
+
+    df64 ay = sy < 0 ? df64_neg(y) : y;
+    df64 ax = sx < 0 ? df64_neg(x) : x;
+    int ey = df64_exp_bits(ay);
+    int ex = df64_exp_bits(ax);
+    df64 my = df64_ldexp_df64(ay, -ey);
+    df64 mx = df64_ldexp_df64(ax, -ex);
+    my = df64_two_sum(my.hi, my.lo);
+    mx = df64_two_sum(mx.hi, mx.lo);
+
+    bool swap = (ey > ex) || (ey == ex && df64_gt(my, mx));
+    df64 num_m = swap ? mx : my;
+    df64 den_m = swap ? my : mx;
+    int ediff = swap ? (ex - ey) : (ey - ex);
+    df64 q = df64_div_unchecked(num_m, den_m);
+
+    df64 theta;
+    if (ediff < -26) {
+        if (!swap && !neg_x) {
+            theta = df64_ldexp_df64(q, ediff);
+            return neg_y ? df64_neg(theta) : theta;
+        }
+        theta = (ediff < -60) ? df64_make(0.0f, 0.0f) : df64_ldexp_df64(q, ediff);
+    } else {
+        df64 t = df64_ldexp_df64(q, ediff);
+        t = df64_two_sum(t.hi, t.lo);
+        theta = df64_atan_unit(t);
+    }
+
+    if (swap) {
+        theta = df64_add_f32(df64_sub(df64_make(PIO2_0, PIO2_1), theta), PIO2_2);
+    }
+    if (neg_x) {
+        theta = df64_add_f32(df64_sub(df64_make(PI_0, PI_1), theta), PI_2);
+    }
+    if (neg_y) {
+        theta = df64_neg(theta);
+    }
+    return theta;
+}
+
+LAM_INLINE df64 df64_rsqrt_safe(df64 a) {
+    if (!lam_isfinite32(a.hi) || !lam_isfinite32(a.lo) || df64_sign_bits(a) <= 0) {
+        return df64_make(0.0f, 0.0f);
+    }
+    int ea = df64_exp_bits(a);
+    int h = (ea >= 0) ? (ea / 2) : ((ea - 1) / 2);
+    df64 m = df64_ldexp_df64(a, -2 * h);
+    m = df64_two_sum(m.hi, m.lo);
+    df64 inv_s = df64_div_unchecked(df64_make(1.0f, 0.0f), df64_sqrt_nonneg(m));
+    return df64_ldexp_df64(inv_s, -h);
+}
+
+LAM_INLINE int64_t df64_floor_i64_raw(df64 a) {
+    if (a.hi > -1.0f && a.hi < 1.0f) {
+        return df64_sign_bits(a) < 0 ? (int64_t)(-1) : (int64_t)0;
+    }
+    a = df64_two_sum(a.hi, a.lo);
+    if (a.hi > -1.0f && a.hi < 1.0f) {
+        return df64_sign_bits(a) < 0 ? (int64_t)(-1) : (int64_t)0;
+    }
+    float fl_hi = lam_floor32(a.hi);
+    int64_t ih = (int64_t)fl_hi;
+    float fh = a.hi - fl_hi;
+    if (fh > 0.0f) {
+        return ih;
+    }
+    return ih + (int64_t)lam_floor32(a.lo);
+}
+
+LAM_INLINE int64_t df64_trunc_i64_raw(df64 a) {
+    int s = df64_sign_bits(a);
+    if (s == 0) return (int64_t)0;
+    if (s < 0) return -df64_floor_i64_raw(df64_neg(a));
+    return df64_floor_i64_raw(a);
+}
+
+LAM_INLINE int df64_floor_i32_safe(df64 a) {
+    if (!lam_isfinite32(a.hi) || !lam_isfinite32(a.lo)) return 0;
+    if (a.hi < -4294967296.0f) return (-2147483647 - 1);
+    if (a.hi > 4294967296.0f) return 2147483647;
+    int64_t v = df64_floor_i64_raw(a);
+    if (v < (int64_t)(-2147483647 - 1)) return (-2147483647 - 1);
+    if (v > (int64_t)2147483647) return 2147483647;
+    return (int)v;
+}
+
+LAM_INLINE int df64_to_i32_safe(df64 a) {
+    if (!lam_isfinite32(a.hi) || !lam_isfinite32(a.lo)) return 0;
+    if (a.hi < -4294967296.0f) return (-2147483647 - 1);
+    if (a.hi > 4294967296.0f) return 2147483647;
+    int64_t v = df64_trunc_i64_raw(a);
+    if (v < (int64_t)(-2147483647 - 1)) return (-2147483647 - 1);
+    if (v > (int64_t)2147483647) return 2147483647;
+    return (int)v;
+}
 
 // IEEE-754 binary64 (uint64_t) -> df64 (float hi, float lo) using pure integer bit-ops.
 LAM_INLINE df64 df64_unpack_ieee64(uint64_t bits) {

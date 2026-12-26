@@ -2512,6 +2512,29 @@ func (p *scalaLayParser) buildDirectCall(tok scalaToken, callee Expr, callTArgs 
 			sel := p.withSpan(MakePrimSend(DialectScala, OpSelect, &exprs[0], exprs[1], exprs[2]), tok)
 			sel.NamedArgCount = namedCnt
 			return p.applySubsequentClausesAsIndexing(sel, clauses[1:], tok)
+
+		case "selectPrec":
+			if len(callTArgs) > 0 {
+				return Expr{}, p.errAt(tok, "'selectPrec(onF32, onF64)' does not take explicit '[...]' type arguments")
+			}
+			if len(clauses) == 0 {
+				return Expr{}, p.errAt(tok, "selectPrec(onF32, onF64) expects 2 arguments")
+			}
+			cl0 := clauses[0]
+			exprs, names, namedCnt := extractArgExprsAndNames(cl0)
+			if len(exprs) != 2 {
+				return Expr{}, p.errAt(tok, "selectPrec(onF32, onF64) expects 2 arguments, got %d", len(exprs))
+			}
+			if len(names) > 0 {
+				var err error
+				exprs, err = ReorderNamedArgs([]string{"onF32", "onF64"}, exprs, names, "selectPrec")
+				if err != nil {
+					return Expr{}, p.errAt(tok, "%s", err.Error())
+				}
+			}
+			sp := p.withSpan(MakeSelectPrec(exprs[0], exprs[1]), tok)
+			sp.NamedArgCount = namedCnt
+			return p.applySubsequentClausesAsIndexing(sp, clauses[1:], tok)
 		}
 
 		if p.inInstance && p.classMethodArs != nil {
@@ -2625,6 +2648,10 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 				return p.withSpan(MakePrimSend(DialectScala, OpToF32, &recv), tok), nil
 			case "toF64":
 				return p.withSpan(MakePrimSend(DialectScala, OpToF64, &recv), tok), nil
+			case "toI32":
+				return p.withSpan(MakePrimSend(DialectScala, OpToI32, &recv), tok), nil
+			case "floorI32":
+				return p.withSpan(MakePrimSend(DialectScala, OpFloorI32, &recv), tok), nil
 			case "sin":
 				return p.withSpan(MakePrimSend(DialectScala, OpSin, &recv), tok), nil
 			case "cos":
@@ -2633,6 +2660,10 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 				return p.withSpan(MakePrimSend(DialectScala, OpExp, &recv), tok), nil
 			case "sqrt":
 				return p.withSpan(MakePrimSend(DialectScala, OpSqrt, &recv), tok), nil
+			case "ln":
+				return p.withSpan(MakePrimSend(DialectScala, OpLn, &recv), tok), nil
+			case "rsqrt":
+				return p.withSpan(MakePrimSend(DialectScala, OpRsqrt, &recv), tok), nil
 			case "size":
 				return p.withSpan(MakePrimSend(DialectScala, OpSize, &recv), tok), nil
 			case "rows":
@@ -2674,7 +2705,7 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 
 	if !isCandPkgAlias {
 		switch mName {
-		case "toF32", "toF64", "sin", "cos", "exp", "sqrt", "size", "rows", "cols", "view", "toBuf", "toBufs", "unzipToBuf", "sum":
+		case "toF32", "toF64", "toI32", "floorI32", "sin", "cos", "exp", "sqrt", "ln", "rsqrt", "size", "rows", "cols", "view", "toBuf", "toBufs", "unzipToBuf", "sum":
 			return Expr{}, p.errAt(tok, "'.%s' is a zero-argument property in Laminate (write 'x.%s', without '()')", mName, mName)
 
 		case "copy":
@@ -2725,6 +2756,22 @@ func (p *scalaLayParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 			res := p.withSpan(MakePrimSend(DialectScala, OpZip, &recv, exprs[0]), tok)
 			res.NamedArgCount = namedCnt
 			return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+
+		case "atan2":
+			if len(callTArgs) == 0 && len(clauses) == 1 {
+				cl0 := clauses[0]
+				exprs, names, namedCnt := extractArgExprsAndNames(cl0)
+				if len(exprs) != 1 {
+					return Expr{}, p.errAt(tok, "'.atan2(x)' expects 1 argument, got %d", len(exprs))
+				}
+				if len(names) > 0 && names[0] == "x" {
+					names = nil
+				}
+				res := p.withSpan(MakePrimSend(DialectScala, OpAtan2, &recv, exprs[0]), tok)
+				res.ArgNames = names
+				res.NamedArgCount = namedCnt
+				return p.applySubsequentClausesAsIndexing(res, clauses[1:], tok)
+			}
 
 		case "shift3d":
 			cl0 := clauses[0]

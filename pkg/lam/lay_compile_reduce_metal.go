@@ -720,6 +720,7 @@ func emitAdditiveStateStruct(accShape Shape, target Target, prefix string) (stat
 	}
 	var sb strings.Builder
 	sb.WriteString("typedef struct {\n")
+	numEmitted := 0
 	for k, lk := range leafKinds {
 		if lk != KindFloat64 {
 			continue
@@ -728,25 +729,46 @@ func emitAdditiveStateStruct(accShape Shape, target Target, prefix string) (stat
 			usesDF64 = true
 		}
 		fmt.Fprintf(&sb, "    %s v%d;\n", foldWorkType(lk, target), k)
+		numEmitted++
 	}
 	for k, lk := range leafKinds {
-		if lk == KindFloat64 || lk == KindBool {
+		if lk == KindFloat64 || lk == KindBool || lk == KindZeroCot {
 			continue
 		}
 		fmt.Fprintf(&sb, "    %s v%d;\n", foldWorkType(lk, target), k)
+		numEmitted++
 	}
 	for k, lk := range leafKinds {
 		if lk != KindBool {
 			continue
 		}
 		fmt.Fprintf(&sb, "    %s v%d;\n", foldWorkType(lk, target), k)
+		numEmitted++
+	}
+	if numEmitted == 0 {
+		fmt.Fprintf(&sb, "    %s _empty;\n", foldWorkType(KindBool, target))
 	}
 	fmt.Fprintf(&sb, "} %s;\n\n", stateTy)
-	fmt.Fprintf(&sb, "%s %s %s(%s a, %s b) {\n    %s out;\n", inlineQual, stateTy, addFn, stateTy, stateTy, stateTy)
+	fmt.Fprintf(&sb, "%s %s %s(%s a, %s b) {\n    %s out = a;\n", inlineQual, stateTy, addFn, stateTy, stateTy, stateTy)
 	for k, lk := range leafKinds {
-		if lk == KindFloat64 && target != TargetC {
-			fmt.Fprintf(&sb, "    out.v%d = df64_add(a.v%d, b.v%d);\n", k, k, k)
-		} else {
+		switch lk {
+		case KindZeroCot:
+			continue
+		case KindFloat64:
+			if target != TargetC {
+				fmt.Fprintf(&sb, "    out.v%d = df64_add(a.v%d, b.v%d);\n", k, k, k)
+			} else {
+				fmt.Fprintf(&sb, "    out.v%d = a.v%d + b.v%d;\n", k, k, k)
+			}
+		case KindInt:
+			if target == TargetMetal {
+				fmt.Fprintf(&sb, "    out.v%d = (int)((uint)a.v%d + (uint)b.v%d);\n", k, k, k)
+			} else {
+				fmt.Fprintf(&sb, "    out.v%d = (int32_t)((uint32_t)a.v%d + (uint32_t)b.v%d);\n", k, k, k)
+			}
+		case KindBool:
+			fmt.Fprintf(&sb, "    out.v%d = (a.v%d != 0u || b.v%d != 0u) ? 1u : 0u;\n", k, k, k)
+		default:
 			fmt.Fprintf(&sb, "    out.v%d = a.v%d + b.v%d;\n", k, k, k)
 		}
 	}
@@ -906,6 +928,9 @@ func emitLayReduce2DHelperC(
 	}
 	comp.emit("%s _el;", stateTy)
 	for k, lk := range leafKinds {
+		if lk == KindZeroCot {
+			continue
+		}
 		lv := pairLeaves[k]
 		if lv.FaultExpr != "" {
 			pairFaults = append(pairFaults, lv.FaultExpr)
@@ -944,14 +969,27 @@ func emitLayReduce2DHelperC(
 		return "", "", false, nil, err
 	}
 	compInit.emit("%s _init_st;", stateTy)
-	for k := range leafKinds {
-		compInit.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
+	for k, lk := range leafKinds {
+		if lk == KindZeroCot {
+			continue
+		}
+		if lk == KindBool {
+			compInit.emit("_init_st.v%d = (%s) ? 1u : 0u;", k, initLeaves[k].Expr)
+		} else {
+			compInit.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
+		}
 	}
 
 	compStore := newCompiler(plan.Corpus, target)
 	rowSyms := make([]SymVal, len(leafKinds))
 	for k, lk := range leafKinds {
-		rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
+		if lk == KindZeroCot {
+			rowSyms[k] = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
+		} else if lk == KindBool {
+			rowSyms[k] = SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("(_row_st.v%d != 0u)", k)}
+		} else {
+			rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
+		}
 	}
 	rIdx := 0
 	rowVal := rebuildSymFromFlatScalars(rowSyms, &rIdx, st.AccShape)
@@ -3040,6 +3078,9 @@ func buildMetalReduce2DStage(
 	}
 	comp.emit("%s _el = {};", stateTy)
 	for k, lk := range leafKinds {
+		if lk == KindZeroCot {
+			continue
+		}
 		lv := pairLeaves[k]
 		if lv.FaultExpr != "" {
 			pairFaults = append(pairFaults, lv.FaultExpr)
@@ -3050,7 +3091,11 @@ func buildMetalReduce2DStage(
 			mslUsesDF64 = true
 			pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
 		}
-		comp.emit("_el.v%d = %s;", k, lv.Expr)
+		if lk == KindBool {
+			comp.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
+		} else {
+			comp.emit("_el.v%d = %s;", k, lv.Expr)
+		}
 	}
 	pfExpr := comp.orFaultExprs(pairFaults...)
 	if pfExpr != "" {
@@ -3069,8 +3114,15 @@ func buildMetalReduce2DStage(
 		return nil, false, err
 	}
 	compP2.emit("%s _init_st = {};", stateTy)
-	for k := range leafKinds {
-		compP2.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
+	for k, lk := range leafKinds {
+		if lk == KindZeroCot {
+			continue
+		}
+		if lk == KindBool {
+			compP2.emit("_init_st.v%d = (%s) ? 1u : 0u;", k, initLeaves[k].Expr)
+		} else {
+			compP2.emit("_init_st.v%d = %s;", k, initLeaves[k].Expr)
+		}
 	}
 	if maxSplitK == 1 {
 		compP2.emit("%s _row_st = (part_act[gid_g] != 0u) ? %s(_init_st, part_acc[gid_g]) : _init_st;", stateTy, addFn)
@@ -3079,7 +3131,13 @@ func buildMetalReduce2DStage(
 	}
 	rowSyms := make([]SymVal, len(leafKinds))
 	for k, lk := range leafKinds {
-		rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
+		if lk == KindZeroCot {
+			rowSyms[k] = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
+		} else if lk == KindBool {
+			rowSyms[k] = SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("(_row_st.v%d != 0u)", k)}
+		} else {
+			rowSyms[k] = SymVal{Kind: lk, Shape: ScalarShape(lk), Expr: fmt.Sprintf("_row_st.v%d", k)}
+		}
 	}
 	rIdx := 0
 	rowVal := rebuildSymFromFlatScalars(rowSyms, &rIdx, st.AccShape)

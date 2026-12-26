@@ -7,6 +7,7 @@ case class Vec3(x, y, z) {
   def +(other) = Vec3(x + other.x, y + other.y, z + other.z)
   def -(other) = Vec3(x - other.x, y - other.y, z - other.z)
   def *(s) = Vec3(x * s, y * s, z * s)
+  def /(s) = { val inv = 1.0 / s; Vec3(x * inv, y * inv, z * inv) }
   def scale(s) = Vec3(x * s, y * s, z * s)
   def unary_- = Vec3(-x, -y, -z)
   def dot(other) = x * other.x + y * other.y + z * other.z

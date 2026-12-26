@@ -2787,11 +2787,14 @@ func execLayVMReduce2D(
 	}
 
 	initVal := hostEnv[st.InitHostVar]
-	initFloats := flattenFloatLeavesVM(initVal, st.AccShape)
-	numFloats := len(initFloats)
+	initStates := flattenValueToFoldStates(initVal, st.AccShape, 0)
+	numLeaves := len(initStates)
 	leafKinds, _ := FlattenLayValueLeaves(st.AccShape, "acc")
 	addLeafWeight := 0.0
 	for _, lk := range leafKinds {
+		if lk == KindZeroCot {
+			continue
+		}
 		if lk == KindFloat64 {
 			addLeafWeight += 6.0
 		} else {
@@ -2829,10 +2832,20 @@ func execLayVMReduce2D(
 		innerFaults[p] = fm
 	}
 
-	addVec := func(a, b []float64) []float64 {
-		res := make([]float64, numFloats)
-		for k := 0; k < numFloats; k++ {
-			res[k] = a[k] + b[k]
+	addStates := func(a, b []vmFoldLeafState) []vmFoldLeafState {
+		res := make([]vmFoldLeafState, numLeaves)
+		for k := 0; k < numLeaves; k++ {
+			ak, bk := a[k], b[k]
+			switch ak.kind {
+			case KindZeroCot:
+				res[k] = vmFoldLeafState{kind: KindZeroCot, valid: true}
+			case KindInt:
+				res[k] = vmFoldLeafState{kind: KindInt, i32: int32(uint32(ak.i32) + uint32(bk.i32)), valid: true}
+			case KindBool:
+				res[k] = vmFoldLeafState{kind: KindBool, b: ak.b || bk.b, valid: true}
+			default:
+				res[k] = vmFoldLeafState{kind: ak.kind, f64: ak.f64 + bk.f64, valid: true}
+			}
 		}
 		return res
 	}
@@ -2845,18 +2858,18 @@ func execLayVMReduce2D(
 		mv = attachFaultToValue(mv, mFm)
 		rowFault := mFm
 
-		tilePartials := make([][]float64, maxSplitK)
+		tilePartials := make([][]vmFoldLeafState, maxSplitK)
 		tileActive := make([]bool, maxSplitK)
 
 		for tile := 0; tile < splitK; tile++ {
-			tgSlots := make([][]float64, tgSize)
+			tgSlots := make([][]vmFoldLeafState, tgSize)
 			tgActive := make([]bool, tgSize)
 			for tid := 0; tid < tgSize; tid++ {
 				pStart := tile*tgSize + tid
 				if pStart >= pLen {
 					continue
 				}
-				var acc []float64
+				var acc []vmFoldLeafState
 				for p := pStart; p < pLen; p += pStride {
 					env := &vmEnv{vars: make(map[string]Value, 2+len(st.HostCaps)+len(st.BufCaps))}
 					env.vars[st.BlockPars[0]] = mv
@@ -2877,11 +2890,11 @@ func execLayVMReduce2D(
 						return nil, err
 					}
 					rowFault |= innerFaults[p] | collectValueFaultBits(pv) | checkValueNonFiniteFault(pv)
-					fv := flattenFloatLeavesVM(pv, st.AccShape)
+					fv := flattenValueToFoldStates(pv, st.AccShape, 0)
 					if acc == nil {
 						acc = fv
 					} else {
-						acc = addVec(acc, fv)
+						acc = addStates(acc, fv)
 					}
 				}
 				tgSlots[tid] = acc
@@ -2890,7 +2903,7 @@ func execLayVMReduce2D(
 			for half := tgSize / 2; half >= 1; half >>= 1 {
 				for tid := 0; tid < half; tid++ {
 					if tgActive[tid] && tgActive[tid+half] {
-						tgSlots[tid] = addVec(tgSlots[tid], tgSlots[tid+half])
+						tgSlots[tid] = addStates(tgSlots[tid], tgSlots[tid+half])
 					} else if !tgActive[tid] && tgActive[tid+half] {
 						tgSlots[tid] = tgSlots[tid+half]
 						tgActive[tid] = true
@@ -2907,19 +2920,18 @@ func execLayVMReduce2D(
 		for half := maxSplitK / 2; half >= 1; half >>= 1 {
 			for tid := 0; tid < half; tid++ {
 				if tileActive[tid] && tileActive[tid+half] {
-					tilePartials[tid] = addVec(tilePartials[tid], tilePartials[tid+half])
+					tilePartials[tid] = addStates(tilePartials[tid], tilePartials[tid+half])
 				} else if !tileActive[tid] && tileActive[tid+half] {
 					tilePartials[tid] = tilePartials[tid+half]
 					tileActive[tid] = true
 				}
 			}
 		}
-		rowFloats := initFloats
+		rowStates := initStates
 		if tileActive[0] {
-			rowFloats = addVec(initFloats, tilePartials[0])
+			rowStates = addStates(initStates, tilePartials[0])
 		}
-		off := 0
-		rowVal := unflattenFloatLeavesVM(rowFloats, &off, st.AccShape)
+		rowVal := unflattenFoldStatesToValue(rowStates, st.AccShape)
 		rowFault |= checkValueNonFiniteFault(rowVal)
 		outElems[m] = attachFaultToValue(rowVal, rowFault)
 		bufFault |= rowFault

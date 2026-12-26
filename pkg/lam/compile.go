@@ -313,6 +313,10 @@ const (
 	polyCos
 	polyExp
 	polySqrt
+	polyLn
+	polyRsqrt
+	polyAtan2
+	polySelectPrec
 )
 
 func polyOpFromPrim(op ast.PrimOp) polyOpKind {
@@ -335,6 +339,14 @@ func polyOpFromPrim(op ast.PrimOp) polyOpKind {
 		return polyExp
 	case ast.OpSqrt:
 		return polySqrt
+	case ast.OpLn:
+		return polyLn
+	case ast.OpRsqrt:
+		return polyRsqrt
+	case ast.OpAtan2:
+		return polyAtan2
+	case ast.OpSelectPrec:
+		return polySelectPrec
 	}
 	return polyNone
 }
@@ -359,6 +371,14 @@ func (p polyOpKind) primOp() ast.PrimOp {
 		return ast.OpExp
 	case polySqrt:
 		return ast.OpSqrt
+	case polyLn:
+		return ast.OpLn
+	case polyRsqrt:
+		return ast.OpRsqrt
+	case polyAtan2:
+		return ast.OpAtan2
+	case polySelectPrec:
+		return ast.OpSelectPrec
 	}
 	return ast.OpNone
 }
@@ -1194,6 +1214,14 @@ func (c *compiler) makePolyBinary(op ast.PrimOp, a, b SymVal) SymVal {
 			} else {
 				res = av / bv
 			}
+		case ast.OpAtan2:
+			if math.IsNaN(av) || math.IsInf(av, 0) || math.IsNaN(bv) || math.IsInf(bv, 0) {
+				canFold = false
+			} else if av == 0.0 && bv == 0.0 {
+				res = 0.0
+			} else {
+				res = math.Atan2(av, bv)
+			}
 		default:
 			canFold = false
 		}
@@ -1246,6 +1274,18 @@ func (c *compiler) makePolyUnary(op ast.PrimOp, a SymVal) SymVal {
 				res = 0.0
 			} else {
 				res = math.Sqrt(av)
+			}
+		case ast.OpLn:
+			if av <= 0.0 || float32(av) <= 0.0 {
+				canFold = false
+			} else {
+				res = math.Log(av)
+			}
+		case ast.OpRsqrt:
+			if av <= 0.0 || float32(av) <= 0.0 {
+				canFold = false
+			} else {
+				res = 1.0 / math.Sqrt(av)
 			}
 		default:
 			canFold = false
@@ -1414,6 +1454,32 @@ func (c *compiler) emitConcreteFloatBinary(fk Kind, op ast.PrimOp, a, b SymVal) 
 	as := c.specializeFloatSym(a, fk)
 	bs := c.specializeFloatSym(b, fk)
 	baseFault := c.orFaultExprs(as.FaultExpr, bs.FaultExpr)
+	if op == ast.OpAtan2 {
+		as = c.ensureScalarBound(as)
+		bs = c.ensureScalarBound(bs)
+		if c.target == TargetC {
+			var df string
+			if fk == KindFloat {
+				df = c.letFault(fmt.Sprintf("((isfinite((float)(%s)) && isfinite((float)(%s))) ? 0u : LAM_FAULT_NONFINITE)", as.Expr, bs.Expr))
+			} else {
+				df = c.letFault(fmt.Sprintf("((lam_isfinite_f64(%s) && lam_isfinite_f64(%s)) ? 0u : LAM_FAULT_NONFINITE)", as.Expr, bs.Expr))
+			}
+			out := c.letScalar(fk, fmt.Sprintf("lam_atan2_f64_safe(%s, %s)", as.Expr, bs.Expr))
+			out.FaultExpr = c.orFaultExprs(baseFault, df)
+			return out
+		}
+		if fk == KindFloat64 {
+			c.usesDF64 = true
+			df := c.letFault(fmt.Sprintf("lam_df64_atan2_fault(%s, %s)", as.Expr, bs.Expr))
+			out := c.letScalar(KindFloat64, fmt.Sprintf("df64_atan2_safe(%s, %s)", as.Expr, bs.Expr))
+			out.FaultExpr = c.orFaultExprs(baseFault, df)
+			return out
+		}
+		df := c.letFault(fmt.Sprintf("((lam_isfinite_f32(%s) && lam_isfinite_f32(%s)) ? 0u : LAM_FAULT_NONFINITE)", as.Expr, bs.Expr))
+		out := c.letScalar(KindFloat, fmt.Sprintf("lam_atan2_f32_safe(%s, %s)", as.Expr, bs.Expr))
+		out.FaultExpr = c.orFaultExprs(baseFault, df)
+		return out
+	}
 	if op == ast.OpDiv {
 		as = c.ensureScalarBound(as)
 		bs = c.ensureScalarBound(bs)
@@ -1532,6 +1598,54 @@ func (c *compiler) emitConcreteFloatUnary(fk Kind, op ast.PrimOp, a SymVal) SymV
 		out := c.letScalar(KindFloat, fmt.Sprintf("lam_sqrt32_safe(%s)", as.Expr))
 		out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
 		return out
+	case ast.OpLn:
+		as = c.ensureScalarBound(as)
+		if c.target == TargetC {
+			var df string
+			if fk == KindFloat {
+				df = c.letFault(fmt.Sprintf("(isfinite((float)(%s)) ? ((((float)(%s)) <= 0.0f) ? LAM_FAULT_DOMAIN : 0u) : LAM_FAULT_NONFINITE)", as.Expr, as.Expr))
+			} else {
+				df = c.letFault(fmt.Sprintf("(lam_isfinite_f64(%s) ? (((%s) <= 0.0) ? LAM_FAULT_DOMAIN : 0u) : LAM_FAULT_NONFINITE)", as.Expr, as.Expr))
+			}
+			out := c.letScalar(fk, fmt.Sprintf("lam_ln64_safe(%s)", as.Expr))
+			out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+			return out
+		}
+		if fk == KindFloat64 {
+			c.usesDF64 = true
+			df := c.letFault(fmt.Sprintf("lam_df64_ln_fault(%s)", as.Expr))
+			out := c.letScalar(KindFloat64, fmt.Sprintf("df64_log_safe(%s)", as.Expr))
+			out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+			return out
+		}
+		df := c.letFault(fmt.Sprintf("(lam_isfinite_f32(%s) ? (((%s) <= 0.0f) ? LAM_FAULT_DOMAIN : 0u) : LAM_FAULT_NONFINITE)", as.Expr, as.Expr))
+		out := c.letScalar(KindFloat, fmt.Sprintf("lam_ln32_safe(%s)", as.Expr))
+		out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+		return out
+	case ast.OpRsqrt:
+		as = c.ensureScalarBound(as)
+		if c.target == TargetC {
+			var df string
+			if fk == KindFloat {
+				df = c.letFault(fmt.Sprintf("(isfinite((float)(%s)) ? ((((float)(%s)) <= 0.0f) ? LAM_FAULT_DOMAIN : 0u) : LAM_FAULT_NONFINITE)", as.Expr, as.Expr))
+			} else {
+				df = c.letFault(fmt.Sprintf("(lam_isfinite_f64(%s) ? (((%s) <= 0.0) ? LAM_FAULT_DOMAIN : 0u) : LAM_FAULT_NONFINITE)", as.Expr, as.Expr))
+			}
+			out := c.letScalar(fk, fmt.Sprintf("lam_rsqrt64_safe(%s)", as.Expr))
+			out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+			return out
+		}
+		if fk == KindFloat64 {
+			c.usesDF64 = true
+			df := c.letFault(fmt.Sprintf("lam_df64_rsqrt_fault(%s)", as.Expr))
+			out := c.letScalar(KindFloat64, fmt.Sprintf("df64_rsqrt_safe(%s)", as.Expr))
+			out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+			return out
+		}
+		df := c.letFault(fmt.Sprintf("(lam_isfinite_f32(%s) ? (((%s) <= 0.0f) ? LAM_FAULT_DOMAIN : 0u) : LAM_FAULT_NONFINITE)", as.Expr, as.Expr))
+		out := c.letScalar(KindFloat, fmt.Sprintf("lam_rsqrt32_safe(%s)", as.Expr))
+		out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+		return out
 	}
 	return as
 }
@@ -1593,11 +1707,19 @@ func (c *compiler) lowerPolyFloatOp(v SymVal, fk Kind) SymVal {
 		c.indent--
 		c.emit("}")
 		return SymVal{Kind: fk, Shape: ScalarShape(fk), Expr: pv, FaultExpr: pf}
-	case polyAdd, polySub, polyMul, polyDiv:
+	case polySelectPrec:
+		chosen := *v.PolyA
+		if fk == KindFloat64 {
+			chosen = *v.PolyB
+		}
+		out := c.specializeFloatSym(chosen, fk)
+		out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
+		return out
+	case polyAdd, polySub, polyMul, polyDiv, polyAtan2:
 		out := c.emitConcreteFloatBinary(fk, v.PolyOp.primOp(), *v.PolyA, *v.PolyB)
 		out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
 		return out
-	case polyNeg, polySin, polyCos, polyExp, polySqrt:
+	case polyNeg, polySin, polyCos, polyExp, polySqrt, polyLn, polyRsqrt:
 		out := c.emitConcreteFloatUnary(fk, v.PolyOp.primOp(), *v.PolyA)
 		out.FaultExpr = c.orFaultExprs(out.FaultExpr, v.FaultExpr)
 		return out
@@ -3393,7 +3515,59 @@ func (c *compiler) execBlock(q SymVal, args []SymVal, caller string) (SymVal, er
 	return c.evalBody(q.QuotBody, bEnv)
 }
 
+func (c *compiler) evalSelectPrec(e ast.Expr, env *symEnv) (SymVal, error) {
+	if len(e.Args) != 2 {
+		return SymVal{}, fmt.Errorf("compile: selectPrec expects 2 arguments, got %d", len(e.Args))
+	}
+	var shapes []Shape
+	if env.hasSelf && env.self.Kind != KindQuot {
+		shapes = append(shapes, env.self.Shape)
+	}
+	for _, sv := range env.vars {
+		if sv.Kind != KindQuot {
+			shapes = append(shapes, sv.Shape)
+		}
+	}
+	if fk, ok := ambientConcreteFloatKind(shapes...); ok {
+		armIdx := 0
+		if fk == KindFloat64 {
+			armIdx = 1
+		}
+		v, err := c.evalExpr(e.Args[armIdx], env)
+		if err != nil {
+			return SymVal{}, err
+		}
+		if shapeHasFloatLit(v.Shape) {
+			return c.coerceSymToShape(v, specializeShapeFloatLitsToKind(v.Shape, fk))
+		}
+		return v, nil
+	}
+	v32, err := c.evalExpr(e.Args[0], env)
+	if err != nil {
+		return SymVal{}, err
+	}
+	v64, err := c.evalExpr(e.Args[1], env)
+	if err != nil {
+		return SymVal{}, err
+	}
+	if IsFloatKind(v32.Kind) && IsFloatKind(v64.Kind) {
+		a, b := v32, v64
+		return SymVal{
+			Kind:   KindFloatLit,
+			Shape:  ScalarShape(KindFloatLit),
+			PolyID: c.allocPolyID(),
+			PolyOp: polySelectPrec,
+			PolyA:  &a,
+			PolyB:  &b,
+		}, nil
+	}
+	return v32, nil
+}
+
 func (c *compiler) evalSend(e ast.Expr, env *symEnv) (SymVal, error) {
+	if e.EffectiveOp() == ast.OpSelectPrec {
+		return c.evalSelectPrec(e, env)
+	}
 	args := make([]SymVal, len(e.Args))
 	for i, argExpr := range e.Args {
 		av, err := c.evalExpr(argExpr, env)
@@ -3637,7 +3811,7 @@ func evalConstPolyFloat64(v SymVal) (float64, bool) {
 	var res float64
 	var ok bool
 	switch v.PolyOp {
-	case polyAdd, polySub, polyMul, polyDiv:
+	case polyAdd, polySub, polyMul, polyDiv, polyAtan2:
 		if v.PolyA == nil || v.PolyB == nil {
 			return 0, false
 		}
@@ -3658,8 +3832,25 @@ func evalConstPolyFloat64(v SymVal) (float64, bool) {
 				return 0, false
 			}
 			res, ok = a/b, true
+		case polyAtan2:
+			if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) {
+				return 0, false
+			}
+			if a == 0.0 && b == 0.0 {
+				res, ok = 0.0, true
+			} else {
+				res, ok = math.Atan2(a, b), true
+			}
 		}
-	case polyNeg, polySin, polyCos, polyExp, polySqrt:
+	case polySelectPrec:
+		if v.PolyA != nil && v.PolyB != nil {
+			a, okA := evalConstPolyFloat64(*v.PolyA)
+			b, okB := evalConstPolyFloat64(*v.PolyB)
+			if okA && okB && a == b {
+				res, ok = a, true
+			}
+		}
+	case polyNeg, polySin, polyCos, polyExp, polySqrt, polyLn, polyRsqrt:
 		if v.PolyA == nil {
 			return 0, false
 		}
@@ -3694,6 +3885,16 @@ func evalConstPolyFloat64(v SymVal) (float64, bool) {
 			} else {
 				res, ok = math.Sqrt(a), true
 			}
+		case polyLn:
+			if a <= 0.0 {
+				return 0, false
+			}
+			res, ok = math.Log(a), true
+		case polyRsqrt:
+			if a <= 0.0 {
+				return 0, false
+			}
+			res, ok = 1.0/math.Sqrt(a), true
 		}
 	}
 	if !ok || math.IsNaN(res) || math.IsInf(res, 0) {
@@ -3843,12 +4044,82 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 			}
 			return true, c.emitConcreteFloatUnary(recv.Kind, ast.OpNeg, recv), nil
 
-		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt:
+		case ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt, ast.OpLn, ast.OpRsqrt:
 			fk, _, _ := unaryFloatKindAndCost(recv.Kind)
 			if fk == KindFloatLit {
 				return true, c.makePolyUnary(op, recv), nil
 			}
 			return true, c.emitConcreteFloatUnary(fk, op, recv), nil
+
+		case ast.OpAtan2:
+			b := args[0]
+			if !IsFloatKind(b.Kind) && b.Kind != KindInt {
+				return true, SymVal{}, fmt.Errorf("%s: expected numeric right-hand operand, got %s", opName, b.Shape.String())
+			}
+			fk := KindFloatLit
+			if recv.Kind != KindInt || b.Kind != KindInt {
+				var err error
+				_, fk, _, _, err = resolveBinaryNumericKind(dialect, recv.Kind, b.Kind, ast.OpAtan2)
+				if err != nil {
+					return true, SymVal{}, err
+				}
+			}
+			if fk == KindFloatLit {
+				return true, c.makePolyBinary(ast.OpAtan2, recv, b), nil
+			}
+			return true, c.emitConcreteFloatBinary(fk, ast.OpAtan2, recv, b), nil
+
+		case ast.OpFloorI32, ast.OpToI32:
+			if recv.Kind == KindInt {
+				return true, recv, nil
+			}
+			fk, _, _ := unaryFloatKindAndCost(recv.Kind)
+			if fk == KindFloatLit {
+				fk = KindFloat
+			}
+			as := c.ensureScalarBound(c.specializeFloatSym(recv, fk))
+			isFloor := op == ast.OpFloorI32
+			if c.target == TargetC {
+				var fltFn, valFn string
+				if isFloor {
+					valFn = "lam_floor_i32_f64_safe"
+					if fk == KindFloat {
+						fltFn = "lam_floor_i32_f32_oracle_fault"
+					} else {
+						fltFn = "lam_floor_i32_f64_fault"
+					}
+				} else {
+					valFn = "lam_to_i32_f64_safe"
+					if fk == KindFloat {
+						fltFn = "lam_to_i32_f32_oracle_fault"
+					} else {
+						fltFn = "lam_to_i32_f64_fault"
+					}
+				}
+				df := c.letFault(fmt.Sprintf("%s(%s)", fltFn, as.Expr))
+				out := c.letScalar(KindInt, fmt.Sprintf("%s(%s)", valFn, as.Expr))
+				out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+				return true, out, nil
+			}
+			if fk == KindFloat64 {
+				c.usesDF64 = true
+				fltFn, valFn := "lam_df64_to_i32_fault", "df64_to_i32_safe"
+				if isFloor {
+					fltFn, valFn = "lam_df64_floor_i32_fault", "df64_floor_i32_safe"
+				}
+				df := c.letFault(fmt.Sprintf("%s(%s)", fltFn, as.Expr))
+				out := c.letScalar(KindInt, fmt.Sprintf("%s(%s)", valFn, as.Expr))
+				out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+				return true, out, nil
+			}
+			valFn := "lam_to_i32_f32_safe"
+			if isFloor {
+				valFn = "lam_floor_i32_f32_safe"
+			}
+			df := c.letFault(fmt.Sprintf("lam_i32_cast_f32_fault(%s)", as.Expr))
+			out := c.letScalar(KindInt, fmt.Sprintf("%s(%s)", valFn, as.Expr))
+			out.FaultExpr = c.orFaultExprs(as.FaultExpr, df)
+			return true, out, nil
 
 		case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe:
 			b := args[0]
@@ -6125,6 +6396,51 @@ static inline double lam_fdiv64_safe(double a, double b) {
 static inline double lam_sqrt64_safe(double x) {
     return (x < 0.0) ? 0.0 : sqrt(x);
 }
+static inline double lam_ln64_safe(double x) {
+    return (isfinite(x) && x > 0.0) ? log(x) : 0.0;
+}
+static inline double lam_rsqrt64_safe(double x) {
+    return (isfinite(x) && x > 0.0) ? (1.0 / sqrt(x)) : 0.0;
+}
+static inline double lam_atan2_f64_safe(double y, double x) {
+    if (!isfinite(y) || !isfinite(x)) return 0.0;
+    if (y == 0.0 && x == 0.0) return 0.0;
+    return atan2(y, x);
+}
+static inline uint32_t lam_to_i32_f64_fault(double x) {
+    if (!isfinite(x)) return LAM_FAULT_NONFINITE;
+    double iv = trunc(x);
+    return (iv < -2147483648.0 || iv > 2147483647.0) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline uint32_t lam_floor_i32_f64_fault(double x) {
+    if (!isfinite(x)) return LAM_FAULT_NONFINITE;
+    double iv = floor(x);
+    return (iv < -2147483648.0 || iv > 2147483647.0) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline uint32_t lam_to_i32_f32_oracle_fault(double x) {
+    float f = (float)x;
+    if (!isfinite(f)) return LAM_FAULT_NONFINITE;
+    return (f < -2147483648.0f || f >= 2147483648.0f) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline uint32_t lam_floor_i32_f32_oracle_fault(double x) {
+    float f = (float)x;
+    if (!isfinite(f)) return LAM_FAULT_NONFINITE;
+    return (f < -2147483648.0f || f >= 2147483648.0f) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline int lam_to_i32_f64_safe(double x) {
+    if (!isfinite(x)) return 0;
+    double iv = trunc(x);
+    if (iv <= -2147483648.0) return INT32_MIN;
+    if (iv >= 2147483647.0) return INT32_MAX;
+    return (int)iv;
+}
+static inline int lam_floor_i32_f64_safe(double x) {
+    if (!isfinite(x)) return 0;
+    double iv = floor(x);
+    if (iv <= -2147483648.0) return INT32_MIN;
+    if (iv >= 2147483647.0) return INT32_MAX;
+    return (int)iv;
+}
 `
 
 const cOracleDD64Wrappers = cDD64MathHelpers + `
@@ -6162,6 +6478,34 @@ static inline float lam_fdiv32_safe(float a, float b) {
 static inline float lam_sqrt32_safe(float x) {
     return (x < 0.0f) ? 0.0f : sqrtf(x);
 }
+static inline float lam_ln32_safe(float x) {
+    return (isfinite(x) && x > 0.0f) ? logf(x) : 0.0f;
+}
+static inline float lam_rsqrt32_safe(float x) {
+    return (isfinite(x) && x > 0.0f) ? (1.0f / sqrtf(x)) : 0.0f;
+}
+static inline float lam_atan2_f32_safe(float y, float x) {
+    if (!isfinite(y) || !isfinite(x)) return 0.0f;
+    if (y == 0.0f && x == 0.0f) return 0.0f;
+    return atan2f(y, x);
+}
+static inline uint32_t lam_i32_cast_f32_fault(float x) {
+    if (!isfinite(x)) return LAM_FAULT_NONFINITE;
+    return (x < -2147483648.0f || x >= 2147483648.0f) ? LAM_FAULT_DOMAIN : 0u;
+}
+static inline int lam_to_i32_f32_safe(float x) {
+    if (!isfinite(x)) return 0;
+    if (x <= -2147483648.0f) return (-2147483647 - 1);
+    if (x >= 2147483648.0f) return 2147483647;
+    return (int)x;
+}
+static inline int lam_floor_i32_f32_safe(float x) {
+    if (!isfinite(x)) return 0;
+    float fl = floorf(x);
+    if (fl <= -2147483648.0f) return (-2147483647 - 1);
+    if (fl >= 2147483648.0f) return 2147483647;
+    return (int)fl;
+}
 static inline float lam_sin32_safe(float x) {
     return (x >= -8589934592.0f && x <= 8589934592.0f) ? sinf(x) : 0.0f;
 }
@@ -6182,6 +6526,34 @@ inline float lam_fdiv32_safe(float a, float b) {
 }
 inline float lam_sqrt32_safe(float x) {
     return (x < 0.0f) ? 0.0f : metal::precise::sqrt(x);
+}
+inline float lam_ln32_safe(float x) {
+    return (isfinite(x) && x > 0.0f) ? metal::precise::log(x) : 0.0f;
+}
+inline float lam_rsqrt32_safe(float x) {
+    return (isfinite(x) && x > 0.0f) ? metal::precise::rsqrt(x) : 0.0f;
+}
+inline float lam_atan2_f32_safe(float y, float x) {
+    if (!isfinite(y) || !isfinite(x)) return 0.0f;
+    if (y == 0.0f && x == 0.0f) return 0.0f;
+    return metal::precise::atan2(y, x);
+}
+inline uint lam_i32_cast_f32_fault(float x) {
+    if (!isfinite(x)) return LAM_FAULT_NONFINITE;
+    return (x < -2147483648.0f || x >= 2147483648.0f) ? LAM_FAULT_DOMAIN : 0u;
+}
+inline int lam_to_i32_f32_safe(float x) {
+    if (!isfinite(x)) return 0;
+    if (x <= -2147483648.0f) return (-2147483647 - 1);
+    if (x >= 2147483648.0f) return 2147483647;
+    return (int)x;
+}
+inline int lam_floor_i32_f32_safe(float x) {
+    if (!isfinite(x)) return 0;
+    float fl = floor(x);
+    if (fl <= -2147483648.0f) return (-2147483647 - 1);
+    if (fl >= 2147483648.0f) return 2147483647;
+    return (int)fl;
 }
 inline int euclid_div_safe(int a, int b) {
     if (b == 0) return 0;

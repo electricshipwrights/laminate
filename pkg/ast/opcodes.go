@@ -26,6 +26,9 @@ const (
 	// Precision conversions & structural projections
 	OpToF32
 	OpToF64
+	OpToI32
+	OpFloorI32
+	OpSelectPrec // `selectPrec(onF32, onF64)` (`Receiver = nil`, `Args = [onF32, onF64]`)
 	OpAsTuple
 	OpTupleProj // 1-based tuple projection (`._1`, `._2`, ...) stored in Expr.TupleIdx
 	OpCopy      // `.copy(f1 = v1, ...)` on a `case class` (`Keywords = fieldNames`, `Args = newVals`)
@@ -41,6 +44,9 @@ const (
 	OpCos
 	OpExp
 	OpSqrt
+	OpLn
+	OpAtan2
+	OpRsqrt
 
 	// Comparisons & boolean logic
 	OpEq
@@ -112,6 +118,10 @@ func PrimOpFromSmalltalkSelector(sel string) PrimOp {
 		return OpToF32
 	case "f64":
 		return OpToF64
+	case "toI32":
+		return OpToI32
+	case "floorI32":
+		return OpFloorI32
 	case "asTuple":
 		return OpAsTuple
 	case "+":
@@ -134,6 +144,12 @@ func PrimOpFromSmalltalkSelector(sel string) PrimOp {
 		return OpExp
 	case "sqrt":
 		return OpSqrt
+	case "ln":
+		return OpLn
+	case "atan2:":
+		return OpAtan2
+	case "rsqrt":
+		return OpRsqrt
 	case "=":
 		return OpEq
 	case "~=":
@@ -284,6 +300,10 @@ func (op PrimOp) SmalltalkSelector(arity int) (string, bool, []string) {
 		return "f32", false, nil
 	case OpToF64:
 		return "f64", false, nil
+	case OpToI32:
+		return "toI32", false, nil
+	case OpFloorI32:
+		return "floorI32", false, nil
 	case OpAsTuple:
 		return "asTuple", false, nil
 	case OpAdd:
@@ -306,6 +326,12 @@ func (op PrimOp) SmalltalkSelector(arity int) (string, bool, []string) {
 		return "exp", false, nil
 	case OpSqrt:
 		return "sqrt", false, nil
+	case OpLn:
+		return "ln", false, nil
+	case OpAtan2:
+		return "atan2:", false, []string{"atan2:"}
+	case OpRsqrt:
+		return "rsqrt", false, nil
 	case OpEq:
 		return "=", true, nil
 	case OpNe:
@@ -391,6 +417,12 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 		return "toF32"
 	case OpToF64:
 		return "toF64"
+	case OpToI32:
+		return "toI32"
+	case OpFloorI32:
+		return "floorI32"
+	case OpSelectPrec:
+		return "selectPrec"
 	case OpAsTuple:
 		return "asTuple"
 	case OpTupleProj:
@@ -417,6 +449,12 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 		return "exp"
 	case OpSqrt:
 		return "sqrt"
+	case OpLn:
+		return "ln"
+	case OpAtan2:
+		return "atan2"
+	case OpRsqrt:
+		return "rsqrt"
 	case OpEq:
 		return "=="
 	case OpNe:
@@ -650,6 +688,16 @@ func (op PrimOp) ScalaMethodName() string {
 		return "exp"
 	case OpSqrt:
 		return "sqrt"
+	case OpLn:
+		return "ln"
+	case OpAtan2:
+		return "atan2"
+	case OpRsqrt:
+		return "rsqrt"
+	case OpFloorI32:
+		return "floorI32"
+	case OpToI32:
+		return "toI32"
 	case OpSize:
 		return "size"
 	case OpRotate:
@@ -720,20 +768,20 @@ func IsScalaBuiltinMethodOnReceiver(recv, sel string) bool {
 	switch recv {
 	case "Float":
 		switch sel {
-		case "+", "-", "*", "/", "unary_-", "sin", "cos", "exp", "sqrt",
-			"==", "!=", "<", ">", "<=", ">=":
+		case "+", "-", "*", "/", "unary_-", "sin", "cos", "exp", "sqrt", "ln", "atan2", "rsqrt",
+			"floorI32", "toI32", "==", "!=", "<", ">", "<=", ">=":
 			return true
 		}
 	case "Int":
 		switch sel {
-		case "+", "-", "*", "/", "%", "unary_-", "sin", "cos", "exp", "sqrt",
-			"==", "!=", "<", ">", "<=", ">=", "until":
+		case "+", "-", "*", "/", "%", "unary_-", "sin", "cos", "exp", "sqrt", "ln", "atan2", "rsqrt",
+			"floorI32", "toI32", "==", "!=", "<", ">", "<=", ">=", "until":
 			return true
 		}
 	case "Number":
 		switch sel {
-		case "+", "-", "*", "/", "%", "unary_-", "sin", "cos", "exp", "sqrt",
-			"==", "!=", "<", ">", "<=", ">=":
+		case "+", "-", "*", "/", "%", "unary_-", "sin", "cos", "exp", "sqrt", "ln", "atan2", "rsqrt",
+			"floorI32", "toI32", "==", "!=", "<", ">", "<=", ">=":
 			return true
 		}
 	case "Bool":
@@ -755,6 +803,15 @@ func IsScalaBuiltinMethodOnReceiver(recv, sel string) bool {
 		}
 	}
 	return false
+}
+
+// MakeSelectPrec constructs a compile-time precision-dispatch expression `selectPrec(onF32, onF64)`.
+func MakeSelectPrec(onF32, onF64 Expr) Expr {
+	return Expr{
+		Kind: ExprSend,
+		Op:   OpSelectPrec,
+		Args: []Expr{onF32.Clone(), onF64.Clone()},
+	}
 }
 
 // MakeArrLit constructs a fixed-size per-thread array literal expression `Arr(e0, e1, ...)`.
@@ -785,7 +842,7 @@ func (e Expr) EffectiveOp() PrimOp {
 	return OpNone
 }
 
-// DefaultScalaLamPrimitives documents the 35 base `.lam` primitives of Laminate Scala-lite (`docs/language.md` §5.1).
+// DefaultScalaLamPrimitives documents the 41 base `.lam` primitives of Laminate Scala-lite (`docs/language.md` §5.1).
 var DefaultScalaLamPrimitives = []PrimitiveInfo{
 	// Scalar Arithmetic (6)
 	{Name: "+", Category: "arith", Effect: "a + b -> Num", Desc: "Addition (I32 + I32 -> I32, else F32/F64; mixed F32+F64 requires .toF64/.toF32)"},
@@ -795,15 +852,21 @@ var DefaultScalaLamPrimitives = []PrimitiveInfo{
 	{Name: "%", Category: "arith", Effect: "a % b -> I32", Desc: "Euclidean integer remainder (I32 % I32)"},
 	{Name: "unary_-", Category: "arith", Effect: "-x -> Num", Desc: "Unary arithmetic negation (-x)"},
 
-	// Transcendentals (4)
+	// Transcendentals (7)
 	{Name: "sin", Category: "math", Effect: "x.sin -> Float", Desc: "Sine in radians (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
 	{Name: "cos", Category: "math", Effect: "x.cos -> Float", Desc: "Cosine in radians (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
 	{Name: "exp", Category: "math", Effect: "x.exp -> Float", Desc: "Natural exponential e^x (SFU: 4.0 W_dyn in F32, 28.0 in F64)"},
+	{Name: "ln", Category: "math", Effect: "x.ln -> Float", Desc: "Natural logarithm ln(x) (SFU: 4.0/28.0 W_dyn, FAULT_DOMAIN for x <= 0)"},
+	{Name: "atan2", Category: "math", Effect: "y.atan2(x) -> Float", Desc: "4-quadrant arctangent in [-pi, pi] (SFU: 4.0/28.0 W_dyn, (0, 0) -> 0)"},
 	{Name: "sqrt", Category: "math", Effect: "x.sqrt -> Float", Desc: "Square root (SFU: 4.0/28.0 W_dyn, clamps tiny [-1e-6, 0] to 0)"},
+	{Name: "rsqrt", Category: "math", Effect: "x.rsqrt -> Float", Desc: "Reciprocal square root 1/sqrt(x) (SFU: 4.0/28.0 W_dyn, FAULT_DOMAIN for x <= 0)"},
 
-	// Precision Casts (2)
+	// Precision & Integer Casts / Dispatch (5)
 	{Name: "toF32", Category: "prec", Effect: "x.toF32 -> Val", Desc: "Scalar & recursive composite precision cast to F32 (0 ops on C99)"},
 	{Name: "toF64", Category: "prec", Effect: "x.toF64 -> Val", Desc: "Scalar & recursive composite precision cast to F64 (double on C99, df64 on Metal)"},
+	{Name: "floorI32", Category: "prec", Effect: "x.floorI32 -> I32", Desc: "Largest 32-bit integer <= x (FAULT_DOMAIN outside [-2^31, 2^31-1])"},
+	{Name: "toI32", Category: "prec", Effect: "x.toI32 -> I32", Desc: "Truncate toward zero to 32-bit integer (FAULT_DOMAIN outside [-2^31, 2^31-1])"},
+	{Name: "selectPrec", Category: "prec", Effect: "selectPrec(onF32, onF64) -> Val", Desc: "Compile-time precision dispatch evaluating onF32 at F32 or onF64 at F64 (0 W_dyn)"},
 
 	// Comparisons & Logic (9)
 	{Name: "==", Category: "cmp", Effect: "a == b -> Bool", Desc: "Structural leafwise equality (scalars, tuples, or value case classes)"},
@@ -871,13 +934,13 @@ var DefaultScalaLayPrimitives = []PrimitiveInfo{
 // PrimOpCostUnits returns `(computeUnits, plumbingUnits, true)` for a built-in PrimOp (20 units = 1.00).
 func PrimOpCostUnits(op PrimOp) (int, int, bool) {
 	switch op {
-	case OpDiv, OpMod, OpSqrt, OpExp, OpSin, OpCos:
+	case OpDiv, OpMod, OpSqrt, OpExp, OpSin, OpCos, OpLn, OpAtan2, OpRsqrt:
 		return 60, 0, true // 3.00
 	case OpMap, OpViewMap, OpWithMap, OpTabulate2D, OpFoldLeft, OpFold, OpSum, OpScan, OpIf,
 		OpReduce2D, OpScatterAdd, OpSolves,
 		OpLuSolve, OpLuFactor, OpLuSolveFactored, OpPcg, OpBicgstab, OpConverge, OpLaySolves, OpLayLoop, OpEvolve, OpEvolveCheckpointed, OpEvolveBwd:
 		return 30, 0, true // 1.50
-	case OpAdd, OpSub, OpMul, OpNeg, OpToF32, OpToF64,
+	case OpAdd, OpSub, OpMul, OpNeg, OpToF32, OpToF64, OpToI32, OpFloorI32, OpSelectPrec,
 		OpEq, OpNe, OpLt, OpGt, OpLe, OpGe, OpNot, OpAnd, OpOr,
 		OpSelect,
 		OpIota, OpArrLit, OpSize, OpRows, OpCols, OpAt, OpRotate, OpSlice, OpUpdated, OpShift3D, OpShift3DHalo, OpStencil6,

@@ -67,18 +67,21 @@ type layBodyChecker struct {
 	sawStageOp       bool
 	closureLayCalls  []closureLayCallSite
 	metas            []*layFloatMeta
-	litMetaByExpr    map[*Expr]*layFloatMeta
-	genericCalls     map[*Expr]*layGenericCallRecord
-	sumElemTypes     map[*Expr]LayType
-	lamConstSites    map[*Expr]LayType
-	lamCallSites     map[*Expr]lamCallSpecRecord
-	castResultTypes  map[*Expr]LayType
-	lamCallStack     map[string]bool
-	lamAbstractDepth int
-	calledMonoKeys   []string
-	lamSpecLits      map[*Expr]*layFloatMeta
-	lamSpecConsts    map[*Expr]LayType
-	lamSpecCalls     map[*Expr]lamCallSpecRecord
+	litMetaByExpr     map[*Expr]*layFloatMeta
+	selectPrecMetas   map[*Expr]*layFloatMeta
+	curPrecGuards     []laySelectPrecGuard
+	genericCalls      map[*Expr]*layGenericCallRecord
+	sumElemTypes      map[*Expr]LayType
+	lamConstSites     map[*Expr]LayType
+	lamCallSites      map[*Expr]lamCallSpecRecord
+	castResultTypes   map[*Expr]LayType
+	lamCallStack      map[string]bool
+	lamAbstractDepth  int
+	calledMonoKeys    []string
+	lamSpecLits       map[*Expr]*layFloatMeta
+	lamSpecSelectPrec map[*Expr]*layFloatMeta
+	lamSpecConsts     map[*Expr]LayType
+	lamSpecCalls      map[*Expr]lamCallSpecRecord
 
 	// Performance lint metadata (`PERF_F32_SUB_ULP_TOL`):
 	sig             *scalaLayDefSig
@@ -103,6 +106,7 @@ func (c *scalaLayChecker) newBodyChecker(pkg *scalaLayPkg, sc *scalaLayFileScope
 		tEnv:            makeTypeParamEnv(tps),
 		defaultFile:     file,
 		litMetaByExpr:   map[*Expr]*layFloatMeta{},
+		selectPrecMetas: map[*Expr]*layFloatMeta{},
 		genericCalls:    map[*Expr]*layGenericCallRecord{},
 		sumElemTypes:    map[*Expr]LayType{},
 		lamConstSites:   map[*Expr]LayType{},
@@ -117,11 +121,16 @@ func (bc *layBodyChecker) freshFloatMeta(file string, line, col int) *layFloatMe
 	if file == "" {
 		file = bc.defaultFile
 	}
+	var gCopy []laySelectPrecGuard
+	if len(bc.curPrecGuards) > 0 {
+		gCopy = append([]laySelectPrecGuard(nil), bc.curPrecGuards...)
+	}
 	m := &layFloatMeta{
-		id:   bc.chk.nextMetaID,
-		file: file,
-		line: line,
-		col:  col,
+		id:     bc.chk.nextMetaID,
+		file:   file,
+		line:   line,
+		col:    col,
+		guards: gCopy,
 	}
 	bc.metas = append(bc.metas, m)
 	return m
@@ -569,14 +578,30 @@ func (c *scalaLayChecker) checkLayConst(lp *scalaLayPkg, sc *scalaLayFileScope, 
 	return bc, nil
 }
 
-func (bc *layBodyChecker) verifyFloatMetasResolvedAndInRange(typeSubst map[string]LayType) error {
-	seenRoot := map[*layFloatMeta]bool{}
-	for _, m := range bc.metas {
-		root := m.find()
-		if seenRoot[root] {
+func selectPrecGuardsStatus(guards []laySelectPrecGuard, typeSubst map[string]LayType) (dead bool, forcedArm int) {
+	for _, g := range guards {
+		if g.Meta == nil {
 			continue
 		}
-		seenRoot[root] = true
+		gr := g.Meta.find()
+		if gr.resolved != nil {
+			gt := substituteLayType(*gr.resolved, typeSubst, nil).Deref()
+			if (gt.Kind == LayF32 && g.Arm == 64) || (gt.Kind == LayF64 && g.Arm == 32) {
+				return true, 0
+			}
+		}
+		forcedArm = g.Arm
+	}
+	return false, forcedArm
+}
+
+func (bc *layBodyChecker) verifyFloatMetasResolvedAndInRange(typeSubst map[string]LayType) error {
+	for _, m := range bc.metas {
+		deadM, armM := selectPrecGuardsStatus(m.guards, typeSubst)
+		if deadM {
+			continue
+		}
+		root := m.find()
 		if root.resolved == nil {
 			if m.hasVal {
 				return fmt.Errorf("%s:%d:%d: ambiguous float literal %g (neither F32 nor F64 could be inferred from context); add a ': F32'/': F64' type annotation or '%gf'/'%gd' suffix",
@@ -586,15 +611,38 @@ func (bc *layBodyChecker) verifyFloatMetasResolvedAndInRange(typeSubst map[strin
 				m.file, m.line, m.col)
 		}
 		resTy := substituteLayType(*root.resolved, typeSubst, nil).Deref()
-		switch resTy.Kind {
-		case LayF32, LayF64:
-			isF64 := resTy.Kind == LayF64
-			if m.hasVal {
+		if m.hasVal {
+			switch resTy.Kind {
+			case LayF32, LayF64:
+				isF64 := resTy.Kind == LayF64
+				if err := CheckScalaFloatLiteralRange(m.val, isF64); err != nil {
+					return fmt.Errorf("%s:%d:%d: %w", m.file, m.line, m.col, err)
+				}
+			case LayTypeVar:
+				isF64 := armM == 64
 				if err := CheckScalaFloatLiteralRange(m.val, isF64); err != nil {
 					return fmt.Errorf("%s:%d:%d: %w", m.file, m.line, m.col, err)
 				}
 			}
+		}
+	}
+
+	seenRoot := map[*layFloatMeta]bool{}
+	for _, m := range bc.metas {
+		root := m.find()
+		if seenRoot[root] || root.resolved == nil {
+			continue
+		}
+		seenRoot[root] = true
+		resTy := substituteLayType(*root.resolved, typeSubst, nil).Deref()
+		switch resTy.Kind {
+		case LayF32, LayF64:
 			for _, ls := range root.lamSpans {
+				deadLS, _ := selectPrecGuardsStatus(ls.Guards, typeSubst)
+				if deadLS {
+					continue
+				}
+				isF64 := resTy.Kind == LayF64
 				if err := CheckScalaFloatLiteralRange(ls.Val, isF64); err != nil {
 					callLoc := fmt.Sprintf("%s:%d:%d", root.callFile, root.callLine, root.callCol)
 					if root.callLine == 0 {
@@ -609,15 +657,12 @@ func (bc *layBodyChecker) verifyFloatMetasResolvedAndInRange(typeSubst map[strin
 				}
 			}
 		case LayTypeVar:
-			// Unspecialized `[T: Float]` body: check outer IEEE float32 normal bound `[1.18e-38, 3.40e38]` immediately
-			// (since any literal outside `[1.18e-38, 3.40e38]` fails at both `F32` and `F64`!).
-			if m.hasVal {
-				if err := CheckScalaFloatLiteralRange(m.val, false); err != nil {
-					return fmt.Errorf("%s:%d:%d: %w", m.file, m.line, m.col, err)
-				}
-			}
 			for _, ls := range root.lamSpans {
-				if err := CheckScalaFloatLiteralRange(ls.Val, false); err != nil {
+				deadLS, armLS := selectPrecGuardsStatus(ls.Guards, typeSubst)
+				if deadLS {
+					continue
+				}
+				if err := CheckScalaFloatLiteralRange(ls.Val, armLS == 64); err != nil {
 					lamLoc := fmt.Sprintf("%s:%d:%d", ls.File, ls.Line, ls.Col)
 					return fmt.Errorf("%s:%d:%d: specializing .lam literal (defined at %s): %w",
 						m.file, m.line, m.col, lamLoc, err)
@@ -1047,7 +1092,7 @@ func (bc *layBodyChecker) checkSendExpr(e *Expr, env *layVarEnv, expected *LayTy
 		if name := scalaFieldLikePropertyName(op); name != "" && bc.chk.anyCaseClassHasField(name) {
 			// Same expected type as checkPrimSend gives this receiver.
 			var recvExpected *LayType
-			if op == OpSin || op == OpCos || op == OpExp || op == OpSqrt {
+			if op == OpSin || op == OpCos || op == OpExp || op == OpSqrt || op == OpLn || op == OpRsqrt {
 				recvExpected = expected
 			}
 			recvVal, err := bc.checkExpr(e.Receiver, env, recvExpected, inClosure)
@@ -1081,7 +1126,7 @@ func scalaFieldLikePropertyName(op PrimOp) string {
 	switch op {
 	case OpToBufs:
 		return "toBufs"
-	case OpSin, OpCos, OpExp, OpSqrt, OpSize, OpRows, OpCols, OpView, OpToBuf, OpUnzipToBuf, OpSum:
+	case OpSin, OpCos, OpExp, OpSqrt, OpLn, OpRsqrt, OpFloorI32, OpToI32, OpSize, OpRows, OpCols, OpView, OpToBuf, OpUnzipToBuf, OpSum:
 		return op.Format(DialectScala)
 	}
 	return ""
@@ -2304,6 +2349,52 @@ func (bc *layBodyChecker) checkPrimSend(
 		}
 		return layTypedVal{ty: rt.Deref()}, nil
 
+	case OpSelectPrec:
+		precMeta := bc.freshFloatMeta(e.File, e.Line, e.Col)
+		precTy := LayType{Kind: LayFloatLit, Meta: precMeta}
+		bc.selectPrecMetas[e] = precMeta
+		if expected != nil {
+			if amb, ok := collectAmbientFloatPrec(*expected); ok {
+				_, _ = unifyLayTypes(precTy, amb)
+			}
+		}
+		prevGuards := bc.curPrecGuards
+		bc.curPrecGuards = append(append([]laySelectPrecGuard(nil), prevGuards...), laySelectPrecGuard{Meta: precMeta, Arm: 32})
+		v0, err0 := bc.checkExpr(&e.Args[0], env, nil, inClosure)
+		bc.curPrecGuards = append(append([]laySelectPrecGuard(nil), prevGuards...), laySelectPrecGuard{Meta: precMeta, Arm: 64})
+		v1, err1 := bc.checkExpr(&e.Args[1], env, nil, inClosure)
+		bc.curPrecGuards = prevGuards
+		if err0 != nil {
+			return layTypedVal{}, err0
+		}
+		if err1 != nil {
+			return layTypedVal{}, err1
+		}
+		outTy, err := bc.liftSelectPrecArmTypes(v0.ty, v1.ty, precTy)
+		if err != nil {
+			return layTypedVal{}, bc.errAtExpr(*e, "%s", err.Error())
+		}
+		if expected != nil {
+			u, err := unifyLayTypes(outTy, *expected)
+			if err != nil {
+				return layTypedVal{}, bc.errAtExpr(*e, "'selectPrec' result '%s' does not match expected '%s': %v", outTy.String(), expected.String(), err)
+			}
+			outTy = u
+		}
+		if precMeta.find().resolved == nil && !layTypeContainsFloatMeta(outTy, precMeta) {
+			var ambientCandidates []LayType
+			if env.hasSelf {
+				ambientCandidates = append(ambientCandidates, env.self.ty)
+			}
+			for _, b := range env.vars {
+				ambientCandidates = append(ambientCandidates, b.ty)
+			}
+			if amb, ok := collectAmbientFloatPrec(ambientCandidates...); ok {
+				_, _ = unifyLayTypes(precTy, amb)
+			}
+		}
+		return layTypedVal{ty: outTy.Deref()}, nil
+
 	case OpSelect:
 		boolTy := LayType{Kind: LayBool}
 		cv, err := bc.checkExpr(e.Receiver, env, &boolTy, inClosure)
@@ -3072,8 +3163,8 @@ func (bc *layBodyChecker) checkPrimSend(
 		if err != nil {
 			return layTypedVal{}, err
 		}
-		if !accTy.IsValueType() || !accTy.HasOnlyFloatLeaves() {
-			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'.reduce2d' accumulator must be a float scalar or value struct/tuple with float-only leaves, got '%s'", accTy.String())
+		if !accTy.IsMonoidValueType() {
+			return layTypedVal{}, bc.errAtExpr(e.Args[2], "'.reduce2d' accumulator must be a scalar or value struct/tuple/Arr over monoid scalar leaves (F32, F64, I32, Bool), got '%s'", accTy.String())
 		}
 		zv, err := bc.checkExpr(&e.Args[1], env, &accTy, inClosure)
 		if err != nil {
@@ -3611,13 +3702,29 @@ func (bc *layBodyChecker) checkPrimSend(
 		bc.castResultTypes[e] = outTy
 		return layTypedVal{ty: outTy}, nil
 
-	case OpSin, OpCos, OpExp, OpSqrt:
+	case OpToI32, OpFloorI32:
+		rv, err := bc.checkExpr(e.Receiver, env, nil, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		rt := rv.ty.Deref()
+		mName := strings.TrimPrefix(op.Format(DialectScala), ".")
+		if rt.Kind == LayStruct || rt.Kind == LayContainer {
+			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: mName, File: e.File, Line: e.Line, Col: e.Col}
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, rv, nil, env, expected, inClosure)
+		}
+		if !rt.IsFloatScalar() && rt.Kind != LayI32 {
+			return layTypedVal{}, bc.errAtExpr(*e, "'%s' expects a float or I32 scalar, got '%s'", op.Format(DialectScala), rt.String())
+		}
+		return layTypedVal{ty: LayType{Kind: LayI32}}, nil
+
+	case OpSin, OpCos, OpExp, OpSqrt, OpLn, OpRsqrt:
 		rv, err := bc.checkExpr(e.Receiver, env, expected, inClosure)
 		if err != nil {
 			return layTypedVal{}, err
 		}
 		rt := rv.ty.Deref()
-		// Check if `rt` is a `case class` or type defining an overloaded `.exp` / `.sin` / `.cos` / `.sqrt` (e.g. `Complex.exp`!):
+		// Check if `rt` is a `case class` or type defining an overloaded `.exp` / `.sin` / `.cos` / `.sqrt` / `.ln` / `.rsqrt` (e.g. `Complex.exp`!):
 		mName := strings.TrimPrefix(op.Format(DialectScala), ".")
 		if rt.Kind == LayStruct || rt.Kind == LayContainer {
 			base := Expr{Kind: ExprSend, Receiver: e.Receiver, Selector: mName, File: e.File, Line: e.Line, Col: e.Col}
@@ -3627,6 +3734,47 @@ func (bc *layBodyChecker) checkPrimSend(
 			return layTypedVal{}, bc.errAtExpr(*e, "'%s' expects a float scalar (F32, F64, or T: Float), got '%s'", op.Format(DialectScala), rt.String())
 		}
 		return layTypedVal{ty: rt}, nil
+
+	case OpAtan2:
+		rv, err := bc.checkExpr(e.Receiver, env, expected, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		rt := rv.ty.Deref()
+		if rt.Kind == LayStruct || rt.Kind == LayContainer {
+			base := Expr{
+				Kind:          ExprSend,
+				Receiver:      e.Receiver,
+				Selector:      "atan2",
+				Args:          e.Args,
+				ArgNames:      e.ArgNames,
+				NamedArgCount: e.NamedArgCount,
+				File:          e.File,
+				Line:          e.Line,
+				Col:           e.Col,
+			}
+			return bc.checkMemberMethodOrFieldWithRecv(e, base, rv, nil, env, expected, inClosure)
+		}
+		if len(e.ArgNames) > 0 && e.ArgNames[0] != "" && e.ArgNames[0] != "x" {
+			return layTypedVal{}, bc.errAtExpr(*e, "'atan2' unknown named argument %q (expected 'x')", e.ArgNames[0])
+		}
+		if !rt.IsFloatScalar() {
+			return layTypedVal{}, bc.errAtExpr(*e, "'atan2' expects float scalars (F32, F64, or T: Float), got receiver '%s'", rt.String())
+		}
+		expArg := rt
+		av, err := bc.checkExpr(&e.Args[0], env, &expArg, inClosure)
+		if err != nil {
+			return layTypedVal{}, err
+		}
+		at := av.ty.Deref()
+		if !at.IsFloatScalar() {
+			return layTypedVal{}, bc.errAtExpr(e.Args[0], "'atan2' expects float scalars (F32, F64, or T: Float), got argument '%s'", at.String())
+		}
+		u, err := unifyLayTypes(rt, at)
+		if err != nil {
+			return layTypedVal{}, bc.errAtExpr(*e, "in 'atan2': %v", err)
+		}
+		return layTypedVal{ty: u}, nil
 
 	case OpNeg:
 		rv, err := bc.checkExpr(e.Receiver, env, expected, inClosure)

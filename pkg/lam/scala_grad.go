@@ -6391,7 +6391,7 @@ func hostCondKey(e ast.Expr) string { return "cond:" + ast.FormatExpr(e) }
 // mayFaultOp reports whether `op` can raise a fault on finite inputs.
 func mayFaultOp(op ast.PrimOp) bool {
 	switch op {
-	case ast.OpDiv, ast.OpMod, ast.OpSqrt, ast.OpSin, ast.OpCos, ast.OpExp, ast.OpAt:
+	case ast.OpDiv, ast.OpMod, ast.OpSqrt, ast.OpLn, ast.OpRsqrt, ast.OpFloorI32, ast.OpToI32, ast.OpSin, ast.OpCos, ast.OpExp, ast.OpAt:
 		return true
 	}
 	return false
@@ -6595,7 +6595,8 @@ func collectClosureHostConds(body ast.Body, hostCaps []string) map[string]closur
 			}
 			switch e.EffectiveOp() {
 			case ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe, ast.OpNot, ast.OpAnd, ast.OpOr,
-				ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv, ast.OpMod, ast.OpNeg, ast.OpSqrt, ast.OpToF32, ast.OpToF64:
+				ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv, ast.OpMod, ast.OpNeg,
+				ast.OpSqrt, ast.OpLn, ast.OpAtan2, ast.OpRsqrt, ast.OpToF32, ast.OpToF64, ast.OpToI32, ast.OpFloorI32:
 			default:
 				return e, false
 			}

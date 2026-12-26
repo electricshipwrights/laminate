@@ -54,11 +54,17 @@ func (d LayDimArg) ToDimSpec() DimSpec {
 	return DimSpec{Atoms: []string{d.Sym}}
 }
 
+type laySelectPrecGuard struct {
+	Meta *layFloatMeta
+	Arm  int // 32 for `onF32`, 64 for `onF64`
+}
+
 type layLamLitSpan struct {
-	Val  float64
-	File string
-	Line int
-	Col  int
+	Val    float64
+	File   string
+	Line   int
+	Col    int
+	Guards []laySelectPrecGuard
 }
 
 type layFloatMeta struct {
@@ -71,6 +77,7 @@ type layFloatMeta struct {
 	parent   *layFloatMeta
 	resolved *LayType // `LayF32`, `LayF64`, or `LayTypeVar(ScalaBoundFloat)`
 	lamSpans []layLamLitSpan
+	guards   []laySelectPrecGuard
 	callFile string
 	callLine int
 	callCol  int
@@ -328,6 +335,33 @@ func (t LayType) HasFloatLeaves() bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// IsMonoidValueType reports whether `t` is a per-thread value type whose leaves are all monoid-combinable scalars
+// (`F32`, `F64`, `FloatLit`, `I32`, `Bool`, or `[T: Float]` / `[T: Val]`), suitable for `.reduce2d` accumulators.
+func (t LayType) IsMonoidValueType() bool {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32, LayF64, LayFloatLit, LayI32, LayBool, LayTypeVar:
+		return true
+	case LayTuple:
+		for _, el := range t.Elems {
+			if !el.IsMonoidValueType() {
+				return false
+			}
+		}
+		return len(t.Elems) > 0
+	case LayArr:
+		return t.Elem != nil && t.Elem.IsMonoidValueType()
+	case LayStruct:
+		for _, f := range t.Fields {
+			if !f.Type.IsMonoidValueType() {
+				return false
+			}
+		}
+		return len(t.Fields) > 0
 	}
 	return false
 }
