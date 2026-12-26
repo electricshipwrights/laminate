@@ -725,7 +725,7 @@ public final class StageController: @unchecked Sendable {
     - For Laminate physics/render kernels (`.lay`): call `compile_lay(bundle, path | source)` to compile & load `<bundle>.lamp`, then `open_view_kernel(bundle, kernel, ...)`, `run_kernel`, `run_batch`, or `run_grad`.
     - For gradient-based optimization loops: pair `run_grad` with native GPU-buffer `step_optimizer` (Adam / projected SGD with box bounds, zero JSON round-trips) and `open_view_plot` / `append_plot_points`.
     - For 2D/3D GPU scalar or vector fields (`f32` or `f64`): call `open_view_field` (`slice2d`, `orthoslice3d`, or `heightfield3d`) for instant zero-copy GPU visualization with interactive slice/height sliders and colorbar.
-    - For GPU triangle buffers (`hull_cad`, `prop_cad`, `sdf_mesh_bake`): call `open_view_mesh(buffer=...)` for live zero-copy 3D preview and `export_stl` to write binary `.stl`.
+    - For GPU triangle buffers (`hull_cad`, `prop_cad`): call `open_view_mesh(buffer=...)` for live zero-copy 3D preview, `sdf_mesh_bake` to bake meshes into two-level SDF bricks, and `export_stl` to write binary `.stl`.
     - For new MSL compute shaders: call `compile_shader(bundle, msl, ...)` to compile & load `<bundle>.lamp`, then `open_view_shader(bundle, ...)` (or pass `msl` directly to `open_view_shader`, which compiles and loads `<bundle>.lamp` automatically).
     - Call `load_plugin(path)` to load or hot-reload any `.lamp` bundle from disk.
 

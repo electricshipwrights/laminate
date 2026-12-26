@@ -52,11 +52,12 @@ public final class StageFieldShaderLibrary: @unchecked Sendable {
         bufferID: String,
         uniforms: [Float]
     ) throws -> CompiledStageShader {
+        let normComponentSelect = (components == 3) ? componentSelect : -1
         let key = CacheKey(
             mode: mode,
             isF64: isF64,
             components: components,
-            componentSelect: componentSelect,
+            componentSelect: normComponentSelect,
             layout: layout,
             colormap: colormap
         )
@@ -66,13 +67,27 @@ public final class StageFieldShaderLibrary: @unchecked Sendable {
 
         var compiled: CompiledStageShader
         if let hit = existing {
-            compiled = hit
+            compiled = CompiledStageShader(
+                bundleName: hit.bundleName,
+                sourceDirectory: hit.sourceDirectory,
+                entry: hit.entry,
+                source: hit.source,
+                pipeline: hit.pipeline,
+                compileMs: 0.0,
+                bufferIDs: [bufferID],
+                uniforms: uniforms,
+                toneMap: (mode == .heightfield3d) ? .aces : .none,
+                exposure: 1.0,
+                animate: false,
+                idleSamples: (mode == .slice2d) ? 1 : 4
+            )
         } else {
             let src = Self.generateMSL(key: key)
             compiled = try engine.compile(
                 source: src,
                 entry: "shade",
                 raw: false,
+                fastMath: false,
                 bufferIDs: [bufferID],
                 uniforms: uniforms,
                 toneMap: mode == .heightfield3d ? .aces : .none,
@@ -84,12 +99,6 @@ public final class StageFieldShaderLibrary: @unchecked Sendable {
             cache[key] = compiled
             lock.unlock()
         }
-        compiled.bufferIDs = [bufferID]
-        compiled.uniforms = uniforms
-        compiled.toneMap = (mode == .heightfield3d) ? .aces : .none
-        compiled.exposure = 1.0
-        compiled.animate = false
-        compiled.idleSamples = (mode == .slice2d) ? 1 : 4
         return compiled
     }
 
@@ -258,7 +267,6 @@ public final class StageFieldShaderLibrary: @unchecked Sendable {
 
                 float w = max(1.0f, float(frame.dims.x));
                 float h = max(1.0f, float(frame.dims.y));
-                float2 pxUV = (float2(gid) + 0.5f) / float2(w, h);
                 // Keep comfortable margin for HUD and preserve physical aspect ratio
                 float pad = 0.07f;
                 float availW = w * (1.0f - 2.0f * pad);
@@ -464,8 +472,8 @@ public final class StageFieldShaderLibrary: @unchecked Sendable {
                 float vmin = u[1];
                 float vmax = u[2];
                 float sliceZ = clamp(u[3], 0.0f, 1.0f);
-                int nx = max(2, int(u[4] + 0.5f));
-                int ny = max(2, int(u[5] + 0.5f));
+                int nx = max(1, int(u[4] + 0.5f));
+                int ny = max(1, int(u[5] + 0.5f));
                 int nz = max(1, int(u[6] + 0.5f));
                 float physX = float(nx) * max(1e-6f, u[7]);
                 float physY = float(ny) * max(1e-6f, u[8]);
@@ -515,15 +523,16 @@ public final class StageFieldShaderLibrary: @unchecked Sendable {
                     float3 p = ro + rd * t;
                     float2 uv = clamp((p.xy + halfXY) / (2.0f * halfXY), 0.0f, 1.0f);
                     float diff = p.z - hf_eval(data, uv, sliceZ, vmin, vmax, hScale, nx, ny, nz);
-                    if (diff <= 0.0f && prevDiff >= 0.0f) {
-                        // Binary search refinement (6 iterations)
+                    if ((diff <= 0.0f && prevDiff >= 0.0f) || (diff >= 0.0f && prevDiff <= 0.0f)) {
+                        // Binary search refinement (6 iterations), works from both above and below surface
                         float a = prevT, b = t;
+                        float aSign = prevDiff;
                         for (int k = 0; k < 6; ++k) {
                             float mid = 0.5f * (a + b);
                             float3 mp = ro + rd * mid;
                             float2 muv = clamp((mp.xy + halfXY) / (2.0f * halfXY), 0.0f, 1.0f);
                             float md = mp.z - hf_eval(data, muv, sliceZ, vmin, vmax, hScale, nx, ny, nz);
-                            if (md > 0.0f) a = mid; else b = mid;
+                            if ((aSign >= 0.0f && md > 0.0f) || (aSign < 0.0f && md < 0.0f)) a = mid; else b = mid;
                         }
                         hitT = 0.5f * (a + b);
                         hit = true;

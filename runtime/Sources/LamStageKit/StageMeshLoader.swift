@@ -221,10 +221,10 @@ public enum StageMeshLoader {
         var out = Data(capacity: 84 + triCount * 50)
         var headerBytes = [UInt8](repeating: 0, count: 80)
         var hdrStr = header ?? "Exported by Lam Studio (Laminate)"
-        // Binary STL files must never start with "solid" (many CAD importers misdetect them as ASCII STL).
-        let trimmedLower = hdrStr.trimmingCharacters(in: .whitespaces).lowercased()
-        if trimmedLower == "solid" || trimmedLower.hasPrefix("solid ") || trimmedLower.hasPrefix("solid\t") {
-            hdrStr = "LamSTL " + hdrStr
+        // Binary STL files must never start with "solid" (many CAD importers check strncasecmp(hdr, "solid", 5) == 0).
+        let trimmedLower = hdrStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmedLower.hasPrefix("solid") {
+            hdrStr = "LamSTL " + hdrStr.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let utf8 = Array(hdrStr.utf8.prefix(80))
         for i in 0..<utf8.count { headerBytes[i] = utf8[i] }

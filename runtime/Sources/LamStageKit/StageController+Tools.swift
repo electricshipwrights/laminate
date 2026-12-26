@@ -403,7 +403,7 @@ extension StageController {
         case "open_view_field": return try handleOpenViewField(args)
         case "run_batch": return try await handleRunBatch(args)
         case "step_optimizer": return try handleStepOptimizer(args)
-        case "reset_optimizer": return handleResetOptimizer(args)
+        case "reset_optimizer": return try handleResetOptimizer(args)
         case "run_grad": return try await handleRunGrad(args)
         case "destroy_tape": return try handleDestroyTape(args)
         case "export_stl": return try handleExportSTL(args)
@@ -512,6 +512,9 @@ extension StageController {
         } else {
             mode = defaultMode
         }
+        if mode == .heightfield3d && (nx < 2 || ny < 2) {
+            throw LamHostError.invalidRequest("open_view_field(mode='heightfield3d') requires nx >= 2 and ny >= 2 (got \(nx)x\(ny))")
+        }
 
         let layoutStr = ((args["layout"] as? String) ?? "zyx").lowercased()
         guard let layout = StageFieldShaderLibrary.Layout(rawValue: layoutStr) else {
@@ -534,14 +537,42 @@ extension StageController {
             throw LamHostError.invalidRequest("open_view_field 'component' must be 'magnitude', 'x', 'y', or 'z'")
         }
 
-        let spacingArr = (args["spacing"] as? [NSNumber])?.map { max(1e-6, $0.doubleValue) } ?? []
-        let sx = Float(spacingArr.count >= 1 ? spacingArr[0] : 1.0)
-        let sy = Float(spacingArr.count >= 2 ? spacingArr[1] : 1.0)
-        let sz = Float(spacingArr.count >= 3 ? spacingArr[2] : 1.0)
+        var sxD = 1.0, syD = 1.0, szD = 1.0
+        if let rawSp = args["spacing"] {
+            guard let spNums = rawSp as? [NSNumber], spNums.count == 2 || spNums.count == 3 else {
+                throw LamHostError.invalidRequest("open_view_field 'spacing' must be an array of 2 or 3 positive finite numbers")
+            }
+            let vals = spNums.map(\.doubleValue)
+            for v in vals {
+                guard v.isFinite && v > 0 else {
+                    throw LamHostError.invalidRequest("open_view_field 'spacing' values must be finite and > 0")
+                }
+            }
+            sxD = vals[0]
+            syD = vals[1]
+            szD = vals.count >= 3 ? vals[2] : 1.0
+        }
+        // Normalize spacing relative to max spacing in f64 before casting to Float so sub-micron or km scales keep exact aspect ratios
+        let maxSp = max(sxD, max(syD, szD))
+        let sx = Float(sxD / maxSp)
+        let sy = Float(syD / maxSp)
+        let sz = Float(szD / maxSp)
 
-        // Auto-range [vmin, vmax] if omitted
-        var vminArg = (args["min"] as? NSNumber)?.doubleValue
-        var vmaxArg = (args["max"] as? NSNumber)?.doubleValue
+        // Validate explicit min/max and auto-range any omitted bound
+        let explicitMin = (args["min"] as? NSNumber)?.doubleValue
+        let explicitMax = (args["max"] as? NSNumber)?.doubleValue
+        if let lo = explicitMin, !lo.isFinite {
+            throw LamHostError.invalidRequest("open_view_field 'min' must be finite")
+        }
+        if let hi = explicitMax, !hi.isFinite {
+            throw LamHostError.invalidRequest("open_view_field 'max' must be finite")
+        }
+        if let lo = explicitMin, let hi = explicitMax, lo >= hi {
+            throw LamHostError.invalidRequest("open_view_field 'min' (\(lo)) must be strictly less than 'max' (\(hi))")
+        }
+
+        var vminArg = explicitMin
+        var vmaxArg = explicitMax
         if vminArg == nil || vmaxArg == nil {
             let (autoMin, autoMax) = computeFieldRange(
                 bufferID: bufId,
@@ -555,10 +586,21 @@ extension StageController {
         }
         var vmin = vminArg ?? 0.0
         var vmax = vmaxArg ?? 1.0
-        if !vmin.isFinite { vmin = 0.0 }
-        if !vmax.isFinite { vmax = 1.0 }
+        if vmin >= vmax {
+            if explicitMin != nil && explicitMax == nil {
+                vmax = vmin + 1.0
+            } else if explicitMax != nil && explicitMin == nil {
+                vmin = vmax - 1.0
+            } else {
+                vmin = 0.0
+                vmax = 1.0
+            }
+        }
         if abs(vmax - vmin) < 1e-12 {
             vmax = vmin + 1.0
+        }
+        guard Float(vmin).isFinite && Float(vmax).isFinite else {
+            throw LamHostError.invalidRequest("open_view_field range [\(vmin), \(vmax)] overflows Float32")
         }
 
         let uniforms: [Float]
@@ -625,7 +667,11 @@ extension StageController {
             subtitle = "orthoslice3d · \(nx)×\(ny)×\(nz) \(info.dtype)"
 
         case .heightfield3d:
-            let hScale = Float(max(0.005, (args["height_scale"] as? NSNumber)?.doubleValue ?? 0.35))
+            let hScaleD = (args["height_scale"] as? NSNumber)?.doubleValue ?? 0.35
+            guard hScaleD.isFinite && hScaleD > 0 else {
+                throw LamHostError.invalidRequest("open_view_field 'height_scale' must be finite and > 0")
+            }
+            let hScale = Float(max(0.005, hScaleD))
             let sliceZ = Float(min(1.0, max(0.0, (args["slice"] as? NSNumber)?.doubleValue ?? 0.5)))
             uniforms = [hScale, Float(vmin), Float(vmax), sliceZ, Float(nx), Float(ny), Float(nz), sx, sy]
             if let c = StageControlSpec.parse([
@@ -674,7 +720,7 @@ extension StageController {
         let reqId = args["id"] as? String
         let explicitTitle = (args["title"] as? String) ?? (args["hud"] as? [String: Any])?["title"] as? String
         let winTitle = explicitTitle ?? "\(mode.rawValue): \(bufId)"
-        let hudColorbarCmap: String = (colormap == .ocean) ? "viridis" : colormap.rawValue
+        let hudColorbarCmap: String = colormap.rawValue
         let cbLabel = (args["colorbar_label"] as? String) ?? (components == 3 ? "\(compStr)" : info.dtype)
 
         var hud: StageHudSpec
@@ -733,9 +779,7 @@ extension StageController {
 
         renderer.setShader(compiled, camera: explicitCam, hud: hud)
         let attachControls = (args["controls"] as? Bool) ?? true
-        if attachControls && !controlSpecs.isEmpty {
-            renderer.setControls(controlSpecs)
-        }
+        renderer.setControls(attachControls ? controlSpecs : [])
 
         return .json([
             "id": renderer.id,
@@ -778,6 +822,7 @@ extension StageController {
             isF64 ? f64![idx] : Double(f32![idx])
         }
 
+        var foundFinite = false
         var lo = Double.greatestFiniteMagnitude
         var hi = -Double.greatestFiniteMagnitude
         var i = 0
@@ -797,12 +842,13 @@ extension StageController {
                 v = readAt(i)
             }
             if v.isFinite {
+                foundFinite = true
                 if v < lo { lo = v }
                 if v > hi { hi = v }
             }
             i += step
         }
-        if !lo.isFinite || !hi.isFinite { return (0.0, 1.0) }
+        if !foundFinite || !lo.isFinite || !hi.isFinite || lo > hi { return (0.0, 1.0) }
         if abs(hi - lo) < 1e-12 { return (lo, lo + 1.0) }
         return (lo, hi)
     }
@@ -820,17 +866,52 @@ extension StageController {
                   let kernel = c["kernel"] as? String, !kernel.isEmpty else {
                 throw LamHostError.invalidRequest("run_batch calls[\(idx)] requires 'bundle' and 'kernel'")
             }
-            let backend = (c["backend"] as? String).flatMap(LamBackend.init(rawValue:)) ?? .metal
-            var dims: [String: Int32] = [:]
-            if let rawDims = c["dims"] as? [String: NSNumber] {
-                for (k, v) in rawDims { dims[k] = v.int32Value }
+            let backend: LamBackend
+            if let rawB = c["backend"] {
+                guard let bStr = rawB as? String, let parsed = LamBackend(rawValue: bStr) else {
+                    throw LamHostError.invalidRequest("run_batch calls[\(idx)] 'backend' must be 'metal' or 'c'")
+                }
+                backend = parsed
+            } else {
+                backend = .metal
             }
-            let inputs = c["inputs"] as? [String: Any] ?? [:]
-            let outBufs = c["out"] as? [String: String] ?? [:]
+            var dims: [String: Int32] = [:]
+            if let rawDimsObj = c["dims"] {
+                guard let rawDims = rawDimsObj as? [String: Any] else {
+                    throw LamHostError.invalidRequest("run_batch calls[\(idx)] 'dims' must be an object mapping dim names to integers")
+                }
+                for (k, v) in rawDims {
+                    guard let num = v as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
+                        throw LamHostError.invalidRequest("run_batch calls[\(idx)] dims['\(k)'] must be an integer")
+                    }
+                    dims[k] = num.int32Value
+                }
+            }
+            let inputs: [String: Any]
+            if let rawIn = c["inputs"] {
+                guard let inDict = rawIn as? [String: Any] else {
+                    throw LamHostError.invalidRequest("run_batch calls[\(idx)] 'inputs' must be an object")
+                }
+                inputs = inDict
+            } else {
+                inputs = [:]
+            }
+            var outBufs: [String: String] = [:]
+            if let rawOutObj = c["out"] {
+                guard let rawOut = rawOutObj as? [String: Any] else {
+                    throw LamHostError.invalidRequest("run_batch calls[\(idx)] 'out' must be an object mapping output keys to buffer IDs")
+                }
+                for (k, v) in rawOut {
+                    guard let bid = v as? String, !bid.isEmpty else {
+                        throw LamHostError.invalidRequest("run_batch calls[\(idx)] out['\(k)'] must be a non-empty buffer ID string")
+                    }
+                    outBufs[k] = bid
+                }
+            }
             reqs.append(LamCallRequest(bundle: bundle, kernel: kernel, backend: backend, dims: dims, inputs: inputs, outBuffers: outBufs))
         }
+        defer { views.markAllNeedsComposite() }
         let results = try await executor.batch(reqs)
-        views.markAllNeedsComposite()
         var outList: [[String: Any]] = []
         outList.reserveCapacity(results.count)
         var totalGpuMs = 0.0
@@ -886,8 +967,16 @@ extension StageController {
         return .json(res.toDictionary())
     }
 
-    private func handleResetOptimizer(_ args: [String: Any]) -> StageToolResult {
-        let id = (args["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    private func handleResetOptimizer(_ args: [String: Any]) throws -> StageToolResult {
+        let id: String?
+        if let rawId = args["id"] {
+            guard let str = rawId as? String, !str.isEmpty else {
+                throw LamHostError.invalidRequest("reset_optimizer 'id' must be a non-empty string when provided")
+            }
+            id = str
+        } else {
+            id = nil
+        }
         let cleared = optimizers.reset(id: id)
         return .json(["cleared": cleared, "id": id ?? "all"])
     }

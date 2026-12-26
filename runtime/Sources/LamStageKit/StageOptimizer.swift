@@ -97,6 +97,9 @@ public struct StageOptimizerStepResult: Sendable {
 public final class StageOptimizerStore: @unchecked Sendable {
     private struct State {
         var step: Int = 0
+        var method: String
+        var dtype: String
+        var paramBufferID: String
         var count: Int
         var m: [Double]
         var v: [Double]
@@ -142,6 +145,12 @@ public final class StageOptimizerStore: @unchecked Sendable {
         if let gc = cfg.gradClip, !(gc.isFinite && gc > 0) {
             throw LamHostError.invalidRequest("step_optimizer 'grad_clip' must be finite and > 0")
         }
+        if let lo = cfg.minVal, !lo.isFinite {
+            throw LamHostError.invalidRequest("step_optimizer 'min' must be finite")
+        }
+        if let hi = cfg.maxVal, !hi.isFinite {
+            throw LamHostError.invalidRequest("step_optimizer 'max' must be finite")
+        }
         if let lo = cfg.minVal, let hi = cfg.maxVal, lo > hi {
             throw LamHostError.invalidRequest("step_optimizer 'min' (\(lo)) cannot exceed 'max' (\(hi))")
         }
@@ -185,19 +194,61 @@ public final class StageOptimizerStore: @unchecked Sendable {
             try readDoubles(bufferID: $0, count: n, isF64: isF64, buffers: buffers)
         }
 
-        var gradSqSum = 0.0
+        // Validate bound buffers are finite and per-element merged bounds satisfy lo <= hi BEFORE mutating state.
+        var elemMin = [Double?](repeating: cfg.minVal, count: n)
+        var elemMax = [Double?](repeating: cfg.maxVal, count: n)
+        if let minBufVals {
+            for i in 0..<n {
+                let bLo = minBufVals[i]
+                guard bLo.isFinite else {
+                    throw LamHostError.invalidRequest("step_optimizer 'min_buffer' contains non-finite value at index \(i)")
+                }
+                elemMin[i] = elemMin[i].map { max($0, bLo) } ?? bLo
+            }
+        }
+        if let maxBufVals {
+            for i in 0..<n {
+                let bHi = maxBufVals[i]
+                guard bHi.isFinite else {
+                    throw LamHostError.invalidRequest("step_optimizer 'max_buffer' contains non-finite value at index \(i)")
+                }
+                elemMax[i] = elemMax[i].map { min($0, bHi) } ?? bHi
+            }
+        }
+        for i in 0..<n {
+            if let lo = elemMin[i], let hi = elemMax[i], lo > hi {
+                throw LamHostError.invalidRequest("step_optimizer effective lower bound (\(lo)) exceeds upper bound (\(hi)) at index \(i)")
+            }
+        }
+
+        // Scaled L2 norm avoids overflow to +Inf for large finite f64 gradients (|g| > 1e154).
+        var maxAbsGrad = 0.0
         var nonFinite = 0
         for g in grads {
             if !g.isFinite {
                 nonFinite += 1
             } else {
-                gradSqSum += g * g
+                let a = abs(g)
+                if a > maxAbsGrad { maxAbsGrad = a }
             }
         }
         guard nonFinite == 0 else {
             throw LamHostError.invalidRequest("step_optimizer aborted: grad_buffer '\(cfg.gradBufferID)' contains \(nonFinite) non-finite value(s)")
         }
-        let gradNorm = sqrt(gradSqSum)
+        let gradNorm: Double
+        if maxAbsGrad == 0.0 {
+            gradNorm = 0.0
+        } else {
+            var scaledSqSum = 0.0
+            for g in grads {
+                let s = g / maxAbsGrad
+                scaledSqSum += s * s
+            }
+            gradNorm = maxAbsGrad * sqrt(scaledSqSum)
+        }
+        guard gradNorm.isFinite else {
+            throw LamHostError.invalidRequest("step_optimizer aborted: gradient L2 norm overflowed to non-finite")
+        }
         let clipScale: Double
         if let gc = cfg.gradClip, gradNorm > gc, gradNorm > 0 {
             clipScale = gc / gradNorm
@@ -207,19 +258,51 @@ public final class StageOptimizerStore: @unchecked Sendable {
         let clippedGradNorm = gradNorm * clipScale
         let sign: Double = cfg.maximize ? -1.0 : 1.0
 
+        // Check Adam second-moment overflow (g * g) before mutating state
+        if method == "adam" {
+            let maxEff = maxAbsGrad * clipScale
+            guard (maxEff * maxEff).isFinite else {
+                throw LamHostError.invalidRequest("step_optimizer aborted: squared gradient overflows f64; pass 'grad_clip' to bound gradients")
+            }
+        }
+
         // Acquire COW writer on param buffer; abort cleanly on any failure before commit.
-        let (mtlBuf, _, didSwap) = try buffers.acquireWriter(id: cfg.paramBufferID, partial: true)
+        let needBytes = n * (isF64 ? 8 : 4)
+        let (mtlBuf, writerByteLen, didSwap) = try buffers.acquireWriter(id: cfg.paramBufferID, partial: true)
         var committed = false
         defer {
             if !committed {
                 buffers.abortWriter(id: cfg.paramBufferID)
             }
         }
+        guard writerByteLen >= needBytes else {
+            throw LamHostError.invalidRequest("param_buffer '\(cfg.paramBufferID)' has \(writerByteLen)B, need \(needBytes)B")
+        }
+
+        let rawPtr = mtlBuf.contents()
+        let f64Ptr = isF64 ? rawPtr.assumingMemoryBound(to: Double.self) : nil
+        let f32Ptr = isF64 ? nil : rawPtr.assumingMemoryBound(to: Float.self)
+
+        // Pre-validate existing parameters are finite before mutating optimizer moment state.
+        for i in 0..<n {
+            let p = isF64 ? f64Ptr![i] : Double(f32Ptr![i])
+            guard p.isFinite else {
+                throw LamHostError.invalidRequest("step_optimizer aborted: param_buffer '\(cfg.paramBufferID)' contains non-finite value at index \(i)")
+            }
+        }
 
         lock.lock()
         var st = states[cfg.id]
-        if cfg.reset || st == nil || st!.count != n {
-            st = State(step: 0, count: n, m: [Double](repeating: 0.0, count: n), v: [Double](repeating: 0.0, count: n))
+        if cfg.reset || st == nil || st!.count != n || st!.method != method || st!.dtype != pInfo.dtype || st!.paramBufferID != cfg.paramBufferID {
+            st = State(
+                step: 0,
+                method: method,
+                dtype: pInfo.dtype,
+                paramBufferID: cfg.paramBufferID,
+                count: n,
+                m: [Double](repeating: 0.0, count: n),
+                v: [Double](repeating: 0.0, count: n)
+            )
         }
         var state = st!
         state.step += 1
@@ -229,18 +312,17 @@ public final class StageOptimizerStore: @unchecked Sendable {
         let bc1 = 1.0 - pow(b1, t)
         let bc2 = 1.0 - pow(b2, t)
 
-        var updateSqSum = 0.0
+        var newParams = [Double](repeating: 0.0, count: n)
+        var diffs = [Double](repeating: 0.0, count: n)
+        var maxAbsDiff = 0.0
         var pMin = Double.greatestFiniteMagnitude
         var pMax = -Double.greatestFiniteMagnitude
         var clampedCount = 0
 
-        let rawPtr = mtlBuf.contents()
-        let f64Ptr = isF64 ? rawPtr.assumingMemoryBound(to: Double.self) : nil
-        let f32Ptr = isF64 ? nil : rawPtr.assumingMemoryBound(to: Float.self)
-
         for i in 0..<n {
             let oldP = isF64 ? f64Ptr![i] : Double(f32Ptr![i])
             let g = grads[i] * clipScale * sign
+            let decayStep = cfg.weightDecay > 0 ? cfg.lr * cfg.weightDecay * oldP : 0.0
             let delta: Double
             if method == "adam" {
                 let m = b1 * state.m[i] + (1.0 - b1) * g
@@ -250,35 +332,25 @@ public final class StageOptimizerStore: @unchecked Sendable {
                 let mHat = m / max(1e-30, bc1)
                 let vHat = v / max(1e-30, bc2)
                 let adamStep = cfg.lr * mHat / (sqrt(vHat) + cfg.eps)
-                let decayStep = cfg.weightDecay > 0 ? cfg.lr * cfg.weightDecay * oldP : 0.0
                 delta = -(adamStep + decayStep)
             } else {
-                // Projected SGD (with momentum = beta1 if beta1 > 0)
-                let gEff = g + cfg.weightDecay * oldP
+                // Projected SGD with decoupled weight decay (and optional momentum = beta1)
                 if b1 > 0 {
-                    let m = b1 * state.m[i] + gEff
+                    let m = b1 * state.m[i] + g
                     state.m[i] = m
-                    delta = -cfg.lr * m
+                    delta = -(cfg.lr * m + decayStep)
                 } else {
-                    delta = -cfg.lr * gEff
+                    delta = -(cfg.lr * g + decayStep)
                 }
             }
 
             var newP = oldP + delta
-            var lo: Double? = cfg.minVal
-            if let bLo = minBufVals?[i], bLo.isFinite {
-                lo = lo.map { max($0, bLo) } ?? bLo
-            }
-            var hi: Double? = cfg.maxVal
-            if let bHi = maxBufVals?[i], bHi.isFinite {
-                hi = hi.map { min($0, bHi) } ?? bHi
-            }
             var clamped = false
-            if let lo, newP < lo {
+            if let lo = elemMin[i], newP < lo {
                 newP = lo
                 clamped = true
             }
-            if let hi, newP > hi {
+            if let hi = elemMax[i], newP > hi {
                 newP = hi
                 clamped = true
             }
@@ -286,22 +358,49 @@ public final class StageOptimizerStore: @unchecked Sendable {
 
             let actualP: Double
             if isF64 {
-                f64Ptr![i] = newP
+                guard newP.isFinite else {
+                    lock.unlock()
+                    throw LamHostError.invalidRequest("step_optimizer aborted: updated parameter overflowed to non-finite at index \(i)")
+                }
                 actualP = newP
             } else {
                 let f = Float(newP)
-                f32Ptr![i] = f
+                guard f.isFinite else {
+                    lock.unlock()
+                    throw LamHostError.invalidRequest("step_optimizer aborted: updated f32 parameter overflowed to non-finite at index \(i)")
+                }
                 actualP = Double(f)
             }
+            newParams[i] = actualP
             let diff = actualP - oldP
-            updateSqSum += diff * diff
+            diffs[i] = diff
+            let ad = abs(diff)
+            if ad > maxAbsDiff { maxAbsDiff = ad }
             if actualP < pMin { pMin = actualP }
             if actualP > pMax { pMax = actualP }
         }
 
+        // All elements validated finite: write updated parameters & persist optimizer state.
+        if isF64 {
+            for i in 0..<n { f64Ptr![i] = newParams[i] }
+        } else {
+            for i in 0..<n { f32Ptr![i] = Float(newParams[i]) }
+        }
         states[cfg.id] = state
         let stepNum = state.step
         lock.unlock()
+
+        let updateNorm: Double
+        if maxAbsDiff == 0.0 {
+            updateNorm = 0.0
+        } else {
+            var sSum = 0.0
+            for d in diffs {
+                let s = d / maxAbsDiff
+                sSum += s * s
+            }
+            updateNorm = maxAbsDiff * sqrt(sSum)
+        }
 
         let newVersion = buffers.commitWriter(id: cfg.paramBufferID, buffer: mtlBuf, didSwap: didSwap)
         committed = true
@@ -316,7 +415,7 @@ public final class StageOptimizerStore: @unchecked Sendable {
             version: newVersion,
             gradNorm: gradNorm,
             clippedGradNorm: clippedGradNorm,
-            updateNorm: sqrt(updateSqSum),
+            updateNorm: updateNorm,
             paramMin: pMin,
             paramMax: pMax,
             clampedCount: clampedCount

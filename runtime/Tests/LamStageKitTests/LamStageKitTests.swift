@@ -1452,12 +1452,12 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertFalse(snapRes.isError, snapRes.content.first?.text ?? "")
         XCTAssertEqual(snapRes.content.count, 2)
 
-        // Export GPU triangle buffer directly to binary STL — including "solid " header sanitization
+        // Export GPU triangle buffer directly to binary STL — including "solid" / "SolidWorks" / leading newline header sanitization
         let stlPath = tmp.appendingPathComponent("tetra.stl").path
         let expRes = await controller.callTool(name: "export_stl", arguments: [
             "buffer": triBufId,
             "path": stlPath,
-            "header": "solid sneaky header",
+            "header": "\nSolidWorks Export",
         ])
         XCTAssertFalse(expRes.isError, expRes.content.first?.text ?? "")
         let expObj = try parseJSONText(expRes)
@@ -1603,6 +1603,61 @@ final class LamStageKitTests: XCTestCase {
         let resetRes = await controller.callTool(name: "reset_optimizer", arguments: ["id": "adam_box"])
         XCTAssertFalse(resetRes.isError)
         XCTAssertEqual(try parseJSONText(resetRes)["cleared"] as? Int, 1)
+
+        // 4. Reject empty string reset_optimizer id, invalid run_batch backend/dims, and test f32 SGD + grad_clip + per-element bounds + huge f64 grad norm
+        let badReset = await controller.callTool(name: "reset_optimizer", arguments: ["id": ""])
+        XCTAssertTrue(badReset.isError)
+        let badBackend = await controller.callTool(name: "run_batch", arguments: ["calls": [["bundle": "opt_mod", "kernel": "scale_buf", "backend": "cpu"]]])
+        XCTAssertTrue(badBackend.isError)
+        let badDims = await controller.callTool(name: "run_batch", arguments: ["calls": [["bundle": "opt_mod", "kernel": "scale_buf", "dims": ["N": "four"]]]])
+        XCTAssertTrue(badDims.isError)
+
+        // f32 SGD with grad_clip and per-element min_buffer/max_buffer
+        let p32Alloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f32", "length": 3])
+        let g32Alloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f32", "length": 3])
+        let lo32Alloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f32", "length": 3])
+        let hi32Alloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f32", "length": 3])
+        let p32Id = try XCTUnwrap(try parseJSONText(p32Alloc)["id"] as? String)
+        let g32Id = try XCTUnwrap(try parseJSONText(g32Alloc)["id"] as? String)
+        let lo32Id = try XCTUnwrap(try parseJSONText(lo32Alloc)["id"] as? String)
+        let hi32Id = try XCTUnwrap(try parseJSONText(hi32Alloc)["id"] as? String)
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": p32Id, "values": [0.0, 0.0, 0.0]])
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": g32Id, "values": [30.0, -40.0, 0.0]]) // norm=50
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": lo32Id, "values": [-0.5, -1.0, -1.0]])
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": hi32Id, "values": [1.0, 0.6, 1.0]])
+
+        let sgdStep = await controller.callTool(name: "step_optimizer", arguments: [
+            "id": "sgd32", "method": "sgd", "param_buffer": p32Id, "grad_buffer": g32Id,
+            "lr": 1.0, "grad_clip": 1.0, "min_buffer": lo32Id, "max_buffer": hi32Id,
+        ])
+        XCTAssertFalse(sgdStep.isError, sgdStep.content.first?.text ?? "")
+        let sgdObj = try parseJSONText(sgdStep)
+        XCTAssertEqual((sgdObj["clippedGradNorm"] as? Double) ?? -1, 1.0, accuracy: 1e-6)
+        let p32Read = await controller.callTool(name: "read_buffer", arguments: ["id": p32Id, "count": 3])
+        let p32Vals = try XCTUnwrap((try parseJSONText(p32Read)["values"] as? [NSNumber])?.map(\.doubleValue))
+        // clipped grad = [0.6, -0.8, 0] -> unclamped [-0.6, 0.8, 0] -> clamped [-0.5, 0.6, 0]
+        XCTAssertEqual(p32Vals[0], -0.5, accuracy: 1e-5)
+        XCTAssertEqual(p32Vals[1], 0.6, accuracy: 1e-5)
+
+        // Reject contradictory per-element bounds (min_buffer[0] > max_buffer[0])
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": lo32Id, "values": [2.0, -1.0, -1.0]])
+        let invBounds = await controller.callTool(name: "step_optimizer", arguments: [
+            "id": "sgd32", "method": "sgd", "param_buffer": p32Id, "grad_buffer": g32Id,
+            "min_buffer": lo32Id, "max_buffer": hi32Id,
+        ])
+        XCTAssertTrue(invBounds.isError, "Contradictory per-element bounds must be rejected")
+
+        // Huge finite f64 gradients (1e200) must not produce NaN clippedGradNorm
+        let hugeGAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f64", "length": 4])
+        let hugeG = try XCTUnwrap(try parseJSONText(hugeGAlloc)["id"] as? String)
+        var hugeVals: [Double] = [1e200, -1e200, 0.0, 0.0]
+        _ = try controller.buffers.writeBytes(id: hugeG, offset: 0, data: Data(bytes: &hugeVals, count: 4 * 8))
+        let hugeStep = await controller.callTool(name: "step_optimizer", arguments: [
+            "id": "huge_adam", "param_buffer": pId, "grad_buffer": hugeG, "lr": 0.01, "grad_clip": 1.0,
+        ])
+        XCTAssertFalse(hugeStep.isError, hugeStep.content.first?.text ?? "")
+        let hugeObj = try parseJSONText(hugeStep)
+        XCTAssertEqual((hugeObj["clippedGradNorm"] as? Double) ?? -1, 1.0, accuracy: 1e-9)
     }
 
     func testDescribeSolverAndMcpResourcesPrompts() async throws {
@@ -1620,16 +1675,20 @@ final class LamStageKitTests: XCTestCase {
         let compRes = await controller.callTool(name: "compile_lay", arguments: ["bundle": "custom_phys", "source": laySrc])
         XCTAssertFalse(compRes.isError, compRes.content.first?.text ?? "")
 
-        // 1. describe_solver overview + curated guide + live bundle introspection
+        // 1. describe_solver overview + curated guides (all 25 bundled plugins) + live bundle introspection
         let catRes = await controller.callTool(name: "describe_solver", arguments: [:])
         let catObj = try parseJSONText(catRes)
         let guides = try XCTUnwrap(catObj["availableGuides"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(guides.count, 15)
+        XCTAssertEqual(guides.count, 25)
 
         let propRes = await controller.callTool(name: "describe_solver", arguments: ["bundle": "prop_vlm_grad"])
         let propObj = try parseJSONText(propRes)
         let propGuide = try XCTUnwrap(propObj["guide"] as? [String: Any])
         XCTAssertEqual(propGuide["bundle"] as? String, "prop_vlm_grad")
+
+        let bakeRes = await controller.callTool(name: "describe_solver", arguments: ["bundle": "sdf_mesh_bake"])
+        let bakeGuide = try XCTUnwrap(try parseJSONText(bakeRes)["guide"] as? [String: Any])
+        XCTAssertTrue(((bakeGuide["title"] as? String) ?? "").contains("Triangle-Mesh to Two-Level SDF"))
 
         let customRes = await controller.callTool(name: "describe_solver", arguments: ["bundle": "custom_phys"])
         let customObj = try parseJSONText(customRes)
@@ -1678,6 +1737,14 @@ final class LamStageKitTests: XCTestCase {
         let promptText = try XCTUnwrap((msgs.first?["content"] as? [String: Any])?["text"] as? String)
         XCTAssertTrue(promptText.contains("8500"))
         XCTAssertTrue(promptText.contains("750"))
+
+        // Missing required prompt arguments must return JSON-RPC -32602 error
+        let badPromptRaw = await server.handleMessage([
+            "jsonrpc": "2.0", "id": 7, "method": "prompts/get",
+            "params": ["name": "inspect-3d-field", "arguments": ["buffer_id": "buf_1"]],
+        ])
+        let badPromptErr = try XCTUnwrap((try XCTUnwrap(badPromptRaw))["error"] as? [String: Any])
+        XCTAssertEqual(badPromptErr["code"] as? Int, -32602)
     }
 
     func testOpenViewFieldSlice2DOrtho3DAndHeightfield3D() async throws {
@@ -1791,15 +1858,15 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertFalse(hfSnap.isError, hfSnap.content.first?.text ?? "")
         XCTAssertEqual(hfSnap.content.count, 2)
 
-        // 3. 3D vec3f32 vector buffer -> tests magnitude mode
+        // 3. 3D vec3f64 vector buffer + layout='xyz' + component='z'
         let vn = 8
-        var vecVals: [Float] = []
+        var vecVals: [Double] = []
         vecVals.reserveCapacity(vn * vn * vn * 3)
         for i in 0..<(vn * vn * vn) {
-            let f = Float(i) / Float(vn * vn * vn)
+            let f = Double(i) / Double(vn * vn * vn)
             vecVals.append(contentsOf: [f, 0.5 * f, 1.0 - f])
         }
-        let vecAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "vec3f32", "length": vn * vn * vn])
+        let vecAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "vec3f64", "length": vn * vn * vn])
         let vecId = try XCTUnwrap(try parseJSONText(vecAlloc)["id"] as? String)
         _ = try controller.buffers.writeBytes(id: vecId, offset: 0, data: vecVals.withUnsafeBytes { Data($0) })
         let vecRes = await controller.callTool(name: "open_view_field", arguments: [
@@ -1807,8 +1874,42 @@ final class LamStageKitTests: XCTestCase {
             "buffer": vecId,
             "dims": [vn, vn, vn],
             "mode": "slice2d",
-            "component": "magnitude",
+            "layout": "xyz",
+            "component": "z",
         ])
         XCTAssertFalse(vecRes.isError, vecRes.content.first?.text ?? "")
+
+        // 4. Edge cases: all-NaN buffer falls back cleanly to [0, 1]; nx==1 heightfield3d rejected; inverted min>=max rejected;
+        //    reusing an orthoslice3d view with 2D slice2d or controls:false clears stale sliders.
+        let nanBufAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f64", "length": 16])
+        let nanBufId = try XCTUnwrap(try parseJSONText(nanBufAlloc)["id"] as? String)
+        let allNaN = [Double](repeating: .nan, count: 16)
+        _ = try controller.buffers.writeBytes(id: nanBufId, offset: 0, data: allNaN.withUnsafeBytes { Data($0) })
+        let nanFieldRes = await controller.callTool(name: "open_view_field", arguments: [
+            "id": "field_nan", "buffer": nanBufId, "dims": [4, 4], "mode": "slice2d",
+        ])
+        XCTAssertFalse(nanFieldRes.isError, nanFieldRes.content.first?.text ?? "")
+        let nanFieldObj = try parseJSONText(nanFieldRes)
+        XCTAssertEqual((nanFieldObj["min"] as? Double) ?? -1, 0.0, accuracy: 1e-9)
+        XCTAssertEqual((nanFieldObj["max"] as? Double) ?? -1, 1.0, accuracy: 1e-9)
+
+        let badHf = await controller.callTool(name: "open_view_field", arguments: [
+            "buffer": nanBufId, "dims": [1, 16], "mode": "heightfield3d",
+        ])
+        XCTAssertTrue(badHf.isError, "heightfield3d must reject nx < 2")
+
+        let invRange = await controller.callTool(name: "open_view_field", arguments: [
+            "buffer": hfId, "dims": [wN, wN], "mode": "slice2d", "min": 5.0, "max": 2.0,
+        ])
+        XCTAssertTrue(invRange.isError, "Inverted min >= max must be rejected")
+
+        // Reuse 'field_ortho' (had 3 sliders) with 2D slice2d (0 sliders): stale sliders must be cleared!
+        let reuseRes = await controller.callTool(name: "open_view_field", arguments: [
+            "id": "field_ortho", "buffer": hfId, "dims": [wN, wN], "mode": "slice2d",
+        ])
+        XCTAssertFalse(reuseRes.isError, reuseRes.content.first?.text ?? "")
+        let orthoStateRes = await controller.callTool(name: "get_view_state", arguments: ["id": "field_ortho"])
+        let orthoControls = try XCTUnwrap(try parseJSONText(orthoStateRes)["controls"] as? [[String: Any]])
+        XCTAssertTrue(orthoControls.isEmpty, "Reusing orthoslice3d view as 2D slice2d must clear previous sliders")
     }
 }

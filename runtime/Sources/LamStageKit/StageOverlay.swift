@@ -421,6 +421,19 @@ public enum StageOverlayRenderer {
         case "grayscale", "gray":
             let g = CGFloat(t)
             return (g, g, g)
+        case "ocean":
+            let stops: [(Double, Double, Double)] = [
+                (0.02, 0.08, 0.20),
+                (0.04, 0.28, 0.52),
+                (0.11, 0.58, 0.72),
+                (0.62, 0.87, 0.92),
+                (0.96, 0.98, 1.00),
+            ]
+            let scaled = t * 4.0
+            let i = min(3, Int(scaled))
+            let f = scaled - Double(i)
+            let a = stops[i], b = stops[i + 1]
+            return (CGFloat(a.0 + (b.0 - a.0) * f), CGFloat(a.1 + (b.1 - a.1) * f), CGFloat(a.2 + (b.2 - a.2) * f))
         case "turbo":
             let r = max(0, min(1, 0.1357 + t * (4.6154 + t * (-42.6603 + t * (132.1311 + t * (-152.9424 + t * 59.2864))))))
             let g = max(0, min(1, 0.0914 + t * (2.1942 + t * (4.8430 + t * (-14.1850 + t * (4.2773 + t * 2.8296))))))

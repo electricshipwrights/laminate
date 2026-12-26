@@ -294,19 +294,23 @@ public final class StageMCPServer: @unchecked Sendable {
                 return errorResponse(id: id, code: -32602, message: "prompts/get requires 'name'")
             }
             let promptArgs = params["arguments"] as? [String: Any] ?? [:]
-            guard let rendered = StageSolverGuides.renderPrompt(name: promptName, arguments: promptArgs) else {
-                return errorResponse(id: id, code: -32602, message: "Unknown prompt: \(promptName)")
+            switch StageSolverGuides.renderPrompt(name: promptName, arguments: promptArgs) {
+            case .ok(let description, let text):
+                return okResponse(id: id, result: [
+                    "description": description,
+                    "messages": [[
+                        "role": "user",
+                        "content": [
+                            "type": "text",
+                            "text": text,
+                        ],
+                    ]],
+                ])
+            case .missingArguments(let p, let missing):
+                return errorResponse(id: id, code: -32602, message: "Prompt '\(p)' missing required argument(s): \(missing.joined(separator: ", "))")
+            case .unknownPrompt(let p):
+                return errorResponse(id: id, code: -32602, message: "Unknown prompt: \(p)")
             }
-            return okResponse(id: id, result: [
-                "description": rendered.description,
-                "messages": [[
-                    "role": "user",
-                    "content": [
-                        "type": "text",
-                        "text": rendered.text,
-                    ],
-                ]],
-            ])
 
         default:
             return id.map { errorResponse(id: $0, code: -32601, message: "Method not found: \(method)") }

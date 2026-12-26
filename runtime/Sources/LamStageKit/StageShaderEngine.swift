@@ -161,6 +161,7 @@ public final class StageShaderEngine: @unchecked Sendable {
         source: String,
         entry: String = "shade",
         raw: Bool = false,
+        fastMath: Bool = true,
         bufferIDs: [String] = [],
         uniforms: [Float] = [],
         toneMap: StageToneMapMode = .aces,
@@ -175,7 +176,7 @@ public final class StageShaderEngine: @unchecked Sendable {
         let fullSource = needsPrelude ? (lamStageShaderPrelude + source) : source
 
         let opts = MTLCompileOptions()
-        opts.mathMode = .fast
+        opts.mathMode = fastMath ? .fast : .safe
         let lib: MTLLibrary
         do {
             lib = try device.makeLibrary(source: fullSource, options: opts)
