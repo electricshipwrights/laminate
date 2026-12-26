@@ -6382,44 +6382,77 @@ func extractFusedZeroDRAMView(vw *LayBufView, seq *int) extractedViewPipeline {
 		}
 
 	case LayViewZip:
-		if vw.ElemShape.TupleArity > 2 {
+		isExplicitFlatTuple := vw.ElemShape.TupleArity >= 2
+		arity := vw.ElemShape.TupleArity
+		if arity < 2 {
+			arity = 2
+		}
+		children := make([]*LayBufView, 0, arity)
+		cur := vw
+		for i := 0; i < arity-1 && cur != nil && cur.Kind == LayViewZip && cur.Left != nil && cur.Right != nil; i++ {
+			children = append(children, cur.Left)
+			cur = cur.Right
+		}
+		if cur == nil || len(children) != arity-1 {
 			return extractedViewPipeline{baseView: vw}
 		}
-		leftP := extractFusedZeroDRAMView(vw.Left, seq)
-		rightP := extractFusedZeroDRAMView(vw.Right, seq)
-		if !leftP.hasMap && !rightP.hasMap {
+		children = append(children, cur)
+
+		pipes := make([]extractedViewPipeline, arity)
+		baseViews := make([]*LayBufView, arity)
+		anyMap := false
+		var hc []string
+		var hs []Shape
+		var bc []LayCapturedBuf
+		for i, ch := range children {
+			pipes[i] = extractFusedZeroDRAMView(ch, seq)
+			baseViews[i] = pipes[i].baseView
+			if pipes[i].hasMap {
+				anyMap = true
+				hc, hs, bc = mergeViewCaptures(hc, hs, bc, pipes[i].hostCaps, pipes[i].hostCapShapes, pipes[i].bufCaps)
+			}
+		}
+		if !anyMap {
 			return extractedViewPipeline{baseView: vw}
 		}
-		cleanZip := &LayBufView{
-			Kind:      LayViewZip,
-			ElemShape: TupleShape([]Shape{leftP.baseView.ElemShape, rightP.baseView.ElemShape}),
-			Dim:       vw.Dim,
-			Left:      leftP.baseView,
-			Right:     rightP.baseView,
+		var cleanZip *LayBufView
+		if !isExplicitFlatTuple {
+			cleanZip = &LayBufView{
+				Kind:      LayViewZip,
+				ElemShape: PairShape(baseViews[0].ElemShape, baseViews[1].ElemShape),
+				Dim:       vw.Dim,
+				Left:      baseViews[0],
+				Right:     baseViews[1],
+			}
+		} else {
+			var err error
+			cleanZip, err = zipLayBufViews(baseViews)
+			if err != nil {
+				return extractedViewPipeline{baseView: vw}
+			}
 		}
-		hc, hs, bc := mergeViewCaptures(
-			leftP.hostCaps, leftP.hostCapShapes, leftP.bufCaps,
-			rightP.hostCaps, rightP.hostCapShapes, rightP.bufCaps,
-		)
 		*seq++
 		zPar := fmt.Sprintf("_vzp_%d", *seq)
-		lVar := fmt.Sprintf("_vzl_%d", *seq)
-		rVar := fmt.Sprintf("_vzr_%d", *seq)
-		temps := []string{lVar, rVar}
-		asgns := []ast.AssignStmt{{TuplePat: []string{lVar, rVar}, Value: astIdent(zPar)}}
-		lRes := astIdent(lVar)
-		if leftP.hasMap {
-			lb := substIdentsInBody(leftP.body, map[string]ast.Expr{leftP.parName: astIdent(lVar)}, nil)
-			temps = append(temps, lb.Temps...)
-			asgns = append(asgns, lb.Assigns...)
-			lRes = lb.Result
+		slotVars := make([]string, arity)
+		for i := 0; i < arity; i++ {
+			slotVars[i] = fmt.Sprintf("_vzs_%d_%d", *seq, i)
 		}
-		rRes := astIdent(rVar)
-		if rightP.hasMap {
-			rb := substIdentsInBody(rightP.body, map[string]ast.Expr{rightP.parName: astIdent(rVar)}, nil)
-			temps = append(temps, rb.Temps...)
-			asgns = append(asgns, rb.Assigns...)
-			rRes = rb.Result
+		temps := append([]string(nil), slotVars...)
+		asgns := []ast.AssignStmt{{
+			TuplePat:         slotVars,
+			StrictTupleArity: isExplicitFlatTuple,
+			Value:            astIdent(zPar),
+		}}
+		resElems := make([]ast.Expr, arity)
+		for i, p := range pipes {
+			if p.hasMap {
+				pb := substIdentsInBody(p.body, map[string]ast.Expr{p.parName: astIdent(slotVars[i])}, nil)
+				temps = append(temps, pb.Temps...)
+				asgns = append(asgns, pb.Assigns...)
+				resElems[i] = pb.Result
+			} else {
+				resElems[i] = astIdent(slotVars[i])
+			}
 		}
 		return extractedViewPipeline{
 			baseView: cleanZip,
@@ -6428,7 +6461,7 @@ func extractFusedZeroDRAMView(vw *LayBufView, seq *int) extractedViewPipeline {
 			body: ast.Body{
 				Temps:   temps,
 				Assigns: asgns,
-				Result:  astTuple2(lRes, rRes),
+				Result:  astMakeTuple(resElems),
 			},
 			hostCaps:      hc,
 			hostCapShapes: hs,

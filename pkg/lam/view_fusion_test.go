@@ -739,3 +739,338 @@ kernel def companionStencilAndToBufs8[N](
 		}
 	}
 }
+
+func TestMultiArityViewZipZeroDRAMProjectionFusionAndDCE(t *testing.T) {
+	InitLamPrimitives()
+
+	const lamSrc = `
+package physics.multifuse
+
+case class Vec3(x, y, z)
+
+case class SdfSample(phi, gradPhi)
+
+case class Jet(v, d, dd) {
+  def sin = {
+    val s = v.sin
+    val c = v.cos
+    Jet(s, c * d, c * dd - s * d * d)
+  }
+  def exp = {
+    val e = v.exp
+    Jet(e, e * d, e * (dd + d * d))
+  }
+}
+
+def evalSdfSample(p, scale) = {
+  val sx = p.x * scale
+  val sy = p.y * scale
+  val sz = p.z * scale
+  val phi = sx.sin + sy.cos + sz * 0.25
+  // Heavy gradient math using sqrt/exp that must be DCE-sliced when only .phi is read:
+  val gx = (sx * sx + 1.0).sqrt * scale + (sy * 0.5).exp
+  val gy = (sy * sy + 1.0).sqrt * scale + (sz * 0.5).exp
+  val gz = (sz * sz + 1.0).sqrt * scale + (sx * 0.5).exp
+  SdfSample(phi, Vec3(gx, gy, gz))
+}
+
+def evalJetSample(x, camber) = {
+  val jx = Jet(x, 1.0, 0.0)
+  val s = jx.sin
+  val e = jx.exp
+  Jet(s.v + camber, s.d + e.d, s.dd + e.dd)
+}
+
+def heavyDeadMetric(w) =
+  (w * w + 1.5).sqrt + (w * 0.3).exp + (w * 1.7).sin * (w * 0.9).cos
+`
+
+	const laySrc = `
+package physics.multifuse
+
+case class SdfSample(phi: F64, gradPhi: Vec3[F64])
+
+def sampleSdfView[N](pts: View[Vec3[F64], N], scale: F64): View[SdfSample, N] =
+  pts.map { p => evalSdfSample(p, scale) }
+
+def sampleJetView[N](xs: View[F64, N], camber: F64): View[Jet[F64], N] =
+  xs.map { x => evalJetSample(x, camber) }
+
+@grad
+kernel def triFusedProjected[N](
+  pts: Buf[Vec3[F64], N],
+  xs: Buf[F64, N],
+  ws: Buf[F64, N],
+  scale: F64,
+  camber: F64,
+): Buf[F64, N] = {
+  val sdfV = sampleSdfView(pts.view, scale)
+  val jetV = sampleJetView(xs.view, camber)
+  val deadV = ws.view.map { w => heavyDeadMetric(w) }
+  View.zip(sdfV, jetV, deadV).map { (s, j, _) => s.phi + j.v }.toBuf
+}
+
+@grad
+kernel def triViewMapProjected[N](
+  pts: Buf[Vec3[F64], N],
+  xs: Buf[F64, N],
+  ws: Buf[F64, N],
+  scale: F64,
+  camber: F64,
+): Buf[F64, N] = {
+  val sdfV = sampleSdfView(pts.view, scale)
+  val jetV = sampleJetView(xs.view, camber)
+  val deadV = ws.view.map { w => heavyDeadMetric(w) }
+  View.map(sdfV, jetV, deadV) { (s, j, _) => s.phi + j.v }.toBuf
+}
+
+kernel def triFullUnprojected[N](
+  pts: Buf[Vec3[F64], N],
+  xs: Buf[F64, N],
+  ws: Buf[F64, N],
+  scale: F64,
+  camber: F64,
+): Buf[F64, N] = {
+  val sdfV = sampleSdfView(pts.view, scale)
+  val jetV = sampleJetView(xs.view, camber)
+  val deadV = ws.view.map { w => heavyDeadMetric(w) }
+  View.map(sdfV, jetV, deadV) { (s, j, d) =>
+    s.phi + s.gradPhi.x + s.gradPhi.y + s.gradPhi.z + j.v + j.d + j.dd + d
+  }.toBuf
+}
+
+@grad
+kernel def stencilSdfJet4WaySoA[N](
+  u: Buf[F64, N],
+  pts: Buf[Vec3[F64], N],
+  xs: Buf[F64, N],
+  ws: Buf[F64, N],
+  dims: (I32, I32, I32),
+  scale: F64,
+  camber: F64,
+): (Buf[F64, N], Buf[F64, N]) = {
+  val stV = u.stencil6(dims, Halo.Periodic)
+  val sdfV = sampleSdfView(pts.view, scale)
+  val jetV = sampleJetView(xs.view, camber)
+  val deadV = ws.view.map { w => heavyDeadMetric(w) }
+  View.map(stV, sdfV, jetV, deadV) { (st, s, j, _) =>
+    ((st.xp - st.xm) * s.phi, j.v)
+  }.toBufs
+}
+
+@grad
+kernel def zip16SharedNestedAndDiscardedFault[N](
+  a: Buf[F32, N],
+  b: Buf[F32, N],
+  c: Buf[F32, N],
+  zeroDiv: F32,
+  negVal: F32,
+): Buf[F32, N] = {
+  val shared = a.view.map { x =>
+    val t = x * 2.0f + 0.5f
+    t * 1.5f
+  }
+  val faultDead = b.view.map { y => (1.0f / zeroDiv) + negVal.sqrt + y.sin }
+  val nestedTail = c.view.zip(b.view.map { y => y * 0.25f })
+  val z16 = View.zip(
+    shared, faultDead, shared, faultDead,
+    faultDead, faultDead, faultDead, faultDead,
+    faultDead, faultDead, faultDead, faultDead,
+    faultDead, faultDead, faultDead, nestedTail,
+  )
+  z16.map { (s0, _, s2, _, _, _, _, _, _, _, _, _, _, _, _, tail) =>
+    s0 + s2 + tail._1 - tail._2
+  }.toBuf
+}
+`
+
+	c, err := ast.ParseScalaLayWithCompanion(lamSrc, laySrc)
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion failed: %v", err)
+	}
+	km := c.KernelMap()
+
+	vec3F64 := NominalShapeWithPrec("Vec3", "f64", nil, []string{"x", "y", "z"}, []Shape{
+		ScalarShape(KindFloat64), ScalarShape(KindFloat64), ScalarShape(KindFloat64),
+	})
+	mkPt := func(x, y, z float64) Value {
+		v, _ := ShapeVal(vec3F64, []Value{Float64Val(x), Float64Val(y), Float64Val(z)})
+		return v
+	}
+	ptsVal, _ := ArrayVal([]Value{
+		mkPt(0.2, -0.3, 0.4), mkPt(-0.5, 0.7, 0.1), mkPt(0.8, 0.2, -0.6), mkPt(0.1, 0.4, 0.3),
+		mkPt(-0.2, 0.5, -0.3), mkPt(0.6, -0.1, 0.2), mkPt(-0.4, -0.4, 0.7), mkPt(0.3, 0.1, -0.5),
+	})
+	xsVal, _ := ArrayVal([]Value{
+		Float64Val(0.4), Float64Val(-0.2), Float64Val(0.7), Float64Val(-0.6),
+		Float64Val(0.1), Float64Val(0.5), Float64Val(-0.3), Float64Val(0.25),
+	})
+	wsVal, _ := ArrayVal([]Value{
+		Float64Val(1.1), Float64Val(0.9), Float64Val(-0.5), Float64Val(0.3),
+		Float64Val(-0.8), Float64Val(0.4), Float64Val(1.2), Float64Val(-0.2),
+	})
+	uVal, _ := ArrayVal([]Value{
+		Float64Val(0.3), Float64Val(-0.4), Float64Val(0.8), Float64Val(0.1),
+		Float64Val(-0.7), Float64Val(0.5), Float64Val(0.2), Float64Val(-0.6),
+	})
+	dimsVal, _ := TupleVal([]Value{IntVal(2), IntVal(2), IntVal(2)})
+
+	// 1. 3-way View.zip & View.map projection fusion: 1 dispatch, 0 intermediates, >4x lower RawOps,
+	//    and zero `lam_sqrt64_safe` / `lam_exp64_safe` calls in generated C99!
+	planTriZip, err := LowerLayKernel(c, km["triFusedProjected"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(triFusedProjected): %v", err)
+	}
+	planTriMap, err := LowerLayKernel(c, km["triViewMapProjected"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(triViewMapProjected): %v", err)
+	}
+	planTriFull, err := LowerLayKernel(c, km["triFullUnprojected"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(triFullUnprojected): %v", err)
+	}
+	argsTri := []Value{ptsVal, xsVal, wsVal, Float64Val(1.2), Float64Val(0.15)}
+	outZip, statsZip, err := EvalLayKernelWithStats(planTriZip, argsTri)
+	if err != nil {
+		t.Fatalf("EvalLayKernelWithStats(triFusedProjected): %v", err)
+	}
+	outMap, statsMap, err := EvalLayKernelWithStats(planTriMap, argsTri)
+	if err != nil {
+		t.Fatalf("EvalLayKernelWithStats(triViewMapProjected): %v", err)
+	}
+	_, statsFull, err := EvalLayKernelWithStats(planTriFull, argsTri)
+	if err != nil {
+		t.Fatalf("EvalLayKernelWithStats(triFullUnprojected): %v", err)
+	}
+	if statsZip.Dispatches != 1 || statsMap.Dispatches != 1 {
+		t.Fatalf("expected 1 fused dispatch, got zip=%d map=%d", statsZip.Dispatches, statsMap.Dispatches)
+	}
+	if statsZip.RawOps != statsMap.RawOps {
+		t.Fatalf("expected identical RawOps for View.zip.map (%v) and View.map (%v)", statsZip.RawOps, statsMap.RawOps)
+	}
+	if statsFull.RawOps < 4.0*statsZip.RawOps {
+		t.Fatalf("expected >4x RawOps drop from slicing 3-way View.zip arms/fields: projected=%v vs full=%v",
+			statsZip.RawOps, statsFull.RawOps)
+	}
+	for i := range outZip.Elems {
+		if math.Abs(outZip.Elems[i].AsF64()-outMap.Elems[i].AsF64()) > 1e-15 {
+			t.Fatalf("elem %d mismatch: zip=%v vs map=%v", i, outZip.Elems[i].AsF64(), outMap.Elems[i].AsF64())
+		}
+	}
+
+	cTriZip, err := CompileLayKernel(c, km["triFusedProjected"], TargetC)
+	if err != nil {
+		t.Fatalf("CompileLayKernel(triFusedProjected, TargetC): %v", err)
+	}
+	cTriFull, err := CompileLayKernel(c, km["triFullUnprojected"], TargetC)
+	if err != nil {
+		t.Fatalf("CompileLayKernel(triFullUnprojected, TargetC): %v", err)
+	}
+	if got := strings.Count(cTriZip.Source, "lam_sqrt64_safe("); got != 1 {
+		t.Fatalf("expected multi-arity View.zip projection DCE to eliminate all lam_sqrt64_safe calls (want 1 preamble def, got %d)", got)
+	}
+	if gotFull := strings.Count(cTriFull.Source, "lam_sqrt64_safe("); gotFull <= 1 {
+		t.Fatalf("expected triFullUnprojected C99 to call lam_sqrt64_safe, got %d", gotFull)
+	}
+	if gotExp := strings.Count(cTriZip.Source, "lam_exp64("); gotExp != 1 {
+		t.Fatalf("expected multi-arity View.zip projection DCE to eliminate all lam_exp64 calls (want 1 preamble def, got %d)", gotExp)
+	}
+	if gotExpFull := strings.Count(cTriFull.Source, "lam_exp64("); gotExpFull <= 1 {
+		t.Fatalf("expected triFullUnprojected C99 to call lam_exp64, got %d", gotExpFull)
+	}
+
+	runScalaLay4Backends(t, planTriZip, nil, [][]Value{argsTri}, 1e-6, 1e-6)
+	runScalaLay4Backends(t, planTriMap, nil, [][]Value{argsTri}, 1e-6, 1e-6)
+
+	// 2. 4-way View.map composing 7-point `u.stencil6` + `SdfSample` + `Jet` + dead arm -> `.toBufs`:
+	plan4Way, err := LowerLayKernel(c, km["stencilSdfJet4WaySoA"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(stencilSdfJet4WaySoA): %v", err)
+	}
+	st4Static := ComputeLayStaticKernelStats(plan4Way)
+	if st4Static.MaxDispatches != 1 || len(st4Static.IntermediateBuffers) != 0 {
+		t.Fatalf("stencilSdfJet4WaySoA: expected 1 dispatch and 0 intermediates, got dispatches=%d inter=%v",
+			st4Static.MaxDispatches, st4Static.IntermediateBuffers)
+	}
+	c4Way, err := CompileLayKernel(c, km["stencilSdfJet4WaySoA"], TargetC)
+	if err != nil {
+		t.Fatalf("CompileLayKernel(stencilSdfJet4WaySoA, TargetC): %v", err)
+	}
+	if got := strings.Count(c4Way.Source, "lam_sqrt64_safe("); got != 1 {
+		t.Fatalf("expected stencilSdfJet4WaySoA DCE to eliminate all lam_sqrt64_safe calls (want 1 preamble def, got %d)", got)
+	}
+	plan4WayVJP, err := LowerLayKernel(c, km["stencilSdfJet4WaySoA.vjp"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(stencilSdfJet4WaySoA.vjp): %v", err)
+	}
+	for _, st := range plan4WayVJP.Stmts {
+		if st.Kind == LayStmtScatterAdd {
+			t.Fatalf("expected 0 scatterAdd stages in stencilSdfJet4WaySoA.vjp")
+		}
+	}
+	args4Way := []Value{uVal, ptsVal, xsVal, wsVal, dimsVal, Float64Val(1.2), Float64Val(0.15)}
+	runScalaLay4Backends(t, plan4Way, nil, [][]Value{args4Way}, 1e-6, 1e-6)
+
+	// 3. 16-way View.zip with shared mapped arm, nested tuple in slot 16, and discarded G6 fault (`zeroDiv = 0.0f`):
+	plan16, err := LowerLayKernel(c, km["zip16SharedNestedAndDiscardedFault"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(zip16SharedNestedAndDiscardedFault): %v", err)
+	}
+	st16Static := ComputeLayStaticKernelStats(plan16)
+	if st16Static.MaxDispatches != 1 || len(st16Static.IntermediateBuffers) != 0 {
+		t.Fatalf("zip16SharedNestedAndDiscardedFault: expected 1 dispatch and 0 intermediates, got dispatches=%d inter=%v",
+			st16Static.MaxDispatches, st16Static.IntermediateBuffers)
+	}
+	a32, _ := ArrayVal([]Value{FloatVal(1.0), FloatVal(-2.0), FloatVal(0.5), FloatVal(3.0)})
+	b32, _ := ArrayVal([]Value{FloatVal(4.0), FloatVal(-8.0), FloatVal(2.0), FloatVal(1.0)})
+	c32, _ := ArrayVal([]Value{FloatVal(0.25), FloatVal(1.5), FloatVal(-0.75), FloatVal(2.0)})
+	outs16 := runScalaLay4Backends(t, plan16, nil, [][]Value{{a32, b32, c32, FloatVal(0.0), FloatVal(-9.0)}}, 1e-5, 1e-5)
+	// Element 0: shared(1.0) = (1*2 + 0.5)*1.5 = 3.75; s0 + s2 + c0 - 0.25*b0 = 3.75 + 3.75 + 0.25 - 1.0 = 6.75
+	if math.Abs(outs16[0].Elems[0].AsF64()-6.75) > 1e-5 {
+		t.Fatalf("zip16SharedNestedAndDiscardedFault[0] = %v, want 6.75", outs16[0].Elems[0].AsF64())
+	}
+	plan16VJP, err := LowerLayKernel(c, km["zip16SharedNestedAndDiscardedFault.vjp"])
+	if err != nil {
+		t.Fatalf("LowerLayKernel(zip16SharedNestedAndDiscardedFault.vjp): %v", err)
+	}
+	dOut32, _ := ArrayVal([]Value{FloatVal(1.0), FloatVal(-0.5), FloatVal(0.25), FloatVal(2.0)})
+	runScalaLay4Backends(t, plan16VJP, nil, [][]Value{{a32, b32, c32, FloatVal(0.0), FloatVal(-9.0), dOut32}}, 1e-5, 1e-5)
+
+	// 4. G4 central-FD gradient verification across all new multi-arity projection-fused @grad kernels:
+	if HasCCompiler() {
+		ptsJSON := []any{
+			map[string]any{"x": 0.2, "y": -0.3, "z": 0.4},
+			map[string]any{"x": -0.5, "y": 0.7, "z": 0.1},
+			map[string]any{"x": 0.8, "y": 0.2, "z": -0.6},
+			map[string]any{"x": 0.1, "y": 0.4, "z": 0.3},
+			map[string]any{"x": -0.2, "y": 0.5, "z": -0.3},
+			map[string]any{"x": 0.6, "y": -0.1, "z": 0.2},
+			map[string]any{"x": -0.4, "y": -0.4, "z": 0.7},
+			map[string]any{"x": 0.3, "y": 0.1, "z": -0.5},
+		}
+		xsJSON := []any{0.4, -0.2, 0.7, -0.6, 0.1, 0.5, -0.3, 0.25}
+		wsJSON := []any{1.1, 0.9, -0.5, 0.3, -0.8, 0.4, 1.2, -0.2}
+		uJSON := []any{0.3, -0.4, 0.8, 0.1, -0.7, 0.5, 0.2, -0.6}
+		gradProbs := []LamProblem{
+			{
+				ID:    "triFusedProjected",
+				Tests: []LamTestCase{{In: []any{ptsJSON, xsJSON, wsJSON, 1.2, 0.15}, Out: []any{}}},
+			},
+			{
+				ID:    "triViewMapProjected",
+				Tests: []LamTestCase{{In: []any{ptsJSON, xsJSON, wsJSON, 1.2, 0.15}, Out: []any{}}},
+			},
+			{
+				ID:    "stencilSdfJet4WaySoA",
+				Tests: []LamTestCase{{In: []any{uJSON, ptsJSON, xsJSON, wsJSON, map[string]any{"tuple": []any{2, 2, 2}}, 1.2, 0.15}, Out: []any{}}},
+			},
+			{
+				ID:    "zip16SharedNestedAndDiscardedFault",
+				Tests: []LamTestCase{{In: []any{[]any{1.0, -2.0, 0.5, 3.0}, []any{4.0, -8.0, 2.0, 1.0}, []any{0.25, 1.5, -0.75, 2.0}, 0.0, -9.0}, Out: []any{}}},
+			},
+		}
+		if _, err := VerifyLamCorpusGrad(c, gradProbs, true, activeLayTestBackend()); err != nil {
+			t.Fatalf("VerifyLamCorpusGrad on multi-arity View.zip projection fusion failed: %v", err)
+		}
+	}
+}
