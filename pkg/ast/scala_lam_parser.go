@@ -234,7 +234,7 @@ func isReservedScalaLamIdent(name string) bool {
 func isForbiddenScalaTypeName(name string) bool {
 	switch name {
 	case "Float", "Int", "Num", "Bool", "Arr",
-		"F32", "F64", "I32", "Val", "View", "Buf", "Buf2D",
+		"F32", "F64", "I32", "Val", "View", "Buf", "Buf2D", "Stencil6",
 		"Solver", "Halo", "Value", "Number", "Tuple", "Array", "Buffer", "ZeroCot":
 		return true
 	}
@@ -1965,6 +1965,9 @@ func (p *scalaLamParser) buildMemberSend(tok scalaToken, recv Expr, mName string
 		}
 		if ub == "Halo" {
 			return Expr{}, p.errAt(tok, "'Halo.%s' is a .lay stencil halo mode and cannot be used inside an untyped .lam file", mName)
+		}
+		if ub == "View" && !p.pkgAliases[ub] {
+			return Expr{}, p.errAt(tok, "'View.%s' is a .lay view/stage operation and cannot be used inside an untyped .lam file", mName)
 		}
 	}
 
