@@ -509,6 +509,7 @@
     <div class="site-brand">Laminate <span class="tag">.lam + .lay &middot; C99 &amp; Apple Metal</span></div>
     <div class="site-switch" role="navigation" aria-label="Documentation sections">
       <a href="index.html" class="active">Overview</a>
+      <a href="studio.html">Lam Studio</a>
       <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">Language spec</a>
       <a href="https://github.com/electricshipwrights/laminate-physics">Physics corpus &nearr;</a>
     </div>
@@ -882,6 +883,17 @@ go test ./...
 # Compile a kernel to C99 and Metal, or to Swift bindings
 ./lam compile -corpus examples/stencil3d/heat3d.lay -entry heatStep -out /tmp/heat3d
 ./lam compile -target swift -corpus examples/stencil3d/heat3d.lay -out /tmp/heat3d_swift</pre>
+    </div>
+    <div class="doc-bridge">
+      <div>
+        <h3>Lam Studio &mdash; Native macOS Metal &amp; MCP Workbench</h3>
+        <p>
+          Install the auto-updating Apple Silicon <code style="color:#7dd3fc;">Lam Studio.app</code> with 25 bundled
+          <code style="color:#7dd3fc;">laminate-physics</code> solvers, zero-copy 3D CAD &amp; volumetric field viewers,
+          <code style="color:#6ee7b7;">@grad</code> + native Adam optimization, and one-click MCP pairing for Claude Code, Codex, and agy.
+        </p>
+      </div>
+      <a class="cta-btn" href="studio.html">Read the Lam Studio Manual &rarr;</a>
     </div>
   </section>
 
