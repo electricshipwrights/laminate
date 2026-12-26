@@ -1302,6 +1302,11 @@ func (c *Corpus) ValidateAndSortDAG() error {
 					return arrayElemTag(fullRT), true
 				case "rotate:", "sliceFrom:dropLast:", "shift3d:by:", "reversed", "shift3d:by:halo:", "scatterAddFrom:using:":
 					return fullRT, true
+				case "at:put:":
+					if fullRT == "Array" && len(argTags) == 2 && argTags[1] != "" {
+						return makeArrayTag(argTags[1]), true
+					}
+					return fullRT, true
 				case "zip:":
 					if len(argTags) == 1 {
 						return makeArrayTag(makePairTag(arrayElemTag(fullRT), arrayElemTag(argTags[0]))), true
@@ -1630,13 +1635,17 @@ func (c *Corpus) ValidateAndSortDAG() error {
 						return "", nil
 					}
 					switch e.Op {
-					case OpSolves, OpConverge, OpEvolve:
+					case OpSolves, OpLaySolves, OpConverge, OpLayLoop, OpEvolve:
 						return rt, nil
-					case OpZip:
+					case OpZip, OpViewZip:
 						return "Array:Tuple", nil
 					case OpView, OpToBuf:
 						return rt, nil
-					case OpUnzipToBuf:
+					case OpViewMap:
+						return "Array", nil
+					case OpStencil6:
+						return "Array:Stencil6", nil
+					case OpUnzipToBuf, OpToBufs:
 						return "Tuple", nil
 					case OpRows, OpCols:
 						return "Int", nil

@@ -437,6 +437,14 @@ func writeSymToTypedLVal(comp *compiler, lval string, v SymVal, s Shape, faults 
 		if v.Arr.ArrFault != "" {
 			*faults = append(*faults, v.Arr.ArrFault)
 		}
+		if len(v.Arr.StaticElems) == s.ArrayLen && s.ArrayLen <= MaxUnrollTripProduct {
+			for i := 0; i < s.ArrayLen; i++ {
+				if err := writeSymToTypedLVal(comp, fmt.Sprintf("(%s).el[%d]", lval, i), v.Arr.StaticElems[i], *s.Elem, faults); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		arrFltVar := comp.fresh("laflt")
 		comp.emit("uint32_t %s = 0u;", arrFltVar)
 		idxVar := comp.fresh("lai")
@@ -634,6 +642,17 @@ func writeSymToTypedLValWithLeafFault(comp *compiler, lval, flval string, v SymV
 			tf = "0u"
 		}
 		comp.emit("(%s).top = %s;", flval, tf)
+		if len(v.Arr.StaticElems) == s.ArrayLen && s.ArrayLen <= MaxUnrollTripProduct {
+			if tf != "0u" {
+				*allFaults = append(*allFaults, fmt.Sprintf("(%s).top", flval))
+			}
+			for i := 0; i < s.ArrayLen; i++ {
+				if err := writeSymToTypedLValWithLeafFault(comp, fmt.Sprintf("(%s).el[%d]", lval, i), fmt.Sprintf("(%s).el[%d]", flval, i), v.Arr.StaticElems[i], *s.Elem, allFaults); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		arrFltVar := comp.fresh("laflt")
 		comp.emit("%s %s = (%s).top;", comp.faultUintType(), arrFltVar, flval)
 		idxVar := comp.fresh("lai")
@@ -1368,7 +1387,7 @@ func computeLayEscapingHostVarsWithMinRun(plan *LayKernelPlan, minRun int) map[s
 			scan(st.ElseStmts)
 			scan(st.KrylovOpStmts)
 			scan(st.KrylovPreStmts)
-			scan(st.ConvStepStmts)
+			scan(st.convAllStepStmts())
 			scan(st.EvolveStepStmts)
 			scan(st.EvolveBwdStepStmts)
 		}
@@ -1918,7 +1937,7 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 						mutatedHostVars[sl.OutID] = true
 					}
 				}
-				scanHostDefs(st.ConvStepStmts)
+				scanHostDefs(st.convAllStepStmts())
 			case LayStmtEvolve:
 				for _, sl := range st.EvolveSlots {
 					if !sl.IsBuf {
@@ -2786,9 +2805,10 @@ func compileLayPlanC(plan *LayKernelPlan, target Target, fnName string) (*Compil
 					}
 				}
 				stageCounter++
+				allConvStmts := st.convAllStepStmts()
 				err := emitLayConvergeLoop(
 					st, stageCounter, target, reg, hostExprC, emitBody, indent,
-					func(subIndent int) error { return emitStmtsC(st.ConvStepStmts, subIndent) },
+					func(subIndent int) error { return emitStmtsC(allConvStmts, subIndent) },
 				)
 				if err != nil {
 					return err
@@ -3728,7 +3748,8 @@ func emitLayConvergeLoop(
 	flushGPU(in1)
 	emit(in1, "double %stol = %s;", p, readF64(st.ConvTolHostVar))
 	emit(in1, "int32_t %smaxIt = %s;", p, st.ConvMaxItersHostVar)
-	emit(in1, "uint32_t %sflt = (%s_flt | %s_flt);", p, st.ConvTolHostVar, st.ConvMaxItersHostVar)
+	emit(in1, "uint32_t %sparamFlt = (%s_flt | %s_flt);", p, st.ConvTolHostVar, st.ConvMaxItersHostVar)
+	emit(in1, "uint32_t %sflt = %sparamFlt;", p, p)
 	for _, sl := range st.ConvSlots {
 		if sl.IsBuf {
 			copyBuf(in1, sl.InID, sl.InitID, sl.ElemShape, sl.Dim)
@@ -3738,99 +3759,130 @@ func emitLayConvergeLoop(
 		}
 	}
 	emit(in1, "*(%s) |= %sflt;", faultPtr, p)
-	emit(in1, "int %sconv = 0;", p)
-	emit(in1, "if (!isfinite(%stol) || %stol < 0.0 || %smaxIt < 0) {", p, p, p)
-	emit(in1+1, "%sflt |= LAM_FAULT_NOCONVERGE;", p)
-	emit(in1, "} else if ((%sflt & (LAM_FAULT_NONFINITE | LAM_FAULT_NOCONVERGE)) == 0u) {", p)
-	in2 := indent + 2
-	emit(in2, "for (int32_t %sit = 0; %sit < %smaxIt; %sit++) {", p, p, p, p)
-	in3 := indent + 3
-	emit(in3, "uint32_t %ssavedFlt = *(%s); *(%s) = 0u;", p, faultPtr, faultPtr)
-	if err := emitStep(in3); err != nil {
-		return err
-	}
-	flushGPU(in3)
-	emit(in3, "uint32_t %sstepFlt = *(%s); *(%s) |= %ssavedFlt;", p, faultPtr, faultPtr, p)
-	emit(in3, "if (%sstepFlt != 0u) { %sflt |= %sstepFlt; break; }", p, p, p)
-	emit(in3, "double %sres = %s;", p, readF64(st.ConvResHostVar))
-	emit(in3, "uint32_t %sresFlt = %s_flt;", p, st.ConvResHostVar)
-	// Stage any slot InID that is read as a later slot's NextID (e.g. (x, xPrev) => (g(x), x))
-	// so parallel state updates never clobber aliased slots.
-	stagedBuf := map[string]string{}
-	stagedHost := map[string]string{}
-	var stagedBufFree []string
-	for j, slJ := range st.ConvSlots {
-		aliased := false
-		for i := j + 1; i < len(st.ConvSlots); i++ {
-			if st.ConvSlots[i].IsBuf == slJ.IsBuf && st.ConvSlots[i].NextID == slJ.InID {
-				aliased = true
-				break
+	if st.ConvIsSolves {
+		emit(in1, "if (%sparamFlt == 0u) {", p)
+		in2 := indent + 2
+		emit(in2, "if (!isfinite(%stol) || %stol < 0.0 || %smaxIt <= 0) {", p, p, p)
+		emit(in2+1, "%sflt |= LAM_FAULT_NOCONVERGE;", p)
+		emit(in2, "} else if ((%sflt & (LAM_FAULT_NONFINITE | LAM_FAULT_NOCONVERGE)) == 0u) {", p)
+		in3 := indent + 3
+		emit(in3, "uint32_t %ssavedFlt = *(%s); *(%s) = 0u;", p, faultPtr, faultPtr)
+		if err := emitStep(in3); err != nil {
+			return err
+		}
+		flushGPU(in3)
+		emit(in3, "uint32_t %sstepFlt = *(%s); *(%s) |= %ssavedFlt;", p, faultPtr, faultPtr, p)
+		for _, sl := range st.ConvSlots {
+			if !sl.IsBuf {
+				emit(in3, "%sstepFlt |= %s_flt;", p, sl.NextID)
 			}
 		}
-		if !aliased {
-			continue
+		emit(in3, "if (%sstepFlt != 0u) {", p)
+		emit(in3+1, "%sflt |= %sstepFlt;", p, p)
+		emit(in3, "} else {")
+		emit(in3+1, "double %sres = %s;", p, readF64(st.ConvResHostVar))
+		emit(in3+1, "uint32_t %sresFlt = %s_flt;", p, st.ConvResHostVar)
+		emit(in3+1, "%sflt |= %sresFlt;", p, p)
+		emit(in3+1, "if (!isfinite(%sres)) { %sflt |= (LAM_FAULT_NONFINITE | LAM_FAULT_NOCONVERGE); }", p, p)
+		emit(in3+1, "else if (%sresFlt == 0u && !(%sres <= %stol)) { %sflt |= LAM_FAULT_NOCONVERGE; }", p, p, p, p)
+		emit(in3, "}")
+		emit(in2, "}")
+		emit(in1, "}")
+	} else {
+		emit(in1, "int %sconv = 0;", p)
+		emit(in1, "if (!isfinite(%stol) || %stol < 0.0 || %smaxIt < 0) {", p, p, p)
+		emit(in1+1, "%sflt |= LAM_FAULT_NOCONVERGE;", p)
+		emit(in1, "} else if ((%sflt & (LAM_FAULT_NONFINITE | LAM_FAULT_NOCONVERGE)) == 0u) {", p)
+		in2 := indent + 2
+		emit(in2, "for (int32_t %sit = 0; %sit < %smaxIt; %sit++) {", p, p, p, p)
+		in3 := indent + 3
+		emit(in3, "uint32_t %ssavedFlt = *(%s); *(%s) = 0u;", p, faultPtr, faultPtr)
+		if err := emitStep(in3); err != nil {
+			return err
 		}
-		stg := fmt.Sprintf("%sstg%d", p, j)
-		if slJ.IsBuf {
-			sz, _ := LayElemLayout(slJ.ElemShape, target)
-			if sz > 0 {
-				nExpr := layDimCExpr(slJ.Dim, hostExpr)
-				emit(in3, "size_t %s_bytes = ((%s) > 0) ? (size_t)(%s) * %du : 0u;", stg, nExpr, nExpr, sz)
-				emit(in3, "void* %s = (%s_bytes > 0u) ? malloc(%s_bytes) : NULL;", stg, stg, stg)
-				if target == TargetMetal {
-					emit(in3, "if (%s_bytes > 0u) { if (!%s) lam_trap(\"out of memory in converge stage\"); memcpy(%s, [%s contents], %s_bytes); }",
-						stg, stg, stg, slJ.InID, stg)
-				} else {
-					emit(in3, "if (%s_bytes > 0u) { if (!%s) lam_trap(\"out of memory in converge stage\"); memcpy(%s, %s, %s_bytes); }",
-						stg, stg, stg, slJ.InID, stg)
+		flushGPU(in3)
+		emit(in3, "uint32_t %sstepFlt = *(%s); *(%s) |= %ssavedFlt;", p, faultPtr, faultPtr, p)
+		emit(in3, "if (%sstepFlt != 0u) { %sflt |= %sstepFlt; break; }", p, p, p)
+		emit(in3, "double %sres = %s;", p, readF64(st.ConvResHostVar))
+		emit(in3, "uint32_t %sresFlt = %s_flt;", p, st.ConvResHostVar)
+		// Stage any slot InID that is read as a later slot's NextID (e.g. (x, xPrev) => (g(x), x))
+		// so parallel state updates never clobber aliased slots.
+		stagedBuf := map[string]string{}
+		stagedHost := map[string]string{}
+		var stagedBufFree []string
+		for j, slJ := range st.ConvSlots {
+			aliased := false
+			for i := j + 1; i < len(st.ConvSlots); i++ {
+				if st.ConvSlots[i].IsBuf == slJ.IsBuf && st.ConvSlots[i].NextID == slJ.InID {
+					aliased = true
+					break
 				}
-				stagedBuf[slJ.InID] = stg
-				stagedBufFree = append(stagedBufFree, stg)
 			}
-		} else {
-			sz, _ := LayElemLayout(slJ.HostShape, target)
-			if sz > 0 {
-				emit(in3, "%s %s = %s;", reg.cType(slJ.HostShape), stg, slJ.InID)
+			if !aliased {
+				continue
 			}
-			emit(in3, "uint32_t %s_flt = %s_flt;", stg, slJ.InID)
-			if isCompositeHostFaultShape(slJ.HostShape) {
-				emit(in3, "%s %s_eflt = %s_eflt;", reg.faultType(slJ.HostShape), stg, slJ.InID)
-			}
-			stagedHost[slJ.InID] = stg
-		}
-	}
-	for _, sl := range st.ConvSlots {
-		if sl.IsBuf {
-			if stg, ok := stagedBuf[sl.NextID]; ok {
-				sz, _ := LayElemLayout(sl.ElemShape, target)
+			stg := fmt.Sprintf("%sstg%d", p, j)
+			if slJ.IsBuf {
+				sz, _ := LayElemLayout(slJ.ElemShape, target)
 				if sz > 0 {
+					nExpr := layDimCExpr(slJ.Dim, hostExpr)
+					emit(in3, "size_t %s_bytes = ((%s) > 0) ? (size_t)(%s) * %du : 0u;", stg, nExpr, nExpr, sz)
+					emit(in3, "void* %s = (%s_bytes > 0u) ? malloc(%s_bytes) : NULL;", stg, stg, stg)
 					if target == TargetMetal {
-						emit(in3, "if (%s_bytes > 0u) { memcpy([%s contents], %s, %s_bytes); }", stg, sl.InID, stg, stg)
+						emit(in3, "if (%s_bytes > 0u) { if (!%s) lam_trap(\"out of memory in converge stage\"); memcpy(%s, [%s contents], %s_bytes); }",
+							stg, stg, stg, slJ.InID, stg)
 					} else {
-						emit(in3, "if (%s_bytes > 0u) { memcpy(%s, %s, %s_bytes); }", stg, sl.InID, stg, stg)
+						emit(in3, "if (%s_bytes > 0u) { if (!%s) lam_trap(\"out of memory in converge stage\"); memcpy(%s, %s, %s_bytes); }",
+							stg, stg, stg, slJ.InID, stg)
 					}
+					stagedBuf[slJ.InID] = stg
+					stagedBufFree = append(stagedBufFree, stg)
 				}
 			} else {
-				copyBuf(in3, sl.InID, sl.NextID, sl.ElemShape, sl.Dim)
+				sz, _ := LayElemLayout(slJ.HostShape, target)
+				if sz > 0 {
+					emit(in3, "%s %s = %s;", reg.cType(slJ.HostShape), stg, slJ.InID)
+				}
+				emit(in3, "uint32_t %s_flt = %s_flt;", stg, slJ.InID)
+				if isCompositeHostFaultShape(slJ.HostShape) {
+					emit(in3, "%s %s_eflt = %s_eflt;", reg.faultType(slJ.HostShape), stg, slJ.InID)
+				}
+				stagedHost[slJ.InID] = stg
 			}
-		} else {
-			src := sl.NextID
-			if stg, ok := stagedHost[sl.NextID]; ok {
-				src = stg
-			}
-			copyHost(in3, sl.InID, src, sl.HostShape, "")
-			emit(in3, "%sflt |= %s_flt;", p, src)
 		}
+		for _, sl := range st.ConvSlots {
+			if sl.IsBuf {
+				if stg, ok := stagedBuf[sl.NextID]; ok {
+					sz, _ := LayElemLayout(sl.ElemShape, target)
+					if sz > 0 {
+						if target == TargetMetal {
+							emit(in3, "if (%s_bytes > 0u) { memcpy([%s contents], %s, %s_bytes); }", stg, sl.InID, stg, stg)
+						} else {
+							emit(in3, "if (%s_bytes > 0u) { memcpy(%s, %s, %s_bytes); }", stg, sl.InID, stg, stg)
+						}
+					}
+				} else {
+					copyBuf(in3, sl.InID, sl.NextID, sl.ElemShape, sl.Dim)
+				}
+			} else {
+				src := sl.NextID
+				if stg, ok := stagedHost[sl.NextID]; ok {
+					src = stg
+				}
+				copyHost(in3, sl.InID, src, sl.HostShape, "")
+				emit(in3, "%sflt |= %s_flt;", p, src)
+			}
+		}
+		for _, stg := range stagedBufFree {
+			emit(in3, "free(%s);", stg)
+		}
+		emit(in3, "%sflt |= %sresFlt;", p, p)
+		emit(in3, "if (!isfinite(%sres)) { %sflt |= (LAM_FAULT_NONFINITE | LAM_FAULT_NOCONVERGE); break; }", p, p)
+		emit(in3, "if (%sresFlt == 0u && %sres <= %stol) { %sconv = 1; break; }", p, p, p, p)
+		emit(in2, "}")
+		emit(in2, "if (!%sconv) { %sflt |= LAM_FAULT_NOCONVERGE; }", p, p)
+		emit(in1, "}")
 	}
-	for _, stg := range stagedBufFree {
-		emit(in3, "free(%s);", stg)
-	}
-	emit(in3, "%sflt |= %sresFlt;", p, p)
-	emit(in3, "if (!isfinite(%sres)) { %sflt |= (LAM_FAULT_NONFINITE | LAM_FAULT_NOCONVERGE); break; }", p, p)
-	emit(in3, "if (%sresFlt == 0u && %sres <= %stol) { %sconv = 1; break; }", p, p, p, p)
-	emit(in2, "}")
-	emit(in2, "if (!%sconv) { %sflt |= LAM_FAULT_NOCONVERGE; }", p, p)
-	emit(in1, "}")
 	emit(in1, "*(%s) |= %sflt;", faultPtr, p)
 	for _, sl := range st.ConvSlots {
 		if sl.IsBuf {

@@ -1460,7 +1460,7 @@ func layBufViewToExpr(dialect ast.SyntaxDialect, vw *LayBufView, ssaName func(st
 			haloSym,
 		)
 	case LayViewZip:
-		if dialect != ast.DialectScala && vw.ElemShape.TupleArity >= 3 {
+		if vw.ElemShape.TupleArity >= 3 {
 			elems := make([]ast.Expr, 0, vw.ElemShape.TupleArity)
 			cur := vw
 			for i := 0; i < vw.ElemShape.TupleArity-1 && cur != nil && cur.Kind == LayViewZip; i++ {
@@ -1468,6 +1468,9 @@ func layBufViewToExpr(dialect ast.SyntaxDialect, vw *LayBufView, ssaName func(st
 				cur = cur.Right
 			}
 			elems = append(elems, layBufViewToExpr(dialect, cur, ssaName))
+			if dialect == ast.DialectScala {
+				return astPrimD(dialect, ast.OpViewZip, elems[0], elems[1:]...)
+			}
 			return astMakeTuple(elems)
 		}
 		return packViewsZip2(dialect, layBufViewToExpr(dialect, vw.Left, ssaName), layBufViewToExpr(dialect, vw.Right, ssaName))
@@ -1669,6 +1672,32 @@ func (s *layADScope) propagateViewCot(
 		})
 
 	case LayViewZip:
+		if vw.ElemShape.TupleArity >= 3 {
+			arity := vw.ElemShape.TupleArity
+			children := make([]*LayBufView, 0, arity)
+			cur := vw
+			for i := 0; i < arity-1 && cur != nil && cur.Kind == LayViewZip; i++ {
+				children = append(children, cur.Left)
+				cur = cur.Right
+			}
+			children = append(children, cur)
+			for i, ch := range children {
+				if !s.viewHasActiveLeaf(ch) || !shapeHasFloat(ch.ElemShape) {
+					continue
+				}
+				idx := i + 1
+				prev := projFn
+				projChild := func(eg *astGen, el ast.Expr) ast.Expr {
+					curEl := el
+					if prev != nil {
+						curEl = prev(eg, curEl)
+					}
+					return ast.MakeTupleProj(eg.bind("zt", curEl), idx)
+				}
+				s.propagateViewCot(g, ch, baseBufExpr, projChild, curShift)
+			}
+			return
+		}
 		hasL := s.viewHasActiveLeaf(vw.Left) && shapeHasFloat(vw.Left.ElemShape)
 		hasR := s.viewHasActiveLeaf(vw.Right) && shapeHasFloat(vw.Right.ElemShape)
 		if !hasL && !hasR {

@@ -410,19 +410,21 @@ type SymVal struct {
 
 type scopedSymVal struct {
 	scopeID int
+	epochID int
 	val     SymVal
 }
 
 type SymArray struct {
-	Len        int
-	LenExpr    string // non-empty for runtime-sized `.lay` read-only captured Buffers (indexed read / size only)
-	ElemShape  Shape
-	IsComputed bool   // true if produced by a pull map combinator and not yet materialized
-	ArrFault   string // optional array-wide taint expression
-	ElemAt     func(c *compiler, idxExpr string) (SymVal, error)
-	RotBase    *SymArray
-	RotConst   int
-	elemCache  map[string][]scopedSymVal
+	Len         int
+	LenExpr     string // non-empty for runtime-sized `.lay` read-only captured Buffers (indexed read / size only)
+	ElemShape   Shape
+	IsComputed  bool     // true if produced by a pull map combinator and not yet materialized
+	ArrFault    string   // optional array-wide taint expression
+	StaticElems []SymVal // optional unboxed register elements for small fixed-size arrays (`OpArrLit` / constant `OpUpdated`)
+	ElemAt      func(c *compiler, idxExpr string) (SymVal, error)
+	RotBase     *SymArray
+	RotConst    int
+	elemCache   map[string][]scopedSymVal
 }
 
 func newComputedSymArray(length int, elemShape Shape, compute func(cc *compiler, idxExpr string) (SymVal, error)) *SymArray {
@@ -435,7 +437,7 @@ func newComputedSymArray(length int, elemShape Shape, compute func(cc *compiler,
 	arr.ElemAt = func(cc *compiler, idxExpr string) (SymVal, error) {
 		if entries := arr.elemCache[idxExpr]; len(entries) > 0 {
 			for i := len(entries) - 1; i >= 0; i-- {
-				if cc.isScopeActive(entries[i].scopeID) {
+				if cc.isScopedEntryValid(entries[i]) {
 					return entries[i].val, nil
 				}
 			}
@@ -446,6 +448,7 @@ func newComputedSymArray(length int, elemShape Shape, compute func(cc *compiler,
 		}
 		arr.elemCache[idxExpr] = append(arr.elemCache[idxExpr], scopedSymVal{
 			scopeID: cc.currentScopeID(),
+			epochID: cc.currentEpochID(),
 			val:     v,
 		})
 		return v, nil
@@ -502,6 +505,9 @@ type compiler struct {
 	nextScopeID       int
 	scopeStack        []int
 	activeScopes      map[int]bool
+	nextEpochID       int
+	epochStack        []int
+	activeEpochs      map[int]bool
 	pureIdxCSE        map[string][]scopedSymVal
 	nextPolyID        int
 	polyScopes        []map[polySpecKey]SymVal
@@ -531,7 +537,10 @@ func newCompiler(c *ast.Corpus, target Target) *compiler {
 		nextScopeID:  1,
 		scopeStack:   []int{0},
 		activeScopes: map[int]bool{0: true},
-		pureIdxCSE:    map[string][]scopedSymVal{},
+		nextEpochID:  1,
+		epochStack:   []int{0},
+		activeEpochs: map[int]bool{0: true},
+		pureIdxCSE:   map[string][]scopedSymVal{},
 		polyScopes:    []map[polySpecKey]SymVal{{}},
 		faultNodes:    map[string]faultNode{},
 	}
@@ -567,10 +576,37 @@ func (c *compiler) popLexicalScope() {
 	delete(c.activeScopes, top)
 }
 
+func (c *compiler) currentEpochID() int {
+	if len(c.epochStack) == 0 {
+		return 0
+	}
+	return c.epochStack[len(c.epochStack)-1]
+}
+
+func (c *compiler) pushEpoch() {
+	if c.activeEpochs == nil {
+		c.activeEpochs = map[int]bool{0: true}
+	}
+	if c.nextEpochID <= 0 {
+		c.nextEpochID = 1
+	}
+	id := c.nextEpochID
+	c.nextEpochID++
+	c.epochStack = append(c.epochStack, id)
+	c.activeEpochs[id] = true
+}
+
+func (c *compiler) isScopedEntryValid(e scopedSymVal) bool {
+	if c.activeEpochs != nil && !c.activeEpochs[e.epochID] {
+		return false
+	}
+	return c.isScopeActive(e.scopeID)
+}
+
 func (c *compiler) letPureIndex(expr string) SymVal {
 	if entries := c.pureIdxCSE[expr]; len(entries) > 0 {
 		for i := len(entries) - 1; i >= 0; i-- {
-			if c.isScopeActive(entries[i].scopeID) {
+			if c.isScopedEntryValid(entries[i]) {
 				return entries[i].val
 			}
 		}
@@ -578,6 +614,7 @@ func (c *compiler) letPureIndex(expr string) SymVal {
 	v := c.letScalar(KindInt, expr)
 	c.pureIdxCSE[expr] = append(c.pureIdxCSE[expr], scopedSymVal{
 		scopeID: c.currentScopeID(),
+		epochID: c.currentEpochID(),
 		val:     v,
 	})
 	return v
@@ -667,6 +704,8 @@ type compilerCheckpoint struct {
 	fileConstDeclsLen int
 	nextTableID       int
 	faultNodesSnap    map[string]faultNode
+	scopeStackSnap    []int
+	epochStackSnap    []int
 }
 
 func (c *compiler) checkpoint() compilerCheckpoint {
@@ -690,6 +729,9 @@ func (c *compiler) checkpoint() compilerCheckpoint {
 		}
 		polySnap[i] = cpMap
 	}
+	scopeSnap := append([]int(nil), c.scopeStack...)
+	epochSnap := append([]int(nil), c.epochStack...)
+	c.pushEpoch()
 	return compilerCheckpoint{
 		linesLen:          len(c.lines),
 		constLinesLen:     len(c.constLines),
@@ -706,6 +748,8 @@ func (c *compiler) checkpoint() compilerCheckpoint {
 		fileConstDeclsLen: len(c.fileConstDecls),
 		nextTableID:       c.nextTableID,
 		faultNodesSnap:    fnSnap,
+		scopeStackSnap:    scopeSnap,
+		epochStackSnap:    epochSnap,
 	}
 }
 
@@ -746,6 +790,24 @@ func (c *compiler) restore(cp compilerCheckpoint) {
 	c.faultNodes = fnSnap
 	c.fileConstDecls = c.fileConstDecls[:cp.fileConstDeclsLen]
 	c.nextTableID = cp.nextTableID
+	if len(cp.scopeStackSnap) > 0 {
+		c.scopeStack = append([]int(nil), cp.scopeStackSnap...)
+		activeSc := make(map[int]bool, len(cp.scopeStackSnap))
+		for _, sid := range cp.scopeStackSnap {
+			activeSc[sid] = true
+		}
+		c.activeScopes = activeSc
+	}
+	c.epochStack = append([]int(nil), cp.epochStackSnap...)
+	activeEp := make(map[int]bool, len(cp.epochStackSnap)+1)
+	for _, eid := range cp.epochStackSnap {
+		activeEp[eid] = true
+	}
+	if len(cp.epochStackSnap) == 0 {
+		activeEp[0] = true
+	}
+	c.activeEpochs = activeEp
+	c.pushEpoch()
 }
 
 func (c *compiler) allocLocalScratch(prefix string, elemCType string, totalElems int, caller string) (string, error) {
@@ -965,11 +1027,19 @@ func (c *compiler) attachFaultToSym(v SymVal, fExpr string) SymVal {
 	case KindArray:
 		src := v.Arr
 		combArrFault := c.orFaultExprs(src.ArrFault, fExpr)
+		var staticEls []SymVal
+		if len(src.StaticElems) == src.Len {
+			staticEls = make([]SymVal, src.Len)
+			for i := range src.StaticElems {
+				staticEls[i] = c.attachFaultToSym(src.StaticElems[i], fExpr)
+			}
+		}
 		wrapped := &SymArray{
-			Len:        src.Len,
-			ElemShape:  src.ElemShape,
-			IsComputed: src.IsComputed,
-			ArrFault:   combArrFault,
+			Len:         src.Len,
+			ElemShape:   src.ElemShape,
+			IsComputed:  src.IsComputed,
+			ArrFault:    combArrFault,
+			StaticElems: staticEls,
 			ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 				el, err := src.ElemAt(cc, idxExpr)
 				if err != nil {
@@ -1807,7 +1877,7 @@ func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape
 			return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr)}
 		}
 		if c.target == TargetMetal {
-			return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("((device const int*)%s)[%s]", bufExpr, baseExpr)}
+			return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("as_type<int>(%s[%s])", bufExpr, baseExpr)}
 		}
 		return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr)}
 	case KindBool:
@@ -1815,7 +1885,7 @@ func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape
 			return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(%s[%s] != 0.0)", bufExpr, baseExpr)}
 		}
 		if c.target == TargetMetal {
-			return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(((device const uint*)%s)[%s] != 0u)", bufExpr, baseExpr)}
+			return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(as_type<uint>(%s[%s]) != 0u)", bufExpr, baseExpr)}
 		}
 		return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr)}
 	case KindPair:
@@ -1879,7 +1949,7 @@ func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal 
 			return c.letScalar(KindInt, fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr))
 		}
 		if c.target == TargetMetal {
-			return c.letScalar(KindInt, fmt.Sprintf("((thread const int*)%s)[%s]", bufExpr, baseExpr))
+			return c.letScalar(KindInt, fmt.Sprintf("as_type<int>(%s[%s])", bufExpr, baseExpr))
 		}
 		return c.letScalar(KindInt, fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr))
 	case KindBool:
@@ -1887,7 +1957,7 @@ func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal 
 			return c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != 0.0)", bufExpr, baseExpr))
 		}
 		if c.target == TargetMetal {
-			return c.letScalar(KindBool, fmt.Sprintf("(((thread const uint*)%s)[%s] != 0u)", bufExpr, baseExpr))
+			return c.letScalar(KindBool, fmt.Sprintf("(as_type<uint>(%s[%s]) != 0u)", bufExpr, baseExpr))
 		}
 		return c.letScalar(KindBool, fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr))
 	case KindPair:
@@ -1958,11 +2028,7 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 		if c.target == TargetC {
 			c.emit("%s[%s] = (double)(%s);", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			addrSpace := "thread"
-			if bufExpr == "out_buf" {
-				addrSpace = "device"
-			}
-			c.emit("((%s int*)%s)[%s] = (%s);", addrSpace, bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((int)(%s));", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
 		}
@@ -1970,11 +2036,7 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 		if c.target == TargetC {
 			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			addrSpace := "thread"
-			if bufExpr == "out_buf" {
-				addrSpace = "device"
-			}
-			c.emit("((%s uint*)%s)[%s] = (%s) ? 1u : 0u;", addrSpace, bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((%s) ? 1u : 0u);", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
 		}
@@ -2002,6 +2064,18 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 	case KindArray:
 		stride := c.flatSlots(v.Arr.ElemShape)
 		if stride == 0 {
+			return nil
+		}
+		if len(v.Arr.StaticElems) == v.Arr.Len && v.Arr.Len <= MaxUnrollTripProduct {
+			for i := 0; i < v.Arr.Len; i++ {
+				off := baseExpr
+				if i*stride > 0 {
+					off = fmt.Sprintf("(%s + %d)", baseExpr, i*stride)
+				}
+				if err := c.writeToBuf(bufExpr, off, v.Arr.StaticElems[i]); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		idx := c.fresh("wi")
@@ -2086,7 +2160,7 @@ func (c *compiler) readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase strin
 		if c.target == TargetC {
 			out = c.letScalar(KindInt, fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr))
 		} else if c.target == TargetMetal {
-			out = c.letScalar(KindInt, fmt.Sprintf("((thread const int*)%s)[%s]", bufExpr, baseExpr))
+			out = c.letScalar(KindInt, fmt.Sprintf("as_type<int>(%s[%s])", bufExpr, baseExpr))
 		} else {
 			out = c.letScalar(KindInt, fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr))
 		}
@@ -2097,7 +2171,7 @@ func (c *compiler) readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase strin
 		if c.target == TargetC {
 			out = c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != 0.0)", bufExpr, baseExpr))
 		} else if c.target == TargetMetal {
-			out = c.letScalar(KindBool, fmt.Sprintf("(((thread const uint*)%s)[%s] != 0u)", bufExpr, baseExpr))
+			out = c.letScalar(KindBool, fmt.Sprintf("(as_type<uint>(%s[%s]) != 0u)", bufExpr, baseExpr))
 		} else {
 			out = c.letScalar(KindBool, fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr))
 		}
@@ -2200,7 +2274,7 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 		if c.target == TargetC {
 			c.emit("%s[%s] = (double)(%s);", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			c.emit("((thread int*)%s)[%s] = (%s);", bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((int)(%s));", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
 		}
@@ -2209,7 +2283,7 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 		if c.target == TargetC {
 			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			c.emit("((thread uint*)%s)[%s] = (%s) ? 1u : 0u;", bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((%s) ? 1u : 0u);", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
 		}
@@ -2258,6 +2332,28 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 		stride := c.flatSlots(v.Arr.ElemShape)
 		fStride := countFaultSlots(v.Arr.ElemShape)
 		if stride == 0 {
+			return anyFault, nil
+		}
+		if len(v.Arr.StaticElems) == v.Arr.Len && v.Arr.Len <= MaxUnrollTripProduct {
+			topFlt := c.orFaultExprs(v.FaultExpr, v.Arr.ArrFault)
+			for i := 0; i < v.Arr.Len; i++ {
+				el := c.attachFaultToSym(v.Arr.StaticElems[i], topFlt)
+				off := baseExpr
+				if i*stride > 0 {
+					off = fmt.Sprintf("(%s + %d)", baseExpr, i*stride)
+				}
+				fOff := faultBase
+				if fStride > 0 && i*fStride > 0 {
+					fOff = fmt.Sprintf("(%s + %d)", faultBase, i*fStride)
+				}
+				af, err := c.writeToLocalBuf(bufExpr, faultBuf, off, fOff, el)
+				if err != nil {
+					return false, err
+				}
+				if af {
+					anyFault = true
+				}
+			}
 			return anyFault, nil
 		}
 		idx := c.fresh("wi")
@@ -2491,6 +2587,75 @@ func (c *compiler) coerceSymForSelect(v SymVal, target Shape) (SymVal, error) {
 		return SymVal{Kind: KindPair, Shape: out, FaultExpr: v.FaultExpr, Left: &l, Right: &r}, nil
 	}
 	return c.coerceSymToShape(v, target)
+}
+
+func (c *compiler) symMuxElem(cond SymVal, a, b SymVal) (SymVal, error) {
+	if !shapeHasArray(a.Shape) && !shapeHasArray(b.Shape) {
+		return c.symSelect(cond, a, b)
+	}
+	condBound := c.ensureScalarBound(cond)
+	uShape, ok := UnifyShapes(a.Shape, b.Shape)
+	if !ok {
+		return SymVal{}, fmt.Errorf("updated: mismatched element types %s vs %s", a.Shape.String(), b.Shape.String())
+	}
+	ac, err := c.coerceSymToShape(a, uShape)
+	if err != nil {
+		return SymVal{}, err
+	}
+	bc, err := c.coerceSymToShape(b, uShape)
+	if err != nil {
+		return SymVal{}, err
+	}
+	var rec func(x, y SymVal) (SymVal, error)
+	rec = func(x, y SymVal) (SymVal, error) {
+		if !shapeHasArray(x.Shape) {
+			return c.symSelect(condBound, x, y)
+		}
+		switch x.Kind {
+		case KindPair:
+			l, err := rec(*x.Left, *y.Left)
+			if err != nil {
+				return SymVal{}, err
+			}
+			r, err := rec(*x.Right, *y.Right)
+			if err != nil {
+				return SymVal{}, err
+			}
+			sh := PairShape(l.Shape, r.Shape)
+			sh.TupleArity = x.Shape.TupleArity
+			return SymVal{Kind: KindPair, Shape: sh, Left: &l, Right: &r}, nil
+		case KindShape:
+			fields := make([]SymVal, len(x.Fields))
+			for i := range x.Fields {
+				mf, err := rec(x.Fields[i], y.Fields[i])
+				if err != nil {
+					return SymVal{}, err
+				}
+				fields[i] = mf
+			}
+			return SymVal{Kind: KindShape, Shape: x.Shape, Fields: fields}, nil
+		case KindArray:
+			xa, ya := x.Arr, y.Arr
+			fa := c.orFaultExprs(x.FaultExpr, xa.ArrFault)
+			fb := c.orFaultExprs(y.FaultExpr, ya.ArrFault)
+			muxF := c.orFaultExprs(condBound.FaultExpr, c.muxFaultExpr(condBound.Expr, fa, fb))
+			muxArr := newComputedSymArray(xa.Len, xa.ElemShape, func(cc *compiler, subIdx string) (SymVal, error) {
+				xe, err := xa.ElemAt(cc, subIdx)
+				if err != nil {
+					return SymVal{}, err
+				}
+				ye, err := ya.ElemAt(cc, subIdx)
+				if err != nil {
+					return SymVal{}, err
+				}
+				return cc.symMuxElem(condBound, cc.attachFaultToSym(xe, fa), cc.attachFaultToSym(ye, fb))
+			})
+			muxArr.ArrFault = muxF
+			return SymVal{Kind: KindArray, Shape: x.Shape, FaultExpr: muxF, Arr: muxArr}, nil
+		}
+		return c.symSelect(condBound, x, y)
+	}
+	return rec(ac, bc)
 }
 
 func (c *compiler) symSelect(cond SymVal, tVal, fVal SymVal) (SymVal, error) {
@@ -3574,8 +3739,9 @@ func (c *compiler) compileArrLit(args []SymVal) (SymVal, error) {
 	var scratchBuf, scratchFBuf string
 	scratchReady := false
 	arr := &SymArray{
-		Len:       n,
-		ElemShape: elemShape,
+		Len:         n,
+		ElemShape:   elemShape,
+		StaticElems: elems,
 		ElemAt: func(cc *compiler, idxExpr string) (SymVal, error) {
 			if iv, convErr := strconv.Atoi(idxExpr); convErr == nil && iv >= 0 && iv < n {
 				return elems[iv], nil
@@ -4196,6 +4362,116 @@ func (c *compiler) tryCompilePrimitive(recv SymVal, op ast.PrimOp, args []SymVal
 				},
 			}
 			return true, SymVal{Kind: KindArray, Shape: ArrayShape(newLen, src.ElemShape), FaultExpr: slFault, Arr: sl}, nil
+
+		case ast.OpUpdated:
+			idxV, newV := args[0], args[1]
+			if idxV.Kind != KindInt {
+				return true, SymVal{}, fmt.Errorf("%s expected i32 index, got %s", opName, idxV.Shape.String())
+			}
+			if newV.Kind == KindQuot {
+				return true, SymVal{}, fmt.Errorf("%s: value cannot be a block closure", opName)
+			}
+			uElem, ok := UnifyShapes(recv.Arr.ElemShape, newV.Shape)
+			if !ok {
+				return true, SymVal{}, fmt.Errorf("%s: value type %s incompatible with array element %s",
+					opName, newV.Shape.String(), recv.Arr.ElemShape.String())
+			}
+			n := recv.Arr.Len
+			outSh := ArrayShape(n, uElem)
+			recvCoerced, err := c.coerceSymToShape(recv, outSh)
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			src := recvCoerced.Arr
+			newCoerced, err := c.coerceSymToShape(newV, uElem)
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			newMat, err := c.materializeData(newCoerced)
+			if err != nil {
+				return true, SymVal{}, err
+			}
+			if idxConst, isConst := parseConstI32Expr(idxV.Expr); isConst && n > 0 {
+				k := int(idxConst)
+				if k < 0 || k >= n {
+					oobFault := c.letFault("LAM_FAULT_OOB")
+					updFault := c.orFaultExprs(recvCoerced.FaultExpr, src.ArrFault, idxV.FaultExpr, oobFault)
+					oobArr := &SymArray{
+						Len:        n,
+						ElemShape:  uElem,
+						IsComputed: src.IsComputed,
+						ArrFault:   updFault,
+						ElemAt: func(cc *compiler, qIdx string) (SymVal, error) {
+							el, err := src.ElemAt(cc, qIdx)
+							if err != nil {
+								return SymVal{}, err
+							}
+							return cc.attachFaultToSym(el, updFault), nil
+						},
+					}
+					return true, SymVal{Kind: KindArray, Shape: outSh, FaultExpr: updFault, Arr: oobArr}, nil
+				}
+				updFault := c.orFaultExprs(recvCoerced.FaultExpr, src.ArrFault, idxV.FaultExpr)
+				var staticEls []SymVal
+				if len(src.StaticElems) == n {
+					staticEls = make([]SymVal, n)
+					for i := 0; i < n; i++ {
+						if i == k {
+							staticEls[i] = c.attachFaultToSym(newMat, updFault)
+						} else {
+							staticEls[i] = c.attachFaultToSym(src.StaticElems[i], updFault)
+						}
+					}
+				}
+				upd := newComputedSymArray(n, uElem, func(cc *compiler, qIdx string) (SymVal, error) {
+					if qConst, qIsConst := parseConstI32Expr(qIdx); qIsConst {
+						if int(qConst) == k {
+							return cc.attachFaultToSym(newMat, updFault), nil
+						}
+						el, err := src.ElemAt(cc, qIdx)
+						if err != nil {
+							return SymVal{}, err
+						}
+						return cc.attachFaultToSym(el, updFault), nil
+					}
+					qBound := cc.letPureIndex(qIdx)
+					oldEl, err := src.ElemAt(cc, qBound.Expr)
+					if err != nil {
+						return SymVal{}, err
+					}
+					cond := SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("((%s) == %d)", qBound.Expr, k)}
+					muxEl, err := cc.symMuxElem(cond, newMat, oldEl)
+					if err != nil {
+						return SymVal{}, err
+					}
+					return cc.attachFaultToSym(muxEl, updFault), nil
+				})
+				upd.ArrFault = updFault
+				upd.StaticElems = staticEls
+				if len(staticEls) == n {
+					upd.IsComputed = false
+				}
+				return true, SymVal{Kind: KindArray, Shape: outSh, FaultExpr: updFault, Arr: upd}, nil
+			}
+
+			idxBound := c.ensureScalarBound(idxV)
+			oobFault := c.letFault(fmt.Sprintf("(((%s) < 0 || (%s) >= %d) ? LAM_FAULT_OOB : 0u)", idxBound.Expr, idxBound.Expr, n))
+			updFault := c.orFaultExprs(recvCoerced.FaultExpr, src.ArrFault, idxBound.FaultExpr, oobFault)
+			upd := newComputedSymArray(n, uElem, func(cc *compiler, qIdx string) (SymVal, error) {
+				qBound := cc.letPureIndex(qIdx)
+				oldEl, err := src.ElemAt(cc, qBound.Expr)
+				if err != nil {
+					return SymVal{}, err
+				}
+				cond := SymVal{Kind: KindBool, Shape: ScalarShape(KindBool), Expr: fmt.Sprintf("((%s) == (%s))", qBound.Expr, idxBound.Expr)}
+				muxEl, err := cc.symMuxElem(cond, newMat, oldEl)
+				if err != nil {
+					return SymVal{}, err
+				}
+				return cc.attachFaultToSym(muxEl, updFault), nil
+			})
+			upd.ArrFault = updFault
+			return true, SymVal{Kind: KindArray, Shape: outSh, FaultExpr: updFault, Arr: upd}, nil
 
 		case ast.OpShift3D:
 			unpackSymI3 := func(v SymVal, label string) (string, string, string, string, error) {
@@ -5947,7 +6223,7 @@ func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string,
 		if c.target == TargetC {
 			c.emit("%s[%s] = (double)(%s);", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			c.emit("((device int*)%s)[%s] = (%s);", bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((int)(%s));", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
 		}
@@ -5955,7 +6231,7 @@ func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string,
 		if c.target == TargetC {
 			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			c.emit("((device uint*)%s)[%s] = (%s) ? 1u : 0u;", bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((%s) ? 1u : 0u);", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
 		}
@@ -5986,6 +6262,18 @@ func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string,
 		}
 		stride := c.flatSlots(v.Arr.ElemShape)
 		if stride == 0 {
+			return nil
+		}
+		if len(v.Arr.StaticElems) == v.Arr.Len && v.Arr.Len <= MaxUnrollTripProduct {
+			for i := 0; i < v.Arr.Len; i++ {
+				off := baseExpr
+				if i*stride > 0 {
+					off = fmt.Sprintf("(%s + %d)", baseExpr, i*stride)
+				}
+				if err := c.writeToOutBufAndCollectFault(bufExpr, off, v.Arr.StaticElems[i], faults); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		loopFault := c.fresh("wf")

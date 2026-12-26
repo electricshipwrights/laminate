@@ -150,6 +150,7 @@ type scalaLayTypeAlias struct {
 
 type scalaLayDefDecl struct {
 	HasGrad    bool
+	GradRemat  bool
 	Render     *RenderSpec
 	IsKernel   bool
 	IsInstance bool

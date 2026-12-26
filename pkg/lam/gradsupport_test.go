@@ -59,6 +59,7 @@ func TestGradSupportTableMatchesBehavior(t *testing.T) {
 		"until":    {"x0.zip(0 until 4).map { (v, i) => select(i == 2, v, 0.0) }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
 		"size":     {"x0.foldLeft(0.0) { (s, e) => s + e } / x0.size", []Shape{arr4}},
 		"apply":    {"x0(2)", []Shape{arr4}},
+		"updated":  {"x0.updated(2, x1).foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4, f32}},
 		"rotate":   {"x0.rotate(1).map { e => e * e }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
 		"slice":    {"x0.slice(1, 0).foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},
 		"map":      {"x0.map { e => e * e }.foldLeft(0.0) { (s, e) => s + e }", []Shape{arr4}},

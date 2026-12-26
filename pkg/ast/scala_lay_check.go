@@ -393,6 +393,38 @@ func (t LayType) HasOnlyFloatLeaves() bool {
 	return false
 }
 
+// layTypeIsPureFloatSolvesState reports whether `t` is a valid `Solver.solves` root/residual state
+// (pure-float scalars, Arrs, value case classes, 1D/2D runtime buffers of pure-float value elements,
+// pure-float container case classes, or tuples thereof, with zero I32/Bool/opaque leaves).
+func layTypeIsPureFloatSolvesState(t LayType) bool {
+	t = t.Deref()
+	switch t.Kind {
+	case LayF32, LayF64, LayFloatLit:
+		return true
+	case LayTypeVar:
+		return t.VarBound == ScalaBoundFloat
+	case LayArr:
+		return t.Elem != nil && t.Elem.IsValueType() && t.Elem.HasOnlyFloatLeaves()
+	case LayBuf, LayBuf2D:
+		return t.Elem != nil && t.Elem.IsValueType() && t.Elem.HasOnlyFloatLeaves()
+	case LayTuple:
+		for _, el := range t.Elems {
+			if !layTypeIsPureFloatSolvesState(el) {
+				return false
+			}
+		}
+		return len(t.Elems) > 0
+	case LayStruct, LayContainer:
+		for _, f := range t.Fields {
+			if !layTypeIsPureFloatSolvesState(f.Type) {
+				return false
+			}
+		}
+		return len(t.Fields) > 0
+	}
+	return false
+}
+
 // ReceiverHead returns the nominal receiver tag used for `(ReceiverType, methodName)` extension coherence & lookup.
 func (t LayType) ReceiverHead() string {
 	t = t.Deref()
@@ -723,12 +755,13 @@ type scalaLayDefSig struct {
 }
 
 type scalaLayConstInfo struct {
-	pkg     *scalaLayPkg
-	isLam   bool
-	lamDecl *ConstDecl
-	layDecl *scalaLayConstDecl
-	valType LayType
-	checked bool
+	pkg       *scalaLayPkg
+	isLam     bool
+	lamDecl   *ConstDecl
+	layDecl   *scalaLayConstDecl
+	valType   LayType
+	subULPLit *subULPLitOrigin
+	checked   bool
 }
 
 type scalaLaySymKind int
@@ -801,8 +834,10 @@ type scalaLayChecker struct {
 	defSigVisiting map[*scalaLayDefSig]bool
 
 	// Monomorphization & `@grad` state:
-	nextMetaID        int
-	monoLayStructs    map[string]ShapeDecl // key -> concrete `ShapeDecl` for parameterized `.lay`-only value structs & `@grad` shapes
+	nextMetaID           int
+	usedStencil6         bool
+	builtinStencil6Class *scalaLayClassInfo
+	monoLayStructs       map[string]ShapeDecl // key -> concrete `ShapeDecl` for parameterized `.lay`-only value structs & `@grad` shapes
 	monoLayMethods    map[string]MethodDecl
 	monoCalleeKeys    map[string][]string
 	extraLamConsts    map[string]ConstDecl
@@ -813,6 +848,7 @@ type scalaLayChecker struct {
 	monoQueue         []func() error
 	recordedGradSpecs map[string]bool
 	gradSpecs         []ScalaGradSpec
+	subULPTolSites    []SubULPTolSite
 }
 
 func checkAndMonomorphizeScalaLay(
@@ -860,7 +896,57 @@ func checkAndMonomorphizeScalaLay(
 // Pass 0: Symbol Scopes, Type Alias Expansion, Kinding, Structs, & Headers
 // =============================================================================
 
+// BuiltinStencil6FieldNames gives the 7 canonical face-neighborhood field names of `Stencil6[T]`.
+var BuiltinStencil6FieldNames = []string{"c", "xm", "xp", "ym", "yp", "zm", "zp"}
+
+func builtinStencil6ShapeDecl() ShapeDecl {
+	slots := make([]SlotDecl, len(BuiltinStencil6FieldNames))
+	for i, fn := range BuiltinStencil6FieldNames {
+		slots[i] = SlotDecl{
+			Name: fn,
+			Type: TypeExpr{Kind: TypeBuiltin, Name: "Float"},
+		}
+	}
+	return ShapeDecl{
+		Name:          "Stencil6",
+		Module:        "_builtin",
+		Untyped:       true,
+		IsSynthesized: true,
+		Slots:         slots,
+	}
+}
+
+func makeBuiltinStencil6LayType(elem LayType) LayType {
+	elem = elem.Deref()
+	flds := make([]LayStructField, len(BuiltinStencil6FieldNames))
+	for i, fn := range BuiltinStencil6FieldNames {
+		flds[i] = LayStructField{Name: fn, Type: elem}
+	}
+	return LayType{
+		Kind:       LayStruct,
+		StructName: "Stencil6",
+		IsAutoLam:  true,
+		TypeArgs:   []LayType{elem},
+		Fields:     flds,
+	}
+}
+
 func (c *scalaLayChecker) runPass0() error {
+	// 0. Register built-in `Stencil6[T]` 7-point 3D neighborhood value shape (`0` L_static).
+	c.builtinStencil6Class = &scalaLayClassInfo{
+		pkg:           c.rootPkg,
+		name:          "Stencil6",
+		isAutoLam:     true,
+		isSynthesized: true,
+		cotMode:       cotAutoLam,
+		lamDecl:       builtinStencil6ShapeDecl(),
+		typeParams: []ScalaTypeParam{{
+			Name:  "T",
+			Bound: ScalaBoundVal,
+		}},
+	}
+	c.classesByName["Stencil6"] = c.builtinStencil6Class
+
 	// 1. Register raw class & constant descriptors across all packages and check global `case class` uniqueness.
 	classOwnerPkg := map[string]string{}
 	for _, lp := range c.allPkgs {
@@ -1091,6 +1177,10 @@ func (c *scalaLayChecker) runPass0() error {
 					return fmt.Errorf("%s:%d:%d: custom 'grad %s' requires '@grad' on 'def %s'",
 						gb.File, gb.Line, gb.Col, gb.TargetName, gb.TargetName)
 				}
+				if targetDD.GradRemat {
+					return fmt.Errorf("%s:%d:%d: cannot combine '@grad(remat)' on '%s' with a manual 'grad %s' override block ('@grad(remat)' synthesizes an input-checkpointed Tape automatically; use bare '@grad' with 'grad %s')",
+						gb.File, gb.Line, gb.Col, gb.TargetName, gb.TargetName, gb.TargetName)
+				}
 			}
 		}
 	}
@@ -1120,6 +1210,9 @@ func (c *scalaLayChecker) makeOwnPkgLayScope(lp *scalaLayPkg, label string) *sca
 		explicitSym: map[string]scalaLaySym{},
 		wildcardSym: map[string]scalaLaySym{},
 		ambigWild:   map[string][]string{},
+	}
+	if c.builtinStencil6Class != nil {
+		sc.explicitSym["Stencil6"] = scalaLaySym{kind: laySymClass, pkg: lp, cls: c.builtinStencil6Class}
 	}
 	for name, ta := range lp.typeAliases {
 		sc.explicitSym[name] = scalaLaySym{kind: laySymTypeAlias, pkg: lp, alias: ta}
@@ -1297,7 +1390,7 @@ func (c *scalaLayChecker) resolveDimArg(sc *scalaLayFileScope, arg ScalaTypeArg,
 				contextType, id, bound.String())
 		}
 		switch id {
-		case "F32", "F64", "I32", "Bool", "Float", "Val", "Int", "Num", "Arr", "View", "Buf", "Buf2D":
+		case "F32", "F64", "I32", "Bool", "Float", "Val", "Int", "Num", "Arr", "View", "Buf", "Buf2D", "Stencil6":
 			return LayDimArg{}, fmt.Errorf("kind mismatch in '%s': dimension argument expects a symbolic runtime dimension (e.g. 'N') or positive integer literal, got type %q",
 				contextType, id)
 		}
@@ -1555,6 +1648,9 @@ func (c *scalaLayChecker) instantiateTypeSymbol(
 
 	case laySymClass:
 		ci := sym.cls
+		if ci.name == "Stencil6" {
+			c.usedStencil6 = true
+		}
 		if err := c.ensureClassResolved(ci); err != nil {
 			return LayType{}, err
 		}
@@ -1852,6 +1948,11 @@ func (c *scalaLayChecker) resolveDefSignature(
 		floatParamCount := 0
 		for _, tp := range allTypeParams {
 			switch tp.Bound {
+			case ScalaBoundDim:
+				if dd.GradRemat {
+					return nil, fmt.Errorf("%s:%d:%d: '@grad(remat)' on '%s' is only supported on value-type functions and cannot declare runtime buffer dimension '[%s]' (use 'Solver.evolve' for checkpointed buffer stages, or bare '@grad')",
+						dd.File, tp.Line, tp.Col, dd.Name, tp.Name)
+				}
 			case ScalaBoundVal:
 				return nil, fmt.Errorf("%s:%d:%d: '@grad def %s' cannot declare '[%s: Val]' (only symbolic dimensions '[M, N]' and at most one '[T: Float]' precision parameter are allowed on '@grad' declarations so Pass-0 cotangent types are fixed)",
 					dd.File, tp.Line, tp.Col, dd.Name, tp.Name)
@@ -1878,6 +1979,10 @@ func (c *scalaLayChecker) resolveDefSignature(
 					dd.File, par.Line, par.Col, dd.Name, par.Name, pt.String())
 			}
 			if dd.HasGrad {
+				if dd.GradRemat && !pt.IsValueType() {
+					return nil, fmt.Errorf("%s:%d:%d: '@grad(remat)' on '%s' requires value-type parameters, but parameter %q has type '%s' (use bare '@grad' for buffer-stage functions)",
+						dd.File, par.Line, par.Col, dd.Name, par.Name, pt.String())
+				}
 				if err := checkGradBoundaryTuples(pt, fmt.Sprintf("parameter %q", par.Name)); err != nil {
 					return nil, fmt.Errorf("%s:%d:%d: in '@grad def %s': %w", dd.File, par.Line, par.Col, dd.Name, err)
 				}
@@ -1895,6 +2000,10 @@ func (c *scalaLayChecker) resolveDefSignature(
 			dd.File, dd.ReturnType.Line, dd.ReturnType.Col, dd.Name, retTy.String())
 	}
 	if dd.HasGrad {
+		if dd.GradRemat && !retTy.IsValueType() {
+			return nil, fmt.Errorf("%s:%d:%d: '@grad(remat)' on '%s' requires a value-type return type, got '%s' (use bare '@grad' for buffer-stage functions)",
+				dd.File, dd.ReturnType.Line, dd.ReturnType.Col, dd.Name, retTy.String())
+		}
 		if !retTy.HasFloatLeaves() {
 			return nil, fmt.Errorf("%s:%d:%d: '@grad def %s' return type '%s' has zero float leaves ('@grad' functions must return a float-bearing result)",
 				dd.File, dd.ReturnType.Line, dd.ReturnType.Col, dd.Name, retTy.String())

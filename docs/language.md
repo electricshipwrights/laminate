@@ -18,7 +18,7 @@ Constructs lower at compile time to flat scalar SSA registers, zero-copy pull vi
 | **Type annotations (`: T`, `[M, N]`)** | **Forbidden** (except nominal receiver tags on `extension (x: Tag)`) | **Required** on all `case class`, `def`, `kernel def`, and `extension` headers |
 | **`kernel def`, `@grad`, & `grad f`** | **Forbidden** (`.lam` never depends on `.lay`) | **Allowed** (adjoints synthesized in memory; `lam grad foo.lay` dumps `.lay` AD code; hand-written `grad f { ... }` overrides generation) |
 | **Values & collections** | Scalars, `(a, b)` tuples, `case class`es, fixed-size `Arr` & `(0 until K)` (`K` integer literal) | Value types + `Arr[T, K]`, `View[T, N]`, `Buf[T, N]`, `Buf2D[T, M, N]`, container `case class`es (`VOFState[C]`) |
-| **Looping & solvers** | Bounded register folds & implicit equation AD: `(0 until K).foldLeft(init) { ... }`, `scan(init)`, `x.solves(resTol) { s => ... }` | Recognized associative GPU tree reductions (`fold`, `sum`, `reduce2d`), `scatterAdd`, and `Solver.{luSolve, pcg, bicgstab, converge, evolve}` |
+| **Looping & solvers** | Bounded register folds & implicit equation AD: `(0 until K).foldLeft(init) { ... }`, `scan(init)`, `x.solves(resTol) { s => ... }` | Recognized associative GPU tree reductions (`fold`, `sum`, `reduce2d`), `scatterAdd`, and `Solver.{luSolve, pcg, bicgstab, converge, solves, loop, evolve}` |
 | **Precision** | Polymorphic per specialized `.lay` call site; explicit `.toF64` / `.toF32` conversions | Concrete `F32`, `F64`, `I32`, `Bool` (or bounded `[T: Float]`), with expected-type float literal inference |
 | **Synchronization & DRAM** | `0` DRAM allocations, `0` barriers (`O(1)` per-thread registers) | Explicit in types: `View` = `0` DRAM / `0` dispatches; `Buf` / `Buf2D` = materialized DRAM buffer |
 | **`lam stats` ledger** | `L_static` + `W_dyn` (per-thread ALU / SFU / `df64` ops) | Dispatches (`min..max` across stage `if/else`), DRAM bytes read/written, peak scratch & checkpoint RAM |
@@ -37,7 +37,7 @@ Constructs lower at compile time to flat scalar SSA registers, zero-copy pull vi
   - `.lay` only: `kernel`, `type`, `grad`, `opaque`.
 - **Built-in nominal identifiers:**
   - `.lam` nominal `extension` receiver tags (valid *only* after `:` in `.lam` `extension (x: Tag)`): `Float`, `Int`, `Num`, `Bool`, `Arr` (plus any `case class` name in `.lam` scope).
-  - `.lay` built-in types, bounds & modules: `F32`, `F64`, `I32`, `Bool`, `Float` / `Val` (valid *only* as `.lay` type-parameter bounds `[T: Float]`, `[T: Val]`), `Arr`, `View`, `Buf`, `Buf2D`, `Halo` (`Halo.Periodic`, `Halo.Zero`), and `Solver`.
+  - `.lay` built-in types, bounds & modules: `F32`, `F64`, `I32`, `Bool`, `Float` / `Val` (valid *only* as `.lay` type-parameter bounds `[T: Float]`, `[T: Val]`), `Arr`, `View` (type constructor `View[T, N]` and built-in module `View.{zip, map, toBufs}`), `Buf`, `Buf2D`, `Stencil6` (7-point 3D neighborhood value shape `Stencil6[T](c, xm, xp, ym, yp, zm, zp)`), `Halo` (`Halo.Periodic`, `Halo.Zero`), and `Solver`.
   - Built-in eager MUX & precision-dispatch functions (both layers): `select(cond, onTrue, onFalse)`, `selectPrec(onF32, onF64)`.
 - **Targeted Scala-subset diagnostics:** Because Laminate intentionally omits mutable state, unbounded loops, heap closures, and general pattern matching, the parser and typechecker emit dedicated diagnostics for unsupported Scala constructs: `var`, `while`, `return`, `match` / `case` patterns, `_ + _` placeholder lambdas, `.scanLeft` (directing to `K`-element `.scan`), lowercase top-level `val`s, `: Type` annotations inside `.lam`, and `@synthesized grad` blocks pasted from `lam grad` inspection dumps.
 
@@ -103,8 +103,9 @@ LayTopDecl    := 'case' 'class' UpperIdent TypeParams? '(' TypedParams? ')' LayC
                | 'type' UpperIdent TypeParams? '=' TypeExpr
                | 'extension' TypeParams? '(' Ident ':' TypeExpr ')' '{' LayDefDecl* '}'
                | 'val' UpperIdent (':' TypeExpr)? '=' Expr
-               | ('@grad' | RenderAnnot)* 'kernel'? LayDefDecl
+               | (GradAnnot | RenderAnnot)* 'kernel'? LayDefDecl
                | GradBlock
+GradAnnot      := '@grad' ('(' 'remat' ')')?
 RenderAnnot    := '@render' '(' RenderArg (',' RenderArg)* ','? ')'
 RenderArg      := 'width' '=' FieldPath
                 | 'height' '=' FieldPath
@@ -255,7 +256,7 @@ case class Complex(re, im) {
 `.lay` distinguishes **symbolic runtime dimensions** from **value type parameters** syntactically in `[...]` headers:
 
 - **Bare `[M, N]` = symbolic runtime dimensions (`M, N >= 0`):** Unbounded identifiers in `.lay` `[...]` parameter lists **always** declare non-negative runtime `I32` dimensions (`M, N >= 0`; compile-time `IntLit` dimensions in `Arr[T, K]` and `Buf[T, K]` require `K >= 1` so C99/Metal struct arrays are never zero-sized).
-  - **Uniform empty runtime buffers (`N == 0`) & `N < 0` ABI guard:** Passing `N < 0` at the C99/Metal ABI (or mismatched buffer counts in Swift) sets `FAULT_OOB` (`LaminateFault.oob`) and skips execution. When `N == 0`, every `.lay` primitive behaves uniformly without special-case caller guards: elementwise stages (`toBuf`, `unzipToBuf`, `buf.map`, `tabulate2d`, and `scatterAdd` from empty `src`) launch `0` threads and return empty buffers (`dest` unchanged for `scatterAdd`); `fold(zero)`, `sum`, and `reduce2d(..., zero)` (at `P == 0`) return `zero` (`0` for `sum`, empty `Buf[Acc, 0]` at `M == 0`); `u.shift3d(dims, delta, halo)` returns an empty `View[T, 0]` (`0` faults) whenever `nx, ny, nz >= 0` and `nx * ny * nz == 0` (raising `FAULT_OOB` across all `N >= 0` if and only if any axis `< 0` or `nx * ny * nz != N`); and `Solver.{luSolve, pcg, bicgstab}` return the trivial empty solution `Buf[T, 0]` (`0` iterations, `0` faults).
+  - **Uniform empty runtime buffers (`N == 0`) & `N < 0` ABI guard:** Passing `N < 0` at the C99/Metal ABI (or mismatched buffer counts in Swift) sets `FAULT_OOB` (`LaminateFault.oob`) and skips execution. When `N == 0`, every `.lay` primitive behaves uniformly without special-case caller guards: elementwise stages (`toBuf`, `toBufs`, `unzipToBuf`, `buf.map`, `tabulate2d`, and `scatterAdd` from empty `src`) launch `0` threads and return empty buffers (`dest` unchanged for `scatterAdd`); `fold(zero)`, `sum`, and `reduce2d(..., zero)` (at `P == 0`) return `zero` (`0` for `sum`, empty `Buf[Acc, 0]` at `M == 0`); `u.shift3d(dims, delta, halo)` and `u.stencil6(dims, halo)` return an empty `View[..., 0]` (`0` faults) whenever `nx, ny, nz >= 0` and `nx * ny * nz == 0` (raising `FAULT_OOB` across all `N >= 0` if and only if any axis `< 0` or `nx * ny * nz != N`); and `Solver.{luSolve, pcg, bicgstab}` return the trivial empty solution `Buf[T, 0]` (`0` iterations, `0` faults).
   - **First-class `I32` dimension witnesses:** Any in-scope symbolic dimension `N` may be referenced directly in `.lay` value expressions as an `I32` value statically bound to dimension `N` (e.g. `0 until N: View[I32, N]`, `1.0 / N.toF64`), eliminating redundant `(n: I32)` parameters.
   - **`kernel def` ABI invariant:** Exported `kernel def` headers may declare **only** bare symbolic dimensions `[M, P]`; all scalar and buffer element types in a `kernel def` signature must be concrete so C99, Metal, and Swift buffer layouts are fixed.
 - **Bounded `[T: Float]` / `[T: Val]` = monomorphized value type parameters:** Non-kernel `.lay` `def`, `case class`, `type`, and `extension` headers may abstract over precision (`T: Float`, instantiated at `F32` or `F64`) or concrete value types (`T: Val`, excluding `Buf`/`View`/containers). **`@grad` declarations and custom `grad` blocks allow symbolic dimensions `[M, N]` and at most one `[T: Float]` parameter** (`[T: Val]` and multi-type `[A: Float, B: Float]` are restricted to non-`@grad` declarations so cotangent signatures are fixed in Pass 0 before monomorphization). Passing a type where a `DimArg` is expected (or a dimension where a `TypeExpr` is expected) produces a targeted kind-mismatch compile error.
@@ -310,7 +311,7 @@ case class Complex(re, im) {
 | **Precision & Int Casts** | `x.toF64` · `x.toF32` · `x.floorI32` · `x.toI32` · `selectPrec(onF32, onF64)` | `.toF64`/`.toF32` convert scalar `F32`/`F64`/`I32` (or float leaves of composite shapes recursively; `(toF64)† = toF32`, `(toF32)† = toF64`, `I32` cast: **zero**). `.floorI32` (largest `I32 <= x`) and `.toI32` (truncate toward zero to `I32`) check `[-2^31, 2^31 - 1]` (§6.2; **zero**). `selectPrec(onF32, onF64)` selects `onF32` at `F32` and `onF64` at `F64` at specialization time (`0` `W_dyn` branch; **yes**). |
 | **Comparisons & Logic** | `a == b` · `a != b` · `a < b` · `a <= b` · `a > b` · `a >= b` · `!b` · `a && b` · `a \|\| b` | Produce `Bool` (per-thread `&&` and `\|\|` lower to fault-masking `select`). **zero**. |
 | **Conditionals** | `select(c, t, f)` · `if (c) t else f` | Eager branchless MUX vs. structured lazy `branch`; reverse mode gates unselected arm with structural `0_adj`. **yes**. |
-| **`Arr` Construction & Views** | `Arr(e0, e1, ...)` · `0 until K` · `arr(idx)` · `arr.size` · `arr.rotate(k)` · `arr.slice(from, dropLast)` | `K`, `from`, `dropLast` must be compile-time integer literals in `.lam`; `0`-based `arr(idx)` checks bounds via `FAULT_OOB` tainting. `0 until K`, `.size`: **zero**; `Arr(...)`, `arr(idx)`, `rotate`, `slice`: **yes**. |
+| **`Arr` Construction & Views** | `Arr(e0, e1, ...)` · `0 until K` · `arr(idx)` · `arr.updated(idx, newVal)` · `arr.size` · `arr.rotate(k)` · `arr.slice(from, dropLast)` | `K`, `from`, `dropLast` must be compile-time integer literals in `.lam`; `0`-based `arr(idx)` and functional update `arr.updated(idx, newVal)` check bounds via `FAULT_OOB` tainting (`arr.updated` compiles to `O(1)` register rebinding with `0` scratch copies when `idx` is `Known(i)`). `0 until K`, `.size`: **zero**; `Arr(...)`, `arr(idx)`, `arr.updated`, `rotate`, `slice`: **yes**. |
 | **`Arr` Combinators** | `arr.map { x => ... }`<br>`a.zip(b)`<br>`arr.foldLeft(init) { (acc, x) => ... }`<br>`arr.scan(init) { (acc, x) => ... }` | Per-thread register pull-array combinators (`a.zip(b)` returns pull `Arr` of 2-tuples). **`arr.scan(init)(f)` returns the `K`-element post-step `Arr` `[s_1, ..., s_K]`** where `s_0 = init` and `s_{k+1} = f(s_k, arr(k))` (named `.scan` rather than `.scanLeft` so its `K`-element length is never confused with Scala stdlib's `(K + 1)`-element `scanLeft`). `foldLeft` uses parallel sum/selection AD when applicable, falling back to `scan` state replay for general sequential folds. **yes**. |
 | **Implicit Equation AD** | `x.solves(resTol) { s => ... }` | Checks that `x` is a root of the closure and differentiates it with the Implicit Function Theorem (§5.3). **yes**. |
 
@@ -318,15 +319,15 @@ case class Complex(re, im) {
 
 To prevent both hidden multi-dispatch DRAM blowups on stencils and accidental recomputation of precomputed $O(P)$ geometry stages, `.lay` separates **zero-DRAM views** from **materialized DRAM buffers** directly in the type system (`DimArg` `N, M` may be symbolic dimension parameters or positive `IntLit` constants like `Buf[F64, 64]`):
 
-- **`View[T, N]` (`0` DRAM bytes, `0` dispatches):** Lazy pull view over dimension `N`. Transforming or zipping views (`view.map`, `a.zip(b)`, `buf.shift3d(...)`, `0 until N`) performs zero work until consumed by `.toBuf`, `.unzipToBuf`, `.fold`, or `.sum`.
+- **`View[T, N]` (`0` DRAM bytes, `0` dispatches):** Lazy pull view over dimension `N`. Transforming or zipping views (`view.map`, `View.map(...)`, `a.zip(b)`, `View.zip(...)`, `buf.shift3d(...)`, `buf.stencil6(...)`, `0 until N`) performs zero work until consumed by `.toBuf`, `.toBufs` / `View.toBufs(...)`, `.unzipToBuf`, `.fold`, or `.sum`.
 - **`Buf[T, N]` (`N * sizeof(T)` DRAM bytes, 1 stage boundary):** Materialized 1D device/host buffer accounted in `lam stats`. Supports random-access gather `buf(idx)` inside downstream closures.
 - **`Buf2D[T, M, N]` (`M * N * sizeof(T)` DRAM bytes, 1 stage boundary):** Materialized row-major 2D buffer supporting `mat(i, j)` gather and `Solver.luSolve`.
 
 | `.lay` Operation | Signature | Semantics & Reverse-Mode AD (`GRAD`) |
 |---|---|---|
 | **Dimension Queries (`0` DRAM)** | `N: I32` *(from `[N]`)*<br>`buf.size: I32` · `view.size: I32`<br>`mat.rows: I32` · `mat.cols: I32` | Host/register `I32` lengths statically witnessing symbolic (or literal) dimension `N` (or `M`, `N`). **zero**. |
-| **Pull Views (`0` DRAM)** | `buf.view: View[T, N]`<br>`0 until n: View[I32, N]` *(`n` is dim `N`, `IntLit` `N`, or `.size`/`.rows`/`.cols`)*<br>`a.zip(b): View[(A, B), N]` *(`a, b`: `Buf` or `View`)*<br>`v.map { x => ... }: View[B, N]`<br>`u.shift3d(dims, delta, halo): View[T, N]` | Zero-copy index/element compositions (`dims, delta: (I32, I32, I32)`, `halo: Halo.Periodic \| Halo.Zero`; `shift3d` works on `Buf` or `View`). Adjoint of `shift3d(dims, delta, halo)` is `shift3d(dims, -delta, halo)`. **yes** (`0 until n`: **zero**). |
-| **1D Materialization** | `v.toBuf: Buf[T, N]`<br>`v.unzipToBuf: (Buf[T1, N], ..., Buf[Tk, N])`<br>`buf.map { x => ... }: Buf[B, N]` | Launches **1 fused `N`-thread GPU dispatch** writing 1 DRAM buffer (`toBuf`, `buf.map` $\equiv$ `buf.view.map(...).toBuf`) or splitting the outermost $k$-tuple ($2 \le k \le 8$) of `View[(T1, ..., Tk), N]` into $k$ separate SoA DRAM buffers (`unzipToBuf`). `0` atomics in primal & VJP. **yes**. |
+| **Pull Views (`0` DRAM)** | `buf.view: View[T, N]`<br>`0 until n: View[I32, N]` *(`n` is dim `N`, `IntLit` `N`, or `.size`/`.rows`/`.cols`)*<br>`a.zip(b): View[(A, B), N]` *(`a, b`: `Buf` or `View`)*<br>`View.zip(v1, ..., vk): View[(T1, ..., Tk), N]` *($2 \le k \le 16$; each `vi`: `Buf` or `View`)*<br>`v.map { x => ... }: View[B, N]`<br>`View.map(v1, ..., vk) { (x1, ..., xk) => ... }: View[Out, N]` *($2 \le k \le 16$, flat $k$-tuple untupling)*<br>`u.shift3d(dims, delta, halo): View[T, N]`<br>`u.stencil6(dims, halo): View[Stencil6[T], N]` | Zero-copy index/element compositions (`dims, delta: (I32, I32, I32)`, `halo: Halo.Periodic \| Halo.Zero`; `shift3d` and `stencil6` work on `Buf` or `View`). `Stencil6[T]` exposes fields `(c, xm, xp, ym, yp, zm, zp)` for center and $\mp x, \mp y, \mp z$ face neighbors via zero-copy `shift3d` views (`0` gathers, `0` intermediates). Adjoints of `shift3d` and `stencil6` shift by `-delta` (`0` `scatterAdd`, `0` atomics). **yes** (`0 until n`: **zero**). |
+| **1D Materialization** | `v.toBuf: Buf[T, N]`<br>`v.unzipToBuf: (Buf[T1, N], ..., Buf[Tk, N])`<br>`View.toBufs(v1, ..., vk): (Buf[T1, N], ..., Buf[Tk, N])`<br>`(v1, ..., vk).toBufs: (Buf[T1, N], ..., Buf[Tk, N])`<br>`arrView.toBufs: (Buf[T, N], ..., Buf[T, N])`<br>`buf.map { x => ... }: Buf[B, N]` | Launches **1 fused `N`-thread GPU dispatch** writing 1 DRAM buffer (`toBuf`, `buf.map` $\equiv$ `buf.view.map(...).toBuf`) or $k$ separate SoA DRAM buffers ($2 \le k \le 8$) directly from `View[(T1, ..., Tk), N]` (`unzipToBuf` / `.toBufs`), from $k$ separate `View`/`Buf` inputs (`View.toBufs(v1, ..., vk)` or `(v1, ..., vk).toBufs`), or from a fixed-axis register-array view `arrView: View[Arr[T, K], N]` ($2 \le K \le 8$; `arrView.toBufs` / `View.toBufs(arrView)` returns a $K$-tuple of `Buf[T, N]`s so `Arr[E, K]` preserves its per-thread value-type invariant without nesting `View` or `Buf`). `0` atomics in primal & VJP. **yes**. |
 | **2D Materialization** | `rows.tabulate2d(cols) { (r, c) => ... }: Buf2D[Out, M, N]` | Launches **1 fused `M * N` 2D dispatch** (`rows` / `cols`: `Buf` or `View`). VJP runs two `reduce2d` passes (or fuses directly into `luSolve`'s adjoint without materializing $\bar{A}$). **yes**. |
 | **Associative Tree Fold** | `xs.fold(zero) { (a, b) => ... }: Acc`<br>`xs.sum: Acc` | Deterministic 2-pass GPU tree reduction over recognized associative forms (§5.4), on `xs: View[Acc, N] \| Buf[Acc, N]`. Float leaves: **yes**; `I32`/`Bool` leaves: **zero**. |
 | **2D Additive Contraction** | `rows.reduce2d(cols, zero) { (r, c) => ... }: Buf[Acc, M]` | Tiled / split-K 2D GPU reduction computing `out[m] = zero + sum_p f(rows[m], cols[p])` across all `M * P` threads with `0` `M * P` DRAM spill (`Acc` accepts any monoid value shape over `F32`, `F64`, wrapping `I32` `+`, and `Bool` `\|\|`). VJP transposes `(M, P) -> (P, M)` (`I32`/`Bool` leaves: **zero**). **yes**. |
@@ -334,6 +335,8 @@ To prevent both hidden multi-dispatch DRAM blowups on stencils and accidental re
 | **Dense Linear Solve** | `Solver.luSolve(aMat, rhs): Buf[F64, N]` | Solves $A x = b$ for a dense `F64` matrix (§5.6). **yes**. |
 | **Krylov Linear Solves** | `Solver.pcg(rhs, x0, tol, maxIters)(operator = ..., precond = ...): Buf[T, N]`<br>`Solver.bicgstab(rhs, x0, tol, maxIters)(operator = ..., precond = ...): Buf[T, N]` | Matrix-free iterative linear solves (§5.6). **yes**. |
 | **Implicit Fixed Point** | `Solver.converge(x0, tol, maxIters) { x => ... }: X` | Iterates a step until it converges (§5.6). **yes**. |
+| **Decoupled Root IFT** | `Solver.solves(xStar, resTol, maxIters) { x => ... }: X` | Certifies $r(x^*) = 0$ and differentiates via single-tape IFT without taping the primal solver (§5.6). **yes** (`xStar`: **zero**). |
+| **Bounded Stage Loop** | `Solver.loop(state0, steps) { (st, k) => ... }: S` | Runs a runtime `for` loop (`0 <= k < steps`) with `1x` codegen and Revolve `@grad` (§5.6). **yes**. |
 | **Checkpointed Time Loop** | `Solver.evolve(state0, steps, checkpoints) { s => ... }: S` | Runs a fixed number of time steps with bounded gradient memory (§5.6). **yes**. |
 | **Stage Conditional** | `if (cond) branchA else branchB` | Host-dispatched conditional over scalar `cond: Bool` (non-`View` return type); `Tape` records `cond` bit + taken branch's tape, and `bwd` runs only the taken branch's adjoint. **yes**. |
 
@@ -376,6 +379,13 @@ All solvers raise `FAULT_NOCONVERGE` when they fail, and none of the iterative o
 - A failure to converge in either the primal or the adjoint solve faults.
 
 **`Solver.converge(x0, tol, maxIters) { x => (xNext, relRes) }`** repeats the step until its `F64` relative residual satisfies `relRes <= tol`. `Tape` keeps only $x^*$. `bwd` uses the Implicit Function Theorem, solving $(I - J_x^T)\lambda = \bar{x}^*$ with `bicgstab` at a tolerance no looser than `tol`.
+
+**`Solver.solves(xStar, resTol, maxIters) { x => residual(x) }`** decouples arbitrary primal root-finders from stage-level IFT differentiation over any pure-float state `X` (scalars, value `case class`es, `Buf`/`Buf2D`, pure-float container `case class`es, or tuples thereof).
+- The primal and `fwd` evaluate `r = residual(xStar)` once, verify the Euclidean L2 norm $\|r\|_2 = \sqrt{\sum_i r_i^2} \le \text{resTol}$ in `F64` (raising `FAULT_NOCONVERGE` if $\|r\|_2 > \text{resTol}$, non-finite, `resTol < 0`, or `maxIters <= 0`), and return `xStar` unchanged.
+- `Tape` stores only `xStar` and `residual`'s captured inputs (`dxStar = 0`), so any upstream helper that produced `xStar` (e.g. safeguarded multi-vector Anderson mixing with `I32` counters and history rings) is neither taped nor differentiated.
+- `bwd` evaluates `residual`'s forward tape once at `xStar` (caching local intermediates such as `luSolve` factors), solves $J_x(x^*)^T \lambda = -\bar{x}^*$ matrix-free via `Solver.bicgstab` within `maxIters` iterations, and propagates $+\lambda$ into `residual`'s active outer parameters.
+
+**`Solver.loop(state0, steps) { (st, k) => nextSt }`** (also accepting `{ st => nextSt }` and an optional 3rd compile-time `checkpoints` literal) executes a bounded runtime host `for` loop (`k: I32` in `0 .. steps - 1`) over any state `S` (including `I32`/`Bool` fields), emitting `1x` non-unrolled stage code. `steps == 0` returns `state0` (`0` dispatches, `0` faults); `steps < 0` raises `FAULT_OOB`. Under `@grad`, it uses `Solver.evolve`'s Revolve checkpoint replay while preserving exact `k` at every forward and replayed backward step.
 
 **`Solver.evolve(state0, steps, checkpoints) { s => ... }`** applies a step `S => S` a total of `steps: I32` times. `checkpoints` is an integer literal.
 - The primal alternates between two buffers and stores no snapshots.
@@ -423,10 +433,12 @@ All four backends (`vm`, `c`, `c-emu`, `metal`) replace traps with a shared non-
 
 ### 6.3 64-Bit Partial Evaluation & Constant-Table Hoisting
 
-Ahead of `W_dyn`, reverse-mode AD, and codegen, `lam` runs 64-bit partial evaluation:
+Ahead of `W_dyn`, reverse-mode AD, and codegen, `lam` runs 64-bit partial evaluation and `.lay` closure optimization:
 - Folds all-`Known` scalar/tuple/`case class` operations in 64-bit float (`0` `W_dyn`, emitting exact 2-limb `(hi, lo)` `df64` constants on Metal) with `KnownFault` tracking (failing compilation only if a `KnownFault` remains live).
 - Specializes `Known(Bool)` `select` and `if/else` expressions (IEEE-safe dead-arm elimination).
-- Hoists top-level `Known` `Arr` constants (`val Gauss9 = (0 until 9).map { i => gaussPoint(i) }`) into Metal `constant` address space / C99 `static const` arrays (`0` per-thread stack RAM, `0` Swift ABI dummy arguments).
+- Eliminates dead SSA assignments backward from each block's result (including unused fields/elements projected from `case class`es, tuples, `select`, `if/else`, and fused zero-DRAM `View.map` chains), preserving `G6` value-carried fault semantics because discarded values contribute zero `fault_bits`.
+- Deduplicates pure lexical scalar subexpressions (`+`, `-`, `*`, `/`, `%`, unary `-`, `sin`, `cos`, `exp`, `sqrt`, `.toF32`, `.toF64`, comparisons, logic, `select`, and immutable `Arr`/`Buf` `.size` & indexing) in exact IEEE operand/sign-bit order.
+- Hoists top-level `Known` `Arr` constants (`val Gauss9 = (0 until 9).map { i => gaussPoint(i) }`) into Metal `constant` address space / C99 `static const` arrays (`0` per-thread stack RAM, `0` Swift ABI dummy arguments), and automatically hoists pure stage-invariant (`HostCaps`-only) math out of `.lay` stage closures onto the host (`0` faults at `N == 0`).
 - Unrolls `.lam` `(0 until K).foldLeft` loops within a cumulative trip-product (`<= 32`) and expanded AST-op (`<= 512`) budget, keeping larger/nested loops as compact register `for` loops.
 
 ---
@@ -435,7 +447,7 @@ Ahead of `W_dyn`, reverse-mode AD, and codegen, `lam` runs 64-bit partial evalua
 
 ### 7.1 Single `@grad` Annotation, Uniform Float-Only `Cot(T)`, & `Tape` Reuse
 
-Laminate has **one** AD annotation—`@grad`, valid on source `.lay` `def`s and `kernel def`s whose return type has at least one float leaf—and **never invents mangled top-level function names**. Annotating `@grad def f[Params...](p1: T1, ..., pk: Tk): Out` exposes five structured members under `f`:
+Laminate has **one** AD annotation—`@grad` (with optional input-checkpointing mode `@grad(remat)` for value-type functions), valid on source `.lay` `def`s and `kernel def`s whose return type has at least one float leaf—and **never invents mangled top-level function names**. Annotating `@grad def f[Params...](p1: T1, ..., pk: Tk): Out` (or `@grad(remat) def f...`) exposes five structured members under `f`:
 
 | Member | Kind & Signature | Semantics |
 |---|---|---|
@@ -457,6 +469,7 @@ Laminate has **one** AD annotation—`@grad`, valid on source `.lay` `def`s and 
   - **`ScalarFloat` precision rule:** With at most one `[T: Float]` allowed on `@grad`, if all float leaves of `f.Grad` use `T`, `ScalarFloat` is `T`; for concrete signatures, `ScalarFloat` is `F64` whenever any `F64` leaf is present (widening `F32` leaf products via `.toF64` before summing) and `F32` when all float leaves are `F32` (if a generic `[T: Float]` `@grad` function mixes `T` with concrete `F32`/`F64`, `+` is synthesized and `*`/`dot` are omitted).
   - `dot` accepts primal-typed tangent values `(dP1: T1, ...)` for `f`'s differentiable parameters (ignoring any non-float fields on mixed structs like `FacePair` so `Dual2[FacePair]` tangents pass directly).
 - **`kernel` inheritance & higher-order AD:** When `@grad` annotates a `kernel def`, `fwd`, `bwd`, and `vjp` are all exposed as kernel entrypoints (compiling the `fwd` and `bwd` Metal pipelines once while supporting both one-shot `f.vjp` and IPOPT tape-caching `f.fwd` + `f.bwd`). Higher-order derivatives are written by calling `g.vjp(...)` or `g.fwd`/`g.bwd` inside another `@grad def` / `@grad kernel def` (`@grad` annotates source `def` declarations, not generated projections).
+- **Input-checkpointing `@grad(remat)` on value-type functions:** Annotating `@grad(remat) def f(p1: T1, ..., pk: Tk): Out` (or `@grad(remat) kernel def ...`, where all parameter and return types are value types and `f` does not launch `.lay` buffer stages or carry a manual `grad f` override block) synthesizes `f.Tape` holding **only the primal inputs** `(p1, ..., pk)` (`Unit` when `k == 0`). `f.fwd` evaluates `f` once to produce `(f(p1, ..., pk), tape)`, and `f.bwd` unpacks `(p1, ..., pk)` from `tape` and runs the synthesized local VJP of `f`'s body at `dOut`. Both direct `f.fwd`/`f.bwd` callers and transitive calls to `f(...)` inside outer `@grad` functions or stage closures (`tabulate2d`, `map`, `reduce2d`) record `f`'s compact input `Tape` instead of inlining all-branch intermediate residuals (e.g. an asymmetric `if (far) dipole else heavyNearField` panel kernel), and `lam grad` dumps the compact input `Tape` and rematerialized `bwd` under `@synthesized`.
 
 ### 7.2 In-Memory Compile-Time Synthesis, `@synthesized` Inspection Dumps, & Custom `grad` Overrides
 
@@ -563,7 +576,7 @@ grad quad1Img {
   - Runtime symbolic dimensions `[M, P]` pass one `int32_t` parameter per symbol (`>= 0`; negative values set `FAULT_OOB` and return immediately) in declaration order alongside typed buffer pointers (`double*` for both `F32` and `F64` in C99, where `F32` runs in 64-bit (§6.1); `float*` for `F32` in Metal; plus `int32_t*` / `uint8_t*` / `@frozen`-layout `struct*`, with mixed-struct cotangents mangled as `lam_<mangled_pkg>__<Struct>__Cot`) and `uint32_t* fault_bits` (`device atomic_uint*` on Metal).
 - **Provenance headers (`G1`) & Swift bindings (`lam compile -target swift`):**
   - Generated C99, Metal, and Swift outputs record **both** the `lam` compiler version/commit identifier and the SHA-256 of the transitive `.lam`/`.lay` source closure (**G1**), ensuring compiler upgrades that affect in-memory `@grad` synthesis always surface in generated provenance headers.
-  - Emits a shared `LaminateRuntime.swift` support file (`LaminateFault`, `LaminateRuntimeError`, `LaminateBuf2D`, `LaminateArr1..16`, so multiple generated `*Kernels.swift` files can share one Swift target) alongside `<ModuleKernels>.swift` containing `@frozen public struct` definitions for value shapes, nested `StructName.Cot` shapes (`FacePair.Cot`), and `Grad` structs.
+  - Emits a shared `LaminateRuntime.swift` support file (`LaminateFault`, `LaminateRuntimeError`, `LaminateBuf2D`, `Stencil6`, `LaminateArr1..16`, so multiple generated `*Kernels.swift` files can share one Swift target) alongside `<ModuleKernels>.swift` containing `@frozen public struct` definitions for value shapes, nested `StructName.Cot` shapes (`FacePair.Cot`), and `Grad` structs.
   - Structs declared in the compiled package are top-level Swift types. Structs imported from other packages nest inside the module struct (`GeometryKernels.Complex`), so two generated modules that import the same struct can share one Swift target.
   - Exposes each `kernel def` as a callable Swift struct property (`<PascalName>Kernel` with `callAsFunction`, plus a non-shadowing `typealias <PascalName>` when distinct from struct/Swift names) on the module runner so Swift mirrors `.lay` syntax without string-mangled method names:
     - Primal: `try kernels.kochinRw(weights: w, modes: m, panels: p)` (plus `encode(into: commandBuffer, ...)` and zero-copy `encodeBuffers(into: commandBuffer, ...)` returning `PendingResult` with `outputBuffers` for multi-kernel GPU batching).
@@ -575,14 +588,21 @@ grad quad1Img {
 `lam stats` reports identifier-length-invariant AST complexity alongside dynamic per-thread and buffer-stage hardware ledgers:
 
 - **`L_static`:**
-  - `0.00`: comments, `package`, `import`, type annotations (`: TypeExpr`, `[M, N]`, `[T: Float]`, `type` aliases), `@grad`.
+  - `0.00`: comments, `package`, `import`, type annotations (`: TypeExpr`, `[M, N]`, `[T: Float]`, `type` aliases), `@grad`, `@grad(remat)`.
   - `0.05` (`L_plumbing`): variable/parameter/dimension-witness reads, `val` bindings (`0.05` per bound identifier), tuple pack/destructure/index (`._1`), `case class` field reads, constructor/copy/call named-argument slots (`0.05` per slot), and lambda parameters (`0.05` per parameter). `case class` and top-level `val` declarations pay `0.15` framing (+ initializer AST cost).
-  - `1.00`: literals, top-level constant reads (`Gauss9`), user function/method calls, `+ - *` unary `-`, `.toF32 .toF64 .floorI32 .toI32`, comparisons, `! && ||`, `select`, `selectPrec`, `0 until n`, `.size .rows .cols`, indexing `a(i)`, `rotate`, `slice`, `.view`, `.toBuf`, `.unzipToBuf`, `zip`, `shift3d`.
-  - `1.50`: higher-order combinators & control (`map`, `foldLeft`, `scan`, `solves`, `if/else`, `tabulate2d`, `fold`, `sum`, `reduce2d`, `scatterAdd`, `Solver.*`).
+  - `1.00`: literals, top-level constant reads (`Gauss9`), user function/method calls, `+ - *` unary `-`, `.toF32 .toF64 .floorI32 .toI32`, comparisons, `! && ||`, `select`, `selectPrec`, `0 until n`, `.size .rows .cols`, indexing `a(i)`, `updated`, `rotate`, `slice`, `.view`, `.toBuf`, `.toBufs` / `View.toBufs`, `.unzipToBuf`, `zip` / `View.zip`, `shift3d`, `stencil6`.
+  - `1.50`: higher-order combinators & control (`map` / `View.map`, `foldLeft`, `scan`, `solves`, `if/else`, `tabulate2d`, `fold`, `sum`, `reduce2d`, `scatterAdd`, `Solver.*`).
   - `3.00`: `/`, `%`, `sqrt`, `rsqrt`, `exp`, `ln`, `sin`, `cos`, `atan2`.
   - Framing: `+2.00` per `def` (function or `extension` method), `+1.00` per `kernel def`.
 - **`W_dyn` (`.lam` / per-thread closure body):** Counts exact executed `F32` ALU (`1.0`), random-access gather (`1.5`), `F32` SFU (`4.0`), `F64` ALU (`6.0`), and `F64` SFU (`28.0`) ops (`max(armA, armB)` across per-thread `if/else`; for `x.solves(resTol)(r)`, `W_dyn(x)` plus `1` residual evaluation of `r(x)` and $K$ threshold comparisons; `0` for compiler-synthesized `fault_bits` tainting and `Known`-folded constants).
 - **`.lay` Stage Ledger:** Reports GPU dispatch count (`min..max` plus host branch count when stage `if/else` conditionals are present), exact DRAM bytes read and written across materialized `Buf` / `Buf2D` allocations (`View` chains guaranteed `0` DRAM bytes), and peak intermediate + `Tape` / Revolve-ring buffer RAM.
+- **Static Performance Hints (`PERF_*`):** `lam stats` and `lam check` run a static performance lint pass (`0` output when clean; pass `-strict-perf` to `lam check` to fail CI on any warning, or `-no-perf-hints` to silence):
+  - `PERF_EAGER_SELECT`: heavy per-thread `select(cond, onTrue, onFalse)` arm (including exclusive single-use `val` bindings) with `>= 12.0` estimated `W_dyn`, `>= 1` SFU op (`sin`/`cos`/`exp`/`sqrt`), `>= 2` divisions, or a buffer gather `buf(i)`—highlighting thread-uniform `HostCaps` conditions where `if/else` skips untaken work with zero warp divergence.
+  - `PERF_AFFINE_GATHER`: closure over `0 until N` (or `zip` with `0 until N`) manually gathering `buf(idx)` or `buf(idx ± offset)` from a same-dimension 1D `Buf[_, N]` instead of `buf.view` or `buf.view.shift3d(dims, delta, Halo.*)` (noting the extra `@grad` `scatterAdd` adjoint penalty).
+  - `PERF_LOOP_INVARIANT_STAGE`: `.lay` stage inside `Solver.converge` or `Solver.evolve` with zero dependency on loop state slots.
+  - `PERF_UNUSED_STAGE`: `.lay` stage or solver output discarded without contributing to the kernel's return value.
+  - `PERF_F32_SUB_ULP_TOL`: positive residual/convergence comparison tolerance `0 < lit < 1e-7` (below `F32` machine epsilon `~1.19e-7`) specialized to `F32`.
+  - `PERF_UNFUSED_SIBLING_STAGES`: two or more independent 1D `.toBuf`/`map` stages over the same dimension `N` reading overlapping physical buffers instead of fusing into `.unzipToBuf`.
 
 ### 8.3 Threads in Generated C99
 
@@ -608,6 +628,7 @@ These packages are bundled into `lam`. Import a package to use its types and met
 | `stdlib.complex` | `Complex(re, im)` with `+`, `-`, `*`, `/ s` (reciprocal scalar division), unary `-`, `normSq`, `cross(o)`, and `rotateCwBy(cs)`, which rotates clockwise by the unit phasor `cs`. On floats: `theta.cis`, which is `Complex(theta.cos, theta.sin)`. |
 | `stdlib.vec3` | `Vec3(x, y, z)` with `+`, `-`, `* s`, `/ s` (reciprocal scalar division), `scale(s)`, unary `-`, `dot(o)`, `cross(o)`, and `normSq`. |
 | `stdlib.pegasus` | `PegasusBracket(a, fa, b, fb, steps)`, the state of a bracketed root search, with `nextCandidate` and `updateAt(xNew, fNew)`. Certify the result with `x.solves` (§5.3). |
+| `stdlib.linalg` | Fixed-size per-thread register linear solvers over `Arr`: `ldltSolve(mat, rhs, eps)` ($LDL^T$ solver for symmetric / SPD $K \times K$ `Arr[Arr[T, K], K]` systems with safe pivot floor `eps`), `luSolve(mat, rhs, eps)` (partial-pivoted Gaussian / $LU$ solver for general $K \times K$ systems), flat row-major `Arr[T, K*K]` wrappers `ldltSolveFlat(flatMat, rhs, eps)` and `luSolveFlat(flatMat, rhs, eps)`, plus `unflattenMat(flatMat, rhs)` and `matVec(mat, x)`. All operations support reverse-mode `@grad` in `F32` and `F64`. |
 
 ---
 
@@ -634,6 +655,8 @@ These packages are bundled into `lam`. Import a package to use its types and met
 | `tests` | List of test cases (required). |
 | `tol` | Comparison tolerance, `1e-6` by default. |
 | `g3_budget` | Justification, required when `tol` exceeds `1e-6` (**G3**). |
+| `max_dispatches` | Optional maximum allowed dynamic dispatches per call across evaluated test cases (`> 0`); `lam check` fails if exceeded. |
+| `max_w_dyn` | Optional maximum allowed dynamic `W_dyn` per primary work item (`> 0`); `lam check` fails if exceeded. |
 | `grad_active` | One Boolean per input, choosing which inputs `-grad` checks. All are checked by default. |
 | `grad_skip`, `grad_skip_reason` | Skip gradient checks for this kernel, and why. |
 | `title`, `description` | Optional notes. |

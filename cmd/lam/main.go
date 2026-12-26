@@ -155,6 +155,8 @@ func cmdCheck(args []string) error {
 	requireAll := fs.Bool("all", false, "require all problems solved")
 	backend := fs.String("backend", "vm", "execution backend: vm (64-bit), c (64-bit oracle), c-emu (CPU f32/df64), metal (Apple Metal GPU), both (VM + C), or all (VM + C + c-emu + Metal)")
 	checkGrad := fs.Bool("grad", false, "run exhaustive full-coordinate step-scanned central-FD gradient verification (G4 <=1e-5 median, <=1e-4 max vs 64-bit C99) and VJP backend parity (G2/G5/G6)")
+	strictPerf := fs.Bool("strict-perf", false, "fail with non-zero exit status if any static performance warnings (PERF_*) are detected")
+	noPerfHints := fs.Bool("no-perf-hints", false, "suppress static performance hints (PERF_*) output")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -191,9 +193,22 @@ func cmdCheck(args []string) error {
 		if r.IsG3 {
 			g3Tag = fmt.Sprintf(" [G3 tol=%g, budget=%s]", r.Tol, r.G3Budget)
 		}
+		perfTag := ""
+		if r.HasPerfGate && r.Error == "" {
+			var parts []string
+			if r.MaxDispatches > 0 {
+				parts = append(parts, fmt.Sprintf("dispatches=%d<=%d", r.ObservedMaxDispatches, r.MaxDispatches))
+			}
+			if r.MaxWDyn > 0 {
+				parts = append(parts, fmt.Sprintf("W_dyn=%.2f<=%g", r.WDyn, r.MaxWDyn))
+			}
+			if len(parts) > 0 {
+				perfTag = " [perf: " + strings.Join(parts, ", ") + "]"
+			}
+		}
 		if r.Error == "" {
 			passed++
-			fmt.Printf("  PASS  %-30s %d/%d tests  (L_static=%.2f) [%s]%s\n", r.ProblemID, r.Passed, r.Total, r.LStatic, *backend, g3Tag)
+			fmt.Printf("  PASS  %-30s %d/%d tests  (L_static=%.2f) [%s]%s%s\n", r.ProblemID, r.Passed, r.Total, r.LStatic, *backend, g3Tag, perfTag)
 		} else {
 			fmt.Printf("  FAIL  %-30s %d/%d tests  -- %s%s\n", r.ProblemID, r.Passed, r.Total, r.Error, g3Tag)
 		}
@@ -233,6 +248,22 @@ func cmdCheck(args []string) error {
 			gradPassed, gradActiveTotal, gradSkipped, lam.G4MaxMedianRelErr, lam.G4MaxWorstRelErr)
 		if verifyErr == nil {
 			verifyErr = gradErr
+		}
+	}
+
+	if !*noPerfHints || *strictPerf {
+		perfWarnings, perfErr := lam.AnalyzeCorpusPerf(c)
+		if perfErr != nil && verifyErr == nil {
+			verifyErr = perfErr
+		}
+		if len(perfWarnings) > 0 {
+			fmt.Printf("\n=== Performance Hints ===\n")
+			for _, pw := range perfWarnings {
+				fmt.Printf("  %s\n", lam.FormatPerfWarning(pw))
+			}
+			if *strictPerf && verifyErr == nil {
+				verifyErr = fmt.Errorf("strict-perf: %d static performance warning(s) detected", len(perfWarnings))
+			}
 		}
 	}
 	return verifyErr
@@ -358,6 +389,17 @@ func cmdStats(args []string) error {
 			}
 			fmt.Printf("  %-28s L_static=%6.2f  -> %s = %s\n",
 				kd.Selector, eStatic, lam.FormatScalaStatsType(kd.ReturnType), lam.FormatScalaBodyInline(kd.Body))
+		}
+	}
+
+	perfWarnings, perfErr := lam.AnalyzeCorpusPerf(c)
+	if perfErr != nil {
+		return perfErr
+	}
+	if len(perfWarnings) > 0 {
+		fmt.Printf("\n=== Performance Hints ===\n")
+		for _, pw := range perfWarnings {
+			fmt.Printf("  %s\n", lam.FormatPerfWarning(pw))
 		}
 	}
 	return nil

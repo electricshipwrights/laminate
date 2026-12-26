@@ -1604,6 +1604,18 @@ func evalAssocArrayPrim(
 		sub := append([]layAssocVal(nil), recv.elems[s:n-d]...)
 		return layAssocVal{shape: ArrayShape(len(sub), *recv.shape.Elem), elems: sub}, nil
 
+	case ast.OpUpdated:
+		if ex.Args[0].Kind != ast.ExprInt {
+			return makeAssocTaintedVal(recv.shape, "non-literal updated inside fold"), nil
+		}
+		k := int(ex.Args[0].IntVal)
+		if k < 0 || k >= n {
+			return makeAssocTaintedVal(recv.shape, "OOB updated inside fold"), nil
+		}
+		els := append([]layAssocVal(nil), recv.elems...)
+		els[k] = args[1]
+		return layAssocVal{shape: recv.shape, elems: els}, nil
+
 	case ast.OpZip:
 		other := args[0]
 		if other.shape.Kind != KindArray || len(other.elems) != n {

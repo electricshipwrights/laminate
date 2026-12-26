@@ -7,11 +7,13 @@ import LamCore
 @MainActor
 public final class StageHubWindowController: NSObject, NSWindowDelegate {
     public let window: NSWindow
+    public let updater: StageAppUpdater
     private let controller: StageController
     private let sessionCode: String
     private let socketPath: String
     private let executablePath: String
     private let allowAllFiles: Bool
+    private var pendingUpdateManifest: StageUpdateManifest?
 
     // Connection & activity state
     private var connectedClientLabel: String?
@@ -27,6 +29,9 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     // UI elements
     private let statusDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "Waiting for agent")
+    private var updateCard = NSView()
+    private let updateTitleLabel = NSTextField(labelWithString: "")
+    private var updateInstallBtn: NSButton?
     private var progressCard = NSView()
     private let progressStack = NSStackView()
     private let codeValueLabel = NSTextField(labelWithString: "")
@@ -57,9 +62,12 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         socketPath: String,
         executablePath: String,
         allowRootsForSnippet: [String] = [],
-        allowAllFiles: Bool = false
+        allowAllFiles: Bool = false,
+        screenVisibleFrame: NSRect? = nil,
+        updater: StageAppUpdater? = nil
     ) {
         self.controller = controller
+        self.updater = updater ?? StageAppUpdater()
         self.sessionCode = sessionCode
         self.socketPath = socketPath
         self.executablePath = executablePath
@@ -69,27 +77,33 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             controller.addProjectRoot(r)
         }
 
-        let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        let screen = screenVisibleFrame
+            ?? (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let winW: CGFloat = 460
-        let winH: CGFloat = min(840, max(680, screen.height - 50))
-        let frame = NSRect(
-            x: screen.maxX - winW - 18,
-            y: screen.maxY - winH - 18,
-            width: winW,
-            height: winH
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable]
+        let margin: CGFloat = 12
+        let maxAvailH = max(320, screen.height - margin * 2)
+        let outerW: CGFloat = min(460, max(360, screen.width - margin * 2))
+        let outerH: CGFloat = min(840, maxAvailH)
+        let outerFrame = NSRect(
+            x: max(screen.minX + margin, screen.maxX - outerW - margin),
+            y: max(screen.minY + margin, screen.maxY - outerH - margin),
+            width: outerW,
+            height: outerH
         )
+        let contentRect = NSWindow.contentRect(forFrameRect: outerFrame, styleMask: styleMask)
 
         self.window = NSWindow(
-            contentRect: frame,
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            contentRect: contentRect,
+            styleMask: styleMask,
             backing: .buffered,
             defer: false
         )
-        window.title = "Laminate Stage"
+        window.title = "Lam Studio"
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0)
-        window.minSize = NSSize(width: 400, height: 600)
+        window.minSize = NSSize(width: min(400, outerW), height: min(520, maxAvailH))
+        window.setFrame(outerFrame, display: false)
         window.isReleasedWhenClosed = false
 
         super.init()
@@ -97,9 +111,87 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         controller.onOpenCapture = { [weak self] item in
             self?.capturePreview.open(item: item)
         }
+        wireUpdaterCallbacks()
         buildUI()
         refreshNow(force: true)
+        window.setFrame(outerFrame, display: false)
         startRefreshLoop()
+    }
+
+    private func wireUpdaterCallbacks() {
+        let prog = controller.progress
+        updater.onProgressUpdate = { tid, detail, frac in
+            _ = prog.upsert(id: tid, title: "Updating Lam Studio", detail: detail, progress: frac, status: "running")
+        }
+        updater.onProgressFinish = { tid, detail, isErr in
+            prog.finish(id: tid, detail: detail, isError: isErr)
+        }
+        updater.onStateChanged = { [weak self] newState in
+            self?.applyUpdateState(newState)
+        }
+    }
+
+    public func checkForUpdatesAction() {
+        show(stealFocus: true)
+        Task { @MainActor [weak self] in
+            await self?.updater.checkForUpdates(userInitiated: true)
+        }
+    }
+
+    public func openExternalURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        handleDroppedOrSelectedURLs(urls)
+    }
+
+    private func applyUpdateState(_ state: StageUpdateState) {
+        switch state {
+        case .idle:
+            pendingUpdateManifest = nil
+            updateCard.isHidden = true
+        case .checking:
+            showFeedback("Checking for updates…")
+        case .upToDate(let cur):
+            pendingUpdateManifest = nil
+            updateCard.isHidden = true
+            showFeedback("Up to date (v\(cur))")
+        case .available(let manifest):
+            pendingUpdateManifest = manifest
+            let sha = manifest.commit.map { " (\($0.prefix(7)))" } ?? ""
+            updateTitleLabel.stringValue = "Update available · v\(manifest.version)\(sha)"
+            updateInstallBtn?.isEnabled = true
+            updateInstallBtn?.title = "Install & Relaunch"
+            updateCard.isHidden = false
+        case .downloading(let frac, let manifest):
+            pendingUpdateManifest = manifest
+            updateTitleLabel.stringValue = "Downloading v\(manifest.version) (\(Int((frac * 100).rounded()))%)…"
+            updateInstallBtn?.isEnabled = false
+            updateCard.isHidden = false
+        case .installing(let manifest):
+            pendingUpdateManifest = manifest
+            updateTitleLabel.stringValue = "Installing v\(manifest.version)…"
+            updateInstallBtn?.isEnabled = false
+            updateCard.isHidden = false
+        case .error(let msg):
+            if let m = pendingUpdateManifest {
+                updateTitleLabel.stringValue = "Update available · v\(m.version) (retry)"
+                updateInstallBtn?.title = "Retry Install"
+                updateCard.isHidden = false
+            }
+            updateInstallBtn?.isEnabled = true
+            showFeedback(msg, isError: true)
+        }
+        refreshNow(force: false)
+    }
+
+    @objc private func installUpdateAction() {
+        guard let manifest = pendingUpdateManifest else { return }
+        Task { @MainActor [weak self] in
+            await self?.updater.downloadAndInstall(manifest)
+        }
+    }
+
+    @objc private func dismissUpdateAction() {
+        updater.dismissAvailableUpdate()
     }
 
     public func show(stealFocus: Bool) {
@@ -259,21 +351,48 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let root = HubDropRootView(frame: window.contentLayoutRect) { [weak self] urls in
             self?.handleDroppedOrSelectedURLs(urls)
         }
-        root.translatesAutoresizingMaskIntoConstraints = false
+        root.autoresizingMask = [.width, .height]
         window.contentView = root
+
+        // Wrap mainStack in an outer vertical scroll view so required inner card heights,
+        // activity rows, or the progress card never force AppKit to expand the Hub window behind the Dock.
+        let outerScroll = NSScrollView()
+        outerScroll.drawsBackground = false
+        outerScroll.hasVerticalScroller = true
+        outerScroll.autohidesScrollers = true
+        outerScroll.borderType = .noBorder
+        outerScroll.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(outerScroll)
+        NSLayoutConstraint.activate([
+            outerScroll.topAnchor.constraint(equalTo: root.topAnchor),
+            outerScroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            outerScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            outerScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+        ])
+
+        let outerDoc = FlippedContainerView()
+        outerDoc.translatesAutoresizingMaskIntoConstraints = false
 
         let mainStack = NSStackView()
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
         mainStack.spacing = 10
         mainStack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(mainStack)
+        outerDoc.addSubview(mainStack)
 
         NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            mainStack.topAnchor.constraint(equalTo: outerDoc.topAnchor, constant: 12),
+            mainStack.leadingAnchor.constraint(equalTo: outerDoc.leadingAnchor, constant: 12),
+            mainStack.trailingAnchor.constraint(equalTo: outerDoc.trailingAnchor, constant: -12),
+            mainStack.bottomAnchor.constraint(equalTo: outerDoc.bottomAnchor, constant: -12),
+        ])
+
+        outerScroll.documentView = outerDoc
+        let minFillHeight = outerDoc.heightAnchor.constraint(greaterThanOrEqualTo: outerScroll.contentView.heightAnchor)
+        minFillHeight.priority = .defaultLow
+        NSLayoutConstraint.activate([
+            outerDoc.widthAnchor.constraint(equalTo: outerScroll.contentView.widthAnchor),
+            minFillHeight,
         ])
 
         // 1. Header Row
@@ -288,11 +407,12 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         titleStack.alignment = .leading
         titleStack.spacing = 1
 
-        let appTitle = NSTextField(labelWithString: "Laminate Stage")
+        let appTitle = NSTextField(labelWithString: "Lam Studio")
         appTitle.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
         appTitle.textColor = NSColor(calibratedWhite: 0.96, alpha: 1.0)
 
-        let gpuSubtitle = NSTextField(labelWithString: controller.device.name)
+        let verSuffix = updater.isAppBundle ? " · v\(updater.currentVersion)" : ""
+        let gpuSubtitle = NSTextField(labelWithString: controller.device.name + verSuffix)
         gpuSubtitle.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
         gpuSubtitle.textColor = NSColor(calibratedWhite: 0.60, alpha: 1.0)
 
@@ -334,6 +454,35 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         headerRow.addArrangedSubview(pill)
         mainStack.addArrangedSubview(headerRow)
         headerRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+
+        // 1a. Auto-Update Banner Card (auto-hidden until a newer GitHub CI release is found)
+        updateCard = makeCard(
+            bg: NSColor(calibratedRed: 0.08, green: 0.16, blue: 0.14, alpha: 1.0),
+            border: NSColor(calibratedRed: 0.28, green: 0.84, blue: 0.58, alpha: 0.45),
+            radius: 9
+        )
+        let updRow = NSStackView()
+        updRow.orientation = .horizontal
+        updRow.alignment = .centerY
+        updRow.spacing = 6
+        updRow.translatesAutoresizingMaskIntoConstraints = false
+        updateTitleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        updateTitleLabel.textColor = NSColor(calibratedRed: 0.52, green: 0.94, blue: 0.72, alpha: 1.0)
+        updateTitleLabel.lineBreakMode = .byTruncatingTail
+        let updSpacer = NSView()
+        updSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let installBtn = makeActionButton("Install & Relaunch", action: #selector(installUpdateAction))
+        self.updateInstallBtn = installBtn
+        let laterBtn = makeActionButton("Later", action: #selector(dismissUpdateAction))
+        updRow.addArrangedSubview(updateTitleLabel)
+        updRow.addArrangedSubview(updSpacer)
+        updRow.addArrangedSubview(installBtn)
+        updRow.addArrangedSubview(laterBtn)
+        updateCard.addSubview(updRow)
+        pin(updRow, inside: updateCard, inset: 8)
+        updateCard.isHidden = true
+        mainStack.addArrangedSubview(updateCard)
+        updateCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
         // 1b. Live Progress Bars Card (auto-hidden when idle, appears smoothly during compile / record / optimization)
         progressCard = makeCard(
@@ -1317,7 +1466,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func copyPromptAction() {
-        let prompt = "Connect to my Laminate Stage window using the lam-stage MCP tool `connect_stage` with code \"\(sessionCode)\"."
+        let prompt = "Connect to my Lam Studio window using the lam-stage MCP tool `connect_stage` with code \"\(sessionCode)\"."
         copyToPasteboard(prompt, feedback: "Copied prompt!")
     }
 

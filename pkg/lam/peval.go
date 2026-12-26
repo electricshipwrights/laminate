@@ -186,12 +186,14 @@ type peEnv struct {
 }
 
 type peBuilder struct {
-	nextID    *int
-	usedIDs   map[string]bool
-	temps     []string
-	assigns   []ast.AssignStmt
-	finished  bool
-	discarded bool
+	nextID        *int
+	usedIDs       map[string]bool
+	temps         []string
+	assigns       []ast.AssignStmt
+	cse           map[string]string
+	isFoldAttempt bool
+	finished      bool
+	discarded     bool
 }
 
 func newPEBuilder(nextID *int, used map[string]bool) *peBuilder {
@@ -199,6 +201,96 @@ func newPEBuilder(nextID *int, used map[string]bool) *peBuilder {
 		nextID:  nextID,
 		usedIDs: used,
 	}
+}
+
+func isPEConcreteScalarKind(k Kind) bool {
+	return k == KindFloat || k == KindFloat64 || k == KindInt || k == KindBool
+}
+
+func isPEPureCSEPrimOp(op ast.PrimOp) bool {
+	switch op {
+	case ast.OpAdd, ast.OpSub, ast.OpMul, ast.OpDiv, ast.OpMod, ast.OpNeg,
+		ast.OpSin, ast.OpCos, ast.OpExp, ast.OpSqrt, ast.OpLn, ast.OpAtan2, ast.OpRsqrt,
+		ast.OpToF32, ast.OpToF64, ast.OpFloorI32, ast.OpToI32,
+		ast.OpEq, ast.OpNe, ast.OpLt, ast.OpGt, ast.OpLe, ast.OpGe,
+		ast.OpNot, ast.OpAnd, ast.OpOr,
+		ast.OpSelect, ast.OpAt, ast.OpUpdated, ast.OpSize:
+		return true
+	}
+	return false
+}
+
+// peExprCSEKey builds an injective, IEEE-bit-exact canonical key for pure referentially-transparent
+// scalar/value expressions (preserving exact operand order and -0.0 sign bits for G2/G5/G6 parity).
+func peExprCSEKey(e ast.Expr) (string, bool) {
+	switch e.Kind {
+	case ast.ExprIdent:
+		if e.IsConst {
+			return fmt.Sprintf("C%d:%s", len(e.Sym), e.Sym), true
+		}
+		return fmt.Sprintf("V%d:%s", len(e.Sym), e.Sym), true
+	case ast.ExprSelf:
+		return "S", true
+	case ast.ExprInt:
+		return fmt.Sprintf("I:%d", e.IntVal), true
+	case ast.ExprBool:
+		if e.BoolVal {
+			return "B1", true
+		}
+		return "B0", true
+	case ast.ExprZeroCot:
+		return "Z", true
+	case ast.ExprFloat:
+		return fmt.Sprintf("F:%016x:%d:%t", math.Float64bits(e.FloatVal), e.FloatSuffix, e.FloatFolded), true
+	case ast.ExprTuple:
+		parts := make([]string, len(e.Tuple))
+		for i, el := range e.Tuple {
+			ek, ok := peExprCSEKey(el)
+			if !ok {
+				return "", false
+			}
+			parts[i] = ek
+		}
+		return fmt.Sprintf("T%d(%s)", len(parts), strings.Join(parts, ",")), true
+	case ast.ExprSend:
+		switch e.SendKind {
+		case ast.SendShapeCtor:
+			parts := make([]string, len(e.Args))
+			for i, arg := range e.Args {
+				ak, ok := peExprCSEKey(arg)
+				if !ok {
+					return "", false
+				}
+				parts[i] = ak
+			}
+			return fmt.Sprintf("K%d:%s(%s)", len(e.TargetShape), e.TargetShape, strings.Join(parts, ",")), true
+		case ast.SendValue:
+			if e.Receiver == nil {
+				return "", false
+			}
+			rk, ok := peExprCSEKey(*e.Receiver)
+			if !ok {
+				return "", false
+			}
+			op := e.EffectiveOp()
+			if op == ast.OpNone && len(e.Args) == 0 && e.Selector != "" {
+				return fmt.Sprintf("R(%s).%d:%s", rk, len(e.Selector), e.Selector), true
+			}
+			if !isPEPureCSEPrimOp(op) {
+				return "", false
+			}
+			parts := make([]string, len(e.Args))
+			for i, arg := range e.Args {
+				ak, ok := peExprCSEKey(arg)
+				if !ok {
+					return "", false
+				}
+				parts[i] = ak
+			}
+			return fmt.Sprintf("P%d(%s;%s)", op, rk, strings.Join(parts, ",")), true
+		}
+	}
+	return "", false
 }
 
 func (b *peBuilder) freshName(prefix string) string {
@@ -212,27 +304,795 @@ func (b *peBuilder) freshName(prefix string) string {
 	}
 }
 
-func (b *peBuilder) bind(prefix string, e ast.Expr) ast.Expr {
+func isPEAtomicBindExpr(e ast.Expr) bool {
 	if e.Kind == ast.ExprIdent || e.Kind == ast.ExprSelf || e.Kind == ast.ExprInt ||
 		e.Kind == ast.ExprBool || e.Kind == ast.ExprZeroCot {
-		return e
+		return true
 	}
 	if e.Kind == ast.ExprFloat && (e.FloatVal == 0 || (math.Abs(e.FloatVal) >= 1e-28 && math.Abs(e.FloatVal) <= 1e35)) {
+		return true
+	}
+	return false
+}
+
+func (b *peBuilder) bindWithCSEKey(prefix string, e ast.Expr, keyPrefix string) ast.Expr {
+	if isPEAtomicBindExpr(e) {
 		return e
+	}
+	var cseKey string
+	hasKey := false
+	if !b.isFoldAttempt {
+		if rawKey, ok := peExprCSEKey(e); ok {
+			cseKey = keyPrefix + rawKey
+			hasKey = true
+			if b.cse != nil {
+				if existing, found := b.cse[cseKey]; found {
+					return ast.Expr{Kind: ast.ExprIdent, Sym: existing}
+				}
+			}
+		}
 	}
 	nm := b.freshName(prefix)
 	b.temps = append(b.temps, nm)
 	b.assigns = append(b.assigns, ast.AssignStmt{Var: nm, Value: e})
+	if hasKey {
+		if b.cse == nil {
+			b.cse = map[string]string{}
+		}
+		b.cse[cseKey] = nm
+	}
 	return ast.Expr{Kind: ast.ExprIdent, Sym: nm}
+}
+
+func (b *peBuilder) bind(prefix string, e ast.Expr) ast.Expr {
+	return b.bindWithCSEKey(prefix, e, "u:")
+}
+
+func (b *peBuilder) bindConcrete(prefix string, e ast.Expr, sh Shape) ast.Expr {
+	if b == nil || b.isFoldAttempt || !isPEConcreteScalarKind(sh.Kind) {
+		return e
+	}
+	// Do not bind constant literal precision wrappers like `0.5.toF64` into runtime temps.
+	if e.Kind == ast.ExprSend && e.SendKind == ast.SendValue &&
+		(e.EffectiveOp() == ast.OpToF32 || e.EffectiveOp() == ast.OpToF64) &&
+		len(e.Args) == 0 && e.Receiver != nil && e.Receiver.Kind == ast.ExprFloat {
+		return e
+	}
+	return b.bindWithCSEKey(prefix, e, fmt.Sprintf("t:%d:", sh.Kind))
 }
 
 func (b *peBuilder) finish(res ast.Expr) ast.Body {
 	b.finished = true
-	return ast.Body{
+	raw := ast.Body{
 		Temps:   b.temps,
 		Assigns: b.assigns,
 		Result:  res,
 	}
+	return pePruneBodyWithAlloc(raw, b.nextID, b.usedIDs)
+}
+
+func peMarkLiveInExpr(e ast.Expr, shadowed map[string]bool, live map[string]bool) {
+	switch e.Kind {
+	case ast.ExprIdent:
+		if !e.IsConst && !shadowed[e.Sym] {
+			live[e.Sym] = true
+		}
+	case ast.ExprTuple:
+		for _, el := range e.Tuple {
+			peMarkLiveInExpr(el, shadowed, live)
+		}
+	case ast.ExprBlock:
+		if e.BlockBody != nil {
+			inner := make(map[string]bool, len(shadowed)+len(e.BlockPars)+len(e.BlockBody.Temps))
+			for k, v := range shadowed {
+				inner[k] = v
+			}
+			for _, bp := range e.BlockPars {
+				inner[bp] = true
+			}
+			for _, t := range e.BlockBody.Temps {
+				inner[t] = true
+			}
+			for _, a := range e.BlockBody.Assigns {
+				peMarkLiveInExpr(a.Value, inner, live)
+			}
+			peMarkLiveInExpr(e.BlockBody.Result, inner, live)
+		}
+	case ast.ExprSend:
+		if e.SendKind == ast.SendValue && e.Receiver != nil {
+			peMarkLiveInExpr(*e.Receiver, shadowed, live)
+		}
+		for _, arg := range e.Args {
+			peMarkLiveInExpr(arg, shadowed, live)
+		}
+	}
+}
+
+// peBackwardDCE eliminates dead SSA assignments (and dead Temps) backward from `body.Result`.
+// Under G6 (§6.2), fault taints are strictly value-carried: any expression that never reaches
+// `body.Result` contributes zero fault bits, making backward liveness DCE 100% fault-sound.
+func peBackwardDCE(body ast.Body) (ast.Body, bool) {
+	if len(body.Assigns) == 0 {
+		if len(body.Temps) == 0 {
+			return body, false
+		}
+		return ast.Body{Result: body.Result}, true
+	}
+	live := make(map[string]bool, len(body.Assigns)+8)
+	peMarkLiveInExpr(body.Result, nil, live)
+
+	keptRev := make([]ast.AssignStmt, 0, len(body.Assigns))
+	keptTemp := make(map[string]bool, len(body.Temps))
+	changed := false
+
+	for i := len(body.Assigns) - 1; i >= 0; i-- {
+		a := body.Assigns[i]
+		if a.Var != "" {
+			if !live[a.Var] {
+				changed = true
+				continue
+			}
+			keptTemp[a.Var] = true
+			keptRev = append(keptRev, a)
+			peMarkLiveInExpr(a.Value, nil, live)
+		} else if len(a.TuplePat) > 0 {
+			anyLive := false
+			for _, tp := range a.TuplePat {
+				if tp != "_" && live[tp] {
+					anyLive = true
+					break
+				}
+			}
+			if !anyLive {
+				changed = true
+				continue
+			}
+			for _, tp := range a.TuplePat {
+				if tp != "_" {
+					keptTemp[tp] = true
+				}
+			}
+			keptRev = append(keptRev, a)
+			peMarkLiveInExpr(a.Value, nil, live)
+		}
+	}
+
+	if !changed {
+		allTempsKept := true
+		for _, t := range body.Temps {
+			if !keptTemp[t] {
+				allTempsKept = false
+				break
+			}
+		}
+		if allTempsKept {
+			return body, false
+		}
+	}
+
+	keptAssigns := make([]ast.AssignStmt, len(keptRev))
+	for i := range keptRev {
+		keptAssigns[i] = keptRev[len(keptRev)-1-i]
+	}
+	var keptTemps []string
+	if len(keptAssigns) > 0 {
+		keptTemps = make([]string, 0, len(body.Temps))
+		seenT := make(map[string]bool, len(body.Temps))
+		for _, t := range body.Temps {
+			if keptTemp[t] && !seenT[t] {
+				seenT[t] = true
+				keptTemps = append(keptTemps, t)
+			}
+		}
+	}
+	return ast.Body{
+		Temps:   keptTemps,
+		Assigns: keptAssigns,
+		Result:  body.Result,
+	}, true
+}
+
+func peExtractShapeCtorSlots(e ast.Expr) (string, []string, bool) {
+	if e.Kind != ast.ExprSend || e.SendKind != ast.SendShapeCtor || len(e.Keywords) < 2 || len(e.Keywords) != len(e.Args) {
+		return "", nil, false
+	}
+	slots := make([]string, len(e.Keywords))
+	for i, kw := range e.Keywords {
+		slots[i] = strings.TrimSuffix(kw, ":")
+	}
+	return e.TargetShape, slots, true
+}
+
+func peProjectShapeSlotExpr(e ast.Expr, slot string) ast.Expr {
+	if e.Kind == ast.ExprSend && e.SendKind == ast.SendShapeCtor && len(e.Keywords) == len(e.Args) {
+		wantKW := slot + ":"
+		for i, kw := range e.Keywords {
+			if kw == wantKW {
+				return e.Args[i]
+			}
+		}
+	}
+	return astSlotRead(e, slot)
+}
+
+func peProjectPairArmExpr(e ast.Expr, keepLeft bool) ast.Expr {
+	if keepLeft {
+		return e.Tuple[0]
+	}
+	if len(e.Tuple) == 2 {
+		return e.Tuple[1]
+	}
+	return ast.Expr{Kind: ast.ExprTuple, Tuple: append([]ast.Expr(nil), e.Tuple[1:]...)}
+}
+
+func peScanVarSlotReads(stmts []ast.AssignStmt, res ast.Expr, target string, validSlots map[string]int) (totalUses int, allSlotReads bool, readSlotMask []bool) {
+	allSlotReads = true
+	readSlotMask = make([]bool, len(validSlots))
+	var walk func(e ast.Expr, shadowed bool)
+	walk = func(e ast.Expr, shadowed bool) {
+		if shadowed {
+			return
+		}
+		switch e.Kind {
+		case ast.ExprIdent:
+			if !e.IsConst && e.Sym == target {
+				totalUses++
+				allSlotReads = false
+			}
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				walk(el, false)
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil {
+				sh := false
+				for _, bp := range e.BlockPars {
+					if bp == target {
+						sh = true
+						break
+					}
+				}
+				if !sh {
+					for _, t := range e.BlockBody.Temps {
+						if t == target {
+							sh = true
+							break
+						}
+					}
+				}
+				if !sh {
+					for _, a := range e.BlockBody.Assigns {
+						walk(a.Value, false)
+					}
+					walk(e.BlockBody.Result, false)
+				}
+			}
+		case ast.ExprSend:
+			if e.SendKind == ast.SendValue && e.Receiver != nil &&
+				e.Receiver.Kind == ast.ExprIdent && !e.Receiver.IsConst && e.Receiver.Sym == target &&
+				e.EffectiveOp() == ast.OpNone && len(e.Args) == 0 {
+				if idx, ok := validSlots[e.Selector]; ok {
+					totalUses++
+					readSlotMask[idx] = true
+					return
+				}
+			}
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				walk(*e.Receiver, false)
+			}
+			for _, arg := range e.Args {
+				walk(arg, false)
+			}
+		}
+	}
+	for _, a := range stmts {
+		walk(a.Value, false)
+	}
+	walk(res, false)
+	return totalUses, allSlotReads, readSlotMask
+}
+
+func peReplaceVarSlotReads(e ast.Expr, target string, slotReplacements map[string]ast.Expr) ast.Expr {
+	switch e.Kind {
+	case ast.ExprTuple:
+		els := make([]ast.Expr, len(e.Tuple))
+		for i, el := range e.Tuple {
+			els[i] = peReplaceVarSlotReads(el, target, slotReplacements)
+		}
+		e.Tuple = els
+		return e
+	case ast.ExprBlock:
+		if e.BlockBody != nil {
+			for _, bp := range e.BlockPars {
+				if bp == target {
+					return e
+				}
+			}
+			for _, t := range e.BlockBody.Temps {
+				if t == target {
+					return e
+				}
+			}
+			nb := e.BlockBody.Clone()
+			for i := range nb.Assigns {
+				nb.Assigns[i].Value = peReplaceVarSlotReads(nb.Assigns[i].Value, target, slotReplacements)
+			}
+			nb.Result = peReplaceVarSlotReads(nb.Result, target, slotReplacements)
+			e.BlockBody = &nb
+		}
+		return e
+	case ast.ExprSend:
+		if e.SendKind == ast.SendValue && e.Receiver != nil &&
+			e.Receiver.Kind == ast.ExprIdent && !e.Receiver.IsConst && e.Receiver.Sym == target &&
+			e.EffectiveOp() == ast.OpNone && len(e.Args) == 0 {
+			if rep, ok := slotReplacements[e.Selector]; ok {
+				return rep
+			}
+		}
+		if e.SendKind == ast.SendValue && e.Receiver != nil {
+			nr := peReplaceVarSlotReads(*e.Receiver, target, slotReplacements)
+			e.Receiver = &nr
+		}
+		if len(e.Args) > 0 {
+			args := make([]ast.Expr, len(e.Args))
+			for i, arg := range e.Args {
+				args[i] = peReplaceVarSlotReads(arg, target, slotReplacements)
+			}
+			e.Args = args
+		}
+		return e
+	}
+	return e
+}
+
+func peCountVarUsesInTail(stmts []ast.AssignStmt, res ast.Expr, target string) int {
+	if target == "" || target == "_" {
+		return 0
+	}
+	cnt := 0
+	var walk func(e ast.Expr)
+	walk = func(e ast.Expr) {
+		switch e.Kind {
+		case ast.ExprIdent:
+			if !e.IsConst && e.Sym == target {
+				cnt++
+			}
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				walk(el)
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil {
+				for _, bp := range e.BlockPars {
+					if bp == target {
+						return
+					}
+				}
+				for _, t := range e.BlockBody.Temps {
+					if t == target {
+						return
+					}
+				}
+				for _, a := range e.BlockBody.Assigns {
+					walk(a.Value)
+				}
+				walk(e.BlockBody.Result)
+			}
+		case ast.ExprSend:
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				walk(*e.Receiver)
+			}
+			for _, arg := range e.Args {
+				walk(arg)
+			}
+		}
+	}
+	for _, a := range stmts {
+		walk(a.Value)
+	}
+	walk(res)
+	return cnt
+}
+
+// peNarrowCompositeProjections pushes field/tuple projections through `select` and `if`
+// when downstream code reads strictly fewer than all slots of a constructed composite value,
+// exposing unused slots of both arms to backward liveness DCE.
+func peNarrowCompositeProjections(body ast.Body, nextID *int, usedIDs map[string]bool) (ast.Body, bool) {
+	if len(body.Assigns) == 0 {
+		return body, false
+	}
+	allocFresh := func(base string) string {
+		if nextID != nil && usedIDs != nil {
+			for {
+				*nextID++
+				cand := fmt.Sprintf("pe_%s_%d", base, *nextID)
+				if !usedIDs[cand] {
+					usedIDs[cand] = true
+					return cand
+				}
+			}
+		}
+		used := map[string]bool{}
+		for _, t := range body.Temps {
+			used[t] = true
+		}
+		k := 1
+		for {
+			cand := fmt.Sprintf("pe_%s_%d", base, k)
+			if !used[cand] {
+				return cand
+			}
+			k++
+		}
+	}
+
+	for i, a := range body.Assigns {
+		if a.Var == "" || a.Value.Kind != ast.ExprSend || a.Value.SendKind != ast.SendValue || a.Value.Receiver == nil || len(a.Value.Args) != 2 {
+			continue
+		}
+		op := a.Value.EffectiveOp()
+		if op != ast.OpSelect && op != ast.OpIf {
+			continue
+		}
+
+		if op == ast.OpSelect {
+			tArm, fArm := a.Value.Args[0], a.Value.Args[1]
+			// 1. Nominal `case class` projection narrowing on `select(c, Shape(...), Shape(...))`:
+			shName, slots, okT := peExtractShapeCtorSlots(tArm)
+			shNameF, slotsF, okF := peExtractShapeCtorSlots(fArm)
+			if (okT || okF) && (!okT || !okF || (shName == shNameF && len(slots) == len(slotsF))) {
+				if !okT {
+					slots = slotsF
+				}
+				slotIdx := make(map[string]int, len(slots))
+				for si, sn := range slots {
+					slotIdx[sn] = si
+				}
+				totalUses, allSlotReads, readMask := peScanVarSlotReads(body.Assigns[i+1:], body.Result, a.Var, slotIdx)
+				if totalUses > 0 && allSlotReads {
+					var readSlots []string
+					for si, sn := range slots {
+						if readMask[si] {
+							readSlots = append(readSlots, sn)
+						}
+					}
+					if len(readSlots) > 0 && len(readSlots) < len(slots) {
+						var newAssigns []ast.AssignStmt
+						newAssigns = append(newAssigns, body.Assigns[:i]...)
+						newTemps := append([]string(nil), body.Temps...)
+						slotRep := make(map[string]ast.Expr, len(readSlots))
+						for ri, sn := range readSlots {
+							var sv string
+							if len(readSlots) == 1 && ri == 0 {
+								sv = a.Var
+							} else {
+								sv = allocFresh("sel")
+								newTemps = append(newTemps, sv)
+							}
+							selE := a.Value
+							selE.Args = []ast.Expr{peProjectShapeSlotExpr(tArm, sn), peProjectShapeSlotExpr(fArm, sn)}
+							newAssigns = append(newAssigns, ast.AssignStmt{Var: sv, Value: selE})
+							slotRep[sn] = ast.Expr{Kind: ast.ExprIdent, Sym: sv}
+						}
+						for _, rem := range body.Assigns[i+1:] {
+							rem.Value = peReplaceVarSlotReads(rem.Value, a.Var, slotRep)
+							newAssigns = append(newAssigns, rem)
+						}
+						newRes := peReplaceVarSlotReads(body.Result, a.Var, slotRep)
+						return ast.Body{Temps: newTemps, Assigns: newAssigns, Result: newRes}, true
+					}
+				}
+			}
+
+			// 2. Pair destructuring narrowing on `v = select(c, (t0, t1...), (f0, f1...)); (ln, rn) = v`:
+			if tArm.Kind == ast.ExprTuple && fArm.Kind == ast.ExprTuple && len(tArm.Tuple) >= 2 && len(tArm.Tuple) == len(fArm.Tuple) {
+				if peCountVarUsesInTail(body.Assigns[i+1:], body.Result, a.Var) == 1 {
+					for j := i + 1; j < len(body.Assigns); j++ {
+						aj := body.Assigns[j]
+						if len(aj.TuplePat) == 2 && aj.Value.Kind == ast.ExprIdent && !aj.Value.IsConst && aj.Value.Sym == a.Var {
+							lUses := peCountVarUsesInTail(body.Assigns[j+1:], body.Result, aj.TuplePat[0])
+							rUses := peCountVarUsesInTail(body.Assigns[j+1:], body.Result, aj.TuplePat[1])
+							if (lUses > 0) != (rUses > 0) {
+								keepLeft := lUses > 0
+								keptVar := aj.TuplePat[0]
+								if !keepLeft {
+									keptVar = aj.TuplePat[1]
+								}
+								selE := a.Value
+								selE.Args = []ast.Expr{peProjectPairArmExpr(tArm, keepLeft), peProjectPairArmExpr(fArm, keepLeft)}
+								var newAssigns []ast.AssignStmt
+								newAssigns = append(newAssigns, body.Assigns[:i]...)
+								newAssigns = append(newAssigns, body.Assigns[i+1:j]...)
+								newAssigns = append(newAssigns, ast.AssignStmt{Var: keptVar, Value: selE})
+								newAssigns = append(newAssigns, body.Assigns[j+1:]...)
+								return ast.Body{Temps: body.Temps, Assigns: newAssigns, Result: body.Result}, true
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+
+		if op == ast.OpIf {
+			tBlk, fBlk := a.Value.Args[0], a.Value.Args[1]
+			if tBlk.Kind != ast.ExprBlock || fBlk.Kind != ast.ExprBlock || tBlk.BlockBody == nil || fBlk.BlockBody == nil || len(tBlk.BlockPars) != 0 || len(fBlk.BlockPars) != 0 {
+				continue
+			}
+			// 1. Single-slot nominal `case class` projection narrowing on `if (c) { ... Shape(...) } else { ... Shape(...) }`:
+			shName, slots, okT := peExtractShapeCtorSlots(tBlk.BlockBody.Result)
+			shNameF, slotsF, okF := peExtractShapeCtorSlots(fBlk.BlockBody.Result)
+			if (okT || okF) && (!okT || !okF || (shName == shNameF && len(slots) == len(slotsF))) {
+				if !okT {
+					slots = slotsF
+				}
+				slotIdx := make(map[string]int, len(slots))
+				for si, sn := range slots {
+					slotIdx[sn] = si
+				}
+				totalUses, allSlotReads, readMask := peScanVarSlotReads(body.Assigns[i+1:], body.Result, a.Var, slotIdx)
+				if totalUses > 0 && allSlotReads {
+					var readSlots []string
+					for si, sn := range slots {
+						if readMask[si] {
+							readSlots = append(readSlots, sn)
+						}
+					}
+					if len(readSlots) == 1 {
+						sn := readSlots[0]
+						tb := tBlk.BlockBody.Clone()
+						tb.Result = peProjectShapeSlotExpr(tb.Result, sn)
+						tb = pePruneBodyWithAlloc(tb, nextID, usedIDs)
+						fb := fBlk.BlockBody.Clone()
+						fb.Result = peProjectShapeSlotExpr(fb.Result, sn)
+						fb = pePruneBodyWithAlloc(fb, nextID, usedIDs)
+						ifE := a.Value
+						nt, nf := tBlk, fBlk
+						nt.BlockBody = &tb
+						nf.BlockBody = &fb
+						ifE.Args = []ast.Expr{nt, nf}
+						slotRep := map[string]ast.Expr{sn: {Kind: ast.ExprIdent, Sym: a.Var}}
+						newAssigns := make([]ast.AssignStmt, len(body.Assigns))
+						copy(newAssigns, body.Assigns)
+						newAssigns[i] = ast.AssignStmt{Var: a.Var, Value: ifE}
+						for k := i + 1; k < len(newAssigns); k++ {
+							newAssigns[k].Value = peReplaceVarSlotReads(newAssigns[k].Value, a.Var, slotRep)
+						}
+						newRes := peReplaceVarSlotReads(body.Result, a.Var, slotRep)
+						return ast.Body{Temps: body.Temps, Assigns: newAssigns, Result: newRes}, true
+					}
+				}
+			}
+
+			// 2. Pair destructuring narrowing on `v = if (c) { ... (t0, t1...) } else { ... (f0, f1...) }; (ln, rn) = v`:
+			tRes, fRes := tBlk.BlockBody.Result, fBlk.BlockBody.Result
+			if tRes.Kind == ast.ExprTuple && fRes.Kind == ast.ExprTuple && len(tRes.Tuple) >= 2 && len(tRes.Tuple) == len(fRes.Tuple) {
+				if peCountVarUsesInTail(body.Assigns[i+1:], body.Result, a.Var) == 1 {
+					for j := i + 1; j < len(body.Assigns); j++ {
+						aj := body.Assigns[j]
+						if len(aj.TuplePat) == 2 && aj.Value.Kind == ast.ExprIdent && !aj.Value.IsConst && aj.Value.Sym == a.Var {
+							lUses := peCountVarUsesInTail(body.Assigns[j+1:], body.Result, aj.TuplePat[0])
+							rUses := peCountVarUsesInTail(body.Assigns[j+1:], body.Result, aj.TuplePat[1])
+							if (lUses > 0) != (rUses > 0) {
+								keepLeft := lUses > 0
+								keptVar := aj.TuplePat[0]
+								if !keepLeft {
+									keptVar = aj.TuplePat[1]
+								}
+								tb := tBlk.BlockBody.Clone()
+								tb.Result = peProjectPairArmExpr(tb.Result, keepLeft)
+								tb = pePruneBodyWithAlloc(tb, nextID, usedIDs)
+								fb := fBlk.BlockBody.Clone()
+								fb.Result = peProjectPairArmExpr(fb.Result, keepLeft)
+								fb = pePruneBodyWithAlloc(fb, nextID, usedIDs)
+								ifE := a.Value
+								nt, nf := tBlk, fBlk
+								nt.BlockBody = &tb
+								nf.BlockBody = &fb
+								ifE.Args = []ast.Expr{nt, nf}
+								var newAssigns []ast.AssignStmt
+								newAssigns = append(newAssigns, body.Assigns[:i]...)
+								newAssigns = append(newAssigns, body.Assigns[i+1:j]...)
+								newAssigns = append(newAssigns, ast.AssignStmt{Var: keptVar, Value: ifE})
+								newAssigns = append(newAssigns, body.Assigns[j+1:]...)
+								return ast.Body{Temps: body.Temps, Assigns: newAssigns, Result: body.Result}, true
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	return body, false
+}
+
+func peIsInlineableSingleUseExpr(e ast.Expr, usedAsSlotRecv bool) bool {
+	if isPEAtomicBindExpr(e) {
+		return true
+	}
+	switch e.Kind {
+	case ast.ExprTuple:
+		return !usedAsSlotRecv
+	case ast.ExprSend:
+		if e.SendKind == ast.SendShapeCtor {
+			return !usedAsSlotRecv
+		}
+		if e.SendKind != ast.SendValue {
+			return false
+		}
+		op := e.EffectiveOp()
+		if op == ast.OpNone && len(e.Args) == 0 && e.Selector != "" {
+			return true
+		}
+		if !isPEPureCSEPrimOp(op) {
+			return false
+		}
+		if (op == ast.OpAt || op == ast.OpSelect) && usedAsSlotRecv {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func peSubstTopLevelNoBlocks(e ast.Expr, subst map[string]ast.Expr) ast.Expr {
+	if len(subst) == 0 {
+		return e
+	}
+	switch e.Kind {
+	case ast.ExprIdent:
+		if !e.IsConst {
+			if rep, ok := subst[e.Sym]; ok {
+				return rep
+			}
+		}
+		return e
+	case ast.ExprTuple:
+		els := make([]ast.Expr, len(e.Tuple))
+		for i, el := range e.Tuple {
+			els[i] = peSubstTopLevelNoBlocks(el, subst)
+		}
+		e.Tuple = els
+		return e
+	case ast.ExprBlock:
+		return e
+	case ast.ExprSend:
+		if e.SendKind == ast.SendValue && e.Receiver != nil {
+			nr := peSubstTopLevelNoBlocks(*e.Receiver, subst)
+			e.Receiver = &nr
+		}
+		if len(e.Args) > 0 {
+			args := make([]ast.Expr, len(e.Args))
+			for i, arg := range e.Args {
+				args[i] = peSubstTopLevelNoBlocks(arg, subst)
+			}
+			e.Args = args
+		}
+		return e
+	}
+	return e
+}
+
+// peCompactSingleUsePureTemps folds single-use top-level pure scalar temporaries back into
+// their sole top-level use site while retaining all multi-use CSE-shared temporaries and
+// all temporaries referenced inside nested blocks (`OpIf`, `OpMap`, `OpFoldLeft`, `OpScan`, `OpSolves`).
+func peCompactSingleUsePureTemps(body ast.Body) ast.Body {
+	if len(body.Assigns) == 0 {
+		return body
+	}
+	topUses := make(map[string]int, len(body.Temps))
+	nestedUses := make(map[string]int, len(body.Temps))
+	tuplePatRHS := make(map[string]bool)
+	slotRecv := make(map[string]bool)
+
+	var countExpr func(e ast.Expr, inBlock bool, shadowed map[string]bool)
+	countExpr = func(e ast.Expr, inBlock bool, shadowed map[string]bool) {
+		switch e.Kind {
+		case ast.ExprIdent:
+			if !e.IsConst && !shadowed[e.Sym] {
+				if inBlock {
+					nestedUses[e.Sym]++
+				} else {
+					topUses[e.Sym]++
+				}
+			}
+		case ast.ExprTuple:
+			for _, el := range e.Tuple {
+				countExpr(el, inBlock, shadowed)
+			}
+		case ast.ExprBlock:
+			if e.BlockBody != nil {
+				inner := make(map[string]bool, len(shadowed)+len(e.BlockPars)+len(e.BlockBody.Temps))
+				for k, v := range shadowed {
+					inner[k] = v
+				}
+				for _, bp := range e.BlockPars {
+					inner[bp] = true
+				}
+				for _, t := range e.BlockBody.Temps {
+					inner[t] = true
+				}
+				for _, a := range e.BlockBody.Assigns {
+					countExpr(a.Value, true, inner)
+				}
+				countExpr(e.BlockBody.Result, true, inner)
+			}
+		case ast.ExprSend:
+			if !inBlock && e.SendKind == ast.SendValue && e.Receiver != nil &&
+				e.Receiver.Kind == ast.ExprIdent && !e.Receiver.IsConst &&
+				e.EffectiveOp() == ast.OpNone && len(e.Args) == 0 && e.Selector != "" {
+				slotRecv[e.Receiver.Sym] = true
+			}
+			if e.SendKind == ast.SendValue && e.Receiver != nil {
+				countExpr(*e.Receiver, inBlock, shadowed)
+			}
+			for _, arg := range e.Args {
+				countExpr(arg, inBlock, shadowed)
+			}
+		}
+	}
+
+	for _, a := range body.Assigns {
+		if len(a.TuplePat) > 0 && a.Value.Kind == ast.ExprIdent && !a.Value.IsConst {
+			tuplePatRHS[a.Value.Sym] = true
+		}
+		countExpr(a.Value, false, nil)
+	}
+	countExpr(body.Result, false, nil)
+
+	subst := make(map[string]ast.Expr)
+	keptAssigns := make([]ast.AssignStmt, 0, len(body.Assigns))
+	keptTemp := make(map[string]bool, len(body.Temps))
+
+	for _, a := range body.Assigns {
+		a.Value = peSubstTopLevelNoBlocks(a.Value, subst)
+		if a.Var != "" && topUses[a.Var] == 1 && nestedUses[a.Var] == 0 && !tuplePatRHS[a.Var] &&
+			peIsInlineableSingleUseExpr(a.Value, slotRecv[a.Var]) {
+			subst[a.Var] = a.Value
+			continue
+		}
+		if a.Var != "" {
+			keptTemp[a.Var] = true
+		} else {
+			for _, tp := range a.TuplePat {
+				if tp != "_" {
+					keptTemp[tp] = true
+				}
+			}
+		}
+		keptAssigns = append(keptAssigns, a)
+	}
+	if len(subst) == 0 {
+		return body
+	}
+	newRes := peSubstTopLevelNoBlocks(body.Result, subst)
+	var keptTemps []string
+	if len(keptAssigns) > 0 {
+		keptTemps = make([]string, 0, len(body.Temps))
+		for _, t := range body.Temps {
+			if keptTemp[t] {
+				keptTemps = append(keptTemps, t)
+			}
+		}
+	}
+	return ast.Body{
+		Temps:   keptTemps,
+		Assigns: keptAssigns,
+		Result:  newRes,
+	}
+}
+
+func pePruneBodyWithAlloc(body ast.Body, nextID *int, usedIDs map[string]bool) ast.Body {
+	for {
+		var dceChanged, narrowChanged bool
+		body, dceChanged = peBackwardDCE(body)
+		body, narrowChanged = peNarrowCompositeProjections(body, nextID, usedIDs)
+		if !dceChanged && !narrowChanged {
+			break
+		}
+	}
+	return peCompactSingleUsePureTemps(body)
 }
 
 type partialEvaluator struct {
@@ -1030,6 +1890,7 @@ func (pe *partialEvaluator) runPureKnownAttempt(fn func(foldB *peBuilder) (peVal
 	}
 	pe.foldStepLimit = newLimit
 	foldB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+	foldB.isFoldAttempt = true
 	val, err := fn(foldB)
 	foldB.discarded = true
 	pe.foldStepLimit = savedFoldLimit
@@ -1174,7 +2035,7 @@ func peDynamicFromExpr(b *peBuilder, e ast.Expr, sh Shape) peVal {
 		bound := b.bind("sh", e)
 		return peMakeDynamicParam(bound, sh)
 	default:
-		return peVal{shape: sh, hasExpr: true, expr: e}
+		return peVal{shape: sh, hasExpr: true, expr: b.bindConcrete("v", e, sh)}
 	}
 }
 
@@ -1219,6 +2080,17 @@ func peBindDynamicLeaves(b *peBuilder, v peVal) peVal {
 				out.expr = v.expr
 			}
 			return out
+		}
+	case KindArray:
+		if len(v.knownElems) > 0 && !v.hasExpr && !isDeeplyKnown(v) {
+			elems := make([]peVal, len(v.knownElems))
+			for i, el := range v.knownElems {
+				elems[i] = peBindDynamicLeaves(b, el)
+			}
+			cp := v
+			cp.knownElems = elems
+			cp.lazyExpr = nil
+			return cp
 		}
 	}
 	if v.hasExpr {
@@ -1267,6 +2139,27 @@ func (pe *partialEvaluator) materializePullTreeIfNeeded(b *peBuilder, v peVal) (
 				out.expr = v.expr
 			}
 			return out, nil
+		}
+	case KindArray:
+		if len(v.knownElems) > 0 && !v.hasExpr && !isDeeplyKnown(v) {
+			anyChanged := false
+			elems := make([]peVal, len(v.knownElems))
+			for i, el := range v.knownElems {
+				mel, err := pe.materializePullTreeIfNeeded(b, el)
+				if err != nil {
+					return peVal{}, err
+				}
+				if el.pull != nil || (!el.hasExpr && mel.hasExpr) {
+					anyChanged = true
+				}
+				elems[i] = mel
+			}
+			if anyChanged {
+				cp := v
+				cp.knownElems = elems
+				cp.lazyExpr = nil
+				return cp, nil
+			}
 		}
 	}
 	return v, nil
@@ -1543,8 +2436,11 @@ func buildInRangeFloatExpr(dialect ast.SyntaxDialect, fk Kind, val float64, expl
 		}
 		return lit
 	}
-	if val == 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
 		return wrap(0.0)
+	}
+	if val == 0 {
+		return wrap(val)
 	}
 	absV := math.Abs(val)
 	if absV >= 1e-28 && absV <= 1e35 {
@@ -2381,7 +3277,8 @@ func (pe *partialEvaluator) coerceValToShape(b *peBuilder, v peVal, target Shape
 		if target.Kind == KindFloat64 {
 			castOp = ast.OpToF64
 		}
-		return peVal{shape: ScalarShape(target.Kind), hasExpr: true, expr: pe.prim(castOp, e)}, nil
+		outSh := ScalarShape(target.Kind)
+		return peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("cast", pe.prim(castOp, e), outSh)}, nil
 	}
 	if v.shape.Kind != target.Kind {
 		return peVal{}, fmt.Errorf("cannot coerce %s to %s", v.shape.String(), target.String())
@@ -2520,7 +3417,8 @@ func (pe *partialEvaluator) coerceForSelect(b *peBuilder, v peVal, target Shape,
 		if fk == KindFloat64 {
 			castOp = ast.OpToF64
 		}
-		return peVal{shape: ScalarShape(fk), hasExpr: true, expr: pe.prim(castOp, v.expr)}, nil
+		outSh := ScalarShape(fk)
+		return peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("cast", pe.prim(castOp, v.expr), outSh)}, nil
 	}
 	if v.shape.Kind == KindPair && target.Kind == KindPair {
 		v = ensurePairChildren(b, v)
@@ -2604,7 +3502,8 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 			if err != nil {
 				return peVal{}, err
 			}
-			return peVal{shape: ScalarShape(targetKind), hasExpr: true, expr: pe.prim(castOp, re)}, nil
+			outSh := ScalarShape(targetKind)
+			return peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("cast", pe.prim(castOp, re), outSh)}, nil
 		case KindInt:
 			if isTop {
 				targetKind := sh.Kind
@@ -2615,7 +3514,8 @@ func (pe *partialEvaluator) castFloatPrec(b *peBuilder, v peVal, toF64 bool, top
 				if cur.isKnown {
 					return peKnownFloat(targetKind, float64(cur.i32)), nil
 				}
-				return peVal{shape: ScalarShape(targetKind), hasExpr: true, expr: pe.prim(castOp, cur.expr)}, nil
+				outSh := ScalarShape(targetKind)
+				return peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("cast", pe.prim(castOp, cur.expr), outSh)}, nil
 			}
 			return cur, nil
 		case KindPair:
@@ -3197,7 +4097,7 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if !isInt {
 				outSh = ScalarShape(fkOut)
 			}
-			return true, pePropagateScalaLitRange(peVal{shape: outSh, hasExpr: true, expr: pe.prim(op, le, re)}, recv, rhs), nil
+			return true, pePropagateScalaLitRange(peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("op", pe.prim(op, le, re), outSh)}, recv, rhs), nil
 
 		case ast.OpDiv:
 			rhs := args[0]
@@ -3268,7 +4168,7 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if !isInt {
 				outSh = ScalarShape(fkOut)
 			}
-			return true, pePropagateScalaLitRange(peVal{shape: outSh, hasExpr: true, expr: pe.prim(ast.OpDiv, le, re)}, recv, rhs), nil
+			return true, pePropagateScalaLitRange(peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("div", pe.prim(ast.OpDiv, le, re), outSh)}, recv, rhs), nil
 
 		case ast.OpMod:
 			rhs := args[0]
@@ -3298,7 +4198,7 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(ast.OpMod, le, re)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("mod", pe.prim(ast.OpMod, le, re), outSh)}, nil
 
 		case ast.OpNeg:
 			if recv.fault != FaultNone {
@@ -3317,7 +4217,7 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, pePropagateScalaLitRange(peVal{shape: recv.shape, hasExpr: true, expr: pe.prim(ast.OpNeg, re)}, recv), nil
+			return true, pePropagateScalaLitRange(peVal{shape: recv.shape, hasExpr: true, expr: b.bindConcrete("neg", pe.prim(ast.OpNeg, re), recv.shape)}, recv), nil
 
 		case ast.OpSin, ast.OpCos, ast.OpExp:
 			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
@@ -3351,7 +4251,7 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(op, re)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("sfu", pe.prim(op, re), outSh)}, nil
 
 		case ast.OpSqrt:
 			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
@@ -3387,7 +4287,7 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(ast.OpSqrt, re)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("sqrt", pe.prim(ast.OpSqrt, re), outSh)}, nil
 
 		case ast.OpLn, ast.OpRsqrt:
 			fk, _, _ := unaryFloatKindAndCost(recv.shape.Kind)
@@ -3691,7 +4591,7 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: outSh, hasExpr: true, expr: pe.prim(op, le, re)}, nil
+			return true, peVal{shape: outSh, hasExpr: true, expr: b.bindConcrete("cmp", pe.prim(op, le, re), outSh)}, nil
 
 		case ast.OpIota:
 			if recv.shape.Kind != KindInt || !recv.isKnown || recv.fault != FaultNone {
@@ -3755,7 +4655,8 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: pe.prim(op, le, re)}, nil
+			boolSh := ScalarShape(KindBool)
+			return true, peVal{shape: boolSh, hasExpr: true, expr: b.bindConcrete("beq", pe.prim(op, le, re), boolSh)}, nil
 
 		case ast.OpNot:
 			if recv.fault != FaultNone {
@@ -3768,7 +4669,8 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: pe.prim(ast.OpNot, re)}, nil
+			boolSh := ScalarShape(KindBool)
+			return true, peVal{shape: boolSh, hasExpr: true, expr: b.bindConcrete("not", pe.prim(ast.OpNot, re), boolSh)}, nil
 
 		case ast.OpAnd, ast.OpOr:
 			rhs := args[0]
@@ -3833,7 +4735,8 @@ func (pe *partialEvaluator) tryEvalPrimitive(b *peBuilder, recv peVal, op ast.Pr
 			if err != nil {
 				return true, peVal{}, err
 			}
-			return true, peVal{shape: ScalarShape(KindBool), hasExpr: true, expr: pe.prim(op, le, re)}, nil
+			boolSh := ScalarShape(KindBool)
+			return true, peVal{shape: boolSh, hasExpr: true, expr: b.bindConcrete("log", pe.prim(op, le, re), boolSh)}, nil
 
 		case ast.OpSelect:
 			res, err := pe.evalSelect(b, recv, args[0], args[1])
@@ -4010,6 +4913,7 @@ func (pe *partialEvaluator) evalSolves(b *peBuilder, xVal, tolVal, q peVal, opNa
 	// pure-float constants (0 dynamic/active dependencies, preserving polymorphic `KindFloatLit` for `val Root` and AD!).
 	if !pe.disableKnownFold && peIsAllKnownPureFloat(xCoerced) && tolCoerced.isKnown && tolCoerced.fault == FaultNone {
 		foldB := newPEBuilder(&pe.nextVarID, pe.usedNames)
+		foldB.isFoldAttempt = true
 		savedTrip := pe.tripProduct
 		pe.tripProduct = 1
 		resKnown, kErr := pe.execQuot(foldB, q, []peVal{xCoerced}, opName)
@@ -4990,7 +5894,8 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, op a
 		if err != nil {
 			return peVal{}, true, err
 		}
-		return peVal{shape: ScalarShape(KindInt), hasExpr: true, expr: pe.prim(ast.OpSize, re)}, true, nil
+		i32Sh := ScalarShape(KindInt)
+		return peVal{shape: i32Sh, hasExpr: true, expr: b.bindConcrete("sz", pe.prim(ast.OpSize, re), i32Sh)}, true, nil
 
 	case ast.OpAt:
 		idx := args[0]
@@ -5228,6 +6133,207 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, op a
 			shape:   newSh,
 			hasExpr: true,
 			expr:    pe.prim(ast.OpSlice, re, astInt(start), astInt(dropEnd)),
+		}, true, nil
+
+	case ast.OpUpdated:
+		idx, newVal := args[0], args[1]
+		if idx.shape.Kind != KindInt {
+			return peVal{}, true, fmt.Errorf("%s expected i32 index, got %s", opName, idx.shape.String())
+		}
+		if newVal.isQuot {
+			return peVal{}, true, fmt.Errorf("%s: value cannot be a block closure", opName)
+		}
+		uElem, ok := UnifyShapes(*recv.shape.Elem, newVal.shape)
+		if !ok {
+			return peVal{}, true, fmt.Errorf("%s: value type %s incompatible with array element %s",
+				opName, newVal.shape.String(), recv.shape.Elem.String())
+		}
+		var outSh Shape
+		if recv.shape.ArrayLen > 0 {
+			outSh = ArrayShape(recv.shape.ArrayLen, uElem)
+		} else {
+			outSh = SymbolicArrayShape(recv.shape.DimSym, uElem)
+		}
+		buildLazyResidual := func(origRecv, origIdx, origVal peVal) func(*peBuilder) (ast.Expr, error) {
+			return func(fb *peBuilder) (ast.Expr, error) {
+				rc, err := pe.coerceValToShape(fb, origRecv, outSh)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				re, err := pe.valToExpr(fb, rc, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				ie, err := pe.valToExpr(fb, origIdx, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				vc, err := pe.coerceValToShape(fb, origVal, uElem)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				ve, err := pe.valToExpr(fb, vc, true)
+				if err != nil {
+					return ast.Expr{}, err
+				}
+				return pe.prim(ast.OpUpdated, re, ie, ve), nil
+			}
+		}
+		if recv.fault != FaultNone || idx.fault != FaultNone {
+			msg := recv.faultMsg
+			if msg == "" {
+				msg = idx.faultMsg
+			}
+			fv := peAttachLazyExprToFaultVal(peFaultWithShape(outSh, recv.fault|idx.fault, msg), buildLazyResidual(recv, idx, newVal))
+			return fv, true, nil
+		}
+
+		// Zero-overhead Known(i) partial evaluation: replace slot i directly in compile-time element representation!
+		if idx.isKnown {
+			k := int(idx.i32)
+			ctLen, hasCT := recv.compileTimeLen()
+			if !hasCT && recv.shape.ArrayLen > 0 && recv.shape.ArrayLen <= maxKnownArrayMaterialize {
+				ctLen, hasCT = recv.shape.ArrayLen, true
+			}
+			if hasCT {
+				if k < 0 || k >= ctLen {
+					fv := peAttachLazyExprToFaultVal(
+						peFaultWithShape(outSh, FaultOOB, fmt.Sprintf("%s index %d out of bounds [0, %d)", opName, k, ctLen)),
+						buildLazyResidual(recv, idx, newVal),
+					)
+					return fv, true, nil
+				}
+				nvCoerced, err := pe.coerceValToShape(b, newVal, uElem)
+				if err != nil {
+					return peVal{}, true, err
+				}
+				if len(recv.knownElems) == ctLen {
+					elems := make([]peVal, ctLen)
+					if recv.shape.Elem.Equal(uElem) {
+						copy(elems, recv.knownElems)
+					} else {
+						for j := 0; j < ctLen; j++ {
+							if j == k {
+								continue
+							}
+							ce, err := pe.coerceValToShape(b, recv.knownElems[j], uElem)
+							if err != nil {
+								return peVal{}, true, err
+							}
+							elems[j] = ce
+						}
+					}
+					elems[k] = nvCoerced
+					return peVal{
+						shape:          outSh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, true, nil
+				}
+				if recv.iotaLen == ctLen {
+					elems := make([]peVal, ctLen)
+					for j := 0; j < ctLen; j++ {
+						if j == k {
+							elems[j] = nvCoerced
+							continue
+						}
+						ce, err := pe.coerceValToShape(b, peKnownInt(int32(j)), uElem)
+						if err != nil {
+							return peVal{}, true, err
+						}
+						elems[j] = ce
+					}
+					return peVal{
+						shape:          outSh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, true, nil
+				}
+				if recv.pull != nil && len(recv.pull.elems) == ctLen {
+					elems := make([]peVal, ctLen)
+					for j := 0; j < ctLen; j++ {
+						if j == k {
+							elems[j] = nvCoerced
+							continue
+						}
+						elJ, err := pe.pullElemAt(b, recv, j)
+						if err != nil {
+							return peVal{}, true, err
+						}
+						ce, err := pe.coerceValToShape(b, elJ, uElem)
+						if err != nil {
+							return peVal{}, true, err
+						}
+						elems[j] = peBindDynamicLeaves(b, ce)
+					}
+					return peVal{
+						shape:          outSh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, true, nil
+				}
+				if recv.shape.ArrayLen == ctLen && (ctLen <= MaxUnrollTripProduct || pe.opts.UnrollDynamicFixedArrays) {
+					rc, err := pe.coerceValToShape(b, recv, outSh)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					re, err := pe.valToExpr(b, rc, false)
+					if err != nil {
+						return peVal{}, true, err
+					}
+					reBound := b.bind("au", re)
+					elems := make([]peVal, ctLen)
+					for j := 0; j < ctLen; j++ {
+						if j == k {
+							elems[j] = nvCoerced
+							continue
+						}
+						ej := peMakeDynamicParam(pe.prim(ast.OpAt, reBound, astInt(j)), uElem)
+						if pe.opts.UnrollDynamicFixedArrays {
+							ej = pe.populateDynamicFixedArrayElems(ej)
+						}
+						elems[j] = ej
+					}
+					return peVal{
+						shape:          outSh,
+						knownElems:     elems,
+						sharedConstSym: new(string),
+					}, true, nil
+				}
+			}
+		}
+
+		if recv.pull != nil {
+			mv, err := pe.materializePullIfNeeded(b, recv)
+			if err != nil {
+				return peVal{}, true, err
+			}
+			recv = mv
+		}
+		rc, err := pe.coerceValToShape(b, recv, outSh)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		re, err := pe.valToExpr(b, rc, true)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		ie, err := pe.valToExpr(b, idx, false)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		vc, err := pe.coerceValToShape(b, newVal, uElem)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		ve, err := pe.valToExpr(b, vc, true)
+		if err != nil {
+			return peVal{}, true, err
+		}
+		return peVal{
+			shape:   outSh,
+			hasExpr: true,
+			expr:    pe.prim(ast.OpUpdated, re, ie, ve),
 		}, true, nil
 
 	case ast.OpShift3D:

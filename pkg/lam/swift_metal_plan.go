@@ -94,6 +94,7 @@ type swiftStageDispatch struct {
 	LuTranspose      bool
 	KrylovIsBiCGSTAB bool
 	KrylovIsF32      bool
+	ConvIsSolves     bool
 	TolOff           int
 	TolFltOff        int
 	MaxItOff         int
@@ -692,7 +693,7 @@ func applySwiftHostStackBudget(plan *LayKernelPlan, escaping map[string]bool) {
 			walk(st.ElseStmts)
 			walk(st.KrylovOpStmts)
 			walk(st.KrylovPreStmts)
-			walk(st.ConvStepStmts)
+			walk(st.convAllStepStmts())
 			walk(st.EvolveStepStmts)
 			walk(st.EvolveBwdStepStmts)
 		}
@@ -2149,13 +2150,14 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 				}
 				saved := dispatches
 				dispatches = nil
-				if err := emitStmts(st.ConvStepStmts, hostPreds); err != nil {
+				if err := emitStmts(st.convAllStepStmts(), hostPreds); err != nil {
 					return err
 				}
 				stepDisps := dispatches
 				dispatches = saved
 				dispatches = append(dispatches, swiftStageDispatch{
 					Kind:           swiftStageConverge,
+					ConvIsSolves:   st.ConvIsSolves,
 					HostPreds:      append([]swiftHostPred(nil), hostPreds...),
 					TolOff:         valOffsets[st.ConvTolHostVar],
 					TolFltOff:      fltOffsets[st.ConvTolHostVar],

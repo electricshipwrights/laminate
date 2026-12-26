@@ -1625,9 +1625,10 @@ func compileLayPlanMetal(plan *LayKernelPlan, fnName string) (*CompiledLayKernel
 					}
 				}
 				stageCounter++
+				allConvStmts := st.convAllStepStmts()
 				err := emitLayConvergeLoop(
 					st, stageCounter, TargetMetal, hostReg, hostExpr, emitHost, indent,
-					func(subIndent int) error { return emitStmtsMetal(st.ConvStepStmts, subIndent) },
+					func(subIndent int) error { return emitStmtsMetal(allConvStmts, subIndent) },
 				)
 				if err != nil {
 					return err

@@ -83,6 +83,16 @@ while i < rawArgs.count {
         printUsage()
         exit(0)
     default:
+        // macOS LaunchServices passes -psn_0_... and Cocoa -NS* / -Apple* arguments when launching a .app bundle.
+        if a.hasPrefix("-psn_") {
+            break
+        }
+        if mode == "gui" && (a.hasPrefix("-NS") || a.hasPrefix("-Apple")) {
+            if i + 1 < rawArgs.count && !rawArgs[i + 1].hasPrefix("-") {
+                i += 1
+            }
+            break
+        }
         fputs("Unknown argument: \(a)\n", stderr)
         printUsage()
         exit(2)
