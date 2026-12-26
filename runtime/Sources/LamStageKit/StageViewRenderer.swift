@@ -591,6 +591,9 @@ public final class StageViewRenderer: @unchecked Sendable {
     private var lastRenderH: Int = 0
     private var lastDisplayW: Int = 800
     private var lastDisplayH: Int = 600
+    private var lastDrawableW: Int = 800
+    private var lastDrawableH: Int = 600
+    private var lastBackingScale: Double = 1.0
     private var lastGpuMs: Double = 0
     private var lastBufferVersions: [String: UInt64] = [:]
     private var needsRender: Bool = true
@@ -640,6 +643,8 @@ public final class StageViewRenderer: @unchecked Sendable {
         self.pipelines = pipelines
         self.lastDisplayW = initialWidth
         self.lastDisplayH = initialHeight
+        self.lastDrawableW = initialWidth
+        self.lastDrawableH = initialHeight
         self.renderQueue = DispatchQueue(label: "lam.stage.view.\(id)", qos: .userInteractive)
         self.snapshotQueue = DispatchQueue(label: "lam.stage.snap.\(id)", qos: .userInitiated)
         self.frameSlots = try (0..<Self.maxInFlightFrames).map { _ in try FrameSlot(device: device) }
@@ -1388,8 +1393,12 @@ public final class StageViewRenderer: @unchecked Sendable {
         }
 
         lock.lock()
-        lastDisplayW = max(1, Int(Double(drawW) / max(1.0, scale)))
-        lastDisplayH = max(1, Int(Double(drawH) / max(1.0, scale)))
+        let effScale = max(1.0, scale)
+        lastDrawableW = drawW
+        lastDrawableH = drawH
+        lastBackingScale = effScale
+        lastDisplayW = max(1, Int(Double(drawW) / effScale))
+        lastDisplayH = max(1, Int(Double(drawH) / effScale))
         let needR = needsRenderLocked(targetW: drawW, targetH: drawH)
         let nowTick = CFAbsoluteTimeGetCurrent()
         let needRecFrame: Bool
@@ -1846,17 +1855,61 @@ public final class StageViewRenderer: @unchecked Sendable {
         )
     }
 
+    public static func resolveSnapshotDimensions(
+        requestedWidth: Int?,
+        requestedHeight: Int?,
+        drawableWidth: Int,
+        drawableHeight: Int,
+        backingScale: Double,
+        maxDim: Int = 4096
+    ) -> (width: Int, height: Int, overlayScale: Double) {
+        let defW = max(16, drawableWidth)
+        let defH = max(16, drawableHeight)
+        let defScale = max(1.0, backingScale)
+
+        if let rw = requestedWidth, let rh = requestedHeight {
+            return (max(16, min(maxDim, rw)), max(16, min(maxDim, rh)), 1.0)
+        }
+        if let rw = requestedWidth {
+            let outW = max(16, min(maxDim, rw))
+            let scaledH = Int((Double(outW) * Double(defH) / Double(defW)).rounded())
+            return (outW, max(16, min(maxDim, scaledH)), 1.0)
+        }
+        if let rh = requestedHeight {
+            let outH = max(16, min(maxDim, rh))
+            let scaledW = Int((Double(outH) * Double(defW) / Double(defH)).rounded())
+            return (max(16, min(maxDim, scaledW)), outH, 1.0)
+        }
+
+        // Neither width nor height specified: use native Retina pixels, scaling proportionally if > maxDim (e.g. 5K/6K).
+        let largest = max(defW, defH)
+        if largest > maxDim {
+            let factor = Double(maxDim) / Double(largest)
+            let outW = max(16, min(maxDim, Int((Double(defW) * factor).rounded())))
+            let outH = max(16, min(maxDim, Int((Double(defH) * factor).rounded())))
+            let scaledOverlay = max(1.0, defScale * factor)
+            return (outW, outH, scaledOverlay)
+        }
+        return (defW, defH, defScale)
+    }
+
     private func renderSnapshotSync(width: Int?, height: Int?, ssaa: Int) throws -> (data: Data, width: Int, height: Int) {
         lock.lock()
-        let defW = lastDisplayW
-        let defH = lastDisplayH
+        let defW = lastDrawableW
+        let defH = lastDrawableH
+        let defScale = lastBackingScale
         let cam = camera
         let fNum = frameCounter
         let nowT = Float(playbackTime)
         lock.unlock()
 
-        let outW = max(16, min(4096, width ?? defW))
-        let outH = max(16, min(4096, height ?? defH))
+        let (outW, outH, overlayScale) = Self.resolveSnapshotDimensions(
+            requestedWidth: width,
+            requestedHeight: height,
+            drawableWidth: defW,
+            drawableHeight: defH,
+            backingScale: defScale
+        )
         let samples = max(1, min(32, ssaa))
         let snapSlot = try FrameSlot(device: device)
         let snapTargets = GPUTargets()
@@ -1870,6 +1923,7 @@ public final class StageViewRenderer: @unchecked Sendable {
         let bgra = try renderFrameBGRASync(
             outW: outW,
             outH: outH,
+            overlayScale: overlayScale,
             samples: samples,
             timeOverride: nowT,
             cameraOverride: cam,
@@ -1914,6 +1968,7 @@ public final class StageViewRenderer: @unchecked Sendable {
     private func renderFrameBGRASync(
         outW: Int,
         outH: Int,
+        overlayScale: Double = 1.0,
         samples: Int,
         timeOverride: Float,
         cameraOverride: StageOrbitCamera,
@@ -2017,7 +2072,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             statusLine = "\(m.triangleCount) tris (\(statusSuffix))"
         case .plot(let spec):
             isEmpty = false
-            if let rendered = StagePlotRenderer.render(spec: spec, device: device, widthPx: outW, heightPx: outH, scale: 1.0) {
+            if let rendered = StagePlotRenderer.render(spec: spec, device: device, widthPx: outW, heightPx: outH, scale: overlayScale) {
                 targets.displayTex = rendered.texture
                 lock.lock()
                 lastPlotBounds = rendered.bounds
@@ -2044,7 +2099,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             badge: id,
             widthPx: outW,
             heightPx: outH,
-            scale: 1.0,
+            scale: overlayScale,
             hud: curHud,
             statusLine: statusLine,
             isEmpty: isEmpty,
@@ -2476,7 +2531,8 @@ public final class StageViewRenderer: @unchecked Sendable {
         }
 
         let dimVals: [Int32] = kMeta.dims.map { dims[$0] ?? 0 }
-        guard let scratchPtr = try? slot.scratch(for: bundle) else {
+        guard let scratchPtr = try? slot.scratch(for: bundle),
+              let psoPtrs = try? bundle.ensurePsoPointers() else {
             for id in acquired { buffers.releaseReader(id: id) }
             return nil
         }
@@ -2497,7 +2553,7 @@ public final class StageViewRenderer: @unchecked Sendable {
             dimVals.withUnsafeBufferPointer { dimBP in
                 inBufPtrs.withUnsafeBufferPointer { inBP in
                     outBufPtrs.withUnsafeMutableBufferPointer { outBP in
-                        bundle.psoPointers.withUnsafeBufferPointer { psoBP in
+                        psoPtrs.withUnsafeBufferPointer { psoBP in
                             encodeMetal(
                                 kIdx, devPtr, qPtr, &cbPtr, &encPtr,
                                 slabPtr, 0, faultPtr, scratchPtr,
