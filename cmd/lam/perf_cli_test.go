@@ -104,7 +104,8 @@ kernel def unfusedPair[N](u: Buf[F32, N]): (Buf[F32, N], Buf[F32, N]) = {
 		t.Fatalf("expected cmdCheck -strict-perf output to show failing hint, got:\n%s", outStrict)
 	}
 
-	// 4. `lam stats` prints `=== Performance Hints ===` when warnings exist.
+	// 4. `lam stats` prints `=== Performance Hints ===` when warnings exist (exit 0 by default),
+	//    and `lam stats -strict-perf` fails with a non-zero strict-perf error!
 	outStats, err := captureStdout(t, func() error {
 		return cmdStats([]string{"-corpus", warnLayPath, "-problems", probsPassPath})
 	})
@@ -113,6 +114,16 @@ kernel def unfusedPair[N](u: Buf[F32, N]): (Buf[F32, N], Buf[F32, N]) = {
 	}
 	if !strings.Contains(outStats, "=== Performance Hints ===") || !strings.Contains(outStats, "PERF_UNFUSED_SIBLING_STAGES") {
 		t.Fatalf("expected cmdStats to print Performance Hints section, got:\n%s", outStats)
+	}
+
+	outStatsStrict, err := captureStdout(t, func() error {
+		return cmdStats([]string{"-corpus", warnLayPath, "-strict-perf"})
+	})
+	if err == nil || !strings.Contains(err.Error(), "strict-perf") {
+		t.Fatalf("expected cmdStats -strict-perf to fail on corpus with PERF_* warnings, got err=%v\nOutput:\n%s", err, outStatsStrict)
+	}
+	if !strings.Contains(outStatsStrict, "PERF_UNFUSED_SIBLING_STAGES") {
+		t.Fatalf("expected cmdStats -strict-perf output to include failing PERF_* hint, got:\n%s", outStatsStrict)
 	}
 
 	// 5. Clean fused version has 0 noise in `lam stats` and passes `lam check -strict-perf`,
@@ -153,6 +164,12 @@ kernel def fusedPair[N](u: Buf[F32, N]): (Buf[F32, N], Buf[F32, N]) = {
 	}
 	if strings.Contains(outCleanStats, "=== Performance Hints ===") {
 		t.Fatalf("expected 0 noise (no Performance Hints section) on clean corpus, got:\n%s", outCleanStats)
+	}
+
+	if _, err := captureStdout(t, func() error {
+		return cmdStats([]string{"-corpus", cleanLayPath, "-strict-perf"})
+	}); err != nil {
+		t.Fatalf("expected clean corpus to pass cmdStats -strict-perf, got: %v", err)
 	}
 
 	if _, err := captureStdout(t, func() error {

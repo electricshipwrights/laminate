@@ -494,6 +494,318 @@ kernel def dispersionF64[N](w2g: Buf[F64, N], h: F64): Buf[F64, N] = {
 	}
 }
 
+func TestPerfF32SubULPTolRefinements(t *testing.T) {
+	InitLamPrimitives()
+
+	t.Run("selectPrec_dead_onF64_arm_and_singularity_and_higher_degree_guards_clean", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		lamSrc := `package geom.guards
+
+import stdlib.math.*
+import stdlib.vec3.*
+
+extension (x: Float) {
+  def abs = select(x < 0.0, -x, x)
+}
+
+extension (v: Vec3) {
+  def norm = v.normSq.sqrt
+}
+
+case class WetTri(v0, v1, v2, area, areaRaw, vol, det, jac)
+
+// 1. Dead onF64 arm of selectPrec(onF32, onF64) (including degree-1 checks inside onF64!):
+def atan2Of(y, x) = {
+  val r2 = x * x + y * y
+  val lin = x.abs + y.abs
+  selectPrec(
+    y.atan2(x),
+    select(r2 <= 1e-28 || lin <= 1e-12, 0.0, y.atan2(x)),
+  )
+}
+
+// 2. Singularity guards for .rsqrt, .ln, and .atan2:
+def safeSingularities(h2, v, num, den, y, x) = {
+  val invH = if (h2 > 1e-12) h2.rsqrt else 0.0
+  val logV = if (v > 1e-12) v.ln else 0.0
+  val ang1 = if (den.abs <= 1e-12) 0.0 else num.atan2(den)
+  val r = (x * x + y * y).sqrt
+  val ang2 = if (r > 1e-12) y.atan2(x) else 0.0
+  invH + logV + ang1 + ang2
+}
+
+// 3. Higher-degree (degree >= 2) geometric products & area/volume/det/jac zero-guards:
+def safeGeometricZeroGuards(wt, p, q) = {
+  val v0 = wt.v0
+  val v1 = wt.v1
+  val v2 = wt.v2
+  val d = p - q
+  val rSq = d.normSq
+  val rSafe = rSq.sqrt
+  val dipoleOk = select(rSafe * rSq > 1e-12, 1.0, 0.0)
+
+  val la = (v1 - v0).norm
+  val lb = (v2 - v1).norm
+  val lc = (v0 - v2).norm
+  val heronsOk = select(la * lb * lc <= 1e-12, 0.0, 1.0)
+  val edgePairOk = select(la * lb > 1e-12, 1.0, 0.0)
+
+  val triArea = 0.5 * (v1 - v0).cross(v2 - v0).norm
+  val crossOk = select(0.5 * (v1 - v0).cross(v2 - v0).norm > 1e-14, 1.0, 0.0)
+  val fieldOk = select(wt.area > 1e-14 && wt.areaRaw > 1e-14 && triArea > 1e-14, 1.0, 0.0)
+  val volDetOk = select(wt.vol > 1e-15 && wt.det > 1e-14 && wt.jac > 1e-14, 1.0, 0.0)
+
+  // Verify recommended selectPrec(1e-6, 1e-12) fix compiles with 0 warnings in F32:
+  val fixedConv = select((p.x - q.x).abs < selectPrec(1e-6, 1e-12), 1.0, 0.0)
+
+  dipoleOk + heronsOk + edgePairOk + crossOk + fieldOk + volDetOk + fixedConv
+}
+`
+		laySrc := `package geom.guards
+
+import stdlib.vec3.*
+
+case class WetTri(
+  v0: Vec3[F32],
+  v1: Vec3[F32],
+  v2: Vec3[F32],
+  area: F32,
+  areaRaw: F32,
+  vol: F32,
+  det: F32,
+  jac: F32,
+)
+
+def polySelectPrec[T: Float](y: T, x: T): T = {
+  val r2 = x * x + y * y
+  selectPrec(y.atan2(x), {
+    val lin = select(x < 0.0, -x, x) + select(y < 0.0, -y, y)
+    select(r2 <= 1e-28 || lin <= 1e-12, 0.0, y.atan2(x))
+  })
+}
+
+def directLayGuards(wt: WetTri, h2: F32, v: F32, num: F32, den: F32): F32 = {
+  val invH = if (h2 > 1e-12f) { val r = h2.rsqrt; r } else 0.0f
+  val logV = if (v > 1e-12f) v.ln else 0.0f
+  val denAbs = select(den < 0.0f, -den, den)
+  val ang = if (denAbs <= 1e-12f) 0.0f else num.atan2(den)
+  val e1 = wt.v1 - wt.v0
+  val e2 = wt.v2 - wt.v0
+  val e3 = wt.v2 - wt.v1
+  val rSq = e1.normSq
+  val rSafe = rSq.sqrt
+  val la = rSafe
+  val lb = e2.normSq.sqrt
+  val lc = e3.normSq.sqrt
+  val g1 = select(rSafe * rSq > 1e-12f, 1.0f, 0.0f)
+  val g2 = select(la * lb * lc <= 1e-12f, 0.0f, 1.0f)
+  val g3 = select(wt.area > 1e-14f && 0.5f * e1.cross(e2).normSq.sqrt > 1e-14f, 1.0f, 0.0f)
+  invH + logV + ang + g1 + g2 + g3
+}
+
+kernel def runGuardsF32[N](u: Buf[F32, N]): Buf[F32, N] = {
+  u.map { x =>
+    val v0 = Vec3(0.0f, 0.0f, 0.0f)
+    val v1 = Vec3(x, 0.0f, 0.0f)
+    val v2 = Vec3(0.0f, x, 0.0f)
+    val wt = WetTri(v0, v1, v2, x * x, x * x, x * x * x, x * x, x * x)
+    atan2Of(x, 1.0f) +
+      polySelectPrec(x, 1.0f) +
+      safeSingularities(x * x + 1.0f, x * x + 1.0f, x, x + 1.0f, x, 1.0f) +
+      safeGeometricZeroGuards(wt, v1, v2) +
+      directLayGuards(wt, x * x + 1.0f, x * x + 1.0f, x, x + 1.0f)
+  }
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "guards.lam"), []byte(lamSrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		layPath := filepath.Join(tmpDir, "guards.lay")
+		if err := os.WriteFile(layPath, []byte(laySrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile: %v", err)
+		}
+		ws, err := AnalyzeCorpusPerf(c)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf: %v", err)
+		}
+		sub := filterPerfCode(ws, PerfF32SubULPTol)
+		if len(sub) != 0 {
+			var lines []string
+			for _, w := range sub {
+				lines = append(lines, FormatPerfWarning(w))
+			}
+			t.Fatalf("expected 0 PERF_F32_SUB_ULP_TOL warnings on valid selectPrec/singularity/degree>=2 guards, got %d:\n%s",
+				len(sub), strings.Join(lines, "\n"))
+		}
+	})
+
+	t.Run("subnormal_f32_ftz_thresholds_always_flagged", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		// Constant product `1e-25 * 1e-20 = 1e-45 < FLT_MIN (1.1754944e-38)` specializes to F32
+		// and underflows / flushes to 0.0f on GPU FTZ even on rSq or division/rsqrt guards!
+		lamSrc := `package geom.subnormal
+
+def badSubnormalGuards(dx, dy, d) = {
+  val rSq = dx * dx + dy * dy
+  val tiny45 = 1e-25 * 1e-20
+  val c1 = select(rSq > tiny45, 1.0, 0.0)
+  val c2 = if (d > tiny45) 1.0 / d else 0.0
+  c1 + c2
+}
+`
+		laySrc := `package geom.subnormal
+
+kernel def subnormalF32[N](u: Buf[F32, N]): Buf[F32, N] = {
+  u.map { x =>
+    val rSq = x * x
+    val directRsq = select(rSq > 1e-25f * 1e-20f, 1.0f, 0.0f)
+    val directDiv = if (x > 1e-25f * 1e-20f) 1.0f / x else 0.0f
+    badSubnormalGuards(x, 1.0f, x) + directRsq + directDiv
+  }
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "subnormal.lam"), []byte(lamSrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		layPath := filepath.Join(tmpDir, "subnormal.lay")
+		if err := os.WriteFile(layPath, []byte(laySrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile: %v", err)
+		}
+		// Also inject direct raw 1e-45 SubULPTolSite record to verify raw literal site formatting:
+		c.SubULPF32TolSites = append(c.SubULPF32TolSites, ast.SubULPTolSite{
+			Val:      1e-45,
+			Op:       ">",
+			LayFile:  layPath,
+			LayLine:  1,
+			LayCol:   1,
+			LayDecl:  "subnormalF32",
+			DeclKey:  "subnormalF32",
+			IsKernel: true,
+		})
+		ws, err := AnalyzeCorpusPerf(c)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf: %v", err)
+		}
+		sub := filterPerfCode(ws, PerfF32SubULPTol)
+		if len(sub) != 5 {
+			var lines []string
+			for _, w := range sub {
+				lines = append(lines, FormatPerfWarning(w))
+			}
+			t.Fatalf("expected 5 subnormal PERF_F32_SUB_ULP_TOL warnings (2 .lam + 2 .lay + 1 raw site), got %d:\n%s",
+				len(sub), strings.Join(lines, "\n"))
+		}
+		for _, w := range sub {
+			if !strings.Contains(w.Message, "subnormal") || !strings.Contains(w.Message, "1.18e-38") || !strings.Contains(w.Message, "FTZ") {
+				t.Fatalf("expected subnormal/FLT_MIN/FTZ diagnostic in warning, got: %s", w.Message)
+			}
+		}
+	})
+
+	t.Run("true_degree1_sub_ulp_bugs_flagged_with_selectPrec_hint", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		lamSrc := `package solver.bugs
+
+import stdlib.math.*
+import stdlib.vec3.*
+
+extension (x: Float) {
+  def abs = select(x < 0.0, -x, x)
+}
+
+extension (v: Vec3) {
+  def norm = v.normSq.sqrt
+}
+
+def trueSubULPBugs(x, xNew, err, resNorm, cosTheta, waveAmp, p, q) = {
+  // 1. (xNew - x).abs < 1e-12
+  val b1 = select((xNew - x).abs < 1e-12, xNew, x)
+  // 2. err <= 1e-10
+  val b2 = select(err <= 1e-10, 0.0, err)
+  // 3. resNorm <= 1e-9
+  val b3 = select(resNorm <= 1e-9, 0.0, resNorm)
+  // 4. (1.0 - cosTheta).abs < 1e-12 and (a - b).abs < 1e-12
+  val b4 = select((1.0 - cosTheta).abs < 1e-12 || (xNew - cosTheta).abs < 1e-12, 0.0, cosTheta)
+  // 5. (p - q).norm < 1e-12 (degree 1 Euclidean distance without division guard)
+  val b5 = select((p - q).norm < 1e-12, 0.0, 1.0)
+  // 6. x < 1e-12 and waveAmp < 1e-12 (linear 1D coordinates/amplitudes without guard)
+  val b6 = select(x < 1e-12 || waveAmp < 1e-12, 0.0, x)
+  // 7. (rSq).sqrt < 1e-12 (sqrt lowers degree 2 -> degree 1!)
+  val rSq = x * x + xNew * xNew
+  val b7 = select(rSq.sqrt < 1e-12, 0.0, 1.0)
+  // 8. selectPrec bug in onF32 arm (Args[0]) must still be caught!
+  val b8 = selectPrec(select((xNew - x).abs < 1e-11, xNew, x), select((xNew - x).abs < 1e-14, xNew, x))
+  // 9. .solves(1e-12)
+  val root = x.solves(1e-12) { s => s - x }
+  b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + root
+}
+`
+		laySrc := `package solver.bugs
+
+import stdlib.vec3.*
+
+kernel def runBugsF32[N](u: Buf[F32, N]): Buf[F32, N] = {
+  u.map { x =>
+    val p = Vec3(x, 0.0f, 0.0f)
+    val q = Vec3(0.0f, x, 0.0f)
+    trueSubULPBugs(x, x + 0.1f, x, x, x, x, p, q)
+  }
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "bugs.lam"), []byte(lamSrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		layPath := filepath.Join(tmpDir, "bugs.lay")
+		if err := os.WriteFile(layPath, []byte(laySrc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := ast.LoadCorpusFile(layPath)
+		if err != nil {
+			t.Fatalf("LoadCorpusFile: %v", err)
+		}
+		ws, err := AnalyzeCorpusPerf(c)
+		if err != nil {
+			t.Fatalf("AnalyzeCorpusPerf: %v", err)
+		}
+		sub := filterPerfCode(ws, PerfF32SubULPTol)
+		// Expect 11 warnings total: b1 (1), b2 (1), b3 (1), b4 (2), b5 (1), b6 (2: x and waveAmp), b7 (1), b8 (1: 1e-11 only, NOT 1e-14), root (1: solves).
+		if len(sub) != 11 {
+			var lines []string
+			for _, w := range sub {
+				lines = append(lines, FormatPerfWarning(w))
+			}
+			t.Fatalf("expected 11 PERF_F32_SUB_ULP_TOL warnings on true degree-1 sub-ULP F32 bugs, got %d:\n%s",
+				len(sub), strings.Join(lines, "\n"))
+		}
+		sawSolves := false
+		for _, w := range sub {
+			if strings.Contains(w.Message, "1e-14") {
+				t.Fatalf("onF64 arm literal 1e-14 should have been ignored at F32, got: %s", w.Message)
+			}
+			if !strings.Contains(w.Message, "selectPrec(1e-6,") {
+				t.Fatalf("expected selectPrec(1e-6, <val>) fix hint in warning, got: %s", w.Message)
+			}
+			if strings.Contains(w.Message, ".solves(1e-12)") {
+				sawSolves = true
+			}
+		}
+		if !sawSolves {
+			t.Fatalf("expected .solves(1e-12) sub-ULP warning among: %+v", sub)
+		}
+	})
+}
+
 func TestPerfUnfusedSiblingStages(t *testing.T) {
 	InitLamPrimitives()
 

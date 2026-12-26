@@ -172,10 +172,10 @@ func (pa *perfAnalyzer) finalizeWarnings() []PerfWarning {
 		return nil
 	}
 	type dedupKey struct {
-		code string
-		loc  string
+		code  string
+		loc   string
 		owner string
-		msg  string
+		msg   string
 	}
 	seen := make(map[dedupKey]bool, len(pa.warnings))
 	out := make([]PerfWarning, 0, len(pa.warnings))
@@ -397,7 +397,8 @@ func (pa *perfAnalyzer) checkSubULPF32Tolerances() {
 			if loc == "" && site.LamLine > 0 {
 				loc = formatSpanLocation(site.LamFile, site.LamLine, site.LamCol)
 			}
-			var msg string
+			isSubnormal := site.IsSubnormal || (site.Val > 0 && site.Val < ast.F32NormalMin)
+			originNote := ""
 			if site.LamFile != "" || site.LamMethod != "" {
 				lamLoc := formatSpanLocation(site.LamFile, site.LamLine, site.LamCol)
 				layLoc := formatSpanLocation(site.LayFile, site.LayLine, site.LayCol)
@@ -412,20 +413,28 @@ func (pa *perfAnalyzer) checkSubULPF32Tolerances() {
 				if layLoc != "" {
 					atDesc = "F32 at " + layLoc
 				}
+				originNote = fmt.Sprintf(" (defined in %s, specialized to %s)", fromDesc, atDesc)
+			}
+			var msg string
+			if isSubnormal {
 				if site.Op == "solves" {
-					msg = fmt.Sprintf("sub-ULP F32 '.solves(%g)' residual tolerance (defined in %s, specialized to %s): %g is below F32 machine epsilon (~1.19e-7), risking spurious FAULT_NOCONVERGE; widen to F64 or use an F32-representable tolerance (>= 1e-6)",
-						site.Val, fromDesc, atDesc, site.Val)
+					msg = fmt.Sprintf("subnormal F32 '.solves(%g)' residual tolerance%s: %g is below F32 normal min (~1.18e-38, FLT_MIN) and underflows / flushes to zero (FTZ) on GPU; use selectPrec(1e-6, <f64Tol>) or widen to F64",
+						site.Val, originNote, site.Val)
 				} else {
-					msg = fmt.Sprintf("sub-ULP F32 tolerance comparison '%s %g' (defined in %s, specialized to %s): %g is below F32 machine epsilon (~1.19e-7), so early-exit / convergence checks may never trigger; widen to F64 or use an F32-representable tolerance (>= 1e-6)",
-						site.Op, site.Val, fromDesc, atDesc, site.Val)
+					msg = fmt.Sprintf("subnormal F32 threshold comparison '%s %g'%s: %g is below F32 normal min (~1.18e-38, FLT_MIN) and underflows / flushes to zero (FTZ) on GPU; use a normalized F32 floor (>= 1.18e-38, e.g. selectPrec(1e-30, <f64Floor>)) or widen to F64",
+						site.Op, site.Val, originNote, site.Val)
 				}
 			} else {
+				fixHint := fmt.Sprintf("use selectPrec(1e-6, %g) to preserve F64 precision, widen to F64, or use an F32-representable tolerance (>= 1e-6)", site.Val)
+				if !site.IsPolymorphic && site.LamFile == "" && site.LamMethod == "" {
+					fixHint = fmt.Sprintf("widen to F64 or use an F32-representable tolerance (>= 1e-6, or selectPrec(1e-6, %g) in polymorphic code)", site.Val)
+				}
 				if site.Op == "solves" {
-					msg = fmt.Sprintf("sub-ULP F32 '.solves(%g)' residual tolerance: %g is below F32 machine epsilon (~1.19e-7), risking spurious FAULT_NOCONVERGE; widen to F64 or use an F32-representable tolerance (>= 1e-6)",
-						site.Val, site.Val)
+					msg = fmt.Sprintf("sub-ULP F32 '.solves(%g)' residual tolerance%s: %g is below F32 machine epsilon (~1.19e-7), risking spurious FAULT_NOCONVERGE; %s",
+						site.Val, originNote, site.Val, fixHint)
 				} else {
-					msg = fmt.Sprintf("sub-ULP F32 tolerance comparison '%s %g': %g is below F32 machine epsilon (~1.19e-7), so early-exit / convergence checks may never trigger; widen to F64 or use an F32-representable tolerance (>= 1e-6)",
-						site.Op, site.Val, site.Val)
+					msg = fmt.Sprintf("sub-ULP F32 tolerance comparison '%s %g'%s: %g is below F32 machine epsilon (~1.19e-7), so early-exit / convergence checks may never trigger; %s",
+						site.Op, site.Val, originNote, site.Val, fixHint)
 				}
 			}
 			pa.emit(PerfWarning{

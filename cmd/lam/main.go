@@ -273,6 +273,7 @@ func cmdStats(args []string) error {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	corpusPath := fs.String("corpus", "corpus.lay", "path to .lay corpus")
 	probsPath := fs.String("problems", "", "optional problems.json to evaluate dynamic op cost (W_dyn)")
+	strictPerf := fs.Bool("strict-perf", false, "fail with non-zero exit status if any static performance warnings (PERF_*) are detected")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -400,6 +401,9 @@ func cmdStats(args []string) error {
 		fmt.Printf("\n=== Performance Hints ===\n")
 		for _, pw := range perfWarnings {
 			fmt.Printf("  %s\n", lam.FormatPerfWarning(pw))
+		}
+		if *strictPerf {
+			return fmt.Errorf("strict-perf: %d static performance warning(s) detected", len(perfWarnings))
 		}
 	}
 	return nil
