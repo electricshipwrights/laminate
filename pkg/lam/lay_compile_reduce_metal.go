@@ -78,7 +78,7 @@ func flattenSymScalars(comp *compiler, v SymVal, s Shape, out *[]SymVal) error {
 	}
 	switch s.Kind {
 	case KindZeroCot:
-		*out = append(*out, SymVal{Kind: KindZeroCot, Shape: s})
+		*out = append(*out, SymVal{Kind: KindZeroCot, Shape: s, FaultExpr: v.FaultExpr})
 	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool:
 		*out = append(*out, comp.ensureScalarBound(v))
 	case KindPair:
@@ -110,8 +110,9 @@ func rebuildSymFromFlatScalars(leaves []SymVal, idx *int, s Shape) SymVal {
 	s = DefaultConcreteShape(s)
 	switch s.Kind {
 	case KindZeroCot:
+		lv := leaves[*idx]
 		*idx++
-		return SymVal{Kind: KindZeroCot, Shape: s}
+		return SymVal{Kind: KindZeroCot, Shape: s, FaultExpr: lv.FaultExpr}
 	case KindFloat, KindFloatLit, KindFloat64, KindInt, KindBool:
 		lv := leaves[*idx]
 		*idx++
@@ -3077,125 +3078,159 @@ func buildMetalReduce2DStage(
 		if err != nil {
 			return nil, false, err
 		}
-		var outerFaults []string
-		outerFaults = append(outerFaults, compOuter.viewFaults...)
-		if tp.OuterBytes > 0 {
-			if err := packSymToWorkStruct(compOuter, mSymRaw, outerElem, tp.OuterLeaves, "_m_val", &outerFaults); err != nil {
-				return nil, false, err
-			}
-		} else if mSymRaw.FaultExpr != "" {
-			outerFaults = append(outerFaults, mSymRaw.FaultExpr)
+		if compOuter.lazyViewErr != nil {
+			return nil, false, compOuter.lazyViewErr
 		}
-		if ofExpr := compOuter.orFaultExprs(outerFaults...); ofExpr != "" {
-			compOuter.emit("_tf |= %s;", ofExpr)
-		}
-
-		compInner = newCompiler(peRes.Corpus, TargetMetal)
-		compInner.fnName = placeholder + "_inner"
-		compInner.knownConsts = peRes.KnownConsts
-		if !tp.InnerIsRange {
-			pSymRaw, err := readLayViewElemSymWithMap(compInner, mslReg, st.InnerView, "_pLoad", "_args._pLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
-			if err != nil {
-				return nil, false, err
-			}
-			var innerFaults []string
-			innerFaults = append(innerFaults, compInner.viewFaults...)
-			if tp.InnerBytes > 0 {
-				if err := packSymToWorkStruct(compInner, pSymRaw, innerElem, tp.InnerLeaves, "_in_tmp", &innerFaults); err != nil {
-					return nil, false, err
-				}
-			} else if pSymRaw.FaultExpr != "" {
-				innerFaults = append(innerFaults, pSymRaw.FaultExpr)
-			}
-			if ifExpr := compInner.orFaultExprs(innerFaults...); ifExpr != "" {
-				compInner.emit("_tf |= %s;", ifExpr)
-			}
-		}
-
-		compBody = newCompiler(peRes.Corpus, TargetMetal)
-		compBody.fnName = placeholder + "_pair"
-		compBody.knownConsts = peRes.KnownConsts
-		var mSym, pSym SymVal
-		if tp.OuterBytes > 0 {
-			mSym = unpackWorkStructToSym("_m_val", outerElem, tp.OuterLeaves)
-		} else {
-			mSym = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
-		}
-		if tp.InnerIsRange {
-			pSym = SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: "_in_idx"}
-		} else if tp.InnerBytes > 0 {
-			pSym = unpackWorkStructToSym("_in_el", innerElem, tp.InnerLeaves)
-		} else {
-			pSym = SymVal{Kind: KindZeroCot, Shape: ScalarShape(KindZeroCot)}
-		}
-		env := &symEnv{vars: map[string]SymVal{
-			st.BlockPars[0]: mSym,
-			st.BlockPars[1]: pSym,
-		}}
-		for i, hc := range st.HostCaps {
-			hExpr := mc.hvExpr(hc)
-			env.vars[layHostCapParam(hc)] = readHostVarSym(compBody, hExpr, hExpr+"_flt", hExpr+"_eflt", st.HostCapShapes[i])
-		}
-		for _, bc := range st.BufCaps {
-			bLen := layDimShaderExprWithMap(compBody, bc.Dim, mc.hvExpr, mc.dimExpr)
-			elSh := bc.ElemShape
-			bName := mc.bufExpr(bc.BufID)
-			env.vars[bc.VarName] = SymVal{
-				Kind:  KindArray,
-				Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
-				Arr: &SymArray{
-					Len:       bc.Dim.Concrete,
-					LenExpr:   bLen,
-					ElemShape: elSh,
-					ElemAt: func(cc *compiler, idx string) (SymVal, error) {
-						return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
-					},
-				},
-			}
-		}
-		pairRes, err := compBody.evalBody(peRes.Body, env)
+		outerLeaves, outerTopFaults, outerFaultMask, err := flattenWorkStructLeaves(compOuter, mSymRaw, outerElem)
 		if err != nil {
 			return nil, false, err
 		}
-		var pairLeaves []SymVal
-		if err := flattenSymScalars(compBody, pairRes, st.AccShape, &pairLeaves); err != nil {
-			return nil, false, err
-		}
-		var pairFaults []string
-		pairFaults = append(pairFaults, compBody.viewFaults...)
-		if pairRes.FaultExpr != "" {
-			pairFaults = append(pairFaults, pairRes.FaultExpr)
-		}
-		compBody.emit("%s _el = {};", stateTy)
-		for k, lk := range leafKinds {
-			if lk == KindZeroCot {
-				continue
-			}
-			lv := pairLeaves[k]
-			if lv.FaultExpr != "" {
-				pairFaults = append(pairFaults, lv.FaultExpr)
-			}
-			if lk == KindFloat {
-				pairFaults = append(pairFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
-			} else if lk == KindFloat64 {
-				mslUsesDF64 = true
-				pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
-			}
-			if lk == KindBool {
-				compBody.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
-			} else {
-				compBody.emit("_el.v%d = %s;", k, lv.Expr)
+		if len(outerFaultMask) > 0 {
+			tp.OuterFaultMask = outerFaultMask
+			tp.OuterTy, tp.OuterDecl, tp.OuterLeaves, tp.OuterBytes, tp.OuterDF64 =
+				emitPackedMetalWorkStructWithFaults(outerElem, placeholder+"_outer", outerFaultMask)
+			if tp.OuterBytes > metalReduce2DMaxOuterBytes {
+				tp.UseTiled = false
 			}
 		}
-		if pfExpr := compBody.orFaultExprs(pairFaults...); pfExpr != "" {
-			compBody.emit("_tf |= %s;", pfExpr)
+
+		if tp.UseTiled {
+			compInner = newCompiler(peRes.Corpus, TargetMetal)
+			compInner.fnName = placeholder + "_inner"
+			compInner.knownConsts = peRes.KnownConsts
+			compInner.nextConstID = compOuter.nextConstID
+			var innerLeaves []SymVal
+			var innerTopFaults []string
+			if !tp.InnerIsRange {
+				pSymRaw, err := readLayViewElemSymWithMap(compInner, mslReg, st.InnerView, "_pLoad", "_args._pLen", mc.hvExpr, mc.bufExpr, mc.dimExpr)
+				if err != nil {
+					return nil, false, err
+				}
+				if compInner.lazyViewErr != nil {
+					return nil, false, compInner.lazyViewErr
+				}
+				var innerFaultMask []bool
+				innerLeaves, innerTopFaults, innerFaultMask, err = flattenWorkStructLeaves(compInner, pSymRaw, innerElem)
+				if err != nil {
+					return nil, false, err
+				}
+				if len(innerFaultMask) > 0 {
+					tp.InnerFaultMask = innerFaultMask
+					tp.InnerTy, tp.InnerDecl, tp.InnerLeaves, tp.InnerBytes, tp.InnerDF64 =
+						emitPackedMetalWorkStructWithFaults(innerElem, placeholder+"_inner", innerFaultMask)
+					tp.TileP = chooseMetalReduce2DTileP(tp.InnerBytes)
+					if tp.TileP == 0 {
+						tp.UseTiled = false
+					}
+				}
+			}
+
+			if tp.UseTiled {
+				if tp.OuterBytes > 0 {
+					packLeavesToWorkStruct(compOuter, outerLeaves, tp.OuterLeaves, tp.OuterFaultMask, "_m_val")
+				}
+				var outerFaults []string
+				outerFaults = append(outerFaults, compOuter.viewFaults...)
+				outerFaults = append(outerFaults, outerTopFaults...)
+				if ofExpr := compOuter.orFaultExprs(outerFaults...); ofExpr != "" {
+					compOuter.emit("_tf |= %s;", ofExpr)
+				}
+
+				if !tp.InnerIsRange {
+					if tp.InnerBytes > 0 {
+						packLeavesToWorkStruct(compInner, innerLeaves, tp.InnerLeaves, tp.InnerFaultMask, "_in_tmp")
+					}
+					var innerFaults []string
+					innerFaults = append(innerFaults, compInner.viewFaults...)
+					innerFaults = append(innerFaults, innerTopFaults...)
+					if ifExpr := compInner.orFaultExprs(innerFaults...); ifExpr != "" {
+						compInner.emit("_tf |= %s;", ifExpr)
+					}
+				}
+
+				compBody = newCompiler(peRes.Corpus, TargetMetal)
+				compBody.fnName = placeholder + "_pair"
+				compBody.knownConsts = peRes.KnownConsts
+				compBody.nextConstID = compInner.nextConstID
+				mSym := unpackWorkStructToSym("_m_val", outerElem, tp.OuterLeaves, tp.OuterFaultMask)
+				var pSym SymVal
+				if tp.InnerIsRange {
+					pSym = SymVal{Kind: KindInt, Shape: ScalarShape(KindInt), Expr: "_in_idx"}
+				} else {
+					pSym = unpackWorkStructToSym("_in_el", innerElem, tp.InnerLeaves, tp.InnerFaultMask)
+				}
+				env := &symEnv{vars: map[string]SymVal{
+					st.BlockPars[0]: mSym,
+					st.BlockPars[1]: pSym,
+				}}
+				for i, hc := range st.HostCaps {
+					hExpr := mc.hvExpr(hc)
+					env.vars[layHostCapParam(hc)] = readHostVarSym(compBody, hExpr, hExpr+"_flt", hExpr+"_eflt", st.HostCapShapes[i])
+				}
+				for _, bc := range st.BufCaps {
+					bLen := layDimShaderExprWithMap(compBody, bc.Dim, mc.hvExpr, mc.dimExpr)
+					elSh := bc.ElemShape
+					bName := mc.bufExpr(bc.BufID)
+					env.vars[bc.VarName] = SymVal{
+						Kind:  KindArray,
+						Shape: SymbolicArrayShape(bc.Dim.Display(), elSh),
+						Arr: &SymArray{
+							Len:       bc.Dim.Concrete,
+							LenExpr:   bLen,
+							ElemShape: elSh,
+							ElemAt: func(cc *compiler, idx string) (SymVal, error) {
+								return readGuardedLayBufElemSym(cc, mslReg, fmt.Sprintf("%s[%s]", bName, idx), bLen, elSh), nil
+							},
+						},
+					}
+				}
+				pairRes, err := compBody.evalBody(peRes.Body, env)
+				if err != nil {
+					return nil, false, err
+				}
+				var pairLeaves []SymVal
+				if err := flattenSymScalars(compBody, pairRes, st.AccShape, &pairLeaves); err != nil {
+					return nil, false, err
+				}
+				var pairFaults []string
+				pairFaults = append(pairFaults, compBody.viewFaults...)
+				if pairRes.FaultExpr != "" {
+					pairFaults = append(pairFaults, pairRes.FaultExpr)
+				}
+				compBody.emit("%s _el = {};", stateTy)
+				for k, lk := range leafKinds {
+					lv := pairLeaves[k]
+					if lv.FaultExpr != "" {
+						pairFaults = append(pairFaults, lv.FaultExpr)
+					}
+					if lk == KindZeroCot {
+						continue
+					}
+					if lk == KindFloat {
+						pairFaults = append(pairFaults, fmt.Sprintf("(lam_isfinite_f32(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+					} else if lk == KindFloat64 {
+						mslUsesDF64 = true
+						pairFaults = append(pairFaults, fmt.Sprintf("(df64_isfinite(%s) ? 0u : LAM_FAULT_NONFINITE)", lv.Expr))
+					}
+					if lk == KindBool {
+						compBody.emit("_el.v%d = (%s) ? 1u : 0u;", k, lv.Expr)
+					} else {
+						compBody.emit("_el.v%d = %s;", k, lv.Expr)
+					}
+				}
+				if pfExpr := compBody.orFaultExprs(pairFaults...); pfExpr != "" {
+					compBody.emit("_tf |= %s;", pfExpr)
+				}
+				if tp.OuterDF64 || tp.InnerDF64 ||
+					compOuter.usesDF64 || compOuter.hasHoistedDF64 ||
+					compInner.usesDF64 || compInner.hasHoistedDF64 ||
+					compBody.usesDF64 || compBody.hasHoistedDF64 {
+					mslUsesDF64 = true
+				}
+			}
 		}
-		if compOuter.usesDF64 || compOuter.hasHoistedDF64 ||
-			compInner.usesDF64 || compInner.hasHoistedDF64 ||
-			compBody.usesDF64 || compBody.hasHoistedDF64 {
-			mslUsesDF64 = true
-		}
-	} else {
+	}
+	if !tp.UseTiled {
 		compBody = newCompiler(peRes.Corpus, TargetMetal)
 		compBody.fnName = placeholder + "_p1"
 		compBody.knownConsts = peRes.KnownConsts
@@ -3360,8 +3395,8 @@ func buildMetalReduce2DStage(
 		[]string{
 			fmt.Sprintf("_a._mLen = (%s);", mExprHost),
 			fmt.Sprintf("_a._pLen = (%s);", pExprHost),
-			fmt.Sprintf("_a._splitK = (_a._pLen + %d - 1) / %d; if (_a._splitK > %d) _a._splitK = %d;",
-				tgSize, tgSize, maxSplitK, maxSplitK),
+			fmt.Sprintf("_a._splitK = (_a._pLen > 0) ? ((_a._pLen - 1) / %d + 1) : 1; if (_a._splitK > %d) _a._splitK = %d;",
+				tgSize, maxSplitK, maxSplitK),
 		},
 	)
 
@@ -3667,8 +3702,8 @@ func buildMetalReduce2DStage(
 	hostLines = append(hostLines, "    lam_ensure_gpu(queue, &cb, &enc);")
 	if emitTiled {
 		hostLines = append(hostLines, fmt.Sprintf("    if (_a._mLen >= %d || _a._pLen <= 256) {", metalReduce2DTiledMinM))
-		hostLines = append(hostLines, fmt.Sprintf("        int32_t _nGroupsM = (_a._mLen + %d) / %d;", tp.TileM-1, tp.TileM))
-		hostLines = append(hostLines, fmt.Sprintf("        int32_t _maxTilesP = (_a._pLen + %d) / %d;", tp.TileP-1, tp.TileP))
+		hostLines = append(hostLines, fmt.Sprintf("        int32_t _nGroupsM = (_a._mLen - 1) / %d + 1;", tp.TileM))
+		hostLines = append(hostLines, fmt.Sprintf("        int32_t _maxTilesP = (_a._pLen - 1) / %d + 1;", tp.TileP))
 		hostLines = append(hostLines, fmt.Sprintf("        int32_t _tSplitK = 1;"))
 		hostLines = append(hostLines, fmt.Sprintf("        if (_nGroupsM < %d && _maxTilesP > 1 && %d > 1) {", metalReduce2DTiledTargetTGs, maxSplitK))
 		hostLines = append(hostLines, fmt.Sprintf("            _tSplitK = (%d + _nGroupsM - 1) / _nGroupsM;", metalReduce2DTiledTargetTGs))

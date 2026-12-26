@@ -3075,8 +3075,8 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 				psoTIdx := psoIdxByName[st.PSO3Name]
 				fmt.Fprintf(sb, "%sif _mLen > 0 && _pLen > 0 && (_mLen >= %d || _pLen <= 256) {\n", sub, metalReduce2DTiledMinM)
 				sub2 := sub + "    "
-				fmt.Fprintf(sb, "%slet _nGroupsM: Int32 = (_mLen + %d) / %d\n", sub2, st.TileM-1, st.TileM)
-				fmt.Fprintf(sb, "%slet _maxTilesP: Int32 = (_pLen + %d) / %d\n", sub2, st.TileP-1, st.TileP)
+				fmt.Fprintf(sb, "%slet _nGroupsM: Int32 = (_mLen - 1) / %d + 1\n", sub2, st.TileM)
+				fmt.Fprintf(sb, "%slet _maxTilesP: Int32 = (_pLen - 1) / %d + 1\n", sub2, st.TileP)
 				fmt.Fprintf(sb, "%svar _tSplitK: Int32 = 1\n", sub2)
 				fmt.Fprintf(sb, "%sif _nGroupsM < %d && _maxTilesP > 1 && %d > 1 {\n", sub2, metalReduce2DTiledTargetTGs, st.MaxGroups)
 				fmt.Fprintf(sb, "%s    _tSplitK = Swift.max(1, Swift.min(%d, Swift.min(_maxTilesP, (%d + _nGroupsM - 1) / _nGroupsM)))\n", sub2, st.MaxGroups, metalReduce2DTiledTargetTGs)
@@ -3123,7 +3123,7 @@ func (g *swiftGenCtx) emitSwiftDispatchList(
 				fmt.Fprintf(sb, "%s    %s.dispatchThreadgroups(MTLSize(width: Int(_mLen), height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: %d, height: 1, depth: 1))\n", sub2, e, st.MaxGroups)
 				fmt.Fprintf(sb, "%s}\n", sub2)
 				fmt.Fprintf(sb, "%s} else {\n", sub)
-				fmt.Fprintf(sb, "%slet _splitK: Int32 = _pLen > 0 ? Swift.min(%d, (_pLen + %d - 1) / %d) : 1\n", sub2, st.MaxGroups, st.TGSize, st.TGSize)
+				fmt.Fprintf(sb, "%slet _splitK: Int32 = _pLen > 0 ? Swift.min(%d, (_pLen - 1) / %d + 1) : 1\n", sub2, st.MaxGroups, st.TGSize)
 				fmt.Fprintf(sb, "%svar _rargs = SIMD3<Int32>(_mLen, _pLen, _splitK)\n", sub2)
 				fmt.Fprintf(sb, "%slet _nGroups = Swift.max(1, Int(_mLen) * Int(_splitK))\n", sub2)
 				fmt.Fprintf(sb, "%slet _pAcc = try _lamAllocBuffer(device: self.device, byteCount: _nGroups * %d)\n", sub2, st.StateBytes)

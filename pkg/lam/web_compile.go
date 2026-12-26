@@ -1277,8 +1277,8 @@ func emitWebObjCDispatchList(
 				psoTIdx := psoIdxByName[st.PSO3Name]
 				sub2 := sub + "    "
 				fmt.Fprintf(sb, "%sif (_mLen > 0 && _pLen > 0 && (_mLen >= %d || _pLen <= 256)) {\n", sub, metalReduce2DTiledMinM)
-				fmt.Fprintf(sb, "%sint32_t _nGroupsM = (_mLen + %d) / %d;\n", sub2, st.TileM-1, st.TileM)
-				fmt.Fprintf(sb, "%sint32_t _maxTilesP = (_pLen + %d) / %d;\n", sub2, st.TileP-1, st.TileP)
+				fmt.Fprintf(sb, "%sint32_t _nGroupsM = (_mLen - 1) / %d + 1;\n", sub2, st.TileM)
+				fmt.Fprintf(sb, "%sint32_t _maxTilesP = (_pLen - 1) / %d + 1;\n", sub2, st.TileP)
 				fmt.Fprintf(sb, "%sint32_t _tSplitK = 1;\n", sub2)
 				fmt.Fprintf(sb, "%sif (_nGroupsM < %d && _maxTilesP > 1 && %d > 1) {\n", sub2, metalReduce2DTiledTargetTGs, st.MaxGroups)
 				fmt.Fprintf(sb, "%s    _tSplitK = (%d + _nGroupsM - 1) / _nGroupsM;\n", sub2, metalReduce2DTiledTargetTGs)
@@ -1327,7 +1327,7 @@ func emitWebObjCDispatchList(
 				fmt.Fprintf(sb, "%s    [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_mLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(%d, 1, 1)];\n", sub2, st.MaxGroups)
 				fmt.Fprintf(sb, "%s}\n", sub2)
 				fmt.Fprintf(sb, "%s} else {\n", sub)
-				fmt.Fprintf(sb, "%sint32_t _splitK = (_pLen > 0) ? ((_pLen + %d - 1) / %d) : 1;\n", sub2, st.TGSize, st.TGSize)
+				fmt.Fprintf(sb, "%sint32_t _splitK = (_pLen > 0) ? ((_pLen - 1) / %d + 1) : 1;\n", sub2, st.TGSize)
 				fmt.Fprintf(sb, "%sif (_splitK > %d) _splitK = %d;\n", sub2, st.MaxGroups, st.MaxGroups)
 				fmt.Fprintf(sb, "%sint32_t _rargs[4] = { _mLen, _pLen, _splitK, 0 };\n", sub2)
 				fmt.Fprintf(sb, "%sNSUInteger _nGroups = (_mLen > 0) ? ((NSUInteger)_mLen * (NSUInteger)_splitK) : 1u;\n", sub2)
