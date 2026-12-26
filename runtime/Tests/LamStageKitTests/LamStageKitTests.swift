@@ -1124,6 +1124,18 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertLessThanOrEqual(hub.window.frame.maxY, visible.maxY, "Hub window with progress + activity must stay below menu bar")
         XCTAssertEqual(hub.window.frame.width, initFrame.width, accuracy: 1.0, "Long labels must truncate instead of expanding Hub width")
         XCTAssertEqual(hub.window.frame.height, initFrame.height, accuracy: 1.0, "Progress/activity must not expand Hub height")
+
+        // Verify Settings window switches across all 4 tabs cleanly without Auto Layout width blowup
+        let settings = hub.settingsController
+        defer { settings.window.close() }
+        for tab in StageSettingsTab.allCases {
+            settings.selectTab(tab)
+            settings.refresh(force: true)
+            settings.window.layoutIfNeeded()
+            if let cv = settings.window.contentView {
+                XCTAssertLessThanOrEqual(cv.fittingSize.width, 760, "Settings tab \(tab.title) must not expand window width")
+            }
+        }
     }
 
     func testRetinaSnapshotNativeResolutionAnd5KProportionalClamp() async throws {

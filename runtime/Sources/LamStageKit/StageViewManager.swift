@@ -1009,6 +1009,9 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsMenuAction), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
         let checkUpdItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesMenuAction), keyEquivalent: "")
         checkUpdItem.target = self
         appMenu.addItem(checkUpdItem)
@@ -1116,6 +1119,10 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         hubController.updater.stopBackgroundChecks()
         onWillTerminate?()
+    }
+
+    @objc private func openSettingsMenuAction() {
+        hubController.openSettings()
     }
 
     @objc private func checkForUpdatesMenuAction() {
