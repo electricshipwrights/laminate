@@ -1755,7 +1755,7 @@ func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape
 			return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr)}
 		}
 		if c.target == TargetMetal {
-			return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("((device const int*)%s)[%s]", bufExpr, baseExpr)}
+			return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("as_type<int>(%s[%s])", bufExpr, baseExpr)}
 		}
 		return SymVal{Kind: KindInt, Shape: s, Expr: fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr)}
 	case KindBool:
@@ -1763,7 +1763,7 @@ func (c *compiler) readFromImmutableBuf(bufExpr string, baseExpr string, s Shape
 			return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(%s[%s] != 0.0)", bufExpr, baseExpr)}
 		}
 		if c.target == TargetMetal {
-			return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(((device const uint*)%s)[%s] != 0u)", bufExpr, baseExpr)}
+			return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(as_type<uint>(%s[%s]) != 0u)", bufExpr, baseExpr)}
 		}
 		return SymVal{Kind: KindBool, Shape: s, Expr: fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr)}
 	case KindPair:
@@ -1827,7 +1827,7 @@ func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal 
 			return c.letScalar(KindInt, fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr))
 		}
 		if c.target == TargetMetal {
-			return c.letScalar(KindInt, fmt.Sprintf("((thread const int*)%s)[%s]", bufExpr, baseExpr))
+			return c.letScalar(KindInt, fmt.Sprintf("as_type<int>(%s[%s])", bufExpr, baseExpr))
 		}
 		return c.letScalar(KindInt, fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr))
 	case KindBool:
@@ -1835,7 +1835,7 @@ func (c *compiler) readFromBuf(bufExpr string, baseExpr string, s Shape) SymVal 
 			return c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != 0.0)", bufExpr, baseExpr))
 		}
 		if c.target == TargetMetal {
-			return c.letScalar(KindBool, fmt.Sprintf("(((thread const uint*)%s)[%s] != 0u)", bufExpr, baseExpr))
+			return c.letScalar(KindBool, fmt.Sprintf("(as_type<uint>(%s[%s]) != 0u)", bufExpr, baseExpr))
 		}
 		return c.letScalar(KindBool, fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr))
 	case KindPair:
@@ -1906,11 +1906,7 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 		if c.target == TargetC {
 			c.emit("%s[%s] = (double)(%s);", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			addrSpace := "thread"
-			if bufExpr == "out_buf" {
-				addrSpace = "device"
-			}
-			c.emit("((%s int*)%s)[%s] = (%s);", addrSpace, bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((int)(%s));", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
 		}
@@ -1918,11 +1914,7 @@ func (c *compiler) writeToBuf(bufExpr string, baseExpr string, v SymVal) error {
 		if c.target == TargetC {
 			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			addrSpace := "thread"
-			if bufExpr == "out_buf" {
-				addrSpace = "device"
-			}
-			c.emit("((%s uint*)%s)[%s] = (%s) ? 1u : 0u;", addrSpace, bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((%s) ? 1u : 0u);", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
 		}
@@ -2046,7 +2038,7 @@ func (c *compiler) readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase strin
 		if c.target == TargetC {
 			out = c.letScalar(KindInt, fmt.Sprintf("((int)(%s[%s]))", bufExpr, baseExpr))
 		} else if c.target == TargetMetal {
-			out = c.letScalar(KindInt, fmt.Sprintf("((thread const int*)%s)[%s]", bufExpr, baseExpr))
+			out = c.letScalar(KindInt, fmt.Sprintf("as_type<int>(%s[%s])", bufExpr, baseExpr))
 		} else {
 			out = c.letScalar(KindInt, fmt.Sprintf("lam_read_i32(%s, %s)", bufExpr, baseExpr))
 		}
@@ -2057,7 +2049,7 @@ func (c *compiler) readFromLocalBuf(bufExpr, faultBuf, baseExpr, faultBase strin
 		if c.target == TargetC {
 			out = c.letScalar(KindBool, fmt.Sprintf("(%s[%s] != 0.0)", bufExpr, baseExpr))
 		} else if c.target == TargetMetal {
-			out = c.letScalar(KindBool, fmt.Sprintf("(((thread const uint*)%s)[%s] != 0u)", bufExpr, baseExpr))
+			out = c.letScalar(KindBool, fmt.Sprintf("(as_type<uint>(%s[%s]) != 0u)", bufExpr, baseExpr))
 		} else {
 			out = c.letScalar(KindBool, fmt.Sprintf("(lam_read_i32(%s, %s) != 0)", bufExpr, baseExpr))
 		}
@@ -2160,7 +2152,7 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 		if c.target == TargetC {
 			c.emit("%s[%s] = (double)(%s);", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			c.emit("((thread int*)%s)[%s] = (%s);", bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((int)(%s));", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
 		}
@@ -2169,7 +2161,7 @@ func (c *compiler) writeToLocalBuf(bufExpr, faultBuf, baseExpr, faultBase string
 		if c.target == TargetC {
 			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			c.emit("((thread uint*)%s)[%s] = (%s) ? 1u : 0u;", bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((%s) ? 1u : 0u);", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
 		}
@@ -5960,7 +5952,7 @@ func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string,
 		if c.target == TargetC {
 			c.emit("%s[%s] = (double)(%s);", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			c.emit("((device int*)%s)[%s] = (%s);", bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((int)(%s));", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, %s);", bufExpr, baseExpr, v.Expr)
 		}
@@ -5968,7 +5960,7 @@ func (c *compiler) writeToOutBufAndCollectFault(bufExpr string, baseExpr string,
 		if c.target == TargetC {
 			c.emit("%s[%s] = (%s) ? 1.0 : 0.0;", bufExpr, baseExpr, v.Expr)
 		} else if c.target == TargetMetal {
-			c.emit("((device uint*)%s)[%s] = (%s) ? 1u : 0u;", bufExpr, baseExpr, v.Expr)
+			c.emit("%s[%s] = as_type<float>((%s) ? 1u : 0u);", bufExpr, baseExpr, v.Expr)
 		} else {
 			c.emit("lam_write_i32(%s, %s, (%s) ? 1 : 0);", bufExpr, baseExpr, v.Expr)
 		}

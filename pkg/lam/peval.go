@@ -5000,21 +5000,11 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, op a
 			}
 			recv = mv
 		}
-		fmRecv, msgRecv := firstFaultInVal(recv)
-		fmVal, msgVal := firstFaultInVal(newVal)
-		if (fmRecv | fmVal) != FaultNone {
-			msg := msgRecv
-			if msg == "" {
-				msg = msgVal
-			}
-			fv := peAttachLazyExprToFaultVal(peFaultWithShape(outSh, fmRecv|fmVal, msg), buildLazyResidual(recv, idx, newVal))
-			return fv, true, nil
-		}
 		rc, err := pe.coerceValToShape(b, recv, outSh)
 		if err != nil {
 			return peVal{}, true, err
 		}
-		re, err := pe.valToExpr(b, rc, false)
+		re, err := pe.valToExpr(b, rc, true)
 		if err != nil {
 			return peVal{}, true, err
 		}
@@ -5026,7 +5016,7 @@ func (pe *partialEvaluator) tryEvalArrayPrimitive(b *peBuilder, recv peVal, op a
 		if err != nil {
 			return peVal{}, true, err
 		}
-		ve, err := pe.valToExpr(b, vc, false)
+		ve, err := pe.valToExpr(b, vc, true)
 		if err != nil {
 			return peVal{}, true, err
 		}

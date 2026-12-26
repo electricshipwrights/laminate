@@ -616,6 +616,22 @@ kernel def guardedOobGrad(arr: Arr[F64, 4], idx: I32, v: F64): Arr[F64, 4] = {
 
 kernel def rawUpdateProbe(arr: Arr[F32, 4], idx: I32, v: F32): Arr[F32, 4] =
   arr.updated(idx, v)
+
+kernel def dynElemFaultRead(arr: Arr[F32, 4], dynIdx: I32, z: F32, readIdx: I32): F32 = {
+  val b = arr.updated(dynIdx, 1.0f / z)
+  b(readIdx)
+}
+
+kernel def litElemFaultRead(arr: Arr[F32, 4], dynIdx: I32, readIdx: I32): F32 = {
+  val b = arr.updated(dynIdx, 1.0f / 0.0f)
+  b(readIdx)
+}
+
+kernel def overwriteKnownElemFault(dynIdx: I32, readIdx: I32): F32 = {
+  val a = Arr(10.0f, 1.0f / 0.0f, 30.0f, 40.0f)
+  val b = a.updated(dynIdx, 99.0f)
+  b(readIdx)
+}
 `
 	cUpd, err := ast.ParseScalaLayWithCompanion(updLam, updLay)
 	if err != nil {
@@ -637,6 +653,53 @@ kernel def rawUpdateProbe(arr: Arr[F32, 4], idx: I32, v: F32): Arr[F32, 4] =
 				{
 					In:    []any{[]any{10.0, 20.0, 30.0, 40.0}, 4, 99.5},
 					Fault: "FAULT_OOB",
+				},
+			},
+		},
+		{
+			ID: "dynElemFaultRead",
+			Tests: []LamTestCase{
+				// Reading untouched slot 0 when slot 1 was updated with `1.0f / 0.0f` must yield 0 faults (G6 per-element fault parity):
+				{
+					In:  []any{[]any{10.0, 20.0, 30.0, 40.0}, 1, 0.0, 0},
+					Out: 10.0,
+				},
+				// Reading tainted slot 1 must yield FAULT_DIV_ZERO:
+				{
+					In:    []any{[]any{10.0, 20.0, 30.0, 40.0}, 1, 0.0, 1},
+					Fault: "FAULT_DIV_ZERO",
+				},
+			},
+		},
+		{
+			ID: "litElemFaultRead",
+			Tests: []LamTestCase{
+				// Even when `1.0f / 0.0f` is a compile-time literal in `peval`, dynamic `updated` must keep the fault scoped to `dynIdx`:
+				{
+					In:  []any{[]any{10.0, 20.0, 30.0, 40.0}, 1, 0},
+					Out: 10.0,
+				},
+				{
+					In:    []any{[]any{10.0, 20.0, 30.0, 40.0}, 1, 1},
+					Fault: "FAULT_DIV_ZERO",
+				},
+			},
+		},
+		{
+			ID: "overwriteKnownElemFault",
+			Tests: []LamTestCase{
+				{
+					In:  []any{2, 0},
+					Out: 10.0,
+				},
+				// Overwriting faulted slot 1 at dynamic index `dynIdx = 1` clears slot 1's fault:
+				{
+					In:  []any{1, 1},
+					Out: 99.0,
+				},
+				{
+					In:    []any{2, 1},
+					Fault: "FAULT_DIV_ZERO",
 				},
 			},
 		},
@@ -711,7 +774,7 @@ kernel def rawUpdateProbe(arr: Arr[F32, 4], idx: I32, v: F32): Arr[F32, 4] =
 
 	// Verify G4 Central-FD across all `@grad` kernels (`guardedOobGrad`, `dynUpdateLoss`, `unrolledKnownGrad`, `nestedMatUpdateGrad`):
 	if HasCCompiler() {
-		gradProbs := probs[1:] // `rawUpdateProbe` is non-@grad fault fixture
+		gradProbs := probs[4:] // first 4 problems are non-@grad fault-scoping fixtures
 		gradRes, err := VerifyLamCorpusGrad(cUpd, gradProbs, true, activeGradBackend())
 		if err != nil {
 			t.Fatalf("VerifyLamCorpusGrad(arr.updated) failed: %v (res=%+v)", err, gradRes)
@@ -1077,6 +1140,141 @@ kernel def batchLdlt15F32[N](mats: Buf[Arr[Arr[F32, 15], 15], N], rhs: Buf[Arr[F
 	pRes, err := VerifyLamCorpus(cLinalg, primalProbs, false, activeGradBackend())
 	if err != nil {
 		t.Fatalf("VerifyLamCorpus(stdlib.linalg 4x4 & 15x15) failed: %v (res=%+v)", err, pRes)
+	}
+
+	// Verify hoisted reciprocal `1.0 / dk` & `1.0 / piv` cut 15x15 `W_dyn` substantially compared to O(n^3) / O(n^2) inner-loop divisions:
+	// Compare directly against unhoisted 15x15 LDL^T (`3,840` divisions) and unhoisted 15x15 LU (`465` divisions) baselines!
+	unhoistedLam := `package linalg.unhoisted
+import stdlib.linalg.*
+
+def ldltUnhoisted(mat, rhs, eps) = {
+  val n = rhs.size
+  val idx = 0 until n
+  val (ltMat, yVec) = idx.foldLeft((mat, rhs)) { (state, k) =>
+    val (a, y) = state
+    val rowK = a(k)
+    val dk = safePivot(rowK(k), eps)
+    val yk = y(k)
+    val nextA = idx.map { i =>
+      val rowI = a(i)
+      val lik = select(i > k, rowI(k) / dk, 0.0)
+      idx.map { j =>
+        select(i == k && j >= k, select(j == k, dk, rowK(j) / dk),
+          select(i > k && j > k, rowI(j) - lik * rowK(j), rowI(j)))
+      }
+    }
+    val nextY = idx.map { i =>
+      val lik = select(i > k, a(i)(k) / dk, 0.0)
+      select(i > k, y(i) - lik * yk, y(i))
+    }
+    (nextA, nextY)
+  }
+  val zVec = rhs.map { _ => 0.0 }
+  idx.foldLeft(zVec) { (xAcc, step) =>
+    val i = (n - 1) - step
+    val ltRowI = ltMat(i)
+    val s = idx.foldLeft(0.0) { (acc, j) =>
+      acc + select(j > i, ltRowI(j) * xAcc(j), 0.0)
+    }
+    xAcc.updated(i, yVec(i) / ltRowI(i) - s)
+  }
+}
+
+def luUnhoisted(mat, rhs, eps) = {
+  val n = rhs.size
+  val idx = 0 until n
+  val (uMat, yVec) = idx.foldLeft((mat, rhs)) { (state, k) =>
+    val (a, y) = state
+    val initVal = a(k)(k)
+    val initAbs = select(initVal < 0.0, -initVal, initVal)
+    val (pivIdx, _) = idx.foldLeft((k, initAbs)) { (best, i) =>
+      val (bestI, bestAbs) = best
+      val v = a(i)(k)
+      val cAbs = select(v < 0.0, -v, v)
+      select(i > k && cAbs > bestAbs, (i, cAbs), best)
+    }
+    val rowK = a(k)
+    val rowP = a(pivIdx)
+    val aSwap = a.updated(k, rowP).updated(pivIdx, rowK)
+    val yK = y(k)
+    val yP = y(pivIdx)
+    val ySwap = y.updated(k, yP).updated(pivIdx, yK)
+    val piv = safePivot(rowP(k), eps)
+    val nextA = idx.map { i =>
+      val rowI = aSwap(i)
+      val mult = select(i > k, rowI(k) / piv, 0.0)
+      idx.map { j =>
+        select(i > k && j >= k, select(j == k, 0.0, rowI(j) - mult * rowP(j)), rowI(j))
+      }
+    }
+    val nextY = idx.map { i =>
+      val mult = select(i > k, aSwap(i)(k) / piv, 0.0)
+      select(i > k, ySwap(i) - mult * yP, ySwap(i))
+    }
+    (nextA, nextY)
+  }
+  val zVec = rhs.map { _ => 0.0 }
+  idx.foldLeft(zVec) { (xAcc, step) =>
+    val i = (n - 1) - step
+    val uRowI = uMat(i)
+    val s = idx.foldLeft(0.0) { (acc, j) =>
+      acc + select(j > i, uRowI(j) * xAcc(j), 0.0)
+    }
+    val uii = safePivot(uRowI(i), eps)
+    xAcc.updated(i, (yVec(i) - s) / uii)
+  }
+}
+`
+	unhoistedLay := `package linalg.unhoisted
+
+kernel def benchLdltUnhoisted[N](mats: Buf[Arr[Arr[F64, 15], 15], N], rhs: Buf[Arr[F64, 15], N]): Buf[Arr[F64, 15], N] =
+  mats.view.zip(rhs.view).map { mr => val (a, b) = mr; ldltUnhoisted(a, b, 1e-12) }.toBuf
+
+kernel def benchLuUnhoisted[N](mats: Buf[Arr[Arr[F64, 15], 15], N], rhs: Buf[Arr[F64, 15], N]): Buf[Arr[F64, 15], N] =
+  mats.view.zip(rhs.view).map { mr => val (a, b) = mr; luUnhoisted(a, b, 1e-12) }.toBuf
+`
+	hoistedBenchLay := `package linalg.hoisted
+import stdlib.linalg.*
+
+kernel def benchLdltHoisted[N](mats: Buf[Arr[Arr[F64, 15], 15], N], rhs: Buf[Arr[F64, 15], N]): Buf[Arr[F64, 15], N] =
+  mats.view.zip(rhs.view).map { mr => val (a, b) = mr; ldltSolve(a, b, 1e-12) }.toBuf
+
+kernel def benchLuHoisted[N](mats: Buf[Arr[Arr[F64, 15], 15], N], rhs: Buf[Arr[F64, 15], N]): Buf[Arr[F64, 15], N] =
+  mats.view.zip(rhs.view).map { mr => val (a, b) = mr; luSolve(a, b, 1e-12) }.toBuf
+`
+	cUnhoist, err := ast.ParseScalaLayWithCompanionAndDir(unhoistedLam, unhoistedLay, t.TempDir())
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion(unhoistedLay): %v", err)
+	}
+	cHoist, err := ast.ParseScalaLayWithCompanionAndDir("", hoistedBenchLay, t.TempDir())
+	if err != nil {
+		t.Fatalf("ParseScalaLayWithCompanion(hoistedBenchLay): %v", err)
+	}
+	repUnhoist, err := ComputeDynamicCosts(cUnhoist, []LamProblem{
+		{ID: "benchLdltUnhoisted", Tests: []LamTestCase{{In: []any{[]any{matToJSON(wls15A0)}, []any{vecToJSON(rhs15_0)}}, Out: []any{}}}},
+		{ID: "benchLuUnhoisted", Tests: []LamTestCase{{In: []any{[]any{matToJSON(ns15A0)}, []any{vecToJSON(rhs15_0)}}, Out: []any{}}}},
+	})
+	if err != nil {
+		t.Fatalf("ComputeDynamicCosts(unhoisted): %v", err)
+	}
+	repHoist, err := ComputeDynamicCosts(cHoist, []LamProblem{
+		{ID: "benchLdltHoisted", Tests: []LamTestCase{{In: []any{[]any{matToJSON(wls15A0)}, []any{vecToJSON(rhs15_0)}}, Out: []any{}}}},
+		{ID: "benchLuHoisted", Tests: []LamTestCase{{In: []any{[]any{matToJSON(ns15A0)}, []any{vecToJSON(rhs15_0)}}, Out: []any{}}}},
+	})
+	if err != nil {
+		t.Fatalf("ComputeDynamicCosts(hoisted): %v", err)
+	}
+	wLdltOld := repUnhoist.ByProblem["benchLdltUnhoisted"].WDyn
+	wLdltNew := repHoist.ByProblem["benchLdltHoisted"].WDyn
+	wLuOld := repUnhoist.ByProblem["benchLuUnhoisted"].WDyn
+	wLuNew := repHoist.ByProblem["benchLuHoisted"].WDyn
+	t.Logf("15x15 F64 W_dyn: ldltSolve %.1f -> %.1f (%.2fx lower), luSolve %.1f -> %.1f (%.2fx lower)",
+		wLdltOld, wLdltNew, wLdltOld/wLdltNew, wLuOld, wLuNew, wLuOld/wLuNew)
+	if wLdltNew >= wLdltOld*0.60 {
+		t.Fatalf("expected 15x15 F64 ldltSolve W_dyn to drop by >40%% after hoisting O(n^3) divisions, got %.1f -> %.1f", wLdltOld, wLdltNew)
+	}
+	if wLuNew >= wLuOld*0.85 {
+		t.Fatalf("expected 15x15 F64 luSolve W_dyn to drop by >15%% after hoisting O(n^2) divisions, got %.1f -> %.1f", wLuOld, wLuNew)
 	}
 
 	// Verify `@grad` G4 Central-FD on batched `4x4` AND batched `15x15` (`ldltSolve` & `luSolve`) across all 4 backends!

@@ -5179,22 +5179,29 @@ func diffANFFunc(fn *anfFunc) (*compiledAD, error) {
 						} else {
 							nExpr = eg.prim(ast.OpSize, indices)
 						}
+						inBounds := eg.bind("uok", eg.prim(ast.OpAnd,
+							eg.prim(ast.OpGe, idxExpr, astInt(0)),
+							eg.prim(ast.OpLt, idxExpr, nExpr),
+						))
 						if act[valVar] {
-							inBounds := eg.bind("uok", eg.prim(ast.OpAnd,
-								eg.prim(ast.OpGe, idxExpr, astInt(0)),
-								eg.prim(ast.OpLt, idxExpr, nExpr),
-							))
-							dVal := eg.condMux(inBounds, eg.prim(ast.OpAt, dv, idxExpr), zElBound, elCotSh)
+							safeReadIdx := eg.prim(ast.OpSelect, inBounds, idxExpr, astInt(0))
+							dVal := eg.condMux(inBounds, eg.prim(ast.OpAt, dv, safeReadIdx), zElBound, elCotSh)
 							emitAdd(valVar, dVal)
 						}
 						if act[arrVar] {
-							pi := eg.freshParam("i")
-							dArr := eg.prim(ast.OpMap, indices,
-								astBlock([]string{pi}, ast.Body{
-									Result: eg.condMux(eg.prim(ast.OpEq, astIdent(pi), idxExpr), zElBound, eg.prim(ast.OpAt, dv, astIdent(pi)), elCotSh),
-								}),
-							)
-							emitAdd(arrVar, dArr)
+							if arrSh.ArrayLen > 0 {
+								safeUpdIdx := eg.prim(ast.OpSelect, inBounds, idxExpr, astInt(0))
+								replEl := eg.condMux(inBounds, zElBound, eg.prim(ast.OpAt, dv, astInt(0)), elCotSh)
+								emitAdd(arrVar, eg.prim(ast.OpUpdated, dv, safeUpdIdx, replEl))
+							} else {
+								pi := eg.freshParam("i")
+								dArr := eg.prim(ast.OpMap, indices,
+									astBlock([]string{pi}, ast.Body{
+										Result: eg.condMux(eg.prim(ast.OpEq, astIdent(pi), idxExpr), zElBound, eg.prim(ast.OpAt, dv, astIdent(pi)), elCotSh),
+									}),
+								)
+								emitAdd(arrVar, dArr)
+							}
 						}
 
 					case opViewShift3D:
