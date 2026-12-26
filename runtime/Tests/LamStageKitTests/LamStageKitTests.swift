@@ -1334,4 +1334,133 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertLessThan((evParity["maxAbsError"] as? Double) ?? 1.0, 1e-10)
         XCTAssertEqual(evParity["allFinite"] as? Bool, true)
     }
+
+    func testRunGradFwdBwdVjpAndDestroyTape() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        let laySrc = """
+        package test.stage_grad
+        @grad
+        kernel def quad_loss[N](xs: Buf[F64, N], scale: F64): F64 = {
+          xs.view.map { x => x * x * scale }.sum
+        }
+        """
+        let cRes = await controller.callTool(name: "compile_lay", arguments: ["bundle": "grad_mod", "source": laySrc])
+        XCTAssertFalse(cRes.isError, cRes.content.first?.text ?? "")
+
+        let xsAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f64", "length": 4])
+        let xsId = try XCTUnwrap(try parseJSONText(xsAlloc)["id"] as? String)
+        _ = await controller.callTool(name: "write_buffer", arguments: ["id": xsId, "values": [1.0, 2.0, -3.0, 4.0]])
+        // sum(x^2) = 1 + 4 + 9 + 16 = 30; scale = 1.5 -> primal = 45.0; dScale = 30.0; dxs = [3, 6, -9, 12]
+
+        // 1. One-shot VJP with default dOut = 1.0
+        let vjpRes = await controller.callTool(name: "run_grad", arguments: [
+            "bundle": "grad_mod",
+            "kernel": "quad_loss",
+            "inputs": ["xs": xsId, "scale": 1.5],
+        ])
+        XCTAssertFalse(vjpRes.isError, vjpRes.content.first?.text ?? "")
+        let vjpObj = try parseJSONText(vjpRes)
+        XCTAssertEqual(vjpObj["faultBits"] as? Int, 0)
+        let primalOuts = try XCTUnwrap(vjpObj["primalOutputs"] as? [String: Any])
+        XCTAssertEqual(primalOuts.values.compactMap { ($0 as? NSNumber)?.doubleValue }.first ?? -1, 45.0, accuracy: 1e-9)
+        let gradOuts = try XCTUnwrap(vjpObj["gradOutputs"] as? [String: Any])
+        XCTAssertEqual(gradOuts.values.compactMap { ($0 as? NSNumber)?.doubleValue }.first ?? -1, 30.0, accuracy: 1e-9)
+        let gradBufs = try XCTUnwrap(vjpObj["gradOutputBufs"] as? [String: Any])
+        let dxsId = try XCTUnwrap((gradBufs.values.first as? [String: Any])?["id"] as? String)
+        let readGrad = await controller.callTool(name: "read_buffer", arguments: ["id": dxsId, "count": 4])
+        let dxsVals = try XCTUnwrap((try parseJSONText(readGrad)["values"] as? [NSNumber])?.map(\.doubleValue))
+        XCTAssertEqual(dxsVals.count, 4)
+        for (got, want) in zip(dxsVals, [3.0, 6.0, -9.0, 12.0]) {
+            XCTAssertEqual(got, want, accuracy: 1e-9)
+        }
+
+        // 2. Split fwd -> 2x bwd -> destroy_tape
+        let fwdRes = await controller.callTool(name: "run_grad", arguments: [
+            "mode": "fwd",
+            "bundle": "grad_mod",
+            "kernel": "quad_loss",
+            "inputs": ["xs": xsId, "scale": 1.5],
+        ])
+        XCTAssertFalse(fwdRes.isError, fwdRes.content.first?.text ?? "")
+        let tapeId = try XCTUnwrap(try parseJSONText(fwdRes)["tapeId"] as? String)
+
+        for cot in [1.0, 2.5] {
+            let bwdRes = await controller.callTool(name: "run_grad", arguments: [
+                "mode": "bwd",
+                "tape_id": tapeId,
+                "cotangents": ["dOut": cot],
+            ])
+            XCTAssertFalse(bwdRes.isError, bwdRes.content.first?.text ?? "")
+            let bObj = try parseJSONText(bwdRes)
+            let bGrads = try XCTUnwrap(bObj["gradOutputs"] as? [String: Any])
+            XCTAssertEqual(bGrads.values.compactMap { ($0 as? NSNumber)?.doubleValue }.first ?? -1, 30.0 * cot, accuracy: 1e-9)
+        }
+
+        let destroyRes = await controller.callTool(name: "destroy_tape", arguments: ["tape_id": tapeId])
+        XCTAssertFalse(destroyRes.isError)
+        XCTAssertEqual(try parseJSONText(destroyRes)["destroyed"] as? Bool, true)
+    }
+
+    func testGpuTriangleBufferMeshPreviewAndStlExportRoundTrip() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        // 4 outward triangles of a unit tetrahedron packed in 36B/tri layout (HullTriF32 / PropTriF32 / MeshTri[F32])
+        let tris: [Float] = [
+            0, 0, 0,  0, 1, 0,  1, 0, 0, // z=0 base
+            0, 0, 0,  1, 0, 0,  0, 0, 1, // y=0 face
+            0, 0, 0,  0, 0, 1,  0, 1, 0, // x=0 face
+            1, 0, 0,  0, 1, 0,  0, 0, 1, // slant face
+        ]
+        let bufAlloc = await controller.callTool(name: "alloc_buffer", arguments: ["dtype": "f32", "length": tris.count])
+        let triBufId = try XCTUnwrap(try parseJSONText(bufAlloc)["id"] as? String)
+        let wRes = await controller.callTool(name: "write_buffer", arguments: ["id": triBufId, "values": tris.map(Double.init)])
+        XCTAssertFalse(wRes.isError, wRes.content.first?.text ?? "")
+
+        // Preview GPU triangle buffer directly in native Metal 3D mesh view
+        let openRes = await controller.callTool(name: "open_view_mesh", arguments: [
+            "id": "cad_tet",
+            "title": "GPU Tet",
+            "buffer": triBufId,
+            "width": 320,
+            "height": 240,
+        ])
+        XCTAssertFalse(openRes.isError, openRes.content.first?.text ?? "")
+        let openObj = try parseJSONText(openRes)
+        XCTAssertEqual(openObj["triangleCount"] as? Int, 4)
+        XCTAssertEqual(openObj["vertexCount"] as? Int, 12)
+        XCTAssertEqual(openObj["boundsMin"] as? [Double], [0, 0, 0])
+        XCTAssertEqual(openObj["boundsMax"] as? [Double], [1, 1, 1])
+
+        let snapRes = await controller.callTool(name: "snapshot", arguments: ["id": "cad_tet", "width": 200, "height": 150, "ssaa": 1])
+        XCTAssertFalse(snapRes.isError, snapRes.content.first?.text ?? "")
+        XCTAssertEqual(snapRes.content.count, 2)
+
+        // Export GPU triangle buffer directly to binary STL and re-import via open_view_mesh(path:)
+        let stlPath = tmp.appendingPathComponent("tetra.stl").path
+        let expRes = await controller.callTool(name: "export_stl", arguments: [
+            "buffer": triBufId,
+            "path": stlPath,
+            "header": "Lam Studio CAD Test",
+        ])
+        XCTAssertFalse(expRes.isError, expRes.content.first?.text ?? "")
+        let expObj = try parseJSONText(expRes)
+        XCTAssertEqual(expObj["triangleCount"] as? Int, 4)
+        XCTAssertEqual(expObj["byteLength"] as? Int, 84 + 4 * 50)
+
+        let reloadRes = await controller.callTool(name: "open_view_mesh", arguments: ["id": "reloaded_tet", "path": stlPath])
+        XCTAssertFalse(reloadRes.isError, reloadRes.content.first?.text ?? "")
+        let reloadObj = try parseJSONText(reloadRes)
+        XCTAssertEqual(reloadObj["triangleCount"] as? Int, 4)
+        XCTAssertEqual(reloadObj["boundsMin"] as? [Double], [0, 0, 0])
+        XCTAssertEqual(reloadObj["boundsMax"] as? [Double], [1, 1, 1])
+
+        // Reject export outside approved roots
+        let badExp = await controller.callTool(name: "export_stl", arguments: ["buffer": triBufId, "path": "/etc/outside_unapproved.stl"])
+        XCTAssertTrue(badExp.isError)
+    }
 }

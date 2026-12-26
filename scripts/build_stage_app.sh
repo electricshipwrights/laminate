@@ -66,7 +66,9 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
     echo "==> Compiling bundled laminate-physics .lamp plugins from ${LAMINATE_PHYSICS_DIR}..."
     PHYSICS_SPECS=(
         "sdf_raymarch:lam_sdf_brick/sdf_raymarch.lay"
+        "sdf_mesh_bake:lam_sdf_brick/sdf_mesh_bake.lay"
         "hydrostatics:lam_hydro/hydrostatics.lay"
+        "hull_cad:lam_hydro/hull_cad.lay"
         "kochin:lam_kochin/kochin.lay"
         "kochin_ad:lam_ad/kochin_ad.lay"
         "froude:lam_froude/froude.lay"
@@ -81,6 +83,7 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
         "hullwave_grad_2dof:lam_hullwave/hullwave_grad_2dof.lay"
         "hullwave_vlm_grad:lam_hullwave/hullwave_vlm_grad.lay"
         "prop_vlm_grad:lam_hullwave/prop_vlm_grad.lay"
+        "prop_cad:lam_hullwave/prop_cad.lay"
         "wave_ib:lam_wave_ib/wave_ib.lay"
         "seakeeping:lam_seakeeping/seakeeping.lay"
         "interfoam:lam_interfoam/interfoam.lay"

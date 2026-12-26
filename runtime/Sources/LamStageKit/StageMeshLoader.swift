@@ -97,6 +97,159 @@ public enum StageMeshLoader {
         )
     }
 
+    /// Build a `StageMeshAsset` directly from an existing GPU triangle buffer (`NT * 36` bytes =
+    /// `NT * 3` tightly packed `Vec3<F32>` vertices, matching `HullTriF32` / `PropTriF32` / `MeshTri[F32]`).
+    /// Reuses `bufferID` zero-copy for positions and computes per-triangle unit normals if `normalsBufferID` is nil.
+    public static func fromTriangleBuffer(
+        bufferID: String,
+        normalsBufferID: String? = nil,
+        label: String,
+        buffers: LamBufferTable
+    ) throws -> StageMeshAsset {
+        let (mtlBuf, byteLen, _) = try buffers.acquireReader(id: bufferID)
+        defer { buffers.releaseReader(id: bufferID) }
+
+        guard byteLen >= 36 && byteLen % 36 == 0 else {
+            throw LamHostError.invalidRequest(
+                "Triangle buffer '\(bufferID)' has \(byteLen) bytes; expected a non-empty multiple of 36 bytes (3 x vec3f32 per triangle)"
+            )
+        }
+        let triCount = byteLen / 36
+        let vertexCount = triCount * 3
+        let rawPtr = mtlBuf.contents()
+
+        var bMin = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        var bMax = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+        var computedNormals: [Float] = []
+        let needNormals = (normalsBufferID == nil)
+        if needNormals {
+            computedNormals.reserveCapacity(vertexCount * 3)
+        }
+
+        for t in 0..<triCount {
+            let base = t * 36
+            let readF = { (off: Int) -> Float in
+                rawPtr.loadUnaligned(fromByteOffset: base + off, as: Float.self)
+            }
+            let v0 = SIMD3<Float>(readF(0), readF(4), readF(8))
+            let v1 = SIMD3<Float>(readF(12), readF(16), readF(20))
+            let v2 = SIMD3<Float>(readF(24), readF(28), readF(32))
+            guard v0.x.isFinite && v0.y.isFinite && v0.z.isFinite &&
+                  v1.x.isFinite && v1.y.isFinite && v1.z.isFinite &&
+                  v2.x.isFinite && v2.y.isFinite && v2.z.isFinite else {
+                throw LamHostError.invalidRequest("Triangle buffer '\(bufferID)' contains non-finite vertex coordinates at triangle \(t)")
+            }
+            bMin = simd_min(bMin, simd_min(v0, simd_min(v1, v2)))
+            bMax = simd_max(bMax, simd_max(v0, simd_max(v1, v2)))
+            if needNormals {
+                let n = computeNormal(v0: v0, v1: v1, v2: v2, fallback: SIMD3<Float>(0, 0, 1))
+                computedNormals.append(contentsOf: [n.x, n.y, n.z, n.x, n.y, n.z, n.x, n.y, n.z])
+            }
+        }
+
+        let resolvedNormalsID: String
+        if let nId = normalsBufferID {
+            let nInfo = try buffers.info(id: nId)
+            guard nInfo.byteLength >= byteLen else {
+                throw LamHostError.invalidRequest("Normals buffer '\(nId)' has \(nInfo.byteLength)B, need at least \(byteLen)B")
+            }
+            resolvedNormalsID = nId
+        } else {
+            let nrmInfo = try buffers.alloc(dtype: "vec3f32", length: vertexCount)
+            _ = try computedNormals.withUnsafeBytes { raw in
+                try buffers.writeBytes(id: nrmInfo.id, offset: 0, data: Data(raw))
+            }
+            resolvedNormalsID = nrmInfo.id
+        }
+
+        return StageMeshAsset(
+            positionsBufferID: bufferID,
+            normalsBufferID: resolvedNormalsID,
+            vertexCount: vertexCount,
+            triangleCount: triCount,
+            boundsMin: bMin,
+            boundsMax: bMax,
+            sourcePath: label
+        )
+    }
+
+    /// Export a GPU triangle buffer (`NT * 36` bytes = `3 x vec3f32` per triangle) to a standard
+    /// little-endian binary `.stl` file within approved roots.
+    public static func exportBinarySTL(
+        bufferID: String,
+        path: String,
+        header: String? = nil,
+        buffers: LamBufferTable
+    ) throws -> [String: Any] {
+        let resolved = try buffers.resolveApprovedPath(path)
+        let (mtlBuf, byteLen, _) = try buffers.acquireReader(id: bufferID)
+        defer { buffers.releaseReader(id: bufferID) }
+
+        guard byteLen >= 36 && byteLen % 36 == 0 else {
+            throw LamHostError.invalidRequest(
+                "Triangle buffer '\(bufferID)' has \(byteLen) bytes; expected a non-empty multiple of 36 bytes (3 x vec3f32 per triangle)"
+            )
+        }
+        let triCount = byteLen / 36
+        guard triCount <= Int(UInt32.max) else {
+            throw LamHostError.invalidRequest("Triangle count \(triCount) exceeds binary STL UInt32 limit")
+        }
+
+        var out = Data(capacity: 84 + triCount * 50)
+        var headerBytes = [UInt8](repeating: 0, count: 80)
+        let hdrStr = header ?? "Exported by Lam Studio (Laminate)"
+        let utf8 = Array(hdrStr.utf8.prefix(80))
+        for i in 0..<utf8.count { headerBytes[i] = utf8[i] }
+        out.append(contentsOf: headerBytes)
+
+        var triCountLE = UInt32(triCount).littleEndian
+        withUnsafeBytes(of: &triCountLE) { out.append(contentsOf: $0) }
+
+        let rawPtr = mtlBuf.contents()
+        var bMin = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        var bMax = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+
+        func appendF32LE(_ v: Float) {
+            var bits = v.bitPattern.littleEndian
+            withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+        }
+
+        for t in 0..<triCount {
+            let base = t * 36
+            let readF = { (off: Int) -> Float in
+                rawPtr.loadUnaligned(fromByteOffset: base + off, as: Float.self)
+            }
+            let v0 = SIMD3<Float>(readF(0), readF(4), readF(8))
+            let v1 = SIMD3<Float>(readF(12), readF(16), readF(20))
+            let v2 = SIMD3<Float>(readF(24), readF(28), readF(32))
+            guard v0.x.isFinite && v0.y.isFinite && v0.z.isFinite &&
+                  v1.x.isFinite && v1.y.isFinite && v1.z.isFinite &&
+                  v2.x.isFinite && v2.y.isFinite && v2.z.isFinite else {
+                throw LamHostError.invalidRequest("Triangle buffer '\(bufferID)' contains non-finite vertex coordinates at triangle \(t)")
+            }
+            bMin = simd_min(bMin, simd_min(v0, simd_min(v1, v2)))
+            bMax = simd_max(bMax, simd_max(v0, simd_max(v1, v2)))
+            let n = computeNormal(v0: v0, v1: v1, v2: v2, fallback: SIMD3<Float>(0, 0, 1))
+            appendF32LE(n.x); appendF32LE(n.y); appendF32LE(n.z)
+            appendF32LE(v0.x); appendF32LE(v0.y); appendF32LE(v0.z)
+            appendF32LE(v1.x); appendF32LE(v1.y); appendF32LE(v1.z)
+            appendF32LE(v2.x); appendF32LE(v2.y); appendF32LE(v2.z)
+            out.append(contentsOf: [UInt8(0), UInt8(0)])
+        }
+
+        let url = URL(fileURLWithPath: resolved)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try out.write(to: url, options: .atomic)
+        return [
+            "path": resolved,
+            "triangleCount": triCount,
+            "vertexCount": triCount * 3,
+            "byteLength": out.count,
+            "boundsMin": [Double(bMin.x), Double(bMin.y), Double(bMin.z)],
+            "boundsMax": [Double(bMax.x), Double(bMax.y), Double(bMax.z)],
+        ]
+    }
+
     // MARK: - STL (Binary + ASCII)
 
     private static func parseSTL(_ data: Data) throws -> ([Float], [Float]) {

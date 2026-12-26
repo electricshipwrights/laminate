@@ -979,16 +979,20 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "open_view_mesh",
-                description: "Load a local .stl (binary or ASCII) or .obj 3D mesh into GPU buffers and display it in a native interactive Metal 3D window. Returns vertex/normal buffer IDs, bounds, and view ID.",
+                description: "Display a 3D triangle mesh in a native interactive Metal 3D window from either a local .stl/.obj file ('path') or a GPU triangle buffer ('buffer', NT x 36 bytes = 3 x vec3f32 per triangle, matching hull_cad/prop_cad/sdf_mesh_bake output). Returns vertex/normal buffer IDs, bounds, and view ID.",
                 properties: [
                     "path": ["type": "string", "description": "Path to .stl or .obj file within approved roots or opened files."],
+                    "buffer": ["type": "string", "description": "GPU buffer ID of tightly packed triangle vertices (NT x 36 bytes, e.g. HullTriF32 / PropTriF32 / vec3f32 positions)."],
+                    "normals_buffer": ["type": "string", "description": "Optional GPU buffer ID of per-vertex vec3f32 normals (computed automatically if omitted)."],
                     "id": ["type": "string", "description": "Optional view window ID."],
                     "title": ["type": "string", "description": "Optional window title."],
                     "width": ["type": "integer", "description": "Initial window width in points (default 860)."],
                     "height": ["type": "integer", "description": "Initial window height in points (default 640)."],
                     "focus": ["type": "boolean", "description": "If true, brings the window to the front (default false)."],
+                    "camera": ["type": "object", "additionalProperties": true],
+                    "hud": ["type": "object", "additionalProperties": true],
                 ],
-                required: ["path"]
+                required: []
             ),
             toolDef(
                 name: "update_view_uniforms",
@@ -1219,14 +1223,30 @@ public final class StageController: @unchecked Sendable {
     }
 
     private func handleOpenViewMesh(_ args: [String: Any]) throws -> StageToolResult {
-        guard let path = args["path"] as? String else {
-            throw LamHostError.invalidRequest("open_view_mesh requires 'path'")
+        let mesh: StageMeshAsset
+        let defaultName: String
+        if let bufId = args["buffer"] as? String, !bufId.isEmpty {
+            let nrmId = args["normals_buffer"] as? String
+            let label = (args["title"] as? String) ?? "gpu://\(bufId)"
+            mesh = try StageMeshLoader.fromTriangleBuffer(
+                bufferID: bufId,
+                normalsBufferID: nrmId,
+                label: label,
+                buffers: buffers
+            )
+            defaultName = label
+        } else if let path = args["path"] as? String, !path.isEmpty {
+            let resolved = try buffers.resolveApprovedPath(path)
+            mesh = try StageMeshLoader.load(path: resolved, into: buffers)
+            defaultName = URL(fileURLWithPath: resolved).lastPathComponent
+        } else {
+            throw LamHostError.invalidRequest("open_view_mesh requires 'path' (.stl/.obj) or 'buffer' (GPU triangle buffer ID)")
         }
-        let resolved = try buffers.resolveApprovedPath(path)
-        let mesh = try StageMeshLoader.load(path: resolved, into: buffers)
-        let name = URL(fileURLWithPath: resolved).lastPathComponent
+
         let reqId = args["id"] as? String
-        let title = (args["title"] as? String) ?? name
+        var hud = parseHud(args["hud"] as? [String: Any])
+        let title = (args["title"] as? String) ?? hud?.title ?? defaultName
+        if hud != nil && hud!.title.isEmpty { hud!.title = title }
         let width = (args["width"] as? NSNumber)?.intValue ?? 860
         let height = (args["height"] as? NSNumber)?.intValue ?? 640
         let focus = (args["focus"] as? Bool) ?? false
@@ -1237,7 +1257,8 @@ public final class StageController: @unchecked Sendable {
             height: height,
             stealFocus: focus
         )
-        renderer.setMesh(mesh)
+        let explicitCam = parseCamera(args["camera"] as? [String: Any])
+        renderer.setMesh(mesh, camera: explicitCam ?? (created ? nil : renderer.currentCamera()), hud: hud)
         var out = mesh.toDictionary()
         out["id"] = renderer.id
         out["created"] = created
@@ -2032,7 +2053,7 @@ public final class StageController: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    private func encodeBufferInfo(_ info: LamBufferInfo) -> [String: Any] {
+    func encodeBufferInfo(_ info: LamBufferInfo) -> [String: Any] {
         [
             "id": info.id,
             "dtype": info.dtype,
