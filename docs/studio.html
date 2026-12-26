@@ -297,13 +297,14 @@ open -a "Lam Studio"</code></pre>
   <!-- 2. CONNECT -->
   <h2 id="connect">2. Connect your AI agent</h2>
   <p>
-    Launch <strong>Lam Studio</strong> to open the <strong>Stage Hub</strong> window. At the top of the Hub you'll see
-    one-click buttons to copy the MCP setup command for your agent with the exact binary path pre-filled:
+    Launch <strong>Lam Studio</strong> to open the <strong>Stage Hub</strong> window, then click
+    <strong>Settings&hellip;</strong> (or press <kbd>⌘,</kbd>) to copy the one-click MCP setup command for your agent
+    with the exact binary path pre-filled:
   </p>
 
   <figure>
-    <img src="img/hub.png" alt="Lam Studio Stage Hub showing the session pairing code, active optimization progress bar, approved project folders, open Metal views, saved captures, and loaded .lamp plugins">
-    <figcaption>The Stage Hub window: pairing code and MCP connection status across the top, live GPU progress bar, and four columns for folders, open views, captures, and loaded <code>.lamp</code> plugins.</figcaption>
+    <img src="img/hub.png" alt="Lam Studio Stage Hub with Files front and center alongside open Metal views, saved captures, live GPU progress bar, and Settings button">
+    <figcaption>The Stage Hub window: files and <code>.lamp</code> file-provider actions front and center, with open views, captures, live GPU progress, and a <strong>Settings&hellip;</strong> (<kbd>⌘,</kbd>) button for MCP setup and loaded plugins.</figcaption>
   </figure>
 
   <h3>Claude Code</h3>
@@ -327,9 +328,9 @@ open -a "Lam Studio"</code></pre>
 }</code></pre>
 
   <div class="note">
-    <strong>Pairing a specific window:</strong> Each Stage Hub window displays a 6-character code (like
-    <code>K7M-429</code>) and a <strong>Copy Prompt</strong> button. If you have multiple Lam Studio windows open
-    at once, paste that code into your agent chat so it attaches to the exact window you want.
+    <strong>Pairing a specific window:</strong> Open <strong>Settings &rarr; MCP</strong> (<kbd>⌘,</kbd>) to view the
+    6-character pairing code (like <code>K7M-429</code>) and click <strong>Copy Prompt</strong>. If you have multiple
+    Lam Studio windows open at once, paste that code into your agent chat so it attaches to the exact window you want.
   </div>
 
   <!-- 3. WALKTHROUGH -->
@@ -425,7 +426,7 @@ open -a "Lam Studio"</code></pre>
   </p>
   <ul>
     <li><strong>Project folders &amp; files:</strong> For safety, your agent can only read and write files inside folders you approve (<kbd>⌘⇧O</kbd> or <code>--allow-root</code>) plus individual files you drag onto the Hub.</li>
-    <li><strong><code>.lamp</code> plugins:</strong> Every physics solver and custom shader runs as a <code>.lamp</code> plugin bundle listed in the Hub. Click <strong>Reload</strong> to hot-reload a plugin across open windows, or ask your agent to watch a <code>.lay</code> source file so it recompiles automatically on save.</li>
+    <li><strong><code>.lamp</code> plugins &amp; file providers:</strong> Every physics solver, custom shader, and file-format provider runs as a <code>.lamp</code> plugin bundle managed in <strong>Settings &rarr; Plugins</strong> (<kbd>⌘,</kbd>). Click <strong>Run &blacktriangledown;</strong> on any file in the Hub to invoke a matching <code>.lamp</code> provider, or ask your agent to watch a <code>.lay</code> source file so it recompiles automatically on save.</li>
     <li><strong>Workspaces:</strong> Press <kbd>⌘S</kbd> to save your current session (folders, loaded plugins, open views, cameras, sliders, plots, and diffs) to a <code>.lamstage.json</code> file, and <kbd>⌘⇧L</kbd> to restore it later.</li>
     <li><strong>Snapshots for your agent:</strong> Your agent can take offscreen screenshots of any window directly so it can visually inspect renders, catch artifacts, and iterate on its own.</li>
   </ul>
@@ -438,6 +439,7 @@ open -a "Lam Studio"</code></pre>
     </thead>
     <tbody>
       <tr><td><kbd>⌘0</kbd></td><td>Show / focus the Stage Hub window</td></tr>
+      <tr><td><kbd>⌘,</kbd></td><td>Open Lam Studio Settings (MCP, <code>.lamp</code> Plugins, Folders, Updates)</td></tr>
       <tr><td><kbd>⌘O</kbd> / <kbd>⌘⇧O</kbd></td><td>Open a file or 3D model / add an approved project folder</td></tr>
       <tr><td><kbd>⌘S</kbd> / <kbd>⌘⇧L</kbd></td><td>Save / load a session workspace (<code>.lamstage.json</code>)</td></tr>
       <tr><td><kbd>⌘⇧T</kbd></td><td>Tile all open view windows into a grid</td></tr>
