@@ -59,7 +59,7 @@ var swiftReservedKeywords = map[string]bool{
 }
 
 var swiftForbiddenTypeNames = map[string]bool{
-	"LaminateFault": true, "LaminateRuntimeError": true, "LaminateBuf2D": true,
+	"LaminateFault": true, "LaminateRuntimeError": true, "LaminateBuf2D": true, "Stencil6": true,
 	"_LamTapeLeaf": true,
 	"Swift": true, "Foundation": true, "Metal": true, "simd": true,
 	"Bool": true, "Int": true, "Int8": true, "Int16": true, "Int32": true, "Int64": true,
@@ -291,6 +291,9 @@ func newSwiftGenCtx(c *ast.Corpus, moduleStructName, rootModule string) *swiftGe
 // isImportedShape reports whether `rawName` comes from another package. Those are emitted inside the module struct, so
 // that two generated modules importing the same shape (such as `stdlib.complex`'s `Complex`) can share a Swift target.
 func (g *swiftGenCtx) isImportedShape(rawName string) bool {
+	if rawName == "Stencil6" {
+		return false
+	}
 	sd, ok := g.shapeMap[rawName]
 	return ok && sd.Module != g.rootModule
 }
@@ -1028,6 +1031,31 @@ public struct LaminateBuf2D<Element: Sendable>: Sendable {
 }
 
 extension LaminateBuf2D: Equatable where Element: Equatable {}
+
+// MARK: - 3D 7-Point Face-Neighborhood Value Shape (Stencil6[T])
+
+@frozen public struct Stencil6<T: Sendable>: Sendable {
+    public var c: T
+    public var xm: T
+    public var xp: T
+    public var ym: T
+    public var yp: T
+    public var zm: T
+    public var zp: T
+
+    @inlinable
+    public init(c: T, xm: T, xp: T, ym: T, yp: T, zm: T, zp: T) {
+        self.c = c
+        self.xm = xm
+        self.xp = xp
+        self.ym = ym
+        self.yp = yp
+        self.zm = zm
+        self.zp = zp
+    }
+}
+
+extension Stencil6: Equatable where T: Equatable {}
 
 // MARK: - Fixed-Size Register Arrays (Arr[T, 1..16])
 `)

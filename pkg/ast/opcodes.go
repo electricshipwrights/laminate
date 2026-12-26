@@ -68,10 +68,14 @@ const (
 	OpSlice       // `a sliceFrom: s dropLast: d` / `a.slice(s, d)`
 	OpShift3D     // `.lam` 2-arg periodic `a shift3d: dims by: delta`
 	OpShift3DHalo // `.lay` 3-arg `u shift3d: dims by: delta halo: mode` / `u.shift3d(dims, delta, mode)`
+	OpStencil6    // `.lay` 2-arg `u.stencil6(dims, mode)` -> `View[Stencil6[T], N]`
 	OpView        // `buf.view`
 	OpToBuf       // `v.toBuf`
+	OpToBufs      // `(v1, ..., vk).toBufs` / `View.toBufs(v1, ..., vk)` / `arrView.toBufs`
 	OpUnzipToBuf  // `v.unzipToBuf`
 	OpZip         // `a.zip(b)`
+	OpViewZip     // `.lay` `View.zip(v1, ..., vk)` (`2 <= k <= 16`)
+	OpViewMap     // `.lay` `View.map(v1, ..., vk) { (x1, ..., xk) => ... }` (`2 <= k <= 16`)
 
 	// Higher-order combinators, implicit equation AD, & `.lay` stage solvers
 	OpMap        // `collect:` / `map`
@@ -197,11 +201,15 @@ func PrimOpFromSmalltalkSelector(sel string) PrimOp {
 func (op PrimOp) IsLayOnly() bool {
 	switch op {
 	case OpShift3DHalo,
+		OpStencil6,
 		OpRows,
 		OpCols,
 		OpView,
 		OpToBuf,
+		OpToBufs,
 		OpUnzipToBuf,
+		OpViewZip,
+		OpViewMap,
 		OpTabulate2D,
 		OpFold,
 		OpSum,
@@ -444,14 +452,25 @@ func (op PrimOp) FormatWithArity(dialect SyntaxDialect, arity int) string {
 		return "slice"
 	case OpShift3D, OpShift3DHalo:
 		return "shift3d"
+	case OpStencil6:
+		return "stencil6"
 	case OpView:
 		return "view"
 	case OpToBuf:
 		return "toBuf"
+	case OpToBufs:
+		if arity == 0 {
+			return "toBufs"
+		}
+		return "View.toBufs"
 	case OpUnzipToBuf:
 		return "unzipToBuf"
 	case OpZip:
 		return "zip"
+	case OpViewZip:
+		return "View.zip"
+	case OpViewMap:
+		return "View.map"
 	case OpMap:
 		return "map"
 	case OpWithMap:
@@ -666,7 +685,7 @@ func IsScalaOverloadableOperator(sel string) bool {
 // IsLayOnlyStageMethodName reports whether `name` is one of `.lay`'s buffer/view stage methods.
 func IsLayOnlyStageMethodName(name string) bool {
 	switch name {
-	case "rows", "cols", "view", "toBuf", "unzipToBuf", "tabulate2d", "fold", "sum", "reduce2d", "scatterAdd", "shift3d":
+	case "rows", "cols", "view", "toBuf", "toBufs", "unzipToBuf", "tabulate2d", "fold", "sum", "reduce2d", "scatterAdd", "shift3d", "stencil6":
 		return true
 	}
 	return false
@@ -719,10 +738,10 @@ func IsScalaBuiltinMethodOnReceiver(recv, sel string) bool {
 			"map", "zip", "foldLeft", "scan":
 			return true
 		}
-	case "Buffer":
+	case "Buffer", "View", "Buf", "Buf2D":
 		switch sel {
-		case "size", "rows", "cols", "apply", "view", "toBuf", "unzipToBuf",
-			"shift3d", "map", "zip", "tabulate2d", "fold", "sum", "reduce2d", "scatterAdd":
+		case "size", "rows", "cols", "apply", "view", "toBuf", "toBufs", "unzipToBuf",
+			"shift3d", "stencil6", "map", "zip", "tabulate2d", "fold", "sum", "reduce2d", "scatterAdd":
 			return true
 		}
 	}
@@ -816,9 +835,13 @@ var DefaultScalaLayPrimitives = []PrimitiveInfo{
 	{Name: "view", Category: "view", Effect: "buf.view -> View[T, N]", Desc: "Zero-DRAM lazy pull view over Buf[T, N]"},
 	{Name: "until", Category: "view", Effect: "0 until N -> View[I32, N]", Desc: "Zero-DRAM lazy index range over witnessed dimension N"},
 	{Name: "zip", Category: "view", Effect: "a.zip(b) -> View[(A, B), N]", Desc: "Zero-DRAM lazy zip over matching 1D Buf/View"},
+	{Name: "View.zip", Category: "view", Effect: "View.zip(v1, ..., vk) -> View[(T1..Tk), N]", Desc: "Zero-DRAM k-ary zip (2 <= k <= 16) over matching 1D Buf/View"},
+	{Name: "View.map", Category: "view", Effect: "View.map(v1, ..., vk) { (x1..xk) => ... } -> View[Out, N]", Desc: "Zero-DRAM k-ary pull view map (2 <= k <= 16) with flat k-tuple untupling"},
 	{Name: "shift3d", Category: "view", Effect: "u.shift3d(dims, delta, Halo.*) -> View[T, N]", Desc: "Zero-copy 3D stencil view with Halo.Periodic or Halo.Zero"},
+	{Name: "stencil6", Category: "view", Effect: "u.stencil6(dims, Halo.*) -> View[Stencil6[T], N]", Desc: "Zero-copy 7-point 3D face-neighbor view (c, xm, xp, ym, yp, zm, zp) via shift3d"},
 	{Name: "map", Category: "stage", Effect: "v.map {...}: View | buf.map {...}: Buf", Desc: "Zero-DRAM View transform, or 1 fused N-thread GPU dispatch on Buf"},
 	{Name: "toBuf", Category: "stage", Effect: "v.toBuf -> Buf[T, N]", Desc: "1 fused N-thread GPU dispatch materializing View[T, N]"},
+	{Name: "toBufs", Category: "stage", Effect: "(v1..vk).toBufs / View.toBufs(...) / arrView.toBufs -> (Buf[T1, N], ...)", Desc: "1 fused N-thread SoA GPU dispatch materializing 2..8 views or View[Arr[T, K], N]"},
 	{Name: "unzipToBuf", Category: "stage", Effect: "v.unzipToBuf -> (Buf[T1, N], ...)", Desc: "1 fused N-thread SoA GPU dispatch splitting View[(T1..Tk), N]"},
 	{Name: "tabulate2d", Category: "stage", Effect: "rows.tabulate2d(cols) { (r, c) => ... } -> Buf2D[Out, M, N]", Desc: "1 fused M*N 2D GPU dispatch materializing Buf2D"},
 	{Name: "fold", Category: "stage", Effect: "xs.fold(zero) { (a, b) => ... } -> Acc", Desc: "Deterministic 2-pass GPU tree reduction over recognized associative forms"},
@@ -840,15 +863,15 @@ func PrimOpCostUnits(op PrimOp) (int, int, bool) {
 	switch op {
 	case OpDiv, OpMod, OpSqrt, OpExp, OpSin, OpCos:
 		return 60, 0, true // 3.00
-	case OpMap, OpWithMap, OpTabulate2D, OpFoldLeft, OpFold, OpSum, OpScan, OpIf,
+	case OpMap, OpViewMap, OpWithMap, OpTabulate2D, OpFoldLeft, OpFold, OpSum, OpScan, OpIf,
 		OpReduce2D, OpScatterAdd, OpSolves,
 		OpLuSolve, OpLuFactor, OpLuSolveFactored, OpPcg, OpBicgstab, OpConverge, OpLaySolves, OpLayLoop, OpEvolve, OpEvolveCheckpointed, OpEvolveBwd:
 		return 30, 0, true // 1.50
 	case OpAdd, OpSub, OpMul, OpNeg, OpToF32, OpToF64,
 		OpEq, OpNe, OpLt, OpGt, OpLe, OpGe, OpNot, OpAnd, OpOr,
 		OpSelect,
-		OpIota, OpArrLit, OpSize, OpRows, OpCols, OpAt, OpRotate, OpSlice, OpShift3D, OpShift3DHalo,
-		OpView, OpToBuf, OpUnzipToBuf, OpZip,
+		OpIota, OpArrLit, OpSize, OpRows, OpCols, OpAt, OpRotate, OpSlice, OpShift3D, OpShift3DHalo, OpStencil6,
+		OpView, OpToBuf, OpToBufs, OpUnzipToBuf, OpZip, OpViewZip,
 		OpApplyQuot:
 		return 20, 0, true // 1.00
 	case OpAsTuple, OpTupleProj:

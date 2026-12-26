@@ -681,12 +681,18 @@ func CompileWebBundle(corpora []*ast.Corpus, opts CompileWebOptions) (*CompiledW
 	provCorpus := corpora[0]
 	if len(corpora) > 1 {
 		merged := &ast.Corpus{Package: corpora[0].Package}
+		seenShapes := map[string]bool{}
 		for _, c := range corpora {
 			if c == nil {
 				continue
 			}
 			merged.SourceFiles = append(merged.SourceFiles, c.SourceFiles...)
-			merged.Shapes = append(merged.Shapes, c.Shapes...)
+			for _, sd := range c.Shapes {
+				if !seenShapes[sd.Name] {
+					seenShapes[sd.Name] = true
+					merged.Shapes = append(merged.Shapes, sd)
+				}
+			}
 			merged.Consts = append(merged.Consts, c.Consts...)
 			merged.Methods = append(merged.Methods, c.Methods...)
 			merged.Kernels = append(merged.Kernels, c.Kernels...)

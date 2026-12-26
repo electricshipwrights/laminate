@@ -1393,9 +1393,35 @@ func formatScalaPrimExpr(e Expr) string {
 			parts[i] = FormatExpr(a)
 		}
 		return fmt.Sprintf("(%s)(%s)", recvStr, strings.Join(parts, ", "))
+	case OpViewZip:
+		parts := make([]string, 1+len(e.Args))
+		parts[0] = recvStr
+		for i, a := range e.Args {
+			parts[1+i] = FormatExpr(a)
+		}
+		return fmt.Sprintf("View.zip(%s)", strings.Join(parts, ", "))
+	case OpViewMap:
+		if len(e.Args) >= 2 {
+			parts := make([]string, len(e.Args))
+			parts[0] = recvStr
+			for i := 0; i < len(e.Args)-1; i++ {
+				parts[1+i] = FormatExpr(e.Args[i])
+			}
+			return fmt.Sprintf("View.map(%s) %s", strings.Join(parts, ", "), FormatExpr(e.Args[len(e.Args)-1]))
+		}
+	case OpToBufs:
+		if len(e.Args) == 0 {
+			return fmt.Sprintf("(%s).toBufs", recvStr)
+		}
+		parts := make([]string, 1+len(e.Args))
+		parts[0] = recvStr
+		for i, a := range e.Args {
+			parts[1+i] = FormatExpr(a)
+		}
+		return fmt.Sprintf("View.toBufs(%s)", strings.Join(parts, ", "))
 	}
 	if len(e.Args) == 0 {
-		return fmt.Sprintf("(%s).%s", recvStr, e.Op.Format(DialectScala))
+		return fmt.Sprintf("(%s).%s", recvStr, e.Op.FormatWithArity(DialectScala, 0))
 	}
 	parts := make([]string, len(e.Args))
 	for i, a := range e.Args {
