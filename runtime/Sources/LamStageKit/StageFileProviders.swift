@@ -31,6 +31,9 @@ public struct LampFileAssociation: Codable, Sendable, Equatable {
     public let builtin: String?
     /// Optional sibling file suffixes required alongside the matched file stem (e.g. `[".pool.bin", ".blocks.bin", ".coarse.bin"]`).
     public let requiresSiblings: [String]?
+    /// Artifact kinds this provider can take from a row of the Hub's file list in place of a file on disk
+    /// (e.g. `["mesh"]`: the triangle buffer of an imported CAD model). Built-in pipelines only.
+    public let accepts: [String]?
     /// When true, this provider is eligible to run automatically when a user opens/drops a matching file.
     public let defaultForOpen: Bool?
     /// Higher priority wins when multiple providers match the same extension and artifact kind (default 0).
@@ -48,6 +51,7 @@ public struct LampFileAssociation: Codable, Sendable, Equatable {
         adapter: String? = nil,
         builtin: String? = nil,
         requiresSiblings: [String]? = nil,
+        accepts: [String]? = nil,
         defaultForOpen: Bool? = nil,
         priority: Int? = nil,
         timeoutSec: Double? = nil
@@ -61,6 +65,7 @@ public struct LampFileAssociation: Codable, Sendable, Equatable {
         self.adapter = adapter
         self.builtin = builtin
         self.requiresSiblings = requiresSiblings
+        self.accepts = accepts.map { $0.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty } }
         self.defaultForOpen = defaultForOpen
         self.priority = priority
         self.timeoutSec = timeoutSec
@@ -122,6 +127,12 @@ public struct LampFileAssociation: Codable, Sendable, Equatable {
         return ext.count
     }
 
+    /// True when this provider can take an artifact of `kind` straight from a row's GPU buffers.
+    public func acceptsArtifact(_ kind: String?) -> Bool {
+        guard let kind, let accepts else { return false }
+        return accepts.contains(kind.lowercased())
+    }
+
     public func toDictionary() -> [String: Any] {
         var d: [String: Any] = [
             "id": id,
@@ -136,6 +147,7 @@ public struct LampFileAssociation: Codable, Sendable, Equatable {
         if let adapter, !adapter.isEmpty { d["adapter"] = adapter }
         if let builtin, !builtin.isEmpty { d["builtin"] = builtin }
         if let requiresSiblings, !requiresSiblings.isEmpty { d["requiresSiblings"] = requiresSiblings }
+        if let accepts, !accepts.isEmpty { d["accepts"] = accepts }
         if let timeoutSec { d["timeoutSec"] = timeoutSec }
         return d
     }
@@ -158,6 +170,7 @@ public struct LampFileAssociation: Codable, Sendable, Equatable {
             adapter: dict["adapter"] as? String,
             builtin: dict["builtin"] as? String,
             requiresSiblings: dict["requiresSiblings"] as? [String] ?? dict["requires_siblings"] as? [String],
+            accepts: dict["accepts"] as? [String],
             defaultForOpen: dict["defaultForOpen"] as? Bool ?? dict["default_for_open"] as? Bool,
             priority: (dict["priority"] as? NSNumber)?.intValue,
             timeoutSec: (dict["timeoutSec"] as? NSNumber)?.doubleValue ?? (dict["timeout_sec"] as? NSNumber)?.doubleValue
@@ -338,6 +351,11 @@ public final class StageFileProviderRegistry: @unchecked Sendable {
             default:
                 throw LamHostError.invalidRequest("Unsupported file provider strategy '\(a.strategy)' in '\(a.id)'")
             }
+            if let accepts = a.accepts, !accepts.isEmpty, a.strategy != "builtin" {
+                throw LamHostError.invalidRequest(
+                    "File association '\(a.id)' declares 'accepts', which only built-in pipelines support: a '\(a.strategy)' provider reads a file"
+                )
+            }
         }
     }
 
@@ -448,6 +466,7 @@ public final class StageFileProviderRegistry: @unchecked Sendable {
                 provides: ["sdf_brick", "field", "view_3d"],
                 strategy: "builtin",
                 builtin: "sdf_mesh_bake",
+                accepts: ["mesh"],
                 defaultForOpen: false,
                 priority: 10
             )
@@ -455,6 +474,27 @@ public final class StageFileProviderRegistry: @unchecked Sendable {
                 bundleName: "sdf_mesh_bake",
                 bundleKind: "laminate",
                 sourceDirectory: bakeBundle.sourceDirectory,
+                association: assoc,
+                isImplicitBuiltin: true
+            ))
+        }
+
+        if let cadBundle = computeByName[StageCadImport.bundleName], !bundlesWithExplicit.contains(StageCadImport.bundleName) {
+            let assoc = LampFileAssociation(
+                id: "import_cad",
+                label: "Import CAD (STEP / IGES / 3DM)",
+                description: "Reads a STEP, IGES or Rhino 3DM file and tessellates its surfaces into an outward-oriented triangle mesh. Options: tolerance, relative_tolerance, max_edge, metres, mirror_y, flip, heal.",
+                extensions: StageCadImport.fileExtensions,
+                provides: ["view_3d", "mesh"],
+                strategy: "builtin",
+                builtin: StageCadImport.bundleName,
+                defaultForOpen: true,
+                priority: 20
+            )
+            out.append(StageResolvedFileProvider(
+                bundleName: StageCadImport.bundleName,
+                bundleKind: "laminate",
+                sourceDirectory: cadBundle.sourceDirectory,
                 association: assoc,
                 isImplicitBuiltin: true
             ))
@@ -506,8 +546,13 @@ public final class StageFileProviderRegistry: @unchecked Sendable {
     }
 
     /// Returns all providers matching `path` (and optional `provides` / `bundle` / `providerId`), sorted best-first.
+    ///
+    /// A provider matches a file by extension. With `artifactKind`, a provider that `accepts` that kind
+    /// matches too, and takes the artifact from memory; those rank after the ones that match the file.
+    /// Pass `path: nil` for a row that is an artifact only.
     public func matchingProviders(
-        for path: String,
+        for path: String?,
+        artifactKind: String? = nil,
         provides: String? = nil,
         bundle: String? = nil,
         providerId: String? = nil,
@@ -524,8 +569,11 @@ public final class StageFileProviderRegistry: @unchecked Sendable {
             if let pid = providerId, !pid.isEmpty, p.association.id != pid { continue }
             if defaultOpenOnly, !(p.association.defaultForOpen ?? false) { continue }
             if let wp = wantProvides, !wp.isEmpty, !p.association.provides.contains(wp) { continue }
-            guard let extLen = p.association.matchedExtensionLength(for: path) else { continue }
-            scored.append((p, extLen))
+            if let path, let extLen = p.association.matchedExtensionLength(for: path) {
+                scored.append((p, extLen))
+            } else if p.association.acceptsArtifact(artifactKind) {
+                scored.append((p, 0))
+            }
         }
 
         scored.sort { lhs, rhs in
@@ -561,6 +609,19 @@ public struct StageFileProvideSummary: Sendable {
     public let viewId: String?
     public let artifactKind: String
     public let provides: String
+}
+
+/// What a provider runs on: a file on disk, or an artifact that a row of the Hub's file list holds in memory.
+enum StageProviderInput {
+    case file(String)
+    case artifact(StageOpenedFile)
+
+    var name: String {
+        switch self {
+        case .file(let path): return URL(fileURLWithPath: path).lastPathComponent
+        case .artifact(let row): return row.name
+        }
+    }
 }
 
 // MARK: - Provider Execution Engine on StageController
@@ -604,6 +665,7 @@ extension StageController {
         if let path, !path.isEmpty {
             return fileProviders.matchingProviders(
                 for: path,
+                artifactKind: openedFileRow(forPath: path)?.artifactKind,
                 provides: provides,
                 bundle: bundle,
                 loadedComputeBundles: compute,
@@ -623,7 +685,23 @@ extension StageController {
         }
     }
 
+    /// The providers that can run on a row of the Hub's file list: those that match its file, and those that
+    /// accept the artifact it holds. An artifact row has no file, so only the second kind applies to it.
+    public func listFileProviders(forOpenedFile row: StageOpenedFile, provides: String? = nil, bundle: String? = nil) -> [StageResolvedFileProvider] {
+        fileProviders.matchingProviders(
+            for: row.isDerived ? nil : row.path,
+            artifactKind: row.artifactKind,
+            provides: provides,
+            bundle: bundle,
+            loadedComputeBundles: loader.allBundles(),
+            loadedShaderLamps: shaderLamps.allShaderLamps()
+        )
+    }
+
     /// Executes a matching `.lamp` file provider on `path` to produce the requested artifact (`view_3d`, `view_2d`, `mesh`, `sdf_brick`, `field`, `buffers`).
+    ///
+    /// `path` is a file, or the name / `id` of a row of the Hub's file list. The result is recorded in that
+    /// list (see `recordProvided`) and returned under `openedFile`.
     public func provideFromFile(
         path: String,
         provides requestedKind: String? = nil,
@@ -634,9 +712,41 @@ extension StageController {
         openView: Bool? = nil,
         focus: Bool = false
     ) async throws -> [String: Any] {
-        let resolved = try resolveInputPath(path)
+        try await provideFromFileRecording(
+            path: path, provides: requestedKind, bundle: bundle, providerId: providerId,
+            options: options, viewId: viewId, openView: openView, focus: focus
+        ).result
+    }
+
+    /// `provideFromFile`, also returning the row of the Hub's file list that now holds the result.
+    func provideFromFileRecording(
+        path: String,
+        provides requestedKind: String? = nil,
+        bundle: String? = nil,
+        providerId: String? = nil,
+        options: [String: Any] = [:],
+        viewId: String? = nil,
+        openView: Bool? = nil,
+        focus: Bool = false
+    ) async throws -> (result: [String: Any], row: StageOpenedFile?) {
+        // A bare name or id may name a row of the Hub's list, and an artifact row has no file behind it.
+        let ref = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let named = try openedFile(referencedBy: ref)
+        let resolvedPath: String?
+        let sourceRow: StageOpenedFile?
+        if let named, named.isDerived {
+            resolvedPath = nil
+            sourceRow = named
+        } else {
+            let resolved = try resolveInputPath(ref)
+            resolvedPath = resolved
+            sourceRow = named ?? openedFileRow(forPath: resolved)
+        }
+        let inputName = sourceRow?.name ?? URL(fileURLWithPath: resolvedPath ?? ref).lastPathComponent
+
         let matches = fileProviders.matchingProviders(
-            for: resolved,
+            for: resolvedPath,
+            artifactKind: sourceRow?.artifactKind,
             provides: requestedKind,
             bundle: bundle,
             providerId: providerId,
@@ -646,7 +756,16 @@ extension StageController {
         guard let chosen = matches.first else {
             let capDesc = requestedKind.map { " providing '\($0)'" } ?? ""
             let bundleDesc = bundle.map { " in bundle '\($0)'" } ?? ""
-            throw LamHostError.notFound("No loaded .lamp file provider matches '\(URL(fileURLWithPath: resolved).lastPathComponent)'\(capDesc)\(bundleDesc)")
+            throw LamHostError.notFound("No loaded .lamp file provider matches '\(inputName)'\(capDesc)\(bundleDesc)")
+        }
+        // A provider that matches the file reads the file. One that only accepts the row's artifact takes it from memory.
+        let input: StageProviderInput
+        if let resolvedPath, chosen.association.matchedExtensionLength(for: resolvedPath) != nil {
+            input = .file(resolvedPath)
+        } else if let sourceRow {
+            input = .artifact(sourceRow)
+        } else {
+            throw LamHostError.notFound("No loaded .lamp file provider matches '\(inputName)'")
         }
         let targetKind = (requestedKind?.lowercased()).flatMap { $0.isEmpty ? nil : $0 }
             ?? chosen.association.provides.first
@@ -654,37 +773,39 @@ extension StageController {
         let shouldOpenView = openView ?? (targetKind == "view_3d" || targetKind == "view_2d")
 
         var result: [String: Any]
-        switch chosen.association.strategy {
-        case "adapter":
+        switch (chosen.association.strategy, input) {
+        case ("adapter", .file(let inputPath)):
             result = try await runAdapterProvider(
                 provider: chosen,
-                inputPath: resolved,
+                inputPath: inputPath,
                 targetKind: targetKind,
                 options: options,
                 viewId: viewId,
                 openView: shouldOpenView,
                 focus: focus
             )
-        case "shader":
+        case ("shader", .file(let inputPath)):
             result = try runShaderProvider(
                 provider: chosen,
-                inputPath: resolved,
+                inputPath: inputPath,
                 targetKind: targetKind,
                 options: options,
                 viewId: viewId,
                 openView: shouldOpenView,
                 focus: focus
             )
-        case "builtin":
+        case ("builtin", _):
             result = try await runBuiltinProvider(
                 provider: chosen,
-                inputPath: resolved,
+                input: input,
                 targetKind: targetKind,
                 options: options,
                 viewId: viewId,
                 openView: shouldOpenView,
                 focus: focus
             )
+        case ("adapter", .artifact(let row)), ("shader", .artifact(let row)):
+            throw Self.needsFile(provider: chosen, row: row)
         default:
             throw LamHostError.invalidRequest("Unsupported provider strategy '\(chosen.association.strategy)'")
         }
@@ -696,8 +817,157 @@ extension StageController {
             "strategy": chosen.association.strategy,
         ]
         result["provides"] = targetKind
-        result["inputPath"] = resolved
-        return result
+        switch input {
+        case .file(let inputPath): result["inputPath"] = inputPath
+        case .artifact(let row): result["inputArtifact"] = row.id
+        }
+        let row = recordProvided(result: result, provider: chosen, input: input, sourceRow: sourceRow, options: options)
+        if let row { result["openedFile"] = row.toDictionary() }
+        return (result, row)
+    }
+
+    /// The error for a provider that reads a file when it is pointed at an artifact held in memory.
+    static func needsFile(provider: StageResolvedFileProvider, row: StageOpenedFile) -> LamHostError {
+        .invalidRequest(
+            "'\(provider.association.label)' reads a file, and `\(row.name)` (id \(row.id)) is held in memory. "
+                + "Use its buffers \(row.bufferIDs) with the plugin's kernels, or write it to a file first (export_stl, save_buffer)."
+        )
+    }
+
+    // MARK: - Recording what a provider made in the Hub's file list
+
+    /// Artifact kinds that are data in their own right. A view of a row is not a new row.
+    private static let dataArtifactKinds: Set<String> = ["mesh", "sdf_brick", "field", "buffers"]
+
+    private static func rowKind(forArtifact kind: String, existing: String?) -> String {
+        switch kind {
+        case "mesh": return "model_3d"
+        case "sdf_brick": return "sdf_brick"
+        case "field": return existing == "npy" ? "npy" : "field"
+        default: return existing ?? "file"
+        }
+    }
+
+    private static func artifactLabel(_ kind: String) -> String {
+        switch kind {
+        case "mesh": return "mesh"
+        case "sdf_brick": return "SDF brick"
+        case "field": return "field"
+        default: return kind
+        }
+    }
+
+    /// Puts a provider's result in the Hub's file list, the way a GIS puts a tool's output in its layer list.
+    ///
+    /// - The row the provider ran on adopts the result when the row holds no artifact yet (a file being
+    ///   opened or imported), or holds one of the same kind (the file loaded again, or with other settings).
+    /// - A result of a different kind is a new artifact, and gets a row of its own under its source: an SDF
+    ///   brick baked from a mesh, a field sampled from one.
+    /// - A view on its own is not an artifact; it only becomes the row's view when the row has none.
+    ///
+    /// Returns the row that now holds the result, or `nil` when the result has neither buffers nor a view.
+    @discardableResult
+    func recordProvided(
+        result: [String: Any],
+        provider: StageResolvedFileProvider,
+        input: StageProviderInput,
+        sourceRow: StageOpenedFile?,
+        options: [String: Any]
+    ) -> StageOpenedFile? {
+        // The provider may have run for a while: go by the row as it is now, if it is still listed.
+        let sourceRow = sourceRow.map { row in listOpenedFiles().first { $0.id == row.id } ?? row }
+        let artifactKind = (result["artifactKind"] as? String) ?? "file"
+        let resultBuffers = (result["buffers"] as? [String: String]) ?? [:]
+        let viewId = result["viewId"] as? String
+        guard !resultBuffers.isEmpty || viewId != nil else { return sourceRow }
+
+        let isData = Self.dataArtifactKinds.contains(artifactKind) && !resultBuffers.isEmpty
+        let summary = (result["summary"] as? String)
+            ?? "\(provider.bundleName).lamp · \(artifactKind)\(viewId != nil ? " view open" : "")"
+
+        if let sourceRow, let held = sourceRow.artifactKind, isData, held != artifactKind {
+            let derivation = StageArtifactDerivation(
+                sourceId: sourceRow.id,
+                sourceName: sourceRow.name,
+                bundle: provider.bundleName,
+                providerId: provider.association.id,
+                artifactKind: artifactKind,
+                optionsJSON: Self.canonicalJSON(options)
+            )
+            let bytes = resultBuffers.values.reduce(0) { $0 + ((try? buffers.info(id: $1))?.byteLength ?? 0) }
+            return upsertDerivedFile(StageOpenedFile(
+                id: String(UUID().uuidString.prefix(8)).lowercased(),
+                name: "\(sourceRow.name) → \(Self.artifactLabel(artifactKind))",
+                path: sourceRow.path,
+                kind: Self.rowKind(forArtifact: artifactKind, existing: nil),
+                byteLength: bytes,
+                summary: summary,
+                bufferIDs: resultBuffers,
+                viewId: viewId,
+                pluginName: provider.bundleName,
+                derivation: derivation
+            ))
+        }
+
+        if let sourceRow, !isData {
+            // Only a view: the row keeps what it holds, and takes the view if it has none.
+            guard sourceRow.viewId == nil, let viewId else { return sourceRow }
+            return replaceOpenedFile(StageOpenedFile(
+                id: sourceRow.id, name: sourceRow.name, path: sourceRow.path, kind: sourceRow.kind,
+                byteLength: sourceRow.byteLength, summary: sourceRow.summary, bufferIDs: sourceRow.bufferIDs,
+                viewId: viewId, pluginName: sourceRow.pluginName ?? provider.bundleName, derivation: sourceRow.derivation
+            ))
+        }
+
+        if let sourceRow {
+            // The row already held this kind of artifact: it keeps its own description unless the provider
+            // gives a new one, and buffers the provider did not replace stay listed.
+            let reloaded = sourceRow.artifactKind != nil
+            return replaceOpenedFile(StageOpenedFile(
+                id: sourceRow.id,
+                name: sourceRow.name,
+                path: sourceRow.path,
+                kind: Self.rowKind(forArtifact: artifactKind, existing: sourceRow.kind),
+                byteLength: sourceRow.byteLength,
+                summary: (result["summary"] as? String) ?? (reloaded ? sourceRow.summary : summary),
+                bufferIDs: sourceRow.bufferIDs.merging(resultBuffers) { _, new in new },
+                viewId: viewId ?? sourceRow.viewId,
+                pluginName: reloaded ? (sourceRow.pluginName ?? provider.bundleName) : provider.bundleName,
+                derivation: sourceRow.derivation
+            ))
+        }
+
+        // A file that was not in the list yet: it is now, as what the provider loaded it as.
+        guard case .file(let inputPath) = input else { return nil }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: inputPath))?[.size] as? NSNumber)?.intValue ?? 0
+        return upsertOpenedFile(StageOpenedFile(
+            id: String(UUID().uuidString.prefix(8)).lowercased(),
+            name: URL(fileURLWithPath: inputPath).lastPathComponent,
+            path: inputPath,
+            kind: Self.rowKind(forArtifact: artifactKind, existing: nil),
+            byteLength: size,
+            summary: summary,
+            bufferIDs: resultBuffers,
+            viewId: viewId,
+            pluginName: provider.bundleName
+        ))
+    }
+
+    /// A short, stable tag for a string (FNV-1a), for telling apart views of artifacts made with different options.
+    static func shortTag(_ text: String) -> String {
+        var hash: UInt32 = 2_166_136_261
+        for byte in text.utf8 { hash = (hash ^ UInt32(byte)) &* 16_777_619 }
+        return String(hash, radix: 36)
+    }
+
+    /// Options as JSON with sorted keys, so that the same options always give the same string.
+    static func canonicalJSON(_ options: [String: Any]) -> String {
+        guard !options.isEmpty, JSONSerialization.isValidJSONObject(options),
+              let data = try? JSONSerialization.data(withJSONObject: options, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
     }
 
     // MARK: - Strategy 1: Adapter Executable inside .lamp
@@ -1034,7 +1304,7 @@ extension StageController {
 
     private func runBuiltinProvider(
         provider: StageResolvedFileProvider,
-        inputPath: String,
+        input: StageProviderInput,
         targetKind: String,
         options: [String: Any],
         viewId: String?,
@@ -1042,13 +1312,21 @@ extension StageController {
         focus: Bool
     ) async throws -> [String: Any] {
         let builtinName = provider.association.builtin ?? provider.association.id
+        // The mesh bake is the one pipeline that also takes its input from memory.
+        if builtinName == "sdf_mesh_bake" {
+            return try await runBuiltinSdfMeshBake(input: input, targetKind: targetKind, options: options, viewId: viewId, openView: openView, focus: focus)
+        }
+        guard case .file(let inputPath) = input else {
+            guard case .artifact(let row) = input else { throw LamHostError.invalidRequest("Provider has no input") }
+            throw Self.needsFile(provider: provider, row: row)
+        }
         switch builtinName {
         case "field_preview":
             return try runBuiltinFieldPreview(inputPath: inputPath, targetKind: targetKind, options: options, viewId: viewId, openView: openView, focus: focus)
         case "sdf_raymarch":
             return try runBuiltinSdfRaymarch(provider: provider, inputPath: inputPath, viewId: viewId, openView: openView, focus: focus)
-        case "sdf_mesh_bake":
-            return try await runBuiltinSdfMeshBake(inputPath: inputPath, targetKind: targetKind, options: options, viewId: viewId, openView: openView, focus: focus)
+        case StageCadImport.bundleName:
+            return try await runBuiltinCadImport(inputPath: inputPath, options: options, viewId: viewId, openView: openView, focus: focus)
         default:
             throw LamHostError.invalidRequest("Unknown built-in file provider '\(builtinName)'")
         }
@@ -1136,13 +1414,14 @@ extension StageController {
             return nil
         }
         let diag = sqrt(span[0] * span[0] + span[1] * span[1] + span[2] * span[2])
-        let dist = max(diag * 1.45, 0.5)
+        // Sized by the brick alone, so that a part a few centimetres across fills the view as a hull does.
+        let dist = diag > 0 ? diag * 1.45 : 0.5
         let fineSpacing = (geom["fineSpacing"] as? [String: Any]) ?? ["x": 0.05, "y": 0.05, "z": 0.05]
         let dx = max(
             (fineSpacing["x"] as? Double) ?? 0.05,
             max((fineSpacing["y"] as? Double) ?? 0.05, (fineSpacing["z"] as? Double) ?? 0.05)
         )
-        let sceneScale = (brick["sceneScale"] as? Double) ?? max(diag, 0.25)
+        let sceneScale = (brick["sceneScale"] as? Double) ?? (diag > 0 ? diag : 0.25)
         let fineBand = (brick["fineBand"] as? Double) ?? (3.0 * dx)
         let epsSdf = (brick["epsSdf"] as? Double) ?? (1.7 * dx)
         let defaultDemi = (brick["defaultDemihullOffset"] as? Double) ?? 0.0
@@ -1156,14 +1435,23 @@ extension StageController {
         )
         let eye = cam.eye
 
+        // The brick sits where it was baked: no offset and no rotation. The plugin's pose is
+        // `{cg, pivot, quat: {wx: {re, im}, yz: {re, im}}}`; a plugin built before that took `{pos, quat: {w, x, y, z}}`.
+        let origin: [String: Any] = ["x": 0.0, "y": 0.0, "z": 0.0]
+        let poseType = rayBundle.manifest.kernels[kernelName]?.inputs.first(where: { $0.label == "pose" })?.type
+        let poseFields = poseType.flatMap { rayBundle.manifest.structs[$0]?.fields }?.map(\.name) ?? []
+        let pose: [String: Any] = poseFields.contains("pos")
+            ? ["pos": origin, "quat": ["w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0], "demihullOffset": defaultDemi]
+            : [
+                "cg": origin, "pivot": origin,
+                "quat": ["wx": ["re": 1.0, "im": 0.0], "yz": ["re": 0.0, "im": 0.0]],
+                "demihullOffset": defaultDemi,
+            ]
+
         let params: [String: Any] = [
             "dims": dims,
             "geom": geom,
-            "pose": [
-                "pos": ["x": 0.0, "y": 0.0, "z": 0.0],
-                "quat": ["w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0],
-                "demihullOffset": defaultDemi,
-            ],
+            "pose": pose,
             "wcfg": [
                 "nx": 1, "ny": 1, "originX": 0.0, "originY": 0.0, "dx": 1.0, "dy": 1.0,
                 "maxAmp": 0.0, "ampScale": 1.0, "symY": false, "active": false,
@@ -1183,7 +1471,7 @@ extension StageController {
                 "sceneScale": sceneScale,
                 "fineBand": fineBand,
                 "jitterX": 0.5, "jitterY": 0.5,
-                "showWater": false, "showLines": true, "lineSpacing": max(sceneScale * 0.1, 0.05),
+                "showWater": false, "showLines": true, "lineSpacing": sceneScale * 0.1,
                 "showFloor": false, "floorZ": bmin[2] - 0.1 * sceneScale,
                 "adjScale": 1.0, "outputLinear": true,
             ],
@@ -1207,6 +1495,12 @@ extension StageController {
                 "tanHalfFov": 0.42,
             ],
             "camera_paths": ["prefix": "rcfg"],
+            // The raymarch kernels carry no `@render` metadata: the view is told which parameters it owns.
+            "render": [
+                "widthPath": "rcfg.width", "heightPath": "rcfg.height", "pixelDim": "N",
+                "jitterXPath": "rcfg.jitterX", "jitterYPath": "rcfg.jitterY",
+                "outputLinearPath": "rcfg.outputLinear",
+            ],
             "hud": [
                 "title": title,
                 "subtitle": "Two-level SDF brick · sdf_raymarch.lamp",
@@ -1219,9 +1513,10 @@ extension StageController {
         return viewId
     }
 
-    /// GPU-accelerated `.stl` / `.obj` -> exact dense SDF & sparse format-v2 two-level SDF brick using `sdf_mesh_bake.lamp`.
+    /// GPU-accelerated triangle mesh -> exact dense SDF & sparse format-v2 two-level SDF brick using `sdf_mesh_bake.lamp`.
+    /// The mesh is an `.stl` / `.obj` file, or the triangle buffer of a row of the Hub's file list (an imported CAD model).
     private func runBuiltinSdfMeshBake(
-        inputPath: String,
+        input: StageProviderInput,
         targetKind: String,
         options: [String: Any],
         viewId: String?,
@@ -1237,10 +1532,11 @@ extension StageController {
             throw LamHostError.abiMismatch("Bundle 'sdf_mesh_bake' is missing expected kernels")
         }
 
-        let url = URL(fileURLWithPath: inputPath)
-        let baseName = url.lastPathComponent
-        let stem = url.deletingPathExtension().lastPathComponent
+        let baseName = input.name
+        let stem = URL(fileURLWithPath: baseName).deletingPathExtension().lastPathComponent
         let cleanStem = String(stem.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }.prefix(24))
+        // Each set of options gives its own artifact, so each gets its own view to compare side by side.
+        let viewTag = options.isEmpty ? "" : "_" + Self.shortTag(Self.canonicalJSON(options))
 
         let taskId = "bake_sdf_\(cleanStem)"
         _ = progress.start(id: taskId, title: "Baking SDF: \(baseName)", detail: "loading mesh…", progress: 0.05)
@@ -1255,9 +1551,20 @@ extension StageController {
         }
 
         do {
-            let mesh = try StageMeshLoader.load(path: inputPath, into: buffers)
-            ownedBuffers.append(mesh.positionsBufferID)
-            ownedBuffers.append(mesh.normalsBufferID)
+            let mesh: StageMeshAsset
+            switch input {
+            case .file(let inputPath):
+                mesh = try StageMeshLoader.load(path: inputPath, into: buffers)
+                ownedBuffers.append(mesh.positionsBufferID)
+                ownedBuffers.append(mesh.normalsBufferID)
+            case .artifact(let row):
+                // The row's triangles are used where they are; they belong to the row, not to this bake.
+                guard let triangles = row.triangleBufferID else {
+                    throw LamHostError.invalidRequest("`\(row.name)` holds no triangle buffer to bake (buffers: \(row.bufferIDs))")
+                }
+                mesh = try StageMeshLoader.fromTriangleBuffer(bufferID: triangles, label: row.name, buffers: buffers)
+                if mesh.ownsNormalsBuffer { ownedBuffers.append(mesh.normalsBufferID) }
+            }
             let nT = mesh.triangleCount
             let maxRes = max(16, min(192, (options["resolution"] as? NSNumber)?.intValue ?? 48))
             let blockSize = max(4, min(16, (options["block_size"] as? NSNumber)?.intValue ?? 8))
@@ -1339,9 +1646,11 @@ extension StageController {
                     "origin": [ox, oy, oz],
                     "spacing": [hFine, hFine, hFine],
                     "triangleCount": nT,
+                    "summary": "SDF field · \(nx)×\(ny)×\(nz) · from \(nT) tris",
                 ]
-                if openView {
-                    let vid = viewId ?? "sdf_field_\(cleanStem)"
+                // A view of this artifact that is already open follows it.
+                let vid = viewId ?? "sdf_field_\(cleanStem)\(viewTag)"
+                if openView || views.isOpen(id: vid) {
                     let res = try handleOpenViewField([
                         "id": vid,
                         "buffer": finePhiId,
@@ -1349,7 +1658,7 @@ extension StageController {
                         "mode": "orthoslice3d",
                         "colormap": "coolwarm",
                         "title": "\(baseName) · SDF",
-                        "focus": focus,
+                        "focus": openView && focus,
                     ])
                     if !res.isError { out["viewId"] = vid }
                 }
@@ -1561,16 +1870,18 @@ extension StageController {
                 "bodyMax": bmax,
                 "center": center,
                 "span": span,
-                "sceneScale": max(span[0], max(span[1], max(span[2], 0.25))),
+                "sceneScale": max(span[0], max(span[1], max(span[2], 1e-9))),
                 "fineBand": fineBand,
                 "epsSdf": 1.7 * hFine,
                 "defaultDemihullOffset": 0.0,
             ]
 
             var result = brick
-            if openView {
-                let vid = viewId ?? "sdf_\(cleanStem)"
-                if let rayVid = try openSdfBrickView(brick: brick, title: "\(baseName) · SDF", viewId: vid, focus: focus) {
+            result["summary"] = "\(nx)×\(ny)×\(nz) · \(activeCount)/\(bdx * bdy * bdz) active blocks · from \(nT) tris"
+            // A view of this artifact that is already open follows it.
+            let vid = viewId ?? "sdf_\(cleanStem)\(viewTag)"
+            if openView || views.isOpen(id: vid) {
+                if let rayVid = try openSdfBrickView(brick: brick, title: "\(baseName) · SDF", viewId: vid, focus: openView && focus) {
                     result["viewId"] = rayVid
                 } else {
                     let res = try handleOpenViewField([
@@ -1580,7 +1891,7 @@ extension StageController {
                         "mode": "orthoslice3d",
                         "colormap": "coolwarm",
                         "title": "\(baseName) · SDF",
-                        "focus": focus,
+                        "focus": openView && focus,
                     ])
                     if !res.isError { result["viewId"] = vid }
                 }

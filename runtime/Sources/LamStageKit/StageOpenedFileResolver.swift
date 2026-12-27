@@ -25,7 +25,9 @@ extension StageController {
         if !byId.isEmpty { return byId }
         let byName = opened.filter { $0.name.lowercased() == key }
         if !byName.isEmpty { return byName }
-        return opened.filter { $0.name.lowercased().hasPrefix(key + ".") }
+        // An artifact row is named after the file it was made from (`hull.step → SDF brick`), so the short
+        // form of a file's name means the file. An artifact is named in full, or by id.
+        return opened.filter { !$0.isDerived && $0.name.lowercased().hasPrefix(key + ".") }
     }
 
     /// The single opened file that the bare reference `ref` names, or `nil` when `ref` is a real path or
@@ -49,6 +51,7 @@ extension StageController {
     func resolveInputPath(_ raw: String, mustExist: Bool = true) throws -> String {
         let ref = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let opened = try openedFile(referencedBy: ref) {
+            guard !opened.isDerived else { throw Self.notAFile(opened) }
             return opened.path
         }
         let resolved: String
@@ -100,6 +103,16 @@ extension StageController {
     }
 
     static func describeOpenedFile(_ file: StageOpenedFile) -> String {
-        "`\(file.name)` (id \(file.id), \(file.kind): \(file.summary))"
+        let memory = file.isDerived ? "in memory, " : ""
+        return "`\(file.name)` (id \(file.id), \(memory)\(file.kind): \(file.summary))"
+    }
+
+    /// The error for a tool that reads a file when it is given an artifact row, which exists only as GPU buffers.
+    static func notAFile(_ row: StageOpenedFile) -> LamHostError {
+        let source = row.derivation.map { " made from `\($0.sourceName)` by \($0.bundle)" } ?? ""
+        return .invalidRequest(
+            "`\(row.name)` (id \(row.id)) is an artifact held in memory\(source), not a file. "
+                + "Use its buffers \(row.bufferIDs) directly, or pass its id to `provide_from_file` to make something from it."
+        )
     }
 }

@@ -204,6 +204,26 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
         fi
     done
     drain_jobs
+    # Native (Swift) plugins are not compiled from a .lay file: each has a script that builds its bundle,
+    # which is what Bazel's //:studio_lamps runs for them.
+    NATIVE_SPECS=(
+        "cad_import:lam_cad/package_lamp.sh"
+    )
+    for spec in "${NATIVE_SPECS[@]}"; do
+        name="${spec%%:*}"
+        rel="${spec#*:}"
+        if [ ! -f "$LAMINATE_PHYSICS_DIR/$rel" ]; then
+            echo "    [skip] $rel not found"
+            continue
+        fi
+        echo "    [build]   ${name}.lamp <- ${rel}"
+        if SCRATCH="$OUT_DIR/.native-plugins/$name" sh "$LAMINATE_PHYSICS_DIR/$rel" "$PLUGINS_DIR/${name}.lamp" >/dev/null; then
+            BUNDLED_PLUGINS+=("$name")
+        else
+            echo "    [failed]  ${name}.lamp" >&2
+            FAILED=1
+        fi
+    done
     if [ "$FAILED" -ne 0 ]; then
         echo "ERROR: One or more laminate-physics .lamp plugin builds failed." >&2
         exit 1
@@ -279,6 +299,12 @@ ${PUBKEY_PLIST_ENTRY}
             <array>
                 <string>stl</string>
                 <string>obj</string>
+                <string>step</string>
+                <string>stp</string>
+                <string>p21</string>
+                <string>iges</string>
+                <string>igs</string>
+                <string>3dm</string>
                 <string>npy</string>
                 <string>lamp</string>
                 <string>lay</string>

@@ -1083,6 +1083,18 @@ public final class StageViewRenderer: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// The buffers this view draws from. Releasing one of them would leave the view with nothing to show.
+    public func boundBufferIDs() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        switch content {
+        case .kernel(let binding, _): return Set(binding.buffers.values)
+        case .shader(let sh): return Set(sh.bufferIDs)
+        case .mesh(let m): return [m.positionsBufferID, m.normalsBufferID]
+        case .empty, .plot, .diff: return []
+        }
+    }
+
     public func getStateDictionary(linkedGroup: String? = nil) -> [String: Any] {
         lock.lock()
         let sum = summaryLocked()

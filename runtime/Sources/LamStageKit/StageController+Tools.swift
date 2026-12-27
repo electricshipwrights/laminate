@@ -363,9 +363,9 @@ extension StageController {
             // File-Type Associations & Typed Artifact Providers (.lamp)
             toolDef(
                 name: "list_file_providers",
-                description: "List all file-type associations and typed artifact providers registered by loaded .lamp plugins and built-in handlers (e.g. .stl/.obj -> sdf_brick via sdf_mesh_bake, .sdf.json -> 3D raymarch via sdf_raymarch, .npy -> field, or custom adapter/shader .lamp plugins).",
+                description: "List all file-type associations and typed artifact providers registered by loaded .lamp plugins and built-in handlers (e.g. .step/.igs/.3dm -> mesh via cad_import, .stl/.obj or any mesh entry -> sdf_brick via sdf_mesh_bake, .sdf.json -> 3D raymarch via sdf_raymarch, .npy -> field, or custom adapter/shader .lamp plugins). A provider's `accepts` lists the artifact kinds it can take from an opened entry's buffers in place of a file.",
                 properties: [
-                    "path": ["type": "string", "description": "Optional file path, or the name / id of a file opened in the Stage Hub, to list only matching providers ranked best-first."],
+                    "path": ["type": "string", "description": "Optional file path, or the name / id of an entry of stage_info.openedFiles (a file or an in-memory artifact), to list only matching providers ranked best-first."],
                     "extension": ["type": "string", "description": "Optional extension filter (e.g. 'stl', 'hull.json', 'npy')."],
                     "provides": ["type": "string", "enum": ["view_3d", "view_2d", "mesh", "sdf_brick", "field", "buffers"], "description": "Optional artifact capability filter."],
                     "bundle": ["type": "string", "description": "Optional .lamp bundle name filter."],
@@ -374,13 +374,13 @@ extension StageController {
             ),
             toolDef(
                 name: "provide_from_file",
-                description: "Invoke a matching file-associated .lamp plugin (or built-in GPU provider) on an approved file to produce a typed artifact: 'view_3d', 'view_2d', 'mesh', 'sdf_brick', 'field', or 'buffers'. Returns GPU buffer IDs, metadata, and viewId when a view is opened.",
+                description: "Invoke a matching file-associated .lamp plugin (or built-in GPU provider) on an approved file, or on an entry of stage_info.openedFiles, to produce a typed artifact: 'view_3d', 'view_2d', 'mesh', 'sdf_brick', 'field', or 'buffers'. Returns GPU buffer IDs, metadata, and viewId when a view is opened. The result is recorded in stage_info.openedFiles and returned as `openedFile`: the file's own entry when the file is being loaded (or loaded again with other options), a new in-memory entry under its source when a different kind of artifact is made from it (e.g. an SDF brick from a mesh).",
                 properties: [
-                    "path": ["type": "string", "description": "Input file path within approved roots, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
+                    "path": ["type": "string", "description": "Input file path within approved roots, or the name / id of an entry of stage_info.openedFiles. The id of an in-memory artifact works here: a provider that accepts its kind (sdf_mesh_bake takes a mesh) reads it from its buffers."],
                     "provides": ["type": "string", "enum": ["view_3d", "view_2d", "mesh", "sdf_brick", "field", "buffers"], "description": "Desired artifact kind (defaults to the best matching provider's primary output)."],
                     "bundle": ["type": "string", "description": "Optional specific .lamp bundle name to invoke."],
                     "provider_id": ["type": "string", "description": "Optional specific provider association ID within the bundle."],
-                    "options": ["type": "object", "additionalProperties": true, "description": "Optional provider-specific options (e.g. { resolution: 64 } for sdf_mesh_bake, { colormap: 'ocean' } for field_preview, or custom JSON passed to an adapter .lamp)."],
+                    "options": ["type": "object", "additionalProperties": true, "description": "Optional provider-specific options (e.g. { resolution: 64 } for sdf_mesh_bake, { colormap: 'ocean' } for field_preview, { tolerance: 0.001, max_edge: 0.05, metres: true, mirror_y: false, flip: false, heal: true } for cad_import, or custom JSON passed to an adapter .lamp)."],
                     "id": ["type": "string", "description": "Optional view window ID if opening a view."],
                     "open_view": ["type": "boolean", "description": "Override whether to open a Metal view window (defaults to true for view_3d/view_2d, false for data-only artifacts like sdf_brick/mesh/field/buffers)."],
                     "focus": ["type": "boolean", "description": "Bring opened view window to front (default false)."],
@@ -1715,7 +1715,7 @@ extension StageController {
         let snap = StageWorkspaceSnapshot(
             projectRoots: listUserProjectRoots(),
             pluginPaths: listLoadedLamps().compactMap(\.sourceDirectory),
-            openedFilePaths: listOpenedFiles().map(\.path),
+            openedFilePaths: listOpenedFiles().filter { !$0.isDerived }.map(\.path),
             views: views.allWorkspaceRecords(),
             cameraLinks: views.listCameraLinks(),
             watches: watcher.list()
@@ -1887,12 +1887,14 @@ extension StageController {
     // MARK: - .lamp File Providers
 
     private func handleListFileProviders(_ args: [String: Any]) throws -> StageToolResult {
-        // Providers match on the file name, so an opened file's name or id is enough here.
-        let path = try (args["path"] as? String).map { try openedFile(referencedBy: $0)?.path ?? $0 }
         let ext = args["extension"] as? String
         let provides = args["provides"] as? String
         let bundle = args["bundle"] as? String
-        let items = listFileProviders(path: path, extension: ext, provides: provides, bundle: bundle)
+        // Providers match on the file name, so an opened file's name or id is enough here. A row of the Hub's
+        // list also matches the providers that accept the artifact it holds.
+        let row = try (args["path"] as? String).flatMap { try openedFile(referencedBy: $0) }
+        let items = row.map { listFileProviders(forOpenedFile: $0, provides: provides, bundle: bundle) }
+            ?? listFileProviders(path: args["path"] as? String, extension: ext, provides: provides, bundle: bundle)
         return .json([
             "providers": items.map { $0.toDictionary() },
             "count": items.count,

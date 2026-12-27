@@ -178,16 +178,93 @@ public struct StageLoadedLampSummary: Sendable {
     }
 }
 
+/// What made an artifact row: the provider, the row it was run on and the options it was given.
+public struct StageArtifactDerivation: Sendable, Equatable {
+    /// `id` of the row the artifact was made from.
+    public let sourceId: String
+    public let sourceName: String
+    public let bundle: String
+    public let providerId: String
+    /// `mesh`, `sdf_brick`, `field`, `buffers`, ...
+    public let artifactKind: String
+    /// The options the provider was given, as canonical JSON (`{}` when none).
+    public let optionsJSON: String
+
+    public init(sourceId: String, sourceName: String, bundle: String, providerId: String, artifactKind: String, optionsJSON: String = "{}") {
+        self.sourceId = sourceId
+        self.sourceName = sourceName
+        self.bundle = bundle
+        self.providerId = providerId
+        self.artifactKind = artifactKind
+        self.optionsJSON = optionsJSON
+    }
+}
+
+/// One row of the Stage Hub's file list: a file the user opened, or an artifact made from another row.
+///
+/// The list works like a layer list. Opening a file gives one row, which carries whatever the file was
+/// loaded as (a mesh, an SDF brick, a field). Producing a *different* kind of artifact from a row, such as
+/// an SDF brick baked from a mesh, adds a new row with `derivation` set. That row is held in memory only:
+/// its `path` is the file it descends from, kept for provenance, and it is addressed by `id`.
 public struct StageOpenedFile: Sendable {
     public let id: String
     public let name: String
     public let path: String
-    public let kind: String // "model_3d" | "sdf_brick" | "npy" | "plugin" | "lay" | "binary" | "file"
+    public let kind: String // "model_3d" | "sdf_brick" | "npy" | "field" | "plugin" | "lay" | "binary" | "file"
     public let byteLength: Int
     public let summary: String
     public let bufferIDs: [String: String]
     public let viewId: String?
     public let pluginName: String?
+    /// Set when the row is an artifact made from another row instead of a file on disk.
+    public let derivation: StageArtifactDerivation?
+
+    public init(
+        id: String,
+        name: String,
+        path: String,
+        kind: String,
+        byteLength: Int,
+        summary: String,
+        bufferIDs: [String: String],
+        viewId: String?,
+        pluginName: String?,
+        derivation: StageArtifactDerivation? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.path = path
+        self.kind = kind
+        self.byteLength = byteLength
+        self.summary = summary
+        self.bufferIDs = bufferIDs
+        self.viewId = viewId
+        self.pluginName = pluginName
+        self.derivation = derivation
+    }
+
+    public var isDerived: Bool { derivation != nil }
+
+    /// The triangle buffer of a mesh row: `tris` from a CAD import, `positions` from an `.stl` / `.obj`.
+    public var triangleBufferID: String? { bufferIDs["tris"] ?? bufferIDs["positions"] }
+
+    /// The kind of artifact this row holds in GPU buffers, which a provider can take in place of a file.
+    public var artifactKind: String? {
+        if let derivation { return derivation.artifactKind }
+        switch kind {
+        case "model_3d": return triangleBufferID != nil ? "mesh" : nil
+        case "sdf_brick": return bufferIDs.isEmpty ? nil : "sdf_brick"
+        case "npy", "field": return bufferIDs.isEmpty ? nil : "field"
+        default: return nil
+        }
+    }
+
+    func with(id newId: String) -> StageOpenedFile {
+        StageOpenedFile(
+            id: newId, name: name, path: path, kind: kind, byteLength: byteLength, summary: summary,
+            bufferIDs: bufferIDs, viewId: viewId, pluginName: pluginName, derivation: derivation
+        )
+    }
 
     public func toDictionary() -> [String: Any] {
         var d: [String: Any] = [
@@ -201,6 +278,18 @@ public struct StageOpenedFile: Sendable {
         if !bufferIDs.isEmpty { d["buffers"] = bufferIDs }
         if let viewId { d["viewId"] = viewId }
         if let pluginName { d["pluginName"] = pluginName }
+        if let artifactKind { d["artifactKind"] = artifactKind }
+        if let derivation {
+            d["inMemory"] = true
+            d["derivedFrom"] = derivation.sourceId
+            d["derivedFromName"] = derivation.sourceName
+            d["provider"] = ["bundle": derivation.bundle, "id": derivation.providerId]
+            if derivation.optionsJSON != "{}",
+               let data = derivation.optionsJSON.data(using: .utf8),
+               let options = try? JSONSerialization.jsonObject(with: data) {
+                d["options"] = options
+            }
+        }
         return d
     }
 }
@@ -571,10 +660,41 @@ public final class StageController: @unchecked Sendable {
         return _userProjectRoots
     }
 
+    /// The rows of the Hub's file list in display order: every row is followed by the artifacts made from it.
     public func listOpenedFiles() -> [StageOpenedFile] {
+        listOpenedFileTree().map(\.file)
+    }
+
+    /// `listOpenedFiles()` with each row's depth below the file it descends from (0 for a file).
+    public func listOpenedFileTree() -> [(file: StageOpenedFile, depth: Int)] {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        return _openedFiles
+        let rows = _openedFiles
+        stateLock.unlock()
+        return Self.arrangeOpenedFiles(rows)
+    }
+
+    /// Orders rows so that an artifact follows the row it was made from. An artifact whose source has been
+    /// removed from the list stays, at the top level.
+    static func arrangeOpenedFiles(_ rows: [StageOpenedFile]) -> [(file: StageOpenedFile, depth: Int)] {
+        let ids = Set(rows.map(\.id))
+        func parent(of row: StageOpenedFile) -> String? {
+            guard let source = row.derivation?.sourceId, source != row.id, ids.contains(source) else { return nil }
+            return source
+        }
+        var children: [String: [StageOpenedFile]] = [:]
+        for row in rows {
+            if let source = parent(of: row) { children[source, default: []].append(row) }
+        }
+        var out: [(file: StageOpenedFile, depth: Int)] = []
+        var placed: Set<String> = []
+        func place(_ row: StageOpenedFile, depth: Int) {
+            guard placed.insert(row.id).inserted else { return }
+            out.append((row, depth))
+            for child in children[row.id] ?? [] { place(child, depth: depth + 1) }
+        }
+        for row in rows where parent(of: row) == nil { place(row, depth: 0) }
+        for row in rows { place(row, depth: 0) }  // rows that only reach each other
+        return out
     }
 
     public func addProjectRoot(_ path: String) {
@@ -602,8 +722,26 @@ public final class StageController: @unchecked Sendable {
         let removed = _openedFiles.first { $0.id == id }
         _openedFiles.removeAll { $0.id == id }
         stateLock.unlock()
-        if let r = removed {
+        guard let r = removed else { return }
+        if r.isDerived {
+            // An artifact exists only as this row: removing the row removes it, with the view that shows it.
+            // (Its `path` is its source file's, which stays approved.)
+            if let viewId = r.viewId { _ = views.closeView(id: viewId) }
+            releaseBuffers(Array(r.bufferIDs.values))
+        } else {
             buffers.removeApprovedFile(r.path)
+        }
+    }
+
+    /// Disposes buffers that a row has stopped holding, leaving any that another row still lists.
+    func releaseBuffers(_ ids: [String]) {
+        stateLock.lock()
+        var stillHeld = Set(_openedFiles.flatMap { $0.bufferIDs.values })
+        stateLock.unlock()
+        // A view someone opened on one of these buffers keeps it: a view is never left with nothing to draw.
+        stillHeld.formUnion(views.boundBufferIDs())
+        for id in Set(ids) where !stillHeld.contains(id) {
+            _ = buffers.dispose(id: id)
         }
     }
 
@@ -857,7 +995,7 @@ public final class StageController: @unchecked Sendable {
             let preferredCap = firstDefault.association.provides.contains("view_3d")
                 ? "view_3d"
                 : (firstDefault.association.provides.contains("view_2d") ? "view_2d" : firstDefault.association.provides.first)
-            let out = try await provideFromFile(
+            let provided = try await provideFromFileRecording(
                 path: canon,
                 provides: preferredCap,
                 bundle: firstDefault.bundleName,
@@ -865,28 +1003,20 @@ public final class StageController: @unchecked Sendable {
                 openView: true,
                 focus: true
             )
-            let artKind = (out["artifactKind"] as? String) ?? "file"
-            let fileKind: String = {
-                switch artKind {
-                case "mesh": return "model_3d"
-                case "sdf_brick": return "sdf_brick"
-                default: return "file"
-                }
-            }()
-            let bufMap = (out["buffers"] as? [String: String]) ?? [:]
-            let vid = out["viewId"] as? String
-            let summary = vid != nil
-                ? "\(firstDefault.bundleName).lamp · \(artKind) view open"
-                : "\(firstDefault.bundleName).lamp · \(artKind)"
+            // The provider's result is recorded as the file's own row: the file opened as what it holds.
+            if let row = provided.row, !row.isDerived, row.path == canon {
+                return row
+            }
+            let artKind = (provided.result["artifactKind"] as? String) ?? "file"
             let entry = StageOpenedFile(
                 id: UUID().uuidString.prefix(8).lowercased(),
                 name: name,
                 path: canon,
-                kind: fileKind,
+                kind: "file",
                 byteLength: byteLen,
-                summary: summary,
-                bufferIDs: bufMap,
-                viewId: vid,
+                summary: "\(firstDefault.bundleName).lamp · \(artKind)",
+                bufferIDs: [:],
+                viewId: nil,
                 pluginName: firstDefault.bundleName
             )
             return upsertOpenedFile(entry)
@@ -894,12 +1024,58 @@ public final class StageController: @unchecked Sendable {
         return try openUserFile(canon)
     }
 
-    private func upsertOpenedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
+    /// Adds or replaces the row for a file on disk. A file that is opened again keeps its `id`, so that the
+    /// artifacts made from it stay attached and an agent's reference to it stays valid.
+    func upsertOpenedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
         stateLock.lock()
-        _openedFiles.removeAll { $0.path == entry.path }
-        _openedFiles.insert(entry, at: 0)
+        defer { stateLock.unlock() }
+        let existing = _openedFiles.first { !$0.isDerived && $0.path == entry.path }
+        let row = existing.map { entry.with(id: $0.id) } ?? entry
+        _openedFiles.removeAll { !$0.isDerived && $0.path == entry.path }
+        _openedFiles.insert(row, at: 0)
+        return row
+    }
+
+    /// Replaces a row in place, by `id`, and releases the buffers the new row no longer lists: the row held
+    /// that artifact, and it has been superseded. Returns `entry`, which is added when the row has gone.
+    func replaceOpenedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
+        stateLock.lock()
+        var dropped: [String] = []
+        if let index = _openedFiles.firstIndex(where: { $0.id == entry.id }) {
+            let kept = Set(entry.bufferIDs.values)
+            dropped = _openedFiles[index].bufferIDs.values.filter { !kept.contains($0) }
+            _openedFiles[index] = entry
+        } else {
+            _openedFiles.insert(entry, at: 0)
+        }
         stateLock.unlock()
+        releaseBuffers(dropped)
         return entry
+    }
+
+    /// Adds the row for an artifact made from `source`. Running the same provider with the same options on
+    /// the same row again replaces the earlier result and keeps its `id`.
+    func upsertDerivedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
+        guard let derivation = entry.derivation else { return upsertOpenedFile(entry) }
+        stateLock.lock()
+        let existing = _openedFiles.first { $0.derivation == derivation }
+        let row = existing.map { entry.with(id: $0.id) } ?? entry
+        _openedFiles.removeAll { $0.derivation == derivation }
+        _openedFiles.insert(row, at: 0)
+        stateLock.unlock()
+        if let existing {
+            let kept = Set(row.bufferIDs.values)
+            releaseBuffers(existing.bufferIDs.values.filter { !kept.contains($0) })
+        }
+        return row
+    }
+
+    /// The row of the file at `path`, when the user (or a provider) has opened it.
+    func openedFileRow(forPath path: String) -> StageOpenedFile? {
+        let canon = LamBufferTable.canonicalPath(path)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _openedFiles.first { !$0.isDerived && $0.path == canon }
     }
 
     private func refreshEnvironmentDiscovery() {
@@ -929,6 +1105,7 @@ public final class StageController: @unchecked Sendable {
     - Do not hunt for it with your own shell or file tools (`ls`, `find`, `grep`, your working directory). Your working directory is not the Stage's, and a same-named file on disk may be a different file. An opened file is already loaded: its entry carries GPU buffer IDs and usually an open view you can use directly, and it is readable by these tools even when it lives outside the approved roots.
     - Input `path` arguments (`open_view_mesh`, `load_file`, `load_sdf_brick`, `provide_from_file`, `compile_lay`, `load_plugin`, `watch_path`) accept an opened file's `name`, `id` or full `path`. Output paths must be real paths under the approved roots.
     - If nothing in the session matches, say so and ask the user to open the file in the Hub or add its folder. Do not substitute a file you found yourself.
+    - `openedFiles` works like a layer list. A file is one entry, carrying what it was loaded as: a STEP, IGES or Rhino 3DM file opens as a triangle mesh (`buffers.tris`, 9 `f32` per triangle, in metres). Making a different kind of artifact from an entry with `provide_from_file`, such as an SDF brick baked from a mesh, adds a new entry with `inMemory: true` and `derivedFrom` set to its source's `id`. Such an entry has buffers and no file: pass its `id` to `provide_from_file` to make something further from it, and use its `buffers` with kernels and views directly.
 
     Running physics kernels — read the plugin's guide first:
     - Call `describe_solver()` for the catalog of loaded plugins. Before the first `run_kernel`, `run_batch` or `run_grad` on a bundle, call `describe_solver(bundle='<name>')` and read the guide it returns (the Markdown after the JSON). It is written by the solver's authors and ships inside the plugin: what each kernel means, the order to call them in, buffer layouts, units and sign conventions, a worked example of calls that run, and known pitfalls. Follow it instead of guessing from kernel names. The JSON before it lists each kernel's signature; `describe_solver(bundle='<name>', kernel='<kernel>')` gives one kernel's full typed signature and the struct layouts it uses.
@@ -973,7 +1150,9 @@ public final class StageController: @unchecked Sendable {
             let desc = opened.map { f in
                 let bufs = f.bufferIDs.isEmpty ? "" : " buffers=\(f.bufferIDs)"
                 let view = f.viewId.map { " view=\($0)" } ?? ""
-                return "`\(f.path)` (id \(f.id), \(f.kind): \(f.summary)\(bufs)\(view))"
+                // An artifact made from another row is held in memory: it has a name and an id, not a path.
+                let what = f.derivation.map { "`\(f.name)` (in memory, made from `\($0.sourceName)` by \($0.bundle); " } ?? "`\(f.path)` ("
+                return "\(what)id \(f.id), \(f.kind): \(f.summary)\(bufs)\(view))"
             }.joined(separator: "; ")
             envLines.append("- Files/models opened in Stage Hub: " + desc)
         }
@@ -1015,7 +1194,7 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "stage_info",
-                description: "Start here whenever the user refers to a file, model, hull, brick, plugin or view by name. Returns `openedFiles`: everything the user has opened in the Stage Hub, each with its `id`, `name`, `path`, kind, GPU buffer IDs and view ID. Resolve what the user mentions against this list instead of searching the filesystem, and call it again when they mention something new, since they can open files at any time. Also returns loaded `.lamp` plugins and file providers, open view windows, project and approved file roots, captures, watches, progress, GPU device and the `lam` compiler path.",
+                description: "Start here whenever the user refers to a file, model, hull, brick, plugin or view by name. Returns `openedFiles`: everything the user has opened in the Stage Hub and every artifact made from those files (entries with `derivedFrom`), each with its `id`, `name`, `path`, kind, GPU buffer IDs and view ID. Resolve what the user mentions against this list instead of searching the filesystem, and call it again when they mention something new, since they can open files at any time. Also returns loaded `.lamp` plugins and file providers, open view windows, project and approved file roots, captures, watches, progress, GPU device and the `lam` compiler path.",
                 properties: [:],
                 required: []
             ),
@@ -1548,7 +1727,9 @@ public final class StageController: @unchecked Sendable {
             throw LamHostError.invalidRequest("load_sdf_brick requires 'base_path'")
         }
         // An opened brick is named by its `.json`; a literal base path may omit the extension, so the loader resolves it.
-        let base = try openedFile(referencedBy: basePath)?.path ?? basePath
+        let opened = try openedFile(referencedBy: basePath)
+        if let opened, opened.isDerived { throw Self.notAFile(opened) }
+        let base = opened?.path ?? basePath
         do {
             return .json(try StageBrickLoader.loadTwoLevelBrick(basePath: base, buffers: buffers))
         } catch {
