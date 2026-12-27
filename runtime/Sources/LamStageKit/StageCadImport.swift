@@ -27,10 +27,14 @@ enum StageCadImport {
     /// Reads provider options. Lam Studio's solvers work in metres, so `metres` is on unless it is turned off;
     /// the plugin on its own returns the file's unit.
     static func parseOptions(_ options: [String: Any]) throws -> Options {
+        // A JSON `true` reaches here as an `NSNumber` too, and would read as the number 1.
+        func isBoolean(_ raw: Any) -> Bool {
+            (raw as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false
+        }
         func number(_ keys: String...) throws -> Double? {
             for key in keys {
                 guard let raw = options[key] else { continue }
-                guard let value = (raw as? NSNumber)?.doubleValue, value.isFinite, value >= 0 else {
+                guard !isBoolean(raw), let value = (raw as? NSNumber)?.doubleValue, value.isFinite, value >= 0 else {
                     throw LamHostError.invalidRequest("cad_import option '\(key)' must be a number that is zero or more")
                 }
                 return value
@@ -40,7 +44,7 @@ enum StageCadImport {
         func flag(_ keys: String...) throws -> Bool? {
             for key in keys {
                 guard let raw = options[key] else { continue }
-                guard let value = raw as? Bool else {
+                guard isBoolean(raw), let value = raw as? Bool else {
                     throw LamHostError.invalidRequest("cad_import option '\(key)' must be true or false")
                 }
                 return value
@@ -52,7 +56,8 @@ enum StageCadImport {
         out.relativeTolerance = try number("relative_tolerance", "rel_tol", "relTol") ?? 0
         out.maxEdge = try number("max_edge", "maxEdge") ?? 0
         if let raw = options["flags"] {
-            guard let value = (raw as? NSNumber)?.intValue, (0...15).contains(value) else {
+            guard !isBoolean(raw), let value = (raw as? NSNumber)?.doubleValue,
+                  value.rounded() == value, (0...15).contains(value) else {
                 throw LamHostError.invalidRequest("cad_import option 'flags' must be a whole number from 0 to 15")
             }
             out.flags = Int32(value)
@@ -104,6 +109,7 @@ extension StageController {
         inputPath: String,
         options: [String: Any],
         viewId: String?,
+        rowViewId: String? = nil,
         openView: Bool,
         focus: Bool
     ) async throws -> [String: Any] {
@@ -227,11 +233,17 @@ extension StageController {
                 "summary": summary,
             ]
 
-            // A view of this file that is already open follows the file: it shows what was just imported.
-            let vid = viewId ?? "cad_\(cleanStem)"
-            if openView || views.isOpen(id: vid) {
+            // The view the caller asked for, or the open view of this file's own row, which follows the file.
+            if let vid = resultViewId(requested: viewId, openView: openView, rowViewId: rowViewId, base: "cad_\(cleanStem)", distinctBy: inputPath) {
                 let mesh = try StageMeshLoader.fromTriangleBuffer(bufferID: trisId, label: name, buffers: buffers)
-                let (renderer, _) = try views.openOrGetView(id: vid, title: name, width: 860, height: 640, stealFocus: openView && focus)
+                let renderer: StageViewRenderer
+                do {
+                    (renderer, _) = try views.openOrGetView(id: vid, title: name, width: 860, height: 640, stealFocus: openView && focus)
+                } catch {
+                    // The view never took the mesh, so the normals made for it are still this function's to release.
+                    if mesh.ownsNormalsBuffer { _ = buffers.dispose(id: mesh.normalsBufferID) }
+                    throw error
+                }
                 renderer.setMesh(
                     mesh,
                     hud: StageHudSpec(

@@ -771,6 +771,10 @@ extension StageController {
             ?? chosen.association.provides.first
             ?? "view_3d"
         let shouldOpenView = openView ?? (targetKind == "view_3d" || targetKind == "view_2d")
+        // The view of the row that holds what this provider makes from this input, for a view to follow its own row.
+        let rowView: (String) -> String? = { [self] kind in
+            viewIdOfRow(holding: kind, madeBy: chosen, from: sourceRow, options: options)
+        }
 
         var result: [String: Any]
         switch (chosen.association.strategy, input) {
@@ -801,6 +805,7 @@ extension StageController {
                 targetKind: targetKind,
                 options: options,
                 viewId: viewId,
+                rowView: rowView,
                 openView: shouldOpenView,
                 focus: focus
             )
@@ -857,6 +862,46 @@ extension StageController {
         }
     }
 
+    /// What identifies an artifact of `kind` made from `source` by `provider` with `options`.
+    private static func derivation(
+        of kind: String, from source: StageOpenedFile, by provider: StageResolvedFileProvider, options: [String: Any]
+    ) -> StageArtifactDerivation {
+        StageArtifactDerivation(
+            sourceId: source.id,
+            sourceName: source.name,
+            bundle: provider.bundleName,
+            providerId: provider.association.id,
+            artifactKind: kind,
+            optionsJSON: canonicalJSON(options)
+        )
+    }
+
+    /// The view of the row that holds an artifact of `kind` made by `provider` from `sourceRow`: the row itself
+    /// when it holds that kind, else the artifact row under it. `nil` when there is no such row yet.
+    func viewIdOfRow(
+        holding kind: String, madeBy provider: StageResolvedFileProvider, from sourceRow: StageOpenedFile?, options: [String: Any]
+    ) -> String? {
+        let rows = listOpenedFiles()
+        guard let sourceRow, let source = rows.first(where: { $0.id == sourceRow.id }), let held = source.artifactKind else {
+            return nil
+        }
+        if held == kind { return source.viewId }
+        let made = Self.derivation(of: kind, from: source, by: provider, options: options)
+        return rows.first { $0.derivation == made }?.viewId
+    }
+
+    /// The id of the view a built-in pipeline shows its result in, or `nil` for none.
+    ///
+    /// Asked to open a view, it is the id the caller named, else the view its row already has, else `base`.
+    /// `base` comes from the file's name, so when another row's view has it the id is made distinct by `key`:
+    /// two files of the same name in different folders do not take each other's view.
+    /// Not asked to, it is only the row's own view, if that is open: a view follows its row and no other.
+    func resultViewId(requested: String?, openView: Bool, rowViewId: String?, base: String, distinctBy key: String) -> String? {
+        guard openView else { return rowViewId.flatMap { views.isOpen(id: $0) ? $0 : nil } }
+        if let id = requested ?? rowViewId { return id }
+        return listOpenedFiles().contains { $0.viewId == base } ? base + "_" + Self.shortTag(key) : base
+    }
+
     /// Puts a provider's result in the Hub's file list, the way a GIS puts a tool's output in its layer list.
     ///
     /// - The row the provider ran on adopts the result when the row holds no artifact yet (a file being
@@ -886,14 +931,7 @@ extension StageController {
             ?? "\(provider.bundleName).lamp · \(artifactKind)\(viewId != nil ? " view open" : "")"
 
         if let sourceRow, let held = sourceRow.artifactKind, isData, held != artifactKind {
-            let derivation = StageArtifactDerivation(
-                sourceId: sourceRow.id,
-                sourceName: sourceRow.name,
-                bundle: provider.bundleName,
-                providerId: provider.association.id,
-                artifactKind: artifactKind,
-                optionsJSON: Self.canonicalJSON(options)
-            )
+            let derivation = Self.derivation(of: artifactKind, from: sourceRow, by: provider, options: options)
             let bytes = resultBuffers.values.reduce(0) { $0 + ((try? buffers.info(id: $1))?.byteLength ?? 0) }
             return upsertDerivedFile(StageOpenedFile(
                 id: String(UUID().uuidString.prefix(8)).lowercased(),
@@ -1308,13 +1346,17 @@ extension StageController {
         targetKind: String,
         options: [String: Any],
         viewId: String?,
+        rowView: (String) -> String? = { _ in nil },
         openView: Bool,
         focus: Bool
     ) async throws -> [String: Any] {
         let builtinName = provider.association.builtin ?? provider.association.id
         // The mesh bake is the one pipeline that also takes its input from memory.
         if builtinName == "sdf_mesh_bake" {
-            return try await runBuiltinSdfMeshBake(input: input, targetKind: targetKind, options: options, viewId: viewId, openView: openView, focus: focus)
+            return try await runBuiltinSdfMeshBake(
+                input: input, targetKind: targetKind, options: options, viewId: viewId,
+                rowViewId: rowView(targetKind == "field" ? "field" : "sdf_brick"), openView: openView, focus: focus
+            )
         }
         guard case .file(let inputPath) = input else {
             guard case .artifact(let row) = input else { throw LamHostError.invalidRequest("Provider has no input") }
@@ -1326,7 +1368,9 @@ extension StageController {
         case "sdf_raymarch":
             return try runBuiltinSdfRaymarch(provider: provider, inputPath: inputPath, viewId: viewId, openView: openView, focus: focus)
         case StageCadImport.bundleName:
-            return try await runBuiltinCadImport(inputPath: inputPath, options: options, viewId: viewId, openView: openView, focus: focus)
+            return try await runBuiltinCadImport(
+                inputPath: inputPath, options: options, viewId: viewId, rowViewId: rowView("mesh"), openView: openView, focus: focus
+            )
         default:
             throw LamHostError.invalidRequest("Unknown built-in file provider '\(builtinName)'")
         }
@@ -1520,6 +1564,7 @@ extension StageController {
         targetKind: String,
         options: [String: Any],
         viewId: String?,
+        rowViewId: String? = nil,
         openView: Bool,
         focus: Bool
     ) async throws -> [String: Any] {
@@ -1537,6 +1582,12 @@ extension StageController {
         let cleanStem = String(stem.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }.prefix(24))
         // Each set of options gives its own artifact, so each gets its own view to compare side by side.
         let viewTag = options.isEmpty ? "" : "_" + Self.shortTag(Self.canonicalJSON(options))
+        // What tells this mesh from another of the same name, for a view id of its own.
+        let sourceKey: String
+        switch input {
+        case .file(let path): sourceKey = path
+        case .artifact(let row): sourceKey = row.id
+        }
 
         let taskId = "bake_sdf_\(cleanStem)"
         _ = progress.start(id: taskId, title: "Baking SDF: \(baseName)", detail: "loading mesh…", progress: 0.05)
@@ -1648,9 +1699,8 @@ extension StageController {
                     "triangleCount": nT,
                     "summary": "SDF field · \(nx)×\(ny)×\(nz) · from \(nT) tris",
                 ]
-                // A view of this artifact that is already open follows it.
-                let vid = viewId ?? "sdf_field_\(cleanStem)\(viewTag)"
-                if openView || views.isOpen(id: vid) {
+                // The view the caller asked for, or the open view of this artifact's own row, which follows it.
+                if let vid = resultViewId(requested: viewId, openView: openView, rowViewId: rowViewId, base: "sdf_field_\(cleanStem)\(viewTag)", distinctBy: sourceKey) {
                     let res = try handleOpenViewField([
                         "id": vid,
                         "buffer": finePhiId,
@@ -1878,9 +1928,8 @@ extension StageController {
 
             var result = brick
             result["summary"] = "\(nx)×\(ny)×\(nz) · \(activeCount)/\(bdx * bdy * bdz) active blocks · from \(nT) tris"
-            // A view of this artifact that is already open follows it.
-            let vid = viewId ?? "sdf_\(cleanStem)\(viewTag)"
-            if openView || views.isOpen(id: vid) {
+            // The view the caller asked for, or the open view of this artifact's own row, which follows it.
+            if let vid = resultViewId(requested: viewId, openView: openView, rowViewId: rowViewId, base: "sdf_\(cleanStem)\(viewTag)", distinctBy: sourceKey) {
                 if let rayVid = try openSdfBrickView(brick: brick, title: "\(baseName) · SDF", viewId: vid, focus: openView && focus) {
                     result["viewId"] = rayVid
                 } else {

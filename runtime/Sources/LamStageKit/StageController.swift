@@ -1007,6 +1007,11 @@ public final class StageController: @unchecked Sendable {
             if let row = provided.row, !row.isDerived, row.path == canon {
                 return row
             }
+            // The provider made something of another kind from a file that is already listed, and that has a
+            // row of its own under the file. The file's row stays as it is, with what it holds.
+            if let listed = openedFileRow(forPath: canon) {
+                return listed
+            }
             let artKind = (provided.result["artifactKind"] as? String) ?? "file"
             let entry = StageOpenedFile(
                 id: UUID().uuidString.prefix(8).lowercased(),

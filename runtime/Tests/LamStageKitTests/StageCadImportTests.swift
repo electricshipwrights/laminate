@@ -226,8 +226,25 @@ final class StageCadImportTests: XCTestCase {
         let all = try StageCadImport.parseOptions(["tolerance": 0.002, "relative_tolerance": 1e-4, "max_edge": 0.5, "metres": false, "mirror_y": true, "flip": true, "heal": false])
         XCTAssertEqual(all, StageCadImport.Options(tolerance: 0.002, relativeTolerance: 1e-4, maxEdge: 0.5, flags: 2 | 4 | 8))
         XCTAssertEqual(try StageCadImport.parseOptions(["flags": 3, "metres": false]).flags, 3, "explicit flags win")
-        for bad: [String: Any] in [["tolerance": -1], ["tolerance": "fine"], ["max_edge": Double.nan], ["flags": 16], ["mirror_y": "yes"]] {
+        for bad: [String: Any] in [
+            ["tolerance": -1], ["tolerance": "fine"], ["max_edge": Double.nan], ["flags": 16], ["mirror_y": "yes"],
+            // A number is not a switch, and a switch is not a number.
+            ["tolerance": true], ["flags": true], ["flags": 1.9], ["flags": -1], ["flags": 1e300], ["metres": 1],
+        ] {
             XCTAssertThrowsError(try StageCadImport.parseOptions(bad), "\(bad)")
+        }
+        // The same holds for options as they arrive from an agent, decoded from JSON.
+        func decoded(_ json: String) throws -> [String: Any] {
+            try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        }
+        XCTAssertEqual(
+            try StageCadImport.parseOptions(decoded(#"{"tolerance": 0.5, "max_edge": 2, "flags": 3}"#)),
+            StageCadImport.Options(tolerance: 0.5, relativeTolerance: 0, maxEdge: 2, flags: 3)
+        )
+        XCTAssertEqual(try StageCadImport.parseOptions(decoded(#"{"flags": 2.0}"#)).flags, 2)
+        XCTAssertEqual(try StageCadImport.parseOptions(decoded(#"{"metres": false, "flip": true}"#)).flags, 4)
+        for bad in [#"{"tolerance": true}"#, #"{"flags": false}"#, #"{"flags": 2.5}"#, #"{"heal": 0}"#] {
+            XCTAssertThrowsError(try StageCadImport.parseOptions(decoded(bad)), bad)
         }
         XCTAssertEqual(StageCadImport.describe(length: 2.5e-5, inMetres: true), "25 µm")
         XCTAssertEqual(StageCadImport.describe(length: 0.0125, inMetres: true), "12.5 mm")
@@ -450,6 +467,132 @@ final class StageCadImportTests: XCTestCase {
         XCTAssertLessThan(centre.blueComponent, 0.2, "\(centre)")
     }
 
+    func testAViewFollowsItsOwnRowAndNoOther() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+        try controller.loader.registerStaticBundle(descriptor: CadStandIn.descriptor, metalSource: "")
+        for (bundle, source) in [("sdf_mesh_bake", CadStandIn.bakeSource), ("sdf_raymarch", CadStandIn.raymarchSource)] {
+            let compiled = await controller.callTool(name: "compile_lay", arguments: ["bundle": bundle, "source": source])
+            XCTAssertFalse(compiled.isError, compiled.content.first?.text ?? "")
+        }
+        func bound(_ view: String) throws -> Set<String> { try controller.views.renderer(id: view).boundBufferIDs() }
+        func tris(_ rowId: String) throws -> String {
+            try XCTUnwrap(controller.listOpenedFiles().first { $0.id == rowId }?.triangleBufferID)
+        }
+
+        // Two files of the same name, in different folders.
+        var paths: [String] = []
+        for folder in ["a", "b"] {
+            let dir = tmp.appendingPathComponent(folder, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("hull.step")
+            try Data("ISO-10303-21; stand-in \(folder)".utf8).write(to: file)
+            paths.append(file.path)
+        }
+        let first = try await controller.openUserFileAsync(paths[0])
+        XCTAssertEqual(first.viewId, "cad_hull")
+        let firstTris = try tris(first.id)
+
+        // 1. Importing the other one without a view leaves the first one's view alone.
+        let quiet = try json(await controller.callTool(name: "provide_from_file", arguments: ["path": paths[1], "provides": "mesh"]))
+        XCTAssertNil(quiet["viewId"])
+        let second = try XCTUnwrap(quiet["openedFile"] as? [String: Any])
+        let secondId = try XCTUnwrap(second["id"] as? String)
+        XCTAssertNotEqual(secondId, first.id)
+        XCTAssertNil(second["viewId"])
+        XCTAssertEqual(try bound("cad_hull").contains(firstTris), true, "the first file's view still shows the first file")
+
+        // 2. Opening the other one gives it a view of its own, not the first one's.
+        let shown = try await controller.openUserFileAsync(paths[1])
+        XCTAssertEqual(shown.id, secondId)
+        let secondView = try XCTUnwrap(shown.viewId)
+        XCTAssertNotEqual(secondView, "cad_hull")
+        XCTAssertTrue(secondView.hasPrefix("cad_hull_"), secondView)
+        XCTAssertTrue(try bound("cad_hull").contains(firstTris))
+        XCTAssertTrue(try bound(secondView).contains(try tris(secondId)))
+        let reopened = try await controller.openUserFileAsync(paths[1])
+        XCTAssertEqual(reopened.viewId, secondView, "and keeps it when it is opened again")
+
+        // 3. A row shown in a view the caller named is followed there, wherever its file name would point.
+        let named = try json(await controller.callTool(name: "provide_from_file", arguments: ["path": first.id, "id": "my_view"]))
+        XCTAssertEqual(named["viewId"] as? String, "my_view")
+        XCTAssertEqual((named["openedFile"] as? [String: Any])?["viewId"] as? String, "my_view")
+        let again = try json(await controller.callTool(name: "provide_from_file", arguments: [
+            "path": first.id, "provides": "mesh", "options": ["mirror_y": true],
+        ]))
+        XCTAssertEqual(again["viewId"] as? String, "my_view")
+        XCTAssertTrue(try bound("my_view").contains(try tris(first.id)), "the row's view shows the row's new mesh")
+        XCTAssertEqual(again["triangleCount"] as? Int, 8)
+
+        // 4. The same goes for an artifact row: its view follows it when it is made again without a view.
+        let brick = try json(await controller.callTool(name: "provide_from_file", arguments: [
+            "path": first.id, "bundle": "sdf_mesh_bake", "provides": "view_3d", "id": "brick_view",
+        ]))
+        XCTAssertEqual(brick["viewId"] as? String, "brick_view")
+        let rebaked = try json(await controller.callTool(name: "provide_from_file", arguments: [
+            "path": first.id, "bundle": "sdf_mesh_bake", "provides": "sdf_brick",
+        ]))
+        XCTAssertEqual(rebaked["viewId"] as? String, "brick_view")
+        let pool = try XCTUnwrap((rebaked["buffers"] as? [String: String])?["pool"])
+        XCTAssertTrue(try bound("brick_view").contains(pool))
+        //    A brick from the other file's mesh, with the same options, is another artifact with no view yet.
+        let other = try json(await controller.callTool(name: "provide_from_file", arguments: [
+            "path": secondId, "bundle": "sdf_mesh_bake", "provides": "sdf_brick",
+        ]))
+        XCTAssertNil(other["viewId"])
+        XCTAssertTrue(try bound("brick_view").contains(pool))
+    }
+
+    func testOpeningAFileAgainKeepsWhatItsRowHolds() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+
+        // A field, opened as a field.
+        let values: [Float] = [0, 1, 2, 3]
+        let npy = tmp.appendingPathComponent("eta.npy")
+        try StageNpy.encode(bytes: values.withUnsafeBufferPointer { Data(buffer: $0) }, dtype: "f32", shape: [2, 2]).write(to: npy)
+        let opened = try await controller.openUserFileAsync(npy.path)
+        XCTAssertEqual(opened.artifactKind, "field")
+        XCTAssertFalse(opened.bufferIDs.isEmpty)
+
+        // A plugin arrives whose provider runs on open for .npy files and makes a mesh from them.
+        let lamp = tmp.appendingPathComponent("npy_mesher.lamp", isDirectory: true)
+        let bin = lamp.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let script = """
+        #!/bin/sh
+        set -e
+        printf 'v 0 0 0\\nv 1 0 0\\nv 0 1 0\\nf 1 2 3\\n' > "$LAM_OUT_DIR/tri.obj"
+        printf '{"kind":"mesh","path":"tri.obj"}\\n'
+        """
+        let exec = bin.appendingPathComponent("mesh.sh")
+        try script.write(to: exec, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exec.path)
+        let manifest: [String: Any] = [
+            "schemaVersion": 1, "kind": "file_provider", "bundleName": "npy_mesher",
+            "fileAssociations": [[
+                "id": "mesh_npy", "label": "Mesh from field", "extensions": ["npy"], "provides": ["mesh"],
+                "strategy": "adapter", "adapter": "bin/mesh.sh", "defaultForOpen": true, "priority": 100,
+            ]],
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: lamp.appendingPathComponent("manifest.json"))
+        let loaded = await controller.callTool(name: "load_plugin", arguments: ["path": lamp.path])
+        XCTAssertFalse(loaded.isError, loaded.content.first?.text ?? "")
+
+        // Opening the file again runs it. The mesh is a row under the file, and the file's row still holds the field.
+        let again = try await controller.openUserFileAsync(npy.path)
+        XCTAssertEqual(again.id, opened.id)
+        XCTAssertEqual(again.artifactKind, "field")
+        XCTAssertEqual(again.bufferIDs, opened.bufferIDs)
+        let tree = controller.listOpenedFileTree()
+        XCTAssertEqual(tree.map(\.depth), [0, 1])
+        XCTAssertEqual(tree.first?.file.id, opened.id)
+        XCTAssertEqual(tree.last?.file.artifactKind, "mesh")
+        XCTAssertEqual(tree.last?.file.derivation?.sourceId, opened.id)
+    }
+
     @MainActor
     func testTheHubListsAnArtifactUnderItsFile() async throws {
         let tmp = try makeTempDir()
@@ -473,10 +616,10 @@ final class StageCadImportTests: XCTestCase {
         defer { hub.window.close() }
         hub.refreshNow(force: true)
         func labels(in view: NSView) -> [String] {
-            (view as? NSTextField).map { [$0.stringValue] } ?? [] + view.subviews.flatMap { labels(in: $0) }
+            ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap { labels(in: $0) }
         }
         func buttons(in view: NSView) -> [String] {
-            (view as? NSButton).map { [$0.title] } ?? [] + view.subviews.flatMap { buttons(in: $0) }
+            ((view as? NSButton).map { [$0.title] } ?? []) + view.subviews.flatMap { buttons(in: $0) }
         }
         let content = try XCTUnwrap(hub.window.contentView)
         let text = labels(in: content)
