@@ -651,6 +651,11 @@ public final class StageController: @unchecked Sendable {
         }
 
         buffers.approveFile(canon)
+        // A `.lay` is compiled together with the guide beside it (`<stem>.guide.md`), so approve that sibling too
+        if ext == "lay" {
+            let guidePath = url.deletingPathExtension().path + StagePluginGuide.sourceSuffix
+            if fm.fileExists(atPath: guidePath) { buffers.approveFile(guidePath) }
+        }
         let attrs = try? fm.attributesOfItem(atPath: canon)
         let byteLen = (attrs?[.size] as? NSNumber)?.intValue ?? 0
 

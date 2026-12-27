@@ -62,7 +62,9 @@ public struct StagePluginGuide: Sendable {
     }
 
     public static func parse(_ text: String, bundle: String, path: String) -> StagePluginGuide {
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        var normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        // A UTF-8 byte order mark would hide the opening `---` of the front matter
+        if normalized.unicodeScalars.first == "\u{FEFF}" { normalized.unicodeScalars.removeFirst() }
         let (meta, body) = splitFrontMatter(normalized)
         let markdown = body.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = meta["title"].flatMap(nonEmpty) ?? firstHeading(in: markdown) ?? bundle
@@ -112,6 +114,10 @@ public struct StagePluginGuide: Sendable {
             var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             if value.count >= 2, let q = value.first, q == "\"" || q == "'", value.last == q {
                 value = String(value.dropFirst().dropLast())
+                // Only a double-quoted value has escapes: `\"` and `\\`
+                if q == "\"" {
+                    value = value.replacingOccurrences(of: #"\\(["\\])"#, with: "$1", options: .regularExpression)
+                }
             }
             if !key.isEmpty { meta[key] = value }
         }
@@ -119,8 +125,15 @@ public struct StagePluginGuide: Sendable {
     }
 
     private static func firstHeading(in markdown: String) -> String? {
-        for line in markdown.components(separatedBy: "\n") where line.hasPrefix("# ") {
-            return nonEmpty(String(line.dropFirst(2)))
+        var inFence = false
+        for line in markdown.components(separatedBy: "\n") {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                inFence.toggle()
+                continue
+            }
+            if !inFence, line.hasPrefix("# ") {
+                return nonEmpty(String(line.dropFirst(2)))
+            }
         }
         return nil
     }

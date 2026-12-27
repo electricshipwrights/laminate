@@ -662,7 +662,8 @@ public enum StageSolverGuides {
                             structsOut[sName] = ["kind": sMeta.kind, "bytes": sMeta.metalSize, "elem": elem, "len": len]
                         }
                     }
-                    out["structs"] = structsOut
+                    // Narrowed to kernels that use no struct types, there is nothing to list.
+                    if oneKernel == nil || !structsOut.isEmpty { out["structs"] = structsOut }
                 }
             } else if let s = shaderLamps.shaderLamp(named: name) {
                 out["loaded"] = true

@@ -2063,6 +2063,7 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertNil(oneGuide["markdownFollows"])
         XCTAssertEqual(oneGuide["title"] as? String, "Wave Energy Test Solver")
         XCTAssertNil((one["structs"] as? [String: Any])?[pairName], "energy does not use the point pair type")
+        XCTAssertNil(one["structs"], "and with no struct types to list there is no empty `structs` object")
         let other = try parseJSONText(await controller.callTool(
             name: "describe_solver", arguments: ["bundle": "wave_energy", "kernel": "test.wave_energy.moment"]
         ))
@@ -2071,6 +2072,7 @@ final class LamStageKitTests: XCTestCase {
             name: "describe_solver", arguments: ["bundle": "wave_energy", "kernel": "nope"]
         ))
         XCTAssertEqual((missing["kernels"] as? [[String: Any]])?.count, 0)
+        XCTAssertNil(missing["structs"])
         let kernelNote = try XCTUnwrap(missing["kernelNote"] as? String)
         XCTAssertTrue(kernelNote.contains("energy, moment"), kernelNote)
 
@@ -2119,6 +2121,36 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertNotNil(bareKernels.first?["grad"])
         XCTAssertNotNil(bareObj["structs"])
         XCTAssertNil(bareObj["signatureNote"])
+
+        // A `.lay` opened in the Hub from outside the approved roots still brings the guide beside it. The guide
+        // starts with a byte order mark, which must not hide its front matter. (~/.cache is outside StageConfig's
+        // default temp roots.)
+        let openedDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache", isDirectory: true)
+            .appendingPathComponent("lam_stage_guide_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: openedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: openedDir) }
+        let openedLay = openedDir.appendingPathComponent("opened_wave.lay")
+        try laySrc.replacingOccurrences(of: "test.wave_energy", with: "test.opened_wave").write(to: openedLay, atomically: true, encoding: .utf8)
+        try ("\u{FEFF}" + guideSrc).write(to: openedDir.appendingPathComponent("opened_wave.guide.md"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try controller.buffers.resolveApprovedPath(openedLay.path))
+        try controller.openUserFile(openedLay.path)
+        let openedComp = await controller.callTool(name: "compile_lay", arguments: ["bundle": "opened_wave", "path": "opened_wave.lay"])
+        XCTAssertFalse(openedComp.isError, openedComp.content.first?.text ?? "")
+        let openedGuide = try parseJSONText(await controller.callTool(name: "describe_solver", arguments: ["bundle": "opened_wave"]))["guide"] as? [String: Any]
+        XCTAssertEqual(openedGuide?["source"] as? String, "plugin", "the guide beside an opened .lay is bundled")
+        XCTAssertEqual(openedGuide?["title"] as? String, "Wave Energy Test Solver")
+
+        // Parsing: a `# comment` inside a code fence is not the title, and only a double-quoted value is unescaped.
+        let fenced = StagePluginGuide.parse("Intro.\n\n```sh\n# not the title\n```\n\n# Real Title\n", bundle: "b", path: "")
+        XCTAssertEqual(fenced.title, "Real Title")
+        let quoted = StagePluginGuide.parse(
+            "\u{FEFF}---\ntitle: \"The \\\"Fast\\\" Solver \\\\ v2\"\nsummary: 'left \\\"as is\\\"'\n---\n\n# Heading\n",
+            bundle: "b", path: ""
+        )
+        XCTAssertEqual(quoted.title, "The \"Fast\" Solver \\ v2")
+        XCTAssertEqual(quoted.summary, "left \\\"as is\\\"")
+        XCTAssertEqual(quoted.markdown, "# Heading")
 
         // 6. MCP resources: in-process, then through the GUI socket that `lam-stage mcp` proxies to.
         func checkResources(_ mcp: StageMCPServer, _ label: String) async throws {
