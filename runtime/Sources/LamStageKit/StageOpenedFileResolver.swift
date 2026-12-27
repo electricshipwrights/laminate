@@ -84,7 +84,11 @@ extension StageController {
 
         var parts: [String] = []
         let wantedName = URL(fileURLWithPath: ref).lastPathComponent.lowercased()
-        let sameName = opened.filter { $0.name.lowercased() == wantedName }
+        var sameName = opened.filter { $0.name.lowercased() == wantedName }
+        if sameName.isEmpty {
+            // `/wrong/dir/mini_hull` still points at an opened `mini_hull.json`
+            sameName = opened.filter { $0.name.lowercased().hasPrefix(wantedName + ".") }
+        }
         if sameName.count == 1, let match = sameName.first {
             parts.append("Did you mean the opened file `\(match.name)` (id \(match.id)) at `\(match.path)`?")
         }
