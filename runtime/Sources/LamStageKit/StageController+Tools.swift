@@ -223,7 +223,7 @@ extension StageController {
                 name: "unwatch_path",
                 description: "Stop watching a specific path, or stop all active file watches if path is omitted.",
                 properties: [
-                    "path": ["type": "string"],
+                    "path": ["type": "string", "description": "Watched path, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
                 ],
                 required: []
             ),
@@ -400,7 +400,7 @@ extension StageController {
                 name: "load_workspace",
                 description: "Restore a previously saved .lamstage.json workspace file.",
                 properties: [
-                    "path": ["type": "string", "description": "Path to .lamstage.json file."],
+                    "path": ["type": "string", "description": "Path to .lamstage.json file, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
                 ],
                 required: ["path"]
             ),
@@ -425,7 +425,7 @@ extension StageController {
         case "open_view_diff": return try handleOpenViewDiff(args)
         case "benchmark_kernel": return try await handleBenchmarkKernel(args)
         case "watch_path": return try handleWatchPath(args)
-        case "unwatch_path": return handleUnwatchPath(args)
+        case "unwatch_path": return try handleUnwatchPath(args)
         case "list_watches": return .json(["watches": watcher.list().map { $0.toDictionary() }])
         case "describe_solver": return handleDescribeSolver(args)
         case "open_view_field": return try handleOpenViewField(args)
@@ -435,7 +435,7 @@ extension StageController {
         case "run_grad": return try await handleRunGrad(args)
         case "destroy_tape": return try handleDestroyTape(args)
         case "export_stl": return try handleExportSTL(args)
-        case "list_file_providers": return handleListFileProviders(args)
+        case "list_file_providers": return try handleListFileProviders(args)
         case "provide_from_file": return try await handleProvideFromFile(args)
         case "save_workspace": return try handleSaveWorkspace(args)
         case "load_workspace": return try await handleLoadWorkspace(args)
@@ -1612,7 +1612,11 @@ extension StageController {
         _ = progress.start(id: tid, title: "Auto-reloading \(name)", detail: entry.kind)
         do {
             // Re-verify sandbox approval on every reload (in case the user revoked a root/file).
-            let approvedPath = try buffers.resolveApprovedPath(entry.path)
+            // A `.lamp` bundle opened in the Hub is a directory, which is loaded without being approved, so a
+            // watched path also passes for as long as it is one of the opened files.
+            let approvedPath = listOpenedFiles().contains { $0.path == entry.path }
+                ? entry.path
+                : (try buffers.resolveApprovedPath(entry.path))
             switch entry.kind {
             case "lay":
                 let bName = entry.bundleName ?? URL(fileURLWithPath: approvedPath).deletingPathExtension().lastPathComponent
@@ -1685,8 +1689,11 @@ extension StageController {
         return .json(["watching": entry.toDictionary()])
     }
 
-    private func handleUnwatchPath(_ args: [String: Any]) -> StageToolResult {
-        let count = watcher.unwatch(path: args["path"] as? String)
+    private func handleUnwatchPath(_ args: [String: Any]) throws -> StageToolResult {
+        // `watch_path` registers an opened file's real path, so its name or id has to resolve here too. Any other
+        // path is passed through unchecked, so a watch can be removed after its file or approval is gone.
+        let path = try (args["path"] as? String).map { try openedFile(referencedBy: $0)?.path ?? $0 }
+        let count = watcher.unwatch(path: path)
         return .json(["removed": count])
     }
 
@@ -1868,9 +1875,9 @@ extension StageController {
 
     // MARK: - .lamp File Providers
 
-    private func handleListFileProviders(_ args: [String: Any]) -> StageToolResult {
+    private func handleListFileProviders(_ args: [String: Any]) throws -> StageToolResult {
         // Providers match on the file name, so an opened file's name or id is enough here.
-        let path = (args["path"] as? String).map { (try? openedFile(referencedBy: $0))?.path ?? $0 }
+        let path = try (args["path"] as? String).map { try openedFile(referencedBy: $0)?.path ?? $0 }
         let ext = args["extension"] as? String
         let provides = args["provides"] as? String
         let bundle = args["bundle"] as? String

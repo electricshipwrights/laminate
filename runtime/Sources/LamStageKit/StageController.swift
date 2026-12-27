@@ -1113,7 +1113,7 @@ public final class StageController: @unchecked Sendable {
                 properties: [
                     "bundle": ["type": "string", "description": "Plugin bundle name (e.g. 'wave_field' or 'hull_slice')."],
                     "msl": ["type": "string", "description": "Metal Shading Language compute shader source (mutually exclusive with metallib_path)."],
-                    "metallib_path": ["type": "string", "description": "Path to an existing precompiled .metallib binary (mutually exclusive with msl)."],
+                    "metallib_path": ["type": "string", "description": "Path to an existing precompiled .metallib binary, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles) (mutually exclusive with msl)."],
                     "entry": ["type": "string", "description": "Compute kernel entry function name (default 'shade')."],
                     "raw": ["type": "boolean", "description": "If true, do not prepend standard LamPaneFrame prelude."],
                     "uniforms": ["type": "array", "items": ["type": "number"], "description": "Optional default float32 uniforms stored in the .lamp manifest."],
