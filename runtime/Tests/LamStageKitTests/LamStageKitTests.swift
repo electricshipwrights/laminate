@@ -386,6 +386,135 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertNotNil(bufs["pool"])
         XCTAssertNotNil(bufs["slots"])
         XCTAssertNotNil(bufs["coarse"])
+
+        // Once the brick is opened in the Hub, its bare name is enough for load_sdf_brick
+        let opened = try controller.openUserFile(base + ".json")
+        XCTAssertEqual(opened.kind, "sdf_brick")
+        let byName = await controller.callTool(name: "load_sdf_brick", arguments: ["base_path": "mini_hull"])
+        XCTAssertFalse(byName.isError, byName.content.first?.text ?? "")
+        XCTAssertEqual(try parseJSONText(byName)["name"] as? String, "mini_hull")
+    }
+
+    func testOpenedFilesResolveByNameOrIdAndFailedPathsPointBackAtThem() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Keep these outside /tmp and NSTemporaryDirectory() so StageConfig's default temp roots don't cover them
+        let cacheBase = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache", isDirectory: true)
+        let openedDir = cacheBase.appendingPathComponent("lam_stage_opened_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let elsewhereDir = cacheBase.appendingPathComponent("lam_stage_elsewhere_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: openedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: elsewhereDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: openedDir)
+            try? FileManager.default.removeItem(at: elsewhereDir)
+        }
+
+        let stlSrc = """
+        solid prism
+          facet normal 0 0 1
+            outer loop
+              vertex -1 -1 0
+              vertex  1 -1 0
+              vertex  0  1 0.5
+            endloop
+          endfacet
+        endsolid prism
+        """
+        let stlPath = openedDir.appendingPathComponent("prism.stl").path
+        try stlSrc.write(to: URL(fileURLWithPath: stlPath), atomically: true, encoding: .utf8)
+        // A different file with the same name that the user did NOT open
+        let decoyStlPath = elsewhereDir.appendingPathComponent("prism.stl").path
+        try stlSrc.write(to: URL(fileURLWithPath: decoyStlPath), atomically: true, encoding: .utf8)
+
+        var samples: [Float] = [1, 2, 3, 4, 5, 6]
+        let npyPath = openedDir.appendingPathComponent("wave.npy").path
+        try StageNpy.encode(bytes: Data(bytes: &samples, count: samples.count * 4), dtype: "f32", shape: [2, 3])
+            .write(to: URL(fileURLWithPath: npyPath))
+
+        let startDir = tmp.appendingPathComponent("start", isDirectory: true)
+        try FileManager.default.createDirectory(at: startDir, withIntermediateDirectories: true)
+        let controller = try StageController(config: StageConfig(allowRoots: [startDir.path], cacheDir: tmp))
+
+        // 1. Nothing opened yet: an unapproved path fails and tells the agent to ask the user, not to search
+        let beforeOpen = await controller.callTool(name: "load_file", arguments: ["path": npyPath])
+        XCTAssertTrue(beforeOpen.isError)
+        let beforeText = try XCTUnwrap(beforeOpen.content.first?.text)
+        XCTAssertTrue(beforeText.contains("outside approved roots"), beforeText)
+        XCTAssertTrue(beforeText.contains("No files are open in the Stage Hub"), beforeText)
+        XCTAssertTrue(beforeText.contains("ask the user to open it"), beforeText)
+
+        let openedStl = try controller.openUserFile(stlPath)
+        let openedNpy = try controller.openUserFile(npyPath)
+        let canonStl = LamBufferTable.canonicalPath(stlPath)
+
+        // 2. An opened file resolves by exact name, by name without extension (case-insensitive), and by id
+        let byName = await controller.callTool(name: "open_view_mesh", arguments: ["path": "prism.stl", "id": "by_name"])
+        XCTAssertFalse(byName.isError, byName.content.first?.text ?? "")
+        XCTAssertEqual(try parseJSONText(byName)["triangleCount"] as? Int, 1)
+
+        let byStem = await controller.callTool(name: "open_view_mesh", arguments: ["path": "PRISM", "id": "by_stem"])
+        XCTAssertFalse(byStem.isError, byStem.content.first?.text ?? "")
+
+        let byId = await controller.callTool(name: "load_file", arguments: ["path": openedNpy.id])
+        XCTAssertFalse(byId.isError, byId.content.first?.text ?? "")
+        let byIdJson = try parseJSONText(byId)
+        XCTAssertEqual(byIdJson["dtype"] as? String, "f32")
+        XCTAssertEqual(byIdJson["shape"] as? [Int], [2, 3])
+
+        let providers = await controller.callTool(name: "list_file_providers", arguments: ["path": openedStl.id])
+        XCTAssertFalse(providers.isError, providers.content.first?.text ?? "")
+        XCTAssertEqual(try controller.resolveInputPath("prism.stl"), canonStl)
+
+        // 3. A same-named file the user did not open is never substituted; the error points at the opened one
+        let decoy = await controller.callTool(name: "open_view_mesh", arguments: ["path": decoyStlPath, "id": "decoy"])
+        XCTAssertTrue(decoy.isError)
+        let decoyText = try XCTUnwrap(decoy.content.first?.text)
+        XCTAssertTrue(decoyText.contains("outside approved roots"), decoyText)
+        XCTAssertTrue(decoyText.contains("Did you mean the opened file `prism.stl` (id \(openedStl.id)) at `\(canonStl)`"), decoyText)
+        XCTAssertTrue(decoyText.contains("`wave.npy` (id \(openedNpy.id), npy:"), decoyText)
+        XCTAssertFalse(controller.views.listSummaries().map(\.id).contains("decoy"))
+
+        // 4. An approved path with nothing at it also lists the opened files
+        let missing = await controller.callTool(name: "load_file", arguments: [
+            "path": startDir.appendingPathComponent("nope.npy").path,
+        ])
+        XCTAssertTrue(missing.isError)
+        let missingText = try XCTUnwrap(missing.content.first?.text)
+        XCTAssertTrue(missingText.contains("No file at"), missingText)
+        XCTAssertTrue(missingText.contains("Files opened in the Stage Hub: "), missingText)
+
+        // 5. An ambiguous bare name is rejected with the candidates; the exact name still works
+        let objPath = openedDir.appendingPathComponent("prism.obj").path
+        try "v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3\n".write(to: URL(fileURLWithPath: objPath), atomically: true, encoding: .utf8)
+        let openedObj = try controller.openUserFile(objPath)
+        let ambiguous = await controller.callTool(name: "open_view_mesh", arguments: ["path": "prism", "id": "ambiguous"])
+        XCTAssertTrue(ambiguous.isError)
+        let ambiguousText = try XCTUnwrap(ambiguous.content.first?.text)
+        XCTAssertTrue(ambiguousText.contains("matches 2 files opened in the Stage Hub"), ambiguousText)
+        XCTAssertTrue(ambiguousText.contains(openedStl.id) && ambiguousText.contains(openedObj.id), ambiguousText)
+        let exact = await controller.callTool(name: "open_view_mesh", arguments: ["path": "prism.obj", "id": "exact"])
+        XCTAssertFalse(exact.isError, exact.content.first?.text ?? "")
+
+        // 6. Output paths are never matched against opened files (that would overwrite the user's file)
+        XCTAssertThrowsError(try controller.buffers.resolveApprovedPath(decoyStlPath))
+
+        // 7. The instructions and stage_info description send the agent to the opened-file list first
+        XCTAssertTrue(StageController.mcpInstructions.contains("look in the session, not on the filesystem"))
+        let dynamic = controller.dynamicMcpInstructions()
+        let openedLine = try XCTUnwrap(dynamic.range(of: "- Files/models opened in Stage Hub: "))
+        let gpuLine = try XCTUnwrap(dynamic.range(of: "- GPU: "))
+        XCTAssertLessThan(openedLine.lowerBound, gpuLine.lowerBound)
+        XCTAssertTrue(dynamic.contains("id \(openedStl.id)"))
+        let stageInfoDef = try XCTUnwrap(StageController.toolDefinitions().first { $0["name"] as? String == "stage_info" })
+        let stageInfoDesc = try XCTUnwrap(stageInfoDef["description"] as? String)
+        XCTAssertTrue(stageInfoDesc.hasPrefix("Start here whenever the user refers to a file"))
+        XCTAssertTrue(stageInfoDesc.contains("`openedFiles`"))
+
+        // 8. Closing a file in the Hub removes it from name resolution again
+        controller.removeOpenedFile(id: openedNpy.id)
+        let afterClose = await controller.callTool(name: "load_file", arguments: ["path": "wave.npy"])
+        XCTAssertTrue(afterClose.isError)
     }
 
     func testSessionCodeRegistryAndConnectStageSwitching() async throws {

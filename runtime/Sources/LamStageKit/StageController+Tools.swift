@@ -211,7 +211,7 @@ extension StageController {
                 name: "watch_path",
                 description: "Watch a .lay source file, .lamp plugin directory, .stl/.obj 3D mesh, or .npy/.bin data file and automatically recompile/reload/re-render on save.",
                 properties: [
-                    "path": ["type": "string", "description": "Path to watch within approved roots."],
+                    "path": ["type": "string", "description": "Path to watch within approved roots, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
                     "bundle": ["type": "string", "description": "Bundle name when watching a .lay source file."],
                     "buffer_id": ["type": "string", "description": "Existing GPU buffer ID to update in-place when watching a .npy/.bin file."],
                     "dtype": ["type": "string", "description": "Element dtype when watching a raw .bin file."],
@@ -364,7 +364,7 @@ extension StageController {
                 name: "list_file_providers",
                 description: "List all file-type associations and typed artifact providers registered by loaded .lamp plugins and built-in handlers (e.g. .stl/.obj -> sdf_brick via sdf_mesh_bake, .sdf.json -> 3D raymarch via sdf_raymarch, .npy -> field, or custom adapter/shader .lamp plugins).",
                 properties: [
-                    "path": ["type": "string", "description": "Optional file path to list only matching providers ranked best-first."],
+                    "path": ["type": "string", "description": "Optional file path, or the name / id of a file opened in the Stage Hub, to list only matching providers ranked best-first."],
                     "extension": ["type": "string", "description": "Optional extension filter (e.g. 'stl', 'hull.json', 'npy')."],
                     "provides": ["type": "string", "enum": ["view_3d", "view_2d", "mesh", "sdf_brick", "field", "buffers"], "description": "Optional artifact capability filter."],
                     "bundle": ["type": "string", "description": "Optional .lamp bundle name filter."],
@@ -375,7 +375,7 @@ extension StageController {
                 name: "provide_from_file",
                 description: "Invoke a matching file-associated .lamp plugin (or built-in GPU provider) on an approved file to produce a typed artifact: 'view_3d', 'view_2d', 'mesh', 'sdf_brick', 'field', or 'buffers'. Returns GPU buffer IDs, metadata, and viewId when a view is opened.",
                 properties: [
-                    "path": ["type": "string", "description": "Input file path within approved roots or opened files."],
+                    "path": ["type": "string", "description": "Input file path within approved roots, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
                     "provides": ["type": "string", "enum": ["view_3d", "view_2d", "mesh", "sdf_brick", "field", "buffers"], "description": "Desired artifact kind (defaults to the best matching provider's primary output)."],
                     "bundle": ["type": "string", "description": "Optional specific .lamp bundle name to invoke."],
                     "provider_id": ["type": "string", "description": "Optional specific provider association ID within the bundle."],
@@ -1661,7 +1661,7 @@ extension StageController {
         guard let path = args["path"] as? String else {
             throw LamHostError.invalidRequest("watch_path requires 'path'")
         }
-        let resolved = try buffers.resolveApprovedPath(path)
+        let resolved = try resolveInputPath(path, mustExist: false)
         let ext = URL(fileURLWithPath: resolved).pathExtension.lowercased()
         let kind: String
         if ext == "lay" {
@@ -1861,7 +1861,7 @@ extension StageController {
         guard let path = args["path"] as? String else {
             throw LamHostError.invalidRequest("load_workspace requires 'path'")
         }
-        let resolved = try buffers.resolveApprovedPath(path)
+        let resolved = try resolveInputPath(path)
         let summary = try await loadWorkspace(from: resolved, trustWorkspaceFile: false)
         return .json(summary.toDictionary())
     }
@@ -1869,7 +1869,8 @@ extension StageController {
     // MARK: - .lamp File Providers
 
     private func handleListFileProviders(_ args: [String: Any]) -> StageToolResult {
-        let path = args["path"] as? String
+        // Providers match on the file name, so an opened file's name or id is enough here.
+        let path = (args["path"] as? String).map { (try? openedFile(referencedBy: $0))?.path ?? $0 }
         let ext = args["extension"] as? String
         let provides = args["provides"] as? String
         let bundle = args["bundle"] as? String
