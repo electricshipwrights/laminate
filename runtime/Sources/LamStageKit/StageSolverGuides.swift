@@ -665,6 +665,11 @@ public enum StageSolverGuides {
 
     ## Core Agent Workflows
 
+    ### 0. Find What the User Mentions in the Session
+    - When the user names a file, model, hull, brick or plugin, call `stage_info` and resolve it against `openedFiles` (then `plugins`, `views`, `list_buffers`). Do not search the filesystem for it.
+    - Opened files are already loaded: each entry carries GPU buffer IDs and usually a view ID. Input `path` arguments also accept an opened file's `name` or `id`.
+    - The user can open files in the Stage Hub at any time, so re-check `stage_info` when they mention something new. If nothing matches, ask them to open it.
+
     ### 1. Discover Bundled Solvers
     - Call `describe_solver()` to list all loaded `.lamp` physics plugins, `@grad` kernels, and `@render` kernels.
     - Call `describe_solver(bundle='<name>')` for exact kernel inputs, outputs, `grad.gradOutputs`, struct layouts, and recipes.

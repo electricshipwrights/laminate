@@ -918,6 +918,13 @@ public final class StageController: @unchecked Sendable {
     Each visualization opens in its own native macOS window (which the user can move across monitors, resize, full-screen with ^⌘F, keep around for comparison, or close with ⌘W).
     If the user gives you a 6-character pairing code from their Laminate Stage Hub window (e.g. "K7M-429"), call `connect_stage(code)` first to attach to that specific window.
 
+    Finding what the user mentions — look in the session, not on the filesystem:
+    - When the user refers to a file, model, hull, brick, dataset or plugin ("the hull", "kcs.stl", "my propeller"), call `stage_info` and resolve it against `openedFiles` first, then `plugins`, `views` and `list_buffers`.
+    - The user opens things in the Stage Hub (⌘O or drag-and-drop) at any time, so call `stage_info` again whenever they mention something new. The environment summary at the end of these instructions is only a snapshot from when you connected.
+    - Do not hunt for it with your own shell or file tools (`ls`, `find`, `grep`, your working directory). Your working directory is not the Stage's, and a same-named file on disk may be a different file. An opened file is already loaded: its entry carries GPU buffer IDs and usually an open view you can use directly, and it is readable by these tools even when it lives outside the approved roots.
+    - Input `path` arguments (`open_view_mesh`, `load_file`, `load_sdf_brick`, `provide_from_file`, `compile_lay`, `load_plugin`, `watch_path`) accept an opened file's `name`, `id` or full `path`. Output paths must be real paths under the approved roots.
+    - If nothing in the session matches, say so and ask the user to open the file in the Hub or add its folder. Do not substitute a file you found yourself.
+
     Workflow — compile & load `.lamp` plugins for all physics and shaders:
     - Call `describe_solver()` (or `describe_solver(bundle='<name>')`) to inspect bundled physics solvers, exact kernel signatures, `@grad` support, and workflow recipes.
     - Every shader and physics kernel runs from a loaded `.lamp` plugin bundle (visible & reloadable in the Stage Hub).
@@ -946,7 +953,19 @@ public final class StageController: @unchecked Sendable {
 
     public func dynamicMcpInstructions() -> String {
         var sections: [String] = [Self.mcpInstructions]
-        var envLines: [String] = ["## Live Stage Environment"]
+        var envLines: [String] = ["## Live Stage Environment (snapshot at connect — call `stage_info` for the current state)"]
+        let opened = listOpenedFiles()
+        if opened.isEmpty {
+            envLines.append("- Files/models opened in Stage Hub: none yet")
+        } else {
+            let desc = opened.map { f in
+                let bufs = f.bufferIDs.isEmpty ? "" : " buffers=\(f.bufferIDs)"
+                let view = f.viewId.map { " view=\($0)" } ?? ""
+                return "`\(f.path)` (id \(f.id), \(f.kind): \(f.summary)\(bufs)\(view))"
+            }.joined(separator: "; ")
+            envLines.append("- Files/models opened in Stage Hub: " + desc)
+        }
+        envLines.append("- Approved file roots: " + (buffers.isAllowAllFiles() ? "ALL (--allow-all-files)" : buffers.currentApprovedRoots().joined(separator: ", ")))
         envLines.append("- GPU: \(device.name)")
         if let lamBin = envInfo.lamBinary {
             envLines.append("- `lam` compiler is ALREADY BUILT at `\(lamBin)` (also on `$PATH` / `$LAM_BIN`). Use `compile_lay` or run `lam` directly — do NOT install Go or rebuild `lam`.")
@@ -963,15 +982,6 @@ public final class StageController: @unchecked Sendable {
         let bundles = loader.allBundles().map { b in "\(b.name) [\(b.manifest.kernelOrder.joined(separator: ", "))]" }.sorted()
         if !bundles.isEmpty {
             envLines.append("- Pre-loaded bundles: " + bundles.joined(separator: "; "))
-        }
-        envLines.append("- Approved file roots: " + (buffers.isAllowAllFiles() ? "ALL (--allow-all-files)" : buffers.currentApprovedRoots().joined(separator: ", ")))
-        let opened = listOpenedFiles()
-        if !opened.isEmpty {
-            let desc = opened.map { f in
-                let bufs = f.bufferIDs.isEmpty ? "" : " buffers=\(f.bufferIDs)"
-                return "`\(f.path)` (\(f.kind): \(f.summary)\(bufs))"
-            }.joined(separator: "; ")
-            envLines.append("- Files/models opened in Stage Hub: " + desc)
         }
         sections.append(envLines.joined(separator: "\n"))
 
@@ -993,7 +1003,7 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "stage_info",
-                description: "Inspect GPU device, currently open view windows, loaded bundles, live buffer count, lam compiler path, and approved file roots.",
+                description: "Start here whenever the user refers to a file, model, hull, brick, plugin or view by name. Returns `openedFiles`: everything the user has opened in the Stage Hub, each with its `id`, `name`, `path`, kind, GPU buffer IDs and view ID. Resolve what the user mentions against this list instead of searching the filesystem, and call it again when they mention something new, since they can open files at any time. Also returns loaded `.lamp` plugins and file providers, open view windows, project and approved file roots, captures, watches, progress, GPU device and the `lam` compiler path.",
                 properties: [:],
                 required: []
             ),
@@ -1001,7 +1011,7 @@ public final class StageController: @unchecked Sendable {
                 name: "load_file",
                 description: "Load a raw little-endian binary (.bin) or NumPy (.npy) file directly from disk into a GPU MTLBuffer. For .npy files dtype and shape are auto-detected.",
                 properties: [
-                    "path": ["type": "string", "description": "Path to .bin or .npy file within approved roots."],
+                    "path": ["type": "string", "description": "Path to .bin or .npy file within approved roots, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
                     "dtype": ["type": "string", "description": "Element dtype for raw .bin (f32, f64, i32, u32, u8, vec3f32, ...). Optional for .npy."],
                     "offset": ["type": "integer", "description": "Optional byte offset for raw .bin."],
                     "length": ["type": "integer", "description": "Optional byte length for raw .bin."],
@@ -1012,7 +1022,7 @@ public final class StageController: @unchecked Sendable {
                 name: "load_sdf_brick",
                 description: "Load a laminate-physics format-v2 two-level SDF brick (<base>.{json,pool.bin,blocks.bin,coarse.bin}) directly into Metal GPU buffers and return buffer IDs, dims, geom, bounds, and reference metadata.",
                 properties: [
-                    "base_path": ["type": "string", "description": "Path to brick base name or .json file (e.g. .../validation/bricks/hummingbird)."],
+                    "base_path": ["type": "string", "description": "Path to brick base name or .json file (e.g. .../validation/bricks/hummingbird), or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
                 ],
                 required: ["base_path"]
             ),
@@ -1083,7 +1093,7 @@ public final class StageController: @unchecked Sendable {
                 name: "load_plugin",
                 description: "Load (or hot-reload) a compiled .lamp plugin bundle directory.",
                 properties: [
-                    "path": ["type": "string", "description": "Path to .lamp directory containing libkernels.dylib and kernels.metal."],
+                    "path": ["type": "string", "description": "Path to .lamp directory containing libkernels.dylib and kernels.metal, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
                 ],
                 required: ["path"]
             ),
@@ -1092,7 +1102,7 @@ public final class StageController: @unchecked Sendable {
                 description: "Compile a Laminate .lay file (or inline .lay source) via `lam compile -target lamp` into a .lamp bundle and hot-load it immediately.",
                 properties: [
                     "bundle": ["type": "string", "description": "Bundle name (e.g. 'sdf_raymarch' or 'custom_sim')."],
-                    "path": ["type": "string", "description": "Path to an existing .lay file (mutually exclusive with source)."],
+                    "path": ["type": "string", "description": "Path to an existing .lay file, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles) (mutually exclusive with source)."],
                     "source": ["type": "string", "description": "Inline .lay source code to compile (mutually exclusive with path)."],
                 ],
                 required: ["bundle"]
@@ -1103,7 +1113,7 @@ public final class StageController: @unchecked Sendable {
                 properties: [
                     "bundle": ["type": "string", "description": "Plugin bundle name (e.g. 'wave_field' or 'hull_slice')."],
                     "msl": ["type": "string", "description": "Metal Shading Language compute shader source (mutually exclusive with metallib_path)."],
-                    "metallib_path": ["type": "string", "description": "Path to an existing precompiled .metallib binary (mutually exclusive with msl)."],
+                    "metallib_path": ["type": "string", "description": "Path to an existing precompiled .metallib binary, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles) (mutually exclusive with msl)."],
                     "entry": ["type": "string", "description": "Compute kernel entry function name (default 'shade')."],
                     "raw": ["type": "boolean", "description": "If true, do not prepend standard LamPaneFrame prelude."],
                     "uniforms": ["type": "array", "items": ["type": "number"], "description": "Optional default float32 uniforms stored in the .lamp manifest."],
@@ -1192,7 +1202,7 @@ public final class StageController: @unchecked Sendable {
                 name: "open_view_mesh",
                 description: "Display a 3D triangle mesh in a native interactive Metal 3D window from either a local .stl/.obj file ('path') or a GPU triangle buffer ('buffer', NT x 36 bytes = 3 x vec3f32 per triangle, matching hull_cad/prop_cad/sdf_mesh_bake output). Returns vertex/normal buffer IDs, bounds, and view ID.",
                 properties: [
-                    "path": ["type": "string", "description": "Path to .stl or .obj file within approved roots or opened files."],
+                    "path": ["type": "string", "description": "Path to .stl or .obj file within approved roots, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles)."],
                     "buffer": ["type": "string", "description": "GPU buffer ID of tightly packed triangle vertices (NT x 36 bytes, e.g. HullTriF32 / PropTriF32 / vec3f32 positions)."],
                     "normals_buffer": ["type": "string", "description": "Optional GPU buffer ID of per-vertex vec3f32 normals (computed automatically if omitted)."],
                     "id": ["type": "string", "description": "Optional view window ID."],
@@ -1448,7 +1458,7 @@ public final class StageController: @unchecked Sendable {
             )
             defaultName = label
         } else if let path = args["path"] as? String, !path.isEmpty {
-            let resolved = try buffers.resolveApprovedPath(path)
+            let resolved = try resolveInputPath(path)
             mesh = try StageMeshLoader.load(path: resolved, into: buffers)
             defaultName = URL(fileURLWithPath: resolved).lastPathComponent
         } else {
@@ -1482,7 +1492,7 @@ public final class StageController: @unchecked Sendable {
         guard let path = args["path"] as? String else {
             throw LamHostError.invalidRequest("load_file requires 'path'")
         }
-        let resolved = try buffers.resolveApprovedPath(path)
+        let resolved = try resolveInputPath(path)
         guard let data = FileManager.default.contents(atPath: resolved) else {
             throw LamHostError.notFound("Could not read file at '\(resolved)'")
         }
@@ -1525,7 +1535,13 @@ public final class StageController: @unchecked Sendable {
         guard let basePath = args["base_path"] as? String else {
             throw LamHostError.invalidRequest("load_sdf_brick requires 'base_path'")
         }
-        return .json(try StageBrickLoader.loadTwoLevelBrick(basePath: basePath, buffers: buffers))
+        // An opened brick is named by its `.json`; a literal base path may omit the extension, so the loader resolves it.
+        let base = try openedFile(referencedBy: basePath)?.path ?? basePath
+        do {
+            return .json(try StageBrickLoader.loadTwoLevelBrick(basePath: base, buffers: buffers))
+        } catch {
+            throw addingOpenedFilesHint(to: error, reference: basePath)
+        }
     }
 
     private func handleAllocBuffer(_ args: [String: Any]) throws -> StageToolResult {
@@ -1634,7 +1650,7 @@ public final class StageController: @unchecked Sendable {
         guard let path = args["path"] as? String else {
             throw LamHostError.invalidRequest("load_plugin requires 'path'")
         }
-        let resolved = try buffers.resolveApprovedPath(path)
+        let resolved = try resolveInputPath(path)
         let loaded = try loadLamp(directory: resolved)
         return .json(loaded.toDictionary())
     }
@@ -1701,7 +1717,7 @@ public final class StageController: @unchecked Sendable {
 
         let tid = "shader_\(bundleName)"
         if let metallibPath = args["metallib_path"] as? String, !metallibPath.isEmpty {
-            let resolved = try buffers.resolveApprovedPath(metallibPath)
+            let resolved = try resolveInputPath(metallibPath)
             _ = progress.start(id: tid, title: "Loading \(bundleName).lamp", detail: "precompiled metallib")
             do {
                 let loaded = try shaderLamps.packagePrecompiledMetallibLamp(
@@ -1765,7 +1781,7 @@ public final class StageController: @unchecked Sendable {
         let bundleName = try validateBundleName(rawBundleName)
         let layPath: String
         if let p = args["path"] as? String {
-            layPath = try buffers.resolveApprovedPath(p)
+            layPath = try resolveInputPath(p)
         } else if let src = args["source"] as? String {
             let srcDir = config.cacheDir.appendingPathComponent("sources", isDirectory: true)
             try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)

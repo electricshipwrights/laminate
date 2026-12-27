@@ -634,7 +634,7 @@ extension StageController {
         openView: Bool? = nil,
         focus: Bool = false
     ) async throws -> [String: Any] {
-        let resolved = try buffers.resolveApprovedPath(path)
+        let resolved = try resolveInputPath(path)
         let matches = fileProviders.matchingProviders(
             for: resolved,
             provides: requestedKind,
