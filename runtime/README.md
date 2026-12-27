@@ -16,11 +16,12 @@ A zero-dependency native macOS Metal runtime for Laminate:
 ## 1. Install `Lam Studio.app` (Prebuilt + Auto-Updating + Bundled Physics)
 
 Every merge to `main` builds a native Apple Silicon **`Lam Studio.app`** (bundling `lam-stage`,
-the `lam` compiler, and all 26 `laminate-physics` `.lamp` solver & CAD plugins:
-`cad_import`, `sdf_raymarch`, `sdf_mesh_bake`, `hydrostatics`, `hull_cad`, `kochin`, `kochin_ad`, `froude`,
-`rankine`, `hullwave`, `hullwave_coupled`, `hullwave_steady`, `hullwave_rk4`, `hullwave_surface`,
-`hullwave_vlm`, `hullwave_grad`, `hullwave_grad_2dof`, `hullwave_vlm_grad`, `prop_vlm_grad`,
-`prop_cad`, `wave_ib`, `seakeeping`, `interfoam`, `vof3d`, `les`, and `urans`) and publishes it to
+the `lam` compiler, and all 25 `laminate-physics` `.lamp` solver & CAD plugins:
+`cad_import`, `froude`, `hull_cad`, `hullwave`, `hullwave_coupled`, `hullwave_grad`,
+`hullwave_grad_2dof`, `hullwave_grad_foiling`, `hullwave_rk4`, `hullwave_steady`,
+`hullwave_surface`, `hullwave_vlm`, `hullwave_vlm_grad`, `hydrostatics`, `interfoam`, `kochin`,
+`kochin_ad`, `les`, `prop_cad`, `prop_vlm_grad`, `sdf_mesh_bake`, `sdf_raymarch`, `seakeeping`,
+`seakeeping_fsi_grad`, and `vof3d`) and publishes it to
 the rolling `studio-latest` GitHub Release.
 
 ```bash
