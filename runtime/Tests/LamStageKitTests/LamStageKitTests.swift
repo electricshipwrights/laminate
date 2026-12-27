@@ -1958,6 +1958,255 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertEqual(badPromptErr["code"] as? Int, -32602)
     }
 
+    /// A plugin's guide lives beside its `.lay`, ships inside the `.lamp`, and is what `describe_solver` and
+    /// `studio://guides/<bundle>` hand to agents, in-process and through the GUI's socket.
+    func testPluginGuideShipsInsideLampAndIsServedToAgents() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let controller = try StageController(
+            config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp.appendingPathComponent("cache", isDirectory: true))
+        )
+
+        // Solver and guide side by side, as laminate-physics lays them out: wave_energy.lay + wave_energy.guide.md
+        let laySrc = """
+        package test.wave_energy
+        @grad
+        kernel def energy[N](xs: Buf[F64, N]): F64 = {
+          xs.map { x => x * x }.sum
+        }
+        kernel def moment[V](pts: Buf[(F64, F64), V], scale: F64): F64 = {
+          pts.map { p => p._1 * p._2 * scale }.sum
+        }
+        """
+        let guideSrc = """
+        ---
+        title: Wave Energy Test Solver
+        category: Hydrodynamics & Potential Flow
+        summary: "Sums squared amplitudes; pick it to test guides."
+        ---
+
+        # Wave Energy Test Solver (`wave_energy`)
+
+        Body paragraph that is not the summary.
+
+        ## Conventions
+
+        - Amplitudes are metres. MARKER-CONVENTIONS
+
+        ## Kernels
+
+        | Kernel | Use | What it does |
+        |---|---|---|
+        | `energy` | `@grad` | Sum of squares. |
+        | `moment` | diagnostic | Scaled sum of products over point pairs. |
+        """
+        let layURL = tmp.appendingPathComponent("wave_energy.lay")
+        try laySrc.write(to: layURL, atomically: true, encoding: .utf8)
+        try guideSrc.write(to: tmp.appendingPathComponent("wave_energy.guide.md"), atomically: true, encoding: .utf8)
+
+        let compRes = await controller.callTool(name: "compile_lay", arguments: ["bundle": "wave_energy", "path": layURL.path])
+        XCTAssertFalse(compRes.isError, compRes.content.first?.text ?? "")
+
+        // 1. The guide is inside the compiled plugin, and describe_solver returns it with the signatures:
+        //    JSON first, then the guide as plain Markdown so its example calls are not JSON-escaped.
+        let described = await controller.callTool(name: "describe_solver", arguments: ["bundle": "wave_energy"])
+        XCTAssertEqual(described.content.count, 2)
+        let obj = try parseJSONText(described)
+        let pluginDir = try XCTUnwrap(obj["pluginDir"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pluginDir + "/guide.md"), "compile_lay must bundle the sibling guide")
+        let guide = try XCTUnwrap(obj["guide"] as? [String: Any])
+        XCTAssertEqual(guide["source"] as? String, "plugin")
+        XCTAssertEqual(guide["title"] as? String, "Wave Energy Test Solver")
+        XCTAssertEqual(guide["category"] as? String, "Hydrodynamics & Potential Flow")
+        XCTAssertEqual(guide["summary"] as? String, "Sums squared amplitudes; pick it to test guides.")
+        XCTAssertEqual(guide["resourceUri"] as? String, "studio://guides/wave_energy")
+        XCTAssertEqual(guide["markdownFollows"] as? Bool, true)
+        XCTAssertNil(guide["markdown"], "the guide body is its own block, not a JSON string")
+        let markdown = try XCTUnwrap(described.content.last?.text)
+        XCTAssertTrue(markdown.hasPrefix("# Wave Energy Test Solver"), "front matter must be stripped: \(markdown.prefix(60))")
+        XCTAssertTrue(markdown.contains("MARKER-CONVENTIONS"))
+        XCTAssertFalse(markdown.contains("summary:"))
+        // The summary is small: one signature line per kernel, no struct tables.
+        let allKernels = try XCTUnwrap(obj["kernels"] as? [[String: Any]])
+        XCTAssertEqual(allKernels.compactMap { $0["selector"] as? String }, ["energy", "moment"])
+        XCTAssertEqual(allKernels.compactMap { $0["signature"] as? String }, [
+            "energy[N](xs: Buf[f64, N]) -> out: f64",
+            "moment[V](pts: Buf[Tuple2, V], scale: f64) -> out: f64",
+        ])
+        XCTAssertEqual(allKernels.map { $0["supportsGrad"] as? Bool }, [true, false])
+        XCTAssertNil(allKernels.first?["inputs"])
+        XCTAssertNil(obj["structs"])
+        XCTAssertTrue(((obj["signatureNote"] as? String) ?? "").contains("kernel='<selector>'"))
+
+        // kernel='*' is the full typed detail for every kernel, with struct layouts and no guide body.
+        let fullRes = await controller.callTool(name: "describe_solver", arguments: ["bundle": "wave_energy", "kernel": "*"])
+        XCTAssertEqual(fullRes.content.count, 1)
+        let full = try parseJSONText(fullRes)
+        let fullKernels = try XCTUnwrap(full["kernels"] as? [[String: Any]])
+        XCTAssertEqual(fullKernels.count, 2)
+        let momentInputs = try XCTUnwrap(fullKernels.last?["inputs"] as? [[String: Any]])
+        XCTAssertEqual(momentInputs.compactMap { $0["key"] as? String }, ["pts", "scale"])
+        XCTAssertEqual(momentInputs.first?["elemBytes"] as? Int, 16)
+        XCTAssertNotNil(fullKernels.first?["grad"])
+        let allStructs = try XCTUnwrap(full["structs"] as? [String: [String: Any]])
+        let pairName = try XCTUnwrap(allStructs.keys.first { $0.hasPrefix("Tuple2") })
+        XCTAssertEqual(allStructs[pairName]?["bytes"] as? Int, 16, "struct layouts report their Metal byte size")
+        let pairFields = try XCTUnwrap(allStructs[pairName]?["fields"] as? [[String: Any]])
+        XCTAssertEqual(pairFields.map { $0["offset"] as? Int }, [0, 8], "and each field's byte offset")
+
+        // 2. kernel= narrows to one kernel and its types, without repeating the guide body.
+        let oneRes = await controller.callTool(name: "describe_solver", arguments: ["bundle": "wave_energy", "kernel": "energy"])
+        XCTAssertEqual(oneRes.content.count, 1, "no guide block with kernel=")
+        let one = try parseJSONText(oneRes)
+        XCTAssertEqual((one["kernels"] as? [[String: Any]])?.compactMap { $0["selector"] as? String }, ["energy"])
+        let oneGuide = try XCTUnwrap(one["guide"] as? [String: Any])
+        XCTAssertNil(oneGuide["markdownFollows"])
+        XCTAssertEqual(oneGuide["title"] as? String, "Wave Energy Test Solver")
+        XCTAssertNil((one["structs"] as? [String: Any])?[pairName], "energy does not use the point pair type")
+        XCTAssertNil(one["structs"], "and with no struct types to list there is no empty `structs` object")
+        let other = try parseJSONText(await controller.callTool(
+            name: "describe_solver", arguments: ["bundle": "wave_energy", "kernel": "test.wave_energy.moment"]
+        ))
+        XCTAssertNotNil((other["structs"] as? [String: Any])?[pairName], "the qualified name works, and brings its types")
+        let missing = try parseJSONText(await controller.callTool(
+            name: "describe_solver", arguments: ["bundle": "wave_energy", "kernel": "nope"]
+        ))
+        XCTAssertEqual((missing["kernels"] as? [[String: Any]])?.count, 0)
+        XCTAssertNil(missing["structs"])
+        let kernelNote = try XCTUnwrap(missing["kernelNote"] as? String)
+        XCTAssertTrue(kernelNote.contains("energy, moment"), kernelNote)
+
+        // 3. The catalog summarises the plugin from its own guide, ahead of the 25 built-in fallbacks.
+        let catalog = try parseJSONText(await controller.callTool(name: "describe_solver", arguments: [:]))
+        let loaded = try XCTUnwrap(catalog["loaded"] as? [[String: Any]])
+        let entry = try XCTUnwrap(loaded.first { ($0["bundle"] as? String) == "wave_energy" })
+        XCTAssertEqual(entry["hasGuide"] as? Bool, true)
+        XCTAssertEqual(entry["guideSource"] as? String, "plugin")
+        XCTAssertEqual(entry["summary"] as? String, "Sums squared amplitudes; pick it to test guides.")
+        let available = try XCTUnwrap(catalog["availableGuides"] as? [[String: Any]])
+        XCTAssertEqual(available.count, 26)
+        XCTAssertEqual(available.first?["bundle"] as? String, "wave_energy")
+        XCTAssertEqual(available.first?["source"] as? String, "plugin")
+
+        // 4. A plugin's guide replaces the built-in guide of the same bundle name instead of sitting beside it.
+        let hullLay = tmp.appendingPathComponent("hull_cad.lay")
+        try laySrc.replacingOccurrences(of: "test.wave_energy", with: "test.hull_cad_stub").write(to: hullLay, atomically: true, encoding: .utf8)
+        // No front matter: title from the heading, summary from the first paragraph.
+        try "# Stub Hull CAD\n\n| a | b |\n|---|---|\n\nFirst paragraph\nof the stub guide.\n\n## Kernels\n\nMARKER-STUB\n"
+            .write(to: tmp.appendingPathComponent("hull_cad.guide.md"), atomically: true, encoding: .utf8)
+        let builtin = try parseJSONText(await controller.callTool(name: "describe_solver", arguments: ["bundle": "hull_cad"]))
+        XCTAssertEqual((builtin["guide"] as? [String: Any])?["source"] as? String, "builtin", "not loaded yet: built-in fallback")
+        let hullComp = await controller.callTool(name: "compile_lay", arguments: ["bundle": "hull_cad", "path": hullLay.path])
+        XCTAssertFalse(hullComp.isError, hullComp.content.first?.text ?? "")
+        let shipped = try parseJSONText(await controller.callTool(name: "describe_solver", arguments: ["bundle": "hull_cad"]))
+        let shippedGuide = try XCTUnwrap(shipped["guide"] as? [String: Any])
+        XCTAssertEqual(shippedGuide["source"] as? String, "plugin")
+        XCTAssertEqual(shippedGuide["title"] as? String, "Stub Hull CAD")
+        XCTAssertEqual(shippedGuide["summary"] as? String, "First paragraph of the stub guide.")
+        XCTAssertNil(shippedGuide["workflow"], "the built-in recipe must not be mixed into a plugin's guide")
+        let catalog2 = try parseJSONText(await controller.callTool(name: "describe_solver", arguments: [:]))
+        let available2 = try XCTUnwrap(catalog2["availableGuides"] as? [[String: Any]])
+        XCTAssertEqual(available2.count, 26, "hull_cad is listed once")
+        XCTAssertEqual(available2.filter { ($0["bundle"] as? String) == "hull_cad" }.compactMap { $0["source"] as? String }, ["plugin"])
+
+        // 5. A plugin with no guide says so, and inline source has no sibling to pick up.
+        let bare = await controller.callTool(name: "compile_lay", arguments: ["bundle": "bare_phys", "source": laySrc.replacingOccurrences(of: "test.wave_energy", with: "test.bare")])
+        XCTAssertFalse(bare.isError, bare.content.first?.text ?? "")
+        let bareObj = try parseJSONText(await controller.callTool(name: "describe_solver", arguments: ["bundle": "bare_phys"]))
+        XCTAssertNil(bareObj["guide"])
+        XCTAssertTrue(((bareObj["guideNote"] as? String) ?? "").contains("no guide.md"))
+        // Without a guide to read, the full typed description comes back straight away, as it always did.
+        let bareKernels = try XCTUnwrap(bareObj["kernels"] as? [[String: Any]])
+        XCTAssertNotNil(bareKernels.first?["inputs"])
+        XCTAssertNotNil(bareKernels.first?["grad"])
+        XCTAssertNotNil(bareObj["structs"])
+        XCTAssertNil(bareObj["signatureNote"])
+
+        // A `.lay` opened in the Hub from outside the approved roots still brings the guide beside it. The guide
+        // starts with a byte order mark, which must not hide its front matter. (~/.cache is outside StageConfig's
+        // default temp roots.)
+        let openedDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache", isDirectory: true)
+            .appendingPathComponent("lam_stage_guide_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: openedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: openedDir) }
+        let openedLay = openedDir.appendingPathComponent("opened_wave.lay")
+        try laySrc.replacingOccurrences(of: "test.wave_energy", with: "test.opened_wave").write(to: openedLay, atomically: true, encoding: .utf8)
+        try ("\u{FEFF}" + guideSrc).write(to: openedDir.appendingPathComponent("opened_wave.guide.md"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try controller.buffers.resolveApprovedPath(openedLay.path))
+        try controller.openUserFile(openedLay.path)
+        let openedComp = await controller.callTool(name: "compile_lay", arguments: ["bundle": "opened_wave", "path": "opened_wave.lay"])
+        XCTAssertFalse(openedComp.isError, openedComp.content.first?.text ?? "")
+        let openedGuide = try parseJSONText(await controller.callTool(name: "describe_solver", arguments: ["bundle": "opened_wave"]))["guide"] as? [String: Any]
+        XCTAssertEqual(openedGuide?["source"] as? String, "plugin", "the guide beside an opened .lay is bundled")
+        XCTAssertEqual(openedGuide?["title"] as? String, "Wave Energy Test Solver")
+
+        // Parsing: a `# comment` inside a code fence is not the title, and only a double-quoted value is unescaped.
+        let fenced = StagePluginGuide.parse("Intro.\n\n```sh\n# not the title\n```\n\n# Real Title\n", bundle: "b", path: "")
+        XCTAssertEqual(fenced.title, "Real Title")
+        let quoted = StagePluginGuide.parse(
+            "\u{FEFF}---\ntitle: \"The \\\"Fast\\\" Solver \\\\ v2\"\nsummary: 'left \\\"as is\\\"'\n---\n\n# Heading\n",
+            bundle: "b", path: ""
+        )
+        XCTAssertEqual(quoted.title, "The \"Fast\" Solver \\ v2")
+        XCTAssertEqual(quoted.summary, "left \\\"as is\\\"")
+        XCTAssertEqual(quoted.markdown, "# Heading")
+
+        // 6. MCP resources: in-process, then through the GUI socket that `lam-stage mcp` proxies to.
+        func checkResources(_ mcp: StageMCPServer, _ label: String) async throws {
+            let listReply = await mcp.handleMessage(["jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": [:]])
+            let resources = try XCTUnwrap((listReply?["result"] as? [String: Any])?["resources"] as? [[String: Any]], label)
+            let wave = try XCTUnwrap(resources.first { ($0["uri"] as? String) == "studio://guides/wave_energy" }, label)
+            XCTAssertEqual(wave["description"] as? String, "Sums squared amplitudes; pick it to test guides.", label)
+            XCTAssertEqual(resources.filter { ($0["uri"] as? String) == "studio://guides/hull_cad" }.count, 1, label)
+            XCTAssertTrue(resources.contains { ($0["uri"] as? String) == "studio://guides/overview" }, label)
+            XCTAssertTrue(resources.contains { ($0["uri"] as? String) == "studio://guides/interfoam" }, "\(label): built-in fallback still listed")
+
+            func read(_ uri: String) async throws -> String? {
+                let reply = await mcp.handleMessage(["jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": ["uri": uri]])
+                let contents = (reply?["result"] as? [String: Any])?["contents"] as? [[String: Any]]
+                return contents?.first?["text"] as? String
+            }
+            let waveText = try await read("studio://guides/wave_energy")
+            XCTAssertTrue(waveText?.contains("MARKER-CONVENTIONS") == true, label)
+            let hullText = try await read("studio://guides/hull_cad")
+            XCTAssertTrue(hullText?.contains("MARKER-STUB") == true, "\(label): the loaded plugin's guide wins over the built-in one")
+            let fallbackText = try await read("studio://guides/interfoam")
+            XCTAssertTrue(fallbackText?.contains("## Recommended Workflow") == true, "\(label): built-in guide for a bundle that is not loaded")
+            let overviewText = try await read("studio://guides/overview")
+            XCTAssertTrue(overviewText?.contains("Calling Kernels") == true, label)
+            let missingText = try await read("studio://guides/does_not_exist")
+            XCTAssertNil(missingText, label)
+        }
+        try await checkResources(StageMCPServer(backend: InProcessStageBackend(controller: controller)), "in-process")
+
+        let sockPath = "/tmp/lam_stage_\(UUID().uuidString.prefix(8)).sock"
+        let socketServer = StageSocketServer(socketPath: sockPath, controller: controller)
+        try socketServer.start()
+        defer { socketServer.stop() }
+        let client = StageSocketClient(socketPath: sockPath)
+        XCTAssertTrue(client.isReachable())
+        try await checkResources(StageMCPServer(backend: SocketStageBackend(client: client)), "socket")
+
+        // With no Stage running, listing guides falls back to the built-in table and does not launch anything.
+        let offline = StageMCPServer(backend: SocketStageBackend(client: StageSocketClient(socketPath: "/tmp/lam_stage_absent_\(UUID().uuidString.prefix(8)).sock")))
+        let offlineReply = await offline.handleMessage(["jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": [:]])
+        let offlineResources = try XCTUnwrap((offlineReply?["result"] as? [String: Any])?["resources"] as? [[String: Any]])
+        XCTAssertFalse(offlineResources.contains { ($0["uri"] as? String) == "studio://guides/wave_energy" })
+        XCTAssertTrue(offlineResources.contains { ($0["uri"] as? String) == "studio://guides/hull_cad" })
+
+        // 7. Agents are told to read the guide before calling kernels, where they will see it: instructions and tools.
+        XCTAssertTrue(StageController.mcpInstructions.contains("read the plugin's guide first"))
+        XCTAssertTrue(StageController.mcpInstructions.contains("the Markdown after the JSON"))
+        XCTAssertTrue(StageController.mcpInstructions.contains("faultBits"))
+        let tools = StageController.toolDefinitions()
+        let describeTool = try XCTUnwrap(tools.first { ($0["name"] as? String) == "describe_solver" })
+        XCTAssertTrue(((describeTool["description"] as? String) ?? "").hasPrefix("Read this before running any kernel"))
+        let runKernelTool = try XCTUnwrap(tools.first { ($0["name"] as? String) == "run_kernel" })
+        let runProps = try XCTUnwrap((runKernelTool["inputSchema"] as? [String: Any])?["properties"] as? [String: [String: Any]])
+        XCTAssertTrue(((runProps["inputs"]?["description"] as? String) ?? "").contains("keyed by field name"))
+    }
+
     func testOpenViewFieldSlice2DOrtho3DAndHeightfield3D() async throws {
         let tmp = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tmp) }

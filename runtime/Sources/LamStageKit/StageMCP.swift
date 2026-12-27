@@ -27,11 +27,24 @@ public func resolveCurrentExecutablePath() -> String {
 public protocol StageMCPBackend: Sendable {
     func callTool(name: String, arguments: [String: Any]) async -> [String: Any]
     func mcpInstructions(clientName: String?) async -> String
+    /// `resources/list`: the static resources plus a guide for each plugin loaded in the Stage.
+    func guideResources() async -> [[String: Any]]
+    /// `resources/read` for `studio://guides/*`: a loaded plugin's own `guide.md` when it ships one.
+    func guideResourceText(uri: String) async -> String?
 }
 
 public extension StageMCPBackend {
     func mcpInstructions() async -> String {
         await mcpInstructions(clientName: nil)
+    }
+
+    // Without a live Stage to ask, only the built-in guides are known.
+    func guideResources() async -> [[String: Any]] {
+        StageSolverGuides.mcpResources()
+    }
+
+    func guideResourceText(uri: String) async -> String? {
+        StageSolverGuides.readStaticResource(uri: uri)
     }
 }
 
@@ -45,6 +58,12 @@ public final class InProcessStageBackend: StageMCPBackend {
     }
     public func mcpInstructions(clientName: String?) async -> String {
         controller.dynamicMcpInstructions()
+    }
+    public func guideResources() async -> [[String: Any]] {
+        controller.guideResources()
+    }
+    public func guideResourceText(uri: String) async -> String? {
+        controller.guideResourceText(uri: uri)
     }
 }
 
@@ -98,6 +117,27 @@ public final class SocketStageBackend: StageMCPBackend, @unchecked Sendable {
             }
         }
         return StageController.mcpInstructions
+    }
+
+    // Guides are read from whichever Stage is already running. Listing or reading one never launches the GUI.
+    public func guideResources() async -> [[String: Any]] {
+        let c = self.client
+        if c.isReachable(),
+           let resp = try? c.callTool(name: StageSocketServer.guideResourcesCall, arguments: [:]),
+           let list = resp["resources"] as? [[String: Any]] {
+            return list
+        }
+        return StageSolverGuides.mcpResources()
+    }
+
+    public func guideResourceText(uri: String) async -> String? {
+        let c = self.client
+        if c.isReachable(),
+           let resp = try? c.callTool(name: StageSocketServer.guideResourceReadCall, arguments: ["uri": uri]) {
+            if let text = resp["text"] as? String { return text }
+            if resp["found"] as? Bool == false { return nil }
+        }
+        return StageSolverGuides.readStaticResource(uri: uri)
     }
 
     public func callTool(name: String, arguments: [String: Any]) async -> [String: Any] {
@@ -257,7 +297,8 @@ public final class StageMCPServer: @unchecked Sendable {
             return okResponse(id: id, result: result)
 
         case "resources/list":
-            return id.map { okResponse(id: $0, result: ["resources": StageSolverGuides.mcpResources()]) }
+            guard let id else { return nil }
+            return okResponse(id: id, result: ["resources": await backend.guideResources()])
 
         case "resources/read":
             guard let id else { return nil }
@@ -274,7 +315,7 @@ public final class StageMCPServer: @unchecked Sendable {
                     ]],
                 ])
             }
-            if let text = StageSolverGuides.readStaticResource(uri: uri) {
+            if let text = await backend.guideResourceText(uri: uri) {
                 return okResponse(id: id, result: [
                     "contents": [[
                         "uri": uri,

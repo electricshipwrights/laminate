@@ -1,8 +1,11 @@
 import Foundation
 import LamCore
 
-/// Curated workflow guides, live bundle introspection, MCP Resources (`studio://guides/*`),
-/// and MCP Prompt templates for Lam Studio agents.
+/// Live bundle introspection (`describe_solver`), MCP Resources (`studio://guides/*`), and MCP Prompt templates for
+/// Lam Studio agents.
+///
+/// A plugin's guide comes from the `guide.md` it ships (`StagePluginGuide`). The `allGuides` table below is the
+/// fallback for plugins that ship none, and is not where new documentation belongs.
 public enum StageSolverGuides {
     public struct Guide: Sendable {
         public let bundle: String
@@ -22,6 +25,7 @@ public enum StageSolverGuides {
                 "workflow": workflow,
                 "keyTips": keyTips,
                 "suggestedViews": suggestedViews,
+                "source": "builtin",
             ]
         }
 
@@ -61,7 +65,9 @@ public enum StageSolverGuides {
         case missingArguments(prompt: String, missing: [String])
     }
 
-    /// Curated workflow guides for all 25 bundled `laminate-physics` `.lamp` plugins.
+    /// Built-in fallback guides, used only for a bundle whose loaded plugin ships no `guide.md` (plugins built before
+    /// guides shipped with them) or that is not loaded. Do not add documentation here: write `<name>.guide.md`
+    /// beside the plugin's `.lay`, so it is checked against the kernels and ships inside the `.lamp`.
     public static let allGuides: [Guide] = [
         // CAD & Geometry
         Guide(
@@ -523,10 +529,25 @@ public enum StageSolverGuides {
         allGuides.first { $0.bundle == bundle }
     }
 
+    /// Guides shipped by the loaded plugins themselves, sorted by bundle name.
+    public static func pluginGuides(loader: LamPluginLoader) -> [StagePluginGuide] {
+        loader.allBundles()
+            .sorted { $0.name < $1.name }
+            .compactMap { StagePluginGuide.load(bundle: $0.name, pluginDirectory: $0.sourceDirectory) }
+    }
+
     // MARK: - Live `describe_solver` Introspection
 
+    /// - Parameters:
+    ///   - filter: Bundle to describe; nil or empty returns the catalog of loaded plugins.
+    ///   - kernelFilter: A plugin that ships a guide is described by that guide and a one-line signature per
+    ///     kernel, which keeps the answer readable in one tool result even for the largest solvers. With a kernel
+    ///     name (or `*` for every kernel) the answer is the full typed signature, gradient outputs and the struct
+    ///     layouts those kernels use, and leaves out the guide body (the agent has already read it). A plugin
+    ///     without its own guide is always described in full, as it was before plugins shipped guides.
     public static func describe(
         bundle filter: String?,
+        kernel kernelFilter: String? = nil,
         loader: LamPluginLoader,
         shaderLamps: StageShaderLampRegistry
     ) -> [String: Any] {
@@ -535,19 +556,60 @@ public enum StageSolverGuides {
 
         if let name = filter?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             var out: [String: Any] = ["bundle": name]
-            if let g = guide(for: name) {
+            let wantedKernel = kernelFilter?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let oneKernel = wantedKernel.flatMap { $0.isEmpty ? nil : $0 }
+            let loadedBundle = loader.bundle(named: name)
+            var shipsGuide = false
+            if let b = loadedBundle, let pg = StagePluginGuide.load(bundle: b.name, pluginDirectory: b.sourceDirectory) {
+                // The plugin's own guide describes the kernels that are actually loaded, so it replaces the built-in one.
+                shipsGuide = true
+                var g = pg.toSummaryDictionary()
+                if oneKernel == nil { g["markdown"] = pg.markdown }
+                out["guide"] = g
+            } else if let g = guide(for: name) {
                 out["guide"] = g.toDictionary()
+            } else if loadedBundle != nil {
+                out["guideNote"] = "This plugin ships no guide.md. Work from the kernel signatures below and the plugin's `.lay` source, and verify conventions on a small case before relying on them."
             }
-            if let b = loader.bundle(named: name) {
+            if let b = loadedBundle {
                 out["loaded"] = true
                 out["kind"] = "laminate"
                 out["pluginDir"] = b.sourceDirectory
                 out["precompiled"] = b.isPrecompiled
-                out["kernels"] = b.manifest.kernelOrder.compactMap { kName -> [String: Any]? in
+                var kernelNames = b.manifest.kernelOrder
+                if let wanted = oneKernel, wanted != "*" {
+                    kernelNames = kernelNames.filter { $0 == wanted || b.manifest.kernels[$0]?.selector == wanted }
+                    if kernelNames.isEmpty {
+                        out["kernelNote"] = "Bundle '\(name)' has no kernel '\(wanted)'. Its kernels: "
+                            + b.manifest.kernelOrder.compactMap { b.manifest.kernels[$0]?.selector }.joined(separator: ", ")
+                    }
+                }
+                guard oneKernel != nil || !shipsGuide else {
+                    // Guide plus summary: one readable line per kernel. Full detail is one `kernel=` call away.
+                    out["kernels"] = kernelNames.compactMap { kName -> [String: Any]? in
+                        guard let k = b.manifest.kernels[kName] else { return nil }
+                        var kd: [String: Any] = [
+                            "selector": k.selector,
+                            "signature": signatureLine(k),
+                            "supportsGrad": k.hasGrad,
+                        ]
+                        if k.render != nil { kd["render"] = true }
+                        return kd
+                    }
+                    out["signatureNote"] = "Each `signature` lists parameters as name: type. `Buf[T, N]` parameters take a buffer ID; every other parameter takes inline JSON. Call describe_solver(bundle='\(name)', kernel='<selector>') for a kernel's full typed signature, its gradient outputs, and the struct layouts (field names, byte offsets) of the types it uses; kernel='*' returns that for every kernel."
+                    return out
+                }
+                var usedTypes: Set<String> = []
+                out["kernels"] = kernelNames.compactMap { kName -> [String: Any]? in
                     guard let k = b.manifest.kernels[kName] else { return nil }
+                    for p in k.inputs + k.outputs { usedTypes.insert(p.type) }
+                    if let gMeta = k.grad {
+                        for p in gMeta.primalOutputs + gMeta.cotInputs + gMeta.gradOutputs { usedTypes.insert(p.type) }
+                    }
                     var kd: [String: Any] = [
                         "name": kName,
                         "selector": k.selector,
+                        "signature": signatureLine(k),
                         "dims": k.dims,
                         "supportsGrad": k.hasGrad,
                         "hostSync": k.hostSync,
@@ -572,20 +634,36 @@ public enum StageSolverGuides {
                     return kd
                 }
                 if !b.manifest.structs.isEmpty {
+                    // With a kernel filter, only the types those kernels reach (through fields and array elements).
+                    var wantedTypes: Set<String>? = nil
+                    if oneKernel != nil {
+                        var reach: Set<String> = []
+                        var frontier = Array(usedTypes)
+                        while let t = frontier.popLast() {
+                            guard let meta = b.manifest.structs[t], reach.insert(t).inserted else { continue }
+                            frontier.append(contentsOf: (meta.fields ?? []).map(\.type))
+                            if let elem = meta.elem { frontier.append(elem) }
+                        }
+                        wantedTypes = reach
+                    }
                     var structsOut: [String: Any] = [:]
                     for (sName, sMeta) in b.manifest.structs {
+                        if let wantedTypes, !wantedTypes.contains(sName) { continue }
+                        // `bytes` and `offset` are the Metal buffer layout: what a flat buffer of this type must match.
                         if let fields = sMeta.fields {
                             structsOut[sName] = [
                                 "kind": sMeta.kind,
+                                "bytes": sMeta.metalSize,
                                 "fields": fields.map { f in
-                                    ["name": f.name, "type": f.type]
+                                    ["name": f.name, "type": f.type, "offset": f.metalOffset] as [String: Any]
                                 },
                             ]
                         } else if let elem = sMeta.elem, let len = sMeta.len {
-                            structsOut[sName] = ["kind": sMeta.kind, "elem": elem, "len": len]
+                            structsOut[sName] = ["kind": sMeta.kind, "bytes": sMeta.metalSize, "elem": elem, "len": len]
                         }
                     }
-                    out["structs"] = structsOut
+                    // Narrowed to kernels that use no struct types, there is nothing to list.
+                    if oneKernel == nil || !structsOut.isEmpty { out["structs"] = structsOut }
                 }
             } else if let s = shaderLamps.shaderLamp(named: name) {
                 out["loaded"] = true
@@ -601,8 +679,11 @@ public enum StageSolverGuides {
         }
 
         // Overview catalog
+        let shipped = pluginGuides(loader: loader)
+        let shippedByBundle = Dictionary(shipped.map { ($0.bundle, $0) }, uniquingKeysWith: { a, _ in a })
         let loadedList: [[String: Any]] = loadedLaminate.map { b in
             let g = guide(for: b.name)
+            let pg = shippedByBundle[b.name]
             let gradKernels = b.manifest.kernelOrder.filter { b.manifest.kernels[$0]?.hasGrad == true }
             let renderKernels = b.manifest.kernelOrder.filter { b.manifest.kernels[$0]?.render != nil }
             var item: [String: Any] = [
@@ -611,9 +692,14 @@ public enum StageSolverGuides {
                 "kernels": b.manifest.kernelOrder,
                 "gradKernels": gradKernels,
                 "renderKernels": renderKernels,
-                "hasGuide": g != nil,
+                "hasGuide": pg != nil || g != nil,
             ]
-            if let g {
+            if let pg {
+                item["guideSource"] = "plugin"
+                if let category = pg.category { item["category"] = category }
+                item["summary"] = pg.summary
+            } else if let g {
+                item["guideSource"] = "builtin"
                 item["category"] = g.category
                 item["summary"] = g.summary
             }
@@ -630,17 +716,36 @@ public enum StageSolverGuides {
         return [
             "loadedCount": loadedList.count,
             "loaded": loadedList,
-            "availableGuides": allGuides.map { g in
-                [
-                    "bundle": g.bundle,
-                    "title": g.title,
-                    "category": g.category,
-                    "summary": g.summary,
-                    "resourceUri": "studio://guides/\(g.bundle)",
-                ]
-            },
-            "tip": "Call describe_solver(bundle='<name>') for full kernel signatures, struct fields, and workflow steps.",
+            // Guides shipped by loaded plugins first; built-in ones only for bundles that ship none.
+            "availableGuides": shipped.map { $0.toSummaryDictionary() }
+                + allGuides.filter { shippedByBundle[$0.bundle] == nil }.map { g in
+                    [
+                        "bundle": g.bundle,
+                        "title": g.title,
+                        "category": g.category,
+                        "summary": g.summary,
+                        "source": "builtin",
+                        "resourceUri": "studio://guides/\(g.bundle)",
+                    ] as [String: Any]
+                },
+            "tip": "Call describe_solver(bundle='<name>') before running a bundle's kernels: it returns a signature line per kernel, followed by the plugin's guide (what each kernel means, call order, buffer layouts, units, a worked example). Add kernel='<name>' for one kernel's full typed signature and struct layouts.",
         ]
+    }
+
+    /// `energy[N](xs: Buf[f64, N], scale: f64) -> out: f64`: a kernel's parameters as an agent passes them.
+    static func signatureLine(_ k: LamManifestKernel) -> String {
+        func param(_ p: LamManifestParam) -> String {
+            if p.kind == "buf" {
+                let dim = (p.dimExpr?.isEmpty == false) ? ", \(p.dimExpr!)" : ""
+                return "\(p.jsKey): Buf[\(p.type)\(dim)]"
+            }
+            return "\(p.jsKey): \(p.type)"
+        }
+        let dims = k.dims.isEmpty ? "" : "[\(k.dims.joined(separator: ", "))]"
+        let inputs = k.inputs.map(param).joined(separator: ", ")
+        let outputs = k.outputs.map(param)
+        let result = outputs.count == 1 ? outputs[0] : "(\(outputs.joined(separator: ", ")))"
+        return "\(k.selector)\(dims)(\(inputs)) -> \(result)"
     }
 
     private static func encodeParam(_ p: LamManifestParam) -> [String: Any] {
@@ -670,9 +775,18 @@ public enum StageSolverGuides {
     - Opened files are already loaded: each entry carries GPU buffer IDs and usually a view ID. Input `path` arguments also accept an opened file's `name` or `id`.
     - The user can open files in the Stage Hub at any time, so re-check `stage_info` when they mention something new. If nothing matches, ask them to open it.
 
-    ### 1. Discover Bundled Solvers
+    ### 1. Discover Bundled Solvers and Read Their Guides
     - Call `describe_solver()` to list all loaded `.lamp` physics plugins, `@grad` kernels, and `@render` kernels.
-    - Call `describe_solver(bundle='<name>')` for exact kernel inputs, outputs, `grad.gradOutputs`, struct layouts, and recipes.
+    - Call `describe_solver(bundle='<name>')` before running a bundle's kernels. After a short JSON summary (one signature line per kernel) it returns the plugin's own guide as Markdown: what each kernel means, the order to call them in, buffer layouts, units and sign conventions, a worked example of calls that run, and known pitfalls. A plugin that ships no guide is described in full instead.
+    - Call `describe_solver(bundle='<name>', kernel='<kernel>')` for one kernel's full typed inputs and outputs, `grad.gradOutputs`, and the struct layouts (field names and byte offsets) of the types it uses. `kernel='*'` returns that for every kernel.
+
+    ### 1a. Calling Kernels
+    - `inputs` is keyed by parameter name. `buf` parameters take a buffer ID. `val` parameters take inline JSON: a number or boolean; a struct as an object keyed by field name; a tuple as `{"_1": a, "_2": b}` or `[a, b]` (longer tuples nest to the right: `(a, b, c)` is `[a, [b, c]]`); a fixed-size array as a JSON array of exactly that length.
+    - A buffer is raw bytes. `alloc_buffer`, `write_buffer` and `read_buffer` handle `f32`, `f64`, `i32`, `u32`, `u8` and `bool`. For a buffer of structs built from one scalar type, allocate that scalar type with `length = elements × scalars per element` and write the fields flat in the order and at the offsets `describe_solver(bundle, kernel)` lists under `structs`.
+    - An output buffer whose element type is a struct is allocated with that struct as its dtype, and `read_buffer` / `buffer_stats` cannot read it. To read one, pre-allocate a plain `f32`/`f64` buffer of the right length and pass it through `out` (`grad_out` for gradients).
+    - Dimensions equal to one input buffer's element count are inferred. Pass `dims` for any other.
+    - Tuple results are nested pairs: `(a, b, c)` comes back as `{"_1": a, "_2": {"_1": b, "_2": c}}`.
+    - Check `faultBits` in every result. Non-zero means the kernel flagged a numerical fault (no convergence, NaN, out of range) although the call succeeded and returned numbers.
 
     ### 2. Fast GPU Optimization Loop (`@grad` + Native Adam)
     1. Allocate parameter buffer (`alloc_buffer` + `write_buffer`) and open a convergence plot (`open_view_plot`).
@@ -697,7 +811,9 @@ public enum StageSolverGuides {
     - Auto-computes `[min, max]` range and attaches a matching CoreText colorbar HUD when bounds are omitted.
     """
 
-    public static func mcpResources() -> [[String: Any]] {
+    /// - Parameter pluginGuides: Guides shipped by the loaded plugins. Each replaces the built-in guide of the same
+    ///   bundle; without any (no Stage reachable) the list is the built-in table.
+    public static func mcpResources(pluginGuides: [StagePluginGuide] = []) -> [[String: Any]] {
         var list: [[String: Any]] = [
             [
                 "uri": "studio://guides/overview",
@@ -712,7 +828,17 @@ public enum StageSolverGuides {
                 "mimeType": "text/markdown",
             ],
         ]
-        for g in allGuides {
+        var shippedBundles: Set<String> = []
+        for pg in pluginGuides where pg.bundle != "overview" {
+            shippedBundles.insert(pg.bundle)
+            list.append([
+                "uri": pg.resourceURI,
+                "name": "\(pg.title) Guide",
+                "description": pg.summary,
+                "mimeType": "text/markdown",
+            ])
+        }
+        for g in allGuides where !shippedBundles.contains(g.bundle) {
             list.append([
                 "uri": "studio://guides/\(g.bundle)",
                 "name": "\(g.title) Guide",
@@ -724,12 +850,21 @@ public enum StageSolverGuides {
     }
 
     public static func readStaticResource(uri: String) -> String? {
+        readGuideResource(uri: uri) { _ in nil }
+    }
+
+    /// Reads a `studio://guides/*` resource. `pluginGuide` looks up the guide a loaded plugin ships; when it has
+    /// none the built-in table answers.
+    public static func readGuideResource(uri: String, pluginGuide: (String) -> StagePluginGuide?) -> String? {
         if uri == "studio://guides/overview" {
             return overviewMarkdown
         }
         let prefix = "studio://guides/"
         if uri.hasPrefix(prefix) {
             let slug = String(uri.dropFirst(prefix.count))
+            if let pg = pluginGuide(slug) {
+                return pg.markdown
+            }
             return guide(for: slug)?.toMarkdown()
         }
         return nil

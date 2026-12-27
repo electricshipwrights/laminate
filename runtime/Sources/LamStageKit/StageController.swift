@@ -651,6 +651,11 @@ public final class StageController: @unchecked Sendable {
         }
 
         buffers.approveFile(canon)
+        // A `.lay` is compiled together with the guide beside it (`<stem>.guide.md`), so approve that sibling too
+        if ext == "lay" {
+            let guidePath = url.deletingPathExtension().path + StagePluginGuide.sourceSuffix
+            if fm.fileExists(atPath: guidePath) { buffers.approveFile(guidePath) }
+        }
         let attrs = try? fm.attributesOfItem(atPath: canon)
         let byteLen = (attrs?[.size] as? NSNumber)?.intValue ?? 0
 
@@ -925,8 +930,15 @@ public final class StageController: @unchecked Sendable {
     - Input `path` arguments (`open_view_mesh`, `load_file`, `load_sdf_brick`, `provide_from_file`, `compile_lay`, `load_plugin`, `watch_path`) accept an opened file's `name`, `id` or full `path`. Output paths must be real paths under the approved roots.
     - If nothing in the session matches, say so and ask the user to open the file in the Hub or add its folder. Do not substitute a file you found yourself.
 
+    Running physics kernels — read the plugin's guide first:
+    - Call `describe_solver()` for the catalog of loaded plugins. Before the first `run_kernel`, `run_batch` or `run_grad` on a bundle, call `describe_solver(bundle='<name>')` and read the guide it returns (the Markdown after the JSON). It is written by the solver's authors and ships inside the plugin: what each kernel means, the order to call them in, buffer layouts, units and sign conventions, a worked example of calls that run, and known pitfalls. Follow it instead of guessing from kernel names. The JSON before it lists each kernel's signature; `describe_solver(bundle='<name>', kernel='<kernel>')` gives one kernel's full typed signature and the struct layouts it uses.
+    - `inputs` is keyed by parameter name. Buffer parameters (`buf`) take a buffer ID. Value parameters (`val`) take inline JSON: a number or boolean; a struct as an object keyed by field name; a tuple as `{"_1": a, "_2": b}` or `[a, b]` (longer tuples nest to the right: `(a, b, c)` is `[a, [b, c]]`); a fixed-size array as a JSON array of exactly that length.
+    - A buffer is raw bytes. `alloc_buffer`, `write_buffer` and `read_buffer` handle `f32`, `f64`, `i32`, `u32`, `u8` and `bool`. For a buffer of structs built from one scalar type, allocate that scalar type with `length = elements × scalars per element` and write the fields flat, in the order and at the byte offsets `describe_solver(bundle, kernel)` lists under `structs`.
+    - An output buffer whose element type is a struct cannot be read by `read_buffer` or `buffer_stats`. To read one, pre-allocate a plain `f32`/`f64` buffer and pass it through `out` (`grad_out` for gradients).
+    - Tuple results are nested pairs: `(a, b, c)` comes back as `{"_1": a, "_2": {"_1": b, "_2": c}}`.
+    - Check `faultBits` in every result. Non-zero means the kernel flagged a numerical fault (no convergence, NaN, out of range) although the call succeeded and returned numbers.
+
     Workflow — compile & load `.lamp` plugins for all physics and shaders:
-    - Call `describe_solver()` (or `describe_solver(bundle='<name>')`) to inspect bundled physics solvers, exact kernel signatures, `@grad` support, and workflow recipes.
     - Every shader and physics kernel runs from a loaded `.lamp` plugin bundle (visible & reloadable in the Stage Hub).
     - For Laminate physics/render kernels (`.lay`): call `compile_lay(bundle, path | source)` to compile & load `<bundle>.lamp`, then `open_view_kernel(bundle, kernel, ...)`, `run_kernel`, `run_batch`, or `run_grad`.
     - For gradient-based optimization loops: pair `run_grad` with native GPU-buffer `step_optimizer` (Adam / projected SGD with box bounds, zero JSON round-trips) and `open_view_plot` / `append_plot_points`.
@@ -1099,7 +1111,7 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "compile_lay",
-                description: "Compile a Laminate .lay file (or inline .lay source) via `lam compile -target lamp` into a .lamp bundle and hot-load it immediately.",
+                description: "Compile a Laminate .lay file (or inline .lay source) via `lam compile -target lamp` into a .lamp bundle and hot-load it immediately. With `path`, a `<name>.guide.md` beside `<name>.lay` is bundled as the plugin's guide and returned by describe_solver.",
                 properties: [
                     "bundle": ["type": "string", "description": "Bundle name (e.g. 'sdf_raymarch' or 'custom_sim')."],
                     "path": ["type": "string", "description": "Path to an existing .lay file, or the name / id of a file opened in the Stage Hub (see stage_info.openedFiles) (mutually exclusive with source)."],
@@ -1140,13 +1152,13 @@ public final class StageController: @unchecked Sendable {
             ),
             toolDef(
                 name: "run_kernel",
-                description: "Execute a Laminate Metal (default) or C99 physics kernel. Buffer inputs are passed by buffer ID; output buffers are allocated or reused via `out`.",
+                description: "Execute a kernel of a loaded .lamp plugin on Metal (default) or C99. Call describe_solver(bundle) first: its guide shows calls that work and says what the inputs mean. Returns `outputs` (values inline, buffers as buffer IDs; a single output is named 'out'), `outputBufs`, `gpuMs` and `faultBits`. A non-zero `faultBits` means the kernel flagged a numerical fault (no convergence, NaN, out of range) even though the call succeeded.",
                 properties: [
-                    "bundle": ["type": "string"],
-                    "kernel": ["type": "string"],
-                    "inputs": ["type": "object", "additionalProperties": true],
-                    "dims": ["type": "object", "additionalProperties": ["type": "integer"]],
-                    "out": ["type": "object", "additionalProperties": ["type": "string"]],
+                    "bundle": ["type": "string", "description": "Loaded .lamp bundle name."],
+                    "kernel": ["type": "string", "description": "Short kernel name (e.g. 'm1_hull_hydro_bml') or its fully qualified name."],
+                    "inputs": ["type": "object", "additionalProperties": true, "description": "Map of parameter name to value. Buffer parameters (kind 'buf') take a buffer ID string. Value parameters (kind 'val') take inline JSON: a number or boolean; a struct as an object keyed by field name, e.g. {\"x\":0,\"y\":0,\"z\":1}; a tuple as {\"_1\":a,\"_2\":b} or [a, b] (longer tuples nest to the right: (a,b,c) is [a,[b,c]]); a fixed-size array as a JSON array of exactly that length."],
+                    "dims": ["type": "object", "additionalProperties": ["type": "integer"], "description": "Dimension symbols to integers. A dimension equal to one input buffer's element count is inferred; pass any other (for example one that only appears in a product such as NX*NY)."],
+                    "out": ["type": "object", "additionalProperties": ["type": "string"], "description": "Optional map of output name to an existing buffer ID to write into. Outputs left out are allocated. Pre-allocate a plain f32/f64 buffer here when the output's element type is a struct, so read_buffer and buffer_stats can read it."],
                     "backend": ["type": "string", "enum": ["metal", "c"]],
                 ],
                 required: ["bundle", "kernel"]
@@ -1816,6 +1828,13 @@ public final class StageController: @unchecked Sendable {
         guard exitCode == 0 else {
             progress.finish(id: tid, detail: "exit \(exitCode)", isError: true)
             throw LamHostError.metalFailure("lam compile failed (exit \(exitCode)):\n\(stderr)\n\(stdout)")
+        }
+
+        // A guide beside the source (`<stem>.guide.md`) ships inside the plugin, as in laminate-physics' Bazel build.
+        if args["path"] is String {
+            StagePluginGuide.copySourceGuide(besideLay: layPath, intoPlugin: outDir) { candidate in
+                (try? self.buffers.resolveApprovedPath(candidate)) != nil
+            }
         }
 
         var loaded = try loadLamp(directory: outDir.path)

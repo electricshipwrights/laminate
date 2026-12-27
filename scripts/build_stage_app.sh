@@ -185,6 +185,10 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
             t0="$(date +%s)"
             cd "$LAMINATE_PHYSICS_DIR"
             GOMEMLIMIT="${LAM_GOMEMLIMIT:-5GiB}" "$LAM_BIN" compile -target lamp -metallib="$metallib_mode" -bundle "$name" -out "$PLUGINS_DIR/${name}.lamp" "$rel" >/dev/null
+            # Ship the solver's agent-facing guide inside the plugin, as Bazel's lam_corpus rule does.
+            if [ -f "${rel%.lay}.guide.md" ]; then
+                cp "${rel%.lay}.guide.md" "$PLUGINS_DIR/${name}.lamp/guide.md"
+            fi
             t1="$(date +%s)"
             echo "    [done]    ${name}.lamp ($((t1 - t0))s)"
         ) &
@@ -207,6 +211,19 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
     if [ "${#BUNDLED_PLUGINS[@]}" -gt 0 ]; then
         echo "==> Bundled ${#BUNDLED_PLUGINS[@]} laminate-physics .lamp plugins: ${BUNDLED_PLUGINS[*]}"
     fi
+    fi
+
+    # describe_solver serves each plugin's own guide.md to MCP agents. A plugin without one leaves them guessing.
+    if [ "${#BUNDLED_PLUGINS[@]}" -gt 0 ]; then
+        MISSING_GUIDES=""
+        for name in "${BUNDLED_PLUGINS[@]}"; do
+            [ -f "$PLUGINS_DIR/${name}.lamp/guide.md" ] || MISSING_GUIDES="$MISSING_GUIDES $name"
+        done
+        if [ -n "$MISSING_GUIDES" ]; then
+            echo "WARNING: bundled plugins with no guide.md (add <name>.guide.md beside the .lay in laminate-physics):$MISSING_GUIDES" >&2
+        else
+            echo "==> All ${#BUNDLED_PLUGINS[@]} bundled plugins ship a guide.md"
+        fi
     fi
 fi
 rm -f "$LAM_BIN"

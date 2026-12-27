@@ -237,9 +237,10 @@ extension StageController {
             // Solver Guides & Built-in 3D Field / Slice / Heightfield Viewer
             toolDef(
                 name: "describe_solver",
-                description: "Inspect bundled or loaded .lamp physics solvers: returns curated workflow guides, exact kernel input/output signatures, struct layouts, @grad/@render capabilities, and visualization recipes. Omit 'bundle' for a full catalog.",
+                description: "Read this before running any kernel of a .lamp plugin. With 'bundle' it returns a short JSON summary (one signature line per kernel, @grad/@render capabilities), then the plugin's own guide as Markdown: what each kernel means, the order to call them in, buffer layouts, units and sign conventions, a worked example of calls that run, and known pitfalls. Add 'kernel' for a kernel's full typed signature and struct layouts (a plugin that ships no guide is described in full straight away). Omit 'bundle' for the catalog of loaded plugins with a one-line summary of each.",
                 properties: [
-                    "bundle": ["type": "string", "description": "Optional .lamp bundle name (e.g. 'prop_vlm_grad', 'hull_cad', 'interfoam'). Omit for overview catalog."],
+                    "bundle": ["type": "string", "description": "Name of a loaded .lamp bundle (e.g. 'hydrostatics', 'hull_cad', 'interfoam'). Omit for the catalog."],
+                    "kernel": ["type": "string", "description": "Optional kernel name within 'bundle', or '*' for every kernel. Returns the full typed inputs and outputs, gradient outputs, and the struct layouts (field names, byte offsets) of the types used, without the guide text. Use it before calling a kernel whose inputs are structs or struct buffers."],
                 ],
                 required: []
             ),
@@ -332,11 +333,11 @@ extension StageController {
                     "bundle": ["type": "string", "description": "Loaded .lamp bundle name (required for 'vjp' and 'fwd')."],
                     "kernel": ["type": "string", "description": "Qualified or short @grad kernel name (required for 'vjp' and 'fwd')."],
                     "dims": ["type": "object", "additionalProperties": ["type": "integer"], "description": "Optional explicit symbolic dimensions."],
-                    "inputs": ["type": "object", "additionalProperties": true, "description": "Primal input map (buffer IDs and scalar/struct values) for 'vjp' and 'fwd'."],
+                    "inputs": ["type": "object", "additionalProperties": true, "description": "Primal input map for 'vjp' and 'fwd', keyed by parameter name and encoded exactly as for run_kernel (buffer IDs for buffers; inline JSON for values)."],
                     "out": ["type": "object", "additionalProperties": ["type": "string"], "description": "Optional pre-allocated primal output buffer map for 'vjp' and 'fwd'."],
                     "tape_id": ["type": "string", "description": "Tape ID from mode='fwd' (required for mode='bwd')."],
                     "cotangents": ["type": "object", "additionalProperties": true, "description": "Output cotangent seed(s) for 'vjp' or 'bwd' (supports 'dOut' shorthand for single-output kernels; defaults to dOut=1.0 for single scalar output in 'vjp')."],
-                    "grad_out": ["type": "object", "additionalProperties": ["type": "string"], "description": "Optional pre-allocated gradient output buffer map."],
+                    "grad_out": ["type": "object", "additionalProperties": ["type": "string"], "description": "Optional pre-allocated gradient output buffers, keyed 'out_<inputName>'. Gradients come back in `gradOutputs` under the same keys (buffers as IDs, values inline). Pre-allocate a plain f32/f64 buffer here when the input's element type is a struct, so read_buffer and step_optimizer can use it."],
                 ],
                 required: []
             ),
@@ -475,7 +476,17 @@ extension StageController {
 
     private func handleDescribeSolver(_ args: [String: Any]) -> StageToolResult {
         let bundle = args["bundle"] as? String
-        return .json(StageSolverGuides.describe(bundle: bundle, loader: loader, shaderLamps: shaderLamps))
+        let kernel = args["kernel"] as? String
+        var described = StageSolverGuides.describe(bundle: bundle, kernel: kernel, loader: loader, shaderLamps: shaderLamps)
+        // A plugin's guide goes out as its own Markdown block after the JSON. Inside the JSON every quote and newline
+        // of its worked example would be escaped, and an agent copies those calls.
+        guard var guide = described["guide"] as? [String: Any],
+              let markdown = guide.removeValue(forKey: "markdown") as? String else {
+            return .json(described)
+        }
+        guide["markdownFollows"] = true
+        described["guide"] = guide
+        return StageToolResult(content: StageToolResult.json(described).content + [.text(markdown)], isError: false)
     }
 
     func handleOpenViewField(_ args: [String: Any]) throws -> StageToolResult {
