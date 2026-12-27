@@ -61,7 +61,7 @@ public struct StageMeshAsset: Sendable {
 public enum StageMeshLoader {
     public static let meshExtensions: Set<String> = ["stl", "obj"]
     public static let model3DExtensions: Set<String> = [
-        "stl", "obj", "ply", "glb", "gltf", "usdz", "usd", "usda", "usdc", "step", "stp", "iges", "igs", "3mf", "dae", "fbx",
+        "stl", "obj", "ply", "glb", "gltf", "usdz", "usd", "usda", "usdc", "step", "stp", "p21", "iges", "igs", "3dm", "3mf", "dae", "fbx",
     ]
 
     public static func canPreviewNatively(path: String) -> Bool {

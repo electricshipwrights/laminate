@@ -295,7 +295,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     @objc public func openFileAction() {
         let panel = NSOpenPanel()
         panel.title = "Open File or 3D Model"
-        panel.message = "Open .stl/.obj 3D models (instant Metal preview), .npy arrays, SDF bricks, .lamp plugins, .lay files, or any file to share with your agent."
+        panel.message = "Open .stl/.obj 3D models and STEP/IGES/Rhino 3DM CAD files (Metal preview), .npy arrays, SDF bricks, .lamp plugins, .lay files, or any file to share with your agent."
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.treatsFilePackagesAsDirectories = false
@@ -863,23 +863,28 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     private func updateWorkspace(force: Bool) {
         let roots = controller.listUserProjectRoots()
-        let files = controller.listOpenedFiles()
+        // Each row is followed by the artifacts made from it, one level in.
+        let tree = controller.listOpenedFileTree()
+        let files = tree.map(\.file)
         workspaceHeaderLabel.stringValue = "FILES (\(files.count)\(roots.isEmpty ? "" : " · \(roots.count) dir"))"
 
         if force || cachedFileProviderPluginSig != lastRenderedPluginsSignature {
             cachedFileProviderCounts.removeAll(keepingCapacity: true)
             cachedFileProviderPluginSig = lastRenderedPluginsSignature
         }
-        let sig = roots.joined(separator: "|") + "::" + lastRenderedPluginsSignature + "::" + files.map { f in
+        let sig = roots.joined(separator: "|") + "::" + lastRenderedPluginsSignature + "::" + tree.map { item in
+            let f = item.file
+            // What can run on a row depends on what it holds, so the count is kept per row and artifact kind.
+            let cacheKey = "\(f.id)|\(f.artifactKind ?? "")"
             let pCount: Int
-            if let cached = cachedFileProviderCounts[f.path] {
+            if let cached = cachedFileProviderCounts[cacheKey] {
                 pCount = cached
             } else {
-                let n = controller.listFileProviders(path: f.path).count
-                cachedFileProviderCounts[f.path] = n
+                let n = controller.listFileProviders(forOpenedFile: f).count
+                cachedFileProviderCounts[cacheKey] = n
                 pCount = n
             }
-            return "\(f.id)|\(f.path)|\(f.summary)|\(f.viewId ?? "")|\(pCount)"
+            return "\(f.id)|\(f.path)|\(f.name)|\(f.kind)|\(f.summary)|\(f.viewId ?? "")|\(item.depth)|\(pCount)"
         }.joined(separator: ";")
         guard force || sig != lastRenderedWorkspaceSignature else { return }
         lastRenderedWorkspaceSignature = sig
@@ -890,15 +895,15 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
 
         if roots.isEmpty && files.isEmpty {
-            let empty = makeEmptyHint("Drop files or 3D models (.stl, .obj, .npy, .hull.json, .sdf.json, .lamp) anywhere on this window, or press ⌘O.")
+            let empty = makeEmptyHint("Drop files or 3D models (.stl, .obj, .step, .igs, .3dm, .npy, .sdf.json, .lamp) anywhere on this window, or press ⌘O.")
             workspaceStack.addArrangedSubview(empty)
             empty.widthAnchor.constraint(equalTo: workspaceStack.widthAnchor).isActive = true
             return
         }
 
         // Opened files come first (front and center), followed by approved project folders.
-        for f in files {
-            let row = makeOpenedFileRow(file: f)
+        for item in tree {
+            let row = makeOpenedFileRow(file: item.file, depth: item.depth)
             workspaceStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: workspaceStack.widthAnchor).isActive = true
         }
@@ -943,7 +948,10 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         return card
     }
 
-    private func makeOpenedFileRow(file: StageOpenedFile) -> NSView {
+    /// One row of the file list. `depth` is how far the row sits below the file it was made from: an artifact
+    /// row is indented under its source, like a derived layer.
+    private func makeOpenedFileRow(file: StageOpenedFile, depth: Int = 0) -> NSView {
+        let indent = CGFloat(min(depth, 4)) * 14
         let card = makeCard(
             bg: NSColor(calibratedRed: 0.125, green: 0.145, blue: 0.18, alpha: 1.0),
             border: NSColor(calibratedWhite: 1.0, alpha: 0.06),
@@ -958,7 +966,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         NSLayoutConstraint.activate([
             row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
             row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6 + indent),
             row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
         ])
 
@@ -967,6 +975,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             case "model_3d": return ("3D", NSColor(calibratedRed: 0.72, green: 0.62, blue: 1.0, alpha: 1.0))
             case "sdf_brick": return ("SDF", NSColor(calibratedRed: 0.48, green: 0.88, blue: 0.78, alpha: 1.0))
             case "npy": return ("NPY", NSColor(calibratedRed: 0.52, green: 0.82, blue: 1.0, alpha: 1.0))
+            case "field": return ("FLD", NSColor(calibratedRed: 0.52, green: 0.82, blue: 1.0, alpha: 1.0))
             case "plugin", "lay": return ("LAM", NSColor(calibratedRed: 0.56, green: 0.90, blue: 0.64, alpha: 1.0))
             default: return ("FILE", NSColor(calibratedWhite: 0.78, alpha: 1.0))
             }
@@ -979,10 +988,18 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         infoStack.spacing = 1
         infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let nameLbl = NSTextField(labelWithString: file.name)
+        // An artifact row is named for what it is; the file it came from is the row above it.
+        let shownName = file.derivation.map { derivation in
+            depth > 0 && file.name.hasPrefix(derivation.sourceName + " → ")
+                ? "↳ " + String(file.name.dropFirst(derivation.sourceName.count + 3))
+                : file.name
+        } ?? file.name
+        let nameLbl = NSTextField(labelWithString: shownName)
         nameLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         nameLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
-        nameLbl.toolTip = file.path
+        nameLbl.toolTip = file.derivation.map {
+            "\(file.name)\nIn memory · made from \($0.sourceName) by \($0.bundle).lamp · id \(file.id)"
+        } ?? file.path
         configureTruncating(nameLbl, mode: .byTruncatingMiddle)
 
         let subLbl = NSTextField(labelWithString: file.summary)
@@ -998,17 +1015,22 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         if let vid = file.viewId {
             row.addArrangedSubview(StageTaggedButton(title: "View", payload: vid, target: self, action: #selector(focusViewAction(_:))))
         }
-        let matchingProviders = controller.listFileProviders(path: file.path)
+        let matchingProviders = controller.listFileProviders(forOpenedFile: file)
         if !matchingProviders.isEmpty {
             row.addArrangedSubview(StageTaggedButton(
                 title: "Run ▾",
-                payload: file.path,
+                payload: file.id,
                 target: self,
                 action: #selector(showFileProvidersMenuAction(_:)),
                 tip: "Run a .lamp file provider on \(file.name)"
             ))
         }
-        row.addArrangedSubview(StageTaggedButton(title: "Path", payload: file.path, target: self, action: #selector(copyFilePathAction(_:))))
+        if file.isDerived {
+            // An artifact has no path of its own; its id is what an agent or a tool call names it by.
+            row.addArrangedSubview(StageTaggedButton(title: "ID", payload: file.id, target: self, action: #selector(copyFileIdAction(_:)), tip: "Copy this artifact's id"))
+        } else {
+            row.addArrangedSubview(StageTaggedButton(title: "Path", payload: file.path, target: self, action: #selector(copyFilePathAction(_:))))
+        }
         row.addArrangedSubview(StageTaggedButton(title: "×", payload: file.id, target: self, action: #selector(removeFileAction(_:))))
         return card
     }
@@ -1321,9 +1343,19 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         copyToPasteboard(sender.payload, feedback: "Copied path!")
     }
 
+    @objc private func copyFileIdAction(_ sender: StageTaggedButton) {
+        copyToPasteboard(sender.payload, feedback: "Copied id!")
+    }
+
     @objc private func showFileProvidersMenuAction(_ sender: StageTaggedButton) {
-        let path = sender.payload
-        let providers = controller.listFileProviders(path: path)
+        // Rows are named by id: an artifact row has no path, and a provider may take what the row holds.
+        let rowId = sender.payload
+        guard let file = controller.listOpenedFiles().first(where: { $0.id == rowId }) else {
+            showFeedback("That row is no longer in the list", isError: true)
+            return
+        }
+        let path = rowId
+        let providers = controller.listFileProviders(forOpenedFile: file)
         guard !providers.isEmpty else {
             showFeedback("No .lamp providers match this file", isError: true)
             return

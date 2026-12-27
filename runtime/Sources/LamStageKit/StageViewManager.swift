@@ -784,6 +784,20 @@ public final class StageViewManager: @unchecked Sendable {
         return r
     }
 
+    public func isOpen(id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return renderers[id] != nil
+    }
+
+    /// Every buffer that an open view draws from.
+    public func boundBufferIDs() -> Set<String> {
+        lock.lock()
+        let open = Array(renderers.values)
+        lock.unlock()
+        return open.reduce(into: Set<String>()) { $0.formUnion($1.boundBufferIDs()) }
+    }
+
     public func listSummaries() -> [StageViewSummary] {
         lock.lock()
         let ordered = order.compactMap { renderers[$0] }

@@ -362,6 +362,43 @@ open -a "Lam Studio"</code></pre>
     <figcaption>A 10&nbsp;m parametric hull mesh rendered directly from a GPU buffer in an interactive Metal window.</figcaption>
   </figure>
 
+  <h3>Open a CAD file &amp; bake it for the solvers</h3>
+  <p>
+    CAD files open the same way. Drag a STEP (<code>.step</code>, <code>.stp</code>), IGES (<code>.igs</code>,
+    <code>.iges</code>) or Rhino (<code>.3dm</code>) file onto the Hub and the bundled <code>cad_import</code>
+    plugin tessellates its surfaces into a triangle mesh in metres:
+  </p>
+
+  <figure>
+    <img src="img/cad_mesh.png" alt="A STEP part, a block with a hole through its top, shown as a triangle mesh in a Lam Studio view">
+    <figcaption>A STEP part opened through <code>cad_import</code>: 144 triangles on 7 CAD faces.</figcaption>
+  </figure>
+
+  <p>
+    The solvers work on a signed-distance brick, not on triangles. Click <strong>Run &blacktriangledown;</strong>
+    on the file and choose <strong>Bake SDF Brick (GPU)</strong>, or ask your agent:
+  </p>
+  <div class="prompt-box">
+    <span class="label">Example prompt</span>
+    &ldquo;Open boxhole.step, bake it to an SDF brick at resolution 64, and show me the brick.&rdquo;
+  </div>
+  <p>
+    The Hub's file list works like a layer list. The file's row holds the mesh, and anything of a different
+    kind that is made from it appears as a new row indented under it, held in memory and usable by your agent
+    like any opened file. Baking again with other settings adds another row beside the first, so you can
+    compare them; importing the file again with another tolerance updates the file's own row.
+  </p>
+
+  <figure>
+    <img src="img/cad_layers.png" alt="Lam Studio Stage Hub listing a STEP file with two SDF brick rows indented under it, followed by a Rhino 3DM file and an IGES file">
+    <figcaption>A STEP file with two SDF bricks baked from it at different resolutions, listed under it, next to a Rhino and an IGES file.</figcaption>
+  </figure>
+
+  <figure>
+    <img src="img/cad_sdf_brick.png" alt="The same part ray-marched from its signed-distance brick">
+    <figcaption>The brick baked from that mesh, ray-marched by <code>sdf_raymarch</code>. The stripe marks <code>z&nbsp;=&nbsp;0</code>, the waterline.</figcaption>
+  </figure>
+
   <h3>Run a live optimization loop</h3>
   <p>
     Several bundled solvers support automatic differentiation (<code>@grad</code>), and Lam Studio includes a
@@ -426,7 +463,7 @@ open -a "Lam Studio"</code></pre>
   </p>
   <ul>
     <li><strong>Project folders &amp; files:</strong> For safety, your agent can only read and write files inside folders you approve (<kbd>⌘⇧O</kbd> or <code>--allow-root</code>) plus individual files you drag onto the Hub.</li>
-    <li><strong><code>.lamp</code> plugins &amp; file providers:</strong> Every physics solver, custom shader, and file-format provider runs as a <code>.lamp</code> plugin bundle managed in <strong>Settings &rarr; Plugins</strong> (<kbd>⌘,</kbd>). Click <strong>Run &blacktriangledown;</strong> on any file in the Hub to invoke a matching <code>.lamp</code> provider, or ask your agent to watch a <code>.lay</code> source file so it recompiles automatically on save.</li>
+    <li><strong><code>.lamp</code> plugins &amp; file providers:</strong> Every physics solver, custom shader, and file-format provider runs as a <code>.lamp</code> plugin bundle managed in <strong>Settings &rarr; Plugins</strong> (<kbd>⌘,</kbd>). Click <strong>Run &blacktriangledown;</strong> on any file in the Hub to invoke a matching <code>.lamp</code> provider; what it makes from the file appears as a new row indented under it. You can also ask your agent to watch a <code>.lay</code> source file so it recompiles automatically on save.</li>
     <li><strong>Workspaces:</strong> Press <kbd>⌘S</kbd> to save your current session (folders, loaded plugins, open views, cameras, sliders, plots, and diffs) to a <code>.lamstage.json</code> file, and <kbd>⌘⇧L</kbd> to restore it later.</li>
     <li><strong>Snapshots for your agent:</strong> Your agent can take offscreen screenshots of any window directly so it can visually inspect renders, catch artifacts, and iterate on its own.</li>
   </ul>
