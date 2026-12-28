@@ -11,8 +11,9 @@ plugin changed in between.
 Nothing is stored between runs. What has been tried is read from the `release-studio` runs
 themselves: a run this script starts is titled with the laminate-physics commit it was started
 for (`run-name` in release-stage.yml), and each such commit gets one release attempt. If that
-attempt fails, the first check to see the failure exits non-zero, because a run started with
-the workflow token notifies nobody by itself.
+attempt fails, the first scheduled check to see the failure exits non-zero, because a run started
+with the workflow token notifies nobody by itself. Only runs on main are read: a run on another
+branch is a trial that publishes nothing.
 
 Usage: studio_plugin_watch.py [--dry-run]     (needs `gh` and a token in GH_TOKEN)
 """
@@ -180,18 +181,28 @@ def compare(recorded: str, head: str) -> Optional[Comparison]:
 
 
 def release_runs() -> list:
+    """Recent release-studio runs on main. A run on another branch is a trial: it publishes nothing,
+    so it neither counts as a commit's release attempt nor is worth waiting for."""
     return json.loads(
-        gh("run", "list", "--repo", STUDIO_REPO, "--workflow", RELEASE_WORKFLOW, "--limit", "40",
+        gh("run", "list", "--repo", STUDIO_REPO, "--workflow", RELEASE_WORKFLOW, "--branch", "main", "--limit", "40",
            "--json", "databaseId,status,conclusion,displayTitle,event,createdAt,updatedAt,url")
     )
 
 
 def previous_check_started() -> Optional[str]:
-    """When the check before this one started, read from this workflow's own runs."""
+    """When the scheduled check before this one started, read from this workflow's own runs.
+
+    Only a scheduled check asks. Its failure notifies whoever owns the schedule, and should do so
+    once for each failed release. A check run by hand has no earlier check to go by, so it reports
+    a failed release every time, to the person who ran it, and does not use up the scheduled alert.
+    """
+    if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
+        return None
     current = os.environ.get("GITHUB_RUN_ID")
     try:
         runs = json.loads(
-            gh("run", "list", "--repo", STUDIO_REPO, "--workflow", WATCH_WORKFLOW, "--limit", "5", "--json", "databaseId,createdAt")
+            gh("run", "list", "--repo", STUDIO_REPO, "--workflow", WATCH_WORKFLOW, "--event", "schedule", "--limit", "5",
+               "--json", "databaseId,createdAt")
         )
     except GhError:  # not knowing costs at most a repeated alert
         return None
