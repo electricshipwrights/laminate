@@ -152,6 +152,7 @@ type swiftMetalModuleBuilder struct {
 	extraStructs     []string
 	kernels          []string
 	allStageNames    []string
+	stageChunkIdx    []int
 	psoIdxByName     map[string]int
 	stageDedup       map[string]string
 	stagePairDedup   map[string][2]string
@@ -234,8 +235,10 @@ func (b *swiftMetalModuleBuilder) addConstDecls(decls []string) {
 }
 
 func (b *swiftMetalModuleBuilder) addKernel(name, code string) {
+	chunkIdx := len(b.kernels)
 	b.psoIdxByName[name] = len(b.allStageNames)
 	b.allStageNames = append(b.allStageNames, name)
+	b.stageChunkIdx = append(b.stageChunkIdx, chunkIdx)
 	b.kernels = append(b.kernels, code)
 }
 
@@ -288,12 +291,15 @@ func (b *swiftMetalModuleBuilder) addDedupKernelPair(kBase, combinedWithPlacehol
 			b.constDecls = append(b.constDecls, rd)
 		}
 	}
+	chunkIdx := len(b.kernels)
 	p1Name := kBase + "_p1"
 	p2Name := kBase + "_p2"
 	b.psoIdxByName[p1Name] = len(b.allStageNames)
 	b.allStageNames = append(b.allStageNames, p1Name)
+	b.stageChunkIdx = append(b.stageChunkIdx, chunkIdx)
 	b.psoIdxByName[p2Name] = len(b.allStageNames)
 	b.allStageNames = append(b.allStageNames, p2Name)
+	b.stageChunkIdx = append(b.stageChunkIdx, chunkIdx)
 	b.kernels = append(b.kernels, finalCode)
 	b.stagePairDedup[key] = [2]string{p1Name, p2Name}
 	return p1Name, p2Name
@@ -320,15 +326,19 @@ func (b *swiftMetalModuleBuilder) addDedupKernelTriple(kBase, combinedWithPlaceh
 			b.constDecls = append(b.constDecls, rd)
 		}
 	}
+	chunkIdx := len(b.kernels)
 	p1Name := kBase + "_p1"
 	p2Name := kBase + "_p2"
 	tName := kBase + "_tiled"
 	b.psoIdxByName[p1Name] = len(b.allStageNames)
 	b.allStageNames = append(b.allStageNames, p1Name)
+	b.stageChunkIdx = append(b.stageChunkIdx, chunkIdx)
 	b.psoIdxByName[p2Name] = len(b.allStageNames)
 	b.allStageNames = append(b.allStageNames, p2Name)
+	b.stageChunkIdx = append(b.stageChunkIdx, chunkIdx)
 	b.psoIdxByName[tName] = len(b.allStageNames)
 	b.allStageNames = append(b.allStageNames, tName)
+	b.stageChunkIdx = append(b.stageChunkIdx, chunkIdx)
 	b.kernels = append(b.kernels, finalCode)
 	b.stageTripleDedup[key] = [3]string{p1Name, p2Name, tName}
 	return p1Name, p2Name, tName
@@ -598,7 +608,7 @@ func (sc *swiftStageCanon) finalize(
 	return predExpr, mslBufParams, usedBufIDs, hostOffs
 }
 
-func (b *swiftMetalModuleBuilder) finishMetalSource(c *ast.Corpus) string {
+func (b *swiftMetalModuleBuilder) preambleMetalSource(c *ast.Corpus) string {
 	var msl strings.Builder
 	msl.WriteString(FormatProvenanceHeader(c))
 	msl.WriteString("#include <metal_stdlib>\nusing namespace metal;\n")
@@ -619,6 +629,12 @@ func (b *swiftMetalModuleBuilder) finishMetalSource(c *ast.Corpus) string {
 	for _, cd := range b.constDecls {
 		msl.WriteString(cd + "\n")
 	}
+	return msl.String()
+}
+
+func (b *swiftMetalModuleBuilder) finishMetalSource(c *ast.Corpus) string {
+	var msl strings.Builder
+	msl.WriteString(b.preambleMetalSource(c))
 	for _, ks := range b.kernels {
 		msl.WriteString("\n" + ks + "\n")
 	}

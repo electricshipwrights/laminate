@@ -1,0 +1,136 @@
+package lam
+
+import (
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/electricshipwrights/laminate/pkg/ast"
+)
+
+func TestRustBundleCompileAndPureC99Parity(t *testing.T) {
+	InitLamPrimitives()
+	src := `
+package test.rust_m1
+
+case class Pt2(x: F32, y: F32)
+
+kernel def shift_pts[N](pts: Buf[Pt2, N], off: Pt2): Buf[Pt2, N] = {
+  pts.view.map { p => Pt2(p.x + off.x, p.y + off.y) }.toBuf
+}
+
+@grad
+kernel def weighted_quad[N](xs: Buf[F64, N], scale: F64, tag: I32): F64 = {
+  val s = if (tag > 0) { scale } else { 2.0 * scale }
+  xs.view.map { x => x * x * s }.sum
+}
+`
+	c, err := ast.ParseScalaLay(src)
+	if err != nil {
+		t.Fatalf("ParseScalaLay: %v", err)
+	}
+	outDir := t.TempDir()
+	rb, err := WriteRustBundle([]*ast.Corpus{c}, CompileRustOptions{
+		BundleName:       "rust_m1",
+		ModuleStructName: "RustM1Kernels",
+	}, outDir)
+	if err != nil {
+		t.Fatalf("WriteRustBundle: %v", err)
+	}
+	if !strings.Contains(rb.RustSource, "pub struct RustM1Kernels") {
+		t.Fatalf("bindings.rs missing RustM1Kernels")
+	}
+	if !strings.Contains(rb.RustSource, "pub fn weighted_quad_vjp") {
+		t.Fatalf("bindings.rs missing weighted_quad_vjp")
+	}
+	// Verify tag: I32 ZeroCot is omitted from WeightedQuadGrad
+	if strings.Contains(rb.RustSource, "pub d_tag:") {
+		t.Fatalf("expected ZeroCot d_tag to be omitted from WeightedQuadGrad:\n%s", rb.RustSource)
+	}
+
+	// Compile pure ISO C99 mode (simulating Linux non-Apple build by undefining __APPLE__ or compiling without bundle_metal.m!)
+	// Build a tiny C99 test binary that exercises `call_c` (with F32 struct value + buffer!) AND `call_c_fwd` + `call_c_bwd`!
+	harnessC := filepath.Join(outDir, "harness.c")
+	harnessBin := filepath.Join(outDir, "harness")
+	cSrc := `
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lam_rust_abi.h"
+
+extern const LamRustBundleDesc* lam_rust_bundle_rust_m1(void);
+
+typedef struct { float x; float y; } Pt2;
+
+int main(void) {
+    const LamRustBundleDesc* d = lam_rust_bundle_rust_m1();
+    if (!d || d->abi_version != LAM_RUST_ABI_VERSION) return 1;
+
+    // 1. Test F32 struct value + buffer in unified 4-byte float layout on C99 backend
+    Pt2 in_pts[3] = { {1.0f, 2.0f}, {3.0f, 4.0f}, {-1.0f, 0.5f} };
+    Pt2 out_pts[3] = {0};
+    Pt2 off = { 0.5f, -1.25f };
+    int32_t dims[1] = { 3 };
+    const void* ib[1] = { in_pts };
+    const void* iv[1] = { &off };
+    void* ob[1] = { out_pts };
+    uint32_t flt = 0;
+    if (d->call_c(0, dims, ib, iv, ob, NULL, &flt) != 0 || flt != 0) return 2;
+    if (fabsf(out_pts[0].x - 1.5f) > 1e-6f || fabsf(out_pts[0].y - 0.75f) > 1e-6f) return 3;
+    if (fabsf(out_pts[1].x - 3.5f) > 1e-6f || fabsf(out_pts[1].y - 2.75f) > 1e-6f) return 4;
+
+    // 2. Test @grad split-tape call_c_fwd + call_c_bwd on C99 backend
+    double xs[3] = { 2.0, -3.0, 4.0 }; // sum(x^2) = 4 + 9 + 16 = 29
+    double scale = 1.5;
+    int32_t tag = 1; // s = 1.5 => primal = 43.5
+    const void* gib[1] = { xs };
+    const void* giv[2] = { &scale, &tag };
+    double primal = 0.0;
+    void* gov[1] = { &primal };
+    void* tape = NULL;
+    if (d->call_c_fwd(1, dims, gib, giv, NULL, gov, &tape, &flt) != 0 || flt != 0 || !tape) return 5;
+    if (fabs(primal - 43.5) > 1e-12) { fprintf(stderr, "primal=%g\n", primal); return 6; }
+
+    double d_out = 2.0;
+    const void* cv[1] = { &d_out };
+    double d_xs[3] = {0};
+    double d_scale = 0.0;
+    uint8_t d_tag_dummy = 0;
+    void* grb[1] = { d_xs };
+    void* grv[2] = { &d_scale, &d_tag_dummy };
+    if (d->call_c_bwd(1, tape, NULL, cv, grb, grv, &flt) != 0 || flt != 0) return 7;
+    d->destroy_c_tape(1, tape);
+
+    // d(d_out * scale * sum(x^2))/dx_i = 2 * d_out * scale * x_i = 6 * x_i => [12, -18, 24]
+    // d/d(scale) = d_out * sum(x^2) = 58
+    if (fabs(d_xs[0] - 12.0) > 1e-11 || fabs(d_xs[1] + 18.0) > 1e-11 || fabs(d_xs[2] - 24.0) > 1e-11) return 8;
+    if (fabs(d_scale - 58.0) > 1e-11) return 9;
+    return 0;
+}
+`
+	if err := os.WriteFile(harnessC, []byte(cSrc), 0o644); err != nil {
+		t.Fatalf("write harness.c: %v", err)
+	}
+	// Strip `#ifdef __APPLE__` in a pure-C test compile by passing `-U__APPLE__` to verify Linux C99 portability!
+	args := []string{"-std=c99", "-O2", "-ffp-contract=off", "-U__APPLE__", "-I", outDir, harnessC, filepath.Join(outDir, "bundle_registry.c")}
+	var cNames []string
+	for name := range rb.CFiles {
+		cNames = append(cNames, filepath.Join(outDir, name))
+	}
+	sort.Strings(cNames)
+	args = append(args, cNames...)
+	args = append(args, "-lm", "-lpthread", "-o", harnessBin)
+	cmd := exec.Command("clang", args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("pure C99 compile (-U__APPLE__) failed: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command(harnessBin).CombinedOutput(); err != nil {
+		t.Fatalf("pure C99 harness failed: %v\n%s", err, string(out))
+	}
+	_ = math.Abs(0)
+}

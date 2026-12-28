@@ -1,0 +1,13 @@
+[package]
+name = "lam-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Portable C99 CPU and Apple Metal GPU runtime for Laminate (.lam / .lay) kernels"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[build-dependencies]
+cc = "1.2"
