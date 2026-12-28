@@ -220,6 +220,22 @@ final class StageDataViewTests: XCTestCase {
         XCTAssertEqual(model.details["triangleCount"] as? Int, 1)
         let modelView = try XCTUnwrap(model.viewId)
         XCTAssertEqual(controller.views.source(of: modelView), StageViewSource(rowId: model.id, viewer: "mesh"))
+        let altMesh = try json(await controller.callTool(name: "open_view_data", arguments: ["path": model.id, "id": "mesh_alt"]))
+        XCTAssertEqual(altMesh["id"] as? String, "mesh_alt")
+        _ = await controller.callTool(name: "set_view_camera", arguments: ["id": modelView, "azimuth": 1.75])
+        let firstMeshPositions = try XCTUnwrap(model.bufferIDs["positions"])
+        let reopenedModel = try controller.openUserFile(obj.path)
+        let secondMeshPositions = try XCTUnwrap(reopenedModel.bufferIDs["positions"])
+        XCTAssertNotEqual(secondMeshPositions, firstMeshPositions)
+        XCTAssertTrue(try controller.views.renderer(id: modelView).boundBufferIDs().contains(secondMeshPositions))
+        XCTAssertTrue(try controller.views.renderer(id: "mesh_alt").boundBufferIDs().contains(secondMeshPositions))
+        XCTAssertEqual(try controller.views.renderer(id: modelView).currentCamera().azimuth, 1.75, accuracy: 1e-4, "reloading keeps the camera")
+        XCTAssertThrowsError(try controller.buffers.info(id: firstMeshPositions), "superseded mesh buffers are released on re-open")
+        let wsPath = tmp.appendingPathComponent("session.lamstage.json").path
+        _ = try controller.saveWorkspace(to: wsPath)
+        let restored = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
+        let wsSummary = try await restored.loadWorkspace(from: wsPath, trustWorkspaceFile: true)
+        XCTAssertGreaterThanOrEqual(wsSummary.viewsRestored, 2, "mesh views retain full source path for workspace restore")
 
         // 4. A row that holds nothing has nothing to show, and a file that is not open is not a row.
         let step = tmp.appendingPathComponent("hull.step")
@@ -275,8 +291,10 @@ final class StageDataViewTests: XCTestCase {
 
         //    Opening the file again from the Hub's list does the same.
         let reopened = try controller.openUserFile(eta.path)
+        let reopenedData = try XCTUnwrap(reopened.bufferIDs["data"])
         XCTAssertEqual(reopened.viewIds, [sliceView])
-        XCTAssertTrue(try bound(sliceView).contains(try XCTUnwrap(reopened.bufferIDs["data"])))
+        XCTAssertTrue(try bound(sliceView).contains(reopenedData))
+        XCTAssertThrowsError(try controller.buffers.info(id: second), "reopening from the Hub releases the superseded buffer")
 
         // 3. Naming a viewer the data does not have is an error that says the data was made, and names its viewers.
         let wrong = await controller.callTool(name: "provide_from_file", arguments: [
@@ -288,7 +306,9 @@ final class StageDataViewTests: XCTestCase {
         XCTAssertTrue(said.contains("field_slice2d, field_heightfield3d"), said)
         let stillListed = try XCTUnwrap(controller.openedFileRow(forPath: eta.path))
         XCTAssertEqual(stillListed.viewIds, [sliceView], "the row is there, and its view shows what it holds now")
-        XCTAssertTrue(try bound(sliceView).contains(try XCTUnwrap(stillListed.bufferIDs["field"] ?? stillListed.bufferIDs["data"])))
+        XCTAssertEqual(Array(stillListed.bufferIDs.keys), ["field"], "reloading replaces buffer keys rather than merging stale ones")
+        XCTAssertThrowsError(try controller.buffers.info(id: reopenedData), "the previous 'data' buffer is released on reload")
+        XCTAssertTrue(try bound(sliceView).contains(try XCTUnwrap(stillListed.bufferIDs["field"])))
 
         // 4. Data that no viewer shows is made all the same, and the result says why there is no view.
         let tensor = try writeField("tensor.npy", shape: [2, 2, 2, 2], in: tmp)
@@ -297,5 +317,40 @@ final class StageDataViewTests: XCTestCase {
         XCTAssertNil(unseen["viewId"])
         XCTAssertTrue((unseen["viewUnavailable"] as? String ?? "").contains("open_view_field"), "\(unseen["viewUnavailable"] ?? "nil")")
         XCTAssertNotNil((unseen["openedFile"] as? [String: Any])?["buffers"])
+
+        // 5. A shader .lamp declaring a data kind with open_view: true binds its own view without opening a second data view or setting viewUnavailable.
+        let shaderMsl = """
+        kernel void shade(
+            constant LamPaneFrame& frame [[buffer(0)]],
+            device const uchar* raw [[buffer(1)]],
+            texture2d<float, access::write> outTex [[texture(0)]],
+            uint2 gid [[thread_position_in_grid]]
+        ) {
+            if (gid.x >= frame.dims.x || gid.y >= frame.dims.y) return;
+            float v = float(raw[0]) / 255.0f;
+            outTex.write(float4(v, 0.2f, 0.4f, 1.0f), gid);
+        }
+        """
+        let rawPath = tmp.appendingPathComponent("sample.raw")
+        try Data([128, 64, 32, 16]).write(to: rawPath)
+        let compShader = await controller.callTool(name: "compile_shader", arguments: [
+            "bundle": "raw_shader",
+            "msl": shaderMsl,
+            "file_associations": [[
+                "id": "raw_view",
+                "label": "Raw Shader View",
+                "extensions": ["raw"],
+                "provides": ["buffers"],
+                "strategy": "shader",
+            ]],
+        ])
+        XCTAssertFalse(compShader.isError, compShader.content.first?.text ?? "")
+        let rawProvided = try json(await controller.callTool(name: "provide_from_file", arguments: [
+            "path": rawPath.path, "bundle": "raw_shader", "provides": "buffers", "open_view": true,
+        ]))
+        let rawViewId = try XCTUnwrap(rawProvided["viewId"] as? String)
+        XCTAssertNil(rawProvided["viewUnavailable"], "shader provider already drew its own view")
+        let rawRow = try XCTUnwrap(controller.openedFileRow(forPath: rawPath.path))
+        XCTAssertEqual(rawRow.viewIds, [rawViewId], "shader provider view is bound to the row")
     }
 }

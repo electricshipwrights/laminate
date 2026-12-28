@@ -279,22 +279,30 @@ extension StageController {
         case .mesh:
             guard let triangles = row.triangleBufferID else { throw Self.nothingToShow(row) }
             let mesh = try StageMeshLoader.fromTriangleBuffer(
-                bufferID: triangles, normalsBufferID: row.bufferIDs["normals"], label: row.name, buffers: buffers
+                bufferID: triangles,
+                normalsBufferID: row.bufferIDs["normals"],
+                label: row.isDerived ? row.name : row.path,
+                buffers: buffers
             )
             let renderer: StageViewRenderer
+            let created: Bool
             do {
-                (renderer, _) = try views.openOrGetView(id: viewId, title: title, width: 860, height: 640, stealFocus: focus)
+                (renderer, created) = try views.openOrGetView(id: viewId, title: title, width: 860, height: 640, stealFocus: focus)
             } catch {
                 // The view never took the mesh, so the normals made for it are still this function's to release.
                 if mesh.ownsNormalsBuffer { _ = buffers.dispose(id: mesh.normalsBufferID) }
                 throw error
             }
             let extent = mesh.boundsMax - mesh.boundsMin
-            renderer.setMesh(mesh, hud: StageHudSpec(
-                title: title,
-                subtitle: (row.summary.isEmpty ? "\(mesh.triangleCount) triangles" : row.summary) + plugin,
-                metrics: [String(format: "size: %.3g × %.3g × %.3g", extent.x, extent.y, extent.z)]
-            ))
+            renderer.setMesh(
+                mesh,
+                camera: created ? nil : renderer.currentCamera(),
+                hud: StageHudSpec(
+                    title: title,
+                    subtitle: (row.summary.isEmpty ? "\(mesh.triangleCount) triangles" : row.summary) + plugin,
+                    metrics: [String(format: "size: %.3g × %.3g × %.3g", extent.x, extent.y, extent.z)]
+                )
+            )
 
         case .sdfRaymarch:
             guard let description = brickDescription(of: row),

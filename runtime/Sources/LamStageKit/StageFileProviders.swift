@@ -784,7 +784,6 @@ extension StageController {
                 targetKind: targetKind,
                 options: options,
                 viewId: viewId,
-                openView: shouldOpenView,
                 focus: focus
             )
         case ("shader", .file(let inputPath)):
@@ -822,27 +821,31 @@ extension StageController {
         guard var row = recorded.row else { return (result, nil) }
 
         if recorded.madeData {
-            // The provider made data. Showing it is the part of the viewer for that kind of data.
-            var shown: String?
+            // The provider made data. Showing it is the part of the viewer for that kind of data, unless the
+            // provider already drew a view of its own (such as a shader .lamp bound to the file).
+            let providerViewId = result["viewId"] as? String
+            var shown: String? = providerViewId
             var notShown: Error?
-            if shouldOpenView, dataViewers(for: row).isEmpty {
-                // Asked to show it, and nothing can: the data is made all the same, and the result says why it has no view.
-                result["viewUnavailable"] = row.artifactKind == nil
-                    ? "What the provider made has no viewer. Use its buffers with `open_view_kernel` or `open_view_shader`."
-                    : Self.nothingToShow(row).localizedDescription
-            } else if shouldOpenView {
-                do {
-                    let opened = try openDataView(
-                        of: row,
-                        viewer: viewerAsked(by: targetKind, options: options, for: row),
-                        viewId: viewId,
-                        focus: focus,
-                        colormap: options["colormap"] as? String
-                    )
-                    shown = opened.viewId
-                    result["viewer"] = opened.viewer.id
-                } catch {
-                    notShown = error
+            if shouldOpenView && providerViewId == nil {
+                if dataViewers(for: row).isEmpty {
+                    // Asked to show it, and nothing can: the data is made all the same, and the result says why it has no view.
+                    result["viewUnavailable"] = row.artifactKind == nil
+                        ? "What the provider made has no viewer. Use its buffers with `open_view_kernel` or `open_view_shader`."
+                        : Self.nothingToShow(row).localizedDescription
+                } else {
+                    do {
+                        let opened = try openDataView(
+                            of: row,
+                            viewer: viewerAsked(by: targetKind, options: options, for: row),
+                            viewId: viewId,
+                            focus: focus,
+                            colormap: options["colormap"] as? String
+                        )
+                        shown = opened.viewId
+                        result["viewer"] = opened.viewer.id
+                    } catch {
+                        notShown = error
+                    }
                 }
             }
             // The views already open on the row follow it.
@@ -972,6 +975,7 @@ extension StageController {
                 derivation: derivation,
                 detailsJSON: details
             ))
+            if let viewId { views.bind(viewId: viewId, to: showing(made.row)) }
             return (made.row, true, made.dropped)
         }
 
@@ -982,8 +986,8 @@ extension StageController {
         }
 
         if let sourceRow {
-            // The row already held this kind of artifact: it keeps its own description unless the provider
-            // gives a new one, and buffers the provider did not replace stay listed.
+            // The row already held this kind of artifact (or held none yet): its buffers and details become
+            // what this provider produced, and any superseded buffers are returned to be released.
             let reloaded = sourceRow.artifactKind != nil
             let replaced = replaceOpenedFile(StageOpenedFile(
                 id: sourceRow.id,
@@ -992,18 +996,19 @@ extension StageController {
                 kind: Self.rowKind(forArtifact: artifactKind, existing: sourceRow.kind),
                 byteLength: sourceRow.byteLength,
                 summary: (result["summary"] as? String) ?? (reloaded ? sourceRow.summary : summary),
-                bufferIDs: sourceRow.bufferIDs.merging(resultBuffers) { _, new in new },
+                bufferIDs: resultBuffers,
                 pluginName: reloaded ? (sourceRow.pluginName ?? provider.bundleName) : provider.bundleName,
                 derivation: sourceRow.derivation,
-                detailsJSON: details ?? sourceRow.detailsJSON
+                detailsJSON: details
             ))
+            if let viewId { views.bind(viewId: viewId, to: showing(replaced.row)) }
             return (replaced.row, true, replaced.dropped)
         }
 
         // A file that was not in the list yet: it is now, as what the provider loaded it as.
         guard case .file(let inputPath) = input else { return (nil, false, []) }
         let size = ((try? FileManager.default.attributesOfItem(atPath: inputPath))?[.size] as? NSNumber)?.intValue ?? 0
-        let row = upsertOpenedFile(StageOpenedFile(
+        let upserted = upsertOpenedFile(StageOpenedFile(
             id: String(UUID().uuidString.prefix(8)).lowercased(),
             name: URL(fileURLWithPath: inputPath).lastPathComponent,
             path: inputPath,
@@ -1014,8 +1019,8 @@ extension StageController {
             pluginName: provider.bundleName,
             detailsJSON: details
         ))
-        if !isData, let viewId { views.bind(viewId: viewId, to: showing(row)) }
-        return (row, isData, [])
+        if let viewId { views.bind(viewId: viewId, to: showing(upserted.row)) }
+        return (upserted.row, isData, upserted.dropped)
     }
 
     /// A short, stable tag for a string (FNV-1a), for telling apart views of artifacts made with different options.
@@ -1043,7 +1048,6 @@ extension StageController {
         targetKind: String,
         options: [String: Any],
         viewId: String?,
-        openView: Bool,
         focus: Bool
     ) async throws -> [String: Any] {
         guard let bundleDir = provider.sourceDirectory,
@@ -1180,7 +1184,8 @@ extension StageController {
                 }
                 let npyPath = try resolveAndTrack(npyRel)
                 let loaded = try loadNpyIntoBuffer(path: npyPath)
-                let dims = (payload["dims"] as? [NSNumber])?.map { $0.intValue } ?? loaded.shape
+                let rawDims = (payload["dims"] as? [NSNumber])?.map { $0.intValue } ?? loaded.shape
+                let dims = rawDims.isEmpty ? [loaded.info.length, 1] : (rawDims.count == 1 ? [rawDims[0], 1] : rawDims)
                 outDict["buffer"] = loaded.info.id
                 outDict["buffers"] = ["field": loaded.info.id]
                 outDict["dtype"] = loaded.info.dtype

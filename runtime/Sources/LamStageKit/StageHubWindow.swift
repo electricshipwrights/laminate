@@ -877,7 +877,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             let f = item.file
             // What can be made from a row, and how it can be looked at, depend on what it holds: the counts
             // are kept per row and what describes its data.
-            let cacheKey = "\(f.id)|\(f.artifactKind ?? "")|\(f.summary)"
+            let bufKeys = f.bufferIDs.keys.sorted().joined(separator: ",")
+            let cacheKey = "\(f.id)|\(f.artifactKind ?? "")|\(f.summary)|\(bufKeys)|\(f.detailsJSON ?? "")"
             let counts: (products: Int, views: Int)
             if let cached = cachedFileProviderCounts[cacheKey] {
                 counts = cached
@@ -885,7 +886,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
                 counts = (controller.dataProducts(forOpenedFile: f).count, controller.viewChoices(forOpenedFile: f).count)
                 cachedFileProviderCounts[cacheKey] = counts
             }
-            return "\(f.id)|\(f.path)|\(f.name)|\(f.kind)|\(f.summary)|\(f.viewIds.joined(separator: ","))|\(item.depth)|\(counts.products)|\(counts.views)"
+            return "\(f.id)|\(f.path)|\(f.name)|\(f.kind)|\(f.summary)|\(bufKeys)|\(f.detailsJSON ?? "")|\(f.viewIds.joined(separator: ","))|\(item.depth)|\(counts.products)|\(counts.views)"
         }.joined(separator: ";")
         guard force || sig != lastRenderedWorkspaceSignature else { return }
         lastRenderedWorkspaceSignature = sig
@@ -1408,11 +1409,13 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             showFeedback("That row is no longer in the list", isError: true)
             return
         }
+        let choices = controller.viewChoices(forOpenedFile: file)
+        guard !choices.isEmpty else { return }
         let menu = NSMenu(title: "Views")
-        for (index, choice) in controller.viewChoices(forOpenedFile: file).enumerated() {
+        for choice in choices {
             let item = NSMenuItem(title: choice.label, action: #selector(runViewChoiceMenuItemAction(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = ["row": rowId, "index": String(index)]
+            item.representedObject = ["row": rowId, "viewer": choice.viewer]
             // A way that already has a view open is ticked: choosing it brings that view forward.
             let isOpen = file.viewIds.contains { controller.views.source(of: $0)?.viewer == choice.viewer }
             item.state = isOpen ? .on : .off
@@ -1423,11 +1426,10 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     @objc private func runViewChoiceMenuItemAction(_ sender: NSMenuItem) {
         guard let info = sender.representedObject as? [String: String],
-              let rowId = info["row"], let index = info["index"].flatMap(Int.init),
-              let file = controller.listOpenedFiles().first(where: { $0.id == rowId }) else { return }
-        let choices = controller.viewChoices(forOpenedFile: file)
-        guard choices.indices.contains(index) else { return }
-        show(rowId: rowId, as: choices[index])
+              let rowId = info["row"], let viewer = info["viewer"],
+              let file = controller.listOpenedFiles().first(where: { $0.id == rowId }),
+              let choice = controller.viewChoices(forOpenedFile: file).first(where: { $0.viewer == viewer }) else { return }
+        show(rowId: rowId, as: choice)
     }
 
     private func show(rowId: String, as choice: StageViewChoice) {

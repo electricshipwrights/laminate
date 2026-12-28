@@ -1657,7 +1657,8 @@ extension StageController {
             case "mesh":
                 let mesh = try StageMeshLoader.load(path: approvedPath, into: buffers)
                 if let vid = entry.viewID, let r = try? views.renderer(id: vid) {
-                    r.setMesh(mesh)
+                    views.bind(viewId: vid, to: nil)
+                    r.setMesh(mesh, camera: r.currentCamera())
                 } else {
                     let stem = URL(fileURLWithPath: approvedPath).deletingPathExtension().lastPathComponent
                     let cleanStem = stem.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }

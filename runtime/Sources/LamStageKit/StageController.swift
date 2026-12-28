@@ -817,7 +817,9 @@ public final class StageController: @unchecked Sendable {
                     bufferIDs: [:],
                     pluginName: loaded.name
                 )
-                return upsertOpenedFile(entry)
+                let upserted = upsertOpenedFile(entry)
+                releaseBuffers(upserted.dropped)
+                return upserted.row
             }
             addProjectRoot(canon)
             return StageOpenedFile(
@@ -876,7 +878,13 @@ public final class StageController: @unchecked Sendable {
                 compiled.bufferIDs = bound
                 let cleanStem = String(url.deletingPathExtension().lastPathComponent.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }.prefix(24))
                 let vid = "\(firstDefault.bundleName)_\(cleanStem)"
-                let (renderer, _) = try views.openOrGetView(id: vid, title: "\(name) · \(firstDefault.association.label)", width: 860, height: 640, stealFocus: true)
+                let renderer: StageViewRenderer
+                do {
+                    (renderer, _) = try views.openOrGetView(id: vid, title: "\(name) · \(firstDefault.association.label)", width: 860, height: 640, stealFocus: true)
+                } catch {
+                    for id in bufMap.values { _ = buffers.dispose(id: id) }
+                    throw error
+                }
                 renderer.setShader(compiled, hud: StageHudSpec(title: name, subtitle: "\(firstDefault.bundleName).lamp"))
                 let entry = StageOpenedFile(
                     id: UUID().uuidString.prefix(8).lowercased(),
@@ -888,9 +896,10 @@ public final class StageController: @unchecked Sendable {
                     bufferIDs: bufMap,
                     pluginName: firstDefault.bundleName
                 )
-                let row = upsertOpenedFile(entry)
-                views.bind(viewId: vid, to: StageViewSource(rowId: row.id, viewer: Self.providerViewer(firstDefault)))
-                return openedFile(id: row.id) ?? row
+                let upserted = upsertOpenedFile(entry)
+                views.bind(viewId: vid, to: StageViewSource(rowId: upserted.row.id, viewer: Self.providerViewer(firstDefault)))
+                releaseBuffers(upserted.dropped)
+                return openedFile(id: upserted.row.id) ?? upserted.row
             }
         }
 
@@ -918,10 +927,11 @@ public final class StageController: @unchecked Sendable {
                         pluginName: nil,
                         detailsJSON: StageOpenedFile.encodeDetails(Self.dataDetails(from: brick))
                     )
-                    let row = upsertOpenedFile(entry)
+                    let upserted = upsertOpenedFile(entry)
+                    defer { releaseBuffers(upserted.dropped) }
                     // A brick that is opened again has been loaded again: the views on its row show the new one.
-                    refreshViews(of: row)
-                    return openedFile(id: row.id) ?? row
+                    refreshViews(of: upserted.row)
+                    return openedFile(id: upserted.row.id) ?? upserted.row
                 }
             }
         }
@@ -950,9 +960,10 @@ public final class StageController: @unchecked Sendable {
                     pluginName: nil,
                     detailsJSON: StageOpenedFile.encodeDetails(["dims": dims, "shape": shape, "dtype": dtype])
                 )
-                let row = upsertOpenedFile(entry)
-                refreshViews(of: row)
-                return openedFile(id: row.id) ?? row
+                let upserted = upsertOpenedFile(entry)
+                defer { releaseBuffers(upserted.dropped) }
+                refreshViews(of: upserted.row)
+                return openedFile(id: upserted.row.id) ?? upserted.row
             }
         }
 
@@ -974,9 +985,16 @@ public final class StageController: @unchecked Sendable {
                     "boundsMax": [mesh.boundsMax.x, mesh.boundsMax.y, mesh.boundsMax.z].map(Double.init),
                 ])
             )
-            let row = upsertOpenedFile(entry)
-            try openDataView(of: row, focus: true)
-            return openedFile(id: row.id) ?? row
+            let upserted = upsertOpenedFile(entry)
+            defer { releaseBuffers(upserted.dropped) }
+            do {
+                let shown = try openDataView(of: upserted.row, focus: true)
+                refreshViews(of: upserted.row, except: shown.viewId)
+            } catch {
+                refreshViews(of: upserted.row)
+                throw error
+            }
+            return openedFile(id: upserted.row.id) ?? upserted.row
         }
 
         // 4. Other 3D models (.ply, .glb, .gltf, .usdz, .step, ...) or .lay / generic files
@@ -1001,7 +1019,10 @@ public final class StageController: @unchecked Sendable {
             bufferIDs: [:],
             pluginName: nil
         )
-        return upsertOpenedFile(entry)
+        let upserted = upsertOpenedFile(entry)
+        defer { releaseBuffers(upserted.dropped) }
+        refreshViews(of: upserted.row)
+        return openedFile(id: upserted.row.id) ?? upserted.row
     }
 
     /// Async version of `openUserFile` used by the Stage Hub UI so `defaultForOpen` adapter and GPU providers
@@ -1068,21 +1089,25 @@ public final class StageController: @unchecked Sendable {
                 bufferIDs: [:],
                 pluginName: firstDefault.bundleName
             )
-            return upsertOpenedFile(entry)
+            let upserted = upsertOpenedFile(entry)
+            releaseBuffers(upserted.dropped)
+            return upserted.row
         }
         return try openUserFile(canon)
     }
 
     /// Adds or replaces the row for a file on disk. A file that is opened again keeps its `id`, so that the
-    /// artifacts made from it stay attached and an agent's reference to it stays valid.
-    func upsertOpenedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
+    /// artifacts made from it stay attached and an agent's reference to it stays valid. Returns the buffers
+    /// the earlier row held and the new one no longer lists, for the caller to release after refreshing views.
+    func upsertOpenedFile(_ entry: StageOpenedFile) -> (row: StageOpenedFile, dropped: [String]) {
         stateLock.lock()
-        defer { stateLock.unlock() }
         let existing = _openedFiles.first { !$0.isDerived && $0.path == entry.path }
         let row = existing.map { entry.with(id: $0.id) } ?? entry
         _openedFiles.removeAll { !$0.isDerived && $0.path == entry.path }
         _openedFiles.insert(row, at: 0)
-        return row
+        stateLock.unlock()
+        let kept = Set(row.bufferIDs.values)
+        return (row, existing.map { $0.bufferIDs.values.filter { !kept.contains($0) } } ?? [])
     }
 
     /// Replaces a row in place, by `id`. Returns `entry`, which is added when the row has gone, and the buffers
@@ -1106,7 +1131,7 @@ public final class StageController: @unchecked Sendable {
     /// the same row again replaces the earlier result and keeps its `id`; the buffers of the earlier result
     /// are returned for the caller to release, as with `replaceOpenedFile`.
     func upsertDerivedFile(_ entry: StageOpenedFile) -> (row: StageOpenedFile, dropped: [String]) {
-        guard let derivation = entry.derivation else { return (upsertOpenedFile(entry), []) }
+        guard let derivation = entry.derivation else { return upsertOpenedFile(entry) }
         stateLock.lock()
         let existing = _openedFiles.first { $0.derivation == derivation }
         let row = existing.map { entry.with(id: $0.id) } ?? entry
