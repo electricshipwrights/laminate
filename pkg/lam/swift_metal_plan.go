@@ -2560,6 +2560,39 @@ func (b *swiftMetalModuleBuilder) compileKernelPlan(plan *LayKernelPlan, fnName 
 					func(name string) bool { _, ok := b.psoIdxByName[name]; return ok },
 					func(name, code string) { b.addKernel(name, code) },
 				)
+				krylovPSOs := []string{
+					metalKrylovScaleScanName,
+					metalKrylovScaleP2Name,
+					metalKrylovInitName,
+					metalKrylovReduceP2Name,
+					metalKrylovFinalizeName,
+				}
+				if !st.KrylovIsBiCGSTAB {
+					krylovPSOs = append(krylovPSOs,
+						metalKrylovPcgR0Name,
+						metalKrylovPcgZName,
+						metalKrylovPcgPapName,
+						metalKrylovPcgXRName,
+						metalKrylovPcgPName,
+					)
+				} else {
+					krylovPSOs = append(krylovPSOs,
+						metalKrylovBicgR0Name,
+						metalKrylovBicgCopyName,
+						metalKrylovBicgRhvName,
+						metalKrylovBicgSName,
+						metalKrylovBicgXEarlyName,
+						metalKrylovBicgTName,
+						metalKrylovBicgXRName,
+						metalKrylovBicgPName,
+					)
+				}
+				for _, kp := range krylovPSOs {
+					if !seenLocalStage[kp] {
+						seenLocalStage[kp] = true
+						localStages = append(localStages, kp)
+					}
+				}
 				ensureScratch(st.KrylovOpInBufID, st.KrylovElemShape, st.KrylovDim)
 				ensureScratch(st.KrylovPreInBufID, st.KrylovElemShape, st.KrylovDim)
 				ensureScratch(st.OutBufID, st.OutElemShape, st.OutDim)

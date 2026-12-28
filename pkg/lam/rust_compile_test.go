@@ -1,6 +1,7 @@
 package lam
 
 import (
+	"encoding/json"
 	"math"
 	"os"
 	"os/exec"
@@ -133,4 +134,95 @@ int main(void) {
 		t.Fatalf("pure C99 harness failed: %v\n%s", err, string(out))
 	}
 	_ = math.Abs(0)
+}
+
+func TestRustBundleKrylovManifestPSOs(t *testing.T) {
+	InitLamPrimitives()
+	src := `
+package test.krylov_psos
+
+kernel def solve_pcg_a[N](diag: Buf[F64, N], rhs: Buf[F64, N], x0: Buf[F64, N]): Buf[F64, N] = {
+  Solver.pcg(rhs, x0, 1.0e-9d, 32)(
+    operator = { v => View.map(diag, v) { (d, vi) => d * vi }.toBuf },
+    precond = { r => View.map(diag, r) { (d, ri) => ri / d }.toBuf },
+  )
+}
+
+kernel def solve_pcg_b[N](diag: Buf[F64, N], rhs: Buf[F64, N], x0: Buf[F64, N]): Buf[F64, N] = {
+  Solver.pcg(rhs, x0, 1.0e-9d, 32)(
+    operator = { v => View.map(diag, v) { (d, vi) => (d + 1.0d) * vi }.toBuf },
+    precond = { r => View.map(diag, r) { (d, ri) => ri / (d + 1.0d) }.toBuf },
+  )
+}
+
+kernel def solve_bicg[N](diag: Buf[F64, N], rhs: Buf[F64, N], x0: Buf[F64, N]): Buf[F64, N] = {
+  Solver.bicgstab(rhs, x0, 1.0e-9d, 32)(
+    operator = { v => View.map(diag, v) { (d, vi) => d * vi }.toBuf },
+    precond = { r => View.map(diag, r) { (d, ri) => ri / d }.toBuf },
+  )
+}
+`
+	c, err := ast.ParseScalaLay(src)
+	if err != nil {
+		t.Fatalf("ParseScalaLay: %v", err)
+	}
+	rb, err := CompileRustBundle([]*ast.Corpus{c}, CompileRustOptions{
+		BundleName: "krylov_psos",
+	})
+	if err != nil {
+		t.Fatalf("CompileRustBundle: %v", err)
+	}
+	var mf webManifest
+	if err := json.Unmarshal([]byte(rb.ManifestJSON), &mf); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	wantPcg := []string{
+		metalKrylovScaleScanName,
+		metalKrylovScaleP2Name,
+		metalKrylovInitName,
+		metalKrylovReduceP2Name,
+		metalKrylovFinalizeName,
+		metalKrylovPcgR0Name,
+		metalKrylovPcgZName,
+		metalKrylovPcgPapName,
+		metalKrylovPcgXRName,
+		metalKrylovPcgPName,
+	}
+	for _, kname := range []string{"test.krylov_psos.solve_pcg_a", "test.krylov_psos.solve_pcg_b"} {
+		km, ok := mf.Kernels[kname]
+		if !ok {
+			t.Fatalf("missing kernel %s", kname)
+		}
+		psoSet := map[string]bool{}
+		for _, p := range km.PSONames {
+			psoSet[p] = true
+		}
+		for _, req := range wantPcg {
+			if !psoSet[req] {
+				t.Fatalf("%s missing Krylov PSO %q in psoNames=%v", kname, req, km.PSONames)
+			}
+		}
+	}
+	bicgKm, ok := mf.Kernels["test.krylov_psos.solve_bicg"]
+	if !ok {
+		t.Fatalf("missing solve_bicg")
+	}
+	bicgSet := map[string]bool{}
+	for _, p := range bicgKm.PSONames {
+		bicgSet[p] = true
+	}
+	for _, req := range []string{
+		metalKrylovBicgR0Name,
+		metalKrylovBicgCopyName,
+		metalKrylovBicgRhvName,
+		metalKrylovBicgSName,
+		metalKrylovBicgXEarlyName,
+		metalKrylovBicgTName,
+		metalKrylovBicgXRName,
+		metalKrylovBicgPName,
+	} {
+		if !bicgSet[req] {
+			t.Fatalf("solve_bicg missing BiCGSTAB PSO %q in psoNames=%v", req, bicgKm.PSONames)
+		}
+	}
 }
