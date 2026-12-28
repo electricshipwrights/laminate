@@ -10,6 +10,8 @@ set -euo pipefail
 #   BUILD_NUMBER             Monotonic integer CFBundleVersion (default: 1)
 #   COMMIT_SHA               Git SHA embedded in update.json (default: git rev-parse --short HEAD)
 #   LAMINATE_PHYSICS_DIR     Optional path to laminate-physics checkout to compile & bundle .lamp plugins
+#   PHYSICS_COMMIT           laminate-physics commit recorded in update.json as physicsCommit
+#                            (default: HEAD of LAMINATE_PHYSICS_DIR)
 #   FEED_URL                 Auto-update feed URL (default: GitHub studio-latest update.json)
 #   DOWNLOAD_BASE_URL        Base URL prefix for update.json download link
 #   UPDATE_PUBLIC_KEY        Optional base64 Ed25519 public key embedded in Info.plist
@@ -23,6 +25,7 @@ VERSION="${VERSION:-0.1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 COMMIT_SHA="${COMMIT_SHA:-$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo dev)}"
 LAMINATE_PHYSICS_DIR="${LAMINATE_PHYSICS_DIR:-}"
+PHYSICS_COMMIT="${PHYSICS_COMMIT:-}"
 FEED_URL="${FEED_URL:-https://github.com/electricshipwrights/laminate/releases/download/studio-latest/update.json}"
 DOWNLOAD_BASE_URL="${DOWNLOAD_BASE_URL:-https://github.com/electricshipwrights/laminate/releases/download/studio-latest}"
 UPDATE_PUBLIC_KEY="${UPDATE_PUBLIC_KEY:-}"
@@ -363,6 +366,16 @@ SWIFT
         SIG_JSON="\"${SIG_B64}\""
     fi
 
+    # Which laminate-physics commit the bundled plugins were built from. studio-plugin-watch compares
+    # it with the tip of laminate-physics main to see whether the plugins need a new release.
+    if [ -z "$PHYSICS_COMMIT" ] && [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
+        PHYSICS_COMMIT="$(git -C "$LAMINATE_PHYSICS_DIR" rev-parse HEAD 2>/dev/null || true)"
+    fi
+    PHYSICS_COMMIT_JSON="null"
+    if [[ "$PHYSICS_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+        PHYSICS_COMMIT_JSON="\"${PHYSICS_COMMIT}\""
+    fi
+
     PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     cat > "$OUT_DIR/update.json" <<EOF
 {
@@ -372,6 +385,7 @@ SWIFT
   "sha256": "${SHA256}",
   "signature": ${SIG_JSON},
   "commit": "${COMMIT_SHA}",
+  "physicsCommit": ${PHYSICS_COMMIT_JSON},
   "notes": "Automated build from main (${COMMIT_SHA})",
   "publishedAt": "${PUBLISHED_AT}"
 }
@@ -448,6 +462,7 @@ INSTALL_EOF
 
     echo "==> Packaged release assets in $OUT_DIR:"
     ls -lh "$ZIP_PATH" "$OUT_DIR/update.json" "$OUT_DIR/install.sh"
+    cat "$OUT_DIR/update.json"
 fi
 
 echo "==> Done: $APP_BUNDLE"

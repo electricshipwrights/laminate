@@ -24,6 +24,13 @@ the `lam` compiler, and all 25 `laminate-physics` `.lamp` solver & CAD plugins:
 `seakeeping_fsi_grad`, and `vof3d`) and publishes it to
 the rolling `studio-latest` GitHub Release.
 
+A plugin change in `laminate-physics` reaches a release too. Every half hour the
+`studio-plugin-watch` workflow compares the `laminate-physics` commit the published release was
+built from (`physicsCommit` in its `update.json`) with the tip of `laminate-physics` `main`, and
+starts a build when a plugin source changed in between: a `.lay` or `.lam` file, a plugin guide, a
+native plugin's Swift sources, or a Bazel build file. The rules are in
+`scripts/studio_plugin_watch.py`.
+
 ```bash
 curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash
 open -a "Lam Studio"

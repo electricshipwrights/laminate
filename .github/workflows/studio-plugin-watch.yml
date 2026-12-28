@@ -1,0 +1,41 @@
+name: studio-plugin-watch
+
+# Lam Studio.app bundles the .lamp plugins built from laminate-physics main, but a push there
+# starts nothing here. Every half hour this checks whether a plugin source changed there since
+# the published release was built, and starts release-studio if so. The rules are in
+# scripts/studio_plugin_watch.py.
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report the decision without starting a release
+        type: boolean
+        default: false
+
+concurrency:
+  group: studio-plugin-watch
+  cancel-in-progress: false
+
+permissions:
+  actions: write # read the release-studio runs and start one
+  contents: read
+
+jobs:
+  watch:
+    name: Check laminate-physics for plugin changes
+    # Scheduled runs belong to this repository, not to forks of it.
+    if: github.repository_owner == 'electricshipwrights'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/studio_plugin_watch.py
+          sparse-checkout-cone-mode: false
+      - name: Start a release if the bundled plugins changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python3 scripts/studio_plugin_watch.py $DRY_RUN
