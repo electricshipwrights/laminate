@@ -373,8 +373,21 @@ extension StageController {
                 required: []
             ),
             toolDef(
+                name: "open_view_data",
+                description: "Show an entry of stage_info.openedFiles in a view, using the viewer for the kind of data the entry holds: a mesh as shaded triangles ('mesh'), an SDF brick through sdf_raymarch ('sdf_raymarch') or as slices of its dense field ('sdf_orthoslice3d'), a field as a slice, as slices or as a surface ('field_slice2d', 'field_orthoslice3d', 'field_heightfield3d'). It works on any entry that holds data, whatever made it: an opened file, an artifact baked or imported by provide_from_file. The entry's `viewers` lists the ones that apply, the default first. The view is bound to the entry (list_views reports it as `source`) and follows it: when the entry is loaded or made again, the view shows the new data. Calling this again for the same entry and viewer redraws that view instead of opening another.",
+                properties: [
+                    "path": ["type": "string", "description": "The name or id of an entry of stage_info.openedFiles (a file or an in-memory artifact), or the path of an opened file."],
+                    "viewer": ["type": "string", "description": "Which of the entry's `viewers` to use (default: the first)."],
+                    "id": ["type": "string", "description": "Optional view window ID. Default: the view this viewer already has open on the entry, else a new one named after it."],
+                    "title": ["type": "string", "description": "Window & HUD title (default: the entry's name)."],
+                    "colormap": ["type": "string", "enum": ["viridis", "turbo", "coolwarm", "gray", "ocean"], "description": "For the field viewers (default: the data's own, else viridis)."],
+                    "focus": ["type": "boolean", "description": "Bring the view window to front (default false)."],
+                ],
+                required: ["path"]
+            ),
+            toolDef(
                 name: "provide_from_file",
-                description: "Invoke a matching file-associated .lamp plugin (or built-in GPU provider) on an approved file, or on an entry of stage_info.openedFiles, to produce a typed artifact: 'view_3d', 'view_2d', 'mesh', 'sdf_brick', 'field', or 'buffers'. Returns GPU buffer IDs, metadata, and viewId when a view is opened. The result is recorded in stage_info.openedFiles and returned as `openedFile`: the file's own entry when the file is being loaded (or loaded again with other options), a new in-memory entry under its source when a different kind of artifact is made from it (e.g. an SDF brick from a mesh).",
+                description: "Invoke a matching file-associated .lamp plugin (or built-in GPU provider) on an approved file, or on an entry of stage_info.openedFiles, to produce data: a 'mesh', an 'sdf_brick', a 'field' or 'buffers'. Returns GPU buffer IDs and what describes them. The result is recorded in stage_info.openedFiles and returned as `openedFile`: the file's own entry when the file is being loaded (or loaded again with other options), a new in-memory entry under its source when a different kind of artifact is made from it (e.g. an SDF brick from a mesh). Providers make data and do not draw it: to look at an entry call open_view_data, or pass open_view here (or ask for 'view_3d' / 'view_2d', which is the provider's data shown by its viewer) and read `viewId`. A view already open on the entry follows it, and is reported as `viewId` too.",
                 properties: [
                     "path": ["type": "string", "description": "Input file path within approved roots, or the name / id of an entry of stage_info.openedFiles. The id of an in-memory artifact works here: a provider that accepts its kind (sdf_mesh_bake takes a mesh) reads it from its buffers."],
                     "provides": ["type": "string", "enum": ["view_3d", "view_2d", "mesh", "sdf_brick", "field", "buffers"], "description": "Desired artifact kind (defaults to the best matching provider's primary output)."],
@@ -382,7 +395,7 @@ extension StageController {
                     "provider_id": ["type": "string", "description": "Optional specific provider association ID within the bundle."],
                     "options": ["type": "object", "additionalProperties": true, "description": "Optional provider-specific options (e.g. { resolution: 64 } for sdf_mesh_bake, { colormap: 'ocean' } for field_preview, { tolerance: 0.001, max_edge: 0.05, metres: true, mirror_y: false, flip: false, heal: true } for cad_import, or custom JSON passed to an adapter .lamp)."],
                     "id": ["type": "string", "description": "Optional view window ID if opening a view."],
-                    "open_view": ["type": "boolean", "description": "Override whether to open a Metal view window (defaults to true for view_3d/view_2d, false for data-only artifacts like sdf_brick/mesh/field/buffers)."],
+                    "open_view": ["type": "boolean", "description": "Whether to show the result with the viewer for its kind of data, as open_view_data does (defaults to true for view_3d/view_2d, false for mesh/sdf_brick/field/buffers)."],
                     "focus": ["type": "boolean", "description": "Bring opened view window to front (default false)."],
                 ],
                 required: ["path"]
@@ -438,6 +451,7 @@ extension StageController {
         case "export_stl": return try handleExportSTL(args)
         case "list_file_providers": return try handleListFileProviders(args)
         case "provide_from_file": return try await handleProvideFromFile(args)
+        case "open_view_data": return try handleOpenViewData(args)
         case "save_workspace": return try handleSaveWorkspace(args)
         case "load_workspace": return try await handleLoadWorkspace(args)
         default: return nil

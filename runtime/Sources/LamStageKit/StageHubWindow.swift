@@ -23,7 +23,8 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private var lastRenderedViewSignature: String = ""
     private var lastRenderedWorkspaceSignature: String = ""
     private var lastRenderedPluginsSignature: String = ""
-    private var cachedFileProviderCounts: [String: Int] = [:]
+    /// For each row and the kind of data it holds: how many things can be made from it, and how many ways it can be looked at.
+    private var cachedFileProviderCounts: [String: (products: Int, views: Int)] = [:]
     private var cachedFileProviderPluginSig: String = ""
     private var lastRenderedCapturesSignature: String = ""
     private var lastRenderedProgressSignature: String = ""
@@ -874,17 +875,17 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         }
         let sig = roots.joined(separator: "|") + "::" + lastRenderedPluginsSignature + "::" + tree.map { item in
             let f = item.file
-            // What can run on a row depends on what it holds, so the count is kept per row and artifact kind.
-            let cacheKey = "\(f.id)|\(f.artifactKind ?? "")"
-            let pCount: Int
+            // What can be made from a row, and how it can be looked at, depend on what it holds: the counts
+            // are kept per row and what describes its data.
+            let cacheKey = "\(f.id)|\(f.artifactKind ?? "")|\(f.summary)"
+            let counts: (products: Int, views: Int)
             if let cached = cachedFileProviderCounts[cacheKey] {
-                pCount = cached
+                counts = cached
             } else {
-                let n = controller.listFileProviders(forOpenedFile: f).count
-                cachedFileProviderCounts[cacheKey] = n
-                pCount = n
+                counts = (controller.dataProducts(forOpenedFile: f).count, controller.viewChoices(forOpenedFile: f).count)
+                cachedFileProviderCounts[cacheKey] = counts
             }
-            return "\(f.id)|\(f.path)|\(f.name)|\(f.kind)|\(f.summary)|\(f.viewId ?? "")|\(item.depth)|\(pCount)"
+            return "\(f.id)|\(f.path)|\(f.name)|\(f.kind)|\(f.summary)|\(f.viewIds.joined(separator: ","))|\(item.depth)|\(counts.products)|\(counts.views)"
         }.joined(separator: ";")
         guard force || sig != lastRenderedWorkspaceSignature else { return }
         lastRenderedWorkspaceSignature = sig
@@ -1012,17 +1013,26 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
         row.addArrangedSubview(badge)
         row.addArrangedSubview(infoStack)
-        if let vid = file.viewId {
-            row.addArrangedSubview(StageTaggedButton(title: "View", payload: vid, target: self, action: #selector(focusViewAction(_:))))
+        // A row is data. `View` shows it with the viewer for its kind of data, and `Run ▾` makes other data from it.
+        let viewChoices = controller.viewChoices(forOpenedFile: file)
+        if viewChoices.count > 1 {
+            row.addArrangedSubview(StageTaggedButton(
+                title: "View ▾", payload: file.id, target: self, action: #selector(showViewChoicesMenuAction(_:)),
+                tip: "Choose how to look at \(file.name)"
+            ))
+        } else if !viewChoices.isEmpty || file.viewId != nil {
+            row.addArrangedSubview(StageTaggedButton(
+                title: "View", payload: file.id, target: self, action: #selector(viewFileAction(_:)),
+                tip: viewChoices.first.map { "\($0.label): \(file.name)" }
+            ))
         }
-        let matchingProviders = controller.listFileProviders(forOpenedFile: file)
-        if !matchingProviders.isEmpty {
+        if !controller.dataProducts(forOpenedFile: file).isEmpty {
             row.addArrangedSubview(StageTaggedButton(
                 title: "Run ▾",
                 payload: file.id,
                 target: self,
                 action: #selector(showFileProvidersMenuAction(_:)),
-                tip: "Run a .lamp file provider on \(file.name)"
+                tip: "Make something from \(file.name) with a .lamp file provider"
             ))
         }
         if file.isDerived {
@@ -1354,29 +1364,86 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             showFeedback("That row is no longer in the list", isError: true)
             return
         }
-        let path = rowId
-        let providers = controller.listFileProviders(forOpenedFile: file)
-        guard !providers.isEmpty else {
-            showFeedback("No .lamp providers match this file", isError: true)
+        // A provider makes data: the menu lists what can be made. Looking at a row is the `View` button's part.
+        let products = controller.dataProducts(forOpenedFile: file)
+        guard !products.isEmpty else {
+            showFeedback("No .lamp provider makes anything from this row", isError: true)
             return
         }
         let menu = NSMenu(title: "Providers")
-        for p in providers {
-            for cap in p.association.provides {
-                let title = "\(p.association.label)  →  \(cap)  [\(p.bundleName)]"
-                let item = NSMenuItem(title: title, action: #selector(runFileProviderMenuItemAction(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = [
-                    "path": path,
-                    "bundle": p.bundleName,
-                    "providerId": p.association.id,
-                    "provides": cap,
-                    "label": p.association.label,
-                ]
-                menu.addItem(item)
-            }
+        for product in products {
+            let title = "\(product.label)  →  \(product.kind)  [\(product.bundle)]"
+            let item = NSMenuItem(title: title, action: #selector(runFileProviderMenuItemAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = [
+                "path": rowId,
+                "bundle": product.bundle,
+                "providerId": product.providerId,
+                "provides": product.kind,
+                "label": product.label,
+            ]
+            menu.addItem(item)
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
+
+    /// `View` on a row with one way of looking at it: that way, or the view it already has.
+    @objc private func viewFileAction(_ sender: StageTaggedButton) {
+        let rowId = sender.payload
+        guard let file = controller.listOpenedFiles().first(where: { $0.id == rowId }) else {
+            showFeedback("That row is no longer in the list", isError: true)
+            return
+        }
+        if let choice = controller.viewChoices(forOpenedFile: file).first {
+            show(rowId: rowId, as: choice)
+        } else if let viewId = file.viewId {
+            controller.views.focusView(id: viewId)
+        }
+    }
+
+    /// `View ▾` on a row that can be looked at in more than one way.
+    @objc private func showViewChoicesMenuAction(_ sender: StageTaggedButton) {
+        let rowId = sender.payload
+        guard let file = controller.listOpenedFiles().first(where: { $0.id == rowId }) else {
+            showFeedback("That row is no longer in the list", isError: true)
+            return
+        }
+        let menu = NSMenu(title: "Views")
+        for (index, choice) in controller.viewChoices(forOpenedFile: file).enumerated() {
+            let item = NSMenuItem(title: choice.label, action: #selector(runViewChoiceMenuItemAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ["row": rowId, "index": String(index)]
+            // A way that already has a view open is ticked: choosing it brings that view forward.
+            let isOpen = file.viewIds.contains { controller.views.source(of: $0)?.viewer == choice.viewer }
+            item.state = isOpen ? .on : .off
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
+
+    @objc private func runViewChoiceMenuItemAction(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: String],
+              let rowId = info["row"], let index = info["index"].flatMap(Int.init),
+              let file = controller.listOpenedFiles().first(where: { $0.id == rowId }) else { return }
+        let choices = controller.viewChoices(forOpenedFile: file)
+        guard choices.indices.contains(index) else { return }
+        show(rowId: rowId, as: choices[index])
+    }
+
+    private func show(rowId: String, as choice: StageViewChoice) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if let viewId = try await self.controller.show(openedFile: rowId, as: choice) {
+                    self.showFeedback("\(choice.label) → \(viewId)")
+                } else {
+                    self.showFeedback("\(choice.label) opened no view", isError: true)
+                }
+                self.refreshNow(force: true)
+            } catch {
+                self.showFeedback(error.localizedDescription, isError: true)
+            }
+        }
     }
 
     @objc private func runFileProviderMenuItemAction(_ sender: NSMenuItem) {
@@ -1389,16 +1456,17 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
+                // Someone who makes data here wants to see it: the viewer for what was made shows it.
                 let summary = try await self.controller.provideFromFileSummary(
                     path: path,
                     provides: provides,
                     bundle: bundle,
                     providerId: providerId,
-                    openView: (provides == "view_3d" || provides == "view_2d" || provides == "mesh" || provides == "field"),
+                    openView: true,
                     focus: true
                 )
                 if let vid = summary.viewId {
-                    self.showFeedback("\(label) → opened \(vid)")
+                    self.showFeedback("\(label) → \(provides), shown in \(vid)")
                 } else {
                     self.showFeedback("\(label) → \(provides) ready")
                 }

@@ -602,6 +602,9 @@ public final class StageViewManager: @unchecked Sendable {
     private var order: [String] = []
     private var nextAutoId: Int = 1
     private var viewToCameraGroup: [String: String] = [:]
+    /// What each view shows, for the views that show a row of the Hub's file list.
+    private var sources: [String: (source: StageViewSource, order: Int)] = [:]
+    private var nextSourceOrder: Int = 1
 
     // MainActor-only window state
     @MainActor private var windows: [String: StageViewWindowController] = [:]
@@ -711,6 +714,53 @@ public final class StageViewManager: @unchecked Sendable {
         }
     }
 
+    // MARK: - What a view shows
+
+    /// Records that `viewId` shows `source`, or with `nil` that it no longer shows a row.
+    ///
+    /// A view is bound by the viewer that drew it (`StageController.openDataView`). Anything else that takes
+    /// the view over goes through `openOrGetView`, which unbinds it: the view then shows what it was given.
+    /// `order` restores the place of a binding that `openOrGetView` has just cleared, for a view that is
+    /// only being redrawn.
+    public func bind(viewId: String, to source: StageViewSource?, order: Int? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let source, renderers[viewId] != nil else {
+            sources.removeValue(forKey: viewId)
+            return
+        }
+        if let current = sources[viewId], current.source == source { return }
+        let place = order ?? nextSourceOrder
+        nextSourceOrder = max(nextSourceOrder, place) + 1
+        sources[viewId] = (source, place)
+    }
+
+    /// What `viewId` shows and when it began to, or `nil` for a view that shows no row.
+    public func binding(of viewId: String) -> (source: StageViewSource, order: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return sources[viewId]
+    }
+
+    public func source(of viewId: String) -> StageViewSource? { binding(of: viewId)?.source }
+
+    /// The open views that show the row `rowId`, the one bound most recently first.
+    public func viewIds(showing rowId: String) -> [String] {
+        viewIdsByRow()[rowId] ?? []
+    }
+
+    /// For every row that has open views, their ids, the one bound most recently first.
+    public func viewIdsByRow() -> [String: [String]] {
+        lock.lock()
+        let bound = sources.filter { renderers[$0.key] != nil }
+        lock.unlock()
+        var out: [String: [String]] = [:]
+        for (viewId, entry) in bound.sorted(by: { $0.value.order > $1.value.order }) {
+            out[entry.source.rowId, default: []].append(viewId)
+        }
+        return out
+    }
+
     public func openOrGetView(
         id requestedId: String?,
         title: String?,
@@ -729,6 +779,8 @@ public final class StageViewManager: @unchecked Sendable {
             id = "view_\(nextAutoId)"
             nextAutoId += 1
         }
+        // Whoever asks for the view is about to give it something to show.
+        sources.removeValue(forKey: id)
         if let existing = renderers[id] {
             lock.unlock()
             if guiEnabled {
@@ -801,8 +853,13 @@ public final class StageViewManager: @unchecked Sendable {
     public func listSummaries() -> [StageViewSummary] {
         lock.lock()
         let ordered = order.compactMap { renderers[$0] }
+        let shown = sources
         lock.unlock()
-        return ordered.map { $0.summary() }
+        return ordered.map { renderer in
+            var summary = renderer.summary()
+            summary.source = shown[renderer.id]?.source
+            return summary
+        }
     }
 
     public func allWorkspaceRecords() -> [StageViewWorkspaceRecord] {
@@ -839,6 +896,7 @@ public final class StageViewManager: @unchecked Sendable {
         let existed = renderers.removeValue(forKey: id) != nil
         order.removeAll { $0 == id }
         viewToCameraGroup.removeValue(forKey: id)
+        sources.removeValue(forKey: id)
         lock.unlock()
         if guiEnabled {
             Task { @MainActor in
@@ -856,6 +914,7 @@ public final class StageViewManager: @unchecked Sendable {
         renderers.removeAll()
         order.removeAll()
         viewToCameraGroup.removeAll()
+        sources.removeAll()
         lock.unlock()
         if guiEnabled {
             Task { @MainActor in
@@ -933,6 +992,7 @@ public final class StageViewManager: @unchecked Sendable {
             self.renderers.removeValue(forKey: closedId)
             self.order.removeAll { $0 == closedId }
             self.viewToCameraGroup.removeValue(forKey: closedId)
+            self.sources.removeValue(forKey: closedId)
             self.lock.unlock()
         }
         windows[renderer.id] = wc

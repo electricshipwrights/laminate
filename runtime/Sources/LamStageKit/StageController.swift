@@ -202,10 +202,15 @@ public struct StageArtifactDerivation: Sendable, Equatable {
 
 /// One row of the Stage Hub's file list: a file the user opened, or an artifact made from another row.
 ///
-/// The list works like a layer list. Opening a file gives one row, which carries whatever the file was
-/// loaded as (a mesh, an SDF brick, a field). Producing a *different* kind of artifact from a row, such as
-/// an SDF brick baked from a mesh, adds a new row with `derivation` set. That row is held in memory only:
-/// its `path` is the file it descends from, kept for provenance, and it is addressed by `id`.
+/// A row is data. The list works like a layer list: opening a file gives one row, which carries whatever the
+/// file was loaded as (a mesh, an SDF brick, a field) as GPU buffers, with what describes them in `details`.
+/// Producing a *different* kind of artifact from a row, such as an SDF brick baked from a mesh, adds a new
+/// row with `derivation` set. That row is held in memory only: its `path` is the file it descends from, kept
+/// for provenance, and it is addressed by `id`.
+///
+/// A row does not own a view. A viewer for the kind of data the row holds opens one on it
+/// (`StageController.openDataView`), and the view records which row it shows. `viewIds` is read from the
+/// views when rows are listed.
 public struct StageOpenedFile: Sendable {
     public let id: String
     public let name: String
@@ -214,10 +219,14 @@ public struct StageOpenedFile: Sendable {
     public let byteLength: Int
     public let summary: String
     public let bufferIDs: [String: String]
-    public let viewId: String?
     public let pluginName: String?
     /// Set when the row is an artifact made from another row instead of a file on disk.
     public let derivation: StageArtifactDerivation?
+    /// What describes the data besides its buffers, as a JSON object: a brick's grid and bounds, a field's
+    /// `dims`, a mesh's triangle count and units. With the buffers it is all a viewer or a kernel call needs.
+    public let detailsJSON: String?
+    /// The open views that show this row, the one opened most recently first, as of when the row was listed.
+    public internal(set) var viewIds: [String] = []
 
     public init(
         id: String,
@@ -227,9 +236,9 @@ public struct StageOpenedFile: Sendable {
         byteLength: Int,
         summary: String,
         bufferIDs: [String: String],
-        viewId: String?,
         pluginName: String?,
-        derivation: StageArtifactDerivation? = nil
+        derivation: StageArtifactDerivation? = nil,
+        detailsJSON: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -238,12 +247,33 @@ public struct StageOpenedFile: Sendable {
         self.byteLength = byteLength
         self.summary = summary
         self.bufferIDs = bufferIDs
-        self.viewId = viewId
         self.pluginName = pluginName
         self.derivation = derivation
+        self.detailsJSON = detailsJSON
     }
 
     public var isDerived: Bool { derivation != nil }
+
+    /// The view opened on this row most recently, when one is open.
+    public var viewId: String? { viewIds.first }
+
+    /// `detailsJSON` as a dictionary, empty for a row that carries no description.
+    public var details: [String: Any] {
+        guard let data = detailsJSON?.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return object
+    }
+
+    /// A description as `detailsJSON` keeps it. `nil` for an empty one, or one that is not JSON.
+    public static func encodeDetails(_ details: [String: Any]) -> String? {
+        guard !details.isEmpty, JSONSerialization.isValidJSONObject(details),
+              let data = try? JSONSerialization.data(withJSONObject: details, options: [.sortedKeys]) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
 
     /// The triangle buffer of a mesh row: `tris` from a CAD import, `positions` from an `.stl` / `.obj`.
     public var triangleBufferID: String? { bufferIDs["tris"] ?? bufferIDs["positions"] }
@@ -260,10 +290,12 @@ public struct StageOpenedFile: Sendable {
     }
 
     func with(id newId: String) -> StageOpenedFile {
-        StageOpenedFile(
+        var row = StageOpenedFile(
             id: newId, name: name, path: path, kind: kind, byteLength: byteLength, summary: summary,
-            bufferIDs: bufferIDs, viewId: viewId, pluginName: pluginName, derivation: derivation
+            bufferIDs: bufferIDs, pluginName: pluginName, derivation: derivation, detailsJSON: detailsJSON
         )
+        row.viewIds = viewIds
+        return row
     }
 
     public func toDictionary() -> [String: Any] {
@@ -277,8 +309,11 @@ public struct StageOpenedFile: Sendable {
         ]
         if !bufferIDs.isEmpty { d["buffers"] = bufferIDs }
         if let viewId { d["viewId"] = viewId }
+        if !viewIds.isEmpty { d["viewIds"] = viewIds }
         if let pluginName { d["pluginName"] = pluginName }
         if let artifactKind { d["artifactKind"] = artifactKind }
+        let details = self.details
+        if !details.isEmpty { d["details"] = details }
         if let derivation {
             d["inMemory"] = true
             d["derivedFrom"] = derivation.sourceId
@@ -668,9 +703,17 @@ public final class StageController: @unchecked Sendable {
     /// `listOpenedFiles()` with each row's depth below the file it descends from (0 for a file).
     public func listOpenedFileTree() -> [(file: StageOpenedFile, depth: Int)] {
         stateLock.lock()
-        let rows = _openedFiles
+        var rows = _openedFiles
         stateLock.unlock()
+        // A row does not hold its views: the views know which row they show.
+        let shown = views.viewIdsByRow()
+        for index in rows.indices { rows[index].viewIds = shown[rows[index].id] ?? [] }
         return Self.arrangeOpenedFiles(rows)
+    }
+
+    /// The row with `id` as it is now, with the views open on it.
+    func openedFile(id: String) -> StageOpenedFile? {
+        listOpenedFiles().first { $0.id == id }
     }
 
     /// Orders rows so that an artifact follows the row it was made from. An artifact whose source has been
@@ -723,12 +766,15 @@ public final class StageController: @unchecked Sendable {
         _openedFiles.removeAll { $0.id == id }
         stateLock.unlock()
         guard let r = removed else { return }
+        let shown = views.viewIds(showing: id)
         if r.isDerived {
-            // An artifact exists only as this row: removing the row removes it, with the view that shows it.
+            // An artifact exists only as this row: removing the row removes it, with the views that show it.
             // (Its `path` is its source file's, which stays approved.)
-            if let viewId = r.viewId { _ = views.closeView(id: viewId) }
+            for viewId in shown { _ = views.closeView(id: viewId) }
             releaseBuffers(Array(r.bufferIDs.values))
         } else {
+            // What the file was loaded as is left to whoever still uses it, and its views stay open on their own.
+            for viewId in shown { views.bind(viewId: viewId, to: nil) }
             buffers.removeApprovedFile(r.path)
         }
     }
@@ -769,7 +815,6 @@ public final class StageController: @unchecked Sendable {
                     byteLength: 0,
                     summary: "bundle '\(loaded.name)' (\(loaded.detail))",
                     bufferIDs: [:],
-                    viewId: nil,
                     pluginName: loaded.name
                 )
                 return upsertOpenedFile(entry)
@@ -783,7 +828,6 @@ public final class StageController: @unchecked Sendable {
                 byteLength: 0,
                 summary: "project root",
                 bufferIDs: [:],
-                viewId: nil,
                 pluginName: nil
             )
         }
@@ -840,12 +884,13 @@ public final class StageController: @unchecked Sendable {
                     path: canon,
                     kind: "file",
                     byteLength: byteLen,
-                    summary: "\(firstDefault.bundleName).lamp · view open",
+                    summary: "\(firstDefault.bundleName).lamp",
                     bufferIDs: bufMap,
-                    viewId: vid,
                     pluginName: firstDefault.bundleName
                 )
-                return upsertOpenedFile(entry)
+                let row = upsertOpenedFile(entry)
+                views.bind(viewId: vid, to: StageViewSource(rowId: row.id, viewer: Self.providerViewer(firstDefault)))
+                return openedFile(id: row.id) ?? row
             }
         }
 
@@ -858,24 +903,25 @@ public final class StageController: @unchecked Sendable {
                 buffers.approveFile(base + ".pool.bin")
                 buffers.approveFile(base + ".blocks.bin")
                 buffers.approveFile(base + ".coarse.bin")
-                let res = try handleLoadSdfBrick(["base_path": base])
-                if !res.isError,
-                   let text = res.content.first?.text,
-                   let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-                   let bufs = obj["buffers"] as? [String: String] {
-                    let bName = (obj["name"] as? String) ?? url.deletingPathExtension().lastPathComponent
+                let brick = try StageBrickLoader.loadTwoLevelBrick(basePath: base, buffers: buffers)
+                if let bufs = brick["buffers"] as? [String: String] {
+                    let bName = (brick["name"] as? String) ?? url.deletingPathExtension().lastPathComponent
+                    // The row keeps the brick's grid and bounds with its buffers: what a viewer or a kernel needs.
                     let entry = StageOpenedFile(
                         id: UUID().uuidString.prefix(8).lowercased(),
                         name: name,
                         path: canon,
                         kind: "sdf_brick",
                         byteLength: byteLen,
-                        summary: "SDF brick '\(bName)' (3 GPU buffers)",
+                        summary: "SDF brick '\(bName)'",
                         bufferIDs: bufs,
-                        viewId: nil,
-                        pluginName: nil
+                        pluginName: nil,
+                        detailsJSON: StageOpenedFile.encodeDetails(Self.dataDetails(from: brick))
                     )
-                    return upsertOpenedFile(entry)
+                    let row = upsertOpenedFile(entry)
+                    // A brick that is opened again has been loaded again: the views on its row show the new one.
+                    refreshViews(of: row)
+                    return openedFile(id: row.id) ?? row
                 }
             }
         }
@@ -889,7 +935,10 @@ public final class StageController: @unchecked Sendable {
                let bid = obj["id"] as? String {
                 let dtype = (obj["dtype"] as? String) ?? "f32"
                 let shape = (obj["shape"] as? [Int]) ?? []
+                let length = (obj["length"] as? NSNumber)?.intValue ?? 0
                 let shapeStr = shape.isEmpty ? "" : " [\(shape.map(String.init).joined(separator: "×"))]"
+                // A field is its buffer and its dimensions. A flat array is one row of samples.
+                let dims = shape.isEmpty ? [length, 1] : (shape.count == 1 ? [shape[0], 1] : shape)
                 let entry = StageOpenedFile(
                     id: UUID().uuidString.prefix(8).lowercased(),
                     name: name,
@@ -898,39 +947,36 @@ public final class StageController: @unchecked Sendable {
                     byteLength: byteLen,
                     summary: "\(dtype)\(shapeStr) · GPU ready",
                     bufferIDs: ["data": bid],
-                    viewId: nil,
-                    pluginName: nil
+                    pluginName: nil,
+                    detailsJSON: StageOpenedFile.encodeDetails(["dims": dims, "shape": shape, "dtype": dtype])
                 )
-                return upsertOpenedFile(entry)
+                let row = upsertOpenedFile(entry)
+                refreshViews(of: row)
+                return openedFile(id: row.id) ?? row
             }
         }
 
-        // 3. 3D Mesh (.stl / .obj) -> parse into GPU buffers + open interactive 3D Metal preview window!
+        // 3. 3D Mesh (.stl / .obj) -> parse into GPU buffers. The user opened a model, so the mesh viewer shows it.
         if StageMeshLoader.canPreviewNatively(path: canon) {
             let mesh = try StageMeshLoader.load(path: canon, into: buffers)
-            let stem = url.deletingPathExtension().lastPathComponent
-            let cleanStem = stem.lowercased().map { ($0.isLetter || $0.isNumber) ? $0 : "_" }
-            let viewId = "mesh_" + String(cleanStem.prefix(24))
-            let (renderer, _) = try views.openOrGetView(
-                id: viewId,
-                title: name,
-                width: 860,
-                height: 640,
-                stealFocus: true
-            )
-            renderer.setMesh(mesh)
             let entry = StageOpenedFile(
                 id: UUID().uuidString.prefix(8).lowercased(),
                 name: name,
                 path: canon,
                 kind: "model_3d",
                 byteLength: byteLen,
-                summary: "\(mesh.triangleCount) tris · 3D view open",
+                summary: "\(mesh.triangleCount) tris",
                 bufferIDs: ["positions": mesh.positionsBufferID, "normals": mesh.normalsBufferID],
-                viewId: viewId,
-                pluginName: nil
+                pluginName: nil,
+                detailsJSON: StageOpenedFile.encodeDetails([
+                    "triangleCount": mesh.triangleCount,
+                    "boundsMin": [mesh.boundsMin.x, mesh.boundsMin.y, mesh.boundsMin.z].map(Double.init),
+                    "boundsMax": [mesh.boundsMax.x, mesh.boundsMax.y, mesh.boundsMax.z].map(Double.init),
+                ])
             )
-            return upsertOpenedFile(entry)
+            let row = upsertOpenedFile(entry)
+            try openDataView(of: row, focus: true)
+            return openedFile(id: row.id) ?? row
         }
 
         // 4. Other 3D models (.ply, .glb, .gltf, .usdz, .step, ...) or .lay / generic files
@@ -953,7 +999,6 @@ public final class StageController: @unchecked Sendable {
             byteLength: byteLen,
             summary: "\(ext.isEmpty ? "file" : ".\(ext)") · \(sizeStr)",
             bufferIDs: [:],
-            viewId: nil,
             pluginName: nil
         )
         return upsertOpenedFile(entry)
@@ -1021,7 +1066,6 @@ public final class StageController: @unchecked Sendable {
                 byteLength: byteLen,
                 summary: "\(firstDefault.bundleName).lamp · \(artKind)",
                 bufferIDs: [:],
-                viewId: nil,
                 pluginName: firstDefault.bundleName
             )
             return upsertOpenedFile(entry)
@@ -1041,9 +1085,10 @@ public final class StageController: @unchecked Sendable {
         return row
     }
 
-    /// Replaces a row in place, by `id`, and releases the buffers the new row no longer lists: the row held
-    /// that artifact, and it has been superseded. Returns `entry`, which is added when the row has gone.
-    func replaceOpenedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
+    /// Replaces a row in place, by `id`. Returns `entry`, which is added when the row has gone, and the buffers
+    /// the new row no longer lists: the row held that artifact, and it has been superseded. The caller releases
+    /// them with `releaseBuffers`, after the row's views have been redrawn from what it holds now.
+    func replaceOpenedFile(_ entry: StageOpenedFile) -> (row: StageOpenedFile, dropped: [String]) {
         stateLock.lock()
         var dropped: [String] = []
         if let index = _openedFiles.firstIndex(where: { $0.id == entry.id }) {
@@ -1054,33 +1099,28 @@ public final class StageController: @unchecked Sendable {
             _openedFiles.insert(entry, at: 0)
         }
         stateLock.unlock()
-        releaseBuffers(dropped)
-        return entry
+        return (entry, dropped)
     }
 
     /// Adds the row for an artifact made from `source`. Running the same provider with the same options on
-    /// the same row again replaces the earlier result and keeps its `id`.
-    func upsertDerivedFile(_ entry: StageOpenedFile) -> StageOpenedFile {
-        guard let derivation = entry.derivation else { return upsertOpenedFile(entry) }
+    /// the same row again replaces the earlier result and keeps its `id`; the buffers of the earlier result
+    /// are returned for the caller to release, as with `replaceOpenedFile`.
+    func upsertDerivedFile(_ entry: StageOpenedFile) -> (row: StageOpenedFile, dropped: [String]) {
+        guard let derivation = entry.derivation else { return (upsertOpenedFile(entry), []) }
         stateLock.lock()
         let existing = _openedFiles.first { $0.derivation == derivation }
         let row = existing.map { entry.with(id: $0.id) } ?? entry
         _openedFiles.removeAll { $0.derivation == derivation }
         _openedFiles.insert(row, at: 0)
         stateLock.unlock()
-        if let existing {
-            let kept = Set(row.bufferIDs.values)
-            releaseBuffers(existing.bufferIDs.values.filter { !kept.contains($0) })
-        }
-        return row
+        let kept = Set(row.bufferIDs.values)
+        return (row, existing.map { $0.bufferIDs.values.filter { !kept.contains($0) } } ?? [])
     }
 
     /// The row of the file at `path`, when the user (or a provider) has opened it.
     func openedFileRow(forPath path: String) -> StageOpenedFile? {
         let canon = LamBufferTable.canonicalPath(path)
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return _openedFiles.first { !$0.isDerived && $0.path == canon }
+        return listOpenedFiles().first { !$0.isDerived && $0.path == canon }
     }
 
     private func refreshEnvironmentDiscovery() {
@@ -1107,10 +1147,11 @@ public final class StageController: @unchecked Sendable {
     Finding what the user mentions — look in the session, not on the filesystem:
     - When the user refers to a file, model, hull, brick, dataset or plugin ("the hull", "kcs.stl", "my propeller"), call `stage_info` and resolve it against `openedFiles` first, then `plugins`, `views` and `list_buffers`.
     - The user opens things in the Stage Hub (⌘O or drag-and-drop) at any time, so call `stage_info` again whenever they mention something new. The environment summary at the end of these instructions is only a snapshot from when you connected.
-    - Do not hunt for it with your own shell or file tools (`ls`, `find`, `grep`, your working directory). Your working directory is not the Stage's, and a same-named file on disk may be a different file. An opened file is already loaded: its entry carries GPU buffer IDs and usually an open view you can use directly, and it is readable by these tools even when it lives outside the approved roots.
-    - Input `path` arguments (`open_view_mesh`, `load_file`, `load_sdf_brick`, `provide_from_file`, `compile_lay`, `load_plugin`, `watch_path`) accept an opened file's `name`, `id` or full `path`. Output paths must be real paths under the approved roots.
+    - Do not hunt for it with your own shell or file tools (`ls`, `find`, `grep`, your working directory). Your working directory is not the Stage's, and a same-named file on disk may be a different file. An opened file is already loaded: its entry carries GPU buffer IDs you can use directly, and it is readable by these tools even when it lives outside the approved roots.
+    - Input `path` arguments (`open_view_data`, `open_view_mesh`, `load_file`, `load_sdf_brick`, `provide_from_file`, `compile_lay`, `load_plugin`, `watch_path`) accept an opened file's `name`, `id` or full `path`. Output paths must be real paths under the approved roots.
     - If nothing in the session matches, say so and ask the user to open the file in the Hub or add its folder. Do not substitute a file you found yourself.
     - `openedFiles` works like a layer list. A file is one entry, carrying what it was loaded as: a STEP, IGES or Rhino 3DM file opens as a triangle mesh (`buffers.tris`, 9 `f32` per triangle, in metres). Making a different kind of artifact from an entry with `provide_from_file`, such as an SDF brick baked from a mesh, adds a new entry with `inMemory: true` and `derivedFrom` set to its source's `id`. Such an entry has buffers and no file: pass its `id` to `provide_from_file` to make something further from it, and use its `buffers` with kernels and views directly.
+    - An entry is data, not a view. `buffers` and `details` (a brick's grid and bounds, a field's `dims`, a mesh's triangle count and units) are what it holds; `viewers` lists the ways it can be looked at, and `viewIds` the views open on it now. To show an entry, call `open_view_data(path)` with its name or id: the viewer for its kind of data draws it (a mesh, an SDF brick through `sdf_raymarch`, a field as slices or a surface), whatever made the entry. A view opened this way follows its entry: when the entry is loaded or made again, the view shows the new data.
 
     Running physics kernels — read the plugin's guide first:
     - Call `describe_solver()` for the catalog of loaded plugins. Before the first `run_kernel`, `run_batch` or `run_grad` on a bundle, call `describe_solver(bundle='<name>')` and read the guide it returns (the Markdown after the JSON). It is written by the solver's authors and ships inside the plugin: what each kernel means, the order to call them in, buffer layouts, units and sign conventions, a worked example of calls that run, and known pitfalls. Follow it instead of guessing from kernel names. The JSON before it lists each kernel's signature; `describe_solver(bundle='<name>', kernel='<kernel>')` gives one kernel's full typed signature and the struct layouts it uses.
@@ -1631,7 +1672,7 @@ public final class StageController: @unchecked Sendable {
             "allowAllFiles": buffers.isAllowAllFiles(),
             "approvedRoots": buffers.currentApprovedRoots(),
             "projectRoots": listUserProjectRoots(),
-            "openedFiles": listOpenedFiles().map { $0.toDictionary() },
+            "openedFiles": listOpenedFiles().map { describe(openedFile: $0) },
             "captures": captures.list().map { $0.toDictionary() },
             "cameraLinks": views.listCameraLinks(),
             "watches": watcher.list().map { $0.toDictionary() },

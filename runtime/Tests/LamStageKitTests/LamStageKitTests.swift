@@ -2527,7 +2527,9 @@ final class LamStageKitTests: XCTestCase {
         ])
         XCTAssertFalse(npyProvRes.isError, npyProvRes.content.first?.text ?? "")
         let npyObj = try parseJSONText(npyProvRes)
-        XCTAssertEqual(npyObj["mode"] as? String, "heightfield3d")
+        // The provider loads the grid as a field; asked for a 3D view of a flat one, the surface viewer shows it.
+        XCTAssertEqual(npyObj["artifactKind"] as? String, "field")
+        XCTAssertEqual(npyObj["viewer"] as? String, "field_heightfield3d")
         XCTAssertNotNil(npyObj["viewId"] as? String)
 
         // 4. Security checks: path-traversal adapter rejected at load time, and unapproved adapter output path rejected at runtime

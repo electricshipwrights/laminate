@@ -170,6 +170,19 @@ public enum StageViewContent: @unchecked Sendable {
     case diff(StageDiffConfig)
 }
 
+/// What a view shows, when that is a row of the Hub's file list: the row, and the viewer that drew it.
+public struct StageViewSource: Sendable, Equatable {
+    /// `id` of the row in `stage_info.openedFiles`.
+    public let rowId: String
+    /// `id` of the `StageDataViewer` that drew the view, or `provider:<bundle>/<id>` for a provider's own view.
+    public let viewer: String
+
+    public init(rowId: String, viewer: String) {
+        self.rowId = rowId
+        self.viewer = viewer
+    }
+}
+
 public struct StageViewSummary: Sendable {
     public let id: String
     public let mode: String
@@ -182,8 +195,19 @@ public struct StageViewSummary: Sendable {
     public let lastGpuMs: Double
     public let isRecording: Bool
     public let camera: StageOrbitCamera
+    /// The row of the Hub's file list that the view shows, for a view opened on one.
+    public var source: StageViewSource?
 
     public func toDictionary() -> [String: Any] {
+        var d = baseDictionary()
+        if let source {
+            d["source"] = source.rowId
+            d["viewer"] = source.viewer
+        }
+        return d
+    }
+
+    private func baseDictionary() -> [String: Any] {
         [
             "id": id,
             "mode": mode,

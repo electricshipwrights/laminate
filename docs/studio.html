@@ -388,6 +388,13 @@ open -a "Lam Studio"</code></pre>
     like any opened file. Baking again with other settings adds another row beside the first, so you can
     compare them; importing the file again with another tolerance updates the file's own row.
   </p>
+  <p>
+    Each row is data, and <strong>View</strong> shows it with the viewer for its kind, whatever made the row:
+    a brick you baked is looked at the same way as one opened from disk. Where a row can be looked at in more
+    than one way the button is a menu, <strong>View &blacktriangledown;</strong>: a brick can be ray-marched
+    or cut by three planes, a flat field drawn as a slice or as a surface. A view follows its row, so baking
+    or importing again redraws the views that are open on it.
+  </p>
 
   <figure>
     <img src="img/cad_layers.png" alt="Lam Studio Stage Hub listing a STEP file with two SDF brick rows indented under it, followed by a Rhino 3DM file and an IGES file">
