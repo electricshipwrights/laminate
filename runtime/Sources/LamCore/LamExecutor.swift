@@ -1055,9 +1055,8 @@ public final class LamExecutor: @unchecked Sendable {
             let p = UnsafeMutableRawPointer.allocate(byteCount: sz, alignment: 16)
             p.initializeMemory(as: UInt8.self, repeating: 0, count: sz)
             if datas[i].count > 0 {
-                datas[i].withUnsafeBytes { src in
-                    if let base = src.baseAddress { memcpy(p, base, datas[i].count) }
-                }
+                // `copyBytes`, not a `withUnsafeBytes` closure around `memcpy`: see `LamBufferTable.writeBytes`.
+                datas[i].copyBytes(to: p.assumingMemoryBound(to: UInt8.self), count: datas[i].count)
             }
             rawPtrs.append(p)
         }

@@ -200,11 +200,9 @@ public final class LamBufferTable: @unchecked Sendable {
             throw LamHostError.metalFailure("Failed to allocate MTLBuffer for file load")
         }
         if lenBytes > 0 {
-            data.withUnsafeBytes { raw in
-                if let base = raw.baseAddress {
-                    memcpy(buf.contents(), base.advanced(by: byteOffset), lenBytes)
-                }
-            }
+            // `copyBytes`, not a `withUnsafeBytes` closure around `memcpy`: see `writeBytes`.
+            let first = data.startIndex + byteOffset
+            data.copyBytes(to: buf.contents().assumingMemoryBound(to: UInt8.self), from: first..<(first + lenBytes))
         } else {
             memset(buf.contents(), 0, allocBytes)
         }
@@ -343,12 +341,12 @@ public final class LamBufferTable: @unchecked Sendable {
         entry.writeLock.lock()
         defer { entry.writeLock.unlock() }
         let (buf, _, swapped) = try acquireWriter(id: id, partial: isPartial)
-        if data.count > 0 {
-            data.withUnsafeBytes { raw in
-                if let base = raw.baseAddress {
-                    memcpy(buf.contents().advanced(by: offset), base, data.count)
-                }
-            }
+        if !data.isEmpty {
+            // Not `data.withUnsafeBytes { memcpy(...) }`. In an optimised build Swift 6.1 compiled that
+            // closure to return through `memcpy` with the error register still holding the buffer's
+            // address, so every caller saw a successful write as a thrown error that was not an error
+            // object, and crashed reading it. `scripts/smoke_test_stage.py` checks a release build for this.
+            data.copyBytes(to: buf.contents().advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: data.count)
         }
         return commitWriter(id: id, buffer: buf, didSwap: swapped)
     }
