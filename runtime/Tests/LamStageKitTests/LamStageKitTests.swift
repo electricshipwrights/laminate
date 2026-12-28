@@ -762,7 +762,7 @@ final class LamStageKitTests: XCTestCase {
         let tmp = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path]))
+        let controller = try StageController(config: StageConfig(allowRoots: [tmp.path], cacheDir: tmp))
         let lampOut = tmp.appendingPathComponent("solid_color.lamp").path
 
         let redMsl = """
@@ -775,6 +775,14 @@ final class LamStageKitTests: XCTestCase {
             outTex.write(float4(1.0f, 0.0f, 0.0f, 1.0f), gid);
         }
         """
+
+        // Virtualized CI GPUs (Apple Paravirtual device) do not always support MTLBinaryArchive serialization;
+        // probe the current device so we verify the archive when supported and the clean source fallback when not.
+        let probeArchiveURL = tmp.appendingPathComponent("probe_pso.metallib")
+        let supportsBinaryArchive = (try? controller.shaderLamps.engine.writeBinaryArchive(
+            source: redMsl, entry: "shade", raw: false, to: probeArchiveURL
+        )) != nil
+        try? FileManager.default.removeItem(at: probeArchiveURL)
 
         // 1. Compile shader into an explicit .lamp bundle and load it
         let compRes = await controller.callTool(name: "compile_shader", arguments: [
@@ -789,9 +797,9 @@ final class LamStageKitTests: XCTestCase {
         XCTAssertEqual(compObj["kind"] as? String, "msl_shader")
         XCTAssertTrue(FileManager.default.fileExists(atPath: lampOut + "/manifest.json"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: lampOut + "/kernels.metal"))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: lampOut + "/pso.metallib"))
-        XCTAssertEqual(compObj["precompiled"] as? Bool, true)
-        XCTAssertTrue(controller.listLoadedLamps().contains { $0.name == "solid_color" && $0.isPrecompiled })
+        XCTAssertEqual(FileManager.default.fileExists(atPath: lampOut + "/pso.metallib"), supportsBinaryArchive)
+        XCTAssertEqual(compObj["precompiled"] as? Bool, supportsBinaryArchive)
+        XCTAssertTrue(controller.listLoadedLamps().contains { $0.name == "solid_color" && $0.isPrecompiled == supportsBinaryArchive })
 
         // 2. Open view directly from the loaded shader .lamp (no inline msl needed!)
         let openRes = await controller.callTool(name: "open_view_shader", arguments: [
@@ -2527,7 +2535,9 @@ final class LamStageKitTests: XCTestCase {
         ])
         XCTAssertFalse(npyProvRes.isError, npyProvRes.content.first?.text ?? "")
         let npyObj = try parseJSONText(npyProvRes)
-        XCTAssertEqual(npyObj["mode"] as? String, "heightfield3d")
+        // The provider loads the grid as a field; asked for a 3D view of a flat one, the surface viewer shows it.
+        XCTAssertEqual(npyObj["artifactKind"] as? String, "field")
+        XCTAssertEqual(npyObj["viewer"] as? String, "field_heightfield3d")
         XCTAssertNotNil(npyObj["viewId"] as? String)
 
         // 4. Security checks: path-traversal adapter rejected at load time, and unapproved adapter output path rejected at runtime

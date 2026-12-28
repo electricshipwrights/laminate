@@ -5,7 +5,8 @@ import LamCore
 
 /// The `cad_import` plugin reads a CAD file from a byte buffer and returns triangles. This is the host side
 /// of opening such a file from the Stage Hub or with `provide_from_file`: load the bytes, ask the plugin how
-/// large the mesh is, fetch it, and show it. The plugin's kernels and conventions are described in its guide.
+/// large the mesh is, and fetch it. The mesh viewer shows it, as it shows any mesh. The plugin's kernels and
+/// conventions are described in its guide.
 enum StageCadImport {
     static let bundleName = "cad_import"
     static let fileExtensions = ["step", "stp", "p21", "iges", "igs", "3dm"]
@@ -105,14 +106,7 @@ extension StageController {
     /// `tris` holds 9 `f32` per triangle, the layout `open_view_mesh`, `export_stl` and `sdf_mesh_bake` take.
     /// `face` gives the CAD face of each triangle, and `faces` 4 `i32` per face: layer, body, first triangle,
     /// triangle count.
-    func runBuiltinCadImport(
-        inputPath: String,
-        options: [String: Any],
-        viewId: String?,
-        rowViewId: String? = nil,
-        openView: Bool,
-        focus: Bool
-    ) async throws -> [String: Any] {
+    func runBuiltinCadImport(inputPath: String, options: [String: Any]) async throws -> [String: Any] {
         let bundleName = StageCadImport.bundleName
         guard let bundle = loader.bundle(named: bundleName) else {
             throw LamHostError.notFound("Plugin 'cad_import.lamp' must be loaded to read STEP, IGES and Rhino 3DM files")
@@ -207,7 +201,7 @@ extension StageController {
                 + " · tol \(StageCadImport.describe(length: tolerance, inMetres: settings.inMetres))"
             if warnings > 0 { summary += " · \(warnings) warning\(warnings == 1 ? "" : "s")" }
 
-            var out: [String: Any] = [
+            let out: [String: Any] = [
                 "artifactKind": "mesh",
                 "buffers": ["tris": trisId, "face": faceId, "faces": facesId],
                 "triangleCount": triangleCount,
@@ -232,27 +226,6 @@ extension StageController {
                 ],
                 "summary": summary,
             ]
-
-            // The view the caller asked for, or the open view of this file's own row, which follows the file.
-            if let vid = resultViewId(requested: viewId, openView: openView, rowViewId: rowViewId, base: "cad_\(cleanStem)", distinctBy: inputPath) {
-                let mesh = try StageMeshLoader.fromTriangleBuffer(bufferID: trisId, label: name, buffers: buffers)
-                let renderer: StageViewRenderer
-                do {
-                    (renderer, _) = try views.openOrGetView(id: vid, title: name, width: 860, height: 640, stealFocus: openView && focus)
-                } catch {
-                    // The view never took the mesh, so the normals made for it are still this function's to release.
-                    if mesh.ownsNormalsBuffer { _ = buffers.dispose(id: mesh.normalsBufferID) }
-                    throw error
-                }
-                renderer.setMesh(
-                    mesh,
-                    hud: StageHudSpec(
-                        title: name,
-                        subtitle: "\(triangleCount) triangles · \(faceCount) face\(faceCount == 1 ? "" : "s") · cad_import.lamp"
-                    )
-                )
-                out["viewId"] = vid
-            }
 
             kept = [trisId, faceId, facesId]
             progress.finish(id: taskId, detail: summary)

@@ -165,7 +165,7 @@ final class StageCadImportTests: XCTestCase {
     private func row(_ name: String, id: String, from source: StageOpenedFile? = nil, kind: String = "file") -> StageOpenedFile {
         StageOpenedFile(
             id: id, name: name, path: "/models/" + (source?.name ?? name), kind: kind, byteLength: 1, summary: "",
-            bufferIDs: [:], viewId: nil, pluginName: nil,
+            bufferIDs: [:], pluginName: nil,
             derivation: source.map {
                 StageArtifactDerivation(sourceId: $0.id, sourceName: $0.name, bundle: "sdf_mesh_bake", providerId: "bake_sdf", artifactKind: "sdf_brick")
             }
@@ -188,7 +188,7 @@ final class StageCadImportTests: XCTestCase {
 
         // A row that names itself as its source is still listed once.
         let selfMade = StageOpenedFile(
-            id: "s", name: "loop", path: "/models/loop", kind: "file", byteLength: 0, summary: "", bufferIDs: [:], viewId: nil, pluginName: nil,
+            id: "s", name: "loop", path: "/models/loop", kind: "file", byteLength: 0, summary: "", bufferIDs: [:], pluginName: nil,
             derivation: StageArtifactDerivation(sourceId: "s", sourceName: "loop", bundle: "x", providerId: "y", artifactKind: "mesh")
         )
         XCTAssertEqual(StageController.arrangeOpenedFiles([selfMade, hull]).map(\.file.id), ["s", "a"])
@@ -491,7 +491,7 @@ final class StageCadImportTests: XCTestCase {
             paths.append(file.path)
         }
         let first = try await controller.openUserFileAsync(paths[0])
-        XCTAssertEqual(first.viewId, "cad_hull")
+        XCTAssertEqual(first.viewId, "mesh_hull")
         let firstTris = try tris(first.id)
 
         // 1. Importing the other one without a view leaves the first one's view alone.
@@ -501,15 +501,15 @@ final class StageCadImportTests: XCTestCase {
         let secondId = try XCTUnwrap(second["id"] as? String)
         XCTAssertNotEqual(secondId, first.id)
         XCTAssertNil(second["viewId"])
-        XCTAssertEqual(try bound("cad_hull").contains(firstTris), true, "the first file's view still shows the first file")
+        XCTAssertEqual(try bound("mesh_hull").contains(firstTris), true, "the first file's view still shows the first file")
 
         // 2. Opening the other one gives it a view of its own, not the first one's.
         let shown = try await controller.openUserFileAsync(paths[1])
         XCTAssertEqual(shown.id, secondId)
         let secondView = try XCTUnwrap(shown.viewId)
-        XCTAssertNotEqual(secondView, "cad_hull")
-        XCTAssertTrue(secondView.hasPrefix("cad_hull_"), secondView)
-        XCTAssertTrue(try bound("cad_hull").contains(firstTris))
+        XCTAssertNotEqual(secondView, "mesh_hull")
+        XCTAssertTrue(secondView.hasPrefix("mesh_hull_"), secondView)
+        XCTAssertTrue(try bound("mesh_hull").contains(firstTris))
         XCTAssertTrue(try bound(secondView).contains(try tris(secondId)))
         let reopened = try await controller.openUserFileAsync(paths[1])
         XCTAssertEqual(reopened.viewId, secondView, "and keeps it when it is opened again")
@@ -630,5 +630,21 @@ final class StageCadImportTests: XCTestCase {
         let titles = buttons(in: content)
         XCTAssertTrue(titles.contains("Run ▾"), "the mesh row offers the bake: \(titles)")
         XCTAssertTrue(titles.contains("ID"), "an artifact row is copied by id: \(titles)")
+
+        // Every row that holds data can be looked at, whether or not a view is open on it: the brick was baked without one.
+        func tips(in view: NSView) -> [String] {
+            ((view as? NSButton).flatMap { $0.title.hasPrefix("View") ? $0.toolTip : nil }.map { [$0] } ?? []) + view.subviews.flatMap { tips(in: $0) }
+        }
+        XCTAssertNil(controller.listOpenedFiles().first { $0.isDerived }?.viewId)
+        XCTAssertEqual(tips(in: content).sorted(), ["Mesh (3D): keel.stp", "SDF slices (3D): keel.stp → SDF brick"])
+        XCTAssertEqual(titles.filter { $0 == "View" }.count, 2, "\(titles)")
+
+        // With the renderer loaded the brick can be looked at in two ways, and its button becomes a menu.
+        let raymarch = await controller.callTool(name: "compile_lay", arguments: ["bundle": "sdf_raymarch", "source": CadStandIn.raymarchSource])
+        XCTAssertFalse(raymarch.isError, raymarch.content.first?.text ?? "")
+        hub.refreshNow(force: true)
+        let after = try XCTUnwrap(hub.window.contentView)
+        XCTAssertEqual(buttons(in: after).filter { $0 == "View ▾" }.count, 1, "\(buttons(in: after))")
+        XCTAssertEqual(tips(in: after).sorted(), ["Choose how to look at keel.stp → SDF brick", "Mesh (3D): keel.stp"])
     }
 }

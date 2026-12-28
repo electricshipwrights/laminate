@@ -163,7 +163,14 @@ def check_cad(stage, work, cad):
     assert mesh.get("viewId"), "the CAD mesh did not open in a view"
     brick = stage.tool("provide_from_file", path=path, provides="sdf_brick")
     assert brick.get("artifactKind") == "sdf_brick", f"expected an SDF brick, got {brick.get('artifactKind')!r}"
-    return f"{mesh['triangleCount']} triangles, baked: {brick.get('summary', 'ok')}"
+    # The brick was made without a view. Its row is data, and says which viewers show it.
+    row = brick.get("openedFile") or {}
+    assert row.get("id") and row.get("viewers"), f"the baked brick's row lists no viewers: {json.dumps(row)[:300]}"
+    shown = stage.tool("open_view_data", path=row["id"], focus=False)
+    assert shown.get("viewer") == row["viewers"][0], f"expected the viewer {row['viewers'][0]!r}, got {shown.get('viewer')!r}"
+    views = stage.tool("list_views").get("views", [])
+    assert any(v.get("id") == shown.get("id") and v.get("source") == row["id"] for v in views), "the brick's view is not listed as showing its row"
+    return f"{mesh['triangleCount']} triangles, baked: {brick.get('summary', 'ok')}, shown with {shown['viewer']}"
 
 
 def main(argv=None):
