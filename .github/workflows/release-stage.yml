@@ -90,7 +90,20 @@ jobs:
           chmod +x laminate/scripts/build_stage_app.sh
           ./laminate/scripts/build_stage_app.sh
 
+      - name: Smoke-test the packaged app
+        env:
+          OUT_DIR: ${{ runner.temp }}/studio-dist
+        run: |
+          # Nothing is published unless the app that was just built can write buffers, open a mesh,
+          # and open and bake a CAD file with the plugins bundled in it.
+          python3 laminate/scripts/smoke_test_stage.py \
+            "$OUT_DIR/Lam Studio.app/Contents/MacOS/lam-stage" \
+            --cad laminate-physics/lam_cad/Tests/CadImportTests/Fixtures/boxhole.step
+
       - name: Publish rolling studio-latest GitHub Release
+        # Only main publishes. A manual run on another branch builds and smoke-tests the app, which
+        # is how to try a change against the release toolchain before merging it.
+        if: github.ref == 'refs/heads/main'
         working-directory: laminate
         env:
           GH_TOKEN: ${{ github.token }}

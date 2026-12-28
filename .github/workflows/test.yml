@@ -45,6 +45,13 @@ jobs:
         run: |
           swift test
           swift build --product lam-stage
+      - name: Release build smoke test (macOS)
+        if: matrix.os == 'macos-15'
+        run: |
+          # The app ships an optimised build, which has been miscompiled where the debug build
+          # the tests run was fine. Build it the way the release does and drive it.
+          swift build --package-path runtime -c release --product lam-stage
+          python3 scripts/smoke_test_stage.py "$(swift build --package-path runtime -c release --show-bin-path)/lam-stage"
       - name: Skipped tests
         if: always()
         run: |
