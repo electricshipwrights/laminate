@@ -225,4 +225,65 @@ kernel def solve_bicg[N](diag: Buf[F64, N], rhs: Buf[F64, N], x0: Buf[F64, N]): 
 			t.Fatalf("solve_bicg missing BiCGSTAB PSO %q in psoNames=%v", req, bicgKm.PSONames)
 		}
 	}
+
+	// Verify that on macOS, compiling the generated bundle_registry.c + bundle_metal.m + lam-rt metal_host.m
+	// successfully compiles every per-stage Krylov Metal chunk (including lam_krylov_scale_p2, pcg_*, bicg_*)!
+	if _, err := exec.LookPath("xcrun"); err == nil {
+		outDir := t.TempDir()
+		if _, err := WriteRustBundle([]*ast.Corpus{c}, CompileRustOptions{
+			BundleName: "krylov_psos",
+		}, outDir); err != nil {
+			t.Fatalf("WriteRustBundle: %v", err)
+		}
+		harnessObjC := filepath.Join(outDir, "metal_chunk_check.m")
+		harnessBin := filepath.Join(outDir, "metal_chunk_check")
+		mSrc := `
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <stdio.h>
+#include "lam_rust_abi.h"
+
+extern const LamRustBundleDesc* lam_rust_bundle_krylov_psos(void);
+
+int main(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 0;
+        const LamRustBundleDesc* d = lam_rust_bundle_krylov_psos();
+        NSString* pre = [NSString stringWithUTF8String:d->metal_preamble];
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        for (uint32_t ci = 0; ci < d->metal_chunk_count; ci++) {
+            NSString* ch = [NSString stringWithUTF8String:d->metal_chunks[ci]];
+            NSString* src = [pre stringByAppendingString:ch];
+            NSError* err = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+            if (!lib) {
+                fprintf(stderr, "chunk %u failed: %s\n", ci, [[err localizedDescription] UTF8String]);
+                return 2;
+            }
+        }
+        return 0;
+    }
+}
+`
+		if err := os.WriteFile(harnessObjC, []byte(mSrc), 0o644); err != nil {
+			t.Fatalf("write metal_chunk_check.m: %v", err)
+		}
+		var args []string
+		args = append(args, "-fobjc-arc", "-O1", "-I", outDir,
+			harnessObjC,
+			filepath.Join(outDir, "bundle_registry.c"),
+			filepath.Join(outDir, "bundle_metal.m"),
+		)
+		for name := range rb.CFiles {
+			args = append(args, filepath.Join(outDir, name))
+		}
+		args = append(args, "-framework", "Foundation", "-framework", "Metal", "-lm", "-o", harnessBin)
+		if out, err := exec.Command("clang", args...).CombinedOutput(); err != nil {
+			t.Fatalf("clang metal_chunk_check failed: %v\n%s", err, string(out))
+		}
+		if out, err := exec.Command(harnessBin).CombinedOutput(); err != nil {
+			t.Fatalf("metal_chunk_check failed: %v\n%s", err, string(out))
+		}
+	}
 }

@@ -630,18 +630,11 @@ impl Runtime {
             .map(|(i, s)| (s.as_str(), i as i32))
             .collect();
         let all_indices: Vec<i32> = (0..(mf.all_stage_names.len() as i32)).collect();
-        let krylov_indices: Vec<i32> = mf
-            .all_stage_names
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.starts_with("lam_krylov_"))
-            .map(|(i, _)| i as i32)
-            .collect();
         let mut kernels = vec![KernelMeta::default(); mf.kernel_order.len()];
         for (qual, km) in mf.kernels {
             let idx = km.index;
             if idx < kernels.len() {
-                kernels[idx] = km.into_meta(qual, &stage_idx_map, &all_indices, &krylov_indices);
+                kernels[idx] = km.into_meta(qual, &stage_idx_map, &all_indices);
             }
         }
         let dummy = self.alloc_zeroed::<u8>(16)?;
@@ -837,11 +830,7 @@ struct ManifestParamDoc {
 #[serde(rename_all = "camelCase")]
 struct ManifestGradDoc {
     fwd_host_bytes: usize,
-    #[serde(default)]
-    fwd_host_sync: bool,
     bwd_host_bytes: usize,
-    #[serde(default)]
-    bwd_host_sync: bool,
     #[serde(default)]
     fwd_pso_names: Vec<String>,
     #[serde(default)]
@@ -854,8 +843,6 @@ struct ManifestGradDoc {
 #[serde(rename_all = "camelCase")]
 struct ManifestKernelDoc {
     index: usize,
-    #[serde(default)]
-    host_sync: bool,
     host_bytes: usize,
     #[serde(default)]
     pso_names: Vec<String>,
@@ -869,26 +856,17 @@ impl ManifestKernelDoc {
         qual: String,
         stage_idx_map: &HashMap<&str, i32>,
         all_indices: &[i32],
-        krylov_indices: &[i32],
     ) -> KernelMeta {
-        let map_names = |names: &[String], fallback_all: bool, add_krylov: bool| -> Vec<i32> {
+        let map_names = |names: &[String], fallback_all: bool| -> Vec<i32> {
             if names.is_empty() && fallback_all {
                 return all_indices.to_vec();
             }
-            let mut out: Vec<i32> = names
+            names
                 .iter()
                 .filter_map(|n| stage_idx_map.get(n.as_str()).copied())
-                .collect();
-            if add_krylov {
-                for &ki in krylov_indices {
-                    if !out.contains(&ki) {
-                        out.push(ki);
-                    }
-                }
-            }
-            out
+                .collect()
         };
-        let primal_psos = map_names(&self.pso_names, false, self.host_sync);
+        let primal_psos = map_names(&self.pso_names, false);
         let collect_vals = |params: &[ManifestParamDoc]| -> (Vec<usize>, Vec<usize>) {
             let mut offs = Vec::new();
             let mut szs = Vec::new();
@@ -924,8 +902,8 @@ impl ManifestKernelDoc {
             primal_val_bytes = pb;
             grad_val_offsets = go;
             grad_val_bytes = gb;
-            fwd_psos = map_names(&g.fwd_pso_names, true, g.fwd_host_sync);
-            bwd_psos = map_names(&g.bwd_pso_names, true, g.bwd_host_sync);
+            fwd_psos = map_names(&g.fwd_pso_names, true);
+            bwd_psos = map_names(&g.bwd_pso_names, true);
         }
         KernelMeta {
             qualified_name: qual,

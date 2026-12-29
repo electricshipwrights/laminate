@@ -401,6 +401,18 @@ func CompileRustBundle(corpora []*ast.Corpus, opts CompileRustOptions) (*Compile
 	metalPreamble := mb.preambleMetalSource(provCorpus)
 	metalSrc := mb.finishMetalSource(provCorpus)
 
+	rustPreamble := metalPreamble
+	rustChunks := make([]string, len(mb.kernels))
+	copy(rustChunks, mb.kernels)
+	if _, hasKrylov := mb.psoIdxByName[metalKrylovScaleScanName]; hasKrylov {
+		rustPreamble += "\n" + metalKrylovCommonMSLDefs + "\n"
+		for ci, ch := range rustChunks {
+			if strings.HasPrefix(ch, metalKrylovCommonMSLDefs) {
+				rustChunks[ci] = strings.TrimPrefix(ch, metalKrylovCommonMSLDefs)
+			}
+		}
+	}
+
 	// Emit per-kernel pure C99 translation units (primal + optional fwd + bwd)
 	cFiles := make(map[string]string, len(entries)*3)
 	for _, rent := range entries {
@@ -412,7 +424,7 @@ func CompileRustBundle(corpora []*ast.Corpus, opts CompileRustOptions) (*Compile
 		}
 	}
 
-	regCSrc := emitRustRegistryC(bundleName, manifestJSON, metalPreamble, mb.kernels, mb.stageChunkIdx, entries)
+	regCSrc := emitRustRegistryC(bundleName, manifestJSON, rustPreamble, rustChunks, mb.stageChunkIdx, entries)
 	metalObjCSrc, err := emitRustMetalObjC(bundleName, mb, webEntries)
 	if err != nil {
 		return nil, err
