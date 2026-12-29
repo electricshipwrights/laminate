@@ -1,0 +1,9 @@
+[package]
+name = "lam-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cargo build.rs helper for compiling Laminate (.lam / .lay) corpora to static Rust + C99/Metal"
+
+[dependencies]
+cc = "1.2"

@@ -51,7 +51,7 @@ Commands:
   primitives   List the 34 .lam value primitives + .lay stage primitives and their reverse-mode AD status
   check        Verify acyclic DAG, shape/kernel types, fault parity (G6), and optional -grad central FD (G4) (-backend vm|c|c-emu|metal|both|all)
   stats        Report static ledger (L_compute + L_plumbing), .lay stage dispatches/DRAM/peak RAM, and dynamic op cost (W_dyn)
-  compile      Compile a typed .lay package to a .lamp plugin (-target lamp), Swift 6 (-target swift), or C99/Metal bench
+  compile      Compile a typed .lay package to Rust (-target rust), a .lamp plugin (-target lamp), Swift 6 (-target swift), or C99/Metal bench
   grad         Print paste-safe @synthesized reverse-mode AD inspection dumps (Tape, Grad, .fwd, .bwd, .vjp) for @grad functions`)
 }
 
@@ -412,8 +412,9 @@ func cmdStats(args []string) error {
 func cmdCompile(args []string) error {
 	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	corpusPath := fs.String("corpus", "", "path to .lay corpus (may also be passed as positional argument)")
-	targetFlag := fs.String("target", "", "compilation target: \"\" / \"bench\" (C99 + Metal benchmark binaries), \"swift\" (typed Swift 6 Metal bindings, C8/G1/G7), \"lamp\" (.lamp dynamic plugin bundle), or \"web\" (C-ABI bundle sources)")
+	targetFlag := fs.String("target", "", "compilation target: \"\" / \"bench\" (C99 + Metal benchmark binaries), \"rust\" (typed Rust CPU/Metal bindings + C99/MSL sources), \"swift\" (typed Swift 6 Metal bindings, C8/G1/G7), \"lamp\" (.lamp dynamic plugin bundle), or \"web\" (C-ABI bundle sources)")
 	swiftType := fs.String("swift-type", "", "optional Swift module runner struct name for -target swift (defaults to <PascalPkg>Kernels)")
+	rustType := fs.String("rust-type", "", "optional Rust module runner struct name for -target rust (defaults to <PascalPkg>Kernels)")
 	bundleName := fs.String("bundle", "", "optional bundle name for -target lamp / -target web (defaults to first package stem)")
 	buildPlugin := fs.Bool("plugin", false, "for -target web, emit a compiled .lamp bundle (libkernels.dylib + kernels.metallib/kernels.metal + manifest.json); automatic for -target lamp")
 	metallibMode := fs.String("metallib", "auto", "for -target lamp: precompile kernels.metallib via xcrun metal (\"auto\" | \"require\" | \"off\")")
@@ -425,6 +426,41 @@ func cmdCompile(args []string) error {
 		return err
 	}
 	targetMode := strings.ToLower(strings.TrimSpace(*targetFlag))
+
+	if targetMode == "rust" {
+		var paths []string
+		if strings.TrimSpace(*corpusPath) != "" {
+			paths = append(paths, strings.TrimSpace(*corpusPath))
+		}
+		paths = append(paths, fs.Args()...)
+		if len(paths) == 0 {
+			paths = []string{"corpus.lay"}
+		}
+		corpora := make([]*ast.Corpus, 0, len(paths))
+		for _, p := range paths {
+			c, err := loadCorpus(p)
+			if err != nil {
+				return err
+			}
+			corpora = append(corpora, c)
+		}
+		rb, err := lam.WriteRustBundle(corpora, lam.CompileRustOptions{
+			BundleName:       strings.TrimSpace(*bundleName),
+			ModuleStructName: strings.TrimSpace(*rustType),
+			EntryFilter:      strings.TrimSpace(*entry),
+		}, *outDir)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Compiled Rust CPU/Metal bundle %q (%s) into %s:\n", rb.BundleName, rb.ModuleStructName, *outDir)
+		fmt.Printf("  Provenance:   lam %s | Source-SHA256: %s\n", rb.Provenance.CompilerVersion, rb.Provenance.SourceSHA256)
+		fmt.Printf("  Kernels:      [%s] (%d Metal stage shaders, %d C99 units)\n",
+			strings.Join(rb.KernelNames, ", "), len(rb.StageNames), len(rb.CFiles))
+		fmt.Printf("  Rust module:  %s/bindings.rs (%d lines)\n", *outDir, strings.Count(rb.RustSource, "\n"))
+		fmt.Printf("  C registry:   %s/bundle_registry.c\n", *outDir)
+		fmt.Printf("  Metal source: %s/kernels.metal (%d lines)\n", *outDir, strings.Count(rb.MetalSource, "\n"))
+		return nil
+	}
 
 	if targetMode == "lamp" || targetMode == "plugin" || targetMode == "web" {
 		emitPlugin := *buildPlugin || targetMode == "lamp" || targetMode == "plugin"
@@ -515,7 +551,7 @@ func cmdCompile(args []string) error {
 		return nil
 	}
 	if targetMode != "" && targetMode != "bench" {
-		return fmt.Errorf("unsupported -target %q (expected \"lamp\", \"swift\", \"web\", or \"bench\")", *targetFlag)
+		return fmt.Errorf("unsupported -target %q (expected \"rust\", \"lamp\", \"swift\", \"web\", or \"bench\")", *targetFlag)
 	}
 	if *entry == "" {
 		return fmt.Errorf("-entry <kernel_selector> is required")

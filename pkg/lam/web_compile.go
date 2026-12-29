@@ -103,6 +103,8 @@ type webManifestGrad struct {
 	BwdHostSync     bool               `json:"bwdHostSync"`
 	TapeBufCount    int                `json:"tapeBufCount"`
 	TapeScalarCount int                `json:"tapeScalarCount"`
+	FwdPSONames     []string           `json:"fwdPsoNames,omitempty"`
+	BwdPSONames     []string           `json:"bwdPsoNames,omitempty"`
 	PrimalOutputs   []webManifestParam `json:"primalOutputs"`
 	CotInputs       []webManifestParam `json:"cotInputs"`
 	GradOutputs     []webManifestParam `json:"gradOutputs"`
@@ -657,6 +659,10 @@ func CompileWebBundle(corpora []*ast.Corpus, opts CompileWebOptions) (*CompiledW
 				cotIns[i] = p
 			}
 			gradOuts := webManifestParamsFromPlan(treg, ent.BwdPlan, ent.BwdKM, true)
+			fwdPsoSlice := make([]string, len(ent.FwdKM.StageNames))
+			copy(fwdPsoSlice, ent.FwdKM.StageNames)
+			bwdPsoSlice := make([]string, len(ent.BwdKM.StageNames))
+			copy(bwdPsoSlice, ent.BwdKM.StageNames)
 			mk.Grad = &webManifestGrad{
 				FwdHostBytes:    alignUpInt(maxInt(16, ent.FwdKM.HostStructBytes), 16),
 				FwdHostSync:     ent.FwdKM.HasHostSync,
@@ -664,6 +670,8 @@ func CompileWebBundle(corpora []*ast.Corpus, opts CompileWebOptions) (*CompiledW
 				BwdHostSync:     ent.BwdKM.HasHostSync,
 				TapeBufCount:    tapeBufCnt,
 				TapeScalarCount: tapeScalarCnt,
+				FwdPSONames:     fwdPsoSlice,
+				BwdPSONames:     bwdPsoSlice,
 				PrimalOutputs:   primalOuts,
 				CotInputs:       cotIns,
 				GradOutputs:     gradOuts,
