@@ -273,8 +273,10 @@
 curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash
 open -a "Lam Studio"
 
-# 2. Install the `lamx` CLI (macOS arm64 or Linux x86_64)
-curl -fsSL https://github.com/electricshipwrights/laminate-physics/releases/download/lamx-latest/install.sh | bash</code></pre>
+# 2. Install the `lamx` CLI from a laminate-physics checkout
+#    (see https://electricshipwrights.github.io/laminate-physics/lamx.html#crates)
+git clone https://github.com/electricshipwrights/laminate-physics
+cd laminate-physics &amp;&amp; bazel run -c opt //:install_lamx</code></pre>
   <p>
     When installed in <code>/Applications/Lam Studio.app</code>, Lam Studio checks for updates automatically
     (or anytime via <strong>Lam Studio &rarr; Check for Updates&hellip;</strong>) and shows an inline
@@ -307,9 +309,9 @@ curl -fsSL https://github.com/electricshipwrights/laminate-physics/releases/down
 
   <h3>3D meshes (<code>lamx view mesh</code> or <kbd>⌘O</kbd>)</h3>
   <p>
-    Stream any binary <code>.stl</code> or <code>.obj</code> mesh from <code>lamx</code> (or an in-memory
-    <code>$step_id</code> mesh inside a <code>workflow.toml</code>), or open one directly in Lam Studio via
-    <strong>File &rarr; Open 3D Mesh&hellip;</strong> (<kbd>⌘O</kbd>) or Finder drag-and-drop:
+    Stream any binary <code>.stl</code> mesh from <code>lamx</code> (or an in-memory <code>$step_id</code> mesh
+    inside a <code>workflow.toml</code>), or open a <code>.stl</code> or <code>.obj</code> file directly in Lam
+    Studio via <strong>File &rarr; Open 3D Mesh&hellip;</strong> (<kbd>⌘O</kbd>) or Finder drag-and-drop:
   </p>
   <pre><code>lamx view mesh hull.stl --id hull_mesh --title "Hull Mesh"</code></pre>
   <p>
