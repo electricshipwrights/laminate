@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lam Studio — Getting Started</title>
+<title>Lam Studio — Native macOS Metal Viewer for lamx view</title>
 <style>
   :root {
     --bg: #ffffff;
@@ -124,25 +124,6 @@
     font-size: inherit;
   }
 
-  .prompt-box {
-    background: var(--surface);
-    border-left: 3px solid var(--accent);
-    border-radius: 0 6px 6px 0;
-    padding: 0.7rem 1rem;
-    margin: 0.6rem 0 1rem;
-    font-size: 0.94rem;
-    color: #1e293b;
-  }
-  .prompt-box .label {
-    display: block;
-    font-size: 0.74rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--subtle);
-    margin-bottom: 0.25rem;
-  }
-
   .note {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -247,7 +228,7 @@
     <nav aria-label="Site navigation">
       <a href="index.html">Language</a>
       <a href="studio.html" style="color:var(--ink);font-weight:600;">Lam Studio</a>
-      <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a>
+      <a href="https://electricshipwrights.github.io/laminate-physics/lamx.html">lamx CLI</a>
       <a href="https://github.com/electricshipwrights/laminate">GitHub</a>
     </nav>
   </div>
@@ -256,223 +237,151 @@
 <main class="wrap">
   <h1>Lam Studio</h1>
   <p class="lead">
-    A native macOS Metal workbench for running physics simulations, viewing 3D CAD and volumetric fields,
-    and collaborating visually with an AI coding agent over MCP.
+    A lightweight native macOS Metal viewer for <code>lamx view</code>: interactive 3D meshes, live GPU
+    SDF+wave raymarching, animated wave playback, Retina 2D plots, and PNG/MP4 capture.
   </p>
 
   <p>
-    You keep your normal workflow with Claude Code, Codex, agy, or Cursor in the terminal. When you ask your agent
-    to run a simulation, optimize a shape, inspect a 3D model, or write a Metal shader, <strong>Lam Studio</strong>
-    executes the GPU work on Apple Silicon and pops open interactive native macOS windows that you can orbit, slice,
-    compare, capture, and arrange however you like.
+    Physics simulations, CAD import, SDF baking, <code>@grad</code> optimization, and headless PNG/APNG/MP4 rendering
+    run in <a href="https://electricshipwrights.github.io/laminate-physics/lamx.html"><code>lamx</code></a> (the
+    cross-platform Rust CLI in
+    <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a>). When you want interactive
+    native macOS windows on Apple Silicon, launch <strong>Lam Studio</strong> and drive it from your terminal,
+    scripts, <code>workflow.toml</code> pipelines, or coding agents with <code>lamx view</code>.
   </p>
 
   <div class="toc">
     <strong>Contents</strong>
     <ol>
-      <li><a href="#install">Install Lam Studio</a></li>
-      <li><a href="#connect">Connect your AI agent</a></li>
-      <li><a href="#walkthrough">A quick walkthrough</a></li>
-      <li><a href="#hub">Using the Hub &amp; view windows</a></li>
+      <li><a href="#install">Install Lam Studio &amp; <code>lamx</code></a></li>
+      <li><a href="#connect">Connect with <code>lamx view</code></a></li>
+      <li><a href="#walkthrough">Interactive views walkthrough</a></li>
+      <li><a href="#hub">The Hub window &amp; local socket</a></li>
       <li><a href="#shortcuts">Keyboard &amp; mouse controls</a></li>
-      <li><a href="#more">Bundled physics &amp; going further</a></li>
+      <li><a href="#source">Building from source &amp; headless CI</a></li>
     </ol>
   </div>
 
   <!-- 1. INSTALL -->
-  <h2 id="install">1. Install Lam Studio</h2>
+  <h2 id="install">1. Install Lam Studio &amp; <code>lamx</code></h2>
   <p>
-    Lam Studio runs on <strong>macOS 15+</strong> on Apple Silicon. The prebuilt app bundles the runtime, the
-    <code>lam</code> compiler, and precompiled physics solvers from
-    <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a> &mdash; no Go or Xcode
-    setup is required.
+    Lam Studio runs on <strong>macOS 15+</strong> on Apple Silicon. The prebuilt app bundles the native
+    <code>lam-stage</code> Metal viewer, the built-in auto-updater, and the <code>sdf_raymarch.lamp</code> GPU
+    raymarcher bundle &mdash; no Go or Xcode setup is required.
   </p>
-  <pre><code>curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash
-open -a "Lam Studio"</code></pre>
+  <pre><code># 1. Install Lam Studio.app (macOS arm64 viewer)
+curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash
+open -a "Lam Studio"
+
+# 2. Install the `lamx` CLI (macOS arm64 or Linux x86_64)
+curl -fsSL https://github.com/electricshipwrights/laminate-physics/releases/download/lamx-latest/install.sh | bash</code></pre>
   <p>
-    When installed in <code>/Applications/Lam Studio.app</code>, the app checks for new builds automatically
-    (or anytime via <strong>Lam Studio &rarr; Check for Updates&hellip;</strong>) and updates in place.
+    When installed in <code>/Applications/Lam Studio.app</code>, Lam Studio checks for updates automatically
+    (or anytime via <strong>Lam Studio &rarr; Check for Updates&hellip;</strong>) and shows an inline
+    <strong>Install &amp; Relaunch</strong> button in the Hub window when a new build is ready.
   </p>
 
   <!-- 2. CONNECT -->
-  <h2 id="connect">2. Connect your AI agent</h2>
+  <h2 id="connect">2. Connect with <code>lamx view</code></h2>
   <p>
-    Launch <strong>Lam Studio</strong> to open the <strong>Stage Hub</strong> window, then click
-    <strong>Settings&hellip;</strong> (or press <kbd>⌘,</kbd>) to copy the one-click MCP setup command for your agent
-    with the exact binary path pre-filled:
+    When <strong>Lam Studio</strong> is open, it listens on a user-only (<code>0600</code>) Unix domain socket at
+    <code>~/Library/Caches/lam-stage/stage.sock</code> (or <code>$LAM_STAGE_SOCKET</code>). Verify connectivity
+    from any terminal:
+  </p>
+  <pre><code>lamx view status</code></pre>
+  <p>
+    <code>lamx view status</code> reports the active Apple Silicon Metal device, loaded viewer bundles
+    (<code>sdf_raymarch</code>), and open view windows. Every <code>lamx view</code> subcommand works both
+    interactively from the command line and as <code>view.mesh</code>, <code>view.sdf</code>,
+    <code>view.plot</code>, or <code>view.snapshot</code> steps inside a <code>workflow.toml</code> file.
   </p>
 
-  <figure>
-    <img src="img/hub.png" alt="Lam Studio Stage Hub with Files front and center alongside open Metal views, saved captures, live GPU progress bar, and Settings button">
-    <figcaption>The Stage Hub window: files and <code>.lamp</code> file-provider actions front and center, with open views, captures, live GPU progress, and a <strong>Settings&hellip;</strong> (<kbd>⌘,</kbd>) button for MCP setup and loaded plugins.</figcaption>
-  </figure>
-
-  <h3>Claude Code</h3>
-  <pre><code>claude mcp add --scope user lam-stage -- \
-  "/Applications/Lam Studio.app/Contents/MacOS/lam-stage" mcp \
-  --allow-root "$HOME/projects"</code></pre>
-
-  <h3>Codex CLI</h3>
-  <pre><code>codex mcp add lam-stage -- \
-  "/Applications/Lam Studio.app/Contents/MacOS/lam-stage" mcp \
-  --allow-root "$HOME/projects"</code></pre>
-
-  <h3>agy, Gemini CLI, Cursor, or other MCP clients</h3>
-  <pre><code>{
-  "mcpServers": {
-    "lam-stage": {
-      "command": "/Applications/Lam Studio.app/Contents/MacOS/lam-stage",
-      "args": ["mcp", "--allow-root", "/Users/you/projects"]
-    }
-  }
-}</code></pre>
-
   <div class="note">
-    <strong>Pairing a specific window:</strong> Open <strong>Settings &rarr; MCP</strong> (<kbd>⌘,</kbd>) to view the
-    6-character pairing code (like <code>K7M-429</code>) and click <strong>Copy Prompt</strong>. If you have multiple
-    Lam Studio windows open at once, paste that code into your agent chat so it attaches to the exact window you want.
+    <strong>Multiple Lam Studio instances:</strong> If you launch a second instance, it binds its own session socket
+    and displays both its 6-character session code and socket path in the Hub window. Export
+    <code>LAM_STAGE_SOCKET=&lt;path&gt;</code> in a shell to target a specific window.
   </div>
 
   <!-- 3. WALKTHROUGH -->
-  <h2 id="walkthrough">3. A quick walkthrough</h2>
-  <p>
-    Once connected, restart your agent session so it picks up the <code>lam-stage</code> MCP server. Your agent
-    automatically discovers the available tools, bundled physics plugins, and built-in guides on connect &mdash; you
-    can just describe what you want in plain English.
-  </p>
+  <h2 id="walkthrough">3. Interactive views walkthrough</h2>
 
-  <h3>Inspect a 3D model (or generate one)</h3>
+  <h3>3D meshes (<code>lamx view mesh</code> or <kbd>⌘O</kbd>)</h3>
   <p>
-    Drag any <code>.stl</code> or <code>.obj</code> file onto the Stage Hub window (or press <kbd>⌘O</kbd>). It
-    opens immediately in an interactive 3D Metal window and becomes visible to your agent. Or ask your agent to
-    build a parametric shape from scratch:
+    Stream any binary <code>.stl</code> or <code>.obj</code> mesh from <code>lamx</code> (or an in-memory
+    <code>$step_id</code> mesh inside a <code>workflow.toml</code>), or open one directly in Lam Studio via
+    <strong>File &rarr; Open 3D Mesh&hellip;</strong> (<kbd>⌘O</kbd>) or Finder drag-and-drop:
   </p>
-  <div class="prompt-box">
-    <span class="label">Example prompt</span>
-    &ldquo;Generate a parametric B-spline hull using hull_cad, open it in a 3D view so I can inspect it, and export it as hull.stl in my current folder.&rdquo;
-  </div>
+  <pre><code>lamx view mesh hull.stl --id hull_mesh --title "Hull Mesh"</code></pre>
   <p>
     Left-drag to orbit, right-drag (or <kbd>⇧</kbd>+drag) to pan, scroll to zoom, and double-click or press
-    <kbd>R</kbd> to reset the camera. When your agent updates the geometry, the existing 3D window morphs live in
+    <kbd>R</kbd> to reset the camera. Sending new geometry to the same <code>--id</code> updates the window live in
     place without resetting your camera angle.
   </p>
 
   <figure>
     <img src="img/mesh_3d.png" alt="Parametric hull 3D mesh rendered in a Lam Studio Metal view window">
-    <figcaption>A 10&nbsp;m parametric hull mesh rendered directly from a GPU buffer in an interactive Metal window.</figcaption>
+    <figcaption>A 10&nbsp;m parametric hull mesh rendered in an interactive Lam Studio Metal window via <code>lamx view mesh</code>.</figcaption>
   </figure>
 
-  <h3>Open a CAD file &amp; bake it for the solvers</h3>
+  <h3>Live 3D SDF &amp; free-surface raymarching (<code>lamx view sdf</code> &amp; <code>lamx view play</code>)</h3>
   <p>
-    CAD files open the same way. Drag a STEP (<code>.step</code>, <code>.stp</code>), IGES (<code>.igs</code>,
-    <code>.iges</code>) or Rhino (<code>.3dm</code>) file onto the Hub and the bundled <code>cad_import</code>
-    plugin tessellates its surfaces into a triangle mesh in metres:
+    Inspect format-v2 two-level signed-distance bricks directly on the GPU via the bundled
+    <code>sdf_raymarch.lamp</code> shader &mdash; optionally overlaid with a 2D free-surface
+    <code>WaveFieldArtifact</code> or played back frame-by-frame from a <code>seakeeping.tank</code> /
+    <code>interfoam.tank</code> snapshot sequence:
   </p>
+  <pre><code># Live interactive 3D SDF + wave surface view
+lamx view sdf hull_sdf --wave wake.wave.json --mode shaded --show-lines --id hull_sdf
+
+# Animated wave-sequence playback from a snapshots directory
+lamx view play hull_sdf --waves-dir tank_snaps --fps 15 --loops 2</code></pre>
 
   <figure>
-    <img src="img/cad_mesh.png" alt="A STEP part, a block with a hole through its top, shown as a triangle mesh in a Lam Studio view">
-    <figcaption>A STEP part opened through <code>cad_import</code>: 144 triangles on 7 CAD faces.</figcaption>
+    <img src="img/cad_sdf_brick.png" alt="A solid part ray-marched from its signed-distance brick in Lam Studio">
+    <figcaption>A signed-distance brick ray-marched live on Metal by <code>sdf_raymarch.lamp</code>. The stripe marks the waterline at <code>z&nbsp;=&nbsp;0</code>.</figcaption>
   </figure>
 
+  <h3>Retina 2D plots (<code>lamx view plot</code>)</h3>
   <p>
-    The solvers work on a signed-distance brick, not on triangles. Click <strong>Run &blacktriangledown;</strong>
-    on the file and choose <strong>Bake SDF Brick (GPU)</strong>, or ask your agent:
+    Push any <code>TableArtifact</code> (stability <code>GZ</code> curves, hull drag polars, RAO spectra, hydrofoil
+    polars, or optimization histories) to a crisp Retina 2D plot window:
   </p>
-  <div class="prompt-box">
-    <span class="label">Example prompt</span>
-    &ldquo;Open boxhole.step, bake it to an SDF brick at resolution 64, and show me the brick.&rdquo;
-  </div>
-  <p>
-    The Hub's file list works like a layer list. The file's row holds the mesh, and anything of a different
-    kind that is made from it appears as a new row indented under it, held in memory and usable by your agent
-    like any opened file. Baking again with other settings adds another row beside the first, so you can
-    compare them; importing the file again with another tolerance updates the file's own row.
-  </p>
-  <p>
-    Each row is data, and <strong>View</strong> shows it with the viewer for its kind, whatever made the row:
-    a brick you baked is looked at the same way as one opened from disk. Where a row can be looked at in more
-    than one way the button is a menu, <strong>View &blacktriangledown;</strong>: a brick can be ray-marched
-    or cut by three planes, a flat field drawn as a slice or as a surface. A view follows its row, so baking
-    or importing again redraws the views that are open on it.
-  </p>
+  <pre><code>lamx view plot gz.table.json --x heel_deg --y gz_m --id gz_plot --title "Righting Arm GZ"</code></pre>
 
   <figure>
-    <img src="img/cad_layers.png" alt="Lam Studio Stage Hub listing a STEP file with two SDF brick rows indented under it, followed by a Rhino 3DM file and an IGES file">
-    <figcaption>A STEP file with two SDF bricks baked from it at different resolutions, listed under it, next to a Rhino and an IGES file.</figcaption>
+    <img src="img/plot_convergence.png" alt="Retina 2D plot showing propeller efficiency improving over 40 optimization steps">
+    <figcaption>A Retina 2D convergence plot streamed to Lam Studio via <code>lamx view plot</code>.</figcaption>
   </figure>
 
-  <figure>
-    <img src="img/cad_sdf_brick.png" alt="The same part ray-marched from its signed-distance brick">
-    <figcaption>The brick baked from that mesh, ray-marched by <code>sdf_raymarch</code>. The stripe marks <code>z&nbsp;=&nbsp;0</code>, the waterline.</figcaption>
-  </figure>
-
-  <h3>Run a live optimization loop</h3>
+  <h3>Offscreen snapshots, video capture &amp; <code>workflow.toml</code></h3>
   <p>
-    Several bundled solvers support automatic differentiation (<code>@grad</code>), and Lam Studio includes a
-    native GPU optimizer. Ask your agent to optimize a design while plotting progress:
+    Capture supersampled offscreen PNG screenshots programmatically for reports or visual inspection by a coding
+    agent, or record interactive windows yourself with <kbd>⌘⇧P</kbd> (PNG photo) and <kbd>⌘⇧R</kbd> (live H.264 MP4
+    recording while orbiting):
   </p>
-  <div class="prompt-box">
-    <span class="label">Example prompt</span>
-    &ldquo;Optimize a marine propeller's radial pitch distribution with prop_vlm_grad for 40 steps, stream efficiency into a live plot, show a progress bar in the Hub, and render the optimized blade in 3D with prop_cad.&rdquo;
-  </div>
-  <p>
-    You'll see a live progress bar appear in the Hub, a 2D convergence chart update step by step, and the 3D blade
-    window appear alongside it. Press <kbd>⌘⇧T</kbd> anytime to tile all open windows cleanly across your screen.
-  </p>
+  <pre><code># Supersampled offscreen PNG snapshot of an open view window
+lamx view snapshot --id hull_mesh -o /tmp/hull.png --ssaa 4
 
-  <figure>
-    <img src="img/plot_convergence.png" alt="Live 2D convergence plot showing propeller efficiency improving over 40 Adam optimization steps versus baseline pitch">
-    <figcaption>Live 2D convergence chart streamed step by step from a differentiable solver and native GPU optimizer.</figcaption>
-  </figure>
-
-  <h3>Slice 3D fields &amp; compare designs</h3>
+# Close one view or all open views
+lamx view close --id hull_mesh
+lamx view close --all</code></pre>
   <p>
-    Whenever a simulation produces a 2D or 3D numeric grid (such as wave elevation, pressure, velocity, or an air/water
-    volume fraction), Lam Studio can display it directly from GPU memory as a 2D cross-section, a 3D tri-planar
-    cutaway, or a shaded 3D heightfield &mdash; complete with interactive sliders at the bottom of the window.
-  </p>
-  <div class="prompt-box">
-    <span class="label">Example prompt</span>
-    &ldquo;Show the free-surface wave elevation as a 3D heightfield with the ocean colormap, and open a split-wipe diff window comparing it against the baseline hull.&rdquo;
-  </div>
-  <figure>
-    <img src="img/field_heightfield.png" alt="3D shaded heightfield of a Kelvin ship wake rendered with the ocean colormap, contour lines, and colorbar HUD">
-    <figcaption>A 2D free-surface wave elevation buffer displayed directly as a 3D shaded heightfield with contours and colorbar HUD.</figcaption>
-  </figure>
-  <ul>
-    <li>Drag the <strong>Slice</strong> or <strong>Height Scale</strong> sliders at the bottom of a field window to explore it at 60&ndash;120 FPS.</li>
-    <li>Hold <kbd>⌥</kbd> and click anywhere in a view to drop a numbered probe marker; your agent can read your probes back to inspect exact coordinates and values.</li>
-    <li>In a split-wipe comparison window, drag horizontally to slide the curtain between designs A and B.</li>
-    <li>Click <strong>Link Cams</strong> in the Hub to lock orbit/zoom cameras together across multiple 3D windows.</li>
-  </ul>
-
-  <h3>Write a live Metal shader &amp; capture photos or video</h3>
-  <p>
-    Your agent can also write custom Metal shaders on the fly (compiled in ~10 ms) and attach sliders or playback
-    controls to them:
-  </p>
-  <div class="prompt-box">
-    <span class="label">Example prompt</span>
-    &ldquo;Write an animated Metal shader visualizing a Kelvin ship wake with sliders for Froude number and wave amplitude, then record a 5-second turntable MP4 video.&rdquo;
-  </div>
-  <p>
-    You can also capture any open window yourself: press <kbd>⌘⇧P</kbd> for a Retina PNG photo, or <kbd>⌘⇧R</kbd> to
-    start and stop live H.264 MP4 recording while you orbit the camera. Everything lands in the Hub's
-    <strong>Captures</strong> gallery, where you can preview photos, play videos, or reveal them in Finder.
+    Inside a <code>workflow.toml</code>, chain <code>view.mesh</code>, <code>view.sdf</code>,
+    <code>view.plot</code>, and <code>view.snapshot</code> steps directly onto upstream <code>$step_id</code>
+    artifacts so simulations stream results straight into open Metal windows as each stage completes.
   </p>
 
   <!-- 4. HUB & WINDOWS -->
-  <h2 id="hub">4. Using the Hub &amp; view windows</h2>
+  <h2 id="hub">4. The Hub window &amp; local socket</h2>
   <p>
     Each visualization opens in its own independent macOS window. Closing a view window (<kbd>⌘W</kbd>) frees its
-    GPU render targets while keeping Lam Studio alive. Press <kbd>⌘0</kbd> (or click the Dock icon) to bring the
-    Stage Hub back to the front.
+    GPU render targets while keeping Lam Studio and its socket running. Press <kbd>⌘0</kbd> (or click the Dock icon)
+    to bring the Hub window back to the front, and <kbd>⌘Q</kbd> to quit.
   </p>
   <ul>
-    <li><strong>Project folders &amp; files:</strong> For safety, your agent can only read and write files inside folders you approve (<kbd>⌘⇧O</kbd> or <code>--allow-root</code>) plus individual files you drag onto the Hub.</li>
-    <li><strong><code>.lamp</code> plugins &amp; file providers:</strong> Every physics solver, custom shader, and file-format provider runs as a <code>.lamp</code> plugin bundle managed in <strong>Settings &rarr; Plugins</strong> (<kbd>⌘,</kbd>). Click <strong>Run &blacktriangledown;</strong> on any file in the Hub to invoke a matching <code>.lamp</code> provider; what it makes from the file appears as a new row indented under it. You can also ask your agent to watch a <code>.lay</code> source file so it recompiles automatically on save.</li>
-    <li><strong>Workspaces:</strong> Press <kbd>⌘S</kbd> to save your current session (folders, loaded plugins, open views, cameras, sliders, plots, and diffs) to a <code>.lamstage.json</code> file, and <kbd>⌘⇧L</kbd> to restore it later.</li>
-    <li><strong>Snapshots for your agent:</strong> Your agent can take offscreen screenshots of any window directly so it can visually inspect renders, catch artifacts, and iterate on its own.</li>
+    <li><strong>Hub controls:</strong> Shows the active Metal GPU, loaded viewer bundles, 6-character session code, Unix socket path, a live list of open view windows (with <strong>Focus</strong>, <strong>Close</strong>, <strong>Tile</strong>, and <strong>Close All</strong>), an <strong>Open STL/OBJ&hellip;</strong> button, and a live <code>lamx view</code> activity log.</li>
+    <li><strong>Local-only IPC:</strong> The Unix socket is created with mode <code>0600</code> for the current user only. When launching <code>lam-stage</code> from the command line, pass repeatable <code>--allow-root &lt;dir&gt;</code> flags to restrict file reads and writes to specific project directories.</li>
+    <li><strong>Headless cross-platform rendering:</strong> On Linux or headless servers without Lam Studio, use <code>lamx render sdf|slice|wave|isosurface|sequence</code> for GPU/CPU PNG, APNG, MP4, storyboard, and ParaView <code>.vtr</code> output.</li>
   </ul>
 
   <!-- 5. SHORTCUTS -->
@@ -482,14 +391,13 @@ open -a "Lam Studio"</code></pre>
       <tr><th>Shortcut / Gesture</th><th>Action</th></tr>
     </thead>
     <tbody>
-      <tr><td><kbd>⌘0</kbd></td><td>Show / focus the Stage Hub window</td></tr>
-      <tr><td><kbd>⌘,</kbd></td><td>Open Lam Studio Settings (MCP, <code>.lamp</code> Plugins, Folders, Updates)</td></tr>
-      <tr><td><kbd>⌘O</kbd> / <kbd>⌘⇧O</kbd></td><td>Open a file or 3D model / add an approved project folder</td></tr>
-      <tr><td><kbd>⌘S</kbd> / <kbd>⌘⇧L</kbd></td><td>Save / load a session workspace (<code>.lamstage.json</code>)</td></tr>
+      <tr><td><kbd>⌘0</kbd></td><td>Show / focus the Lam Studio Hub window</td></tr>
+      <tr><td><kbd>⌘O</kbd></td><td>Open a 3D mesh (<code>.stl</code> or <code>.obj</code>)</td></tr>
       <tr><td><kbd>⌘⇧T</kbd></td><td>Tile all open view windows into a grid</td></tr>
-      <tr><td><kbd>⌘⇧P</kbd> / <kbd>⌘⇧R</kbd></td><td>Take a PNG photo / start or stop live MP4 video recording</td></tr>
+      <tr><td><kbd>⌘⇧P</kbd> / <kbd>⌘⇧R</kbd></td><td>Capture a PNG photo / start or stop live H.264 MP4 recording of the active view</td></tr>
       <tr><td><kbd>^⌘F</kbd></td><td>Toggle native macOS Full Screen on any view window</td></tr>
       <tr><td><kbd>⌘W</kbd> / <kbd>⌘⇧W</kbd></td><td>Close active view window / close all view windows</td></tr>
+      <tr><td><kbd>⌘Q</kbd></td><td>Quit Lam Studio</td></tr>
       <tr><td><strong>Left-drag</strong> / <strong>Right-drag</strong></td><td>Orbit 3D camera / pan 3D camera (also <kbd>⇧</kbd>+drag to pan)</td></tr>
       <tr><td><strong>Scroll</strong> / <strong>Double-click</strong> or <kbd>R</kbd></td><td>Zoom / reset camera to default framing</td></tr>
       <tr><td><kbd>⌥</kbd>+Click / <kbd>⌥</kbd>+<kbd>⌫</kbd></td><td>Drop a numbered inspection probe / clear all probes</td></tr>
@@ -497,27 +405,29 @@ open -a "Lam Studio"</code></pre>
     </tbody>
   </table>
 
-  <!-- 6. GOING FURTHER -->
-  <h2 id="more">6. Bundled physics &amp; going further</h2>
+  <!-- 6. SOURCE & CI -->
+  <h2 id="source">6. Building from source &amp; headless CI</h2>
   <p>
-    Lam Studio ships with the precompiled hydrodynamic, propulsion, CAD, SDF, and CFD solver suite from
-    <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a> ready to run out of the
-    box. To write your own GPU kernels and differentiable solvers, see the
-    <a href="index.html">Laminate language overview</a> and the
-    <a href="https://github.com/electricshipwrights/laminate/blob/main/docs/language.md">language specification</a>.
+    Lam Studio is built from Swift 6 and Metal in
+    <a href="https://github.com/electricshipwrights/laminate/blob/main/runtime/README.md"><code>runtime/</code></a>
+    with zero third-party package dependencies. Use <code>lam-stage --headless</code> to run the Unix socket server
+    offscreen in automated tests and CI:
   </p>
+  <pre><code>cd runtime
+swift test
+swift build --product lam-stage
+python3 ../scripts/smoke_test_stage.py .build/debug/lam-stage</code></pre>
   <p>
-    If you prefer building Lam Studio from source or running it headless over SSH / CI (<code>lam-stage mcp --headless</code>),
-    see <a href="https://github.com/electricshipwrights/laminate/blob/main/runtime/README.md">runtime/README.md</a>.
-    AI agents connecting over MCP automatically receive the full tool schema, solver introspection
-    (<code>describe_solver</code>), workflow guides, and prompt templates directly from the server.
+    To package a full <code>Lam Studio.app</code> bundle with <code>sdf_raymarch.lamp</code> from a local
+    <code>laminate-physics</code> checkout, run
+    <code>LAMINATE_PHYSICS_DIR=../laminate-physics ./scripts/build_stage_app.sh</code>.
   </p>
 </main>
 
 <footer>
   <div class="wrap">
     <span>Lam Studio &middot; <a href="index.html">Laminate</a></span>
-    <span><a href="https://github.com/electricshipwrights/laminate/releases/tag/studio-latest">Latest release</a> &middot; <a href="https://github.com/electricshipwrights/laminate-physics">laminate-physics</a></span>
+    <span><a href="https://github.com/electricshipwrights/laminate/releases/tag/studio-latest">Latest release</a> &middot; <a href="https://electricshipwrights.github.io/laminate-physics/lamx.html">lamx CLI</a></span>
   </div>
 </footer>
 

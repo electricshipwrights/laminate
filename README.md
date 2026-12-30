@@ -1,6 +1,6 @@
 # Laminate
 
-A small Scala-like language for numerical kernels targeting C99 and Apple Metal, with built-in reverse-mode gradients — paired with **[Lam Studio](https://electricshipwrights.github.io/laminate/studio.html)**, a native macOS Metal workbench for running simulations, viewing 3D CAD and volumetric fields, and collaborating with AI coding agents over MCP.
+A small Scala-like language for numerical kernels targeting C99, Rust, and Apple Metal, with built-in reverse-mode gradients — paired with **[Lam Studio](https://electricshipwrights.github.io/laminate/studio.html)**, a native macOS Metal viewer for `lamx view`, and **[laminate-physics](https://github.com/electricshipwrights/laminate-physics)**, a marine hydrodynamics solver suite and cross-platform Rust CLI (`lamx`).
 
 **[Language Overview](https://electricshipwrights.github.io/laminate/)** · **[Lam Studio Guide](https://electricshipwrights.github.io/laminate/studio.html)** · **[Language Spec](docs/language.md)** · **[laminate-physics](https://github.com/electricshipwrights/laminate-physics)**
 
@@ -69,21 +69,28 @@ kernel def totalEnergy[N, M](
 - **Cost is in the type:** `View[T, N]` is lazy and costs nothing (`buf.view`, `zip`, `map`, `shift3d`); `Buf[T, N]` is materialized memory written by a GPU dispatch (`.toBuf`, `buf.map`, `tabulate2d`). `lam stats` reports static and dynamic dispatch counts and memory traffic.
 - **Generated gradients (`@grad`):** Mark any `.lay` function `@grad` to get `f.fwd`, `f.bwd`, `f.vjp`, `f.Tape`, and `f.Grad`, inspectable via `lam grad` and verified against central finite differences via `lam check -grad`. Custom derivatives (`grad f { ... }`) and implicit differentiation (`x.solves(tol) { ... }`) are supported too.
 - **Differentiable solvers:** Dense `Solver.luSolve`, matrix-free `Solver.pcg` and `Solver.bicgstab`, implicit fixed-point `Solver.converge`, deterministic `scatterAdd`, and checkpointed time stepping via `Solver.evolve`.
-- **Four backends:** **VM** (interpreter), **C99** (`clang -O3`, 64-bit reference), **c-emu** (CPU emulation of Metal's `df64` 2-limb float arithmetic), and **Metal** (Apple GPUs). `lam check -backend all` cross-checks all four for agreement, bit-identical repeatability, and matching faults.
+- **Four execution backends & safe Rust bindings:** **VM** (interpreter), **C99** (`clang -O3`, 64-bit reference), **c-emu** (CPU emulation of Metal's `df64` 2-limb float arithmetic), and **Metal** (Apple GPUs). `lam check -backend all` cross-checks all four for agreement, bit-identical repeatability, and matching faults. `lam compile -target rust` emits typed Rust bindings backed by `lam-rt`, unifying C99 CPU (macOS and Linux) and Apple Metal GPU (macOS) behind one `Runtime` and `Buffer<T>` API.
 - **No traps, no silent NaNs:** Divide-by-zero, domain errors, non-finite values, out-of-bounds indexing, and non-convergent solves set flags in a shared 32-bit `fault_bits` word (`DIV_ZERO`, `DOMAIN`, `NONFINITE`, `OOB`, `NOCONVERGE`). Guarded branches (`select`, `&&`, `||`) only record faults on the chosen arm.
 
 ---
 
-## Lam Studio (macOS Metal & MCP Workbench)
+## Lam Studio (macOS Metal Viewer)
 
-**[Lam Studio](https://electricshipwrights.github.io/laminate/studio.html)** is a native Apple Silicon macOS app bundling `lam`, the Metal runtime, and the precompiled solver suite from [laminate-physics](https://github.com/electricshipwrights/laminate-physics). Connect Claude Code, Codex, agy, or Cursor over MCP to run GPU simulations, optimize shapes with `@grad`, inspect 3D CAD meshes and 2D/3D fields, stream live plots, and export STL, PNG, or H.264 MP4.
+**[Lam Studio](https://electricshipwrights.github.io/laminate/studio.html)** is a lightweight native Apple Silicon macOS Metal viewer backing **`lamx view`** from [laminate-physics](https://github.com/electricshipwrights/laminate-physics). It listens on a user-only Unix domain socket and opens interactive Metal windows for 3D meshes (`.stl`/`.obj`), live `sdf_raymarch` 3D SDF+wave raymarching, animated wave playback, Retina 2D plots, and supersampled PNG/H.264 MP4 capture.
 
 ```bash
+# Install Lam Studio (macOS arm64 viewer)
 curl -fsSL https://github.com/electricshipwrights/laminate/releases/download/studio-latest/install.sh | bash
 open -a "Lam Studio"
+
+# Drive interactive views from the `lamx` CLI (laminate-physics)
+lamx view status
+lamx view mesh hull.stl --id hull_mesh --title "Hull"
+lamx view sdf hull_sdf --wave wake.wave.json --mode shaded --show-lines
+lamx view plot gz.table.json --x heel_deg --y gz_m --id gz_plot
 ```
 
-See the **[Lam Studio Getting Started guide](https://electricshipwrights.github.io/laminate/studio.html)** for setup and walkthroughs, or [`runtime/README.md`](runtime/README.md) for building from source and headless mode.
+See the **[Lam Studio guide](https://electricshipwrights.github.io/laminate/studio.html)** for setup and keyboard/mouse controls, or [`runtime/README.md`](runtime/README.md) for building from source and headless CI mode.
 
 ---
 
@@ -114,7 +121,8 @@ go test ./...
 ./lam stats -corpus examples/stencil3d/heat3d.lay -problems examples/stencil3d/problems.json
 ./lam grad -word heatStep examples/stencil3d/heat3d.lay
 
-# Compile to C99 + Metal, Swift 6 bindings, or a Lam Studio .lamp bundle
+# Compile to Rust (C99 + Metal), C99 + Metal bench, Swift 6 bindings, or a .lamp bundle
+./lam compile -target rust -corpus examples/stencil3d/heat3d.lay -out /tmp/heat3d_rust
 ./lam compile -corpus examples/stencil3d/heat3d.lay -entry heatStep -out /tmp/heat3d
 ./lam compile -target swift -corpus examples/stencil3d/heat3d.lay -out /tmp/heat3d_swift
 ./lam compile -target lamp -bundle heat3d -out /tmp/heat3d.lamp examples/stencil3d/heat3d.lay
@@ -123,7 +131,7 @@ go test ./...
 | Command | Description |
 |---|---|
 | `lam check` | Type-check a package and run tests across backends and against finite-difference gradients |
-| `lam compile` | Generate C99 + Metal, Swift 6 bindings (`-target swift`), or `.lamp` bundles (`-target lamp`) |
+| `lam compile` | Generate Rust crates (`-target rust`), C99 + Metal, `.lamp` bundles (`-target lamp`), or Swift 6 bindings (`-target swift`) |
 | `lam grad` | Print synthesized reverse-mode gradient code |
 | `lam stats` | Report static and dynamic dispatch counts and memory traffic |
 | `lam primitives` | List built-in operations and `@grad` support |
@@ -133,8 +141,8 @@ go test ./...
 | | macOS | Linux |
 |---|:---:|:---:|
 | Compiler and interpreter (`lam`) | ✓ | ✓ |
-| C99 backend (requires a C compiler) | ✓ | ✓ |
-| Metal backend, Swift 6 bindings, and Lam Studio | ✓ | – |
+| C99 & Rust CPU backend (`-target rust`, requires a C compiler) | ✓ | ✓ |
+| Metal GPU backend, `.lamp` bundles, Swift 6 bindings & Lam Studio | ✓ | – |
 
 ---
 
@@ -145,7 +153,7 @@ go test ./...
 | [`cmd/lam`](cmd/lam/) | `lam` CLI |
 | [`pkg/ast`](pkg/ast/) | Parsers, package loader, and type checker |
 | [`pkg/lam`](pkg/lam/) | Interpreter, `@grad` differentiation, code generation, and verification |
-| [`runtime`](runtime/) | Native macOS Metal runtime (`LamCore` & `lam-stage` / Lam Studio) |
+| [`runtime`](runtime/) | Native macOS Metal viewer runtime (`LamCore` & `lam-stage` / Lam Studio) |
 | [`stdlib`](stdlib/) | Bundled standard library (`math`, `complex`, `vec3`, `pegasus`) |
 | [`examples`](examples/) | Example packages (`stencil3d`, `geometry`) with test fixtures |
 | [`docs`](docs/) | GitHub Pages site (`index.html`, `studio.html`) and [language specification](docs/language.md) |
