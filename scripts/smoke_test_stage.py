@@ -1,31 +1,28 @@
 #!/usr/bin/env python3
-"""Smoke-test a built `lam-stage` binary by driving its headless MCP server.
+"""Smoke-test a built `lam-stage` release binary over its Unix domain socket (`lamx view` protocol).
 
-The unit tests run a debug build. This runs the binary that ships, which is compiled with
-optimisation, and that has behaved differently: in the 0.1.25 release, `LamBufferTable.writeBytes`
-was miscompiled so that every caller saw a successful write as a thrown error, and opening a CAD
-file crashed the app. Nothing in a debug build shows that.
+Starts `lam-stage --headless --socket <sock> --allow-root <work>` and verifies buffer writes/reads,
+3D STL mesh viewing, 2D plotting, offscreen PNG snapshot capture, and (when `--expect-bundle` is
+passed) that the bundled `sdf_raymarch` viewer plugin loaded cleanly.
 
-It checks the paths that put bytes into buffers: writing and reading a buffer, loading a file into
-a buffer, and opening a mesh in a view. Given `--cad`, it also opens that STEP / IGES / 3DM file
-through `cad_import` and bakes an SDF brick from it, which needs the laminate-physics plugins:
-the ones bundled in a packaged `Lam Studio.app` load by themselves, a bare binary needs `--plugin`.
-
-usage: smoke_test_stage.py <lam-stage> [--cad FILE] [--plugin DIR.lamp ...]
+usage: smoke_test_stage.py <lam-stage> [--plugin DIR.lamp ...] [--expect-bundle NAME]
 """
 
 import argparse
+import base64
 import json
 import os
-import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
-REPLY_TIMEOUT = 300  # seconds; the first kernel call compiles shaders
+START_TIMEOUT = 30.0
+REPLY_TIMEOUT = 60.0
 
 
 class StageDied(Exception):
@@ -34,79 +31,71 @@ class StageDied(Exception):
 
 class Stage:
     def __init__(self, binary, work, plugins):
-        args = [binary, "mcp", "--headless", "--allow-root", work]
+        self.sock_path = os.path.join(work, "stage.sock")
+        args = [binary, "--headless", "--socket", self.sock_path, "--allow-root", work]
         for p in plugins:
             args += ["--plugin", p]
-        env = dict(os.environ, LAM_STAGE_SOCKET=os.path.join(work, "stage.sock"))
-        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=work, env=env)
+        self.proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=work,
+        )
         self.stderr = []
         threading.Thread(target=self._drain, daemon=True).start()
-        self.next_id = 0
+        self._wait_ready()
 
     def _drain(self):
         for line in self.proc.stderr:
             self.stderr.append(line.decode(errors="replace"))
 
-    def _read_reply(self, want_id):
-        box = {}
-
-        def read():
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    return
+    def _wait_ready(self):
+        deadline = time.monotonic() + START_TIMEOUT
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                code = self.proc.returncode
+                how = signal.Signals(-code).name if code < 0 else f"exit status {code}"
+                raise StageDied(f"lam-stage ended before socket was ready ({how})")
+            if os.path.exists(self.sock_path):
                 try:
-                    msg = json.loads(line)
-                except ValueError:
-                    continue
-                if msg.get("id") == want_id:
-                    box["reply"] = msg
-                    return
-
-        reader = threading.Thread(target=read, daemon=True)
-        reader.start()
-        reader.join(REPLY_TIMEOUT)
-        if "reply" in box:
-            return box["reply"]
-        if reader.is_alive():
-            self.proc.kill()
-            raise StageDied(f"no reply within {REPLY_TIMEOUT} s")
-        code = self.proc.wait(timeout=30)
-        how = signal.Signals(-code).name if code < 0 else f"exit status {code}"
-        raise StageDied(f"lam-stage ended with {how}")
-
-    def request(self, method, params=None, notify=False):
-        msg = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            msg["params"] = params
-        if not notify:
-            self.next_id += 1
-            msg["id"] = self.next_id
-        try:
-            self.proc.stdin.write((json.dumps(msg) + "\n").encode())
-            self.proc.stdin.flush()
-        except BrokenPipeError:
-            raise StageDied("lam-stage closed its input")
-        return None if notify else self._read_reply(self.next_id)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(1.0)
+                        s.connect(self.sock_path)
+                        return
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        raise StageDied(f"socket {self.sock_path} not ready within {START_TIMEOUT}s")
 
     def tool(self, name, **arguments):
-        """A tool's JSON result. Raises AssertionError when the tool reports an error."""
-        reply = self.request("tools/call", {"name": name, "arguments": arguments})
-        if "error" in reply:
-            raise AssertionError(f"{name}: {json.dumps(reply['error'])[:400]}")
-        result = reply.get("result") or {}
-        text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
-        if result.get("isError"):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(REPLY_TIMEOUT)
+            s.connect(self.sock_path)
+            payload = (json.dumps({"tool": name, "arguments": arguments}) + "\n").encode()
+            s.sendall(payload)
+            buf = b""
+            while b"\n" not in buf:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        if not buf:
+            raise StageDied(f"lam-stage closed socket without replying to {name}")
+        resp = json.loads(buf.split(b"\n", 1)[0].decode())
+        text = "".join(c.get("text", "") for c in resp.get("content", []) if c.get("type") == "text")
+        if resp.get("isError"):
             raise AssertionError(f"{name}: {text[:400]}")
-        try:
-            return json.loads(text)
-        except ValueError:
-            return {"text": text}
+        parsed = json.loads(text) if text else resp
+        imgs = [c.get("data") for c in resp.get("content", []) if c.get("type") == "image" and c.get("data")]
+        if imgs and isinstance(parsed, dict):
+            parsed["_png_bytes"] = len(base64.b64decode(imgs[0]))
+        return parsed
 
     def close(self):
         try:
-            self.proc.stdin.close()
-            self.proc.wait(timeout=15)
+            self.proc.terminate()
+            self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
 
@@ -134,68 +123,62 @@ def check_buffers(stage, work):
     return f"{len(values)} values written and read back"
 
 
-def check_load_file(stage, work):
-    values = [float(i) for i in range(48)]
-    path = os.path.join(work, "values.bin")
-    with open(path, "wb") as out:
-        out.write(struct.pack(f"<{len(values)}f", *values))
-    loaded = stage.tool("load_file", path=path, dtype="f32")
-    back = stage.tool("read_buffer", id=loaded["id"], count=len(values))
-    assert back.get("values") == values, "load_file did not load the file's values"
-    return f"{len(values)} values loaded from a file"
-
-
-def check_mesh(stage, work):
+def check_mesh_and_snapshot(stage, work):
     path = os.path.join(work, "tetrahedron.stl")
     write_tetrahedron_stl(path)
-    opened = stage.tool("open_view_mesh", path=path, id="smoke_mesh", focus=False)
+    opened = stage.tool("open_view_mesh", path=path, id="smoke_mesh", width=160, height=120, focus=False)
     views = stage.tool("list_views")
     assert "smoke_mesh" in json.dumps(views), "the mesh view is not listed"
-    return f"mesh view open ({opened.get('triangleCount', '?')} triangles)"
+    snap_path = os.path.join(work, "smoke_mesh.png")
+    snap = stage.tool("snapshot", id="smoke_mesh", width=160, height=120, ssaa=1, out_path=snap_path)
+    assert snap.get("_png_bytes", 0) > 100 and os.path.isfile(snap_path), "snapshot did not emit a PNG"
+    return f"mesh open ({opened.get('triangleCount', '?')} tris), snapshot {snap['_png_bytes']} B"
 
 
-def check_cad(stage, work, cad):
-    path = os.path.join(work, os.path.basename(cad))
-    shutil.copyfile(cad, path)
-    mesh = stage.tool("provide_from_file", path=path, open_view=True, focus=False)
-    assert mesh.get("artifactKind") == "mesh", f"expected a mesh, got {mesh.get('artifactKind')!r}"
-    assert mesh.get("triangleCount", 0) > 0, "the CAD file produced no triangles"
-    assert mesh.get("viewId"), "the CAD mesh did not open in a view"
-    brick = stage.tool("provide_from_file", path=path, provides="sdf_brick")
-    assert brick.get("artifactKind") == "sdf_brick", f"expected an SDF brick, got {brick.get('artifactKind')!r}"
-    # The brick was made without a view. Its row is data, and says which viewers show it.
-    row = brick.get("openedFile") or {}
-    assert row.get("id") and row.get("viewers"), f"the baked brick's row lists no viewers: {json.dumps(row)[:300]}"
-    shown = stage.tool("open_view_data", path=row["id"], focus=False)
-    assert shown.get("viewer") == row["viewers"][0], f"expected the viewer {row['viewers'][0]!r}, got {shown.get('viewer')!r}"
-    views = stage.tool("list_views").get("views", [])
-    assert any(v.get("id") == shown.get("id") and v.get("source") == row["id"] for v in views), "the brick's view is not listed as showing its row"
-    return f"{mesh['triangleCount']} triangles, baked: {brick.get('summary', 'ok')}, shown with {shown['viewer']}"
+def check_plot_and_close(stage, work):
+    opened = stage.tool(
+        "open_view_plot",
+        id="smoke_plot",
+        title="GZ",
+        series=[{"name": "GZ", "kind": "line", "x": [0.0, 10.0, 20.0], "y": [0.0, 0.15, 0.25]}],
+        focus=False,
+    )
+    assert opened.get("seriesCount") == 1
+    closed = stage.tool("close_all_views")
+    assert closed.get("closed", 0) >= 2
+    return f"plot opened and {closed['closed']} views closed"
+
+
+def check_bundle(stage, bundle_name):
+    info = stage.tool("stage_info")
+    bundles = info.get("bundles") or []
+    assert bundle_name in bundles, f"expected bundle {bundle_name!r} in {bundles!r}"
+    return f"bundle {bundle_name!r} loaded ({info.get('gpuName', '?')})"
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("binary", help="path to a built lam-stage")
-    parser.add_argument("--cad", help="a STEP, IGES or 3DM file to open through cad_import and bake")
     parser.add_argument("--plugin", action="append", default=[], help="a .lamp bundle to load (repeatable)")
+    parser.add_argument("--expect-bundle", action="append", default=[], help="verify this bundle is loaded via stage_info")
     args = parser.parse_args(argv)
-    for path in [args.binary, args.cad, *args.plugin]:
+    for path in [args.binary, *args.plugin]:
         if path and not os.path.exists(path):
             parser.error(f"not found: {path}")
 
-    checks = [("write and read a buffer", check_buffers), ("load a file into a buffer", check_load_file), ("open a mesh in a view", check_mesh)]
-    if args.cad:
-        cad = os.path.abspath(args.cad)
-        checks.append(("open a CAD file and bake it", lambda stage, work: check_cad(stage, work, cad)))
+    checks = [
+        ("write and read a buffer", check_buffers),
+        ("open a mesh view and capture snapshot", check_mesh_and_snapshot),
+        ("open a plot view and close all views", check_plot_and_close),
+    ]
+    for b in args.expect_bundle:
+        checks.append((f"verify bundled plugin {b}", lambda stage, work, bn=b: check_bundle(stage, bn)))
 
     failures = 0
     with tempfile.TemporaryDirectory(prefix="lam-stage-smoke-") as work:
         work = os.path.realpath(work)
         stage = Stage(os.path.abspath(args.binary), work, [os.path.abspath(p) for p in args.plugin])
         try:
-            hello = stage.request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke-test", "version": "1"}})
-            assert "result" in hello, f"initialize failed: {json.dumps(hello)[:300]}"
-            stage.request("notifications/initialized", notify=True)
             for name, check in checks:
                 try:
                     print(f"ok    {name}: {check(stage, work)}", flush=True)

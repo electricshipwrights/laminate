@@ -862,25 +862,11 @@ public final class StageViewManager: @unchecked Sendable {
         }
     }
 
-    public func allWorkspaceRecords() -> [StageViewWorkspaceRecord] {
-        lock.lock()
-        let ordered = order.compactMap { renderers[$0] }
-        lock.unlock()
-        return ordered.map { $0.workspaceSnapshot() }
-    }
-
     public func invalidateAll() {
         lock.lock()
         let list = Array(renderers.values)
         lock.unlock()
         for r in list { r.invalidate() }
-    }
-
-    public func reloadShaderLamp(_ lamp: StageLoadedShaderLamp) {
-        lock.lock()
-        let list = Array(renderers.values)
-        lock.unlock()
-        for r in list { r.reloadShaderLampIfMatching(lamp) }
     }
 
     public func markAllNeedsComposite() {
@@ -1083,9 +1069,6 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsMenuAction), keyEquivalent: ",")
-        settingsItem.target = self
-        appMenu.addItem(settingsItem)
         let checkUpdItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesMenuAction), keyEquivalent: "")
         checkUpdItem.target = self
         appMenu.addItem(checkUpdItem)
@@ -1096,21 +1079,9 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
 
         let fileItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
-        let openFileItem = NSMenuItem(title: "Open File / 3D Model…", action: #selector(openFileMenuAction), keyEquivalent: "o")
+        let openFileItem = NSMenuItem(title: "Open 3D Mesh (.stl / .obj)…", action: #selector(openFileMenuAction), keyEquivalent: "o")
         openFileItem.target = self
         fileMenu.addItem(openFileItem)
-        let addFolderItem = NSMenuItem(title: "Add Project Folder…", action: #selector(addFolderMenuAction), keyEquivalent: "o")
-        addFolderItem.keyEquivalentModifierMask = [.command, .shift]
-        addFolderItem.target = self
-        fileMenu.addItem(addFolderItem)
-        fileMenu.addItem(.separator())
-        let saveWsItem = NSMenuItem(title: "Save Workspace…", action: #selector(saveWorkspaceMenuAction), keyEquivalent: "s")
-        saveWsItem.target = self
-        fileMenu.addItem(saveWsItem)
-        let loadWsItem = NSMenuItem(title: "Load Workspace…", action: #selector(loadWorkspaceMenuAction), keyEquivalent: "l")
-        loadWsItem.keyEquivalentModifierMask = [.command, .shift]
-        loadWsItem.target = self
-        fileMenu.addItem(loadWsItem)
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let closeAll = NSMenuItem(title: "Close All Views", action: #selector(closeAllViewsAction), keyEquivalent: "w")
@@ -1195,10 +1166,6 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
         onWillTerminate?()
     }
 
-    @objc private func openSettingsMenuAction() {
-        hubController.openSettings()
-    }
-
     @objc private func checkForUpdatesMenuAction() {
         hubController.checkForUpdatesAction()
     }
@@ -1206,18 +1173,6 @@ public final class StageAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openFileMenuAction() {
         hubController.show(stealFocus: true)
         hubController.openFileAction()
-    }
-    @objc private func addFolderMenuAction() {
-        hubController.show(stealFocus: true)
-        hubController.addFolderAction()
-    }
-    @objc private func saveWorkspaceMenuAction() {
-        hubController.show(stealFocus: true)
-        hubController.saveWorkspaceAction()
-    }
-    @objc private func loadWorkspaceMenuAction() {
-        hubController.show(stealFocus: true)
-        hubController.loadWorkspaceAction()
     }
     @objc private func showHubAction() { hubController.show(stealFocus: true) }
     @objc private func tileViewsAction() { _ = viewManager.tileViews() }

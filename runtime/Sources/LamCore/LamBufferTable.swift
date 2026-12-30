@@ -102,7 +102,26 @@ public final class LamBufferTable: @unchecked Sendable {
     }
 
     public static func canonicalPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            return url.resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        // On macOS, `resolvingSymlinksInPath()` is a no-op on non-existent paths (leaving
+        // `/private/var/...` unresolved while an existing parent resolves to `/var/...`).
+        var tail: [String] = []
+        var cur = url
+        while !fm.fileExists(atPath: cur.path) {
+            let parent = cur.deletingLastPathComponent()
+            if parent.path == cur.path { break }
+            tail.append(cur.lastPathComponent)
+            cur = parent
+        }
+        var resolved = cur.resolvingSymlinksInPath().standardizedFileURL
+        for comp in tail.reversed() {
+            resolved.appendPathComponent(comp)
+        }
+        return resolved.standardizedFileURL.path
     }
 
     public static func elemBytesForDtype(_ dtype: String) throws -> Int {

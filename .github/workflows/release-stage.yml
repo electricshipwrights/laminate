@@ -104,11 +104,11 @@ jobs:
         env:
           OUT_DIR: ${{ runner.temp }}/studio-dist
         run: |
-          # Nothing is published unless the app that was just built can write buffers, open a mesh,
-          # and open and bake a CAD file with the plugins bundled in it.
+          # Nothing is published unless the built app accepts Unix-socket view commands, opens
+          # meshes/plots, captures PNG snapshots, and loads its bundled sdf_raymarch viewer plugin.
           python3 laminate/scripts/smoke_test_stage.py \
             "$OUT_DIR/Lam Studio.app/Contents/MacOS/lam-stage" \
-            --cad laminate-physics/lam_cad/Tests/CadImportTests/Fixtures/boxhole.step
+            --expect-bundle sdf_raymarch
 
       - name: Publish rolling studio-latest GitHub Release
         # Only main publishes. A manual run on another branch builds and smoke-tests the app, which
@@ -132,7 +132,7 @@ jobs:
           cat > "$NOTES_FILE" <<EOF
           ## Lam Studio v${VERSION} (\`laminate@${SHORT}\`, \`laminate-physics@${PHYS_SHORT}\`)
 
-          Automated macOS arm64 build from \`main\` — includes bundled \`lam\` compiler, built-in auto-updater, and all ${PLUGIN_COUNT} \`laminate-physics\` \`.lamp\` solver & CAD plugins (${PLUGIN_LIST}).
+          Automated macOS arm64 build from \`main\` — native Metal viewer for \`lamx view\` with built-in auto-updater and bundled viewer plugin(s) (${PLUGIN_LIST}).
 
           ### Quick Install (recommended — avoids macOS quarantine prompt)
           \`\`\`bash

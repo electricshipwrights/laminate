@@ -1,1606 +1,348 @@
 import AppKit
 import Foundation
 import LamCore
+import UniformTypeIdentifiers
 
-// MARK: - Persistent Stage Hub Window (MCP Pairing, Project/Files, Open Views & Activity)
-
+/// Minimal native macOS Hub window for Lam Studio (`lamx view` viewer backend).
+/// Displays session pairing code, socket path, open Metal view windows, and live `lamx view` activity.
 @MainActor
 public final class StageHubWindowController: NSObject, NSWindowDelegate {
     public let window: NSWindow
     public let updater: StageAppUpdater
-    public let settingsController: StageSettingsWindowController
     private let controller: StageController
     private let sessionCode: String
     private let socketPath: String
-    private let executablePath: String
-    private let allowAllFiles: Bool
-    private var pendingUpdateManifest: StageUpdateManifest?
 
-    // Connection & activity state
-    private var connectedClientLabel: String?
-    private var lastActivityAt: Date?
-    private var recentEvents: [StageActivityEvent] = []
-    private var lastRenderedViewSignature: String = ""
-    private var lastRenderedWorkspaceSignature: String = ""
-    private var lastRenderedPluginsSignature: String = ""
-    /// For each row and the kind of data it holds: how many things can be made from it, and how many ways it can be looked at.
-    private var cachedFileProviderCounts: [String: (products: Int, views: Int)] = [:]
-    private var cachedFileProviderPluginSig: String = ""
-    private var lastRenderedCapturesSignature: String = ""
-    private var lastRenderedProgressSignature: String = ""
-    private let capturePreview = StageCapturePreviewManager()
-
-    // UI elements
-    private let statusDot = NSView()
-    private let statusLabel = NSTextField(labelWithString: "Waiting for agent")
-    private var updateCard = NSView()
-    private let updateTitleLabel = NSTextField(labelWithString: "")
-    private var updateInstallBtn: NSButton?
-    private var progressCard = NSView()
-    private let progressStack = NSStackView()
-    private let copyFeedbackLabel = NSTextField(labelWithString: "")
-    private let workspaceHeaderLabel = NSTextField(labelWithString: "FILES (0)")
-    private let workspaceStack = NSStackView()
-    private let viewsHeaderLabel = NSTextField(labelWithString: "VIEWS (0)")
-    private var linkCamsBtn: NSButton?
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let codeLabel = NSTextField(labelWithString: "")
+    private let socketLabel = NSTextField(labelWithString: "")
+    private let updateStatusLabel = NSTextField(labelWithString: "")
     private let viewsStack = NSStackView()
-    private let capturesHeaderLabel = NSTextField(labelWithString: "CAPTURES (0)")
-    private let capturesStack = NSStackView()
-    private let runtimeSummaryLabel = NSTextField(labelWithString: "")
-    private let latestActivityLabel = NSTextField(labelWithString: "")
+    private let activityStack = NSStackView()
+    private var recentActivity: [StageActivityEvent] = []
     private var refreshTask: Task<Void, Never>?
-    private var feedbackClearTask: Task<Void, Never>?
-
-    private static let timeFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        return df
-    }()
 
     public init(
         controller: StageController,
         sessionCode: String,
-        socketPath: String,
-        executablePath: String,
-        allowRootsForSnippet: [String] = [],
-        allowAllFiles: Bool = false,
-        screenVisibleFrame: NSRect? = nil,
-        updater: StageAppUpdater? = nil
+        socketPath: String
     ) {
-        let resolvedUpdater = updater ?? StageAppUpdater()
         self.controller = controller
-        self.updater = resolvedUpdater
         self.sessionCode = sessionCode
         self.socketPath = socketPath
-        self.executablePath = executablePath
-        self.allowAllFiles = allowAllFiles
-        self.settingsController = StageSettingsWindowController(
-            controller: controller,
-            updater: resolvedUpdater,
-            sessionCode: sessionCode,
-            socketPath: socketPath,
-            executablePath: executablePath,
-            allowAllFiles: allowAllFiles
-        )
+        self.updater = StageAppUpdater()
 
-        for r in allowRootsForSnippet {
-            controller.addProjectRoot(r)
-        }
-
-        let screen = screenVisibleFrame
-            ?? (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let styleMask: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable]
-        let margin: CGFloat = 12
-        let maxAvailW = max(680, screen.width - margin * 2)
-        let maxAvailH = max(210, screen.height - margin * 2)
-        let outerW: CGFloat = min(1800, maxAvailW)
-        let outerH: CGFloat = min(310, maxAvailH)
-        let outerFrame = NSRect(
-            x: screen.minX + floor((screen.width - outerW) * 0.5),
-            y: max(screen.minY + margin, screen.maxY - outerH - margin),
-            width: outerW,
-            height: outerH
-        )
-        let contentRect = NSWindow.contentRect(forFrameRect: outerFrame, styleMask: styleMask)
-
-        self.window = NSWindow(
-            contentRect: contentRect,
-            styleMask: styleMask,
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 540),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Lam Studio"
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0)
-        window.minSize = NSSize(width: min(640, outerW), height: min(210, outerH))
-        window.setFrame(outerFrame, display: false)
-        window.isReleasedWhenClosed = false
-
+        win.title = "Lam Studio"
+        win.minSize = NSSize(width: 420, height: 380)
+        win.isReleasedWhenClosed = false
+        win.center()
+        self.window = win
         super.init()
-        window.delegate = self
-        controller.onOpenCapture = { [weak self] item in
-            self?.capturePreview.open(item: item)
-        }
-        wireSettingsCallbacks()
-        wireUpdaterCallbacks()
+        win.delegate = self
+
         buildUI()
-        refreshNow(force: true)
-        window.setFrame(outerFrame, display: false)
-        startRefreshLoop()
-    }
+        wireUpdater()
+        refreshAll()
 
-    private func wireSettingsCallbacks() {
-        settingsController.onAddFolder = { [weak self] in self?.addFolderAction() }
-        settingsController.onLoadLamp = { [weak self] in self?.loadLampAction() }
-        settingsController.onCheckForUpdates = { [weak self] in self?.checkForUpdatesAction() }
-        settingsController.onInstallUpdate = { [weak self] in self?.installUpdateAction() }
-        settingsController.onStateMutated = { [weak self] in self?.refreshNow(force: true) }
-    }
-
-    public func openSettings(tab: StageSettingsTab? = nil) {
-        settingsController.show(tab: tab)
-    }
-
-    @objc public func showSettingsAction() {
-        settingsController.show(tab: nil)
-    }
-
-    @objc private func openMcpSettingsAction() {
-        settingsController.show(tab: .mcp)
-    }
-
-    @objc private func openPluginsSettingsAction() {
-        settingsController.show(tab: .plugins)
-    }
-
-    private func wireUpdaterCallbacks() {
-        let prog = controller.progress
-        updater.onProgressUpdate = { tid, detail, frac in
-            _ = prog.upsert(id: tid, title: "Updating Lam Studio", detail: detail, progress: frac, status: "running")
-        }
-        updater.onProgressFinish = { tid, detail, isErr in
-            prog.finish(id: tid, detail: detail, isError: isErr)
-        }
-        updater.onStateChanged = { [weak self] newState in
-            self?.applyUpdateState(newState)
-        }
-    }
-
-    public func checkForUpdatesAction() {
-        show(stealFocus: true)
-        Task { @MainActor [weak self] in
-            await self?.updater.checkForUpdates(userInitiated: true)
-        }
-    }
-
-    public func openExternalURLs(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        handleDroppedOrSelectedURLs(urls)
-    }
-
-    private func applyUpdateState(_ state: StageUpdateState) {
-        switch state {
-        case .idle:
-            pendingUpdateManifest = nil
-            updateCard.isHidden = true
-            settingsController.setUpdateStatus(text: "Automatic updates enabled", canInstall: false)
-        case .checking:
-            showFeedback("Checking for updates…")
-            settingsController.setUpdateStatus(text: "Checking for updates…", canInstall: false)
-        case .upToDate(let cur):
-            pendingUpdateManifest = nil
-            updateCard.isHidden = true
-            showFeedback("Up to date (v\(cur))")
-            settingsController.setUpdateStatus(text: "Up to date (v\(cur))", canInstall: false)
-        case .available(let manifest):
-            pendingUpdateManifest = manifest
-            let sha = manifest.commit.map { " (\($0.prefix(7)))" } ?? ""
-            updateTitleLabel.stringValue = "Update available · v\(manifest.version)\(sha)"
-            updateInstallBtn?.isEnabled = true
-            updateInstallBtn?.title = "Install & Relaunch"
-            updateCard.isHidden = false
-            settingsController.setUpdateStatus(text: "Update available · v\(manifest.version)\(sha)", canInstall: true)
-        case .downloading(let frac, let manifest):
-            pendingUpdateManifest = manifest
-            let msg = "Downloading v\(manifest.version) (\(Int((frac * 100).rounded()))%)…"
-            updateTitleLabel.stringValue = msg
-            updateInstallBtn?.isEnabled = false
-            updateCard.isHidden = false
-            settingsController.setUpdateStatus(text: msg, canInstall: false)
-        case .installing(let manifest):
-            pendingUpdateManifest = manifest
-            let msg = "Installing v\(manifest.version)…"
-            updateTitleLabel.stringValue = msg
-            updateInstallBtn?.isEnabled = false
-            updateCard.isHidden = false
-            settingsController.setUpdateStatus(text: msg, canInstall: false)
-        case .error(let msg):
-            if let m = pendingUpdateManifest {
-                updateTitleLabel.stringValue = "Update available · v\(m.version) (retry)"
-                updateInstallBtn?.title = "Retry Install"
-                updateCard.isHidden = false
-                settingsController.setUpdateStatus(text: "Update error: \(msg)", canInstall: true)
-            } else {
-                settingsController.setUpdateStatus(text: "Update check failed: \(msg)", canInstall: false)
+        self.refreshTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled else { break }
+                self.refreshViewsList()
             }
-            updateInstallBtn?.isEnabled = true
-            showFeedback(msg, isError: true)
-        }
-        refreshNow(force: false)
-    }
-
-    @objc private func installUpdateAction() {
-        guard let manifest = pendingUpdateManifest else { return }
-        Task { @MainActor [weak self] in
-            await self?.updater.downloadAndInstall(manifest)
         }
     }
 
-    @objc private func dismissUpdateAction() {
-        updater.dismissAvailableUpdate()
+    deinit {
+        refreshTask?.cancel()
     }
 
-    public func show(stealFocus: Bool) {
+    public func show(stealFocus: Bool = true) {
+        window.makeKeyAndOrderFront(nil)
         if stealFocus {
-            window.makeKeyAndOrderFront(nil)
             NSApplication.shared.activate(ignoringOtherApps: true)
-        } else {
-            window.orderFront(nil)
         }
-        refreshNow(force: true)
+        refreshAll()
     }
 
     public func recordClientConnected(label: String?) {
-        if let label, !label.isEmpty {
-            connectedClientLabel = label
-        } else if connectedClientLabel == nil {
-            connectedClientLabel = "MCP Agent"
-        }
-        lastActivityAt = Date()
-        updateConnectionBadge()
+        let who = label ?? "lamx view"
+        statusLabel.stringValue = "Connected · \(who) · \(controller.device.name)"
     }
 
     public func recordActivity(_ event: StageActivityEvent) {
-        if connectedClientLabel == nil {
-            connectedClientLabel = "MCP Agent"
+        recentActivity.insert(event, at: 0)
+        if recentActivity.count > 24 {
+            recentActivity.removeLast(recentActivity.count - 24)
         }
-        lastActivityAt = event.timestamp
-        recentEvents.insert(event, at: 0)
-        if recentEvents.count > 8 {
-            recentEvents.removeLast(recentEvents.count - 8)
-        }
-        refreshNow(force: false)
+        refreshAll()
     }
 
-    // MARK: - Public Picker Actions (Also Wired to File Menu)
-
-    @objc public func addFolderAction() {
-        let panel = NSOpenPanel()
-        panel.title = "Add Project Folder"
-        panel.message = "Grant Laminate Stage & connected MCP agents access to a project directory."
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.canCreateDirectories = true
-        panel.beginSheetModal(for: window) { [weak self] resp in
-            guard resp == .OK, let self else { return }
-            for url in panel.urls {
-                self.controller.addProjectRoot(url.path)
+    public func openExternalURLs(_ urls: [URL]) {
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            if ext == "stl" || ext == "obj" {
+                try? controller.openMeshFile(path: url.path, focus: true)
             }
-            self.showFeedback("Added \(panel.urls.count) folder\(panel.urls.count == 1 ? "" : "s")")
-            self.refreshNow(force: true)
         }
+        refreshViewsList()
     }
 
     @objc public func openFileAction() {
         let panel = NSOpenPanel()
-        panel.title = "Open File or 3D Model"
-        panel.message = "Open .stl/.obj 3D models and STEP/IGES/Rhino 3DM CAD files (Metal preview), .npy arrays, SDF bricks, .lamp plugins, .lay files, or any file to share with your agent."
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.treatsFilePackagesAsDirectories = false
         panel.allowsMultipleSelection = true
-        panel.beginSheetModal(for: window) { [weak self] resp in
-            guard resp == .OK, let self else { return }
-            self.handleDroppedOrSelectedURLs(panel.urls)
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "stl") ?? .data,
+            UTType(filenameExtension: "obj") ?? .data,
+        ]
+        if panel.runModal() == .OK {
+            openExternalURLs(panel.urls)
         }
     }
 
-    @objc public func loadLampAction() {
-        let panel = NSOpenPanel()
-        panel.title = "Load .lamp Plugin"
-        panel.message = "Select a compiled .lamp plugin bundle directory."
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.treatsFilePackagesAsDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.beginSheetModal(for: window) { [weak self] resp in
-            guard resp == .OK, let self else { return }
-            var loadedCount = 0
-            var lastErr: String?
-            for url in panel.urls {
-                do {
-                    _ = try self.controller.loadLamp(directory: url.path)
-                    loadedCount += 1
-                } catch {
-                    lastErr = error.localizedDescription
-                }
-            }
-            if let err = lastErr {
-                self.showFeedback(err, isError: true)
-            } else if loadedCount > 0 {
-                self.showFeedback("Loaded \(loadedCount) .lamp plugin\(loadedCount == 1 ? "" : "s")")
-            }
-            self.refreshNow(force: true)
+    @objc public func checkForUpdatesAction() {
+        Task { @MainActor in
+            await updater.checkForUpdates(userInitiated: true)
         }
     }
 
-    @objc public func saveWorkspaceAction() {
-        let panel = NSSavePanel()
-        panel.title = "Save Stage Workspace"
-        panel.nameFieldStringValue = "workspace.lamstage.json"
-        panel.canCreateDirectories = true
-        panel.beginSheetModal(for: window) { [weak self] resp in
-            guard resp == .OK, let url = panel.url, let self else { return }
-            self.controller.buffers.approveFile(url.path)
-            do {
-                _ = try self.controller.saveWorkspace(to: url.path)
-                self.showFeedback("Saved workspace \(url.lastPathComponent)")
-            } catch {
-                self.showFeedback(error.localizedDescription, isError: true)
-            }
+    public func captureActiveViewPhoto() {
+        guard let viewId = controller.views.activeOrLastViewId() else { return }
+        Task {
+            _ = try? await controller.capturePhoto(viewId: viewId)
         }
     }
 
-    @objc public func loadWorkspaceAction() {
-        let panel = NSOpenPanel()
-        panel.title = "Load Stage Workspace"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.beginSheetModal(for: window) { [weak self] resp in
-            guard resp == .OK, let url = panel.url, let self else { return }
-            Task { @MainActor in
-                do {
-                    _ = try await self.controller.loadWorkspace(from: url.path, trustWorkspaceFile: true)
-                    self.showFeedback("Restored \(url.lastPathComponent)")
-                    self.refreshNow(force: true)
-                } catch {
-                    self.showFeedback(error.localizedDescription, isError: true)
-                }
+    public func toggleActiveViewRecording() {
+        guard let viewId = controller.views.activeOrLastViewId() else { return }
+        let isRec = controller.views.listSummaries().first(where: { $0.id == viewId })?.isRecording ?? false
+        if isRec {
+            Task {
+                _ = try? await controller.stopLiveRecording(viewId: viewId)
             }
+        } else {
+            _ = try? controller.startLiveRecording(viewId: viewId)
         }
     }
 
-    private func handleDroppedOrSelectedURLs(_ urls: [URL]) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            var openedCount = 0
-            var lastErr: String?
-            for url in urls {
-                do {
-                    _ = try await self.controller.openUserFileAsync(url.path)
-                    openedCount += 1
-                } catch {
-                    lastErr = error.localizedDescription
-                }
-            }
-            if let err = lastErr {
-                self.showFeedback(err, isError: true)
-            } else if openedCount > 0 {
-                self.showFeedback("Opened \(openedCount) item\(openedCount == 1 ? "" : "s")")
-            }
-            self.refreshNow(force: true)
-        }
-    }
-
-    // MARK: - UI Construction (Full-Width, Low-Profile 4-Column Layout)
+    // MARK: - UI Construction
 
     private func buildUI() {
-        let root = HubDropRootView(frame: window.contentLayoutRect) { [weak self] urls in
-            self?.handleDroppedOrSelectedURLs(urls)
-        }
-        root.appearance = NSAppearance(named: .darkAqua)
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.10, alpha: 1.0).cgColor
-        root.autoresizingMask = [.width, .height]
-        window.contentView = root
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 12
+        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        root.translatesAutoresizingMaskIntoConstraints = false
 
-        let mainStack = NSStackView()
-        mainStack.orientation = .vertical
-        mainStack.alignment = .leading
-        mainStack.spacing = 8
-        mainStack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(mainStack)
+        let header = NSTextField(labelWithString: "Lam Studio Viewer")
+        header.font = NSFont.systemFont(ofSize: 18, weight: .semibold)
+        root.addArrangedSubview(header)
 
-        NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
-            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
-            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
-            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
-        ])
+        let bundles = controller.listLoadedLamps().map { $0.name }.joined(separator: ", ")
+        let bundleText = bundles.isEmpty ? "no viewer plugins" : bundles
+        statusLabel.stringValue = "Ready · \(controller.device.name) · \(bundleText)"
+        statusLabel.font = NSFont.systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabelColor
+        root.addArrangedSubview(statusLabel)
 
-        // 1. Minimal Top Bar: Brand + Feedback + Clickable MCP Status Pill + Settings (⌘,)
-        let topBar = NSStackView()
-        topBar.orientation = .horizontal
-        topBar.alignment = .centerY
-        topBar.spacing = 8
-        topBar.translatesAutoresizingMaskIntoConstraints = false
+        // Pairing code & socket row
+        let connRow = NSStackView()
+        connRow.orientation = .horizontal
+        connRow.alignment = .centerY
+        connRow.spacing = 8
 
-        let appTitle = NSTextField(labelWithString: "Lam Studio")
-        appTitle.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        appTitle.textColor = NSColor(calibratedWhite: 0.96, alpha: 1.0)
-        appTitle.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        codeLabel.stringValue = "Code: \(sessionCode)"
+        codeLabel.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .medium)
+        connRow.addArrangedSubview(codeLabel)
 
-        let verSuffix = updater.isAppBundle ? " · v\(updater.currentVersion)" : ""
-        let gpuSubtitle = NSTextField(labelWithString: controller.device.name + verSuffix)
-        gpuSubtitle.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-        gpuSubtitle.textColor = NSColor(calibratedWhite: 0.56, alpha: 1.0)
-        configureTruncating(gpuSubtitle, mode: .byTruncatingTail)
+        let copyBtn = NSButton(title: "Copy Code", target: self, action: #selector(copyCodeAction))
+        copyBtn.bezelStyle = .rounded
+        connRow.addArrangedSubview(copyBtn)
 
-        copyFeedbackLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-        copyFeedbackLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.85, blue: 0.56, alpha: 1.0)
-        copyFeedbackLabel.stringValue = ""
-        configureTruncating(copyFeedbackLabel, mode: .byTruncatingTail)
+        let openMeshBtn = NSButton(title: "Open STL/OBJ…", target: self, action: #selector(openFileAction))
+        openMeshBtn.bezelStyle = .rounded
+        connRow.addArrangedSubview(openMeshBtn)
 
-        let topSpacer = NSView()
-        topSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        topSpacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let tileBtn = NSButton(title: "Tile", target: self, action: #selector(tileAction))
+        tileBtn.bezelStyle = .rounded
+        connRow.addArrangedSubview(tileBtn)
 
-        let pill = makeCard(bg: NSColor(calibratedRed: 0.11, green: 0.13, blue: 0.16, alpha: 1.0), radius: 10)
-        let pillClick = NSClickGestureRecognizer(target: self, action: #selector(openMcpSettingsAction))
-        pill.addGestureRecognizer(pillClick)
-        pill.toolTip = "Open MCP & Pairing settings (⌘,)"
-        let pillStack = NSStackView()
-        pillStack.orientation = .horizontal
-        pillStack.alignment = .centerY
-        pillStack.spacing = 5
-        pillStack.translatesAutoresizingMaskIntoConstraints = false
-        pill.addSubview(pillStack)
-        NSLayoutConstraint.activate([
-            pillStack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 3),
-            pillStack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -3),
-            pillStack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 8),
-            pillStack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
-        ])
+        let closeAllBtn = NSButton(title: "Close All", target: self, action: #selector(closeAllAction))
+        closeAllBtn.bezelStyle = .rounded
+        connRow.addArrangedSubview(closeAllBtn)
+        root.addArrangedSubview(connRow)
 
-        statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 3.5
-        statusDot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            statusDot.widthAnchor.constraint(equalToConstant: 7),
-            statusDot.heightAnchor.constraint(equalToConstant: 7),
-        ])
+        socketLabel.stringValue = "Socket: \(socketPath)"
+        socketLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        socketLabel.textColor = .secondaryLabelColor
+        socketLabel.lineBreakMode = .byTruncatingMiddle
+        root.addArrangedSubview(socketLabel)
 
-        statusLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-        statusLabel.textColor = NSColor(calibratedWhite: 0.88, alpha: 1.0)
-        configureTruncating(statusLabel, mode: .byTruncatingTail)
-        pillStack.addArrangedSubview(statusDot)
-        pillStack.addArrangedSubview(statusLabel)
+        updateStatusLabel.font = NSFont.systemFont(ofSize: 11)
+        updateStatusLabel.textColor = .secondaryLabelColor
+        updateStatusLabel.isHidden = true
+        root.addArrangedSubview(updateStatusLabel)
 
-        let settingsBtn = makeActionButton("Settings…", action: #selector(showSettingsAction), tip: "Open Lam Studio Settings — MCP, .lamp Plugins, Folders & Updates (⌘,)")
+        let viewsHeader = NSTextField(labelWithString: "Open Views")
+        viewsHeader.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        root.addArrangedSubview(viewsHeader)
 
-        topBar.addArrangedSubview(appTitle)
-        topBar.addArrangedSubview(gpuSubtitle)
-        topBar.addArrangedSubview(copyFeedbackLabel)
-        topBar.addArrangedSubview(topSpacer)
-        topBar.addArrangedSubview(pill)
-        topBar.addArrangedSubview(settingsBtn)
+        viewsStack.orientation = .vertical
+        viewsStack.alignment = .leading
+        viewsStack.spacing = 6
+        root.addArrangedSubview(viewsStack)
 
-        mainStack.addArrangedSubview(topBar)
-        topBar.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        let actHeader = NSTextField(labelWithString: "Recent lamx view Activity")
+        actHeader.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        root.addArrangedSubview(actHeader)
 
-        // 1a. Auto-Update Banner (auto-hidden when up to date)
-        updateCard = makeCard(
-            bg: NSColor(calibratedRed: 0.08, green: 0.16, blue: 0.14, alpha: 1.0),
-            border: NSColor(calibratedRed: 0.28, green: 0.84, blue: 0.58, alpha: 0.45),
-            radius: 7
-        )
-        let updRow = NSStackView()
-        updRow.orientation = .horizontal
-        updRow.alignment = .centerY
-        updRow.spacing = 6
-        updRow.translatesAutoresizingMaskIntoConstraints = false
-        updateTitleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        updateTitleLabel.textColor = NSColor(calibratedRed: 0.52, green: 0.94, blue: 0.72, alpha: 1.0)
-        configureTruncating(updateTitleLabel, mode: .byTruncatingTail)
-        let updSpacer = NSView()
-        updSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        let installBtn = makeActionButton("Install & Relaunch", action: #selector(installUpdateAction))
-        self.updateInstallBtn = installBtn
-        let laterBtn = makeActionButton("Later", action: #selector(dismissUpdateAction))
-        updRow.addArrangedSubview(updateTitleLabel)
-        updRow.addArrangedSubview(updSpacer)
-        updRow.addArrangedSubview(installBtn)
-        updRow.addArrangedSubview(laterBtn)
-        updateCard.addSubview(updRow)
-        pin(updRow, inside: updateCard, inset: 6)
-        updateCard.isHidden = true
-        mainStack.addArrangedSubview(updateCard)
-        updateCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        activityStack.orientation = .vertical
+        activityStack.alignment = .leading
+        activityStack.spacing = 4
+        root.addArrangedSubview(activityStack)
 
-        // 1b. Live Progress Bars Strip (auto-hidden when idle)
-        progressCard = makeCard(
-            bg: NSColor(calibratedRed: 0.095, green: 0.125, blue: 0.175, alpha: 1.0),
-            border: NSColor(calibratedRed: 0.32, green: 0.64, blue: 1.0, alpha: 0.35),
-            radius: 7
-        )
-        progressStack.orientation = .vertical
-        progressStack.alignment = .leading
-        progressStack.spacing = 4
-        progressStack.translatesAutoresizingMaskIntoConstraints = false
-        progressCard.addSubview(progressStack)
-        pin(progressStack, inside: progressCard, inset: 7)
-        progressCard.isHidden = true
-        mainStack.addArrangedSubview(progressCard)
-        progressCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-
-        // 2. Files-First Weighted 3-Column Body (FILES ~50% | VIEWS ~25% | CAPTURES ~25%)
-        let columnsRow = NSStackView()
-        columnsRow.orientation = .horizontal
-        columnsRow.distribution = .fill
-        columnsRow.alignment = .top
-        columnsRow.spacing = 8
-        columnsRow.translatesAutoresizingMaskIntoConstraints = false
-        columnsRow.setContentHuggingPriority(.defaultLow, for: .vertical)
-        columnsRow.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-
-        let wsCard = makeColumnCard(
-            headerLabel: workspaceHeaderLabel,
-            buttons: [
-                makeActionButton("Open", action: #selector(openFileAction), tip: "Open file or 3D model (⌘O)"),
-                makeActionButton("+Dir", action: #selector(addFolderAction), tip: "Add approved project folder (⌘⇧O)"),
-            ],
-            listStack: workspaceStack
-        )
-        let linkBtn = makeActionButton("Link", action: #selector(toggleLinkCamerasAction), tip: "Link / unlink cameras across open views")
-        self.linkCamsBtn = linkBtn
-        let viewsCard = makeColumnCard(
-            headerLabel: viewsHeaderLabel,
-            buttons: [
-                linkBtn,
-                makeActionButton("Tile", action: #selector(tileViewsAction), tip: "Tile open views (⌘⇧T)"),
-                makeActionButton("Clear", action: #selector(closeAllViewsAction), tip: "Close all open views (⌘⇧W)"),
-            ],
-            listStack: viewsStack
-        )
-        let capCard = makeColumnCard(
-            headerLabel: capturesHeaderLabel,
-            buttons: [
-                makeActionButton("Photo", action: #selector(captureActivePhotoBtnAction), tip: "Capture photo of active view (⌘⇧P)"),
-                makeActionButton("Rec", action: #selector(toggleActiveRecBtnAction), tip: "Start / stop live MP4 recording (⌘⇧R)"),
-                makeActionButton("Dir", action: #selector(revealCapturesDirAction), tip: "Open captures folder in Finder"),
-            ],
-            listStack: capturesStack
-        )
-
-        for col in [wsCard, viewsCard, capCard] {
-            columnsRow.addArrangedSubview(col)
-            col.heightAnchor.constraint(equalTo: columnsRow.heightAnchor).isActive = true
-        }
-        viewsCard.widthAnchor.constraint(equalTo: wsCard.widthAnchor, multiplier: 0.5).isActive = true
-        capCard.widthAnchor.constraint(equalTo: wsCard.widthAnchor, multiplier: 0.5).isActive = true
-
-        mainStack.addArrangedSubview(columnsRow)
-        columnsRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-        let colMinH = columnsRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
-        colMinH.priority = .defaultLow
-        colMinH.isActive = true
-
-        // 3. Slim Bottom Status Strip (Runtime Summary + Latest MCP Activity)
-        let footRow = NSStackView()
-        footRow.orientation = .horizontal
-        footRow.alignment = .centerY
-        footRow.spacing = 10
-        footRow.translatesAutoresizingMaskIntoConstraints = false
-
-        runtimeSummaryLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-        runtimeSummaryLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        runtimeSummaryLabel.toolTip = "Click to manage .lamp plugins in Settings"
-        runtimeSummaryLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(openPluginsSettingsAction)))
-        configureTruncating(runtimeSummaryLabel, mode: .byTruncatingTail)
-
-        latestActivityLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-        latestActivityLabel.textColor = NSColor(calibratedWhite: 0.56, alpha: 1.0)
-        latestActivityLabel.alignment = .right
-        configureTruncating(latestActivityLabel, mode: .byTruncatingMiddle)
-
-        footRow.addArrangedSubview(runtimeSummaryLabel)
-        footRow.addArrangedSubview(latestActivityLabel)
-        mainStack.addArrangedSubview(footRow)
-        footRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-    }
-
-    private func makeColumnCard(headerLabel: NSTextField, buttons: [NSButton], listStack: NSStackView) -> NSView {
-        let card = makeCard()
-        card.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        card.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-
-        let cardStack = NSStackView()
-        cardStack.orientation = .vertical
-        cardStack.alignment = .leading
-        cardStack.spacing = 6
-        cardStack.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(cardStack)
-        pin(cardStack, inside: card, inset: 8)
-
-        let topRow = NSStackView()
-        topRow.orientation = .horizontal
-        topRow.alignment = .centerY
-        topRow.spacing = 4
-        topRow.translatesAutoresizingMaskIntoConstraints = false
-
-        headerLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        headerLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        configureTruncating(headerLabel, mode: .byTruncatingTail)
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-
-        topRow.addArrangedSubview(headerLabel)
-        topRow.addArrangedSubview(spacer)
-        for btn in buttons {
-            btn.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-            topRow.addArrangedSubview(btn)
-        }
-        cardStack.addArrangedSubview(topRow)
-        topRow.widthAnchor.constraint(equalTo: cardStack.widthAnchor).isActive = true
-
-        listStack.orientation = .vertical
-        listStack.alignment = .leading
-        listStack.spacing = 4
-        listStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let scroll = makeScrollContainer(for: listStack)
-        cardStack.addArrangedSubview(scroll)
-        scroll.widthAnchor.constraint(equalTo: cardStack.widthAnchor).isActive = true
-        return card
-    }
-
-    private func makeScrollContainer(for stack: NSStackView) -> NSScrollView {
-        let scroll = StageNonPropagatingScrollView()
-        scroll.drawsBackground = false
+        let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.borderType = .noBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
-        scroll.setContentCompressionResistancePriority(.init(1), for: .vertical)
-        scroll.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        scroll.drawsBackground = false
+        let docView = NSView()
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(root)
+        scroll.documentView = docView
+        window.contentView = scroll
 
-        let clipDoc = StageFlippedContainerView()
-        clipDoc.translatesAutoresizingMaskIntoConstraints = false
-        clipDoc.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: clipDoc.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: clipDoc.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: clipDoc.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: clipDoc.bottomAnchor),
-        ])
-        scroll.documentView = clipDoc
-        let matchW = clipDoc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
-        matchW.priority = .defaultHigh
-        matchW.isActive = true
-        return scroll
-    }
-
-    private func configureTruncating(_ lbl: NSTextField, mode: NSLineBreakMode = .byTruncatingTail) {
-        lbl.usesSingleLineMode = true
-        lbl.cell?.wraps = false
-        lbl.cell?.isScrollable = false
-        lbl.lineBreakMode = mode
-        lbl.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        lbl.setContentHuggingPriority(.init(1), for: .horizontal)
-    }
-
-    private func makeEmptyHint(_ text: String) -> NSTextField {
-        let empty = StageAutoWrappingLabel(wrappingLabelWithString: text)
-        empty.font = NSFont.systemFont(ofSize: 10.5)
-        empty.textColor = NSColor(calibratedWhite: 0.48, alpha: 1.0)
-        empty.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        return empty
-    }
-
-    private func makeCard(
-        bg: NSColor = NSColor(calibratedRed: 0.10, green: 0.115, blue: 0.145, alpha: 1.0),
-        border: NSColor = NSColor(calibratedWhite: 1.0, alpha: 0.08),
-        radius: CGFloat = 8
-    ) -> NSView {
-        let v = NSView()
-        v.wantsLayer = true
-        v.layer?.backgroundColor = bg.cgColor
-        v.layer?.cornerRadius = radius
-        v.layer?.borderWidth = 1
-        v.layer?.borderColor = border.cgColor
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }
-
-    private func makeActionButton(_ title: String, action: Selector, tip: String? = nil) -> NSButton {
-        let btn = NSButton(title: title, target: self, action: action)
-        btn.bezelStyle = .rounded
-        btn.controlSize = .mini
-        btn.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-        if let tip { btn.toolTip = tip }
-        return btn
-    }
-
-    private func pin(_ child: NSView, inside parent: NSView, inset: CGFloat) {
-        NSLayoutConstraint.activate([
-            child.topAnchor.constraint(equalTo: parent.topAnchor, constant: inset),
-            child.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -inset),
-            child.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: inset),
-            child.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -inset),
+            root.topAnchor.constraint(equalTo: docView.topAnchor),
+            root.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
+            root.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
+            docView.widthAnchor.constraint(equalTo: scroll.widthAnchor),
         ])
     }
 
-    // MARK: - Live State Refresh
-
-    private func startRefreshLoop() {
-        refreshTask?.cancel()
-        refreshTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(750))
-                guard let self else { return }
-                self.refreshNow(force: false)
+    private func wireUpdater() {
+        updater.onStateChanged = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .idle:
+                self.updateStatusLabel.isHidden = true
+            case .checking:
+                self.updateStatusLabel.isHidden = false
+                self.updateStatusLabel.stringValue = "Checking for updates…"
+            case .upToDate(let v):
+                self.updateStatusLabel.isHidden = false
+                self.updateStatusLabel.stringValue = "Up to date (v\(v))"
+            case .available(let m):
+                self.updateStatusLabel.isHidden = false
+                self.updateStatusLabel.stringValue = "Update available: v\(m.version) (build \(m.build))"
+            case .downloading(let p, let m):
+                self.updateStatusLabel.isHidden = false
+                self.updateStatusLabel.stringValue = String(format: "Downloading v%@ (%.0f%%)…", m.version, p * 100)
+            case .installing(let m):
+                self.updateStatusLabel.isHidden = false
+                self.updateStatusLabel.stringValue = "Installing v\(m.version)…"
+            case .error(let msg):
+                self.updateStatusLabel.isHidden = false
+                self.updateStatusLabel.stringValue = "Update check failed: \(msg)"
             }
         }
     }
 
-    public func refreshNow(force: Bool) {
-        updateConnectionBadge()
-        updateProgressBars(force: force)
-        updatePluginSignature()
-        updateWorkspace(force: force)
-        updateOpenViews(force: force)
-        updateCaptures(force: force)
-        updateRuntimeAndActivity()
-        if settingsController.window.isVisible {
-            settingsController.refresh(force: force)
-        }
+    private func refreshAll() {
+        refreshViewsList()
+        refreshActivityList()
     }
 
-    private func updatePluginSignature() {
-        let lamps = controller.listLoadedLamps()
-        lastRenderedPluginsSignature = lamps.map { "\($0.name)|\($0.kind)|\($0.fileExtensions.joined(separator: ","))" }.joined(separator: ";")
-    }
-
-    private func updateProgressBars(force: Bool) {
-        let tasks = controller.progress.list(includeRecentlyFinishedSec: 6.0)
-        progressCard.isHidden = tasks.isEmpty
-        guard !tasks.isEmpty else {
-            lastRenderedProgressSignature = ""
-            return
-        }
-        let sig = tasks.map {
-            let p = $0.progress.map { String(format: "%.3f", $0) } ?? "ind"
-            return "\($0.id)|\($0.title)|\($0.detail)|\(p)|\($0.status)"
-        }.joined(separator: ";")
-        guard force || sig != lastRenderedProgressSignature else { return }
-        lastRenderedProgressSignature = sig
-
-        for v in progressStack.arrangedSubviews {
-            progressStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-
-        for t in tasks.prefix(2) {
-            let block = NSStackView()
-            block.orientation = .vertical
-            block.alignment = .leading
-            block.spacing = 2
-            block.translatesAutoresizingMaskIntoConstraints = false
-
-            let top = NSStackView()
-            top.orientation = .horizontal
-            top.alignment = .centerY
-            top.spacing = 6
-
-            let icon = t.status == "done" ? "✓" : (t.status == "error" ? "✗" : "◌")
-            let titleLbl = NSTextField(labelWithString: "\(icon) \(t.title)")
-            titleLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-            titleLbl.textColor = t.status == "error"
-                ? NSColor(calibratedRed: 0.98, green: 0.48, blue: 0.48, alpha: 1.0)
-                : (t.status == "done"
-                    ? NSColor(calibratedRed: 0.42, green: 0.88, blue: 0.58, alpha: 1.0)
-                    : NSColor(calibratedWhite: 0.94, alpha: 1.0))
-            configureTruncating(titleLbl, mode: .byTruncatingTail)
-
-            let pctText: String
-            if let p = t.progress {
-                pctText = "\(Int((p * 100.0).rounded()))%"
-            } else {
-                pctText = String(format: "%.1fs", t.elapsedSec)
-            }
-            let rightLbl = NSTextField(labelWithString: t.detail.isEmpty ? pctText : "\(t.detail)  ·  \(pctText)")
-            rightLbl.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-            rightLbl.textColor = NSColor(calibratedWhite: 0.68, alpha: 1.0)
-            configureTruncating(rightLbl, mode: .byTruncatingMiddle)
-
-            let sp = NSView()
-            sp.setContentHuggingPriority(.init(1), for: .horizontal)
-            top.addArrangedSubview(titleLbl)
-            top.addArrangedSubview(sp)
-            top.addArrangedSubview(rightLbl)
-            block.addArrangedSubview(top)
-            top.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
-
-            let bar = NSProgressIndicator()
-            bar.style = .bar
-            bar.controlSize = .small
-            bar.minValue = 0.0
-            bar.maxValue = 1.0
-            if let p = t.progress {
-                bar.isIndeterminate = false
-                bar.doubleValue = p
-            } else if t.status == "running" {
-                bar.isIndeterminate = true
-                bar.startAnimation(nil)
-            } else {
-                bar.isIndeterminate = false
-                bar.doubleValue = 1.0
-            }
-            bar.translatesAutoresizingMaskIntoConstraints = false
-            block.addArrangedSubview(bar)
-            bar.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
-
-            progressStack.addArrangedSubview(block)
-            block.widthAnchor.constraint(equalTo: progressStack.widthAnchor).isActive = true
-        }
-    }
-
-    private func updateConnectionBadge() {
-        if let label = connectedClientLabel {
-            statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.25, green: 0.84, blue: 0.50, alpha: 1.0).cgColor
-            statusLabel.stringValue = label
-        } else {
-            statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.94, green: 0.68, blue: 0.24, alpha: 1.0).cgColor
-            statusLabel.stringValue = "Waiting · \(sessionCode)"
-        }
-        settingsController.setConnectionStatus(clientLabel: connectedClientLabel)
-    }
-
-    private func updateWorkspace(force: Bool) {
-        let roots = controller.listUserProjectRoots()
-        // Each row is followed by the artifacts made from it, one level in.
-        let tree = controller.listOpenedFileTree()
-        let files = tree.map(\.file)
-        workspaceHeaderLabel.stringValue = "FILES (\(files.count)\(roots.isEmpty ? "" : " · \(roots.count) dir"))"
-
-        if force || cachedFileProviderPluginSig != lastRenderedPluginsSignature {
-            cachedFileProviderCounts.removeAll(keepingCapacity: true)
-            cachedFileProviderPluginSig = lastRenderedPluginsSignature
-        }
-        let sig = roots.joined(separator: "|") + "::" + lastRenderedPluginsSignature + "::" + tree.map { item in
-            let f = item.file
-            // What can be made from a row, and how it can be looked at, depend on what it holds: the counts
-            // are kept per row and what describes its data.
-            let bufKeys = f.bufferIDs.keys.sorted().joined(separator: ",")
-            let cacheKey = "\(f.id)|\(f.artifactKind ?? "")|\(f.summary)|\(bufKeys)|\(f.detailsJSON ?? "")"
-            let counts: (products: Int, views: Int)
-            if let cached = cachedFileProviderCounts[cacheKey] {
-                counts = cached
-            } else {
-                counts = (controller.dataProducts(forOpenedFile: f).count, controller.viewChoices(forOpenedFile: f).count)
-                cachedFileProviderCounts[cacheKey] = counts
-            }
-            return "\(f.id)|\(f.path)|\(f.name)|\(f.kind)|\(f.summary)|\(bufKeys)|\(f.detailsJSON ?? "")|\(f.viewIds.joined(separator: ","))|\(item.depth)|\(counts.products)|\(counts.views)"
-        }.joined(separator: ";")
-        guard force || sig != lastRenderedWorkspaceSignature else { return }
-        lastRenderedWorkspaceSignature = sig
-
-        for v in workspaceStack.arrangedSubviews {
-            workspaceStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-
-        if roots.isEmpty && files.isEmpty {
-            let empty = makeEmptyHint("Drop files or 3D models (.stl, .obj, .step, .igs, .3dm, .npy, .sdf.json, .lamp) anywhere on this window, or press ⌘O.")
-            workspaceStack.addArrangedSubview(empty)
-            empty.widthAnchor.constraint(equalTo: workspaceStack.widthAnchor).isActive = true
-            return
-        }
-
-        // Opened files come first (front and center), followed by approved project folders.
-        for item in tree {
-            let row = makeOpenedFileRow(file: item.file, depth: item.depth)
-            workspaceStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: workspaceStack.widthAnchor).isActive = true
-        }
-        for r in roots {
-            let row = makeProjectRootRow(path: r)
-            workspaceStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: workspaceStack.widthAnchor).isActive = true
-        }
-    }
-
-    private func makeProjectRootRow(path: String) -> NSView {
-        let card = makeCard(
-            bg: NSColor(calibratedRed: 0.125, green: 0.145, blue: 0.18, alpha: 1.0),
-            border: NSColor(calibratedWhite: 1.0, alpha: 0.06),
-            radius: 6
-        )
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(row)
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
-        ])
-
-        let badge = makeBadge("DIR", color: NSColor(calibratedRed: 0.95, green: 0.78, blue: 0.40, alpha: 1.0))
-
-        let lbl = NSTextField(labelWithString: abbreviatePath(path))
-        lbl.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        lbl.textColor = NSColor(calibratedWhite: 0.88, alpha: 1.0)
-        lbl.toolTip = path
-        configureTruncating(lbl, mode: .byTruncatingMiddle)
-
-        let rmBtn = StageTaggedButton(title: "×", payload: path, target: self, action: #selector(removeRootAction(_:)))
-        row.addArrangedSubview(badge)
-        row.addArrangedSubview(lbl)
-        row.addArrangedSubview(rmBtn)
-        return card
-    }
-
-    /// One row of the file list. `depth` is how far the row sits below the file it was made from: an artifact
-    /// row is indented under its source, like a derived layer.
-    private func makeOpenedFileRow(file: StageOpenedFile, depth: Int = 0) -> NSView {
-        let indent = CGFloat(min(depth, 4)) * 14
-        let card = makeCard(
-            bg: NSColor(calibratedRed: 0.125, green: 0.145, blue: 0.18, alpha: 1.0),
-            border: NSColor(calibratedWhite: 1.0, alpha: 0.06),
-            radius: 6
-        )
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(row)
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6 + indent),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
-        ])
-
-        let (tag, col): (String, NSColor) = {
-            switch file.kind {
-            case "model_3d": return ("3D", NSColor(calibratedRed: 0.72, green: 0.62, blue: 1.0, alpha: 1.0))
-            case "sdf_brick": return ("SDF", NSColor(calibratedRed: 0.48, green: 0.88, blue: 0.78, alpha: 1.0))
-            case "npy": return ("NPY", NSColor(calibratedRed: 0.52, green: 0.82, blue: 1.0, alpha: 1.0))
-            case "field": return ("FLD", NSColor(calibratedRed: 0.52, green: 0.82, blue: 1.0, alpha: 1.0))
-            case "plugin", "lay": return ("LAM", NSColor(calibratedRed: 0.56, green: 0.90, blue: 0.64, alpha: 1.0))
-            default: return ("FILE", NSColor(calibratedWhite: 0.78, alpha: 1.0))
-            }
-        }()
-        let badge = makeBadge(tag, color: col)
-
-        let infoStack = NSStackView()
-        infoStack.orientation = .vertical
-        infoStack.alignment = .leading
-        infoStack.spacing = 1
-        infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        // An artifact row is named for what it is; the file it came from is the row above it.
-        let shownName = file.derivation.map { derivation in
-            depth > 0 && file.name.hasPrefix(derivation.sourceName + " → ")
-                ? "↳ " + String(file.name.dropFirst(derivation.sourceName.count + 3))
-                : file.name
-        } ?? file.name
-        let nameLbl = NSTextField(labelWithString: shownName)
-        nameLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        nameLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
-        nameLbl.toolTip = file.derivation.map {
-            "\(file.name)\nIn memory · made from \($0.sourceName) by \($0.bundle).lamp · id \(file.id)"
-        } ?? file.path
-        configureTruncating(nameLbl, mode: .byTruncatingMiddle)
-
-        let subLbl = NSTextField(labelWithString: file.summary)
-        subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
-        subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
-        configureTruncating(subLbl, mode: .byTruncatingTail)
-
-        infoStack.addArrangedSubview(nameLbl)
-        infoStack.addArrangedSubview(subLbl)
-
-        row.addArrangedSubview(badge)
-        row.addArrangedSubview(infoStack)
-        // A row is data. `View` shows it with the viewer for its kind of data, and `Run ▾` makes other data from it.
-        let viewChoices = controller.viewChoices(forOpenedFile: file)
-        if viewChoices.count > 1 {
-            row.addArrangedSubview(StageTaggedButton(
-                title: "View ▾", payload: file.id, target: self, action: #selector(showViewChoicesMenuAction(_:)),
-                tip: "Choose how to look at \(file.name)"
-            ))
-        } else if !viewChoices.isEmpty || file.viewId != nil {
-            row.addArrangedSubview(StageTaggedButton(
-                title: "View", payload: file.id, target: self, action: #selector(viewFileAction(_:)),
-                tip: viewChoices.first.map { "\($0.label): \(file.name)" }
-            ))
-        }
-        if !controller.dataProducts(forOpenedFile: file).isEmpty {
-            row.addArrangedSubview(StageTaggedButton(
-                title: "Run ▾",
-                payload: file.id,
-                target: self,
-                action: #selector(showFileProvidersMenuAction(_:)),
-                tip: "Make something from \(file.name) with a .lamp file provider"
-            ))
-        }
-        if file.isDerived {
-            // An artifact has no path of its own; its id is what an agent or a tool call names it by.
-            row.addArrangedSubview(StageTaggedButton(title: "ID", payload: file.id, target: self, action: #selector(copyFileIdAction(_:)), tip: "Copy this artifact's id"))
-        } else {
-            row.addArrangedSubview(StageTaggedButton(title: "Path", payload: file.path, target: self, action: #selector(copyFilePathAction(_:))))
-        }
-        row.addArrangedSubview(StageTaggedButton(title: "×", payload: file.id, target: self, action: #selector(removeFileAction(_:))))
-        return card
-    }
-
-    private func makeBadge(_ text: String, color: NSColor) -> NSTextField {
-        let badge = NSTextField(labelWithString: text)
-        badge.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold)
-        badge.alignment = .center
-        badge.textColor = color
-        badge.wantsLayer = true
-        badge.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.07).cgColor
-        badge.layer?.cornerRadius = 4
-        badge.translatesAutoresizingMaskIntoConstraints = false
-        badge.widthAnchor.constraint(equalToConstant: 34).isActive = true
-        return badge
-    }
-
-    private func abbreviatePath(_ path: String) -> String {
-        let home = NSHomeDirectory()
-        if path == home { return "~" }
-        if path.hasPrefix(home + "/") {
-            return "~" + String(path.dropFirst(home.count))
-        }
-        return path
-    }
-
-    private func updateOpenViews(force: Bool) {
-        let summaries = controller.views.listSummaries()
-        let links = controller.views.listCameraLinks()
-        let isLinked = !links.isEmpty
-        linkCamsBtn?.title = isLinked ? "Unlink" : "Link"
-        viewsHeaderLabel.stringValue = "VIEWS (\(summaries.count))"
-
-        let sig = summaries.map {
-            "\($0.id)|\($0.title)|\($0.mode)|\($0.width)x\($0.height)|\($0.isRecording)|\(controller.views.cameraGroup(for: $0.id) ?? "")"
-        }.joined(separator: ";")
-        guard force || sig != lastRenderedViewSignature else { return }
-        lastRenderedViewSignature = sig
-
+    private func refreshViewsList() {
         for v in viewsStack.arrangedSubviews {
             viewsStack.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
-
+        let summaries = controller.views.listSummaries()
         if summaries.isEmpty {
-            let empty = makeEmptyHint("No views open yet — drop a 3D model or ask your agent to render.")
+            let empty = NSTextField(labelWithString: "No open views. Run `lamx view mesh|sdf|play|plot ...` to open one.")
+            empty.font = NSFont.systemFont(ofSize: 12)
+            empty.textColor = .tertiaryLabelColor
             viewsStack.addArrangedSubview(empty)
-            empty.widthAnchor.constraint(equalTo: viewsStack.widthAnchor).isActive = true
             return
         }
-
         for s in summaries {
-            let row = makeViewRow(summary: s)
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+
+            let lbl = NSTextField(labelWithString: "\(s.id) — \(s.mode) (\(s.width)×\(s.height))")
+            lbl.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            row.addArrangedSubview(lbl)
+
+            let focusBtn = NSButton(title: "Focus", target: self, action: #selector(focusViewButton(_:)))
+            focusBtn.bezelStyle = .rounded
+            focusBtn.identifier = NSUserInterfaceItemIdentifier(s.id)
+            row.addArrangedSubview(focusBtn)
+
+            let closeBtn = NSButton(title: "Close", target: self, action: #selector(closeViewButton(_:)))
+            closeBtn.bezelStyle = .rounded
+            closeBtn.identifier = NSUserInterfaceItemIdentifier(s.id)
+            row.addArrangedSubview(closeBtn)
+
             viewsStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: viewsStack.widthAnchor).isActive = true
         }
     }
 
-    private func makeViewRow(summary: StageViewSummary) -> NSView {
-        let card = makeCard(
-            bg: NSColor(calibratedRed: 0.13, green: 0.15, blue: 0.19, alpha: 1.0),
-            border: NSColor(calibratedWhite: 1.0, alpha: 0.06),
-            radius: 6
-        )
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 5
-        row.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(row)
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
-        ])
-
-        let (tag, col): (String, NSColor) = {
-            switch summary.mode {
-            case "shader": return ("MSL", NSColor(calibratedRed: 0.52, green: 0.85, blue: 1.0, alpha: 1.0))
-            case "kernel": return ("LAM", NSColor(calibratedRed: 0.56, green: 0.90, blue: 0.64, alpha: 1.0))
-            case "mesh": return ("3D", NSColor(calibratedRed: 0.72, green: 0.62, blue: 1.0, alpha: 1.0))
-            case "plot": return ("PLT", NSColor(calibratedRed: 0.98, green: 0.80, blue: 0.36, alpha: 1.0))
-            case "diff": return ("DIF", NSColor(calibratedRed: 0.98, green: 0.54, blue: 0.74, alpha: 1.0))
-            default: return ("—", NSColor(calibratedWhite: 0.70, alpha: 1.0))
-            }
-        }()
-        let badge = makeBadge(tag, color: col)
-
-        let infoStack = NSStackView()
-        infoStack.orientation = .vertical
-        infoStack.alignment = .leading
-        infoStack.spacing = 1
-        infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let titleLbl = NSTextField(labelWithString: summary.title.isEmpty ? summary.id : summary.title)
-        titleLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        titleLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
-        configureTruncating(titleLbl, mode: .byTruncatingTail)
-
-        let grpTag = controller.views.cameraGroup(for: summary.id).map { " · 🔗\($0)" } ?? ""
-        let subLbl = NSTextField(labelWithString: "\(summary.id) · \(summary.width)×\(summary.height)\(grpTag)")
-        subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
-        subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
-        configureTruncating(subLbl, mode: .byTruncatingTail)
-
-        infoStack.addArrangedSubview(titleLbl)
-        infoStack.addArrangedSubview(subLbl)
-
-        row.addArrangedSubview(badge)
-        row.addArrangedSubview(infoStack)
-        row.addArrangedSubview(StageTaggedButton(title: "📷", payload: summary.id, target: self, action: #selector(captureViewPhotoAction(_:)), tip: "Capture PNG photo"))
-        let recBtn = StageTaggedButton(
-            title: summary.isRecording ? "■" : "●",
-            payload: summary.id,
-            target: self,
-            action: #selector(toggleViewRecAction(_:)),
-            tip: summary.isRecording ? "Stop recording" : "Record live MP4"
-        )
-        if summary.isRecording {
-            recBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.36, alpha: 1.0)
-        }
-        row.addArrangedSubview(recBtn)
-        row.addArrangedSubview(StageTaggedButton(title: "Focus", payload: summary.id, target: self, action: #selector(focusViewAction(_:))))
-        row.addArrangedSubview(StageTaggedButton(title: "×", payload: summary.id, target: self, action: #selector(closeViewAction(_:))))
-        return card
-    }
-
-    private func updateCaptures(force: Bool) {
-        let items = controller.captures.list()
-        capturesHeaderLabel.stringValue = "CAPTURES (\(items.count))"
-
-        let sig = items.map { "\($0.id)|\($0.name)|\($0.byteLength)" }.joined(separator: ";")
-        guard force || sig != lastRenderedCapturesSignature else { return }
-        lastRenderedCapturesSignature = sig
-
-        for v in capturesStack.arrangedSubviews {
-            capturesStack.removeArrangedSubview(v)
+    private func refreshActivityList() {
+        for v in activityStack.arrangedSubviews {
+            activityStack.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
-
-        if items.isEmpty {
-            let empty = makeEmptyHint("No captures yet — press ⌘⇧P for a photo or ⌘⇧R to record MP4.")
-            capturesStack.addArrangedSubview(empty)
-            empty.widthAnchor.constraint(equalTo: capturesStack.widthAnchor).isActive = true
+        if recentActivity.isEmpty {
+            let empty = NSTextField(labelWithString: "Waiting for `lamx view` commands…")
+            empty.font = NSFont.systemFont(ofSize: 12)
+            empty.textColor = .tertiaryLabelColor
+            activityStack.addArrangedSubview(empty)
             return
         }
-
-        for item in items {
-            let row = makeCaptureRow(item: item)
-            capturesStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: capturesStack.widthAnchor).isActive = true
-        }
-    }
-
-    private func makeCaptureRow(item: StageCaptureItem) -> NSView {
-        let card = makeCard(
-            bg: NSColor(calibratedRed: 0.125, green: 0.145, blue: 0.18, alpha: 1.0),
-            border: NSColor(calibratedWhite: 1.0, alpha: 0.06),
-            radius: 6
-        )
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(row)
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 4),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -4),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
-        ])
-
-        let isVideo = (item.kind == "video")
-        let badge = makeBadge(
-            isVideo ? "VID" : "IMG",
-            color: isVideo
-                ? NSColor(calibratedRed: 1.0, green: 0.52, blue: 0.44, alpha: 1.0)
-                : NSColor(calibratedRed: 0.48, green: 0.86, blue: 0.98, alpha: 1.0)
-        )
-
-        let infoStack = NSStackView()
-        infoStack.orientation = .vertical
-        infoStack.alignment = .leading
-        infoStack.spacing = 1
-        infoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let nameLbl = NSTextField(labelWithString: item.name)
-        nameLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        nameLbl.textColor = NSColor(calibratedWhite: 0.94, alpha: 1.0)
-        nameLbl.toolTip = item.path
-        configureTruncating(nameLbl, mode: .byTruncatingMiddle)
-
-        let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(item.byteLength), countStyle: .file)
-        let detail: String
-        if let dur = item.durationSec {
-            detail = String(format: "%d×%d · %.1fs · %@", item.width, item.height, dur, sizeStr)
-        } else if item.width > 0 && item.height > 0 {
-            detail = "\(item.width)×\(item.height) · \(sizeStr)"
-        } else {
-            detail = sizeStr
-        }
-        let subLbl = NSTextField(labelWithString: detail)
-        subLbl.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .regular)
-        subLbl.textColor = NSColor(calibratedWhite: 0.58, alpha: 1.0)
-        configureTruncating(subLbl, mode: .byTruncatingTail)
-
-        infoStack.addArrangedSubview(nameLbl)
-        infoStack.addArrangedSubview(subLbl)
-
-        row.addArrangedSubview(badge)
-        row.addArrangedSubview(infoStack)
-        row.addArrangedSubview(StageTaggedButton(title: "View", payload: item.id, target: self, action: #selector(openCaptureAction(_:))))
-        row.addArrangedSubview(StageTaggedButton(title: "Show", payload: item.path, target: self, action: #selector(revealPathAction(_:))))
-        row.addArrangedSubview(StageTaggedButton(title: "×", payload: item.id, target: self, action: #selector(deleteCaptureAction(_:))))
-        return card
-    }
-
-    private func updateRuntimeAndActivity() {
-        let lamStatus = controller.envInfo.lamBinary != nil ? "lam ✓" : "lam —"
-        let plugins = controller.listLoadedLamps().count
-        let watches = controller.watcher.list().count
-        let bufs = controller.buffers.listInfos()
-        let totalMB = Double(bufs.reduce(0) { $0 + $1.byteLength }) / (1024.0 * 1024.0)
-        runtimeSummaryLabel.stringValue = String(
-            format: "%@ · %d .lamp · %d watch · %d buf (%.1f MB)",
-            lamStatus, plugins, watches, bufs.count, totalMB
-        )
-
-        if let ev = recentEvents.first {
-            let ts = Self.timeFormatter.string(from: ev.timestamp)
+        for ev in recentActivity.prefix(12) {
+            let detail = ev.detail.map { " (\($0))" } ?? ""
             let mark = ev.isError ? "✗" : "✓"
-            let extra = ev.detail.map { " (\($0))" } ?? ""
-            latestActivityLabel.stringValue = String(format: "%@  %@%@  %.0fms  %@", ts, ev.tool, extra, ev.durationMs, mark)
-            latestActivityLabel.textColor = ev.isError
-                ? NSColor(calibratedRed: 0.96, green: 0.48, blue: 0.48, alpha: 1.0)
-                : NSColor(calibratedWhite: 0.68, alpha: 1.0)
-        } else {
-            latestActivityLabel.stringValue = "Listening on \(URL(fileURLWithPath: socketPath).lastPathComponent)"
-            latestActivityLabel.textColor = NSColor(calibratedWhite: 0.48, alpha: 1.0)
+            let text = String(format: "%@ %@%@ · %.1f ms", mark, ev.tool, detail, ev.durationMs)
+            let lbl = NSTextField(labelWithString: text)
+            lbl.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            lbl.textColor = ev.isError ? .systemRed : .secondaryLabelColor
+            activityStack.addArrangedSubview(lbl)
         }
     }
 
-    // MARK: - Feedback & Actions
-
-    private func showFeedback(_ msg: String, isError: Bool = false) {
-        copyFeedbackLabel.textColor = isError
-            ? NSColor(calibratedRed: 0.96, green: 0.48, blue: 0.48, alpha: 1.0)
-            : NSColor(calibratedRed: 0.35, green: 0.85, blue: 0.56, alpha: 1.0)
-        copyFeedbackLabel.stringValue = msg
-        feedbackClearTask?.cancel()
-        feedbackClearTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(2.5))
-            guard !Task.isCancelled else { return }
-            self?.copyFeedbackLabel.stringValue = ""
-        }
+    @objc private func copyCodeAction() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(sessionCode, forType: .string)
     }
 
-    private func copyToPasteboard(_ text: String, feedback: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        showFeedback(feedback)
+    @objc private func tileAction() {
+        _ = controller.views.tileViews()
     }
 
-    @objc private func tileViewsAction() { _ = controller.views.tileViews() }
-
-    @objc private func toggleLinkCamerasAction() {
-        if !controller.views.listCameraLinks().isEmpty {
-            controller.views.unlinkCameras()
-            showFeedback("Unlinked cameras")
-        } else {
-            let ids = controller.views.listSummaries().map(\.id)
-            if ids.count < 2 {
-                showFeedback("Open 2+ views to link cameras", isError: true)
-            } else {
-                _ = controller.views.linkCameras(viewIds: ids)
-                showFeedback("Linked \(ids.count) cameras")
-            }
-        }
-        refreshNow(force: true)
-    }
-
-    @objc private func closeAllViewsAction() {
+    @objc private func closeAllAction() {
         _ = controller.views.closeAllViews()
-        refreshNow(force: true)
+        refreshViewsList()
     }
 
-    @objc private func focusViewAction(_ sender: StageTaggedButton) {
-        controller.views.focusView(id: sender.payload)
+    @objc private func focusViewButton(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        controller.views.focusView(id: id)
     }
 
-    @objc private func closeViewAction(_ sender: StageTaggedButton) {
-        _ = controller.views.closeView(id: sender.payload)
-        refreshNow(force: true)
-    }
-
-    @objc private func removeRootAction(_ sender: StageTaggedButton) {
-        controller.removeProjectRoot(sender.payload)
-        refreshNow(force: true)
-    }
-
-    @objc private func removeFileAction(_ sender: StageTaggedButton) {
-        controller.removeOpenedFile(id: sender.payload)
-        refreshNow(force: true)
-    }
-
-    @objc private func copyFilePathAction(_ sender: StageTaggedButton) {
-        copyToPasteboard(sender.payload, feedback: "Copied path!")
-    }
-
-    @objc private func copyFileIdAction(_ sender: StageTaggedButton) {
-        copyToPasteboard(sender.payload, feedback: "Copied id!")
-    }
-
-    @objc private func showFileProvidersMenuAction(_ sender: StageTaggedButton) {
-        // Rows are named by id: an artifact row has no path, and a provider may take what the row holds.
-        let rowId = sender.payload
-        guard let file = controller.listOpenedFiles().first(where: { $0.id == rowId }) else {
-            showFeedback("That row is no longer in the list", isError: true)
-            return
-        }
-        // A provider makes data: the menu lists what can be made. Looking at a row is the `View` button's part.
-        let products = controller.dataProducts(forOpenedFile: file)
-        guard !products.isEmpty else {
-            showFeedback("No .lamp provider makes anything from this row", isError: true)
-            return
-        }
-        let menu = NSMenu(title: "Providers")
-        for product in products {
-            let title = "\(product.label)  →  \(product.kind)  [\(product.bundle)]"
-            let item = NSMenuItem(title: title, action: #selector(runFileProviderMenuItemAction(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = [
-                "path": rowId,
-                "bundle": product.bundle,
-                "providerId": product.providerId,
-                "provides": product.kind,
-                "label": product.label,
-            ]
-            menu.addItem(item)
-        }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
-    }
-
-    /// `View` on a row with one way of looking at it: that way, or the view it already has.
-    @objc private func viewFileAction(_ sender: StageTaggedButton) {
-        let rowId = sender.payload
-        guard let file = controller.listOpenedFiles().first(where: { $0.id == rowId }) else {
-            showFeedback("That row is no longer in the list", isError: true)
-            return
-        }
-        if let choice = controller.viewChoices(forOpenedFile: file).first {
-            show(rowId: rowId, as: choice)
-        } else if let viewId = file.viewId {
-            controller.views.focusView(id: viewId)
-        }
-    }
-
-    /// `View ▾` on a row that can be looked at in more than one way.
-    @objc private func showViewChoicesMenuAction(_ sender: StageTaggedButton) {
-        let rowId = sender.payload
-        guard let file = controller.listOpenedFiles().first(where: { $0.id == rowId }) else {
-            showFeedback("That row is no longer in the list", isError: true)
-            return
-        }
-        let choices = controller.viewChoices(forOpenedFile: file)
-        guard !choices.isEmpty else { return }
-        let menu = NSMenu(title: "Views")
-        for choice in choices {
-            let item = NSMenuItem(title: choice.label, action: #selector(runViewChoiceMenuItemAction(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = ["row": rowId, "viewer": choice.viewer]
-            // A way that already has a view open is ticked: choosing it brings that view forward.
-            let isOpen = file.viewIds.contains { controller.views.source(of: $0)?.viewer == choice.viewer }
-            item.state = isOpen ? .on : .off
-            menu.addItem(item)
-        }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
-    }
-
-    @objc private func runViewChoiceMenuItemAction(_ sender: NSMenuItem) {
-        guard let info = sender.representedObject as? [String: String],
-              let rowId = info["row"], let viewer = info["viewer"],
-              let file = controller.listOpenedFiles().first(where: { $0.id == rowId }),
-              let choice = controller.viewChoices(forOpenedFile: file).first(where: { $0.viewer == viewer }) else { return }
-        show(rowId: rowId, as: choice)
-    }
-
-    private func show(rowId: String, as choice: StageViewChoice) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                if let viewId = try await self.controller.show(openedFile: rowId, as: choice) {
-                    self.showFeedback("\(choice.label) → \(viewId)")
-                } else {
-                    self.showFeedback("\(choice.label) opened no view", isError: true)
-                }
-                self.refreshNow(force: true)
-            } catch {
-                self.showFeedback(error.localizedDescription, isError: true)
-            }
-        }
-    }
-
-    @objc private func runFileProviderMenuItemAction(_ sender: NSMenuItem) {
-        guard let info = sender.representedObject as? [String: String],
-              let path = info["path"],
-              let bundle = info["bundle"],
-              let providerId = info["providerId"],
-              let provides = info["provides"] else { return }
-        let label = info["label"] ?? providerId
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                // Someone who makes data here wants to see it: the viewer for what was made shows it.
-                let summary = try await self.controller.provideFromFileSummary(
-                    path: path,
-                    provides: provides,
-                    bundle: bundle,
-                    providerId: providerId,
-                    openView: true,
-                    focus: true
-                )
-                if let vid = summary.viewId {
-                    self.showFeedback("\(label) → \(provides), shown in \(vid)")
-                } else {
-                    self.showFeedback("\(label) → \(provides) ready")
-                }
-                self.refreshNow(force: true)
-            } catch {
-                self.showFeedback(error.localizedDescription, isError: true)
-            }
-        }
-    }
-
-    @objc private func revealPathAction(_ sender: StageTaggedButton) {
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: sender.payload)])
-    }
-
-    @objc private func revealCapturesDirAction() {
-        NSWorkspace.shared.open(controller.captures.capturesDir)
-    }
-
-    public func captureActiveViewPhoto() {
-        guard let vid = controller.views.activeOrLastViewId() else {
-            showFeedback("No open view to photograph", isError: true)
-            return
-        }
-        capturePhotoForView(id: vid)
-    }
-
-    public func toggleActiveViewRecording() {
-        guard let vid = controller.views.activeOrLastViewId() else {
-            showFeedback("No open view to record", isError: true)
-            return
-        }
-        toggleRecordingForView(id: vid)
-    }
-
-    @objc private func captureActivePhotoBtnAction() { captureActiveViewPhoto() }
-    @objc private func toggleActiveRecBtnAction() { toggleActiveViewRecording() }
-
-    @objc private func captureViewPhotoAction(_ sender: StageTaggedButton) {
-        capturePhotoForView(id: sender.payload)
-    }
-
-    @objc private func toggleViewRecAction(_ sender: StageTaggedButton) {
-        toggleRecordingForView(id: sender.payload)
-    }
-
-    private func capturePhotoForView(id: String) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let (item, _) = try await self.controller.capturePhoto(viewId: id)
-                self.showFeedback("Saved photo \(item.name)")
-                self.refreshNow(force: true)
-            } catch {
-                self.showFeedback(error.localizedDescription, isError: true)
-            }
-        }
-    }
-
-    private func toggleRecordingForView(id: String) {
-        if let r = try? controller.views.renderer(id: id), r.isRecording {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                do {
-                    let item = try await self.controller.stopLiveRecording(viewId: id)
-                    self.showFeedback("Saved video \(item.name)")
-                    self.refreshNow(force: true)
-                } catch {
-                    self.showFeedback(error.localizedDescription, isError: true)
-                }
-            }
-        } else {
-            do {
-                _ = try controller.startLiveRecording(viewId: id, fps: 30)
-                showFeedback("Recording \(id)…")
-                refreshNow(force: true)
-            } catch {
-                showFeedback(error.localizedDescription, isError: true)
-            }
-        }
-    }
-
-    @objc private func openCaptureAction(_ sender: StageTaggedButton) {
-        guard let item = controller.captures.item(id: sender.payload) else { return }
-        capturePreview.open(item: item)
-    }
-
-    @objc private func deleteCaptureAction(_ sender: StageTaggedButton) {
-        _ = controller.captures.remove(id: sender.payload, deleteFile: true)
-        refreshNow(force: true)
-    }
-}
-
-private final class HubDropRootView: NSView {
-    private let onDropURLs: ([URL]) -> Void
-    private var isDragHighlighted = false {
-        didSet {
-            wantsLayer = true
-            layer?.borderWidth = isDragHighlighted ? 2 : 0
-            layer?.borderColor = NSColor(calibratedRed: 0.40, green: 0.74, blue: 1.0, alpha: 0.85).cgColor
-        }
-    }
-
-    init(frame: NSRect, onDropURLs: @escaping ([URL]) -> Void) {
-        self.onDropURLs = onDropURLs
-        super.init(frame: frame)
-        registerForDraggedTypes([.fileURL])
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if extractURLs(sender).isEmpty { return [] }
-        isDragHighlighted = true
-        return .copy
-    }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-        isDragHighlighted = false
-    }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        isDragHighlighted = false
-        let urls = extractURLs(sender)
-        guard !urls.isEmpty else { return false }
-        onDropURLs(urls)
-        return true
-    }
-
-    private func extractURLs(_ sender: NSDraggingInfo) -> [URL] {
-        guard let items = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] else {
-            return []
-        }
-        return items
+    @objc private func closeViewButton(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        _ = controller.views.closeView(id: id)
+        refreshViewsList()
     }
 }
