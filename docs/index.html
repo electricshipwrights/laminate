@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Laminate — Numerical kernels for C and Apple Metal, with reverse-mode gradients</title>
+<title>Laminate — Numerical kernels for C, Rust, and Apple Metal, with reverse-mode gradients</title>
 <style>
   :root {
     --bg: #ffffff;
@@ -214,7 +214,7 @@
 <main class="wrap">
   <h1>Laminate</h1>
   <p class="lead">
-    A small Scala-like language for numerical kernels targeting C99 and Apple Metal, with built-in reverse-mode
+    A small Scala-like language for numerical kernels targeting C99, Rust, and Apple Metal, with built-in reverse-mode
     gradients.
   </p>
 
@@ -473,12 +473,15 @@ grad polyArea[N] {
       <tr><td><strong>VM</strong></td><td>64-bit</td><td>64-bit</td><td>Interpreter; cross-checks C</td></tr>
       <tr><td><strong>C99</strong> (<code>clang -O3 -ffp-contract=off</code>)</td><td>64-bit</td><td>64-bit</td><td>Reference backend every other backend is checked against</td></tr>
       <tr><td><strong>c-emu</strong></td><td>32-bit</td><td>two floats (<code>df64</code>)</td><td>Reproduces Metal's arithmetic on the CPU</td></tr>
-      <tr><td><strong>Metal</strong></td><td>32-bit</td><td>two floats (<code>df64</code>), ~48 bits mantissa</td><td>Apple GPUs; also callable from Swift and Lam Studio</td></tr>
+      <tr><td><strong>Metal</strong></td><td>32-bit</td><td>two floats (<code>df64</code>), ~48 bits mantissa</td><td>Apple GPUs; callable from Rust (<code>lam-rt</code>), Swift, and Lam Studio</td></tr>
     </tbody>
   </table>
   <p>
     Apple GPUs have no native 64-bit floating point, so <code>F64</code> on Metal is carried as a pair of 32-bit
     floats while remaining an ordinary 8-byte <code>double</code> in buffers.
+    <code>lam compile -target rust</code> emits safe Rust bindings with per-kernel ISO C99 units and per-stage Metal
+    chunks behind one <code>lam-rt</code> runtime, so the same Rust binary runs on Apple Silicon GPUs on macOS and on
+    C99 CPUs on Linux.
   </p>
   <p>
     None of the backends trap. Operations that can go wrong (divide-by-zero, domain errors, non-finite values,
@@ -497,7 +500,8 @@ grad polyArea[N] {
   <h2 id="status">5. What works today</h2>
   <p>
     Both file kinds, packages and imports, <code>@grad</code> with <code>fwd</code>/<code>bwd</code>/<code>vjp</code>
-    and custom <code>grad</code> blocks, <code>x.solves</code>, all four backends, typed Swift 6 bindings
+    and custom <code>grad</code> blocks, <code>x.solves</code>, all four backends, safe Rust bindings with unified
+    C99/Metal runtime (<code>lam compile -target rust</code>), typed Swift 6 bindings
     (<code>lam compile -target swift</code>), and hot-loadable <code>.lamp</code> bundles
     (<code>lam compile -target lamp</code>).
   </p>
@@ -511,10 +515,11 @@ grad polyArea[N] {
   </p>
 
   <div class="note">
-    <strong>Want to run and visualize kernels interactively on macOS?</strong>
-    <a href="studio.html"><strong>Lam Studio</strong></a> is a native Apple Silicon Metal app that bundles the
-    <code>lam</code> compiler and the <code>laminate-physics</code> solvers, with live 3D CAD, field slicing, plots,
-    and MCP integration for Claude Code, Codex, and agy.
+    <strong>Marine physics workflows &amp; interactive macOS visualization:</strong>
+    Run CAD, hydrostatics, wave-drag, seakeeping, and CFD workflows on macOS and Linux with
+    <a href="https://electricshipwrights.github.io/laminate-physics/lamx.html"><strong><code>lamx</code></strong></a>
+    (the cross-platform Rust CLI in <code>laminate-physics</code>), and open interactive native Apple Silicon Metal
+    windows via <code>lamx view</code> using <a href="studio.html"><strong>Lam Studio</strong></a>.
   </div>
 
   <!-- 6. QUICKSTART -->
@@ -541,7 +546,8 @@ go test ./...
 # Print the synthesized reverse-mode gradient
 ./lam grad -word heatStep examples/stencil3d/heat3d.lay
 
-# Compile to C99 + Metal, Swift 6 bindings, or a Lam Studio .lamp bundle
+# Compile to Rust (C99 + Metal), C99 + Metal bench, Swift 6 bindings, or a .lamp bundle
+./lam compile -target rust -corpus examples/stencil3d/heat3d.lay -out /tmp/heat3d_rust
 ./lam compile -corpus examples/stencil3d/heat3d.lay -entry heatStep -out /tmp/heat3d
 ./lam compile -target swift -corpus examples/stencil3d/heat3d.lay -out /tmp/heat3d_swift
 ./lam compile -target lamp -bundle heat3d -out /tmp/heat3d.lamp examples/stencil3d/heat3d.lay</code></pre>
