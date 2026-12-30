@@ -316,7 +316,7 @@ public enum StageOverlayRenderer {
 
             // Subtle centered watermark on empty views
             if isEmpty && wf > 180 * s && hf > 80 * s {
-                let msg = "Ready for MCP shader or kernel"
+                let msg = "Ready for lamx view"
                 let mw = measureWidth(msg, font: subFont)
                 drawText(
                     ctx: ctx,

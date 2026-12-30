@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages `Lam Studio.app` (with bundled `lam-stage` + `lam` compiler + icon + auto-update metadata
-# + optional precompiled `laminate-physics` `.lamp` solver plugins).
+# Packages `Lam Studio.app` (the native macOS Metal viewer for `lamx view`, with bundled
+# `lam-stage` + icon + auto-update metadata + optional `sdf_raymarch.lamp` viewer bundle).
 #
 # Environment variables:
 #   OUT_DIR                  Output directory (default: dist)
 #   VERSION                  CFBundleShortVersionString (default: 0.1.0)
 #   BUILD_NUMBER             Monotonic integer CFBundleVersion (default: 1)
 #   COMMIT_SHA               Git SHA embedded in update.json (default: git rev-parse --short HEAD)
-#   LAMINATE_PHYSICS_DIR     Optional path to laminate-physics checkout to compile & bundle .lamp plugins
+#   LAMINATE_PHYSICS_DIR     Optional path to laminate-physics checkout to build & bundle sdf_raymarch.lamp
 #   PHYSICS_COMMIT           laminate-physics commit recorded in update.json as physicsCommit
 #                            (default: HEAD of LAMINATE_PHYSICS_DIR)
 #   FEED_URL                 Auto-update feed URL (default: GitHub studio-latest update.json)
@@ -44,18 +44,6 @@ echo "==> Building lam-stage (release)..."
 swift build --package-path "$ROOT_DIR/runtime" -c release --product lam-stage
 STAGE_BIN="$(swift build --package-path "$ROOT_DIR/runtime" -c release --show-bin-path)/lam-stage"
 
-echo "==> Building lam compiler..."
-LAM_BIN="$OUT_DIR/lam"
-# Build `lam` deterministically from compiler sources (`cmd/lam`, `pkg/`, `go.mod`, `go.sum`)
-# so UI/runtime-only commits produce a bit-identical `lam` binary and get 100% Bazel cache hits.
-LAM_COMPILER_REV="$(git -C "$ROOT_DIR" log -n 1 --format=%H -- cmd/lam pkg/ go.mod go.sum 2>/dev/null || echo "$COMMIT_SHA")"
-LAM_COMPILER_DIRTY=""
-if [ -n "$(git -C "$ROOT_DIR" status --porcelain -- cmd/lam pkg/ go.mod go.sum 2>/dev/null || true)" ]; then
-    LAM_COMPILER_DIRTY="-dirty"
-fi
-LAM_COMPILER_VER="v2.0.0-dev (${LAM_COMPILER_REV:0:12}${LAM_COMPILER_DIRTY})"
-(cd "$ROOT_DIR" && go build -trimpath -buildvcs=false -ldflags "-X 'github.com/electricshipwrights/laminate/pkg/lam.CompilerVersion=${LAM_COMPILER_VER}'" -o "$LAM_BIN" ./cmd/lam)
-
 echo "==> Generating AppIcon.icns..."
 ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
 swift "$ROOT_DIR/scripts/make_stage_icon.swift" "$ICONSET_DIR"
@@ -66,17 +54,25 @@ echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/Plugins"
 cp "$STAGE_BIN" "$APP_BUNDLE/Contents/MacOS/lam-stage"
-cp "$LAM_BIN" "$APP_BUNDLE/Contents/MacOS/lam"
-chmod +x "$APP_BUNDLE/Contents/MacOS/lam-stage" "$APP_BUNDLE/Contents/MacOS/lam"
+chmod +x "$APP_BUNDLE/Contents/MacOS/lam-stage"
 cp "$ICNS_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 rm -rf "$(dirname "$ICONSET_DIR")"
 
-# Optionally compile and bundle laminate-physics .lamp plugins (preferring Bazel's content-addressed
-# //:studio_lamps build & cache when available, falling back to direct `lam compile` otherwise).
+# Optionally compile and bundle `sdf_raymarch.lamp` (used by `lamx view sdf` / `lamx view play`).
 BUNDLED_PLUGINS=()
 if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
+    echo "==> Building temporary lam compiler for sdf_raymarch.lamp..."
+    LAM_BIN="$OUT_DIR/lam"
+    trap 'rm -f "$LAM_BIN"' EXIT
+    LAM_COMPILER_REV="$(git -C "$ROOT_DIR" log -n 1 --format=%H -- cmd/lam pkg/ go.mod go.sum 2>/dev/null || echo "$COMMIT_SHA")"
+    LAM_COMPILER_DIRTY=""
+    if [ -n "$(git -C "$ROOT_DIR" status --porcelain -- cmd/lam pkg/ go.mod go.sum 2>/dev/null || true)" ]; then
+        LAM_COMPILER_DIRTY="-dirty"
+    fi
+    LAM_COMPILER_VER="v2.0.0-dev (${LAM_COMPILER_REV:0:12}${LAM_COMPILER_DIRTY})"
+    (cd "$ROOT_DIR" && go build -trimpath -buildvcs=false -ldflags "-X 'github.com/electricshipwrights/laminate/pkg/lam.CompilerVersion=${LAM_COMPILER_VER}'" -o "$LAM_BIN" ./cmd/lam)
+
     PLUGINS_DIR="$APP_BUNDLE/Contents/Resources/Plugins"
-    MAX_JOBS="${LAM_BUNDLE_JOBS:-2}"
     USE_BAZEL="${LAM_USE_BAZEL:-auto}"
     BAZEL_CMD=""
     if [ "$USE_BAZEL" != "0" ] && [ "$USE_BAZEL" != "false" ]; then
@@ -88,13 +84,10 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
     fi
 
     if [ -n "$BAZEL_CMD" ] && [ -f "$LAMINATE_PHYSICS_DIR/BUILD.bazel" ] && grep -q 'name = "studio_lamps"' "$LAMINATE_PHYSICS_DIR/BUILD.bazel"; then
-        echo "==> Building bundled laminate-physics .lamp plugins via ${BAZEL_CMD} (//:studio_lamps)..."
+        echo "==> Building viewer plugin via ${BAZEL_CMD} (//:studio_lamps)..."
         (
             cd "$LAMINATE_PHYSICS_DIR"
-            # Build mega-solver seakeeping_lamp solo first so cold builds get full runner RAM
-            # (instant cache hit when already in Bazel disk/remote cache).
-            "$BAZEL_CMD" build --jobs=1 --repo_env="LAM_BIN=$LAM_BIN" //lam_seakeeping:seakeeping_lamp
-            "$BAZEL_CMD" build --jobs="$MAX_JOBS" --repo_env="LAM_BIN=$LAM_BIN" //:studio_lamps
+            "$BAZEL_CMD" build --repo_env="LAM_BIN=$LAM_BIN" //:studio_lamps
         )
         while IFS= read -r rel_lamp; do
             [ -n "$rel_lamp" ] || continue
@@ -111,145 +104,23 @@ if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
             cd "$LAMINATE_PHYSICS_DIR"
             "$BAZEL_CMD" cquery --repo_env="LAM_BIN=$LAM_BIN" --output=files //:studio_lamps 2>/dev/null
         )
-        # Bazel TreeArtifact outputs are read-only; make copied plugins writable for codesign.
         chmod -R u+w "$PLUGINS_DIR"
         if [ "${#BUNDLED_PLUGINS[@]}" -eq 0 ]; then
             echo "ERROR: Bazel //:studio_lamps produced no .lamp bundles." >&2
             exit 1
         fi
-        echo "==> Bundled ${#BUNDLED_PLUGINS[@]} laminate-physics .lamp plugins via Bazel: ${BUNDLED_PLUGINS[*]}"
-    else
-    echo "==> Compiling bundled laminate-physics .lamp plugins from ${LAMINATE_PHYSICS_DIR}..."
-    PHYSICS_SPECS=(
-        "sdf_raymarch:lam_sdf_brick/sdf_raymarch.lay"
-        "sdf_mesh_bake:lam_sdf_brick/sdf_mesh_bake.lay"
-        "hydrostatics:lam_hydro/hydrostatics.lay"
-        "hull_cad:lam_hydro/hull_cad.lay"
-        "kochin:lam_kochin/kochin.lay"
-        "kochin_ad:lam_ad/kochin_ad.lay"
-        "froude:lam_froude/froude.lay"
-        "rankine:lam_rankine/rankine.lay"
-        "hullwave:lam_hullwave/hullwave.lay"
-        "hullwave_coupled:lam_hullwave/hullwave_coupled.lay"
-        "hullwave_steady:lam_hullwave/hullwave_steady.lay"
-        "hullwave_rk4:lam_hullwave/hullwave_rk4.lay"
-        "hullwave_surface:lam_hullwave/hullwave_surface.lay"
-        "hullwave_vlm:lam_hullwave/hullwave_vlm.lay"
-        "hullwave_grad:lam_hullwave/hullwave_grad.lay"
-        "hullwave_grad_2dof:lam_hullwave/hullwave_grad_2dof.lay"
-        "hullwave_vlm_grad:lam_hullwave/hullwave_vlm_grad.lay"
-        "prop_vlm_grad:lam_hullwave/prop_vlm_grad.lay"
-        "prop_cad:lam_hullwave/prop_cad.lay"
-        "wave_ib:lam_wave_ib/wave_ib.lay"
-        "seakeeping:lam_seakeeping/seakeeping.lay"
-        "interfoam:lam_interfoam/interfoam.lay"
-        "vof3d:lam_vof/vof3d.lay"
-        "les:lam_les/les.lay"
-        "urans:lam_urans/urans.lay"
-    )
-    PIDS=()
-    FAILED=0
-    drain_jobs() {
-        if [ "${#PIDS[@]}" -gt 0 ]; then
-            for pid in "${PIDS[@]}"; do
-                if ! wait "$pid"; then
-                    FAILED=1
-                fi
-            done
-            PIDS=()
-        fi
-    }
-    for spec in "${PHYSICS_SPECS[@]}"; do
-        name="${spec%%:*}"
-        rel="${spec#*:}"
-        if [ ! -f "$LAMINATE_PHYSICS_DIR/$rel" ]; then
-            echo "    [skip] $rel not found"
-            continue
-        fi
-        is_heavy=0
-        metallib_mode="auto"
-        case "$name" in
-            seakeeping|rankine|interfoam)
-                # Mega-shader plugins (185k-1.12M lines of MSL): run solo for RAM headroom and ship
-                # kernels.metal directly so CI doesn't spend 20+ min in xcrun metal; LamPluginLoader
-                # compiles them lazily on first use with persistent MTLBinaryArchive caching.
-                is_heavy=1
-                metallib_mode="off"
-                ;;
-            hullwave_grad|hullwave_grad_2dof)
-                is_heavy=1
-                ;;
-        esac
-        if [ "$is_heavy" -eq 1 ]; then
-            drain_jobs
-        fi
-        echo "    [compile] ${name}.lamp <- ${rel} (metallib=${metallib_mode})"
+        echo "==> Bundled viewer plugin(s) via Bazel: ${BUNDLED_PLUGINS[*]}"
+    elif [ -f "$LAMINATE_PHYSICS_DIR/lam_sdf_brick/sdf_raymarch.lay" ]; then
+        echo "==> Compiling sdf_raymarch.lamp directly from ${LAMINATE_PHYSICS_DIR}..."
         (
-            t0="$(date +%s)"
             cd "$LAMINATE_PHYSICS_DIR"
-            GOMEMLIMIT="${LAM_GOMEMLIMIT:-5GiB}" "$LAM_BIN" compile -target lamp -metallib="$metallib_mode" -bundle "$name" -out "$PLUGINS_DIR/${name}.lamp" "$rel" >/dev/null
-            # Ship the solver's agent-facing guide inside the plugin, as Bazel's lam_corpus rule does.
-            if [ -f "${rel%.lay}.guide.md" ]; then
-                cp "${rel%.lay}.guide.md" "$PLUGINS_DIR/${name}.lamp/guide.md"
-            fi
-            t1="$(date +%s)"
-            echo "    [done]    ${name}.lamp ($((t1 - t0))s)"
-        ) &
-        PIDS+=($!)
-        BUNDLED_PLUGINS+=("$name")
-        if [ "$is_heavy" -eq 1 ]; then
-            drain_jobs
-        elif [ "${#PIDS[@]}" -ge "$MAX_JOBS" ]; then
-            if ! wait "${PIDS[0]}"; then
-                FAILED=1
-            fi
-            PIDS=("${PIDS[@]:1}")
-        fi
-    done
-    drain_jobs
-    # Native (Swift) plugins are not compiled from a .lay file: each has a script that builds its bundle,
-    # which is what Bazel's //:studio_lamps runs for them.
-    NATIVE_SPECS=(
-        "cad_import:lam_cad/package_lamp.sh"
-    )
-    for spec in "${NATIVE_SPECS[@]}"; do
-        name="${spec%%:*}"
-        rel="${spec#*:}"
-        if [ ! -f "$LAMINATE_PHYSICS_DIR/$rel" ]; then
-            echo "    [skip] $rel not found"
-            continue
-        fi
-        echo "    [build]   ${name}.lamp <- ${rel}"
-        if SCRATCH="$OUT_DIR/.native-plugins/$name" sh "$LAMINATE_PHYSICS_DIR/$rel" "$PLUGINS_DIR/${name}.lamp" >/dev/null; then
-            BUNDLED_PLUGINS+=("$name")
-        else
-            echo "    [failed]  ${name}.lamp" >&2
-            FAILED=1
-        fi
-    done
-    if [ "$FAILED" -ne 0 ]; then
-        echo "ERROR: One or more laminate-physics .lamp plugin builds failed." >&2
-        exit 1
+            GOMEMLIMIT="${LAM_GOMEMLIMIT:-5GiB}" "$LAM_BIN" compile -target lamp -metallib=auto -bundle sdf_raymarch -out "$PLUGINS_DIR/sdf_raymarch.lamp" lam_sdf_brick/sdf_raymarch.lay >/dev/null
+        )
+        BUNDLED_PLUGINS+=("sdf_raymarch")
+        echo "==> Bundled viewer plugin: sdf_raymarch"
     fi
-    if [ "${#BUNDLED_PLUGINS[@]}" -gt 0 ]; then
-        echo "==> Bundled ${#BUNDLED_PLUGINS[@]} laminate-physics .lamp plugins: ${BUNDLED_PLUGINS[*]}"
-    fi
-    fi
-
-    # describe_solver serves each plugin's own guide.md to MCP agents. A plugin without one leaves them guessing.
-    if [ "${#BUNDLED_PLUGINS[@]}" -gt 0 ]; then
-        MISSING_GUIDES=""
-        for name in "${BUNDLED_PLUGINS[@]}"; do
-            [ -f "$PLUGINS_DIR/${name}.lamp/guide.md" ] || MISSING_GUIDES="$MISSING_GUIDES $name"
-        done
-        if [ -n "$MISSING_GUIDES" ]; then
-            echo "WARNING: bundled plugins with no guide.md (add <name>.guide.md beside the .lay in laminate-physics):$MISSING_GUIDES" >&2
-        else
-            echo "==> All ${#BUNDLED_PLUGINS[@]} bundled plugins ship a guide.md"
-        fi
-    fi
+    rm -f "$LAM_BIN"
 fi
-rm -f "$LAM_BIN"
 
 PUBKEY_PLIST_ENTRY=""
 if [ -n "$UPDATE_PUBLIC_KEY" ]; then
@@ -295,22 +166,13 @@ ${PUBKEY_PLIST_ENTRY}
     <array>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>Lam Studio Asset</string>
+            <string>3D Mesh</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
             <key>CFBundleTypeExtensions</key>
             <array>
                 <string>stl</string>
                 <string>obj</string>
-                <string>step</string>
-                <string>stp</string>
-                <string>p21</string>
-                <string>iges</string>
-                <string>igs</string>
-                <string>3dm</string>
-                <string>npy</string>
-                <string>lamp</string>
-                <string>lay</string>
             </array>
         </dict>
     </array>
@@ -326,11 +188,9 @@ sign_item() {
         codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$1"
     fi
 }
-# Sign bundled plugin dylibs and helper binaries inside-out before signing the .app bundle.
 while IFS= read -r -d '' dylib; do
     sign_item "$dylib"
 done < <(find "$APP_BUNDLE/Contents/Resources/Plugins" -name "*.dylib" -print0 2>/dev/null)
-sign_item "$APP_BUNDLE/Contents/MacOS/lam"
 sign_item "$APP_BUNDLE/Contents/MacOS/lam-stage"
 if [ "$CODESIGN_IDENTITY" = "-" ]; then
     codesign --force --sign - "$APP_BUNDLE"
@@ -366,8 +226,6 @@ SWIFT
         SIG_JSON="\"${SIG_B64}\""
     fi
 
-    # Which laminate-physics commit the bundled plugins were built from. studio-plugin-watch compares
-    # it with the tip of laminate-physics main to see whether the plugins need a new release.
     if [ -z "$PHYSICS_COMMIT" ] && [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
         PHYSICS_COMMIT="$(git -C "$LAMINATE_PHYSICS_DIR" rev-parse HEAD 2>/dev/null || true)"
     fi

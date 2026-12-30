@@ -54,7 +54,7 @@ public struct StageSessionInfo: Codable, Sendable, Equatable {
 }
 
 /// Tracks active local `lam-stage` GUI instances by short human-friendly pairing code (e.g. `K7M-429`),
-/// allowing any MCP agent to connect to a specific Stage window via `connect_stage(code)` or `--code`.
+/// allowing `lamx view --code` to target a specific Lam Studio window.
 public enum StageSessionRegistry {
     private static let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
 
@@ -250,12 +250,6 @@ private func readLineData(fd: Int32, buffer: inout Data) -> Data? {
 // MARK: - Unix Domain Socket Server (Hosted Inside `lam-stage` GUI)
 
 public final class StageSocketServer: @unchecked Sendable {
-    /// Hidden socket calls that serve MCP `resources/list` and `resources/read` from the running Stage, where the
-    /// loaded plugins (and the guides they ship) live. An older Stage answers them with an unknown-tool error, and
-    /// the client then falls back to the built-in guides.
-    static let guideResourcesCall = "__guide_resources__"
-    static let guideResourceReadCall = "__guide_resource__"
-
     public let socketPath: String
     public let controller: StageController
     public let sessionCode: String?
@@ -349,6 +343,8 @@ public final class StageSocketServer: @unchecked Sendable {
                 if errno == EINTR { continue }
                 break
             }
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             // Dedicated thread per client avoids blocking GCD cooperative/global worker threads.
             Thread.detachNewThread { [weak self] in
                 self?.handleClient(fd: clientFd)
@@ -380,17 +376,7 @@ public final class StageSocketServer: @unchecked Sendable {
             let t0 = Date()
             let clientLabel = box.args["client"] as? String
             Task {
-                if tool == "__instructions__" {
-                    box.result = ["instructions": ctrl.dynamicMcpInstructions()]
-                } else if tool == Self.guideResourcesCall {
-                    box.result = ["resources": ctrl.guideResources()]
-                } else if tool == Self.guideResourceReadCall {
-                    if let text = ctrl.guideResourceText(uri: box.args["uri"] as? String ?? "") {
-                        box.result = ["found": true, "text": text]
-                    } else {
-                        box.result = ["found": false]
-                    }
-                } else if tool == "__hello__" {
+                if tool == "__hello__" {
                     var info: [String: Any] = [
                         "ok": true,
                         "gpuName": ctrl.device.name,
@@ -407,19 +393,14 @@ public final class StageSocketServer: @unchecked Sendable {
             }
             sem.wait()
             let elapsedMs = Date().timeIntervalSince(t0) * 1000.0
-            if tool == Self.guideResourcesCall || tool == Self.guideResourceReadCall {
-                // Resource reads are bookkeeping, not tool calls: keep them out of the activity log.
-                onClientConnected?(nil)
-            } else if tool == "__hello__" || tool == "__instructions__" {
+            if tool == "__hello__" {
                 onClientConnected?(clientLabel)
-                if tool == "__hello__" {
-                    onActivity?(StageActivityEvent(
-                        tool: "connected",
-                        durationMs: elapsedMs,
-                        isError: false,
-                        detail: clientLabel ?? "MCP client"
-                    ))
-                }
+                onActivity?(StageActivityEvent(
+                    tool: "connected",
+                    durationMs: elapsedMs,
+                    isError: false,
+                    detail: clientLabel ?? "lamx view"
+                ))
             } else {
                 onClientConnected?(nil)
                 let detail = (box.args["id"] as? String) ?? (box.args["bundle"] as? String) ?? (box.args["path"] as? String)
@@ -441,7 +422,7 @@ public final class StageSocketServer: @unchecked Sendable {
     }
 }
 
-// MARK: - Unix Domain Socket Client (Used by Stdio MCP Bridge)
+// MARK: - Unix Domain Socket Client
 
 public final class StageSocketClient: @unchecked Sendable {
     public let socketPath: String
@@ -490,6 +471,8 @@ public final class StageSocketClient: @unchecked Sendable {
             Darwin.close(fd)
             throw LamHostError.notFound("Cannot connect to lam-stage at \(socketPath) (errno=\(err))")
         }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         return fd
     }
 }

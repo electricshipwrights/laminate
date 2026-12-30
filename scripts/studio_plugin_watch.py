@@ -37,19 +37,15 @@ COMPARE_FILE_LIMIT = 300
 # A release run is titled with this many characters of the commit it was started for.
 SHA_LEN = 12
 
-# Files in laminate-physics that can change what `bazel build //:studio_lamps` produces. This is
-# wider than the exact input list (it also matches kernel sources no bundled plugin imports),
-# so that a plugin added later is covered without touching this file.
+# Files in laminate-physics that can change what `bazel build //:studio_lamps` (`sdf_raymarch.lamp`) produces.
 PLUGIN_SOURCE = re.compile(
     r"""
-    (?: .*\.(?:lay|lam)                              # kernels and the libraries they import
-      | .*\.guide\.md                                # the guide shipped inside each plugin
-      | (?:.*/)?BUILD\.bazel | .*\.bzl               # what is built, and how
+    (?: lam_sdf_brick/sdf_raymarch\.(?:lay|lam)      # live 3D SDF raymarch viewer kernel
+      | stdlib/(?:core|vec|sdf_brick|sdf_foil)\.(?:lay|lam)
+      | (?:lam_sdf_brick/|stdlib/|bazel/)?BUILD\.bazel
+      | bazel/.*\.bzl
       | MODULE\.bazel(?:\.lock)? | \.bazelrc | \.bazelversion | \.bazelignore
       | laminate\.toml
-      | [^/]+/Package\.(?:swift|resolved)            # native Swift plugins (lam_cad)
-      | [^/]+/package_lamp\.sh
-      | [^/]+/Sources/.*
     )\Z
     """,
     re.VERBOSE,

@@ -1156,51 +1156,6 @@ public final class StageViewRenderer: @unchecked Sendable {
         return out
     }
 
-    public func workspaceSnapshot() -> StageViewWorkspaceRecord {
-        lock.lock()
-        defer { lock.unlock() }
-        var rec = StageViewWorkspaceRecord(
-            id: id,
-            title: hud.title,
-            subtitle: hud.subtitle,
-            width: lastDisplayW,
-            height: lastDisplayH,
-            mode: "empty",
-            camera: camera,
-            controls: controls,
-            playbackTime: playbackTime,
-            playbackPaused: playbackPaused,
-            playbackSpeed: playbackSpeed
-        )
-        switch content {
-        case .empty:
-            rec.mode = "empty"
-        case .shader(let sh):
-            rec.mode = "shader"
-            rec.bundle = sh.bundleName
-            rec.shaderSource = sh.source
-            rec.shaderEntry = sh.entry
-            rec.uniforms = sh.uniforms.map(Double.init)
-            rec.toneMap = sh.toneMap.rawValue
-            rec.exposure = Double(sh.exposure)
-            rec.animate = sh.animate
-        case .mesh(let m):
-            rec.mode = "mesh"
-            rec.meshPath = m.sourcePath
-        case .plot(let p):
-            rec.mode = "plot"
-            rec.plotSpec = p
-        case .diff(let d):
-            rec.mode = "diff"
-            rec.diffConfig = d
-        case .kernel(let b, _):
-            rec.mode = "kernel"
-            rec.bundle = b.bundle
-            rec.kernel = b.kernel
-        }
-        return rec
-    }
-
     public func updateShaderUniforms(uniforms: [Float]?, bufferIDs: [String]?) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -1210,21 +1165,6 @@ public final class StageViewRenderer: @unchecked Sendable {
         if let u = uniforms { sh.uniforms = u }
         if let b = bufferIDs { sh.bufferIDs = b }
         content = .shader(sh)
-        sampleCount = 0
-        needsRender = true
-        needsComposite = true
-    }
-
-    public func reloadShaderLampIfMatching(_ lamp: StageLoadedShaderLamp) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard case .shader(let current) = content, current.bundleName == lamp.name else { return }
-        var updated = lamp.compiled
-        updated.bufferIDs = current.bufferIDs
-        if !current.uniforms.isEmpty {
-            updated.uniforms = current.uniforms
-        }
-        content = .shader(updated)
         sampleCount = 0
         needsRender = true
         needsComposite = true

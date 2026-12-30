@@ -23,15 +23,11 @@ def ahead(*files):
 class PluginSourceTests(unittest.TestCase):
     def test_what_goes_into_a_bundled_plugin(self):
         for path in [
-            "lam_hullwave/hullwave.lay",
+            "lam_sdf_brick/sdf_raymarch.lay",
+            "lam_sdf_brick/sdf_raymarch.lam",
             "stdlib/vec.lam",
-            "lam_hydro/hydrostatics.guide.md",
-            "lam_cad/Sources/CadImport/StepReader.swift",
-            "lam_cad/Sources/CLamBundleABI/include/lam_bundle_abi.h",
-            "lam_cad/Package.swift",
-            "lam_cad/package_lamp.sh",
-            "lam_cad/defs.bzl",
-            "lam_cad/BUILD.bazel",
+            "stdlib/sdf_brick.lay",
+            "lam_sdf_brick/BUILD.bazel",
             "BUILD.bazel",
             "bazel/lam.bzl",
             "MODULE.bazel",
@@ -47,12 +43,12 @@ class PluginSourceTests(unittest.TestCase):
             "CLAUDE.md",
             "docs/SOLVERS.md",
             "docs/solvers.html",
+            "lam_hullwave/hullwave.lay",
+            "lam_les/les.lay",
             "scripts/test_hullwave.py",
             "validation/kcs/resistance.json",
             "lam_cad/README.md",
-            "lam_cad/Tests/CadImportTests/StepTests.swift",
-            "lam_cad/Tests/CadImportTests/Fixtures/boxhole.step",
-            "bazel/check_lamp_guides.py",
+            "lam_cad/fixtures/boxhole.step",
             ".github/workflows/ci.yml",
             "archive/lam_rankine/rankine.lay",
             "archive/lam_urans/BUILD.bazel",
@@ -68,18 +64,18 @@ class DecideTests(unittest.TestCase):
         self.assertFalse(d.alert)
 
     def test_a_changed_plugin_source_starts_a_release(self):
-        d = decide(OLD, NEW, [run()], ahead("docs/x.md", "lam_les/les.lay"))
+        d = decide(OLD, NEW, [run()], ahead("docs/x.md", "lam_sdf_brick/sdf_raymarch.lay"))
         self.assertTrue(d.build)
-        self.assertIn("lam_les/les.lay", d.reason)
+        self.assertIn("lam_sdf_brick/sdf_raymarch.lay", d.reason)
         self.assertNotIn("docs/x.md", d.reason)
 
     def test_other_changes_do_not(self):
-        d = decide(OLD, NEW, [run()], ahead("docs/x.md", "scripts/test_les.py", "archive/lam_urans/urans.lay"))
+        d = decide(OLD, NEW, [run()], ahead("docs/x.md", "scripts/test_les.py", "lam_les/les.lay"))
         self.assertFalse(d.build)
         self.assertIn("3 file(s) changed", d.reason)
 
     def test_a_renamed_plugin_source_counts_under_either_name(self):
-        self.assertTrue(decide(OLD, NEW, [], ahead("notes/old.txt", "lam_les/les.lay")).build)
+        self.assertTrue(decide(OLD, NEW, [], ahead("notes/old.txt", "lam_sdf_brick/sdf_raymarch.lay")).build)
 
     def test_a_release_that_does_not_say_what_it_was_built_from_is_rebuilt(self):
         self.assertTrue(decide(None, NEW, [run()], None).build)
@@ -97,13 +93,13 @@ class DecideTests(unittest.TestCase):
 
     def test_waits_while_any_release_is_under_way(self):
         for status in ["queued", "in_progress", "waiting", "requested", "pending"]:
-            d = decide(OLD, NEW, [run(status=status, conclusion="")], ahead("lam_les/les.lay"))
+            d = decide(OLD, NEW, [run(status=status, conclusion="")], ahead("lam_sdf_brick/sdf_raymarch.lay"))
             self.assertFalse(d.build, status)
             self.assertFalse(d.alert, status)
         self.assertFalse(decide(None, NEW, [run(status="in_progress", conclusion="")], None).build)
 
     def test_one_attempt_for_each_physics_commit(self):
-        files = ahead("lam_les/les.lay")
+        files = ahead("lam_sdf_brick/sdf_raymarch.lay")
         self.assertFalse(decide(OLD, NEW, [started_for(NEW, status="in_progress", conclusion="")], files).build)
         self.assertFalse(decide(OLD, NEW, [started_for(NEW, conclusion="success")], files).build)
         failed = decide(OLD, NEW, [started_for(NEW, conclusion="failure")], files)
@@ -113,7 +109,7 @@ class DecideTests(unittest.TestCase):
         self.assertTrue(decide(OLD, NEW, [started_for(OLD, conclusion="failure")], files).build)
 
     def test_a_failed_attempt_is_raised_once(self):
-        files = ahead("lam_les/les.lay")
+        files = ahead("lam_sdf_brick/sdf_raymarch.lay")
         failed = [started_for(NEW, conclusion="failure", updated="2026-01-01T10:20:00Z")]
         # The first check after the failure raises it.
         self.assertTrue(decide(OLD, NEW, failed, files, last_check="2026-01-01T10:07:00Z").alert)
@@ -128,7 +124,7 @@ class DecideTests(unittest.TestCase):
 
     def test_a_pushed_commit_that_names_the_physics_commit_is_not_an_attempt(self):
         pushed = run(title=f"chore: build against laminate-physics {NEW[:12]}", conclusion="failure")
-        self.assertTrue(decide(OLD, NEW, [pushed], ahead("lam_les/les.lay")).build)
+        self.assertTrue(decide(OLD, NEW, [pushed], ahead("lam_sdf_brick/sdf_raymarch.lay")).build)
 
     def test_a_release_built_from_the_tip_settles_it_whatever_ran_before(self):
         d = decide(NEW, NEW, [started_for(NEW, conclusion="failure")], None)
