@@ -27,19 +27,46 @@ public enum StageBrickLoader {
             throw LamHostError.invalidRequest("'\(jsonPath)' is not a valid format-v2 two-level SDF brick")
         }
 
-        let poolInfo = try buffers.loadFile(pathOrToken: base + ".pool.bin", dtype: "f32")
-        let slotsInfo = try buffers.loadFile(pathOrToken: base + ".blocks.bin", dtype: "i32")
-        let coarseInfo = try buffers.loadFile(pathOrToken: base + ".coarse.bin", dtype: "f32")
-        let dPoolInfo = try buffers.alloc(dtype: "f32", length: 1)
-        let dCoarseInfo = try buffers.alloc(dtype: "f32", length: 1)
-        let waveEtaInfo = try buffers.alloc(dtype: "f32", length: 1)
-
         let nx = dimsArr[0].intValue, ny = dimsArr[1].intValue, nz = dimsArr[2].intValue
         let ox = originArr[0].doubleValue, oy = originArr[1].doubleValue, oz = originArr[2].doubleValue
         let hx = spacingArr[0].doubleValue, hy = spacingArr[1].doubleValue, hz = spacingArr[2].doubleValue
+        let bdx = blockDimsArr[0].intValue, bdy = blockDimsArr[1].intValue, bdz = blockDimsArr[2].intValue
+        let cnx = cDimsArr[0].intValue, cny = cDimsArr[1].intValue, cnz = cDimsArr[2].intValue
+        let chx = cSpacingArr[0].doubleValue, chy = cSpacingArr[1].doubleValue, chz = cSpacingArr[2].doubleValue
         let symAxis = (meta["symAxis"] as? NSNumber)?.intValue ?? 1
         let symValue = (meta["symValue"] as? NSNumber)?.doubleValue ?? 0.0
         let blockSize = (meta["blockSize"] as? NSNumber)?.intValue ?? 8
+
+        guard nx > 0, ny > 0, nz > 0,
+              hx > 0, hy > 0, hz > 0, hx.isFinite, hy.isFinite, hz.isFinite,
+              blockSize > 0, bdx > 0, bdy > 0, bdz > 0,
+              cnx > 0, cny > 0, cnz > 0,
+              chx > 0, chy > 0, chz > 0, chx.isFinite, chy.isFinite, chz.isFinite else {
+            throw LamHostError.invalidRequest("'\(jsonPath)' has non-positive or non-finite SDF brick dimensions/spacing")
+        }
+
+        var allocated: [String] = []
+        var succeeded = false
+        defer {
+            if !succeeded {
+                for id in allocated { _ = buffers.dispose(id: id) }
+            }
+        }
+
+        let poolInfo = try buffers.loadFile(pathOrToken: base + ".pool.bin", dtype: "f32")
+        allocated.append(poolInfo.id)
+        let slotsInfo = try buffers.loadFile(pathOrToken: base + ".blocks.bin", dtype: "i32")
+        allocated.append(slotsInfo.id)
+        let coarseInfo = try buffers.loadFile(pathOrToken: base + ".coarse.bin", dtype: "f32")
+        allocated.append(coarseInfo.id)
+        let dPoolInfo = try buffers.alloc(dtype: "f32", length: 1)
+        allocated.append(dPoolInfo.id)
+        let dCoarseInfo = try buffers.alloc(dtype: "f32", length: 1)
+        allocated.append(dCoarseInfo.id)
+        let waveEtaInfo = try buffers.alloc(dtype: "f32", length: 1)
+        allocated.append(waveEtaInfo.id)
+        succeeded = true
+
         let fineBand = (meta["band"] as? NSNumber)?.doubleValue ?? 0.0
         let hFine = max(hx, max(hy, hz))
         let epsSdf = (meta["epsSdf"] as? NSNumber)?.doubleValue ?? (1.7 * hFine)

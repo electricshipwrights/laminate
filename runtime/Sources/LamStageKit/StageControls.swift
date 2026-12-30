@@ -90,7 +90,7 @@ public struct StageControlSpec: Codable, Sendable, Equatable {
     }
 }
 
-/// Numbered interactive probe marker dropped via Option-click or MCP `add_probe`.
+/// Numbered interactive probe marker dropped via Option-click.
 public struct StageProbe: Codable, Sendable, Equatable {
     public let index: Int
     public let id: String

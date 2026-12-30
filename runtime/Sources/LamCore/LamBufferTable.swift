@@ -102,16 +102,27 @@ public final class LamBufferTable: @unchecked Sendable {
     }
 
     public static func canonicalPath(_ path: String) -> String {
-        let url = URL(fileURLWithPath: path).standardizedFileURL
         let fm = FileManager.default
-        if fm.fileExists(atPath: url.path) {
-            return url.resolvingSymlinksInPath().standardizedFileURL.path
-        }
-        // On macOS, `resolvingSymlinksInPath()` is a no-op on non-existent paths (leaving
-        // `/private/var/...` unresolved while an existing parent resolves to `/var/...`).
+        var cur = URL(fileURLWithPath: path).standardizedFileURL
         var tail: [String] = []
-        var cur = url
-        while !fm.fileExists(atPath: cur.path) {
+        var hops = 0
+        while hops < 32 {
+            if fm.fileExists(atPath: cur.path) {
+                break
+            }
+            // If `cur` itself is a dangling symlink (`stat` failed but `readlink` succeeds),
+            // follow its destination so a broken symlink cannot mask an outside target.
+            if let dest = try? fm.destinationOfSymbolicLink(atPath: cur.path) {
+                hops += 1
+                let nextURL: URL
+                if dest.hasPrefix("/") {
+                    nextURL = URL(fileURLWithPath: dest).standardizedFileURL
+                } else {
+                    nextURL = cur.deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL
+                }
+                cur = nextURL
+                continue
+            }
             let parent = cur.deletingLastPathComponent()
             if parent.path == cur.path { break }
             tail.append(cur.lastPathComponent)
@@ -164,7 +175,7 @@ public final class LamBufferTable: @unchecked Sendable {
         if allowAll { return resolved }
         if files.contains(resolved) { return resolved }
         for root in roots {
-            if resolved == root || resolved.hasPrefix(root + "/") {
+            if root == "/" || resolved == root || resolved.hasPrefix(root + "/") {
                 return resolved
             }
         }

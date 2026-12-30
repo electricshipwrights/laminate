@@ -72,6 +72,8 @@ while i < rawArgs.count {
 }
 
 let sessionCode = StageSessionRegistry.generateCode()
+// Ignore SIGPIPE so a client disconnecting mid-render never terminates lam-stage.
+signal(SIGPIPE, SIG_IGN)
 let socketPath: String
 if let explicit = explicitSocketPath {
     socketPath = explicit
@@ -80,9 +82,13 @@ if let explicit = explicitSocketPath {
     socketPath = StageSocketClient(socketPath: def).isReachable() ? sessionStageSocketPath(code: sessionCode) : def
 }
 
+// When launched as a desktop app (e.g. `open -a "Lam Studio"`) with no explicit `--allow-root`,
+// allow local files from any directory readable by the current user (the Unix socket is chmod 0600).
+let effectiveAllowAllFiles = allowAllFiles || (!headless && allowRoots.isEmpty)
+
 let stageCfg = StageConfig(
     allowRoots: allowRoots,
-    allowAllFiles: allowAllFiles,
+    allowAllFiles: effectiveAllowAllFiles,
     pluginPaths: plugins,
     socketPath: socketPath,
     guiEnabled: !headless

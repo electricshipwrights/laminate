@@ -126,7 +126,6 @@ jobs:
           ZIP_FILE="$(ls "$OUT_DIR"/LamStudio-*.zip | head -n 1)"
           # Name the plugins that are in this build, read from the app itself.
           PLUGIN_NAMES="$(ls "$OUT_DIR/Lam Studio.app/Contents/Resources/Plugins" | sed -n 's/\.lamp$//p' | sort)"
-          PLUGIN_COUNT="$(printf '%s\n' "$PLUGIN_NAMES" | grep -c .)"
           PLUGIN_LIST="$(printf '%s\n' "$PLUGIN_NAMES" | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g')"
           NOTES_FILE="$OUT_DIR/release-notes.md"
           cat > "$NOTES_FILE" <<EOF

@@ -38,19 +38,18 @@ class Stage:
         self.proc = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             cwd=work,
         )
         self.stderr = []
         threading.Thread(target=self._drain, daemon=True).start()
-        self._wait_ready()
 
     def _drain(self):
         for line in self.proc.stderr:
             self.stderr.append(line.decode(errors="replace"))
 
-    def _wait_ready(self):
+    def wait_ready(self):
         deadline = time.monotonic() + START_TIMEOUT
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
@@ -69,17 +68,20 @@ class Stage:
         raise StageDied(f"socket {self.sock_path} not ready within {START_TIMEOUT}s")
 
     def tool(self, name, **arguments):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(REPLY_TIMEOUT)
-            s.connect(self.sock_path)
-            payload = (json.dumps({"tool": name, "arguments": arguments}) + "\n").encode()
-            s.sendall(payload)
-            buf = b""
-            while b"\n" not in buf:
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                buf += chunk
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(REPLY_TIMEOUT)
+                s.connect(self.sock_path)
+                payload = (json.dumps({"tool": name, "arguments": arguments}) + "\n").encode()
+                s.sendall(payload)
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+        except (OSError, TimeoutError) as err:
+            raise StageDied(f"socket error during {name}: {err}") from err
         if not buf:
             raise StageDied(f"lam-stage closed socket without replying to {name}")
         resp = json.loads(buf.split(b"\n", 1)[0].decode())
@@ -179,6 +181,7 @@ def main(argv=None):
         work = os.path.realpath(work)
         stage = Stage(os.path.abspath(args.binary), work, [os.path.abspath(p) for p in args.plugin])
         try:
+            stage.wait_ready()
             for name, check in checks:
                 try:
                     print(f"ok    {name}: {check(stage, work)}", flush=True)

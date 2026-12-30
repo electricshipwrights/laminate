@@ -3,8 +3,13 @@ import Foundation
 import LamCore
 import UniformTypeIdentifiers
 
+private final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// Minimal native macOS Hub window for Lam Studio (`lamx view` viewer backend).
-/// Displays session pairing code, socket path, open Metal view windows, and live `lamx view` activity.
+/// Displays session pairing code, socket path, open Metal view windows, auto-updater controls,
+/// and live `lamx view` activity.
 @MainActor
 public final class StageHubWindowController: NSObject, NSWindowDelegate {
     public let window: NSWindow
@@ -16,10 +21,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     private let statusLabel = NSTextField(labelWithString: "")
     private let codeLabel = NSTextField(labelWithString: "")
     private let socketLabel = NSTextField(labelWithString: "")
+    private let updateRow = NSStackView()
     private let updateStatusLabel = NSTextField(labelWithString: "")
+    private let installUpdateButton = NSButton(title: "Install & Relaunch", target: nil, action: nil)
+    private var pendingUpdateManifest: StageUpdateManifest?
     private let viewsStack = NSStackView()
     private let activityStack = NSStackView()
     private var recentActivity: [StageActivityEvent] = []
+    private var lastRenderedViewKeys: [String] = []
     private var refreshTask: Task<Void, Never>?
 
     public init(
@@ -48,13 +57,13 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
         buildUI()
         wireUpdater()
-        refreshAll()
+        refreshAll(forceViews: true)
 
         self.refreshTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, !Task.isCancelled else { break }
-                self.refreshViewsList()
+                self.refreshViewsList(force: false)
             }
         }
     }
@@ -68,7 +77,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         if stealFocus {
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
-        refreshAll()
+        refreshAll(forceViews: false)
     }
 
     public func recordClientConnected(label: String?) {
@@ -81,7 +90,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         if recentActivity.count > 24 {
             recentActivity.removeLast(recentActivity.count - 24)
         }
-        refreshAll()
+        refreshAll(forceViews: false)
     }
 
     public func openExternalURLs(_ urls: [URL]) {
@@ -91,7 +100,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
                 try? controller.openMeshFile(path: url.path, focus: true)
             }
         }
-        refreshViewsList()
+        refreshViewsList(force: true)
     }
 
     @objc public func openFileAction() {
@@ -111,6 +120,14 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     @objc public func checkForUpdatesAction() {
         Task { @MainActor in
             await updater.checkForUpdates(userInitiated: true)
+        }
+    }
+
+    @objc private func installUpdateAction() {
+        guard let manifest = pendingUpdateManifest else { return }
+        installUpdateButton.isEnabled = false
+        Task { @MainActor in
+            await updater.downloadAndInstall(manifest)
         }
     }
 
@@ -154,7 +171,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         statusLabel.textColor = .secondaryLabelColor
         root.addArrangedSubview(statusLabel)
 
-        // Pairing code & socket row
+        // Pairing code & viewer action row
         let connRow = NSStackView()
         connRow.orientation = .horizontal
         connRow.alignment = .centerY
@@ -187,10 +204,19 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         socketLabel.lineBreakMode = .byTruncatingMiddle
         root.addArrangedSubview(socketLabel)
 
+        updateRow.orientation = .horizontal
+        updateRow.alignment = .centerY
+        updateRow.spacing = 8
         updateStatusLabel.font = NSFont.systemFont(ofSize: 11)
         updateStatusLabel.textColor = .secondaryLabelColor
-        updateStatusLabel.isHidden = true
-        root.addArrangedSubview(updateStatusLabel)
+        installUpdateButton.target = self
+        installUpdateButton.action = #selector(installUpdateAction)
+        installUpdateButton.bezelStyle = .rounded
+        installUpdateButton.isHidden = true
+        updateRow.addArrangedSubview(updateStatusLabel)
+        updateRow.addArrangedSubview(installUpdateButton)
+        updateRow.isHidden = true
+        root.addArrangedSubview(updateRow)
 
         let viewsHeader = NSTextField(labelWithString: "Open Views")
         viewsHeader.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
@@ -213,7 +239,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
-        let docView = NSView()
+        let docView = FlippedDocumentView()
         docView.translatesAutoresizingMaskIntoConstraints = false
         docView.addSubview(root)
         scroll.documentView = docView
@@ -233,40 +259,59 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
             guard let self else { return }
             switch state {
             case .idle:
-                self.updateStatusLabel.isHidden = true
+                self.pendingUpdateManifest = nil
+                self.updateRow.isHidden = true
+                self.installUpdateButton.isHidden = true
             case .checking:
-                self.updateStatusLabel.isHidden = false
+                self.pendingUpdateManifest = nil
+                self.updateRow.isHidden = false
+                self.installUpdateButton.isHidden = true
                 self.updateStatusLabel.stringValue = "Checking for updates…"
             case .upToDate(let v):
-                self.updateStatusLabel.isHidden = false
+                self.pendingUpdateManifest = nil
+                self.updateRow.isHidden = false
+                self.installUpdateButton.isHidden = true
                 self.updateStatusLabel.stringValue = "Up to date (v\(v))"
             case .available(let m):
-                self.updateStatusLabel.isHidden = false
+                self.pendingUpdateManifest = m
+                self.updateRow.isHidden = false
+                self.installUpdateButton.isHidden = false
+                self.installUpdateButton.isEnabled = true
                 self.updateStatusLabel.stringValue = "Update available: v\(m.version) (build \(m.build))"
             case .downloading(let p, let m):
-                self.updateStatusLabel.isHidden = false
+                self.updateRow.isHidden = false
+                self.installUpdateButton.isHidden = true
                 self.updateStatusLabel.stringValue = String(format: "Downloading v%@ (%.0f%%)…", m.version, p * 100)
             case .installing(let m):
-                self.updateStatusLabel.isHidden = false
+                self.updateRow.isHidden = false
+                self.installUpdateButton.isHidden = true
                 self.updateStatusLabel.stringValue = "Installing v\(m.version)…"
             case .error(let msg):
-                self.updateStatusLabel.isHidden = false
-                self.updateStatusLabel.stringValue = "Update check failed: \(msg)"
+                self.pendingUpdateManifest = nil
+                self.updateRow.isHidden = false
+                self.installUpdateButton.isHidden = true
+                self.updateStatusLabel.stringValue = msg
             }
         }
     }
 
-    private func refreshAll() {
-        refreshViewsList()
+    private func refreshAll(forceViews: Bool) {
+        refreshViewsList(force: forceViews)
         refreshActivityList()
     }
 
-    private func refreshViewsList() {
+    private func refreshViewsList(force: Bool) {
+        let summaries = controller.views.listSummaries()
+        let keys = summaries.map { "\($0.id)|\($0.mode)|\($0.width)x\($0.height)" }
+        if !force && keys == lastRenderedViewKeys && !viewsStack.arrangedSubviews.isEmpty {
+            return
+        }
+        lastRenderedViewKeys = keys
+
         for v in viewsStack.arrangedSubviews {
             viewsStack.removeArrangedSubview(v)
             v.removeFromSuperview()
         }
-        let summaries = controller.views.listSummaries()
         if summaries.isEmpty {
             let empty = NSTextField(labelWithString: "No open views. Run `lamx view mesh|sdf|play|plot ...` to open one.")
             empty.font = NSFont.systemFont(ofSize: 12)
@@ -332,7 +377,7 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
 
     @objc private func closeAllAction() {
         _ = controller.views.closeAllViews()
-        refreshViewsList()
+        refreshViewsList(force: true)
     }
 
     @objc private func focusViewButton(_ sender: NSButton) {
@@ -343,6 +388,6 @@ public final class StageHubWindowController: NSObject, NSWindowDelegate {
     @objc private func closeViewButton(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         _ = controller.views.closeView(id: id)
-        refreshViewsList()
+        refreshViewsList(force: true)
     }
 }

@@ -121,6 +121,25 @@ final class LamCoreTests: XCTestCase {
         XCTAssertThrowsError(try table.loadFile(pathOrToken: secretFile.path, dtype: "f32"))
         XCTAssertThrowsError(try table.loadFile(pathOrToken: escapeLink.path, dtype: "f32"))
 
+        // Non-existent child under approved root (even via /private prefix or symlinked parent) resolves inside root
+        let pendingOut = approvedDir.appendingPathComponent("new_subdir/snapshot.png")
+        let resolvedOut = try table.resolveApprovedPath(pendingOut.path)
+        XCTAssertTrue(resolvedOut.hasSuffix("/new_subdir/snapshot.png"))
+        let altPrefixOut = pendingOut.path.hasPrefix("/private/")
+            ? String(pendingOut.path.dropFirst("/private".count))
+            : "/private" + pendingOut.path
+        XCTAssertEqual(try table.resolveApprovedPath(altPrefixOut), resolvedOut)
+
+        // Dangling symlink pointing outside approved root is rejected
+        let danglingOutside = outsideDir.appendingPathComponent("does_not_exist.png")
+        let danglingLink = approvedDir.appendingPathComponent("dangling_escape.png")
+        try FileManager.default.createSymbolicLink(at: danglingLink, withDestinationURL: danglingOutside)
+        XCTAssertThrowsError(try table.resolveApprovedPath(danglingLink.path))
+
+        // Root "/" approval matches paths cleanly (no "//" prefix bug)
+        let rootTable = LamBufferTable(device: dev, allowRoots: ["/"])
+        XCTAssertNoThrow(try rootTable.resolveApprovedPath(goodFile.path))
+
         // Explicit token allows loading outside file
         let tok = table.registerApprovedFile(secretFile.path)
         let fromTok = try table.loadFile(pathOrToken: tok, dtype: "f32")

@@ -54,7 +54,7 @@ public struct StageSessionInfo: Codable, Sendable, Equatable {
 }
 
 /// Tracks active local `lam-stage` GUI instances by short human-friendly pairing code (e.g. `K7M-429`),
-/// allowing any MCP agent to connect to a specific Stage window via `connect_stage(code)` or `--code`.
+/// allowing `lamx view --code` to target a specific Lam Studio window.
 public enum StageSessionRegistry {
     private static let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
 
@@ -343,6 +343,8 @@ public final class StageSocketServer: @unchecked Sendable {
                 if errno == EINTR { continue }
                 break
             }
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             // Dedicated thread per client avoids blocking GCD cooperative/global worker threads.
             Thread.detachNewThread { [weak self] in
                 self?.handleClient(fd: clientFd)
@@ -420,7 +422,7 @@ public final class StageSocketServer: @unchecked Sendable {
     }
 }
 
-// MARK: - Unix Domain Socket Client (Used by Stdio MCP Bridge)
+// MARK: - Unix Domain Socket Client
 
 public final class StageSocketClient: @unchecked Sendable {
     public let socketPath: String
@@ -469,6 +471,8 @@ public final class StageSocketClient: @unchecked Sendable {
             Darwin.close(fd)
             throw LamHostError.notFound("Cannot connect to lam-stage at \(socketPath) (errno=\(err))")
         }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         return fd
     }
 }

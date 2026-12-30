@@ -63,6 +63,7 @@ BUNDLED_PLUGINS=()
 if [ -n "$LAMINATE_PHYSICS_DIR" ] && [ -d "$LAMINATE_PHYSICS_DIR" ]; then
     echo "==> Building temporary lam compiler for sdf_raymarch.lamp..."
     LAM_BIN="$OUT_DIR/lam"
+    trap 'rm -f "$LAM_BIN"' EXIT
     LAM_COMPILER_REV="$(git -C "$ROOT_DIR" log -n 1 --format=%H -- cmd/lam pkg/ go.mod go.sum 2>/dev/null || echo "$COMMIT_SHA")"
     LAM_COMPILER_DIRTY=""
     if [ -n "$(git -C "$ROOT_DIR" status --porcelain -- cmd/lam pkg/ go.mod go.sum 2>/dev/null || true)" ]; then

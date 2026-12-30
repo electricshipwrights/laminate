@@ -174,7 +174,6 @@ public final class StageController: @unchecked Sendable {
     public let captures: StageCaptureStore
     public let buffers: LamBufferTable
     public let views: StageViewManager
-    public var onOpenCapture: (@MainActor @Sendable (StageCaptureItem) -> Void)?
 
     public init(config: StageConfig = StageConfig()) throws {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -429,8 +428,9 @@ public final class StageController: @unchecked Sendable {
     }
 
     private func handleLoadSdfBrick(_ args: [String: Any]) throws -> StageToolResult {
-        guard let basePath = (args["base_path"] as? String) ?? (args["path"] as? String),
-              !basePath.isEmpty else {
+        let basePath = (args["base_path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (args["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        guard let basePath else {
             throw LamHostError.invalidRequest("load_sdf_brick requires 'path' or 'base_path'")
         }
         return .json(try StageBrickLoader.loadTwoLevelBrick(basePath: basePath, buffers: buffers))
